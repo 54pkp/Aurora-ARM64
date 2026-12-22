@@ -44,6 +44,197 @@ pub const STEAMOS_MANAGER_INTERFACE: &str = "com.steampowered.SteamOSManager1";
 /// prefix is strictly forbidden (keep `Odin3 NPU Power 0.1.1` read-only).
 pub const FORBIDDEN_NPU_PREFIX: &str = "/run/vela-npu/power";
 
+/// Transaction boundary for a verified mode-only endpoint. It deliberately has
+/// no path, arbitrary bytes, shell/RPC, or general-purpose write entry point.
+pub(crate) mod npu_mode {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Mode { Auto, Eco, Perf }
+
+    impl Mode {
+        /// Exact Vela API values; do not interpret these as an arbitrary file ABI.
+        pub(crate) fn parse(token: &str) -> Option<Self> {
+            match token { "auto" => Some(Self::Auto), "eco" => Some(Self::Eco), "perf" => Some(Self::Perf), _ => None }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Error { NoVerifiedEndpoint, Cancelled, Stale, Unverified, RestoreUnverified }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Snapshot { mode: Mode, revision: u64 }
+
+    /// Private, capability-based interface. An implementation MUST hold the same
+    /// verified endpoint for its lifetime, reject aliases and ABA, and either
+    /// replace the exact expected revision atomically or leave it untouched.
+    /// An inode number, a path supplied by a plugin or an advisory lock alone
+    /// cannot meet this contract. Only a specifically reviewed backend can implement it.
+    trait BoundEndpoint: Send {
+        fn snapshot(&mut self) -> Result<Snapshot, Error>;
+        fn compare_replace(&mut self, expected: Snapshot, value: Mode) -> Result<Snapshot, Error>;
+    }
+
+    fn verified_system_endpoint() -> Result<Box<dyn BoundEndpoint>, Error> {
+        // Vela's audited power_mode output lives OUTSIDE /run/vela-npu/power.
+        // Nothing establishes that this directory's readable preset/profile
+        // accept writes, contain these tokens, or support atomic restoration.
+        // Keep the production allowlist empty rather than guess or fall back.
+        Err(Error::NoVerifiedEndpoint)
+    }
+
+    #[must_use]
+    pub(crate) struct Review {
+        endpoint: Box<dyn BoundEndpoint>,
+        before: Snapshot,
+        requested: Mode,
+    }
+
+    pub(crate) fn prepare(requested: Mode) -> Result<Review, Error> {
+        Review::for_endpoint(verified_system_endpoint()?, requested)
+    }
+
+    /// The native confirmation UI must show both values, offer Cancel by
+    /// default and obtain a new decision for this exact (non-cloneable) review.
+    #[derive(Default)]
+    pub(crate) enum Decision { #[default] Cancel, ApplyAndRestore }
+
+    impl Review {
+        fn for_endpoint(mut endpoint: Box<dyn BoundEndpoint>, requested: Mode) -> Result<Self, Error> {
+            let before = endpoint.snapshot()?;
+            Ok(Self { endpoint, before, requested })
+        }
+
+        pub(crate) fn values(&self) -> (Mode, Mode) { (self.before.mode, self.requested) }
+
+        pub(crate) fn decide(mut self, decision: Decision) -> Result<Applied, Error> {
+            if !matches!(decision, Decision::ApplyAndRestore) { return Err(Error::Cancelled); }
+            if self.endpoint.snapshot()? != self.before { return Err(Error::Stale); }
+            if self.before.mode == self.requested {
+                return Ok(Applied { endpoint: self.endpoint, original: self.before.mode, owned: Some(self.before) });
+            }
+            let installed = self.endpoint.compare_replace(self.before, self.requested)?;
+            if installed.mode != self.requested || installed.revision <= self.before.revision {
+                // A malformed receipt confers no ownership of any revision.
+                return Err(Error::RestoreUnverified);
+            }
+            let mut applied = Applied { endpoint: self.endpoint, original: self.before.mode, owned: Some(installed) };
+            if applied.endpoint.snapshot() != Ok(installed) {
+                // Try only the exact revision just installed; never overwrite a third-party change.
+                applied.restore_inner()?;
+                return Err(Error::Unverified);
+            }
+            Ok(applied)
+        }
+    }
+
+    #[must_use = "call restore to receive a verified rollback result"]
+    pub(crate) struct Applied {
+        endpoint: Box<dyn BoundEndpoint>,
+        original: Mode,
+        owned: Option<Snapshot>,
+    }
+
+    impl Applied {
+        fn restore_inner(&mut self) -> Result<(), Error> {
+            let Some(owned) = self.owned.take() else { return Ok(()); };
+            if owned.mode == self.original {
+                return if self.endpoint.snapshot()? == owned { Ok(()) } else { Err(Error::Stale) };
+            }
+            let restored = self.endpoint.compare_replace(owned, self.original)?;
+            if restored.mode != self.original || restored.revision <= owned.revision
+                || self.endpoint.snapshot() != Ok(restored)
+            { return Err(Error::RestoreUnverified); }
+            Ok(())
+        }
+        pub(crate) fn restore(mut self) -> Result<(), Error> { self.restore_inner() }
+    }
+
+    impl Drop for Applied {
+        fn drop(&mut self) {
+            // Best-effort recovery for an abandoned native review is NOT a success receipt.
+            let _ = self.restore_inner();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs::File;
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::sync::{Arc, Mutex};
+
+        // An anonymous file handle cannot be redirected by renaming a path or
+        // inserting a link. This fixture has no path argument and never uses /run.
+        #[derive(Clone)]
+        struct Fixture(Arc<Mutex<(File, u64)>>);
+        impl Fixture {
+            fn encoded(mode: Mode) -> &'static [u8] {
+                match mode { Mode::Auto => b"auto", Mode::Eco => b"eco", Mode::Perf => b"perf" }
+            }
+            fn file(mode: Mode) -> Result<File, Error> {
+                let mut f = tempfile::tempfile().map_err(|_| Error::Unverified)?;
+                f.write_all(Self::encoded(mode)).map_err(|_| Error::Unverified)?;
+                Ok(f)
+            }
+            fn new() -> Self { Self(Arc::new(Mutex::new((Self::file(Mode::Auto).unwrap(), 0)))) }
+            fn read(state: &mut (File, u64)) -> Result<Snapshot, Error> {
+                state.0.seek(SeekFrom::Start(0)).map_err(|_| Error::Unverified)?;
+                let mut raw = String::new();
+                (&mut state.0).take(5).read_to_string(&mut raw).map_err(|_| Error::Unverified)?;
+                Ok(Snapshot { mode: Mode::parse(&raw).ok_or(Error::Unverified)?, revision: state.1 })
+            }
+        }
+        impl BoundEndpoint for Fixture {
+            fn snapshot(&mut self) -> Result<Snapshot, Error> {
+                let mut locked = self.0.lock().map_err(|_| Error::Unverified)?;
+                Self::read(&mut locked)
+            }
+            fn compare_replace(&mut self, expected: Snapshot, value: Mode) -> Result<Snapshot, Error> {
+                let mut locked = self.0.lock().map_err(|_| Error::Unverified)?;
+                if Self::read(&mut locked)? != expected { return Err(Error::Stale); }
+                let revision = expected.revision.checked_add(1).ok_or(Error::Unverified)?;
+                *locked = (Self::file(value)?, revision);
+                Self::read(&mut locked)
+            }
+        }
+
+        #[test]
+        fn closed_endpoint_exact_enum_and_default_cancel() {
+            assert!(matches!(prepare(Mode::Eco), Err(Error::NoVerifiedEndpoint)));
+            for bad in ["", "performance", "eco ", "../perf", "0", "AUTO"] {
+                assert_eq!(Mode::parse(bad), None);
+            }
+            let mut backend = Fixture::new();
+            let review = Review::for_endpoint(Box::new(backend.clone()), Mode::Eco).unwrap();
+            assert_eq!(review.values(), (Mode::Auto, Mode::Eco));
+            assert!(matches!(review.decide(Decision::default()), Err(Error::Cancelled)));
+            assert_eq!(backend.snapshot().unwrap().revision, 0);
+        }
+
+        #[test]
+        fn explicit_apply_readback_and_restore_on_bound_files() {
+            let mut backend = Fixture::new();
+            let pending = Review::for_endpoint(Box::new(backend.clone()), Mode::Perf).unwrap();
+            let applied = pending.decide(Decision::ApplyAndRestore).unwrap();
+            assert_eq!(backend.snapshot().unwrap(), Snapshot { mode: Mode::Perf, revision: 1 });
+            applied.restore().unwrap();
+            assert_eq!(backend.snapshot().unwrap(), Snapshot { mode: Mode::Auto, revision: 2 });
+        }
+
+        #[test]
+        fn stale_review_and_foreign_change_are_never_overwritten() {
+            let mut backend = Fixture::new();
+            let review = || Review::for_endpoint(Box::new(backend.clone()), Mode::Eco).unwrap();
+            let older = review();
+            let newer = review().decide(Decision::ApplyAndRestore).unwrap();
+            assert!(matches!(older.decide(Decision::ApplyAndRestore), Err(Error::Stale)));
+            let prior = backend.snapshot().unwrap();
+            backend.compare_replace(prior, Mode::Perf).unwrap();
+            assert_eq!(newer.restore(), Err(Error::Stale));
+            assert_eq!(backend.snapshot().unwrap().mode, Mode::Perf);
+        }
+    }
+}
+
 /// Sentinel value disabling battery charge limiting in `SetMaxChargeLevel`.
 #[cfg(any(test, target_os = "linux"))]
 pub const CHARGE_LIMIT_DISABLED: i32 = 0;
@@ -501,11 +692,47 @@ impl ArgvCommand {
         Ok(())
     }
 
+    /// Only the typed backends built in this module may be materialized.
+    /// The NPU preset/profile readouts are telemetry; there is no verified NPU
+    /// write operation here. A plugin, a path or a confirmation cannot add one.
+    #[cfg(any(test, target_os = "linux"))]
+    fn has_known_dbus_contract(&self) -> bool {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["--system", "get-property", ARMADA_SERVICE, ARMADA_OBJECT_PATH, ARMADA_INTERFACE, prop] =>
+                [ArmadaProperty::Profile, ArmadaProperty::CpuScalingGovernor, ArmadaProperty::FanRpm, ArmadaProperty::Temperature]
+                    .iter().any(|p| p.as_dbus_name() == *prop),
+            ["--system", "set-property", ARMADA_SERVICE, ARMADA_OBJECT_PATH, ARMADA_INTERFACE, "Profile", "s", value] =>
+                ArmadaPowerProfile::ALL.iter().any(|v| v.as_dbus_str() == *value),
+            ["--system", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH, STEAMOS_MANAGER_INTERFACE,
+             "SetMaxChargeLevel", "i", value] =>
+                *value == "0" || value.parse::<u8>().is_ok_and(|v|
+                    (CHARGE_LIMIT_MIN_PCT..CHARGE_LIMIT_MAX_PCT).contains(&v) && v.to_string() == *value),
+            ["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
+             LOW_POWER_IFACE, "EnterDownloadMode", "s", DOWNLOAD_CLIENT] |
+            ["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
+             LOW_POWER_IFACE, "ListDownloadModeHandles"] => true,
+            [bus, "--timeout=2s", "get-property", svc, path, iface, prop] =>
+                [TuneProperty::GpuLevel, TuneProperty::GpuClock, TuneProperty::CpuScheduler]
+                    .iter().any(|v| v.destination() == [*bus, *svc, *path, *iface, *prop]),
+            [bus, "--timeout=2s", "set-property", svc, path, iface, prop, sig, value] =>
+                [TuneProperty::GpuLevel, TuneProperty::GpuClock, TuneProperty::CpuScheduler]
+                    .iter().any(|v| v.destination() == [*bus, *svc, *path, *iface, *prop]
+                        && v.accepts(sig, value)),
+            _ => false,
+        }
+    }
+
     /// Materialize a validated [`std::process::Command`] without shell interpolation.
     #[cfg(any(test, target_os = "linux"))]
     pub fn to_std_command(&self) -> Result<Command, ArmadaPowerError> {
         self.validate()?;
-        let mut cmd = Command::new(&self.program);
+        if self.program != BUSCTL_PROGRAM || !self.has_known_dbus_contract() {
+            return Err(ArmadaPowerError::InvalidCommand {
+                reason: "power command does not match a typed backend operation".into(),
+            });
+        }
+        let mut cmd = Command::new(BUSCTL_PROGRAM);
         cmd.args(&self.args);
         Ok(cmd)
     }
@@ -644,14 +871,17 @@ impl TuneProperty {
         checked_busctl(&[bus, "--timeout=2s", "get-property", svc, path, iface, prop])
     }
 
-    fn set(self, sig: &str, value: &str) -> Result<ArgvCommand, ArmadaPowerError> {
-        let ok = match self {
+    fn accepts(self, sig: &str, value: &str) -> bool {
+        match self {
             Self::GpuLevel => sig == "s" && matches!(value, "auto" | "manual"),
             Self::CpuScheduler => sig == "s" && matches!(value, "none" | "lavd"),
             Self::GpuClock => matches!(sig, "q" | "u" | "i" | "t") && value.parse::<u16>()
                 .is_ok_and(|v| (160..=1100).contains(&v) && v.to_string() == value),
-        };
-        if !ok { return Err(ArmadaPowerError::InvalidCommand { reason: "unsupported hardware property value".into() }); }
+        }
+    }
+
+    fn set(self, sig: &str, value: &str) -> Result<ArgvCommand, ArmadaPowerError> {
+        if !self.accepts(sig, value) { return Err(ArmadaPowerError::InvalidCommand { reason: "unsupported hardware property value".into() }); }
         let [bus, svc, path, iface, prop] = self.destination();
         checked_busctl(&[bus, "--timeout=2s", "set-property", svc, path, iface, prop, sig, value])
     }
@@ -1360,6 +1590,27 @@ mod tests {
         assert!(is_forbidden_npu_str("/RUN/VELA-NPU/POWER/limit"));
         assert!(is_forbidden_npu_str("--target=/run/vela-npu/foo/../power"));
         assert!(!is_forbidden_npu_str("/run/vela-npu/power_status"));
+    }
+
+    #[test]
+    fn only_typed_power_operations_materialize_without_executing_them() {
+        let cpu = TuneProperty::CpuScheduler.set("s", "lavd").unwrap();
+        assert!(cpu.to_std_command().is_ok());
+        for profile in ArmadaPowerProfile::ALL {
+            assert!(cmd_set_profile(profile).to_std_command().is_ok());
+        }
+        for pct in [60, 80, 99, 100] {
+            assert!(cmd_set_hardware_charge_limit(true, pct).unwrap().to_std_command().is_ok());
+        }
+        let mut changed = cpu.clone();
+        *changed.args.last_mut().unwrap() = "unknown".into();
+        assert!(changed.to_std_command().is_err());
+        changed = cpu.clone();
+        changed.program = "other-program".into();
+        assert!(changed.to_std_command().is_err());
+        let mut unknown = cmd_get_armada_property(ArmadaProperty::Profile);
+        *unknown.args.last_mut().unwrap() = "UnreviewedProperty".into();
+        assert!(unknown.to_std_command().is_err());
     }
 
     #[test]

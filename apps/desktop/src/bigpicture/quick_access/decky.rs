@@ -436,6 +436,10 @@ impl Panel {
                 d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
             })
             .unwrap_or_default();
+        let steam_picker = matches!(
+            active_skin,
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
+        );
         let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
             (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
         } else {
@@ -618,7 +622,7 @@ impl Panel {
                 && !snapshot.local.unavailable
             {
                 for (i, plugin) in snapshot.local.plugins.iter().enumerate() {
-                    if plugin_row(rows, plugin) && !returning {
+                    if plugin_row(rows, plugin, steam_picker) && !returning {
                         self.bound = Some(current);
                         return Some(Navigation::Open(i));
                     }
@@ -641,10 +645,6 @@ impl Panel {
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
-        let steam_picker = matches!(
-            active_skin,
-            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
-        );
         let loader_label = installed
             .version
             .as_deref()
@@ -738,7 +738,7 @@ impl Panel {
             return None;
         }
         for (i, plugin) in installed.plugins.iter().enumerate() {
-            if plugin_row(rows, plugin) && !returning {
+            if plugin_row(rows, plugin, steam_picker) && !returning {
                 self.bound = Some(current);
                 return Some(Navigation::Open(i));
             }
@@ -988,7 +988,102 @@ fn plugin_id(plugin: &Plugin) -> Id {
     Id::unique(("bp-qa-decky", &plugin.name))
 }
 
-fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
+fn view_access_badge(enforced_read_only: bool) -> &'static str {
+    if enforced_read_only { t!("Read only") } else { "" }
+}
+
+/// Map the outer scroller's content y to a pinned title and the independent body clip.
+fn review_flow(
+    flow_y: f32, viewport_top: f32, scale: f32, paint_title: impl FnOnce(f32) -> f32,
+) -> (f32, f32) {
+    let title_y = flow_y.max(viewport_top + 4.0 * scale);
+    let title_end = paint_title(title_y);
+    (title_end.max(viewport_top), flow_y + (title_end - title_y))
+}
+
+/// Keep the native review title below the drawer chrome while its body scrolls.
+/// Preserve the unpinned content height for the outer scroller; paint, hit-test and
+/// focus rings inside the same body clip. AuroraDefault retains its original layout.
+fn with_review_heading<T>(
+    rows: &mut DrawerRows<'_>,
+    heading: &str,
+    content: impl FnOnce(&mut DrawerRows<'_>) -> T,
+) -> T {
+    let steam = rows.ui.ctx().data(|d| {
+        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
+    }).is_some_and(|skin| skin.is_steam_game_mode());
+    if !steam {
+        rows.heading(heading);
+        return content(rows);
+    }
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let (clip_top, body_y) = review_flow(rows.y, viewport.top(), rows.s, |title_y| {
+        rows.y = title_y;
+        rows.heading(heading);
+        rows.y // Includes the gap following the actual painted heading.
+    });
+    let mut body_clip = viewport;
+    body_clip.min.y = clip_top;
+    let mut body_ui = egui::Ui::new(
+        rows.ui.ctx().clone(), rows.ui.id().with("decky-review-body"),
+        egui::UiBuilder::new().max_rect(rows.ui.max_rect()).layer_id(rows.ui.layer_id()),
+    );
+    body_ui.set_clip_rect(body_clip);
+    let mut body = DrawerRows {
+        ui: &body_ui, theme: rows.theme, focus: &mut *rows.focus, clip: body_clip,
+        span: rows.span, y: body_y, s: rows.s, active: rows.active,
+        place: rows.place, open_style: rows.open_style,
+    };
+    let output = content(&mut body);
+    rows.y = body.y;
+    output
+}
+
+fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
+    let s = rows.s;
+    let quarantined = management::plugin_is_quarantined(&plugin.name);
+    let status = if quarantined { t!("Quarantined") } else { status_label(plugin.status) };
+    let status_color = if quarantined { rows.theme.danger } else if plugin.status == Status::Loaded {
+        rows.theme.accent
+    } else { rows.theme.text_dim };
+    let version = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
+    let text_width = (rows.span.span() - 75.0 * s).max(1.0);
+    let layout = |text: &str, font, color| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, text_width);
+        job.wrap.max_rows = 3;
+        job.wrap.break_anywhere = true;
+        rows.ui.painter().layout_job(job)
+    };
+    let title = layout(&plugin.name, w::font_semibold(20.0 * s), rows.theme.text);
+    let version = layout(version, w::font_medium(15.5 * s), rows.theme.text_dim);
+    let badge = layout(status, w::font_medium(15.5 * s), status_color);
+    let inline = version.rows.len() == 1 && badge.rows.len() == 1
+        && version.size().x + badge.size().x + 12.0 * s <= text_width;
+    let footer_height = if inline { version.size().y.max(badge.size().y) }
+        else { version.size().y + 3.0 * s + badge.size().y };
+    let height = (title.size().y + footer_height + 22.0 * s).max(70.0 * s);
+    let r = rows.next_rect(height / s);
+    let hit = rows.tile(plugin_id(plugin), r);
+    if r.intersects(rows.clip) {
+        let p = rows.ui.painter();
+        p.text(r.left_center() + vec2(22.0 * s, 0.0), Align2::CENTER_CENTER, icons::PUZZLE,
+               w::font(22.0 * s), rows.theme.text);
+        p.text(r.right_center() - vec2(16.0 * s, 0.0), Align2::CENTER_CENTER, icons::CARET_RIGHT,
+               w::font(17.0 * s), rows.theme.text_dim);
+        let x = r.left() + 44.0 * s;
+        let y = r.center().y - (title.size().y + 4.0 * s + footer_height) * 0.5;
+        let footer = y + title.size().y + 4.0 * s;
+        let badge_pos = if inline { egui::pos2(x + text_width - badge.size().x, footer) }
+            else { egui::pos2(x, footer + version.size().y + 3.0 * s) };
+        p.galley(egui::pos2(x, y), title, rows.theme.text);
+        p.galley(egui::pos2(x, footer), version, rows.theme.text_dim);
+        p.galley(badge_pos, badge, status_color);
+    }
+    hit.activated
+}
+
+fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool) -> bool {
+    if steam_picker { return steam_plugin_row(rows, plugin); }
     let r = rows.next_rect(70.0);
     let hit = rows.tile(plugin_id(plugin), r);
     if r.intersects(rows.clip) {
@@ -1701,25 +1796,26 @@ pub(super) mod native_modal {
                     name,
                     appid_count,
                 } => {
-                    rows.heading(t!("Allow plugin to sync collections to Aurora local shelves?"));
-                    rows.note(plugin_name);
-                    rows.note(t!(
-                        "Syncs to Aurora local shelves only (never modifies Steam VDF)."
-                    ));
-                    rows.note(&format!("{name} ({appid_count})"));
-                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
-                        resolved = Some(NativeModalOutcome::Cancelled);
-                    }
-                    if modal_row_button(
-                        rows,
-                        qa_id("decky-modal-confirm-sync"),
-                        icons::CHECK,
-                        t!("Allow local sync"),
-                        "",
-                        false,
-                    ) {
-                        resolved = Some(NativeModalOutcome::Confirmed);
-                    }
+                    super::with_review_heading(rows, t!("Allow plugin to sync collections to Aurora local shelves?"), |rows| {
+                        rows.note(plugin_name);
+                        rows.note(t!(
+                            "Syncs to Aurora local shelves only (never modifies Steam VDF)."
+                        ));
+                        rows.note(&format!("{name} ({appid_count})"));
+                        if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                            resolved = Some(NativeModalOutcome::Cancelled);
+                        }
+                        if modal_row_button(
+                            rows,
+                            qa_id("decky-modal-confirm-sync"),
+                            icons::CHECK,
+                            t!("Allow local sync"),
+                            "",
+                            false,
+                        ) {
+                            resolved = Some(NativeModalOutcome::Confirmed);
+                        }
+                    });
                 }
                 NativeModalKind::CollectionRemove {
                     plugin_name,
@@ -1727,37 +1823,38 @@ pub(super) mod native_modal {
                     appid_count,
                     delete_collection,
                 } => {
-                    rows.heading(if *delete_collection {
+                    super::with_review_heading(rows, if *delete_collection {
                         t!("Allow plugin to delete Aurora local collection?")
                     } else {
                         t!("Allow plugin to remove games from Aurora local collection?")
-                    });
-                    rows.note(plugin_name);
-                    rows.note(t!(
-                        "Updates Aurora local shelves only (never modifies Steam VDF)."
-                    ));
-                    if *delete_collection {
-                        rows.note(name);
-                    } else {
-                        rows.note(&format!("{name} (-{appid_count})"));
-                    }
-                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
-                        resolved = Some(NativeModalOutcome::Cancelled);
-                    }
-                    if modal_row_button(
-                        rows,
-                        qa_id("decky-modal-confirm-collection-remove"),
-                        icons::CHECK,
+                    }, |rows| {
+                        rows.note(plugin_name);
+                        rows.note(t!(
+                            "Updates Aurora local shelves only (never modifies Steam VDF)."
+                        ));
                         if *delete_collection {
-                            t!("Delete local collection")
+                            rows.note(name);
                         } else {
-                            t!("Remove from local shelf")
-                        },
-                        "",
-                        false,
-                    ) {
-                        resolved = Some(NativeModalOutcome::Confirmed);
-                    }
+                            rows.note(&format!("{name} (-{appid_count})"));
+                        }
+                        if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                            resolved = Some(NativeModalOutcome::Cancelled);
+                        }
+                        if modal_row_button(
+                            rows,
+                            qa_id("decky-modal-confirm-collection-remove"),
+                            icons::CHECK,
+                            if *delete_collection {
+                                t!("Delete local collection")
+                            } else {
+                                t!("Remove from local shelf")
+                            },
+                            "",
+                            false,
+                        ) {
+                            resolved = Some(NativeModalOutcome::Confirmed);
+                        }
+                    });
                 }
                 NativeModalKind::CustomArtwork {
                     plugin_name,
@@ -1765,58 +1862,60 @@ pub(super) mod native_modal {
                     slot,
                     clear,
                 } => {
-                    rows.heading(if *clear {
+                    super::with_review_heading(rows, if *clear {
                         t!("Allow plugin to clear Aurora custom artwork?")
                     } else {
                         t!("Allow plugin to save Aurora custom artwork?")
+                    }, |rows| {
+                        rows.note(plugin_name);
+                        rows.note(t!(
+                            "Saves strictly to Aurora local custom artwork (never modifies Steam VDF or Steam grid)."
+                        ));
+                        rows.note(&format!("App {appid} · {slot}"));
+                        if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                            resolved = Some(NativeModalOutcome::Cancelled);
+                        }
+                        if modal_row_button(
+                            rows,
+                            qa_id("decky-modal-confirm-artwork"),
+                            icons::CHECK,
+                            if *clear {
+                                t!("Clear custom artwork")
+                            } else {
+                                t!("Save custom artwork")
+                            },
+                            "",
+                            false,
+                        ) {
+                            resolved = Some(NativeModalOutcome::Confirmed);
+                        }
                     });
-                    rows.note(plugin_name);
-                    rows.note(t!(
-                        "Saves strictly to Aurora local custom artwork (never modifies Steam VDF or Steam grid)."
-                    ));
-                    rows.note(&format!("App {appid} · {slot}"));
-                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
-                        resolved = Some(NativeModalOutcome::Cancelled);
-                    }
-                    if modal_row_button(
-                        rows,
-                        qa_id("decky-modal-confirm-artwork"),
-                        icons::CHECK,
-                        if *clear {
-                            t!("Clear custom artwork")
-                        } else {
-                            t!("Save custom artwork")
-                        },
-                        "",
-                        false,
-                    ) {
-                        resolved = Some(NativeModalOutcome::Confirmed);
-                    }
                 }
                 NativeModalKind::DeckyBackendCall {
                     plugin_name,
                     route,
                     args_preview,
                 } => {
-                    rows.heading(t!("Allow plugin to invoke Decky Loader management action?"));
-                    rows.note(plugin_name);
-                    rows.note(route);
-                    if !args_preview.is_empty() {
-                        rows.note(args_preview);
-                    }
-                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
-                        resolved = Some(NativeModalOutcome::Cancelled);
-                    }
-                    if modal_row_button(
-                        rows,
-                        qa_id("decky-modal-confirm-backend"),
-                        icons::CHECK,
-                        t!("Allow once"),
-                        "",
-                        false,
-                    ) {
-                        resolved = Some(NativeModalOutcome::Confirmed);
-                    }
+                    super::with_review_heading(rows, t!("Allow plugin to invoke Decky Loader management action?"), |rows| {
+                        rows.note(plugin_name);
+                        rows.note(route);
+                        if !args_preview.is_empty() {
+                            rows.note(args_preview);
+                        }
+                        if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                            resolved = Some(NativeModalOutcome::Cancelled);
+                        }
+                        if modal_row_button(
+                            rows,
+                            qa_id("decky-modal-confirm-backend"),
+                            icons::CHECK,
+                            t!("Allow once"),
+                            "",
+                            false,
+                        ) {
+                            resolved = Some(NativeModalOutcome::Confirmed);
+                        }
+                    });
                 }
             }
 
@@ -2465,6 +2564,100 @@ mod tests {
             _ => None,
         }).collect();
         (hit, activated, labels)
+    }
+
+    #[test]
+    fn wave10_review_geometry_preserves_scroll_extent_and_header_clearance() {
+        for scale in [0.85, 1.0, 1.25, 1.5] {
+            for scroll in [0.0, 14.0, 160.0, 1200.0] {
+                let chrome_bottom = 52.0 * scale;
+                let origin = chrome_bottom + 16.0 * scale - scroll;
+                let mut header_bottom = 0.0;
+                let (clip_top, body_y) = review_flow(origin, chrome_bottom, scale, |top| {
+                    assert!(top > chrome_bottom);
+                    header_bottom = top + 34.0 * scale;
+                    header_bottom + 10.0 * scale
+                });
+                assert!(clip_top > header_bottom);
+                assert!((body_y - origin - 44.0 * scale).abs() < 0.001);
+            }
+        }
+    }
+
+    fn wave10_test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(16.0), w::font_semibold(20.0), w::font_bold(24.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn wave10_steam_review_clip_stays_below_pinned_heading_during_scroll() {
+        use super::super::super::focus::{Focus, Place};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for (width, scale, scroll) in [(380.0, 1.0, 0.0), (320.0, 1.25, 96.0), (480.0, 1.5, 245.0)] {
+            let ctx = wave10_test_context();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 46.0 * scale), vec2(width, 410.0));
+            let mut focus = Focus::default();
+            let theme = ui::Theme::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                let origin = viewport.top() + 6.0 * scale - scroll;
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: viewport,
+                    span: viewport.x_range(), y: origin, s: scale, active: true, place: Place::Page, open_style: true };
+                with_review_heading(&mut rows, "Fixture heading", |body| {
+                    let title_top = origin.max(viewport.top() + 4.0 * scale);
+                    assert!(body.ui.clip_rect().top() > title_top + 34.0 * scale);
+                    assert_eq!(body.ui.clip_rect(), body.clip);
+                    body.note("Fixture body");
+                });
+            });
+            out.textures_delta.clear();
+            let mut pinned = None;
+            let mut body_top = None;
+            for shape in out.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    if text.galley.text() == "Fixture heading" {
+                        pinned = Some((text.pos.y, text.pos.y + text.galley.size().y));
+                    } else if text.galley.text() == "Fixture body" {
+                        body_top = Some(shape.clip_rect.top());
+                    }
+                }
+            }
+            let (top, bottom) = pinned.expect("heading painted");
+            assert!(top > viewport.top(), "heading overlaps drawer chrome");
+            assert!(body_top.expect("body painted") > bottom);
+        }
+    }
+
+    #[test]
+    fn wave10_steam_picker_preserves_full_clash_name_and_version_at_normal_widths() {
+        use super::super::super::focus::{Focus, Place};
+        let name = "Decky Clash ARM64";
+        let version = "1.0.4-motion862.research";
+        let mut plugin = loaded_plugin(name);
+        plugin.version = Some(version.into());
+        for (width, scale) in [(360.0, 1.0), (420.0, 1.25), (300.0, 1.2)] {
+            let ctx = wave10_test_context();
+            let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 360.0));
+            let mut focus = Focus::default();
+            let theme = ui::Theme::default();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: size,
+                    span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
+                assert!(!plugin_row(&mut rows, &plugin, true));
+            });
+            for label in [name, version] {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided)));
+            }
+        }
     }
 
     #[test]

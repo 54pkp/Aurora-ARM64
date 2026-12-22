@@ -3,6 +3,10 @@
 set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
+case "${1:-}" in
+  --drm) exec "$base/launch-aurora" --manage-session kwin "$@" ;;
+  --managed-drm) shift; set -- --drm "$@" ;;
+esac
 [ -x "$base/launch-aurora" ] && [ -x "$base/aurora" ] || exit 1
 [ -x /usr/bin/kwin_wayland ] || { echo "kwin_wayland unavailable" >&2; exit 1; }
 : "${XDG_RUNTIME_DIR:?missing runtime directory}"

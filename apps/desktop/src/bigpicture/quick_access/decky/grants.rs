@@ -204,7 +204,8 @@ impl Scope {
     /// grants created by older versions of the host.
     fn reusable(&self, method: &str, args: &[serde_json::Value]) -> bool {
         use super::loader::standard::HostSafetyPolicy;
-        !HostSafetyPolicy::is_sensitive_method(method)
+        !HostSafetyPolicy::is_forbidden_npu_write(method, args)
+            && !HostSafetyPolicy::is_sensitive_method(method)
             && !HostSafetyPolicy::is_non_readonly_getter(&self.name, method)
             && ((!self.root && !matches!(self.name.as_str(), "Armada Control" | "Armada Store"))
                 || reviewed_session_read(self, method, args))
@@ -2457,6 +2458,13 @@ mod tests {
             assert!(!scope.allowed_verified(owner, &control, &code_a(), method, &[]));
         }
         assert_eq!(session.len(), 0);
+        let mut vela = plugin("Vela", Some("0.25.1"), false);
+        vela.loaded_version = vela.version.clone();
+        let vscope = scope_at(&root, owner, &vela, &code_a());
+        let mode = [json!("eco"), json!(true)];
+        assert!(!vscope.bindable("set_npu_power_mode", &mode));
+        assert!(!session.approve_read_poll(&vscope, owner, &vela, &code_a(), "set_npu_power_mode", &mode));
+        assert!(!session.allowed_verified(&vscope, owner, &vela, &code_a(), "set_npu_power_mode", &mode));
         let npu = plugin("Odin3 NPU Power", Some("0.1.1"), true);
         assert!(scope_in(root.clone(), owner, &npu, &code_a(), false).is_none());
         assert!(!session.approve_read_poll(&scope, owner, &npu, &code_a(), "get_fans_state", &[]));

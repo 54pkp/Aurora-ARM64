@@ -153,6 +153,19 @@ impl RumbleConfig {
     }
 }
 
+/// State of an explicit controller diagnostic. An accepted command is not proof
+/// of physical movement; there is no motor position sensor in the feedback path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PulseFeedback { Requested, DriverAccepted, NotDelivered }
+
+impl PulseFeedback {
+    #[cfg(not(windows))]
+    pub(super) fn observed(self, elapsed: std::time::Duration) -> Option<Self> {
+        if elapsed.as_secs() >= 8 { return None; }
+        Some(if self == Self::Requested && elapsed.as_secs() >= 2 { Self::NotDelivered } else { self })
+    }
+}
+
 // ------------------------------------------------------------------ Thumbstick LED Preset
 
 /// Pure configuration model for controller thumbstick/ring LEDs.
@@ -1370,6 +1383,17 @@ mod tests {
         assert!(ox > 0.0);
         assert_eq!(oy, 0.0);
         assert!(oy.is_sign_positive());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_acks_expire_without_claiming_motor_movement() {
+        use super::PulseFeedback::*;
+        use std::time::Duration;
+        assert_eq!(Requested.observed(Duration::ZERO), Some(Requested));
+        assert_eq!(Requested.observed(Duration::from_secs(2)), Some(NotDelivered));
+        assert_eq!(DriverAccepted.observed(Duration::from_secs(2)), Some(DriverAccepted));
+        assert_eq!(DriverAccepted.observed(Duration::from_secs(8)), None);
     }
 
     #[test]

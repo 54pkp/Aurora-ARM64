@@ -262,6 +262,60 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+// Linux pressure-vessel uses a colon list, not shell syntax. Treat each
+// directory as a single value; never turn a relative name or a symlink into
+// an additional host mount. No directory is discovered or created here.
+#[cfg(target_os = "linux")]
+fn verified_pv_directory(path: &Path) -> Option<PathBuf> {
+    let value = path.to_str()?;
+    if !path.is_absolute()
+        || value.bytes().any(|b| b == b':' || b == b'\\' || b.is_ascii_control())
+        || path.components().any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    // Path equality ignores redundant separators and "." components, but
+    // not symlink redirection. Never promote a file to its parent directory.
+    if canonical != path || canonical.parent().is_none()
+        || canonical == Path::new("/usr") || !canonical.is_dir()
+    {
+        return None;
+    }
+    Some(canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_pv_list(value: &OsStr) -> Option<OsString> {
+    let raw = value.to_str()?;
+    // Reject a malformed list as a unit rather than salvaging a suffix
+    // following an escaped delimiter or a line break.
+    if raw.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let dirs: Vec<_> = raw.split(':')
+        .filter_map(|part| verified_pv_directory(Path::new(part)))
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect();
+    if dirs.is_empty() { None } else { std::env::join_paths(dirs).ok() }
+}
+
+/// Filter the effective directory list on an inheriting Proton Command.
+/// A Command-local override (including removal) takes priority; an absent
+/// variable stays absent. Do not modify the host environment or loader flags.
+#[cfg(target_os = "linux")]
+fn filter_pv_env(cmd: &mut Command, key: &str, inherited: Option<&OsStr>) {
+    let current = cmd.get_envs().find(|(name, _)| *name == OsStr::new(key))
+        .map_or(inherited, |(_, value)| value);
+    let Some(value) = current else { return };
+    match verified_pv_list(value) {
+        Some(clean) if clean.as_os_str() == value => {}
+        Some(clean) => { cmd.env(key, clean); }
+        None => { cmd.env_remove(key); }
+    }
+}
+
 fn library_root_of(dir: &Path) -> Option<PathBuf> {
     if dir.parent().and_then(|p| p.file_name()) == Some(OsStr::new("common")) {
         dir.parent().and_then(Path::parent).map(Path::to_path_buf)
@@ -385,6 +439,12 @@ pub(super) fn configure_proton_env(
     game_library: Option<&Path>,
     app_id: model::AppId,
 ) {
+    // All callers pass a fresh inheriting proton_base command. This is a
+    // subset-only filter on already configured read-only/search directories.
+    #[cfg(target_os = "linux")]
+    for key in ["PRESSURE_VESSEL_FILESYSTEMS_RO", "VK_ADD_IMPLICIT_LAYER_PATH"] {
+        filter_pv_env(cmd, key, std::env::var_os(key).as_deref());
+    }
     let inherited_tools = std::env::var_os("STEAM_COMPAT_TOOL_PATHS");
     let inherited_libs = std::env::var_os("STEAM_COMPAT_LIBRARY_PATHS");
     let inherited_arm64 = std::env::var_os("PROTON_USE_ARM64");
@@ -875,6 +935,84 @@ mod tests {
                 .any(|(k, v)| k == "STEAM_COMPAT_DATA_PATH" && v == Some(prefix.as_os_str()))
         );
         assert!(!apps.join("compatdata/0").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pv_dirs_keep_distinct_existing_directories_in_order_without_adding_any() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let lib = base.join("overlay lib");
+        let manifests = base.join("implicit_layer.d");
+        let alias = base.join("alias");
+        let file = base.join("manifest.json");
+        fs::create_dir(&lib).unwrap();
+        fs::create_dir(&manifests).unwrap();
+        fs::write(&file, b"{}").unwrap();
+        symlink(&lib, &alias).unwrap();
+
+        let expected = std::env::join_paths([&lib, &manifests]).unwrap();
+        let raw = format!(":{}//./:{}:{}:{}:{}:{}:{}:relative:/usr:/",
+            lib.display(), base.join("missing").display(), manifests.display(), file.display(),
+            alias.display(), lib.display(), lib.join("../implicit_layer.d").display());
+        assert_eq!(verified_pv_list(OsStr::new(&raw)), Some(expected));
+        assert!(!base.join("missing").exists());
+        assert!(verified_pv_directory(&lib.join("bad:entry")).is_none());
+        for name in ["two:dirs", "two\ndirs", "two\rdirs"] {
+            let dir = base.join(name);
+            fs::create_dir(&dir).unwrap();
+            assert!(verified_pv_directory(&dir).is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pv_env_preserves_explicit_overrides_removals_and_unrelated_variables() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(fixture.path()).unwrap();
+        let key = "PRESSURE_VESSEL_FILESYSTEMS_RO";
+        let mut cmd = Command::new("unused-fixture");
+        let read = |c: &Command| c.get_envs().find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, value)| value.map(OsStr::to_os_string));
+        filter_pv_env(&mut cmd, key, None);
+        assert_eq!(read(&cmd), None);
+        let inherited = format!("{}::{}", dir.display(), dir.display());
+        filter_pv_env(&mut cmd, key, Some(OsStr::new(&inherited)));
+        assert_eq!(read(&cmd), Some(Some(dir.as_os_str().to_owned())));
+
+        cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RW", "unchanged");
+        for bad in [format!("foo\n:{}", dir.display()), format!("foo\\:{}", dir.display()), "relative".into()] {
+            cmd.env(key, bad);
+            filter_pv_env(&mut cmd, key, Some(dir.as_os_str()));
+            assert_eq!(read(&cmd), Some(None), "do not fall back to the inherited list");
+        }
+        cmd.env_remove(key);
+        filter_pv_env(&mut cmd, key, Some(dir.as_os_str()));
+        assert_eq!(read(&cmd), Some(None));
+        assert!(cmd.get_envs().any(|(k, v)| k == "PRESSURE_VESSEL_FILESYSTEMS_RW" && v == Some(OsStr::new("unchanged"))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proton_env_filters_prior_pv_and_manifest_dirs_through_existing_api() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(fixture.path()).unwrap();
+        let source = format!("{}:{}:{}", dir.display(), dir.join("absent").display(), dir.display());
+        for tool_name in ["proton_11-arm64", "GE-Proton", "Proton-Experimental"] {
+            let tool = local::compat::CompatTool {
+                app_id: None, name: tool_name.into(), display: tool_name.into(),
+                dir: dir.clone(), runtime_app: None,
+            };
+            let mut cmd = Command::new("unused-fixture");
+            for key in ["PRESSURE_VESSEL_FILESYSTEMS_RO", "VK_ADD_IMPLICIT_LAYER_PATH"] {
+                cmd.env(key, &source);
+            }
+            configure_proton_env(&mut cmd, &tool, None, &dir, &dir, &dir, None, 1);
+            for key in ["PRESSURE_VESSEL_FILESYSTEMS_RO", "VK_ADD_IMPLICIT_LAYER_PATH"] {
+                assert!(cmd.get_envs().any(|(k, v)| k == OsStr::new(key) && v == Some(dir.as_os_str())));
+            }
+        }
     }
 
     #[test]

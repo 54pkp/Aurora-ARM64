@@ -16,19 +16,31 @@ pub(super) const GAME: u32 = 1;
 pub(super) const DEMO: u32 = 8;
 pub(super) const SHORTCUT: u32 = 0x4000_0000;
 
-/// Only `Odin3 NPU Power` is locked strictly read-only by host policy; all
-/// other third-party Decky plugins receive standardized runtime context
-/// without plugin-specific hardcoding.
+/// The runtime isolates reserved plugin identities. This is distinct from
+/// whether one exact typed power change can be submitted for native review.
 pub(super) fn is_strictly_read_only_plugin(plugin_name: &str) -> bool {
-    plugin_name == ODIN3_NPU_POWER_PLUGIN
+    plugin_name == ODIN3_NPU_POWER_PLUGIN || super::grants::is_npu_plugin(plugin_name)
 }
 
 /// Enforce host read-only policy on an outbound Decky context snapshot.
 pub(super) fn enforce_plugin_policy(data: &mut Value, plugin_name: &str) {
-    if is_strictly_read_only_plugin(plugin_name)
-        && let Some(obj) = data.as_object_mut()
-    {
-        obj.insert("readOnly".to_owned(), Value::Bool(true));
+    let Some(obj) = data.as_object_mut() else { return };
+    let isolated = is_strictly_read_only_plugin(plugin_name);
+    if isolated {
+        obj.insert("readOnly".into(), Value::Bool(true));
+    }
+    if isolated || plugin_name == "Vela" {
+        // Never claim that enabling a writer grants access, or that the
+        // ability to change another Vela preference grants hardware access.
+        let access = if !isolated && super::loader::standard::HostSafetyPolicy::npu_writer_available() {
+            "requiresNativeReview"
+        } else {
+            "unavailable"
+        };
+        obj.insert("npuPowerWriteAccess".into(), Value::String(access.into()));
+        if matches!(plugin_name, ODIN3_NPU_POWER_PLUGIN | "Vela") {
+            obj.insert("npuPowerConfirmation".into(), Value::String("perRequest".into()));
+        }
     }
 }
 
@@ -2311,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn odin3_npu_power_stays_strictly_read_only_while_other_plugins_are_universal() {
+    fn npu_context_reports_actual_writer_separately_from_the_read_only_context() {
         assert!(is_strictly_read_only_plugin("Odin3 NPU Power"));
         for third_party in ["CSS Loader", "PowerTools", "Decky LSFG-VK", "Hueshift", "CustomThirdPartyPlugin"] {
             assert!(!is_strictly_read_only_plugin(third_party), "{third_party}");
@@ -2323,6 +2335,16 @@ mod tests {
         let mut npu = json!({"readOnly": false, "language": "schinese"});
         enforce_plugin_policy(&mut npu, "Odin3 NPU Power");
         assert_eq!(npu["readOnly"], true);
+        assert_eq!(npu["npuPowerWriteAccess"], "unavailable");
+        for current in [false, true] {
+            let mut vela = json!({"readOnly": current, "npuPowerWriteAccess": "allowed"});
+            enforce_plugin_policy(&mut vela, "Vela");
+            assert_eq!(vela["readOnly"], current);
+            assert_eq!(vela["npuPowerWriteAccess"], "unavailable");
+        }
+        let mut reserved = json!({"readOnly": false});
+        enforce_plugin_policy(&mut reserved, "odin3-npu-power");
+        assert_eq!(reserved["readOnly"], true);
     }
 
     #[test]

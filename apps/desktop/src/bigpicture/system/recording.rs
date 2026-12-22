@@ -1,7 +1,7 @@
 //! Steam Game Recording backend (SGM-08).
 //!
 //! Provides local-only manual and background ring-buffer game clip recording on
-//! Linux Wayland/Sway (`wf-recorder` / PipeWire GStreamer fallback) and local
+//! Linux Wayland/Sway (`wl-screenrec` or `wf-recorder`) and local
 //! `ffmpeg` clip trimming. All configuration lives under
 //! `$XDG_CONFIG_HOME/aurora/recording.json` and all media clips live strictly
 //! under `$XDG_DATA_HOME/aurora/recordings/`. Never reads or mutates any Steam
@@ -180,8 +180,6 @@ enum RecorderBackend {
     WfRecorder(PathBuf),
     #[cfg(any(target_os = "linux", test))]
     WlScreenrec(PathBuf),
-    #[cfg(any(target_os = "linux", test))]
-    PipeWireGStreamer(PathBuf),
 }
 
 /// Specific reason why local screen recording is unavailable.
@@ -193,6 +191,8 @@ enum BackendUnavailableReason {
     MissingPipeWirePlugin,
     #[cfg(any(target_os = "linux", test))]
     UnsupportedCompositor,
+    #[cfg(any(target_os = "linux", test))]
+    PortalSelectionRequired,
 }
 
 /// Cached off-thread probe result for encoder binaries.
@@ -207,6 +207,8 @@ impl BackendCaps {
     fn unavailable_reason_text(&self) -> &'static str {
         match self.unavailable_reason {
             BackendUnavailableReason::Generic => unavailable_reason(),
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::PortalSelectionRequired => i18n::t!("A portal-selected screen is required"),
             #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::MissingPipeWirePlugin => {
                 if i18n::language() == i18n::Lang::SimplifiedChinese {
@@ -249,31 +251,35 @@ struct AsyncSaveStatus {
 
 #[cfg(target_os = "linux")]
 struct RingCapture {
-    limits: Arc<Mutex<(usize,u64)>>,
+    limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
     quality: RecordingQuality,
-    children: Vec<std::process::Child>,
+    started_unix_secs: u64,
+    worker: Option<std::thread::JoinHandle<()>>,
+    directory: Arc<tempfile::TempDir>,
+    children: Arc<Mutex<Vec<std::process::Child>>>,
 }
 
 #[cfg(target_os = "linux")]
 impl RingCapture {
-    fn stop(mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        for child in &mut self.children {
-            stop_child_gracefully(child);
-        }
-        self.children.clear();
+    fn healthy(&self) -> bool {
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        !children.is_empty() && children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None)))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_capture_set(children: &Mutex<Vec<std::process::Child>>) {
+    let mut guard = children.lock().unwrap_or_else(|e| e.into_inner());
+    for mut child in guard.drain(..) { stop_child_gracefully(&mut child); }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for RingCapture {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        for child in &mut self.children {
-            stop_child_gracefully(child);
-        }
-        self.children.clear();
+        finish_capture_set(&self.children);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
     }
 }
 
@@ -448,7 +454,7 @@ where
         !allow_wlroots && is_non_wlroots_wayland && (wf_recorder.is_some() || wl_screenrec.is_some());
 
     let mut missing_pipewire = false;
-    if let (Some(gst_launch), Some(gst_inspect)) = (
+    if let (Some(_), Some(gst_inspect)) = (
         find_bin("gst-launch-1.0"),
         find_bin("gst-inspect-1.0"),
     ) {
@@ -468,9 +474,10 @@ where
                 && has_gst_element(&gst_inspect, mux);
             if all_present {
                 return BackendCaps {
-                    recorder: Some(RecorderBackend::PipeWireGStreamer(gst_launch)),
+                    // A generic pipewiresrc can target a camera. Only display capture is authorized.
+                    recorder: None,
                     ffmpeg,
-                    unavailable_reason: BackendUnavailableReason::Generic,
+                    unavailable_reason: BackendUnavailableReason::PortalSelectionRequired,
                 };
             }
         }
@@ -539,17 +546,18 @@ fn is_supported_clip_extension(path: &Path) -> bool {
     ["mp4", "webm", "mkv"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// The concat demuxer accepts only our ASCII basenames, never a path or directive.
 fn is_ring_segment_extension(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
+    let Some(stem) = name.strip_prefix("ring_").and_then(|n| n.strip_suffix(".ts")) else {
         return false;
     };
-    if name.is_empty() || name.starts_with('.') {
+    let mut parts = stem.split('_');
+    let (Some(session), Some(index), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
-    }
-    let ext = path.extension().and_then(OsStr::to_str).unwrap_or_default();
-    ["ts", "mkv", "mp4", "webm"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
+    };
+    !session.is_empty() && !index.is_empty()
+        && session.bytes().all(|b| b.is_ascii_digit()) && index.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Reject any `..` component or symlink along `path` (or its existing ancestors)
@@ -588,17 +596,34 @@ pub(crate) fn validate_clip_source_no_symlinks(path: &Path) -> Result<PathBuf, &
 }
 
 /// Ensure `dir` exists as a real directory (not a symlink).
-fn ensure_safe_directory(dir: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "recordings path is not a regular directory",
-            ));
-        }
-        return Ok(());
+pub(crate) fn ensure_safe_directory(dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid recordings path"));
     }
-    fs::create_dir_all(dir)
+    let mut path = PathBuf::new();
+    for comp in dir.components() {
+        path.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) { continue; }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => continue,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe recording directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.create(&path)
+            && e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+        let m = fs::symlink_metadata(&path)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe recording directory"));
+        }
+    }
+    Ok(())
 }
 
 /// Load a [`RecordingConfig`] from `path`, clamping values and falling back to
@@ -720,6 +745,7 @@ pub(crate) fn prune_storage_quota(dir: &Path, max_bytes: u64) -> io::Result<usiz
 }
 
 /// Prune oldest rolling ring-buffer segments so at most `max_segments` remain.
+#[cfg(test)]
 pub(crate) fn prune_ring_segments(ring_dir: &Path, max_segments: usize) -> io::Result<usize> {
     if !ring_dir.exists() {
         return Ok(0);
@@ -765,7 +791,7 @@ pub(crate) fn prune_ring_segments(ring_dir: &Path, max_segments: usize) -> io::R
 
 /// Prune oldest rolling ring-buffer segments until total segment bytes in
 /// `ring_dir` are `<= max_bytes`. Ignores symlinks and hidden temp files.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn prune_ring_storage_quota(ring_dir: &Path, max_bytes: u64) -> io::Result<usize> {
     if !ring_dir.exists() {
         return Ok(0);
@@ -853,18 +879,6 @@ fn select_recent_ring_segments(ring_dir: &Path, duration_secs: u32) -> Vec<PathB
     segments.into_iter().skip(skip).map(|(_, _, p)| p).collect()
 }
 
-/// Estimate clip duration in seconds from file size and nominal bitrate when
-/// probing container headers is not desired on the UI thread.
-pub(crate) fn estimate_clip_duration_secs(size_bytes: u64, quality: RecordingQuality) -> u32 {
-    if size_bytes == 0 {
-        return 0;
-    }
-    let bytes_per_sec = (quality.bitrate_kbps() as u64 * 1000 / 8).max(1);
-    let secs = size_bytes.div_ceil(bytes_per_sec);
-    secs.clamp(1, 24 * 3600) as u32
-}
-
-/// Format a clip duration (`MM:SS` or `HH:MM:SS`) for compact Media gallery labels.
 pub(crate) fn format_duration_secs(secs: u32) -> String {
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
@@ -898,19 +912,21 @@ fn trimmed_output_path(source: &Path, range: ClipTrimRange) -> Result<PathBuf, &
         .and_then(OsStr::to_str)
         .filter(|s| !s.is_empty() && !s.starts_with('.'))
         .ok_or("Invalid clip filename")?;
-    let ext = source
-        .extension()
-        .and_then(OsStr::to_str)
-        .unwrap_or("mp4");
-    let candidate = parent.join(format!("{stem}_trim_{}_{}.{ext}", range.start_secs, range.end_secs));
-    if !candidate.exists() {
-        return Ok(candidate);
+    // Exports are always MP4, even when the selected source is Matroska.
+    let ext = "mp4";
+    let prefix = format!("{stem}_trim_{}_{}", range.start_secs, range.end_secs);
+    for i in 0..128 {
+        let path = if i == 0 { parent.join(format!("{prefix}.{ext}")) } else {
+            let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            parent.join(format!("{prefix}_{seq}.{ext}"))
+        };
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Ok(_) => continue,
+            Err(_) => return Err("Unable to inspect clip destination"),
+        }
     }
-    let ts = now_unix_secs();
-    Ok(parent.join(format!(
-        "{stem}_trim_{}_{}_{ts}.{ext}",
-        range.start_secs, range.end_secs
-    )))
+    Err("No unused clip filename available")
 }
 
 /// Return the cached `ffmpeg` binary path on Linux (non-blocking if warm).
@@ -929,19 +945,39 @@ pub(crate) struct RecordingManager {
     state: RecordingState,
     active_output: Option<PathBuf>,
     active_staging: Option<PathBuf>,
+    capture_dir: Option<Arc<tempfile::TempDir>>,
     backend_override: Option<BackendCaps>,
     async_save: Arc<Mutex<AsyncSaveStatus>>,
-    is_global_singleton: bool,
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
     child: Mutex<Option<std::process::Child>>,
 }
 
+#[cfg(target_os = "linux")]
+extern "C" fn shutdown_recording() {
+    // Static singletons do not get Drop on normal exit. If another thread is
+    // still operating under the mutex, PR_SET_PDEATHSIG remains the backstop.
+    let Some(global) = GLOBAL_MANAGER.get() else { return; };
+    let Ok(mut mgr) = global.try_lock() else { return; };
+    mgr.stop_ring_capture();
+    let child = mgr.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut child) = child { stop_child_gracefully(&mut child); }
+    if let (Some(part), Some(out)) = (mgr.active_staging.take(), mgr.active_output.take())
+        && is_valid_non_empty_file(&part) {
+        let _ = fs::hard_link(part, out.with_extension("mkv"));
+    }
+    mgr.capture_dir = None;
+}
+
 impl RecordingManager {
     /// Access the process-wide shared [`RecordingManager`] (poison-safe).
     pub(crate) fn global() -> &'static Mutex<RecordingManager> {
-        GLOBAL_MANAGER.get_or_init(|| Mutex::new(Self::load_or_default()))
+        GLOBAL_MANAGER.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            unsafe { libc::atexit(shutdown_recording); }
+            Mutex::new(Self::load_or_default())
+        })
     }
 
     /// Load persisted config from `$XDG_CONFIG_HOME/aurora/recording.json` (or
@@ -950,35 +986,33 @@ impl RecordingManager {
         warm_backend_probe();
         let config_path = default_config_path();
         let recordings_dir = default_recordings_dir();
-        let config = config_path
+        let mut config = config_path
             .as_deref()
             .map(load_config_from)
             .unwrap_or_default();
+        // Persist preferences, not permission to capture a new login/session silently.
+        if config.mode == RecordingMode::Background { config.mode = RecordingMode::Manual; }
         let state = match cached_backend_caps() {
             Some(caps) if caps.recorder.is_none() => RecordingState::Unavailable {
                 reason: caps.unavailable_reason_text(),
             },
             _ => RecordingState::Idle,
         };
-        let mut mgr = Self {
+        Self {
             config,
             config_path,
             recordings_dir,
             state,
             active_output: None,
             active_staging: None,
+            capture_dir: None,
             backend_override: None,
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
-            is_global_singleton: true,
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
             child: Mutex::new(None),
-        };
-        if mgr.config.mode == RecordingMode::Background {
-            mgr.sync_background_ring();
         }
-        mgr
     }
 
     #[cfg(test)]
@@ -1002,9 +1036,9 @@ impl RecordingManager {
             state,
             active_output: None,
             active_staging: None,
+            capture_dir: None,
             backend_override: Some(backend_override),
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
-            is_global_singleton: false,
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
@@ -1040,14 +1074,14 @@ impl RecordingManager {
     fn stop_ring_capture(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(ring) = self.ring.take() {
-            ring.stop();
+            drop(ring);
         }
     }
 
     /// Start, reconfigure, or stop the background segmented ring-buffer capture
     /// according to `self.config.mode` and `self.config.quality`.
     fn sync_background_ring(&mut self) {
-        if self.config.mode != RecordingMode::Background || self.is_recording() {
+        if self.config.mode != RecordingMode::Background || self.manual_recording() {
             self.stop_ring_capture();
             return;
         }
@@ -1059,7 +1093,7 @@ impl RecordingManager {
             if let Some(ref mut existing) = self.ring {
                 let same_segment_limit = existing.limits.lock().unwrap_or_else(|e| e.into_inner()).0 == max_segments;
                 if same_segment_limit && existing.quality == self.config.quality
-                    && existing.children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None))) {
+                    && existing.healthy() {
                     *existing.limits.lock().unwrap_or_else(|e| e.into_inner()) = (max_segments, max_bytes);
                     return;
                 }
@@ -1073,18 +1107,20 @@ impl RecordingManager {
                 let ring_dir = dir.join(RING_SUBDIR_NAME);
                 ensure_safe_directory(dir).and_then(|_| ensure_safe_directory(&ring_dir))
                     .map_err(|_| "Unable to access the replay buffer directory")?;
-                let count = prune_ring_segments(&ring_dir, max_segments)
-                    .and_then(|a| prune_ring_storage_quota(&ring_dir, max_bytes).map(|b| a.saturating_add(b)))
-                    .map_err(|_| "Unable to clean the replay buffer quota")?;
-                let children = spawn_linux_ring_recorder(recorder, caps.ffmpeg.as_deref(), &ring_dir, self.config.quality, max_segments)?;
+                // Every capture gets an empty private directory: segment wrapping cannot
+                // follow pre-existing names, and exports cannot mix previous sessions.
+                let directory = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(&ring_dir)
+                    .map_err(|_| "Unable to access the replay buffer directory")?);
+                let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder,
+                    caps.ffmpeg.as_deref(), directory.path(), self.config.quality, max_segments)?));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let limits = Arc::new(Mutex::new((max_segments, max_bytes)));
-                let ring = RingCapture { stop_flag: stop_flag.clone(), quality: self.config.quality, limits: limits.clone(), children };
-                // If the pruning worker cannot start, drop the capture rather than run unbounded.
-                spawn_ring_pruner(stop_flag, ring_dir, limits, self.async_save.clone())
-                    .map_err(|_| "Unable to start replay buffer quota cleanup")?;
+                let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(), worker: None, stop_flag: stop_flag.clone(),
+                    quality: self.config.quality, limits: limits.clone(), children: children.clone() };
+                ring.worker = Some(spawn_ring_pruner(stop_flag, directory, limits, children, self.async_save.clone())
+                    .map_err(|_| "Unable to start replay buffer quota cleanup")?);
                 self.ring = Some(ring);
-                Ok::<usize, &'static str>(count)
+                Ok::<usize, &'static str>(0)
             })();
             let mut info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
             match result {
@@ -1096,6 +1132,7 @@ impl RecordingManager {
 
     /// Non-destructive inspection: do not consume the media gallery's save receipt.
     pub(crate) fn display_status(&mut self) -> String {
+        self.sync_async_state();
         let state = self.state();
         let info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
         let mut lines = vec![match state {
@@ -1109,7 +1146,7 @@ impl RecordingManager {
             if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
             #[cfg(target_os = "linux")]
             if let Some(ring) = self.ring.as_mut() {
-                if ring.children.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None))) {
+                if !ring.healthy() {
                     lines.push(i18n::t!("Replay capture stopped unexpectedly").to_string());
                 } else {
                     lines.push(i18n::t!("Replay buffer active").to_string());
@@ -1130,8 +1167,15 @@ impl RecordingManager {
     /// Update and atomically persist the recording configuration (values clamped),
     /// starting or stopping background segmented ring-buffer capture cleanly.
     pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
-        self.sync_async_state();
         let clamped = cfg.clamped();
+        if clamped.mode != RecordingMode::Off { self.sync_async_state(); }
+        if clamped.mode == RecordingMode::Off {
+            self.config.mode = RecordingMode::Off;
+            self.stop_ring_capture();
+            if self.is_recording() {
+                self.stop_and_save().map_err(io::Error::other)?;
+            }
+        }
         if let Some(ref path) = self.config_path {
             save_config_to(path, &clamped)?;
         }
@@ -1144,6 +1188,12 @@ impl RecordingManager {
     /// background save transitions, finished backend probes, and early recorder
     /// process exit without blocking).
     pub(crate) fn state(&self) -> RecordingState {
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &self.ring {
+            return if ring.healthy() {
+                RecordingState::Recording { started_unix_secs: ring.started_unix_secs, app_id: None }
+            } else { RecordingState::Unavailable { reason: capture_exited_reason() } };
+        }
         match &self.state {
             RecordingState::Saving => {
                 let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
@@ -1206,6 +1256,7 @@ impl RecordingManager {
             }
             self.active_output = None;
             self.active_staging = None;
+            self.capture_dir = None;
             self.state = RecordingState::Idle;
             let reason = capture_exited_reason();
             self.async_save.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(reason);
@@ -1218,7 +1269,11 @@ impl RecordingManager {
         }
     }
 
-    /// Returns `true` while a manual capture is actively recording.
+    /// Existing global chrome, overlay and quick-access badges represent either capture mode.
+    fn manual_recording(&self) -> bool {
+        matches!(self.state, RecordingState::Recording { .. }) && self.is_recording()
+    }
+
     pub(crate) fn is_recording(&self) -> bool {
         matches!(self.state(), RecordingState::Recording { .. })
     }
@@ -1280,7 +1335,7 @@ impl RecordingManager {
         now_unix_secs: u64,
     ) -> Result<(), &'static str> {
         self.sync_async_state();
-        if self.is_recording() {
+        if self.manual_recording() {
             return Ok(());
         }
         // Clear any stale capture state if a prior recorder process exited early.
@@ -1292,6 +1347,7 @@ impl RecordingManager {
             }
             self.active_output = None;
             self.active_staging = None;
+            self.capture_dir = None;
             self.state = RecordingState::Idle;
         }
         let caps = self.effective_caps();
@@ -1300,6 +1356,10 @@ impl RecordingManager {
             self.state = RecordingState::Unavailable { reason };
             return Err(reason);
         };
+
+        if self.config.mode == RecordingMode::Off {
+            return Err(i18n::t!("Enable recording in Settings first"));
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -1319,23 +1379,16 @@ impl RecordingManager {
                 .map_err(|_| "Unable to clean the recording quota")?;
 
             let app_tag = app_id.unwrap_or(0);
-            let out_path = unique_clip_path(dir, "aurora_clip", app_tag, now_unix_secs);
-            // When ffmpeg is available, record into a hidden crash-safe `.part.mkv`
-            // staging file and faststart-remux to `.mp4` on stop so the gallery
-            // never sees half-written files or missing `moov` atoms.
-            let (capture_target, staging) = if caps.ffmpeg.is_some() {
-                let part = dir.join(format!(
-                    ".aurora_clip_{app_tag}_{now_unix_secs}_{}.part.mkv",
-                    CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                (part.clone(), Some(part))
-            } else {
-                (out_path.clone(), None)
-            };
-            let child = spawn_linux_recorder(recorder, &capture_target, self.config.quality)?;
+            let work = Arc::new(tempfile::Builder::new().prefix(".capture-").tempdir_in(dir)
+                .map_err(|_| "Cannot create a private recording directory")?);
+            let mut out_path = unique_clip_path(dir, "aurora_clip", app_tag, now_unix_secs);
+            if caps.ffmpeg.is_none() { out_path.set_extension("mkv"); }
+            let staging = work.path().join("capture.mkv");
+            let child = spawn_linux_recorder(recorder, &staging, self.config.quality)?;
             *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             self.active_output = Some(out_path);
-            self.active_staging = staging;
+            self.active_staging = Some(staging);
+            self.capture_dir = Some(work);
             self.state = RecordingState::Recording {
                 started_unix_secs: now_unix_secs,
                 app_id,
@@ -1357,7 +1410,14 @@ impl RecordingManager {
     /// the UI thread (`< 1 ms` lock hold).
     pub(crate) fn stop_and_save(&mut self) -> Result<Option<PathBuf>, &'static str> {
         self.sync_async_state();
-        if !self.is_recording() {
+        #[cfg(target_os = "linux")]
+        if self.ring.is_some() {
+            let mut next = self.config.clone();
+            next.mode = RecordingMode::Off;
+            self.update_config(next).map_err(|_| "Capture stopped but preference could not be saved")?;
+            return Ok(None);
+        }
+        if !self.manual_recording() {
             if matches!(self.state, RecordingState::Recording { .. }) {
                 #[cfg(target_os = "linux")]
                 {
@@ -1374,13 +1434,15 @@ impl RecordingManager {
 
         let output = self.active_output.take();
         let staging = self.active_staging.take();
+        let capture_dir = self.capture_dir.take();
         let recordings_dir = self.recordings_dir.clone();
         let max_bytes = self.config.max_storage_bytes();
         let ffmpeg = self.effective_caps().ffmpeg;
         let async_save = Arc::clone(&self.async_save);
-        let is_global_singleton = self.is_global_singleton;
         #[cfg(target_os = "linux")]
-        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let child_slot = Arc::new(Mutex::new(self.child.lock().unwrap_or_else(|e| e.into_inner()).take()));
+        #[cfg(target_os = "linux")]
+        let worker_child = child_slot.clone();
 
         {
             let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
@@ -1392,9 +1454,10 @@ impl RecordingManager {
         let spawn = std::thread::Builder::new()
             .name("aurora-rec-save".into())
             .spawn(move || {
+                let _staging_lease = capture_dir;
                 #[cfg(target_os = "linux")]
                 let result = finalize_manual_recording_worker(
-                    child,
+                    worker_child.lock().unwrap_or_else(|e| e.into_inner()).take(),
                     staging,
                     output,
                     recordings_dir,
@@ -1407,18 +1470,16 @@ impl RecordingManager {
                     Ok(output)
                 };
                 record_async_save_outcome(&async_save, result);
-                if is_global_singleton {
-                    let mut mgr = RecordingManager::global()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    mgr.sync_async_state();
-                }
             });
 
         if spawn.is_err() {
             let remaining = {
                 let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
                 guard.in_flight = guard.in_flight.saturating_sub(1);
+                #[cfg(target_os = "linux")]
+                if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    stop_child_gracefully(&mut child);
+                }
                 guard.last_error = Some("Failed to spawn recording save worker");
                 guard.in_flight
             };
@@ -1456,22 +1517,22 @@ impl RecordingManager {
             return Err("Unable to access local recordings directory");
         }
 
-        // Prefer the newest rolling ring segments in `.ring/`, falling back to
-        // the active staging/output clip if present.
-        let ring_dir = dir.join(RING_SUBDIR_NAME);
-        prune_ring_segments(&ring_dir, self.config.max_ring_segments())
-            .map_err(|_| "Unable to clean the replay buffer quota")?;
-        let mut sources = select_recent_ring_segments(&ring_dir, clamped_dur);
-        if sources.is_empty()
-            && let Some(active) = self
-                .active_staging
-                .clone()
-                .or_else(|| self.active_output.clone())
-                .filter(|p| {
-                    fs::symlink_metadata(p)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-                })
-        {
+        if self.config.mode == RecordingMode::Off {
+            return Err(i18n::t!("Enable recording in Settings first"));
+        }
+        // Snapshot only closed fragments from the live, opted-in session. A lease
+        // keeps its private directory alive until the export worker has finished.
+        #[cfg(target_os = "linux")]
+        let lease = self.ring.as_ref().map(|r| r.directory.clone());
+        #[cfg(not(target_os = "linux"))]
+        let lease: Option<Arc<tempfile::TempDir>> = None;
+        let manual_lease = self.capture_dir.clone();
+        let mut sources = Vec::new();
+        if let Some(session) = &lease {
+            sources = select_recent_ring_segments(session.path(), clamped_dur.saturating_add(RING_SEGMENT_SECS));
+            sources.pop(); // newest fragment is still being written
+        } else if let Some(active) = self.active_staging.clone().or_else(|| self.active_output.clone())
+            .filter(|p| (p.parent() == Some(dir.as_path()) || p.parent() == manual_lease.as_ref().map(|d| d.path())) && is_valid_non_empty_file(p)) {
             sources.push(active);
         }
         if sources.is_empty() {
@@ -1484,7 +1545,6 @@ impl RecordingManager {
         let dir_owned = dir.clone();
         let max_bytes = self.config.max_storage_bytes();
         let async_save = Arc::clone(&self.async_save);
-        let is_global_singleton = self.is_global_singleton;
 
         if !self.is_recording() {
             self.state = RecordingState::Saving;
@@ -1499,6 +1559,7 @@ impl RecordingManager {
         let spawn = std::thread::Builder::new()
             .name("aurora-rec-replay".into())
             .spawn(move || {
+                let _session_lease = (lease, manual_lease);
                 let res = export_recent_clip_worker(
                     &ffmpeg,
                     &sources,
@@ -1509,12 +1570,6 @@ impl RecordingManager {
                 )
                 .map(Some);
                 record_async_save_outcome(&async_save, res);
-                if is_global_singleton {
-                    let mut mgr = RecordingManager::global()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    mgr.sync_async_state();
-                }
             });
 
         if spawn.is_err() {
@@ -1543,40 +1598,24 @@ impl RecordingManager {
         if !range.is_valid() {
             return Err("Trim start must be earlier than trim end");
         }
+        let root = default_recordings_dir().ok_or("Local recording directory is unavailable")?;
+        if source.parent() != Some(root.as_path()) { return Err(i18n::t!("Only Aurora recordings can be trimmed")); }
         let validated = validate_clip_source_no_symlinks(source)?;
-        let caps = resolve_backend_caps();
-        let Some(ffmpeg) = caps.ffmpeg else {
-            return Err(i18n::t!("Clip export requires ffmpeg"));
-        };
+        ensure_safe_directory(&root).map_err(|_| "Unsafe recordings directory")?;
+        let Some(ffmpeg) = resolve_backend_caps().ffmpeg else { return Err(i18n::t!("Clip export requires ffmpeg")); };
         let out_path = trimmed_output_path(&validated, range)?;
-
-        let status = std::process::Command::new(&ffmpeg)
-            .args([
-                "-y",
-                "-ss",
-                &range.start_secs.to_string(),
-                "-to",
-                &range.end_secs.to_string(),
-                "-i",
-            ])
+        let work = tempfile::tempdir_in(&root).map_err(|_| "Cannot create a private export directory")?;
+        let tmp = work.path().join("trim.mp4");
+        let ok = media_command(&ffmpeg)
+            .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file",
+                   "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-ss", &range.start_secs.to_string(), "-i"])
             .arg(&validated)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&out_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|_| unavailable_reason())?;
-
-        if !status.success() {
-            let _ = fs::remove_file(&out_path);
-            return Err("Failed to trim clip locally");
-        }
-        let meta = fs::symlink_metadata(&out_path).map_err(|_| "Trimmed clip missing")?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-            let _ = fs::remove_file(&out_path);
-            return Err("Trimmed clip output invalid");
-        }
+            .args(["-t", &(range.end_secs - range.start_secs).to_string(), "-c", "copy", "-movflags", "+faststart"])
+            .arg(&tmp).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if !ok || !is_valid_non_empty_file(&tmp) { return Err("Failed to trim clip locally"); }
+        // Unlike rename, hard_link never replaces an existing original, symlink or earlier trim.
+        fs::hard_link(&tmp, &out_path).map_err(|_| "Could not publish clip without overwriting media")?;
         Ok(out_path)
     }
 }
@@ -1647,12 +1686,11 @@ fn finalize_manual_recording_worker(
                 let _ = fs::remove_file(&part_path);
                 None
             } else {
-                let tmp_mp4 = out_path.with_extension(format!(
-                    "tmp.{}.mp4",
-                    CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                let remux_ok = std::process::Command::new(&ffmpeg_bin)
-                    .args(["-y", "-i"])
+                let work = tempfile::tempdir_in(out_path.parent().ok_or("Invalid recording path")?)
+                    .map_err(|_| "Cannot create a private export directory")?;
+                let tmp_mp4 = work.path().join("remux.mp4");
+                let remux_ok = media_command(&ffmpeg_bin)
+                    .args(["-nostdin", "-n", "-protocol_whitelist", "file", "-f", "matroska", "-i"])
                     .arg(&part_path)
                     .args(["-c", "copy", "-movflags", "+faststart"])
                     .arg(&tmp_mp4)
@@ -1663,7 +1701,7 @@ fn finalize_manual_recording_worker(
                     .is_ok_and(|s| s.success())
                     && is_valid_non_empty_file(&tmp_mp4);
 
-                if remux_ok && fs::rename(&tmp_mp4, &out_path).is_ok() {
+                if remux_ok && fs::hard_link(&tmp_mp4, &out_path).is_ok() {
                     let _ = fs::remove_file(&part_path);
                     Some(out_path)
                 } else {
@@ -1671,7 +1709,7 @@ fn finalize_manual_recording_worker(
                     // Fall back to preserving the valid Matroska capture rather than
                     // silently discarding the user's recording.
                     let mkv_fallback = out_path.with_extension("mkv");
-                    if fs::rename(&part_path, &mkv_fallback).is_ok()
+                    if fs::hard_link(&part_path, &mkv_fallback).is_ok()
                         && is_valid_non_empty_file(&mkv_fallback)
                     {
                         Some(mkv_fallback)
@@ -1681,6 +1719,10 @@ fn finalize_manual_recording_worker(
                     }
                 }
             }
+        }
+        (Some(part), Some(out), None) if is_valid_non_empty_file(&part) => {
+            fs::hard_link(&part, &out).map_err(|_| "Could not publish recording without overwriting media")?;
+            Some(out)
         }
         (None, Some(out_path), _) => is_valid_non_empty_file(&out_path).then_some(out_path),
         (Some(part_path), _, _) => {
@@ -1710,12 +1752,14 @@ fn export_recent_clip_worker(
     out_path: &Path,
     max_bytes: u64,
 ) -> Result<PathBuf, &'static str> {
-    let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = recordings_dir.join(format!(".aurora_replay_tmp_{seq}.mp4"));
+    if out_path.parent() != Some(recordings_dir) || sources.is_empty() { return Err("Invalid replay destination"); }
+    let work = tempfile::tempdir_in(recordings_dir).map_err(|_| "Cannot create a private export directory")?;
+    let tmp_out = work.path().join("replay.mp4");
 
     let ok = if sources.len() == 1 {
-        std::process::Command::new(ffmpeg)
-            .args(["-y", "-sseof", &format!("-{duration_secs}"), "-i"])
+        media_command(ffmpeg)
+            .args(["-nostdin", "-n", "-protocol_whitelist", "file", "-format_whitelist",
+                   "mpegts,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-sseof", &format!("-{duration_secs}"), "-i"])
             .arg(&sources[0])
             .args(["-c", "copy", "-movflags", "+faststart"])
             .arg(&tmp_out)
@@ -1726,19 +1770,26 @@ fn export_recent_clip_worker(
             .is_ok_and(|s| s.success())
             && is_valid_non_empty_file(&tmp_out)
     } else {
-        let ring_dir = recordings_dir.join(RING_SUBDIR_NAME);
-        let concat_list = ring_dir.join(format!(".concat_{}_{seq}.txt", std::process::id()));
-        let merged_tmp = recordings_dir.join(format!(".aurora_replay_merged_{seq}.mp4"));
-        let mut list_body = String::new();
+        let ring_root = recordings_dir.join(RING_SUBDIR_NAME);
+        let ring_dir = sources.first().and_then(|p| p.parent()).ok_or("Invalid replay segments")?;
+        if ring_dir.parent() != Some(ring_root.as_path()) { return Err("Invalid replay directory"); }
+        let mut concat_list = tempfile::NamedTempFile::new_in(work.path()).map_err(|_| "Failed to prepare replay")?;
+        let merged_tmp = work.path().join("merged.mp4");
         for seg in sources {
-            let escaped = seg.to_string_lossy().replace('\'', "'\\''");
-            list_body.push_str(&format!("file '{escaped}'\n"));
+            use std::io::Write;
+            if seg.parent() != Some(ring_dir) || !is_ring_segment_extension(seg) || !is_valid_non_empty_file(seg) {
+                return Err("Invalid replay segment");
+            }
+            let name = seg.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
+            // The muxer may wrap filenames while ffmpeg runs. Snapshot closed fragments.
+            fs::copy(seg, work.path().join(name)).map_err(|_| "Replay segment expired during export")?;
+            writeln!(concat_list, "file '{}'", name).map_err(|_| "Failed to prepare replay")?;
         }
-        let wrote = fs::write(&concat_list, list_body).is_ok();
+        let wrote = std::io::Write::flush(&mut concat_list).is_ok();
         let merged_ok = wrote
-            && std::process::Command::new(ffmpeg)
-                .args(["-y", "-f", "concat", "-safe", "0", "-i"])
-                .arg(&concat_list)
+            && media_command(ffmpeg)
+                .args(["-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i"])
+                .arg(concat_list.path())
                 .args(["-c", "copy", "-movflags", "+faststart"])
                 .arg(&merged_tmp)
                 .stdin(std::process::Stdio::null())
@@ -1747,11 +1798,12 @@ fn export_recent_clip_worker(
                 .status()
                 .is_ok_and(|s| s.success())
             && is_valid_non_empty_file(&merged_tmp);
-        let _ = fs::remove_file(&concat_list);
+        drop(concat_list);
 
         if merged_ok {
-            let trimmed_ok = std::process::Command::new(ffmpeg)
-                .args(["-y", "-sseof", &format!("-{duration_secs}"), "-i"])
+            let trimmed_ok = media_command(ffmpeg)
+                .args(["-nostdin", "-n", "-protocol_whitelist", "file", "-format_whitelist",
+                   "mpegts,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-sseof", &format!("-{duration_secs}"), "-i"])
                 .arg(&merged_tmp)
                 .args(["-c", "copy", "-movflags", "+faststart"])
                 .arg(&tmp_out)
@@ -1769,9 +1821,7 @@ fn export_recent_clip_worker(
         }
     };
 
-    if !ok || fs::rename(&tmp_out, out_path).is_err() || !is_valid_non_empty_file(out_path) {
-        let _ = fs::remove_file(&tmp_out);
-        let _ = fs::remove_file(out_path);
+    if !ok || fs::hard_link(&tmp_out, out_path).is_err() || !is_valid_non_empty_file(out_path) {
         return Err("Failed to export recent clip");
     }
     prune_storage_quota(recordings_dir, max_bytes).map_err(|_| "Clip exported; storage quota cleanup failed")?;
@@ -1781,30 +1831,77 @@ fn export_recent_clip_worker(
 
 #[cfg(target_os = "linux")]
 fn spawn_ring_pruner(
-
     stop_flag: Arc<AtomicBool>,
-    ring_dir: PathBuf,
-    limits: Arc<Mutex<(usize,u64)>>,
+    directory: Arc<tempfile::TempDir>,
+    limits: Arc<Mutex<(usize, u64)>>,
+    children: Arc<Mutex<Vec<std::process::Child>>>,
     report: Arc<Mutex<AsyncSaveStatus>>,
-) -> io::Result<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("aurora-rec-ring-prune".into()).spawn(move || {
-        let every = ((RING_SEGMENT_SECS as u64 * 1000) / 2 / 200).max(1);
-        let mut tick = 0u64;
+        let root = directory.path();
         while !stop_flag.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(400));
             if stop_flag.load(Ordering::Acquire) { break; }
-            tick += 1;
-            if tick % every != 0 { continue; }
-            let (max_segments,max_bytes) = *limits.lock().unwrap_or_else(|e| e.into_inner());
-            let result = prune_ring_segments(&ring_dir, max_segments)
-                .and_then(|n| prune_ring_storage_quota(&ring_dir, max_bytes).map(|m| n.saturating_add(m)));
-            let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
-            match result {
-                Ok(count) => { r.ring_pruned = r.ring_pruned.saturating_add(count); r.ring_issue = None; }
-                Err(_) => { r.ring_issue = Some("Unable to clean the replay buffer quota"); }
+            let (count_limit, budget) = *limits.lock().unwrap_or_else(|e| e.into_inner());
+            let window = Duration::from_secs((count_limit as u64).saturating_mul(RING_SEGMENT_SECS as u64));
+            let usage = (|| -> io::Result<usize> {
+                let mut segments = Vec::new();
+                for entry in fs::read_dir(root)? {
+                    let p = entry?.path();
+                    if !is_ring_segment_extension(&p) { continue; }
+                    let m = fs::symlink_metadata(&p)?;
+                    if !m.is_file() || m.file_type().is_symlink() { return Err(io::Error::other("invalid segment")); }
+                    segments.push((m.modified()?, p, m.len()));
+                }
+                segments.sort();
+                let mut used = segments.iter().fold(0u64, |n, s| n.saturating_add(s.2));
+                let mut removed = 0;
+                // Never unlink a growing file: its blocks would continue consuming disk invisibly.
+                let n = segments.len().saturating_sub(1);
+                for (modified, p, len) in segments.into_iter().take(n) {
+                    if used <= budget && modified.elapsed().unwrap_or_default() <= window { break; }
+                    fs::remove_file(p)?;
+                    used = used.saturating_sub(len);
+                    removed += 1;
+                }
+                if used > budget { return Err(io::Error::other("active segment exceeds quota")); }
+                Ok(removed)
+            })();
+            let stopped = {
+                let mut group = children.lock().unwrap_or_else(|e| e.into_inner());
+                group.is_empty() || group.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None)))
+            };
+            if usage.is_err() || stopped {
+                finish_capture_set(&children);
+                let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
+                r.ring_issue = Some(if stopped { capture_exited_reason() } else { "Replay stopped: storage quota or filesystem error" });
+                break;
             }
+            let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
+            r.ring_pruned = r.ring_pruned.saturating_add(usage.unwrap_or(0));
         }
-    }).map(|_| ())
+    })
+}
+
+/// A capture, transcode or player worker must not survive the app that owns it.
+pub(crate) fn media_command(bin: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        // Only async-signal-safe syscalls run between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent { return Err(io::Error::from_raw_os_error(libc::ESRCH)); }
+                Ok(())
+            });
+        }
+    }
+    cmd
 }
 
 #[cfg(target_os = "linux")]
@@ -1815,135 +1912,38 @@ fn spawn_linux_ring_recorder(
     quality: RecordingQuality,
     max_segments: usize,
 ) -> Result<Vec<std::process::Child>, &'static str> {
-    let session_ts = now_unix_secs();
-    let seg_pattern = ring_dir.join(format!("ring_{session_ts}_%06d.ts"));
-
-    match recorder {
-        RecorderBackend::WfRecorder(wf_bin) => {
-            if let Some(ffmpeg_bin) = ffmpeg {
-                // Pipe MPEG-TS stream from wf-recorder into ffmpeg's segment muxer
-                // so every 15s chunk is an independent seekable `.ts` segment.
-                let mut wf_child = std::process::Command::new(wf_bin)
-                    .args([
-                        "-c",
-                        "libx264",
-                        "-p",
-                        &format!("crf={}", quality.crf()),
-                        "-m",
-                        "mpegts",
-                        "-f",
-                        "/dev/stdout",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|_| unavailable_reason())?;
-
-                let Some(wf_stdout) = wf_child.stdout.take() else {
-                    stop_child_gracefully(&mut wf_child);
-                    return Err(unavailable_reason());
-                };
-
-                let seg_time = RING_SEGMENT_SECS.to_string();
-                let ff_child = std::process::Command::new(ffmpeg_bin)
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "mpegts",
-                        "-i",
-                        "pipe:0",
-                        "-c",
-                        "copy",
-                        "-f",
-                        "segment",
-                        "-segment_time",
-                        &seg_time,
-                        "-segment_format",
-                        "mpegts",
-                        "-reset_timestamps",
-                        "1",
-                    ])
-                    .arg(&seg_pattern)
-                    .stdin(std::process::Stdio::from(wf_stdout))
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-
-                match ff_child {
-                    Ok(ff) => Ok(vec![wf_child, ff]),
-                    Err(_) => {
-                        stop_child_gracefully(&mut wf_child);
-                        Err(unavailable_reason())
-                    }
-                }
-            } else {
-                // Fallback without ffmpeg: write a single resilient Matroska ring file.
-                let mkv_path = ring_dir.join(format!("ring_{session_ts}.mkv"));
-                let child = std::process::Command::new(wf_bin)
-                    .arg("-f")
-                    .arg(&mkv_path)
-                    .args([
-                        "-m",
-                        "matroska",
-                        "-c",
-                        "libx264",
-                        "-p",
-                        &format!("crf={}", quality.crf()),
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|_| unavailable_reason())?;
-                Ok(vec![child])
-            }
+    let seg_pattern = ring_dir.join(format!("ring_{}_%06d.ts", now_unix_secs()));
+    let mut source = match recorder {
+        RecorderBackend::WfRecorder(bin) => {
+            let mut c = media_command(bin);
+            c.args(["-c", "libx264", "-p", &format!("crf={}", quality.crf()),
+                    "-m", "mpegts", "-f", "/dev/stdout"]);
+            c
         }
-        RecorderBackend::WlScreenrec(wls_bin) => {
-            // Write a resilient Matroska ring file via wl-screenrec (libavformat
-            // infers the container from `.mkv`; never pass wf-recorder flags).
-            let mkv_path = ring_dir.join(format!("ring_{session_ts}.mkv"));
-            let child = std::process::Command::new(wls_bin)
-                .arg("-f")
-                .arg(&mkv_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|_| unavailable_reason())?;
-            Ok(vec![child])
+        RecorderBackend::WlScreenrec(bin) => {
+            let mut c = media_command(bin);
+            c.args(["--codec", "avc", "--ffmpeg-muxer", "mpegts", "-f", "/dev/stdout"]);
+            c
         }
-        RecorderBackend::PipeWireGStreamer(gst_bin) => {
-            let max_dur_ns = (RING_SEGMENT_SECS as u64).saturating_mul(1_000_000_000);
-            let child = std::process::Command::new(gst_bin)
-                .args([
-                    "-e",
-                    "pipewiresrc",
-                    "!",
-                    "videoconvert",
-                    "!",
-                    "x264enc",
-                    &format!("bitrate={}", quality.bitrate_kbps()),
-                    "tune=zerolatency",
-                    "key-int-max=60",
-                    "!",
-                    "mpegtsmux",
-                    "!",
-                    "multifilesink",
-                    &format!("location={}", seg_pattern.display()),
-                    "next-file=max-duration",
-                    &format!("max-file-duration={max_dur_ns}"),
-                    &format!("max-files={}", max_segments.max(1)),
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|_| unavailable_reason())?;
-            Ok(vec![child])
-        }
+    };
+    let muxer = ffmpeg.ok_or(i18n::t!("Replay buffer requires ffmpeg for bounded segments"))?;
+    let mut capture = source.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
+        .map_err(|_| unavailable_reason())?;
+    let Some(output) = capture.stdout.take() else {
+        stop_child_gracefully(&mut capture);
+        return Err(unavailable_reason());
+    };
+    let mut mux = media_command(muxer);
+    mux.args(["-nostdin", "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0",
+              "-c", "copy", "-f", "segment", "-segment_time", &RING_SEGMENT_SECS.to_string(),
+              "-segment_wrap", &max_segments.max(1).to_string(), "-segment_format", "mpegts",
+              "-reset_timestamps", "1"]).arg(seg_pattern)
+        .stdin(std::process::Stdio::from(output)).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match mux.spawn() {
+        Ok(child) => Ok(vec![capture, child]),
+        Err(_) => { stop_child_gracefully(&mut capture); Err(unavailable_reason()) }
     }
 }
 
@@ -1959,7 +1959,7 @@ fn spawn_linux_recorder(
         .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
     let mut cmd = match recorder {
         RecorderBackend::WfRecorder(bin) => {
-            let mut c = std::process::Command::new(bin);
+            let mut c = media_command(bin);
             c.arg("-f")
                 .arg(output)
                 .args(["-c", "libx264", "-p", &format!("crf={}", quality.crf())]);
@@ -1969,40 +1969,20 @@ fn spawn_linux_recorder(
             c
         }
         RecorderBackend::WlScreenrec(bin) => {
-            let mut c = std::process::Command::new(bin);
+            let mut c = media_command(bin);
             c.arg("-f").arg(output);
-            c
-        }
-        RecorderBackend::PipeWireGStreamer(bin) => {
-            let mux = if is_mkv { "matroskamux" } else { "mp4mux" };
-            let mut c = std::process::Command::new(bin);
-            c.args([
-                "-e",
-                "pipewiresrc",
-                "!",
-                "videoconvert",
-                "!",
-                "x264enc",
-                &format!("bitrate={}", quality.bitrate_kbps()),
-                "tune=zerolatency",
-                "!",
-                mux,
-                "!",
-                "filesink",
-                &format!("location={}", output.display()),
-            ]);
             c
         }
     };
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null()).spawn()
         .map_err(|_| unavailable_reason())
 }
 
 #[cfg(target_os = "linux")]
 fn stop_child_gracefully(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
     let pid = child.id() as libc::pid_t;
     if pid > 0 {
         // Send SIGINT so wf-recorder / gst-launch-1.0 -e finalizes the MP4 moov atom.
@@ -2036,6 +2016,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn disabled_capture_never_starts_a_process_and_ring_names_cannot_add_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = RecordingManager::new_for_test(dir.path().join("cfg.json"), dir.path().join("recordings"),
+            BackendCaps { recorder: Some(RecorderBackend::WfRecorder("not-a-real-tool".into())),
+                ffmpeg: None, unavailable_reason: BackendUnavailableReason::Generic });
+        assert_eq!(mgr.start_manual(Some(3), 1), Err(i18n::t!("Enable recording in Settings first")));
+        assert!(!mgr.is_recording());
+        assert!(!dir.path().join("recordings").exists());
+        assert!(is_ring_segment_extension(Path::new("ring_123_000017.ts")));
+        for bad in ["clip.ts", "ring_123_.ts", "ring_1_2_3.ts", "ring_1_2.mkv", "ring_1_2'file.ts"] {
+            assert!(!is_ring_segment_extension(Path::new(bad)));
+        }
+    }
 
     #[test]
     fn config_clamps_buffer_minutes_and_storage_quota() {
@@ -2326,6 +2321,10 @@ mod tests {
         assert_eq!(mgr.state(), RecordingState::Idle);
 
         let t0 = std::time::Instant::now();
+        mgr.config.mode = RecordingMode::Manual;
+        let fake = mgr.recordings_dir.as_ref().unwrap().join(".test.part.mkv");
+        fs::write(&fake, b"synthetic").unwrap();
+        mgr.active_staging = Some(fake);
         let queued_path = mgr.save_recent_clip(30, Some(70300)).unwrap();
         assert!(
             t0.elapsed() < Duration::from_millis(200),
@@ -2358,7 +2357,6 @@ mod tests {
                 unavailable_reason: BackendUnavailableReason::Generic,
             },
         );
-        assert!(!mgr.is_global_singleton);
         mgr.config.mode = RecordingMode::Background;
         mgr.state = RecordingState::Saving;
         {
@@ -2476,7 +2474,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_backends_selects_pipewire_gstreamer_when_all_elements_present() {
+    fn pipewire_elements_without_a_selected_screen_do_not_enable_capture() {
         let caps_with_ffmpeg = detect_backends_with(
             |bin| match bin {
                 "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
@@ -2494,11 +2492,10 @@ mod tests {
             false,
             true,
         );
+        assert_eq!(caps_with_ffmpeg.unavailable_reason, BackendUnavailableReason::PortalSelectionRequired);
         assert_eq!(
             caps_with_ffmpeg.recorder,
-            Some(RecorderBackend::PipeWireGStreamer(PathBuf::from(
-                "/usr/bin/gst-launch-1.0"
-            )))
+            None
         );
 
         let caps_without_ffmpeg = detect_backends_with(
@@ -2519,9 +2516,7 @@ mod tests {
         );
         assert_eq!(
             caps_without_ffmpeg.recorder,
-            Some(RecorderBackend::PipeWireGStreamer(PathBuf::from(
-                "/usr/bin/gst-launch-1.0"
-            )))
+            None
         );
     }
 

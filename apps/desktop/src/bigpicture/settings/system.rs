@@ -971,7 +971,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         choice(
             "rec-mode",
             t!("Recording mode"),
-            t!("Store clips strictly inside Aurora local storage (never touches Steam VDFs)."),
+            t!("Off stops capture. Background records this screen until stopped or Aurora exits. Clips stay on this device."),
             recording_mode_label(cfg.mode).to_string(),
             mode_idx == 0,
             mode_idx + 1 >= RECORDING_MODES.len(),
@@ -984,7 +984,10 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                      ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
                      ChoiceChange::Pick(i) => RECORDING_MODES[i],
                  };
-                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
+                match mgr.update_config(next_cfg) {
+                    Ok(()) => f.actions.push(Action::Toast(mgr.display_status())),
+                    Err(e) => f.actions.push(Action::Toast(e.to_string())),
+                }
             }),
         ),
         slider_choice(

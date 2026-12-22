@@ -192,3 +192,9 @@ pub(super) async fn finish(case: &str, approved: bool) -> crate::Result<Value> {
     report["connections"] = json!(connections);
     Ok(report)
 }
+
+// The WebKit verifier consumes finish() directly; keep the portable wire receipt distinct.
+pub(super) async fn wire_only_receipt(approved: bool) -> crate::Result<Value> {
+    let case = if approved { "wire_only_approved" } else { "wire_only_rejected" };
+    Ok(json!({"case": case, "wire": finish(case, approved).await?}))
+}

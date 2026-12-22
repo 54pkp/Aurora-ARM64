@@ -707,6 +707,7 @@ enum CallError {
 type CallFuture<'a> = Pin<Box<dyn Future<Output = (u64, Result<Value, CallError>)> + Send + 'a>>;
 
 pub(super) struct Client {
+    pub view_read_only: Arc<AtomicBool>,
     pub events: mpsc::Sender<Notice>,
     pub ctx: egui::Context,
     pub frames: std::sync::Arc<std::sync::Mutex<Option<egui::ColorImage>>>,
@@ -988,7 +989,11 @@ impl Queue {
             None => now + REVIEW,
             Some((_, prior)) => (now + REVIEW).max(prior.until + REVIEW_STEP).min(now + REVIEW_MAX),
         };
-        let pretty = if may_stop_ssh(&req.method) {
+        // Compute the URL display copy from complete arguments, never from a truncated preview.
+        // The request below retains its exact arguments for approval matching and dispatch.
+        let pretty = if req.method == "open_external_url" {
+            redaction::external_url_args_display(&req.args)
+        } else if may_stop_ssh(&req.method) {
             format!("{}\n{pretty}", t!("Stopping SSH may disconnect active sessions."))
         } else {
             pretty
@@ -1371,7 +1376,7 @@ fn run_shortcut_op<'a>(ctx: shortcuts::Context, id: u64, op: shortcuts::Operatio
 /// P01a.08: Format a Decky plugin RPC log or diagnostic dump with strict
 /// redaction of proxy URLs, subscription URLs, Bearer/secret tokens, WebDAV
 /// credentials, and Authorization headers.
-#[allow(dead_code)] // Used by diagnostic dumps and unit tests.
+#[allow(dead_code)] // Also available to explicit diagnostic dump callers.
 pub(in super::super) fn format_rpc_log(plugin: &str, method: &str, args: &[Value], detail: Option<&str>) -> String {
     redaction::format_rpc_diagnostic(plugin, method, args, detail)
 }
@@ -2055,9 +2060,10 @@ async fn run_inner(
     );
     // The page's services become read-only when a declared read-only bridge
     // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
-    // normal plugins read-only. The native header's "Read only" label is still
-    // reserved for NPU only.
+    // normal plugins read-only. Publish exactly this resolved state to the native badge.
     let read_only = npu_locked || matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
+    // Independent of the action/event queues. Rendering this badge cannot alter a dispatch.
+    client.view_read_only.store(read_only, Ordering::Relaxed);
     info["readOnly"] = Value::Bool(read_only);
     let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
     let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
@@ -3566,6 +3572,10 @@ async fn serve<'a>(
                                 },
                             };
                             if let Some(review) = requests.ask_checked(req, pretty, Instant::now(), false, None) {
+                                if method == "open_external_url" {
+                                    // The log and sheet use the same scrubbed, bounded display string.
+                                    tracing::debug!(method = "open_external_url", args = %review.args, "Decky request awaiting approval");
+                                }
                                 if !mounted && !entry_waited {
                                     start = Instant::now() + ENTRY_MAX;
                                     entry_waited = true;
@@ -4270,6 +4280,27 @@ mod tests {
         last.send(22).unwrap();
         let (id, value) = completed(&mut calls).await;
         assert_eq!((id, value.unwrap()), (2, 22));
+    }
+
+    #[test]
+    fn external_url_review_and_audit_mask_but_approved_request_is_exact() {
+        let url = "http://127.0.0.1:9090/ui/yacd/?hostname=127.0.0.1&port=9090&secret=synthetic-wave10";
+        let expected = "http://127.0.0.1:9090/ui/yacd/?hostname=127.0.0.1&port=9090&secret=[REDACTED]";
+        let args = vec![json!({"url": url})];
+        let req = Request { id: 9, method: "open_external_url".into(), args: args.clone(),
+            target: RequestTarget::HostService { service_method: "open_external_url".into(), service_args: args[0].clone() } };
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        let review = queue.ask(req, now).expect("review available");
+        let audit = format_rpc_log("Fixture", "open_external_url", &args, None);
+        for text in [&review.args, &audit] {
+            assert!(text.contains(expected));
+            assert!(!text.contains("synthetic-wave10"));
+        }
+        let (req, approval) = queue.decide(9, true, now).expect("user decision");
+        assert!(approval.is_some());
+        assert_eq!(req.args, args);
+        assert!(matches!(req.target, RequestTarget::HostService { service_args, .. } if service_args == args[0]));
     }
 
     #[test]
@@ -5333,6 +5364,7 @@ mod tests {
 
         let (events_tx, _events_rx) = mpsc::channel(8);
         let client = Client {
+            view_read_only: Arc::default(),
             events: events_tx,
             ctx,
             frames: Arc::new(Mutex::new(None)),

@@ -146,11 +146,18 @@ def cargo_source(n):
 # source gate, not a proof about dynamically assembled paths or arbitrary IO.
 pathpat = r"/run/vela-npu/power(?:/|(?=[\"']))"
 sink = r"(?:\b(?:fs::write|File::create(?:_new)?|write_file|write_bytes|write_text|writeFile(?:Sync)?|createWriteStream|Set-Content|Out-File)\s*[\s(]|\b(?:tee|dd)\s+|>{1,2}\s*)"
+# Imported path constants are still sensitive when there is no literal in that file.
+# The reviewed D-Bus facade does not write filesystem paths. Until an actual
+# typed device-write ABI exists, no source file, helper name or comment is exempt.
+power_ref = re.compile(pathpat + r"|\b(?:FORBIDDEN_NPU_PREFIX|ODIN3_NPU_RUNTIME_DIR)\b", re.I)
 def forbidden(source):
-    aliases = {m.group(1) for m in re.finditer(r'(?:\b(?:let\s+(?:mut\s+)?|const\s+|static\s+))?(\b[A-Za-z_]\w*)(?:\s*:\s*[^=;\n]+)?\s*=\s*[^;\n]{0,60}?' + pathpat, source)}
-    path_or_var = r"(?:" + pathpat + (r"|\b(?:"+"|".join(map(re.escape, aliases))+r")\b" if aliases else "") + ")"
+    aliases = {m.group(1) for m in re.finditer(r'(?:\b(?:let\s+(?:mut\s+)?|const\s+|static\s+))?(\b[A-Za-z_]\w*)(?:\s*:\s*[^=;\n]+)?\s*=\s*[^;\n]{0,60}?' + "(?:" + power_ref.pattern + ")", source, re.I)}
+    path_or_var = r"(?:" + power_ref.pattern + (r"|\b(?:"+"|".join(map(re.escape, aliases))+r")\b" if aliases else "") + ")"
     pat = re.compile(sink + r"[^;\n]{0,300}?" + path_or_var + "|" + path_or_var + r"[^\n;]{0,160}?\.(?:write_text|write_bytes)\s*\(|\bopen\s*\(\s*[^;\n]{0,160}?" + path_or_var + r"[^;\n]{0,160}?,\s*['\"][wax+]|\.write\s*\(\s*true\s*\)[^;]{0,200}?\.open\s*\(\s*[^;]{0,100}?" + path_or_var, re.I)
-    return pat.finditer(source)
+    direct_fd = re.compile(r"\b(?:os\.)?open(?:at)?\s*\([^;\n]{0,200}?" + path_or_var
+                           + r"[^;\n]{0,140}?\bO_(?:WRONLY|RDWR|TRUNC|CREAT|APPEND)\b", re.I)
+    yield from pat.finditer(source)
+    yield from direct_fd.finditer(source)
 for n in sorted(files):
     p = root/n
     if not p.is_file() or p.is_symlink() or root not in p.resolve().parents:
@@ -172,7 +179,7 @@ for n in sorted(files):
         for pattern, why in ((r"#!\s*\[\s*allow\s*\([^)]*\bdead_code\b[^)]*\)\s*\]", "blanket allow(dead_code)"), (r"\bbi\s*\(", "residual bi(")):
             for m in re.finditer(pattern, mask):
                 issues.append("%s:%d: %s" % (n, s.count("\n",0,m.start())+1,why))
-    if prod and "/run/vela-npu/power" in s:
+    if prod and power_ref.search(s):
         if p.suffix == ".rs":
             s = rust_prod(s, mask if mask is not None else lex.sub(blank,s))
             # Remove full-line comments; keep actual source strings for path matching.

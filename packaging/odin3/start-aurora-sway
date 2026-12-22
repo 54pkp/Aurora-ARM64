@@ -1,45 +1,18 @@
 #!/bin/sh
-# Separate from the system's Sway, user config and existing graphical login.
+# Dedicated Sway only; never replace a running session or change display-manager defaults.
 set -eu
-# Do not let a misconfigured desktop fallback re-enter this launcher.
 if [ "${AURORA_DESKTOP_FALLBACK_ACTIVE:-0}" = 1 ]; then
   printf '%s\n' 'start-aurora-sway: refusing recursive desktop fallback' >&2
   exit 1
 fi
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
+case "${1:-}" in
+  --drm) exec "$base/launch-aurora" --manage-session sway "$@" ;;
+  --managed-drm) shift; set -- --drm "$@" ;;
+esac
 . "$base/libexec/odin3-shell-graphics"
-
-# Isolated --virtual probes never modify boot-guard state or launch a desktop fallback.
-if [ "${1:-}" = "--virtual" ]; then
-  exec "$base/aurora" --odin-sway "$@"
-fi
-
-status=0
-"$base/aurora" --odin-sway "$@" || status=$?
-if [ "$status" -eq 0 ]; then
-  exit 0
-fi
-
-# Exit 75 is the Rust supervisor's current three-failed-sequences decision.
-# A stale JSON flag or an unrelated error must never launch a second desktop.
-if [ "${1:-}" = "--drm" ] && [ "$status" -eq 75 ]; then
-  guard_state=${AURORA_SWAY_BOOT_GUARD_STATE:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/aurora-odin/sway-boot-guard.json}
-  fallback=${AURORA_DESKTOP_FALLBACK:-}
-  if [ -z "$fallback" ]; then
-    for candidate in /usr/bin/startplasma-wayland /usr/bin/plasma-wayland; do
-      if [ -x "$candidate" ]; then
-        fallback=$candidate
-        break
-      fi
-    done
-  fi
-  if [ -n "$fallback" ] && [ -x "$fallback" ]; then
-    printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state); falling back to desktop session $fallback" >&2
-    export AURORA_DESKTOP_FALLBACK_ACTIVE=1
-    exec "$fallback"
-  fi
-  printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state) but no desktop fallback session found; clear $guard_state or retry with --drm --stock" >&2
-fi
-
-exit "$status"
+# Virtual probes never enter the physical session owner or touch its state.
+# Only the Rust supervisor returns 75 after three failed sequences; the
+# session owner consumes that decision after the compositor has stopped.
+exec "$base/aurora" --odin-sway "$@"

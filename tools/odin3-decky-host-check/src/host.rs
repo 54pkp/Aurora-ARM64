@@ -266,6 +266,7 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
         events: post,
         ctx: egui::Context::default(),
         frames: frames.clone(),
+        view_read_only: Arc::default(),
     };
     // fixture=false is intentional. Only the in-memory connector exists in
     // this binary, so the complete production authorization path executes.

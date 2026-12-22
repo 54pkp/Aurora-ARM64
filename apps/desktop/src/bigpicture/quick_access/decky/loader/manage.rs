@@ -421,33 +421,9 @@ pub(in super::super) enum PostCommitSync {
     Uninstall,
 }
 
-fn has_npu_token(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 3 {
-        return false;
-    }
-    for i in 0..=bytes.len() - 3 {
-        if !bytes[i..i + 3].eq_ignore_ascii_case(b"npu") {
-            continue;
-        }
-        let starts_token = i == 0
-            || !bytes[i - 1].is_ascii_alphabetic()
-            || (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
-            || (bytes[i] == b'N' && bytes[i + 1] == b'p' && bytes[i + 2] == b'u');
-        let ends_token = i + 3 == bytes.len()
-            || !bytes[i + 3].is_ascii_alphabetic()
-            || (bytes[i + 3].is_ascii_uppercase() && bytes[i + 2].is_ascii_lowercase());
-        if starts_token || ends_token {
-            return true;
-        }
-    }
-    false
-}
-
+// Raw lifecycle routes are not a substitute for the scoped power-control path.
 fn is_npu_protected_target(value: &str) -> bool {
-    super::standard::HostSafetyPolicy::is_npu_plugin(value)
-        || value.trim().eq_ignore_ascii_case("Odin3 NPU Power")
-        || has_npu_token(value)
+    super::super::grants::is_npu_plugin(value.trim())
         || super::standard::HostSafetyPolicy::is_forbidden_write_path(value)
 }
 

@@ -81,6 +81,8 @@ pub(crate) struct BatteryHero<'a> {
     pub charging: bool,
     pub fault: bool,
     pub detail: &'a str,
+    /// Prioritize the complete power/temperature pair when the full battery status will not fit.
+    pub compact_detail: Option<&'a str>,
 }
 
 impl BatteryHero<'_> {
@@ -197,10 +199,18 @@ pub(crate) fn draw_battery_hero(
         w::font_medium(title_size), ink, w,
     );
     if model.detail != primary {
-        paint::line(
-            &p, pos2(x, detail_y), Align2::LEFT_TOP, model.detail,
-            w::font(13.0 * s), SpPalette::GREYNEUTRAL_12, w,
-        );
+        let font = w::font(13.0 * s);
+        let color = SpPalette::GREYNEUTRAL_12;
+        let full = p.layout_no_wrap(model.detail.to_owned(), font.clone(), color);
+        if full.size().x > w && let Some(metrics) = model.compact_detail {
+            // Both measurements and their no-break units stay in one galley.
+            let compact = p.layout_no_wrap(metrics.to_owned(), font, color);
+            let fit = (w / compact.size().x.max(1.0)).min(1.0);
+            let line = p.layout_no_wrap(metrics.to_owned(), w::font(13.0 * s * fit), color);
+            p.galley(pos2(x, detail_y), line, color);
+        } else {
+            paint::line(&p, pos2(x, detail_y), Align2::LEFT_TOP, model.detail, font, color, w);
+        }
     }
     p.hline(rect.x_range(), rect.bottom() - 0.5 * s, Stroke::new(s, SpPalette::FIELD_SEPARATOR));
 }
@@ -311,7 +321,7 @@ mod tests {
 
     #[test]
     fn w13_battery_hero_does_not_turn_unknown_or_faults_into_a_full_battery() {
-        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false, detail: "" };
+        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false, detail: "", compact_detail: None };
         let (label, fraction, color, lightning) = model.visual();
         assert_eq!(label, t!("Unavailable"));
         assert_eq!(fraction, None);
@@ -339,7 +349,7 @@ mod tests {
         let pane = Rect::from_min_size(Pos2::new(290.0, 90.0), vec2(450.0, 99.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             draw_battery_hero(ui, pane, pane, 1.5, false, &BatteryHero {
-                percent: Some(100), full: true, charging: false, fault: false, detail: "100%  35 C",
+                percent: Some(100), full: true, charging: false, fault: false, detail: "100%  35 C", compact_detail: None,
             });
         });
         out.textures_delta.clear();
@@ -365,7 +375,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, rect, rect, s, false, &BatteryHero {
-                    percent: Some(100), full: true, charging: false, fault: false, detail: status,
+                    percent: Some(100), full: true, charging: false, fault: false, detail: status, compact_detail: None,
                 });
             });
             out.textures_delta.clear();
@@ -411,6 +421,22 @@ mod tests {
                 .any(|child| has_full_visible_text(child, clip, expected)),
             _ => false,
         }
+    }
+
+    #[test]
+    fn narrow_qam_hero_keeps_live_watts_and_pack_temperature_together() {
+        let ctx = egui::Context::default();
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(155.0, 70.0));
+        let pair = "↑7.4\u{00a0}W · 32.1\u{00a0}°C";
+        let detail = format!("80% · {} · {pair} · 2h 05m", t!("Charging"));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
+            draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
+                percent: Some(80), full: false, charging: true, fault: false,
+                detail: &detail, compact_detail: Some(pair),
+            });
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|item| has_full_visible_text(&item.shape, item.clip_rect, pair)));
     }
 
     #[test]

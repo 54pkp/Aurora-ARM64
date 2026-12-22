@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 use super::super::perf_hud_layout::PerfHudSnapshot;
-use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
+use super::super::perf_hud_layout::{HudLocale, PackReadout, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_summary, format_layer_rates,
@@ -78,13 +78,24 @@ impl ChargeState {
 pub(super) struct BatteryTelemetry {
     pub percent: Option<u8>,
     pub state: ChargeState,
-    /// Instantaneous power magnitude in milliwatts (50..=150_000 mW).
+    /// Instantaneous power at the battery terminals, not charger or whole-system input.
     pub power_mw: Option<u32>,
     /// Directional time estimate in seconds (to empty when discharging, to full when charging).
     pub remaining_secs: Option<u32>,
     /// Battery pack temperature in tenths of °C (e.g. 342 = 34.2 °C).
     pub temp_tenths_c: Option<i16>,
     pub fault: bool,
+}
+
+impl BatteryTelemetry {
+    fn pack_readout(&self) -> PackReadout {
+        let charging = match self.state {
+            ChargeState::Charging => Some(true),
+            ChargeState::Discharging => Some(false),
+            _ => None,
+        };
+        PackReadout::new(self.power_mw.filter(|_| !self.fault), self.temp_tenths_c, charging, None)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -592,7 +603,7 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
     let name = uevent_field(uevent, "NAME").unwrap_or_default();
     let lower_name = name.to_ascii_lowercase();
     if !system_scope {
-        let conventional = matches!(lower_name.as_str(), "battery" | "bms" | "main-battery" | "qcom-battery")
+        let conventional = matches!(lower_name.as_str(), "battery" | "bms" | "main-battery" | "qcom-battery" | "qcom-battmgr-bat")
             || lower_name
                 .strip_prefix("bat")
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
@@ -617,11 +628,12 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
     let temp_tenths_c = uevent_field(uevent, "TEMP")
         .and_then(|v| v.parse::<i16>().ok())
         .filter(|v| (-600..=1500).contains(v));
-    let power_mw = parse_power_mw(uevent);
+    // Averages remain valid for ETA estimation, never for the instantaneous readout.
+    let power_mw = super::super::perf_hud_layout::instant_pack_mw(|key| uevent_field(uevent, key));
     let remaining_secs = if fault {
         None
     } else {
-        parse_remaining_secs(uevent, state, power_mw)
+        parse_remaining_secs(uevent, state, parse_power_mw(uevent))
     };
     let primary_name = lower_name == "battery" || lower_name == "bat0" || lower_name == "qcom-battery";
     let rank = (system_scope, percent.is_some(), primary_name, state != ChargeState::Unknown);
@@ -1055,12 +1067,10 @@ pub(super) fn scanout_from_counts(frames: u8, confirmed: u8) -> DirectScanoutSta
 fn merge_sys_battery(mut battery: BatteryTelemetry, percent: Option<u8>, charging: bool) -> BatteryTelemetry {
     if battery.percent.is_none() && percent.is_some() {
         battery.percent = percent;
-        if battery.state == ChargeState::Unknown {
-            battery.state = if charging {
-                ChargeState::Charging
-            } else {
-                ChargeState::Discharging
-            };
+        // A cached "not charging" flag does not distinguish Full, stopped or
+        // discharging, and must not supply a direction for another sample.
+        if battery.state == ChargeState::Unknown && charging && battery.power_mw.is_none() {
+            battery.state = ChargeState::Charging;
         }
     }
     battery
@@ -1130,7 +1140,7 @@ fn merge_hdr_capability(mut display: DisplayTelemetry, hdr_metadata_property: bo
 
 pub(super) fn format_watts(power_mw: u32) -> String {
     let tenths = (u64::from(power_mw) + 50) / 100;
-    format!("{}.{} W", tenths / 10, tenths % 10)
+    format!("{}.{}\u{00a0}W", tenths / 10, tenths % 10)
 }
 
 pub(super) fn format_duration_compact(secs: u32) -> String {
@@ -1185,28 +1195,18 @@ pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
     if let Some(label) = state_label {
         parts.push(label.to_owned());
     }
-    if let Some(mw) = battery.power_mw {
-        parts.push(format_watts(mw));
+    if let Some(metrics) = battery.pack_readout().text() {
+        parts.push(metrics);
     }
     if battery.fault {
         parts.push(t!("Battery fault").to_owned());
-        if let Some(temp) = battery.temp_tenths_c {
-            parts.push(format_temp_tenths(temp));
-        }
-    } else {
-        if let Some(secs) = battery.remaining_secs {
-            let compact = format_duration_compact(secs);
-            let eta = match battery.state {
-                ChargeState::Charging => t!("{time} to full", time = compact),
-                _ => t!("{time} left", time = compact),
-            };
-            parts.push(eta);
-        }
-        if battery.power_mw.is_none()
-            && let Some(temp) = battery.temp_tenths_c
-        {
-            parts.push(format_temp_tenths(temp));
-        }
+    } else if let Some(secs) = battery.remaining_secs {
+        let compact = format_duration_compact(secs);
+        let eta = match battery.state {
+            ChargeState::Charging => t!("{time} to full", time = compact),
+            _ => t!("{time} left", time = compact),
+        };
+        parts.push(eta);
     }
     if parts.is_empty() {
         t!("Unavailable").to_owned()
@@ -1412,7 +1412,7 @@ pub(super) fn build_perf_hud_snapshot(
         cpu_temp_c: telemetry.thermals.cpu_tenths_c.map(|t| f32::from(t) / 10.0),
         gpu_temp_c: telemetry.thermals.gpu_tenths_c.map(|t| f32::from(t) / 10.0),
         battery_percent: telemetry.battery.percent.map(f32::from),
-        battery_watts: telemetry.battery.power_mw.map(|mw| mw as f32 / 1000.0),
+        pack: telemetry.battery.pack_readout(),
         battery_eta_mins: telemetry.battery.remaining_secs.map(|s| s / 60),
         scanout_mode: Some(format_scanout_summary(telemetry.scanout)),
         ..Default::default()
@@ -1426,8 +1426,8 @@ pub(super) fn build_perf_hud_snapshot(
 pub(super) fn format_frame_pacing_summary(level: PerfOverlayLevel, telemetry: &TelemetrySnapshot) -> String {
     let hud_label = level.label(HudLocale::current());
     let mut parts: Vec<String> = vec![hud_label.to_owned()];
-    if let Some(mw) = telemetry.battery.power_mw {
-        parts.push(format_watts(mw));
+    if let Some(mw) = telemetry.battery.power_mw.filter(|_| !telemetry.battery.fault) {
+        parts.push(format!("{} {}", t!("Battery"), format_watts(mw)));
     }
     if telemetry.scanout.is_hardware_direct() {
         parts.push(t!("Direct scanout").to_owned());
@@ -1504,7 +1504,28 @@ fn collect_linux_battery() -> BatteryTelemetry {
     };
     let mut rows = Vec::with_capacity(paths.len());
     for (name, path) in paths {
-        if let Some(content) = read_sysfs_readonly(path, MAX_SYSFS_BYTES) {
+        let content = read_sysfs_readonly(path, MAX_SYSFS_BYTES);
+        #[cfg(all(target_arch = "aarch64", not(test)))]
+        if name == "battery" {
+            // If one uevent property fails, the literal Odin battery's separate
+            // attributes may still be available. Stay in this background collector.
+            let mut row = format!("POWER_SUPPLY_NAME={name}\n");
+            if let Some(fields) = content.as_ref().filter(|s| s.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))) {
+                row.push_str(fields);
+            } else if let Some(dir) = path.parent() {
+                for key in ["type", "scope", "present", "status", "capacity", "health"] {
+                    if let Some(value) = read_sysfs_readonly(&dir.join(key), 64) {
+                        let value = value.trim();
+                        if !value.contains(['\n', '\r']) {
+                            row.push_str(&format!("POWER_SUPPLY_{}={value}\n", key.to_ascii_uppercase()));
+                        }
+                    }
+                }
+            }
+            rows.push(super::super::system::SystemStatus::supplement_odin_pack_row(&row).into_owned());
+            continue;
+        }
+        if let Some(content) = content {
             rows.push(format!("POWER_SUPPLY_NAME={name}\n{content}"));
         }
     }
@@ -2174,12 +2195,14 @@ fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, de
     if let Some(response) = hit.response {
         let _ = response.on_hover_text(detail);
     }
+    let metrics = battery.pack_readout().text();
     draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &BatteryHero {
         percent: battery.percent,
         full: battery.state == ChargeState::Full,
         charging: battery.state == ChargeState::Charging,
         fault: battery.fault,
         detail,
+        compact_detail: metrics.as_deref(),
     });
 }
 
@@ -2277,6 +2300,7 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
     for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
         for (key, icon, label, value, alert) in [
             ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
+            ("perf-battery", icons::LIGHTNING, t!("Battery"), "↑7.4\u{00a0}W · 32.1\u{00a0}°C", false),
             ("perf-compositor", icons::STACK, t!("Compositor"), "Virtual display", false),
             ("perf-scanout", icons::EYE, t!("Direct scanout"), "No feedback", false),
         ] {
@@ -2410,8 +2434,21 @@ POWER_SUPPLY_TEMP=342";
 
         let text = format_battery_summary(&battery);
         assert!(text.contains("78%"), "{text}");
-        assert!(text.contains("8.4 W"), "{text}");
+        assert!(text.contains("8.4\u{00a0}W"), "{text}");
         assert!(text.contains("2h"), "{text}");
+    }
+
+    #[test]
+    fn qam_uses_instantaneous_measurements_not_average_or_charge_input() {
+        let base = "POWER_SUPPLY_NAME=qcom-battmgr-bat\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_TEMP=321\n";
+        for primary in ["POWER_SUPPLY_POWER_NOW=7400000", "POWER_SUPPLY_POWER_NOW=0", ""] {
+            let row = format!("{base}{primary}\nPOWER_SUPPLY_POWER_AVG=19000000\nPOWER_SUPPLY_VOLTAGE_NOW=3700000\nPOWER_SUPPLY_CURRENT_NOW=-2000000");
+            let b = select_system_battery([row.as_str()]);
+            assert_eq!(b.pack_readout().system_power_watts, None);
+            assert!(format_battery_summary(&b).contains("↑7.4\u{00a0}W · 32.1\u{00a0}°C"));
+        }
+        let row = format!("{base}POWER_SUPPLY_POWER_AVG=19000000");
+        assert!(!format_battery_summary(&select_system_battery([row.as_str()])).contains("\u{00a0}W"));
     }
 
     #[test]
@@ -2430,7 +2467,7 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         assert_eq!(ok.remaining_secs, Some(2880));
         let text = format_battery_summary(&ok);
         assert!(text.contains("42%"), "{text}");
-        assert!(text.contains("18.2 W"), "{text}");
+        assert!(text.contains("18.2\u{00a0}W"), "{text}");
         assert!(text.contains("48m"), "{text}");
 
         let faulted = format!("{charging}\nPOWER_SUPPLY_HEALTH=Overheat");
@@ -2599,9 +2636,9 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         assert_eq!(format_duration_compact(3570), "1h");
         assert_eq!(format_duration_compact(3600), "1h");
         assert_eq!(format_duration_compact(4500), "1h 15m");
-        assert_eq!(format_watts(50), "0.1 W");
-        assert_eq!(format_watts(8385), "8.4 W");
-        assert_eq!(format_watts(15000), "15.0 W");
+        assert_eq!(format_watts(50), "0.1\u{00a0}W");
+        assert_eq!(format_watts(8385), "8.4\u{00a0}W");
+        assert_eq!(format_watts(15000), "15.0\u{00a0}W");
         assert_eq!(format_refresh_hz(0), None);
         assert_eq!(format_refresh_hz(120_000).as_deref(), Some("120 Hz"));
         assert_eq!(format_refresh_hz(59_940).as_deref(), Some("59.94 Hz"));
@@ -3059,8 +3096,8 @@ POWER_SUPPLY_HEALTH=Good";
 
     #[test]
     fn formatter_edge_cases_do_not_overflow_and_include_partial_telemetry() {
-        assert_eq!(format_watts(0), "0.0 W");
-        assert_eq!(format_watts(u32::MAX), "4294967.3 W");
+        assert_eq!(format_watts(0), "0.0\u{00a0}W");
+        assert_eq!(format_watts(u32::MAX), "4294967.3\u{00a0}W");
         assert_eq!(format_duration_compact(0), t!("< 1m"));
         assert_eq!(format_duration_compact(u32::MAX), "1193046h 28m");
         assert_eq!(format_refresh_hz(1).as_deref(), Some("0.001 Hz"));
@@ -3074,7 +3111,7 @@ POWER_SUPPLY_HEALTH=Good";
 
         let temp_only = BatteryTelemetry { temp_tenths_c: Some(342), ..Default::default() };
         let text = format_battery_summary(&temp_only);
-        assert!(text.contains("34.2 °C"), "{text}");
+        assert!(text.contains("34.2\u{00a0}°C"), "{text}");
 
         let eta_only = BatteryTelemetry { remaining_secs: Some(3600), ..Default::default() };
         assert!(format_battery_summary(&eta_only).contains("1h"));
@@ -3085,8 +3122,8 @@ POWER_SUPPLY_HEALTH=Good";
             ..Default::default()
         };
         let text = format_battery_summary(&power_and_temp);
-        assert!(text.contains("5.0 W"), "{text}");
-        assert!(!text.contains("34.2"), "{text}");
+        assert!(text.contains("5.0\u{00a0}W"), "{text}");
+        assert!(text.contains("5.0\u{00a0}W · 34.2\u{00a0}°C"), "{text}");
 
         let faulted = BatteryTelemetry {
             fault: true,
@@ -3095,7 +3132,7 @@ POWER_SUPPLY_HEALTH=Good";
         };
         let text = format_battery_summary(&faulted);
         assert!(text.contains(t!("Battery fault")), "{text}");
-        assert!(text.contains("45.0 °C"), "{text}");
+        assert!(text.contains("45.0\u{00a0}°C"), "{text}");
 
         let empty_connector = DisplayTelemetry {
             topology: DisplayTopology::DockedExternal {
@@ -3142,6 +3179,10 @@ POWER_SUPPLY_HEALTH=Good";
         let merged = merge_sys_battery(BatteryTelemetry::default(), Some(55), true);
         assert_eq!(merged.percent, Some(55));
         assert_eq!(merged.state, ChargeState::Charging);
+        let measured = BatteryTelemetry { power_mw: Some(7400), ..Default::default() };
+        for ac_hint in [false, true] {
+            assert_eq!(merge_sys_battery(measured, Some(55), ac_hint).pack_readout().charging, None);
+        }
 
         let existing = BatteryTelemetry {
             percent: Some(70),
@@ -3378,7 +3419,7 @@ POWER_SUPPLY_TEMP=300\n\
         let summary = format_battery_summary(&battery);
         assert!(summary.contains("100%"), "{summary}");
         assert!(summary.contains(t!("Fully charged")), "{summary}");
-        assert!(!summary.contains("72.4 W"), "{summary}");
+        assert!(!summary.contains("72.4\u{00a0}W"), "{summary}");
 
         // Under light active load (~1.1 W) with the same bogus 72.4 W POWER_NOW,
         // parse_power_mw falls back to realistic V*I (~1094 mW) rather than 72.4 W.
@@ -3558,7 +3599,8 @@ POWER_SUPPLY_POWER_NOW=72433729";
         assert_eq!(snap.cpu_temp_c, Some(64.5));
         assert_eq!(snap.gpu_temp_c, Some(61.2));
         assert_eq!(snap.battery_percent, Some(82.0));
-        assert_eq!(snap.battery_watts, Some(12.4));
+        assert_eq!(snap.pack.terminal_watts, Some(12.4));
+        assert_eq!(snap.pack.temp_tenths_c, Some(350));
         assert_eq!(snap.battery_eta_mins, Some(90));
         assert!(snap.scanout_mode.as_deref().is_some_and(|s| s.contains("120/120")));
 
@@ -3570,7 +3612,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
 
         for level in PerfOverlayLevel::ALL {
             let line = format_frame_pacing_summary(level, &telemetry);
-            assert!(line.contains("12.4 W"), "level={level:?}, line={line}");
+            assert!(line.contains("12.4\u{00a0}W"), "level={level:?}, line={line}");
             assert!(line.contains(t!("Direct scanout")), "level={level:?}, line={line}");
         }
     }

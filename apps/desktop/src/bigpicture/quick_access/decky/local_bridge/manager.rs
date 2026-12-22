@@ -115,9 +115,6 @@ impl BridgeGrant {
     fn allowed(&self) -> bool {
         self.scope.allowed(self.method, &self.args)
     }
-    fn allowed_for(&self, method: &str, args: &[Value]) -> bool {
-        self.scope.allowed(method, args)
-    }
     fn epoch(&self) -> Option<u64> {
         self.scope.epoch()
     }
@@ -280,12 +277,15 @@ fn prepare_for(
     let raw_tools = snapshot_tools(info);
     let tools = wine_cellar::compat_tools_snapshot(raw_tools.as_ref(), steam_root.as_deref())
         .or(raw_tools);
-    let write_policy = wine_cellar::write_policy(
+    // Keep the existing explicit opt-in for planning. It is not consent for
+    // any mutation: this host has a native read review only.
+    let planning_policy = wine_cellar::write_policy(
         gate.fixture,
         gate.bridge_ok,
         std::env::var(wine_cellar::WRITE_ENV).ok().as_deref(),
     );
-    let write_context = (write_policy == WritePolicy::PermissionGated).then(|| {
+    let write_policy = WritePolicy::ReadOnly;
+    let write_context = (planning_policy == WritePolicy::PermissionGated).then(|| {
         let per_app = client::app_protons();
         let global_default = client::proton_override();
         let installed = wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref());
@@ -296,7 +296,7 @@ fn prepare_for(
             &per_app,
         );
         CompatWriteContext {
-            policy: write_policy,
+            policy: planning_policy,
             steam_root: steam_root.clone(),
             installed,
             global_default,
@@ -388,6 +388,24 @@ enum ConnCommand {
     Send(String),
     Close,
 }
+// Not Clone or persisted. A future native consent callback must supply a fresh
+// trusted activity/path snapshot and the very same identity and arguments
+// shown to the user. No page frame or saved K07 grant constructs a receipt.
+struct ReviewedWrite {
+    handle_id: u64,
+    identity: BackendIdentity,
+    until: Instant,
+    key: (&'static str, Vec<Value>),
+    fresh: CompatWriteContext,
+}
+
+impl ReviewedWrite {
+    fn matches(&self, id: u64, identity: Option<&BackendIdentity>, key: &(&'static str, Vec<Value>)) -> bool {
+        self.handle_id == id && identity == Some(&self.identity)
+            && Instant::now() < self.until && &self.key == key
+    }
+}
+
 
 enum ConnEvent {
     Opened(u64),
@@ -797,7 +815,9 @@ impl Manager {
                 if self.config.write_policy == WritePolicy::ReadOnly {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
                 } else {
-                    self.handle_write_task(id, data).await;
+                    // The host's read-only connection review is never consent
+                    // for a write. No one-shot write receipt is available here.
+                    self.handle_write_task(id, data, None).await;
                 }
             }
             ClientFrame::RequestState => {
@@ -824,12 +844,16 @@ impl Manager {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
+                let Some(bound) = self.last_identity.as_ref() else {
+                    self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                    return;
+                };
                 #[cfg(not(test))]
-                let verified = verify_backend(&self.config, self.last_identity.as_ref()).await;
+                let verified = verify_backend(&self.config, Some(bound)).await;
                 #[cfg(test)]
                 let verified = match self.readonly_verifier_fixture {
-                    Some(verify) => verify(self.last_identity.as_ref()),
-                    None => verify_backend(&self.config, self.last_identity.as_ref()).await,
+                    Some(verify) => verify(Some(bound)),
+                    None => verify_backend(&self.config, Some(bound)).await,
                 };
                 match verified {
                     Ok(identity) => self.last_identity = Some(identity),
@@ -877,8 +901,8 @@ impl Manager {
         }
     }
 
-    async fn handle_write_task(&mut self, id: u64, data: String) {
-        let Some(ctx) = self.config.write_context.clone() else {
+    async fn handle_write_task(&mut self, id: u64, data: String, reviewed: Option<ReviewedWrite>) {
+        let Some(ctx) = reviewed.as_ref().map(|r| r.fresh.clone()).or_else(|| self.config.write_context.clone()) else {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         };
@@ -918,19 +942,8 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         };
-        // Every Wine Cellar write requires an exact per-operation K07 grant
-        // (never reusing the read-only local_bridge_read grant).
-        let (method, args) = wine_cellar::grant_key(declaration, &plan);
-        let permitted = if self.config.persistent
-            && let Some(grant) = self.config.grant.clone()
-        {
-            tokio::task::spawn_blocking(move || grant.allowed_for(method, &args))
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if !permitted {
+        let key = wine_cellar::grant_key(declaration, &plan);
+        let Some(reviewed) = reviewed.filter(|r| r.matches(id, self.last_identity.as_ref(), &key)) else {
             self.send_page_notice(
                 id,
                 &format!("Explicit per-operation permission required: {}", plan.disclosure()),
@@ -938,10 +951,10 @@ impl Manager {
             .await;
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
-        }
+        };
 
         // Re-verify backend identity before executing any approved mutation.
-        match verify_backend(&self.config, self.last_identity.as_ref()).await {
+        match verify_backend(&self.config, Some(&reviewed.identity)).await {
             Ok(identity) => self.last_identity = Some(identity),
             Err(VerifyError::Changed) => {
                 self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
@@ -954,15 +967,14 @@ impl Manager {
             }
         }
 
+        if Instant::now() >= reviewed.until || self.events.is_closed() {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
         let approval = WriteApproval::for_plan(&plan);
         match &plan.action {
             CompatWriteAction::SelectAppTool { .. } | CompatWriteAction::SetGlobalDefault { .. } => {
-                let active = self
-                    .config
-                    .write_context
-                    .as_ref()
-                    .map(|ctx| ctx.active.clone())
-                    .unwrap_or_default();
+                let active = reviewed.fresh.active.clone();
                 let plan_copy = plan.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     apply_local_selection(&plan_copy, &approval, &active)
@@ -984,21 +996,11 @@ impl Manager {
                 }
             }
             CompatWriteAction::RemoveTool { tool_name, .. } => {
-                let Some(steam_root) = self
-                    .config
-                    .write_context
-                    .as_ref()
-                    .and_then(|ctx| ctx.steam_root.clone())
-                else {
+                let Some(steam_root) = reviewed.fresh.steam_root.clone() else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
-                let active = self
-                    .config
-                    .write_context
-                    .as_ref()
-                    .map(|ctx| ctx.active.clone())
-                    .unwrap_or_default();
+                let active = reviewed.fresh.active.clone();
                 let removed_name = tool_name.clone();
                 let plan_copy = plan.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -1304,7 +1306,7 @@ impl Manager {
         let url = declaration.url.to_owned();
         let events = self.conn_tx.clone();
         self.tasks.spawn(async move {
-            connection(id, target, url, expected_pid, true, rx, events).await;
+            connection(id, target, url, expected_pid, PeerChecks::EveryRequest, rx, events).await;
         });
     }
 
@@ -1321,7 +1323,7 @@ impl Manager {
                 ("127.0.0.1", target.port),
                 target.url,
                 target.expected_pid,
-                target.verify_peer_pid,
+                PeerChecks::General { on_open: target.verify_peer_pid },
                 rx,
                 events,
             )
@@ -1428,12 +1430,23 @@ async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentit
 // One real WebSocket to the fixed loopback backend. Only text frames cross the
 // boundary; binary/unknown frames are reported and closed by the manager. The
 // page can only send RequestState through the manager; raw frames never pass.
+#[derive(Clone, Copy)]
+enum PeerChecks {
+    EveryRequest,
+    General { on_open: bool },
+}
+
+async fn live_peer(local: u16, target: u16, pid: u32) -> Result<(), VerifyError> {
+    tokio::task::spawn_blocking(move || procfs::verify_connected_peer(local, target, pid))
+        .await.unwrap_or(Err(VerifyError::Unreadable))
+}
+
 async fn connection(
     id: u64,
     target: (&'static str, u16),
     url: String,
     expected_pid: u32,
-    verify_peer_pid: bool,
+    checks: PeerChecks,
     mut commands: mpsc::Receiver<ConnCommand>,
     events: mpsc::Sender<ConnEvent>,
 ) {
@@ -1467,14 +1480,8 @@ async fn connection(
     // Prove after handshake (when the server has accept()ed the connection)
     // that the established loopback server socket still belongs to the
     // verified backend process before sending RequestState or accepting frames.
-    if verify_peer_pid {
-        let target_port = target.1;
-        let peer_check = tokio::task::spawn_blocking(move || {
-            procfs::verify_connected_peer(local_port, target_port, expected_pid)
-        })
-        .await
-        .unwrap_or(Err(VerifyError::Unreadable));
-        match peer_check {
+    if !matches!(checks, PeerChecks::General { on_open: false }) {
+        match live_peer(local_port, target.1, expected_pid).await {
             Ok(()) => {}
             Err(VerifyError::WrongOwner | VerifyError::Changed | VerifyError::Ambiguous) => {
                 drop(ws);
@@ -1506,7 +1513,11 @@ async fn connection(
                     break;
                 }
                 Some(ConnCommand::Send(text)) => {
-                    if tokio::time::timeout(SEND_TIME, ws.send(Message::Text(text.into()))).await.is_err() {
+                    if matches!(checks, PeerChecks::EveryRequest) && live_peer(local_port, target.1, expected_pid).await.is_err() {
+                        let _ = events.send(ConnEvent::PeerChanged(id)).await;
+                        return;
+                    }
+                    if !matches!(tokio::time::timeout(SEND_TIME, ws.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -1876,6 +1887,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn write_receipt_binds_current_handle_arguments_backend_and_expiry() {
+        let id = super::BackendIdentity::fixture(3, 42);
+        let key = ("wine_cellar_remove_tool", vec![json!({"directory_name":"GE-A"})]);
+        let receipt = super::ReviewedWrite {
+            handle_id: 1,
+            identity: id.clone(),
+            until: Instant::now() + super::REVIEW,
+            key: key.clone(),
+            fresh: CompatWriteContext {
+                policy: WritePolicy::PermissionGated, steam_root: None, installed: vec![],
+                global_default: None, per_app: BTreeMap::new(), active: ActiveSession::ambiguous(),
+            },
+        };
+        assert!(receipt.matches(1, Some(&id), &key));
+        assert!(!receipt.matches(2, Some(&id), &key));
+        assert!(!receipt.matches(1, None, &key));
+        assert!(!receipt.matches(1, Some(&super::BackendIdentity::fixture(3, 43)), &key));
+        assert!(!receipt.matches(1, Some(&id), &(key.0, vec![json!({"directory_name":"GE-B"})])));
+        let expired = super::ReviewedWrite { until: Instant::now(), ..receipt };
+        assert!(!expired.matches(1, Some(&id), &key));
+    }
+
     #[tokio::test]
     async fn read_only_default_still_emits_read_only_rejected_for_tasks() {
         assert_eq!(wine_cellar::write_policy(false, true, None), WritePolicy::ReadOnly);
@@ -1938,7 +1972,8 @@ mod tests {
         let Some(BridgeOutput::Page(notice)) = out.recv().await else {
             panic!("expected fallback notice page frame");
         };
-        assert!(notice["data"].as_str().unwrap().contains("Falling back to"));
+        let msg = notice["data"].as_str().unwrap();
+        assert!(msg.contains("Missing-Tool") && msg.contains("proton-experimental-arm64"), "{msg}");
         assert!(matches!(
             out.recv().await,
             Some(BridgeOutput::Status(BridgeStatus::ToolsUnavailable))
@@ -2006,7 +2041,7 @@ mod tests {
         verification: fn(Option<&super::BackendIdentity>) -> Result<super::BackendIdentity, super::VerifyError>,
     ) -> (Manager, mpsc::Receiver<BridgeOutput>, mpsc::Receiver<super::ConnCommand>, mpsc::Receiver<super::ConnCommand>) {
         let (mut manager, out) = test_manager(WritePolicy::ReadOnly, None);
-        manager.last_identity = Some(super::BackendIdentity { pid: 2000, inode: 4242 });
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
         manager.readonly_verifier_fixture = Some(verification);
         manager.handles.clear(); // do not start with an already promoted Manager role
         let (request_tx, request_rx) = mpsc::channel(8);
@@ -2021,7 +2056,7 @@ mod tests {
     fn confirmed_fixture_result(
         expected: Option<&super::BackendIdentity>,
     ) -> Result<super::BackendIdentity, super::VerifyError> {
-        let identity = super::BackendIdentity { pid: 2000, inode: 4242 };
+        let identity = super::BackendIdentity::fixture(2000, 4242);
         assert_eq!(expected, Some(&identity), "verify again against the same configured test identity");
         Ok(identity)
     }
@@ -2187,7 +2222,7 @@ mod tests {
         use super::{BackendIdentity, ConnEvent};
 
         let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
-        manager.last_identity = Some(BackendIdentity { pid: 2000, inode: 4242 });
+        manager.last_identity = Some(BackendIdentity::fixture(2000, 4242));
 
         // Last open handle closes (e.g. FEX Wine Cellar backend restarted).
         manager.event(ConnEvent::Closed(1)).await;

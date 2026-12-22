@@ -217,7 +217,12 @@ impl Settings {
             // multi-window launchers.
             ("enable", "DSI-1", "for_window [shell=\"xwayland\"] border none\n")
         };
+        let desktop_intent = if self.headless { "" } else {
+            "bindsym --no-repeat Mod4+Shift+d exec exec \"$AURORA_SESSION_LAUNCHER\" --switch-to-desktop\n"
+        };
         // Clockwise Sway angles. Keep 1:1 pixels; do not enable fractional scaling.
+        // Leave the physical power key entirely to armada-powerbuttond/event0.
+        // odin_resume observes logind; a second compositor binding could double-suspend.
         // Never emit DPMS or output power commands (Qualcomm SM8750 DSI wedges with -110).
         let cfg = format!(
             "xwayland {xwayland}\n\
@@ -240,6 +245,7 @@ impl Settings {
                  bindsym --no-repeat Mod4+1 nop aurora-guide\n\
                  bindsym --no-repeat Mod4+2 nop aurora-qam\n\
                  bindsym --no-repeat Mod4+x nop aurora-osk\n\
+                 {desktop_intent}\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
             self.hz, self.transform
@@ -589,6 +595,7 @@ async fn run_once(
         .arg(config)
         .current_dir(root)
         .env(EXE, &exe)
+        .env("AURORA_SESSION_LAUNCHER", root.join("launch-aurora"))
         .env(HANDSHAKE, session.0.join("ready"))
         .env("XDG_SESSION_TYPE", "wayland")
         .env("DISABLE_LSFG_SGSR", "1")
@@ -700,7 +707,19 @@ async fn run_once(
         let app_pid = app.id().ok_or("no Aurora pid")?;
         *started_at = Some(Instant::now());
         eprintln!("aurora-sway: display ownership verified");
+        // Reset consecutive failures while this verified session is still healthy,
+        // not just when it eventually exits. Never touch persistent state in a probe.
+        let clear_after_uptime = async {
+            if !settings.headless {
+                tokio::time::sleep(Duration::from_secs(boot_guard::MIN_HEALTHY_UPTIME_SECS)).await;
+                if let Some(path) = boot_guard::state_path() {
+                    boot_guard::clear(&path);
+                }
+            }
+            std::future::pending::<()>().await
+        };
         let outcome = tokio::select! {
+            _ = clear_after_uptime => unreachable!(),
             v = app.wait() => finished("Aurora", v?),
             v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
             _ = events.follow(app_pid, settings.headless) => unreachable!(),
@@ -1032,6 +1051,16 @@ mod tests {
         ] {
             let cfg = Settings::parse(&args).unwrap().config();
             assert!(!command_toggles_dpms(&cfg), "unexpected DPMS/power rule in {args:?}: {cfg}");
+            assert_eq!(cfg.contains("--switch-to-desktop"), args[0] == "--drm");
+            for rule in cfg.lines().map(str::trim_start) {
+                // Linux KEY_POWER=116; an XKB bindcode uses the evdev +8 offset.
+                if rule.starts_with("bindsym") || rule.starts_with("bindcode") {
+                    assert!(!rule.split_ascii_whitespace().any(|word| {
+                        word.split('+').any(|key| key.eq_ignore_ascii_case("XF86PowerOff")
+                            || key.eq_ignore_ascii_case("KEY_POWER") || key == "124")
+                    }), "Sway consumed the physical power button: {rule}");
+                }
+            }
         }
     }
 

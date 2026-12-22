@@ -1233,11 +1233,7 @@ impl Management {
     }
 
     fn accept_staged_plan(&mut self, plan: staging::StagedPlan, frame_nr: u64) -> &'static str {
-        let locked = {
-            let preview = plan.preview();
-            is_npu_protected(&preview.plugin_name) || is_npu_protected(&preview.dir_name)
-        };
-        if locked {
+        if plan.preview().touches_protected_package() {
             drop(plan);
             self.notice = Notice::ReadOnlyLocked;
             return BACK;
@@ -1524,10 +1520,7 @@ impl Management {
         }
         let (locked, operation) = {
             let preview = plan.preview();
-            (
-                is_npu_protected(&preview.plugin_name) || is_npu_protected(&preview.dir_name),
-                preview.operation,
-            )
+            (preview.touches_protected_package(), preview.operation)
         };
         if locked {
             drop(plan);

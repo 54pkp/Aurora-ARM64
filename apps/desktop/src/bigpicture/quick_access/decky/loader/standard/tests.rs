@@ -291,7 +291,7 @@ async fn audited_read_permission_is_per_version_and_cannot_grant_root_or_private
 }
 
 #[tokio::test]
-async fn even_native_confirmation_cannot_authorize_an_npu_write() {
+async fn invalid_or_unavailable_npu_writes_never_use_the_loader_rpc() {
     run(async {
         let plugin = Identity {
             name: NPU.into(),
@@ -302,7 +302,7 @@ async fn even_native_confirmation_cannot_authorize_an_npu_write() {
         let (session, mut peer) = pair_with(plugin).await;
         for (seq, method, args) in [
             (1, "set_npu_profile", vec![json!("example")]),
-            (2, "set_vela_service_enabled", vec![json!(false)]),
+            (2, "set_vela_service_enabled", vec![json!("false")]),
             (3, "get_npu_status", vec![Value::Null]),
         ] {
             assert_eq!(
@@ -310,6 +310,9 @@ async fn even_native_confirmation_cannot_authorize_an_npu_write() {
                 Err(Failure::Rejected)
             );
         }
+        assert_eq!(session.access("set_vela_service_enabled", &[json!(false)]), Access::Confirm);
+        assert_eq!(session.call("set_vela_service_enabled", vec![json!(false)], Approval::Automatic).await, Err(Failure::Rejected));
+        assert_eq!(session.call("set_vela_service_enabled", vec![json!(false)], Approval::Confirmed(4)).await, Err(Failure::Unavailable));
         let (result, ()) = tokio::join!(session.call("get_npu_status", vec![], Approval::Automatic), async {
             peer.verify(json!([])).await;
             let msg = peer.read().await;
@@ -957,4 +960,85 @@ fn wave9b_reserved_npu_identities_and_controls_stay_denied() {
     assert_eq!(HostSafetyPolicy::base_access("Vela", "setNpuPowerMode", &[]), Access::Denied);
     assert_eq!(HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[]), Access::ReadOnly);
     assert_eq!(HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[Value::Null]), Access::Denied);
+}
+
+#[test]
+fn w10a_npu_review_requires_exact_plugin_version_method_and_field_types() {
+    let npu = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
+    let mut vela = Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false };
+    for preset in ["eco", "saver", "balanced", "auto", "high", "max", "custom", "passthrough"] {
+        assert_eq!(npu.access("set_npu_profile", &[json!(preset)]), Access::Confirm);
+    }
+    let opts = json!({"core_max": 144, "bus_max": 160, "sleep_enable": false});
+    assert_eq!(npu.access("set_npu_profile", &[json!("custom"), opts]), Access::Confirm);
+    assert_eq!(npu.access("set_vela_service_enabled", &[json!(true)]), Access::Confirm);
+    for bad in [
+        json!({"core_max": 129}), json!({"bus_max": 144}), json!({"core_max": -1}),
+        json!({"sleep_enable": 1}), json!({"sleep_enable": "false"}), json!({"core_max": "96"}),
+        json!({"path":"../other"}), json!({"core_max": [96]}), json!(["unexpected"]),
+    ] {
+        assert_eq!(npu.access("set_npu_profile", &[json!("custom"), bad]), Access::Denied);
+    }
+    for invalid in ["perf", "../eco", "/run/vela-npu/power/some-link", "auto "] {
+        assert_eq!(npu.access("set_npu_profile", &[json!(invalid)]), Access::Denied);
+    }
+    for mode in ["auto", "eco", "perf"] {
+        assert_eq!(vela.access("set_npu_power_mode", &[json!(mode), json!(true)]), Access::Confirm);
+        assert_eq!(npu.access("set_npu_power_mode", &[json!(mode)]), Access::Denied);
+    }
+    assert_eq!(vela.access("set_npu_power_mode", &[json!("auto"), json!(1)]), Access::Denied);
+    assert_eq!(vela.access("setNpuPowerMode", &[json!("auto")]), Access::Denied);
+    assert_eq!(vela.access("set_npu_power_mode_v2", &[json!("auto")]), Access::Denied);
+    assert_eq!(vela.access("writeNpuVoltage", &[json!(96)]), Access::Denied);
+    assert!(HostSafetyPolicy::has_forbidden_npu_path_arg(&[json!({"path": "/run/vela-npu/diag/../power/setting"})]));
+    vela.api_version = 0;
+    assert_eq!(vela.access("set_npu_power_mode", &[json!("auto")]), Access::Denied);
+    vela.api_version = 1;
+    vela.version = "changed".into();
+    assert_eq!(vela.access("set_npu_power_mode", &[json!("auto")]), Access::Denied);
+}
+
+#[tokio::test]
+async fn w10a_confirm_once_commits_only_to_a_verified_memory_writer() {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    static WRITER: NpuWriter = NpuWriter {
+        attest: |id, change| id.name == "Vela" && !id.root
+            && matches!(change, NpuChange::Mode { mode: "eco", auto_eco: Some(true) }),
+        write: |_, _| {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("in-memory"))
+        },
+    };
+    run(async {
+        let (s, mut peer) = pair_with(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }).await;
+        let method = "set_npu_power_mode";
+        let args = vec![json!("eco"), json!(true)];
+        let w = Some(&WRITER);
+        assert_eq!(s.access_with_writer(method, &args, w), Access::Confirm);
+        assert_eq!(s.call_npu(method, args.clone(), Approval::Automatic, CALL_TIME, w).await, Err(Failure::Rejected));
+        // Even another valid mode is outside this writer's verified authority.
+        assert_eq!(s.access_with_writer(method, &[json!("perf")], w), Access::Denied);
+        assert_eq!(s.call_npu(method, vec![json!("perf")], Approval::Confirmed(1), CALL_TIME, w).await, Err(Failure::Rejected));
+        let run = |seq| s.call_npu(method, args.clone(), Approval::Confirmed(seq), CALL_TIME, w);
+        // The peer sees verification only, never a generic plugin write frame.
+        let (a, ()) = tokio::join!(run(2), peer.verify(json!([])));
+        assert_eq!(a, Ok(json!("in-memory")));
+        assert_eq!(run(2).await, Err(Failure::Rejected));
+        let (a, ()) = tokio::join!(run(3), peer.verify(json!(["Vela"])));
+        assert_eq!(a, Err(Failure::Unavailable));
+        peer.closed().await;
+        assert_eq!(WRITES.load(Ordering::SeqCst), 1);
+    }).await;
+}
+
+#[test]
+fn w10a_commit_rechecks_attestation_and_exact_typed_payload() {
+    static GOOD: NpuWriter = NpuWriter { attest: |id, _| !id.root, write: |_, _| panic!("unreviewed write") };
+    let mut id = Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false };
+    let args = vec![json!("eco")];
+    let change = NpuChange::parse(&id, "set_npu_power_mode", &args).unwrap();
+    let make = |args| NpuRequest { method: "set_npu_power_mode".into(), args, change, writer: &GOOD };
+    assert_eq!(make(vec![json!("perf")]).commit(&id), Err(Failure::Rejected));
+    id.root = true;
+    assert_eq!(make(args).commit(&id), Err(Failure::Rejected));
 }

@@ -298,6 +298,69 @@ impl FrametimeRing {
     }
 }
 
+/// One fresh sample at the system battery terminals, not an AC-input power meter.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PackReadout {
+    pub terminal_watts: Option<f32>,
+    // A battery-side estimate of system draw is meaningful only with verified AC offline.
+    pub system_power_watts: Option<f32>,
+    pub temp_tenths_c: Option<i16>,
+    /// Some(true): into the pack; Some(false): out of the pack.
+    pub charging: Option<bool>,
+}
+
+impl PackReadout {
+    pub(crate) fn new(mw: Option<u32>, temp_tenths_c: Option<i16>, charging: Option<bool>, ac: Option<bool>) -> Self {
+        let terminal_watts = mw.map(|mw| mw as f32 / 1000.0);
+        let system_power_watts = if charging == Some(false) && ac == Some(false) { terminal_watts } else { None };
+        Self { terminal_watts, system_power_watts, temp_tenths_c, charging }
+    }
+
+    pub(crate) fn text(self) -> Option<String> {
+        let watts = self.system_power_watts.or(self.terminal_watts);
+        let power = sanitize_non_negative(watts, 250.0).map(|w| {
+            let flow = match self.charging { Some(true) => "↑", Some(false) => "↓", None => "" };
+            format!("{flow}{}", format_watts(Some(w)))
+        });
+        let temp = self.temp_tenths_c.filter(|v| (-600..=1500).contains(v))
+            .map(|v| format!("{:.1}\u{00a0}°C", f32::from(v) / 10.0));
+        match (power, temp) {
+            (Some(power), Some(temp)) => Some(format!("{power} · {temp}")),
+            (power, temp) => power.or(temp),
+        }
+    }
+}
+
+/// Normalize instantaneous Linux power-supply units at the snapshot boundary.
+/// POWER_NOW is µW; µV × µA / 1e12 is W. Never present a moving average as live power.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn instant_pack_mw<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
+    const MAX_UW: u64 = 250_000_000;
+    let voltage = get("VOLTAGE_NOW").and_then(|v| v.parse::<u64>().ok())
+        .filter(|uv| (1_000_000..=30_000_000).contains(uv));
+    let current = get("CURRENT_NOW").and_then(|v| v.parse::<i64>().ok())
+        .map(i64::unsigned_abs).filter(|ua| *ua <= 30_000_000);
+    let vi = voltage.zip(current).map(|(uv, ua)| uv * ua / 1_000_000)
+        .filter(|uw| *uw <= MAX_UW);
+    let primary = get("POWER_NOW").map(|v| v.parse::<i64>()).transpose().ok()?
+        .map(i64::unsigned_abs).unwrap_or(0);
+    // Reject unsigned qcom-battmgr wrap/sentinels, even if another field is present.
+    if primary > MAX_UW { return None; }
+    if primary > 20_000_000 && vi.is_none()
+        && (current == Some(0) || get("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("Full"))) {
+        return None;
+    }
+    let uw = if primary == 0 {
+        vi?
+    } else if primary > 20_000_000 && vi.is_some_and(|uw| primary > uw * 4) {
+        // Some qcom gauges report ~72 W at trickle. Do not substitute a
+        // below-resolution signal for this rejected primary.
+        vi.filter(|uw| *uw >= 50_000)?
+    } else { primary };
+    if uw != 0 && uw < 50_000 { return None; }
+    u32::try_from((uw + 500) / 1000).ok()
+}
+
 /// Telemetry snapshot consumed by the Performance Overlay HUD.
 ///
 /// `native_fps` and `framegen_output_fps` are strictly separate fields and are never
@@ -330,8 +393,8 @@ pub(crate) struct PerfHudSnapshot {
     pub vram_total_mib: Option<u32>,
     /// Battery charge percentage (`0.0..=100.0`).
     pub battery_percent: Option<f32>,
-    /// Instantaneous battery/system draw in watts.
-    pub battery_watts: Option<f32>,
+    /// Measured pack power, direction and temperature from the same refresh.
+    pub pack: PackReadout,
     /// Estimated remaining battery time in minutes.
     pub battery_eta_mins: Option<u32>,
     /// Compositor / direct-scanout mode label (e.g. `"Direct Scanout"`, `"Composited"`).
@@ -466,7 +529,7 @@ pub(crate) fn format_temp_c(temp: Option<f32>) -> String {
 
 pub(crate) fn format_watts(watts: Option<f32>) -> String {
     match sanitize_non_negative(watts, 500.0) {
-        Some(v) => format!("{v:.1}W"),
+        Some(v) => format!("{v:.1}\u{00a0}W"),
         None => MISSING_METRIC.to_string(),
     }
 }
@@ -571,21 +634,13 @@ fn format_proc_metric(percent: Option<f32>, temp_c: Option<f32>) -> String {
     format!("{} {}", format_percent(percent), format_temp_c(temp_c))
 }
 
-fn format_battery_compact(snapshot: &PerfHudSnapshot) -> String {
-    format!(
-        "{} {}",
-        format_percent(snapshot.battery_percent),
-        format_watts(snapshot.battery_watts)
-    )
+fn format_battery_compact(snapshot: &PerfHudSnapshot, pack: PackReadout) -> String {
+    let metrics = pack.text().unwrap_or_else(|| MISSING_METRIC.to_owned());
+    format!("{} {metrics}", format_percent(snapshot.battery_percent))
 }
 
-fn format_battery_full(snapshot: &PerfHudSnapshot, locale: HudLocale) -> String {
-    format!(
-        "{} {} ({})",
-        format_percent(snapshot.battery_percent),
-        format_watts(snapshot.battery_watts),
-        format_eta(snapshot.battery_eta_mins, locale)
-    )
+fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: HudLocale) -> String {
+    format!("{} ({})", format_battery_compact(snapshot, pack), format_eta(snapshot.battery_eta_mins, locale))
 }
 
 fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: HudCorner) -> Rect {
@@ -611,6 +666,17 @@ fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: Hud
 pub(crate) fn compute_perf_hud_layout(
     level: PerfOverlayLevel,
     snapshot: &PerfHudSnapshot,
+    viewport: Rect,
+    corner: HudCorner,
+    locale: HudLocale,
+) -> Option<PerfHudLayout> {
+    layout_with_pack(level, snapshot, snapshot.pack, viewport, corner, locale)
+}
+
+fn layout_with_pack(
+    level: PerfOverlayLevel,
+    snapshot: &PerfHudSnapshot,
+    pack: PackReadout,
     viewport: Rect,
     corner: HudCorner,
     locale: HudLocale,
@@ -689,7 +755,7 @@ pub(crate) fn compute_perf_hud_layout(
             segs.push(gpu_seg);
             segs.push(HudSegment::new(
                 l.battery,
-                format_battery_compact(snapshot),
+                format_battery_compact(snapshot, pack),
                 battery_tone(snapshot.battery_percent),
             ));
 
@@ -719,7 +785,7 @@ pub(crate) fn compute_perf_hud_layout(
             rows.push(HudRow::single(gpu_seg));
             rows.push(HudRow::single(HudSegment::new(
                 l.battery,
-                format_battery_full(snapshot, locale),
+                format_battery_full(snapshot, pack, locale),
                 battery_tone(snapshot.battery_percent),
             )));
 
@@ -770,7 +836,7 @@ pub(crate) fn compute_perf_hud_layout(
             )));
             rows.push(HudRow::single(HudSegment::new(
                 l.battery,
-                format_battery_full(snapshot, locale),
+                format_battery_full(snapshot, pack, locale),
                 battery_tone(snapshot.battery_percent),
             )));
             let scanout_val = format_scanout_mode(snapshot.scanout_mode.as_deref());
@@ -818,7 +884,17 @@ pub(crate) fn paint_perf_hud(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
-    let layout = compute_perf_hud_layout(level, snapshot, ctx.content_rect(), corner, locale)?;
+    // Production overlay snapshots carry the battery percent but not its terminal
+    // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    let live = (level >= PerfOverlayLevel::HorizontalBar && snapshot.pack == PackReadout::default())
+        .then(super::system::SystemStatus::latest_pack_readout).flatten();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    let live: Option<PackReadout> = None;
+    let layout = match live {
+        Some(pack) => layout_with_pack(level, snapshot, pack, ctx.content_rect(), corner, locale),
+        None => compute_perf_hud_layout(level, snapshot, ctx.content_rect(), corner, locale),
+    }?;
     egui::Area::new(Id::unique("bp-perf-hud-overlay"))
         .order(Order::Foreground)
         .interactable(false)
@@ -869,7 +945,20 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
         if let Some(row) = layout.rows.first() {
             let mut cursor_x = layout.content_rect.left();
             let cy = layout.content_rect.center().y;
-            let sep_gap = (14.0 * layout.scale).round();
+            let mut sep_gap = (14.0 * layout.scale).round();
+            let mut font = font.clone();
+            // On a narrow screen reserve space for the complete final battery
+            // group instead of clipping its NBSP unit or its pack temperature.
+            if text_clip.width() < 1000.0 * layout.scale {
+                let row_text = row.segments.iter().map(|seg| format!("{} {}", seg.label, seg.value))
+                    .collect::<Vec<_>>().join("|");
+                let glyph_width = clipped.layout_no_wrap(row_text, font.clone(), label_color).size().x;
+                let gaps = row.segments.len().saturating_mul(2).saturating_sub(1) as f32;
+                let fit = ((text_clip.width() - 2.0) / (glyph_width + gaps * sep_gap * 0.6).max(1.0))
+                    .clamp(0.01, 1.0);
+                font.size *= fit;
+                sep_gap *= fit;
+            }
             for (idx, seg) in row.segments.iter().enumerate() {
                 if idx > 0 {
                     let sep_galley = clipped.layout_no_wrap("|".to_string(), font.clone(), Color32::from_white_alpha(55));
@@ -1010,7 +1099,7 @@ mod tests {
             vram_used_mib: Some(3072),
             vram_total_mib: Some(8192),
             battery_percent: Some(74.0),
-            battery_watts: Some(15.4),
+            pack: PackReadout::new(Some(15_400), Some(342), Some(false), Some(false)),
             battery_eta_mins: Some(135),
             scanout_mode: Some("Direct Scanout".to_string()),
         };
@@ -1060,7 +1149,7 @@ mod tests {
         assert!(l2_text.contains("16.7 ms"));
         assert!(l2_text.contains("CPU 42% 68°C"));
         assert!(l2_text.contains("GPU 88% 71°C"));
-        assert!(l2_text.contains("74% 15.4W"));
+        assert!(l2_text.contains("74% ↓15.4\u{00a0}W · 34.2\u{00a0}°C"));
 
         // Level 3: DetailVertical
         let l3 = compute_perf_hud_layout(PerfOverlayLevel::DetailVertical, &snap, vp, HudCorner::TopRight, HudLocale::En)
@@ -1069,7 +1158,7 @@ mod tests {
         assert!(l3.sparkline_rect.is_some());
         assert!(l3_text.contains("Native FPS 60"));
         assert!(l3_text.contains("FT 16.7 ms"));
-        assert!(l3_text.contains("BAT 74% 15.4W (2h15m)"));
+        assert!(l3_text.contains("BAT 74% ↓15.4\u{00a0}W · 34.2\u{00a0}°C (2h15m)"));
         assert!(!l3_text.contains("VRAM"));
 
         // Level 4: FullVertical
@@ -1082,6 +1171,20 @@ mod tests {
         assert!(l4_text.contains("VRAM 3072/8192 MiB"));
         assert!(l4_text.contains("2小时15分"));
         assert!(l4_text.contains("扫描输出 Direct Scanout"));
+    }
+
+    #[test]
+    fn watt_and_pack_temperature_render_on_each_extended_hud_only() {
+        let mut snap = sample_snapshot();
+        snap.pack = PackReadout::new(Some(7_400), Some(321), Some(true), Some(true));
+        assert_eq!(snap.pack.system_power_watts, None);
+        for level in PerfOverlayLevel::ALL {
+            for locale in [HudLocale::En, HudLocale::ZhCn] {
+                let output = compute_perf_hud_layout(level, &snap, viewport_1080p(), HudCorner::TopLeft, locale);
+                let text = output.as_ref().map(flat_text).unwrap_or_default();
+                assert_eq!(text.contains("↑7.4\u{00a0}W · 32.1\u{00a0}°C"), level >= PerfOverlayLevel::HorizontalBar);
+            }
+        }
     }
 
     #[test]
@@ -1135,7 +1238,7 @@ mod tests {
             vram_used_mib: None,
             vram_total_mib: None,
             battery_percent: Some(f32::NAN),
-            battery_watts: Some(-5.0),
+            pack: PackReadout { terminal_watts: Some(-5.0), ..Default::default() },
             battery_eta_mins: None,
             scanout_mode: Some("   ".to_string()),
         };

@@ -1,5 +1,7 @@
 //! Controller settings and calibration actions.
 use super::*;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use crate::bigpicture::Playback;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn controller_save_notice(result: std::io::Result<()>) -> Option<Action> {
@@ -17,6 +19,73 @@ fn reorder_unavailable() -> Row {
         label: t!("Reorder controllers").into(),
         value: t!("Connect two or more controllers to reorder player slots.").into(),
     }
+}
+
+/// Keep physical source observations separate from a virtual target's HID contract.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ctx: &egui::Context) -> Vec<Row> {
+    use crate::bigpicture::odin::controller_target::{ArmadaControllerTarget as Target, diagnostics};
+    use client::pads::haptics::PulseFeedback;
+    if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Vec::new();
+    }
+    let status = diagnostics::status(ctx);
+    let info = |label: &str, value: String| Row::Info { label: label.into(), value };
+    let unknown = t!("Not verified");
+    let actual = status.targets.as_ref().map(|v| v.join(", ")).unwrap_or_else(|| unknown.into());
+    let mut rows = vec![
+        info(t!("Current InputPlumber targets"), actual),
+        info("gpio-keys-paddles", status.sources[0].as_deref().unwrap_or(unknown).into()),
+        info("qcom-hv-haptics", status.sources[1].as_deref().unwrap_or(unknown).into()),
+        info("armada-ssc", match status.ssc { Some(true) => t!("Service active"), Some(false) => t!("Service not active"), None => unknown }.into()),
+    ];
+    let types = status.targets.as_deref().unwrap_or_default();
+    if types.iter().any(|s| s == "xb360") && !types.iter().filter_map(|s| Target::from_armada_id(s)).any(|t| t.supports_gyro()) {
+        rows.push(info(t!("Gyroscope"), t!("The xb360 target has no native gyro. This does not mean the handheld has no sensor.").into()));
+        if !bp.in_game() && bp.playback == Playback::Idle && !diagnostics::active(bp) && diagnostics::can_try(&status) {
+            for (key, label, target) in [
+                ("odin-try-deck", t!("Try deck-uhid for 30 seconds (gyro and rear buttons)"), Target::DeckUhid),
+                ("odin-try-ds5", t!("Try ds5 for 30 seconds (gyro)"), Target::Ds5),
+            ] {
+                rows.push(panel_button(key, icons::CONTROLLER, label, act(move |bp, f, ctx| {
+                    if !diagnostics::begin(bp, target, ctx) {
+                        f.actions.push(Action::Toast(t!("Target changed or was not verified. Refresh and try again.").into()));
+                    }
+                })));
+            }
+        }
+    }
+    if diagnostics::active(bp) {
+        rows.push(panel_button("odin-finish-trial", icons::RESTORE, t!("Finish test and restore previous targets"),
+            act(|bp, _, _| diagnostics::finish(bp))));
+    }
+    // An unrelated USB gamepad with identical VID/PID must never provide this feedback.
+    let mut candidates = devices.controllers.iter().filter(|p| p.id.ends_with("#ip=odin-0")
+        && pad_details::addressable(&devices.controllers, p));
+    if let Some(pad) = candidates.next() && candidates.next().is_none() {
+        let state = |pressed| if pressed { t!("Pressed") } else { t!("Released") };
+        let p = pad.live.paddles;
+        rows.push(info(t!("Rear buttons (live)"), format!("P1 {} / P2 {} / P3 {} / P4 {}", state(p[0]), state(p[1]), state(p[2]), state(p[3]))));
+        if types.iter().any(|t| t == "ds5") {
+            rows.push(info(t!("Rear button mapping"), t!("Plain ds5 has no native rear buttons. Source buttons can still be mapped by Aurora.").into()));
+        }
+        rows.push(info(t!("Gyro sample (deg/s)"), if pad.has_gyro && pad.live.has_motion {
+            let [x, y, z] = pad.live.raw_gyro; format!("X {x:+.2} / Y {y:+.2} / Z {z:+.2}")
+        } else { t!("No live gyro sample").into() }));
+        if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
+            let id = pad.id.clone();
+            rows.push(panel_button("odin-bounded-pulse", icons::CONTROLLER, t!("Test a short vibration pulse"),
+                act(move |_, _, _| client::trigger_test_rumble(&id))));
+            if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
+                rows.push(info(t!("Vibration test"), match result {
+                    PulseFeedback::Requested => t!("Pulse requested"),
+                    PulseFeedback::DriverAccepted => t!("Driver accepted the pulse; confirm vibration by touch."),
+                    PulseFeedback::NotDelivered => t!("Pulse not delivered"),
+                }.into()));
+            }
+        }
+    }
+    rows
 }
 
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
@@ -101,6 +170,9 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         out.insert(2, pad_details::shortcuts(ctx, swap));
     }
     out.splice(2..2, pad_test::rows(bp, &devices));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if steam_skin { out.splice(2..2, odin_diagnostic_rows(bp, &devices, ctx)); }
+
     if cal.gyro_enabled {
         let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
         out.push(choice(
@@ -364,7 +436,14 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
     match panel {
         ControllerPanel::Tests => {
             let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-            return controller_calibration_rows(bp, &devices);
+            let rows = controller_calibration_rows(bp, &devices);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let rows = {
+                let mut rows = rows;
+                rows.extend(odin_diagnostic_rows(bp, &devices, ctx));
+                rows
+            };
+            return rows;
         }
         ControllerPanel::Guide(page) => {
             let card = page.card();
@@ -469,6 +548,8 @@ pub(super) fn close_controller_calibration(bp: &mut BigPicture) -> bool {
         return false;
     }
     let Some(parent) = bp.settings.controller_calibration_parent.take() else { return false };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
     let row = if let Some(hub) = parent.return_hub {
         bp.settings.controller_hub = Some(hub);
         controller_calibration_row_id(gap3::HUB_GUIDE)

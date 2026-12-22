@@ -399,6 +399,8 @@ pub struct TargetSwitchGuard {
     game_target: ArmadaControllerTarget,
     state: TargetSwitchState,
     on_restore: Option<RestoreHook>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    trial: Option<std::sync::Arc<std::sync::Mutex<Option<RestoreHook>>>>,
 }
 
 impl fmt::Debug for TargetSwitchGuard {
@@ -479,6 +481,15 @@ impl TargetSwitchGuard {
     where
         F: FnOnce(&str, &[String]) + Send + 'static,
     {
+        let composite_path = composite_path.into();
+        // Game-mode settings can override Armada's system default without editing /etc.
+        // Snapshot the user's launch default at entry instead of always restoring stock.
+        // A short diagnostic overwrites this with the exact live array it captured.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let previous_target = if composite_path == DEFAULT_COMPOSITE_DEVICE_PATH && super::odin_session_active() {
+            let global = crate::bigpicture::settings::game_input::effective_global_target();
+            ArmadaControllerTarget::from_armada_id(global.inputplumber_target_id()).unwrap_or(previous_target)
+        } else { previous_target };
         Self::with_restore_hook(
             composite_path,
             previous_target.dbus_target_vec(preserve_xb360),
@@ -508,6 +519,8 @@ impl TargetSwitchGuard {
             game_target,
             state: TargetSwitchState::Active,
             on_restore,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            trial: None,
         }
     }
 
@@ -577,10 +590,160 @@ impl Drop for TargetSwitchGuard {
     }
 }
 
+/// Preserve every captured auxiliary and companion on restore. Only switch an unambiguous,
+/// live Xbox-only controller; never derive a trial plan from a launcher preference.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn xbox_trial_source(types: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    types.iter().all(|t| seen.insert(t.as_str()) && matches!(t.as_str(),
+        "xb360" | "mouse" | "keyboard" | "touchpad")) && seen.contains("xb360")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod diagnostics {
+    use super::*;
+    use crate::bigpicture::{BigPicture, Playback};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Status {
+        pub targets: Option<Vec<String>>,
+        pub sources: [Option<String>; 2],
+        pub ssc: Option<bool>,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        sampled: Option<Instant>,
+        pending: bool,
+        status: Status,
+    }
+    fn cache() -> &'static Mutex<Cache> {
+        static C: OnceLock<Mutex<Cache>> = OnceLock::new();
+        C.get_or_init(|| Mutex::new(Cache::default()))
+    }
+
+    fn read(args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("/usr/bin/busctl").args(["--system", "--no-pager",
+            "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms"])
+            .args(args).output().ok()?;
+        (out.status.success() && out.stdout.len() <= 4096).then(|| String::from_utf8(out.stdout).ok())?
+    }
+    fn scalar(raw: &str) -> Option<&str> { raw.trim().strip_prefix("s \"")?.strip_suffix('"') }
+    fn targets() -> Option<Vec<String>> {
+        let response = read(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS])?;
+        let owner = scalar(&response)?;
+        if !owner.starts_with(':') { return None; }
+        let property = |path: &str, iface: &str, key: &str| read(&["get-property", owner, path, iface, key]);
+        if scalar(&property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "Name")?)? != "AYN Odin 3" { return None; }
+        let raw = property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "TargetDevices")?;
+        let mut words = raw.split_ascii_whitespace();
+        if !matches!(words.next(), Some("ao" | "as")) { return None; }
+        let n: usize = words.next()?.parse().ok()?;
+        if !(1..=8).contains(&n) { return None; }
+        let mut seen = std::collections::HashSet::new();
+        let mut types = Vec::new();
+        for token in words {
+            let path = token.strip_prefix('"')?.strip_suffix('"')?;
+            if !path.starts_with("/org/shadowblip/InputPlumber/") || !seen.insert(path) || seen.len() > n { return None; }
+            let entry = property(path, "org.shadowblip.Input.Target", "DeviceType")?;
+            let kind = scalar(&entry)?;
+            if kind.is_empty() || kind.len() > 32 || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
+            types.push(kind.to_owned());
+        }
+        (types.len() == n).then_some(types)
+    }
+    pub(crate) fn status(ctx: &egui::Context) -> Status {
+        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+        // No bus, sysfs or service check on the frame thread.
+        if !c.pending && c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            c.pending = true;
+            let ctx = ctx.clone();
+            if std::thread::Builder::new().name("odin-diag-inventory".into()).spawn(move || {
+                let status = Status { targets: targets(), sources: client::pads::odin_source_paths(),
+                    ssc: read(&["get-property", "org.freedesktop.systemd1",
+                        "/org/freedesktop/systemd1/unit/armada_2dssc_2eservice", "org.freedesktop.systemd1.Unit", "ActiveState"])
+                        .as_deref().and_then(scalar).map(|s| s == "active") };
+                let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+                c.status = status; c.sampled = Some(Instant::now()); c.pending = false;
+                ctx.request_repaint();
+            }).is_err() { c.pending = false; c.sampled = Some(Instant::now()); c.status = Status::default(); }
+        }
+        ctx.request_repaint_after(Duration::from_secs(3));
+        c.status.clone()
+    }
+    fn invalidate() { cache().lock().unwrap_or_else(|e| e.into_inner()).sampled = None; }
+
+    pub(crate) fn can_try(status: &Status) -> bool {
+        status.targets.as_deref().is_some_and(xbox_trial_source)
+    }
+    pub(crate) fn active(bp: &BigPicture) -> bool {
+        bp.odin.target_guard.as_ref().and_then(|g| g.trial.as_ref())
+            .is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+    pub(crate) fn begin(bp: &mut BigPicture, target: ArmadaControllerTarget, ctx: &egui::Context) -> bool {
+        if !super::super::odin_session_active() || !target.supports_gyro() || bp.in_game()
+            || bp.playback != Playback::Idle || bp.odin.game != Playback::Idle || active(bp) { return false; }
+        if bp.odin.target_guard.as_ref().is_some_and(|g| g.trial.is_none()) { return false; }
+        let original = {
+            let c = cache().lock().unwrap_or_else(|e| e.into_inner());
+            if c.pending || c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) { return false; }
+            let Some(types) = c.status.targets.as_ref().filter(|v| xbox_trial_source(v)) else { return false; };
+            types.clone()
+        };
+        let mut g = super::super::plumber::apply_virtual_controller_target(target);
+        // Restore exactly what the real composite was using, not a built-in default.
+        g.previous_targets = original.clone();
+        let restore = Arc::new(Mutex::new(g.on_restore.take()));
+        let parent = restore.clone();
+        g.on_restore = Some(Box::new(move |p, previous| {
+            // Hold this lock through dispatch so game launch's FIFO fence also covers a racing timer.
+            let mut once = parent.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(job) = once.take() { job(p, previous); }
+        }));
+        g.trial = Some(restore.clone());
+        let ctx = ctx.clone();
+        if std::thread::Builder::new().name("odin-diag-restore".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let mut once = restore.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = once.take() { job(DEFAULT_COMPOSITE_DEVICE_PATH, &original); }
+            drop(once); invalidate(); ctx.request_repaint();
+        }).is_err() { drop(g); invalidate(); return false; }
+        // Existing game transitions drop this exact guard BEFORE the next game switch.
+        bp.odin.target_guard = Some(g);
+        invalidate();
+        true
+    }
+    pub(crate) fn finish(bp: &mut BigPicture) {
+        if bp.odin.target_guard.as_ref().is_some_and(|g| g.trial.is_some()) {
+            drop(bp.odin.target_guard.take()); invalidate();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn xbox_diagnostic_only_offers_motion_trials_for_unambiguous_live_targets() {
+        let types = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for xs in [&["xb360"][..], &["mouse", "touchpad", "xb360", "keyboard"]] {
+            let saved = types(xs);
+            assert!(xbox_trial_source(&saved));
+            for requested in [ArmadaControllerTarget::DeckUhid, ArmadaControllerTarget::Ds5] {
+                assert!(requested.supports_gyro());
+                let guard = TargetSwitchGuard::new("/test", saved.clone(), requested);
+                assert_eq!(guard.finish(), saved);
+            }
+        }
+        for xs in [&[][..], &["mouse"], &["xb360", "xb360"], &["ds5", "xb360"], &["deck-uhid", "xb360"], &["unknown", "xb360"]] {
+            assert!(!xbox_trial_source(&types(xs)));
+        }
+    }
 
     #[test]
     fn supports_only_the_four_verified_armada_targets() {

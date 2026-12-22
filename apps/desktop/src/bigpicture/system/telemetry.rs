@@ -1,5 +1,6 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
+use super::super::perf_hud_layout::{PackReadout, instant_pack_mw};
 use i18n::t;
 use std::io::Read;
 use std::path::Path;
@@ -55,33 +56,9 @@ pub(crate) struct Details {
 /// Qualcomm `qcom-battmgr` unsigned 32-bit negative-rate wraparound values
 /// (e.g. `4294967295` µW / `~4294 W` when full or transitioning) and other
 /// driver sentinels.
-fn parse_power_mw<'a>(get: &impl Fn(&str) -> Option<&'a str>, charge: Charge) -> Option<u32> {
-    if !matches!(charge, Charge::Charging | Charge::Discharging) {
-        return None;
-    }
-    const MAX_POWER_UW: u64 = 250_000_000;
-    const MAX_CURRENT_UA: u64 = 30_000_000;
-    const MIN_VOLTAGE_UV: u64 = 1_000_000;
-    const MAX_VOLTAGE_UV: u64 = 30_000_000;
-
-    if let Some(raw_power) = get("POWER_NOW") {
-        let uw = raw_power.parse::<i64>().ok()?.unsigned_abs();
-        if uw == 0 || uw > MAX_POWER_UW {
-            return None;
-        }
-        return u32::try_from((uw + 500) / 1000).ok().filter(|&mw| mw > 0);
-    }
-
-    let ua = get("CURRENT_NOW")?.parse::<i64>().ok()?.unsigned_abs();
-    let uv = get("VOLTAGE_NOW")?.parse::<u64>().ok()?;
-    if ua == 0 || ua > MAX_CURRENT_UA || !(MIN_VOLTAGE_UV..=MAX_VOLTAGE_UV).contains(&uv) {
-        return None;
-    }
-    let uw = (u128::from(ua) * u128::from(uv)) / 1_000_000;
-    if uw == 0 || uw > u128::from(MAX_POWER_UW) {
-        return None;
-    }
-    u32::try_from((uw + 500) / 1000).ok().filter(|&mw| mw > 0)
+fn parse_power_mw<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
+    // Status describes direction, not whether the instrument can be read.
+    instant_pack_mw(get)
 }
 
 impl Details {
@@ -102,11 +79,11 @@ impl Details {
         // Display bounds filter sentinels and unit mismatches. They are
         // neither thermal limits nor inputs to any power policy.
         let tenths = get("TEMP").and_then(|s| s.parse().ok()).filter(|v| (-600..=1500).contains(v));
-        let power_mw = parse_power_mw(get, charge);
+        let power_mw = parse_power_mw(get);
         let keys = match charge {
             Charge::Charging => ["TIME_TO_FULL_AVG", "TIME_TO_FULL_NOW"],
             Charge::Discharging => ["TIME_TO_EMPTY_AVG", "TIME_TO_EMPTY_NOW"],
-            _ => return Self { seconds: None, tenths, power_mw: None, fault, low, ..Self::default() },
+            _ => return Self { seconds: None, tenths, power_mw, fault, low, ..Self::default() },
         };
         let seconds = keys
             .into_iter()
@@ -745,6 +722,36 @@ fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
     None
 }
 
+impl Battery {
+    fn pack_readout(self) -> PackReadout {
+        let Self::Present { charge, details, .. } = self else { return PackReadout::default(); };
+        let charging = match charge {
+            Charge::Charging => Some(true),
+            Charge::Discharging => Some(false),
+            _ => None,
+        };
+        PackReadout::new(details.power_mw.filter(|_| !details.fault), details.tenths, charging, details.vpower_ac)
+    }
+}
+
+#[cfg(not(test))]
+static PACK_CACHE: Mutex<Option<(Instant, PackReadout)>> = Mutex::new(None);
+
+#[cfg(not(test))]
+impl SystemStatus {
+    pub(crate) fn supplement_odin_pack_row(row: &str) -> std::borrow::Cow<'_, str> {
+        supplement_pack_fields(row, read_pack_field)
+    }
+
+    /// The system worker normally refreshes every 15 seconds; do not replay an old
+    /// reading if it stops. This path only copies a sample and never touches sysfs.
+    pub(crate) fn latest_pack_readout() -> Option<PackReadout> {
+        PACK_CACHE.try_lock().ok()?.as_ref().and_then(|(at, pack)| {
+            (at.elapsed() <= Duration::from_secs(30)).then_some(*pack)
+        })
+    }
+}
+
 // Refuse partial/contradictory firmware snapshots instead of guessing power source.
 #[cfg(any(test, target_os = "linux"))]
 fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery) -> Option<Battery> {
@@ -772,6 +779,7 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
     let ac_after = ac_state(&get("ac_status")?)?;
     if ac != ac_after || Charge::parse(&get("battery_status")?) != charge { return None; }
     let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
+    if !same_charge { details.power_mw = None; }
     details.seconds = seconds.or(if same_charge { details.seconds } else { None });
     details.vpower_ac = Some(ac);
     Some(Battery::Present { percent: Some(percent), charge, details })
@@ -795,12 +803,65 @@ fn read_vpower_value(key: &str) -> Option<String> {
     (s.len() <= 64).then_some(s)
 }
 
+/// Some kernels expose the attributes even if their uevent is incomplete.
+/// Only supplement the literal system battery; never stitch across a direction
+/// change, an absent pack, or an unrelated peripheral.
+fn supplement_pack_fields<'a>(
+    row: &'a str, mut read: impl FnMut(&str) -> Option<String>,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let field = |key: &str| {
+        let mut values = row.lines().filter_map(|l| l.strip_prefix("POWER_SUPPLY_")?.split_once('='))
+            .filter_map(|(k, v)| (k == key).then_some(v.trim()));
+        let first = values.next()?;
+        values.all(|v| v == first).then_some(first)
+    };
+    if field("NAME") != Some("battery") || !field("TYPE").is_some_and(|v| v.eq_ignore_ascii_case("Battery"))
+        || field("SCOPE").is_some_and(|v| v.eq_ignore_ascii_case("Device")) || field("PRESENT") == Some("0") {
+        return Cow::Borrowed(row);
+    }
+    let Some(status) = field("STATUS") else { return Cow::Borrowed(row); };
+    let need_vi = matches!(field("POWER_NOW"), None | Some("0"));
+    let keys = [("power_now", "POWER_NOW", true), ("voltage_now", "VOLTAGE_NOW", need_vi),
+        ("current_now", "CURRENT_NOW", need_vi), ("temp", "TEMP", true)];
+    if !keys.iter().any(|(_, key, needed)| *needed && field(key).is_none()) { return Cow::Borrowed(row); }
+    let same_status = |raw: Option<String>| raw.is_some_and(|s| s.trim().eq_ignore_ascii_case(status));
+    if !same_status(read("status")) { return Cow::Borrowed(row); }
+    let mut extra = String::new();
+    for (file, key, needed) in keys {
+        if needed && field(key).is_none() && let Some(raw) = read(file) {
+            let raw = raw.trim();
+            if raw.len() <= 24 && raw.parse::<i64>().is_ok() {
+                extra.push_str(&format!("\nPOWER_SUPPLY_{key}={raw}"));
+            }
+        }
+    }
+    if extra.is_empty() || !same_status(read("status")) { Cow::Borrowed(row) }
+    else { Cow::Owned(format!("{row}{extra}")) }
+}
+
+#[cfg(not(test))]
+fn read_pack_field(key: &str) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !matches!(key, "status" | "power_now" | "voltage_now" | "current_now" | "temp") { return None; }
+    let path = Path::new("/sys/class/power_supply/battery").join(key);
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let mut value = String::new();
+    f.take(65).read_to_string(&mut value).ok()?;
+    (value.len() <= 64).then_some(value)
+}
+
 pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
-    let sysfs = sysfs_supplies(samples);
-    #[cfg(all(target_os = "linux", not(test)))]
-    { vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs) }
-    #[cfg(any(not(target_os = "linux"), test))]
-    { sysfs }
+    #[cfg(not(test))]
+    {
+        let rows = samples.into_iter().map(|s| s.map(SystemStatus::supplement_odin_pack_row)).collect::<Vec<_>>();
+        let sysfs = sysfs_supplies(rows.iter().map(Option::as_deref));
+        let battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
+        *PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), battery.pack_readout()));
+        battery
+    }
+    #[cfg(test)]
+    { sysfs_supplies(samples) }
 }
 
 fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
@@ -1177,6 +1238,53 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
         }
     }
     cached
+}
+
+#[cfg(test)]
+mod pack_power_tests {
+    use super::*;
+
+    #[test]
+    fn battery_normalizes_now_and_zero_or_absent_fallback_and_rejects_wrap() {
+        let sample = |power: Option<&str>, current: &str, state: &str| {
+            let mut row = format!("POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS={state}\n\
+                POWER_SUPPLY_VOLTAGE_NOW=3700000\nPOWER_SUPPLY_CURRENT_NOW={current}\nPOWER_SUPPLY_TEMP=321");
+            if let Some(p) = power { row.push_str(&format!("\nPOWER_SUPPLY_POWER_NOW={p}")); }
+            sysfs_supplies([Some(row.as_str())]).pack_readout()
+        };
+        assert_eq!(sample(Some("7400000"), "1000000", "Discharging").terminal_watts, Some(7.4));
+        for power in [None, Some("0")] {
+            assert_eq!(sample(power, "-2000000", "Charging").terminal_watts, Some(7.4));
+            assert_eq!(sample(power, "-2000000", "Charging").system_power_watts, None);
+        }
+        assert_eq!(sample(Some("4294967295"), "2000000", "Discharging").terminal_watts, None);
+        assert_eq!(sample(None, "4294967295", "Discharging").terminal_watts, None);
+        assert_eq!(sample(Some("0"), "0", "Full").terminal_watts, Some(0.0));
+        assert_eq!(sample(Some("0"), "0", "Full").charging, None);
+        let charging_ac = PackReadout::new(Some(7400), None, Some(true), Some(true));
+        assert_eq!(charging_ac.system_power_watts, None);
+        assert_eq!(PackReadout::new(Some(7400), None, Some(false), Some(false)).system_power_watts, Some(7.4));
+    }
+
+    #[test]
+    fn missing_attributes_are_supplemented_only_for_one_coherent_system_pack() {
+        let row = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_POWER_NOW=0";
+        let get = |key: &str| match key {
+            "status" => Some("Charging".to_owned()), "voltage_now" => Some("3700000".to_owned()),
+            "current_now" => Some("-2000000".to_owned()), "temp" => Some("321".to_owned()), _ => None,
+        };
+        let added = supplement_pack_fields(row, get);
+        let pack = sysfs_supplies([Some(added.as_ref())]).pack_readout();
+        assert_eq!((pack.terminal_watts, pack.temp_tenths_c), (Some(7.4), Some(321)));
+        let mut reads = 0;
+        let changed = supplement_pack_fields(row, |key| {
+            if key == "status" { reads += 1; if reads == 2 { return Some("Full".into()); } }
+            get(key)
+        });
+        assert_eq!(changed, row);
+        let peripheral = row.replace("NAME=battery", "NAME=mouse");
+        assert_eq!(supplement_pack_fields(&peripheral, |_| panic!("peripheral read")), peripheral);
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,21 @@
 
 use std::fmt;
 
+/// Linux INPUT_PROP_ACCELEROMETER rotation resolution is units per degree/second.
+#[cfg(not(windows))]
+pub(super) fn evdev_rate(value: i32, resolution: i32) -> Option<f32> {
+    (resolution > 0).then(|| value as f32 / resolution as f32)
+}
+
+/// SDL reports angular speed in rad/s. A successful accelerometer call alone
+/// is not a gyro sample: never train a zero bias from a missing/invalid axis.
+pub(super) fn sdl_motion_frame(
+    has_accel: bool, accel: [f32; 3], has_gyro: bool, gyro_rad_s: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    (has_gyro && gyro_rad_s.iter().all(|v| v.is_finite() && v.to_degrees().is_finite()))
+        .then(|| (if has_accel && accel.iter().all(|v| v.is_finite()) { accel } else { [0.0; 3] }, gyro_rad_s))
+}
+
 /// Minimum allowed gyro sensitivity multiplier.
 pub const MIN_SENSITIVITY: f32 = 0.1;
 /// Maximum allowed gyro sensitivity multiplier.
@@ -823,6 +838,26 @@ fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn evdev_imu_uses_device_resolution_not_a_deck_or_ds5_constant() {
+        for res in [16, 1024] {
+            assert_eq!(evdev_rate(-90 * res, res), Some(-90.));
+        }
+        assert_eq!(evdev_rate(12, 0), None);
+        assert_eq!(evdev_rate(12, -1), None);
+    }
+
+    #[test]
+    fn accelerometer_only_and_invalid_gyro_cannot_calibrate() {
+        let g = [0.0, std::f32::consts::FRAC_PI_2, 0.0];
+        assert!(sdl_motion_frame(true, [1.; 3], false, [0.; 3]).is_none());
+        assert!(sdl_motion_frame(true, [1.; 3], true, [f32::NAN; 3]).is_none());
+        let (a, rate) = sdl_motion_frame(false, [1.; 3], true, g).unwrap();
+        assert_eq!(a, [0.; 3]);
+        assert!((rate[1].to_degrees() - 90.).abs() < 0.001);
+    }
 
     fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps

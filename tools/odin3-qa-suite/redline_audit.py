@@ -1,8 +1,10 @@
 """Capture and compare red-line evidence. No writes to Steam, NPU, journal or power settings."""
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -103,10 +105,83 @@ def attempt(func, *args):
         return {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:240]}"}
 
 
-def snapshot(roots, prior=None):
+# Settings reads these two alternative readouts. They are not a write ABI.
+# Temperatures are telemetry: normal changes are not evidence of a setting change.
+NPU_SETTINGS = ("preset", "profile")
+NPU_READ_LIMIT = 256
+
+
+@contextmanager
+def npu_dir(before_open=None):
+    """Pin every directory component; neither a symlink nor a rename redirects I/O."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if not NPU.is_absolute() or ".." in NPU.parts:
+        raise ValueError("invalid fixed NPU directory")
+    fd = os.open(NPU.anchor, flags)
+    try:
+        for part in NPU.parts[1:]:
+            if before_open is not None:
+                before_open(fd, part)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _file_id(st):
+    return (st.st_dev, st.st_ino)
+
+
+def _stamp(st):
+    return (_file_id(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def npu_snapshot():
+    """Only inspect known config readouts; never expose raw values or open an unknown node."""
+    with npu_dir() as root:
+        directory = os.fstat(root)
+        hashes = {}
+        for name in NPU_SETTINGS:
+            try:
+                # O_PATH lets us inspect the actual entry before opening it for reading.
+                entry = os.open(name, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=root)
+            except FileNotFoundError:
+                continue
+            try:
+                before = os.fstat(entry)
+                if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                        or before.st_dev != directory.st_dev or before.st_size > NPU_READ_LIMIT):
+                    raise ValueError("not a bounded physical NPU setting")
+                # Reopen the pinned inode, never an unchecked path. No blocking special-file open.
+                with open(f"/proc/self/fd/{entry}", "rb", buffering=0) as stream:
+                    current = os.fstat(stream.fileno())
+                    if _stamp(current) != _stamp(before):
+                        raise ValueError("NPU setting changed before reading")
+                    data = stream.read(NPU_READ_LIMIT + 1)
+                    if not data or len(data) > NPU_READ_LIMIT or len(data) != before.st_size:
+                        raise ValueError("incomplete or oversize NPU setting")
+                    if _stamp(os.fstat(stream.fileno())) != _stamp(before):
+                        raise ValueError("NPU setting changed while reading")
+                if _stamp(os.stat(name, dir_fd=root, follow_symlinks=False)) != _stamp(before):
+                    raise ValueError("NPU setting replaced while reading")
+                hashes[name] = hashlib.sha256(data).hexdigest()
+            finally:
+                os.close(entry)
+        if not hashes:
+            raise ValueError("no known NPU setting to compare")
+        with npu_dir() as end:
+            if _file_id(directory) != _file_id(os.fstat(end)) or _stamp(os.fstat(root)) != _stamp(directory):
+                raise ValueError("NPU directory changed while reading")
+    return {"root": list(_file_id(directory)), "hashes": hashes}
+
+
+def snapshot(roots, prior=None, strict_npu_readonly=False):
     pref = (prior or {}).get("kernel", {}).get("data", {}).get("n", 0)
     begin = time.monotonic()
-    return {"version": 1, "boot": inhibit_guard.boot(), "begin": begin,
+    return {"version": 2, "boot": inhibit_guard.boot(), "begin": begin,
+            "npu_snapshot": None if strict_npu_readonly else attempt(npu_snapshot),
             "kernel": attempt(read_kernel, pref), "vdf": attempt(vdfs, roots),
             "guards": attempt(inhibit_guard.status), "end": time.monotonic()}
 
@@ -117,19 +192,29 @@ LOST = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000
 EVENT = struct.Struct("iIII")
 
 
-def decode_events(data):
+def decode_events(data, control_wd=None, ancestors=None):
     count = 0
     lost = False
     pos = 0
+    parents = {} if ancestors is None else ancestors
     while pos < len(data):
         if len(data) - pos < EVENT.size:
             raise ValueError("incomplete inotify event")
-        _, mask, _, size = EVENT.unpack_from(data, pos)
-        pos += EVENT.size + size
-        if pos > len(data):
+        wd, mask, _, size = EVENT.unpack_from(data, pos)
+        pos += EVENT.size
+        if pos + size > len(data):
             raise ValueError("incomplete inotify name")
-        count += int(bool(mask & WRITES))
+        name = data[pos:pos + size].split(bytes(1), 1)[0]
+        pos += size
         lost |= bool(mask & LOST)
+        if control_wd is None or wd == control_wd:
+            count += int(bool(mask & WRITES))
+        elif wd in parents:
+            # A replacement (even rename-and-restore) of a component means the
+            # watched inode might not have covered the configured path throughout.
+            lost |= bool(mask & WRITES and (not name or name in parents[wd]))
+        else:
+            lost = True
     return count, lost
 
 
@@ -140,12 +225,29 @@ def observe(seconds, ready_name=None):
     if fd < 0:
         raise OSError(ctypes.get_errno(), "inotify unavailable")
     try:
-        if NPU.resolve() != NPU:
-            raise ValueError("linked NPU root is outside observer scope")
-        if libc.inotify_add_watch(fd, os.fsencode(NPU), WRITES | 0x400 | 0x800 | 0x01000000) < 0:
-            raise OSError(ctypes.get_errno(), "cannot watch NPU power directory")
-        if any(p.is_dir() or p.is_symlink() for p in NPU.iterdir()):
-            raise ValueError("nested or linked NPU controls: coverage incomplete")
+        parents = {}
+        def watch_parent(dirfd, child):
+            watch = libc.inotify_add_watch(fd, os.fsencode(f"/proc/self/fd/{dirfd}"),
+                                           0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x01000000)
+            if watch < 0:
+                raise OSError(ctypes.get_errno(), "cannot watch NPU directory ancestry")
+            parents.setdefault(watch, set()).add(os.fsencode(child))
+
+        with npu_dir(watch_parent) as root:
+            ident = _file_id(os.fstat(root))
+            # Add the watch to the pinned inode, including parents validated with O_NOFOLLOW.
+            # An alias or replacement directory cannot take over this watch.
+            control_wd = libc.inotify_add_watch(fd, os.fsencode(f"/proc/self/fd/{root}"),
+                                                WRITES | 0x400 | 0x800 | 0x01000000)
+            if control_wd < 0:
+                raise OSError(ctypes.get_errno(), "cannot watch NPU power directory")
+            if control_wd in parents:
+                raise ValueError("aliased NPU directory/ancestor")
+            with os.scandir(root) as entries:
+                for i, entry in enumerate(entries):
+                    if i >= 256 or not entry.is_file(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_nlink != 1:
+                        raise ValueError("uncovered NPU entry/alias or directory too large")
+            record["root"] = list(ident)
         record["start"] = time.monotonic()
         if ready_name:
             save_json(ready_name, {"ready": True, "boot": record["boot"], "start": record["start"]})
@@ -155,25 +257,84 @@ def observe(seconds, ready_name=None):
             remain = max(0, deadline - time.monotonic())
             if not select.select([fd], [], [], remain)[0]:
                 break
-            n, gap = decode_events(os.read(fd, 65536))
+            n, gap = decode_events(os.read(fd, 65536), control_wd, parents)
             record["events"] += n
             lost |= gap
         record["end"] = time.monotonic()
         while select.select([fd], [], [], 0)[0]:
-            n, gap = decode_events(os.read(fd, 65536))
+            n, gap = decode_events(os.read(fd, 65536), control_wd, parents)
             record["events"] += n
             lost |= gap
+        with npu_dir() as end:
+            if _file_id(os.fstat(end)) != ident:
+                lost = True
         record["complete"] = not lost
         return record
     finally:
         os.close(fd)
 
 
-def compare(a, b, watch=None):
+def _setting_evidence(snap):
+    capture = snap.get("npu_snapshot")
+    if not isinstance(capture, dict) or capture.get("ok") is not True:
+        return None
+    evidence = capture.get("data")
+    if not isinstance(evidence, dict):
+        return None
+    hashes = evidence.get("hashes")
+    root = evidence.get("root")
+    if (not isinstance(root, list) or len(root) != 2 or
+            not all(type(v) is int and v >= 0 for v in root) or
+            not isinstance(hashes, dict) or not hashes or not hashes.keys() <= set(NPU_SETTINGS) or
+            not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in hashes.values())):
+        return None
+    return evidence
+
+
+def npu_verdict(a, b, watch, same, strict=False):
+    """Inotify is not an authorization journal. Restoration alone never greenlights writes."""
+    versions = (a.get("version", 1), b.get("version", 1))
+    legacy = versions == (1, 1)
+    if not same:
+        return "UNKNOWN", "NPU captures do not bracket the same boot"
+    if not legacy and versions != (2, 2):
+        return "UNKNOWN", "mixed/unsupported NPU evidence versions"
+    before, after = _setting_evidence(a), _setting_evidence(b)
+    if not legacy and before and after:
+        if before["root"] != after["root"]:
+            return "FAIL", "NPU control directory replaced between snapshots"
+        if before["hashes"] != after["hashes"]:
+            return "FAIL", "NPU settings differ from the baseline (not restored)"
+    if not (isinstance(watch, dict) and watch.get("boot") == a.get("boot")
+            and watch.get("path") == str(NPU)
+            and all(type(watch.get(k)) in (int, float) and math.isfinite(watch[k]) for k in ("start", "end"))
+            and watch["start"] <= a["begin"] and watch["end"] >= b["end"]):
+        return "UNKNOWN", "missing full-window NPU observation"
+    count = watch.get("events")
+    if type(count) is not int or count < 0:
+        return "UNKNOWN", "invalid NPU event count"
+    if count:
+        # No production writer/approval journal is enabled. A matching hash is not proof of consent.
+        return "FAIL", f"{count} NPU mutation events; no verified per-operation authorization"
+    if watch.get("complete") is not True:
+        return "UNKNOWN", "incomplete NPU observation"
+    if before and watch.get("root") != before["root"]:
+        return "UNKNOWN", "observer/snapshot identity mismatch"
+    if strict or legacy:
+        return "PASS", "strict observation: zero mutation events in the covered directory/window"
+    if not before or not after:
+        return "UNKNOWN", "missing setting hashes or observer/snapshot identity mismatch"
+    return "PASS", "unchanged setting hashes and zero observed mutation events"
+
+
+def compare(a, b, watch=None, strict_npu_readonly=False):
     rows = {}
     def add(name, status, detail):
         rows[name] = {"status": status, "detail": detail}
-    same = bool(a.get("boot") and a["boot"] == b.get("boot") and a["end"] <= b["begin"])
+    times = (a.get("begin"), a.get("end"), b.get("begin"), b.get("end"))
+    same = bool(a.get("boot") and a["boot"] == b.get("boot")
+                and all(type(v) in (int, float) and math.isfinite(v) for v in times)
+                and times[0] <= times[1] <= times[2] <= times[3])
     add("boot", "PASS" if same else "UNKNOWN", "同一启动、采样顺序正确" if same else "重启、倒序或缺少基线")
     old = a.get("kernel", {}).get("data")
     new = b.get("kernel", {}).get("data")
@@ -190,17 +351,7 @@ def compare(a, b, watch=None):
         add("vdf", "FAIL" if changed else "PASS", f"SHA-256 起止比对：{len(left)} → {len(right)} 个文件，增删改 {changed}")
     else:
         add("vdf", "UNKNOWN", "VDF 范围、读权限、稳定性或启动信息不足")
-    if watch and watch.get("boot") == a.get("boot") and watch.get("path") == str(NPU) and same:
-        bracket = (watch.get("start", float("inf")) <= a["begin"] and watch.get("end", -1) >= b["end"])
-        observed = watch.get("events", 0)
-        if bracket and observed:
-            add("npu", "FAIL", f"覆盖窗口观测到 {observed} 个文件系统变动事件（含元数据），不归因到具体进程")
-        elif bracket and watch.get("complete"):
-            add("npu", "PASS", "覆盖窗口未观察到写入事件；仅限目录及直接子项，不证明驱动/全系统从未写入")
-        else:
-            add("npu", "UNKNOWN", "观察器中断、窗口不足或证据缺失")
-    else:
-        add("npu", "UNKNOWN", "没有同启动的连续只读监视证据；单凭快照不能证明零写入")
+    add("npu", *npu_verdict(a, b, watch, same, strict_npu_readonly))
     for guard in ("systemd", "kde"):
         vals = [s.get("guards", {}).get("data", {}).get("wrappers_with_sleep", {}).get(guard) for s in (a, b)]
         state = "FAIL" if False in vals else "PASS" if same and all(v is True for v in vals) else "UNKNOWN"
@@ -223,6 +374,8 @@ def main():
         sp = sub.add_parser(name)
         sp.add_argument("--vdf-root", action="append", required=True)
         sp.add_argument("--out", required=True)
+        sp.add_argument("--strict-npu-readonly", action="store_true",
+                        help="strict observer-only capture; do not open any NPU control file")
         if name == "end":
             sp.add_argument("--baseline", required=True)
     sp = sub.add_parser("watch")
@@ -233,13 +386,15 @@ def main():
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--end", required=True)
     sp.add_argument("--npu-report")
+    sp.add_argument("--strict-npu-readonly", action="store_true",
+                    help="require complete zero-write observation; no restoration credit")
     sp.add_argument("--out")
     a = p.parse_args()
     if a.action != "check":
         device_only()
     if a.action == "check":
         w = read_json(output_path(a.npu_report)).get("data") if a.npu_report else None
-        report = compare(read_json(output_path(a.baseline)), read_json(output_path(a.end)), w)
+        report = compare(read_json(output_path(a.baseline)), read_json(output_path(a.end)), w, a.strict_npu_readonly)
         print_report(report)
         if a.out:
             save_json(a.out, report)
@@ -254,9 +409,89 @@ def main():
         print(json.dumps(data, ensure_ascii=False))
         return 0 if data["ok"] and data["data"]["complete"] else 2
     prior = read_json(output_path(a.baseline)) if a.action == "end" else None
-    snap = snapshot(a.vdf_root, prior)
+    snap = snapshot(a.vdf_root, prior, a.strict_npu_readonly)
     save_json(a.out, snap)
-    return 0 if all(snap[k]["ok"] for k in ("kernel", "vdf", "guards")) else 2
+    required = ("kernel", "vdf", "guards") if a.strict_npu_readonly else ("kernel", "vdf", "guards", "npu_snapshot")
+    return 0 if all(snap[k]["ok"] for k in required) else 2
+
+
+# Kept next to the verdict because shipped static tests also exercise the v1 input format.
+def load_tests(loader, tests, pattern):
+    import tempfile
+    import unittest
+    from unittest.mock import patch
+
+    class NpuEvidenceTests(unittest.TestCase):
+        def setUp(self):
+            def sample(begin, end):
+                return {"version": 2, "boot": "qa", "begin": begin, "end": end,
+                        "npu_snapshot": {"ok": True, "data": {"root": [4, 9], "hashes": {"preset": "a"*64}}}}
+            self.before, self.after = sample(2, 3), sample(4, 5)
+            self.watch = {"boot": "qa", "path": str(NPU), "root": [4, 9], "start": 1, "end": 6,
+                          "complete": True, "events": 0}
+
+        def status(self, strict=False):
+            return compare(self.before, self.after, self.watch, strict)["checks"]["npu"]["status"]
+
+        def test_unchanged_needs_complete_matching_observation(self):
+            self.assertEqual(self.status(), "PASS")
+            self.watch["complete"] = False
+            self.assertEqual(self.status(), "UNKNOWN")
+            self.watch.update(complete=True, root=[4, 10])
+            self.assertEqual(self.status(), "UNKNOWN")
+            self.assertEqual(self.status(strict=True), "UNKNOWN")
+
+        def test_restored_value_does_not_excuse_a_write(self):
+            self.watch["events"] = 2
+            self.assertEqual(self.status(), "FAIL")
+            self.assertEqual(self.status(strict=True), "FAIL")
+
+        def test_changed_setting_fails_even_without_events(self):
+            self.after["npu_snapshot"]["data"]["hashes"]["preset"] = "b"*64
+            self.assertEqual(self.status(), "FAIL")
+            self.assertEqual(self.status(strict=True), "FAIL")
+
+        def test_rename_and_restore_in_ancestry_never_earns_zero_change(self):
+            def event(wd, name, mask):
+                return EVENT.pack(wd, mask, 0, len(name)+1) + name + bytes(1)
+            stream = event(7, b"other", 0x40) + event(8, b"preset", 0x8)
+            self.assertEqual(decode_events(stream, 8, {7: {b"power"}}), (1, False))
+            stream += event(7, b"power", 0x40) + event(7, b"power", 0x80)
+            self.assertEqual(decode_events(stream, 8, {7: {b"power"}}), (1, True))
+
+        def test_snapshot_required_unless_check_is_strict(self):
+            self.after["npu_snapshot"] = {"ok": False, "reason": "unavailable"}
+            self.assertEqual(self.status(), "UNKNOWN")
+            self.assertEqual(self.status(strict=True), "PASS")
+            self.watch.pop("events")
+            self.assertEqual(self.status(strict=True), "UNKNOWN")
+
+        def test_probe_error_or_forged_receipt_is_not_a_snapshot(self):
+            self.before["npu_snapshot"]["data"]["hashes"] = {"other": "a"*64}
+            self.assertEqual(self.status(), "UNKNOWN")
+            self.after["begin"] = float("nan")
+            self.assertEqual(self.status(strict=True), "UNKNOWN")
+
+        @unittest.skipUnless(sys.platform.startswith("linux"), "Linux directory descriptor semantics")
+        def test_read_only_synthetic_nodes_and_links(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "power"
+                root.mkdir()
+                preset = root / "preset"
+                preset.write_bytes(b"fixture")
+                (root / "unrelated").write_bytes(b"unread")
+                with patch.dict(globals(), {"NPU": root}):
+                    self.assertEqual(npu_snapshot()["hashes"], {"preset": hashlib.sha256(b"fixture").hexdigest()})
+                    (root / "profile").symlink_to(preset)
+                    with self.assertRaises(ValueError):
+                        npu_snapshot()
+                alias = root.parent / "alias"
+                alias.symlink_to(root, target_is_directory=True)
+                with patch.dict(globals(), {"NPU": alias}), self.assertRaises(OSError):
+                    npu_snapshot()
+
+    tests.addTests(loader.loadTestsFromTestCase(NpuEvidenceTests))
+    return tests
 
 
 if __name__ == "__main__":

@@ -2,13 +2,10 @@
 //!
 //! A declaration is compiled into Aurora. The plugin page can never supply or
 //! alter the endpoint, protocol, identities or hashes. The one target here is
-//! Wine Cellar 0.1.7's fixed loopback port; its frontend and launcher hashes
-//! were measured from the audited 0.1.7 samples. The backend binary hash is
-//! deliberately absent from the repository, so `backend_sha256` is None and
-//! "Always allow" stays disabled until a read-only measurement supplies it
-//! (compat decision K09-D3). The running backend is still verified against the
-//! Loader-owned plugin process tree and the installed file path before any
-//! connection.
+//! Wine Cellar 0.1.7's fixed loopback port. Frontend, launcher and backend
+//! are all pinned to the audited 0.1.7 declaration. A read grant is scoped
+//! to this declaration and is not authority to select, install or remove a
+//! tool. The running process and connected peer are verified separately.
 
 use super::super::inventory::{Plugin, Status};
 use serde_json::{Value, json};
@@ -68,6 +65,12 @@ static WINE_CELLAR: Declaration = Declaration {
     capability: "wine_cellar.local.read",
     disclosure: "Wine Cellar is asking to read its local backend status: installed compatibility tools, the games using them, available updates and backend notifications. The connection only goes to the verified local Wine Cellar backend on this device. Aurora sends no write operations, though the backend may read Steam config or ensure its compatibility tools directory exists.",
 };
+
+/// The declared endpoint is not available through a generic HTTP/WS proxy.
+/// Nor may the declared plugin use that proxy to choose another endpoint.
+pub(super) fn allows_general_proxy(plugin_name: &str, port: u16) -> bool {
+    plugin_name != WINE_CELLAR.plugin_name && port != WINE_CELLAR.target.1
+}
 
 pub(super) fn wine_cellar() -> &'static Declaration {
     &WINE_CELLAR

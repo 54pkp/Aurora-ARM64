@@ -17,7 +17,7 @@ use runtime::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -55,6 +55,16 @@ enum ReviewKind {
     },
 }
 impl Review {
+    // Last display boundary: a legacy/injected review must not put raw URL credentials
+    // on the native sheet either. Malformed/pre-truncated JSON is not safe to show.
+    fn display_args(&self) -> std::borrow::Cow<'_, str> {
+        if self.method != "open_external_url" {
+            return std::borrow::Cow::Borrowed(&self.args);
+        }
+        let args = serde_json::from_str::<Vec<Value>>(&self.args).unwrap_or_default();
+        super::redaction::external_url_args_display(&args).into()
+    }
+
     pub(super) fn bridge(id: u64, until: Instant, persistent: bool, disclosure: &'static str, root: bool) -> Self {
         Self {
             id,
@@ -98,6 +108,7 @@ pub(super) struct Host {
     save_failed: Option<u64>,
     bridge: Option<BridgeStatus>,
     read_only: bool,
+    view_read_only: Arc<AtomicBool>, // Presentation only; never grants a capability.
     always_render: bool,
     paused: bool,
     fixture: bool,
@@ -278,7 +289,9 @@ impl Host {
         let (actions, recv) = mpsc::channel(40);
         let (send, events) = mpsc::channel(32);
         let (ui_tx, ui_actions) = mpsc::channel(16);
+        let view_read_only = Arc::new(AtomicBool::new(read_only));
         let client = runtime::Client {
+            view_read_only: Arc::clone(&view_read_only),
             events: send,
             frames: frames.clone(),
             ctx: rows.ui.ctx().clone(),
@@ -442,6 +455,7 @@ impl Host {
             warning: false,
             save_failed: None,
             bridge: None,
+            view_read_only,
             read_only,
             always_render: false,
             paused: false,
@@ -825,10 +839,19 @@ impl Host {
     // created. It shows the full method and arguments, keeps Deny as the
     // default focus, and never activates on a held/repeated Enter or Space.
     fn review_sheet(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
+        let heading = match self.reviews.front()?.kind {
+            ReviewKind::LocalBridge { .. } => t!("Local read-only connection"),
+            ReviewKind::ReportPreview { .. } => t!("Diagnostic report preview"),
+            ReviewKind::Request => t!("Plugin request"),
+        };
+        super::with_review_heading(rows, heading, |rows| self.review_body(rows, name, version, root))
+    }
+
+    fn review_body(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
         let (id, until, persistent, kind, text) = {
             let review = self.reviews.front()?;
             let text = if matches!(review.kind, ReviewKind::Request | ReviewKind::ReportPreview { .. }) {
-                format!("{}\n{}", review.method, review.args)
+                format!("{}\n{}", review.method, review.display_args())
             } else {
                 String::new()
             };
@@ -841,13 +864,6 @@ impl Host {
         let version = if displayable(version) { version } else { unknown };
         let local = matches!(kind, ReviewKind::LocalBridge { .. });
         let report_preview = matches!(kind, ReviewKind::ReportPreview { .. });
-        rows.heading(if local {
-            t!("Local read-only connection")
-        } else if report_preview {
-            t!("Diagnostic report preview")
-        } else {
-            t!("Plugin request")
-        });
         rows.note(&t!("{name} · {version}", name = name, version = version));
         if self.save_failed == Some(id) {
             rows.note(t!("Could not save permanent permission. The request was not run."));
@@ -1058,7 +1074,7 @@ impl Host {
         if !self.reviews.is_empty() && !self.editing() {
             return self.review(rows, plugin);
         }
-        let status = if self.read_only { t!("Read only") } else { "" };
+        let status = super::view_access_badge(self.read_only || self.view_read_only.load(Ordering::Relaxed));
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
         if rows.button(qa_id("decky-back"), icons::BACK, name, status, false) {
             return Some(Navigation::Back);
@@ -1146,6 +1162,7 @@ mod tests {
             save_failed: None,
             bridge: None,
             read_only: false,
+            view_read_only: Arc::default(),
             always_render: false,
             paused: false,
             fixture: true,
@@ -2048,6 +2065,22 @@ mod tests {
                 "recoverable fault should render the >=44px Reconnect Decky button"
             );
         }
+    }
+
+    #[test]
+    fn popup_display_redacts_legacy_external_url_and_malformed_previews() {
+        let mut review = Review { id: 1, method: "open_external_url".into(),
+            args: r#"[{"url":"http://127.0.0.1:9090/ui/yacd/?port=9090&secret=synthetic-host-secret"}]"#.into(),
+            until: Instant::now() + Duration::from_secs(10), persistent: false, kind: ReviewKind::Request };
+        assert!(review.display_args().contains("/ui/yacd/?port=9090&secret=[REDACTED]"));
+        assert!(!review.display_args().contains("synthetic-host-secret"));
+        review.args.pop(); // Simulate a legacy raw preview clipped in the middle of JSON.
+        assert!(!review.display_args().contains("synthetic-host-secret"));
+        let (host, _, _) = harness();
+        assert!(!host.read_only && !host.view_read_only.load(Ordering::Relaxed));
+        host.view_read_only.store(true, Ordering::Relaxed);
+        assert!(!host.read_only); // A change to the badge does not change any action gate.
+        assert!(!super::super::view_access_badge(host.view_read_only.load(Ordering::Relaxed)).is_empty());
     }
 
     #[test]

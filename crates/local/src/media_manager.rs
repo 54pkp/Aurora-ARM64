@@ -43,6 +43,9 @@ pub struct LocalMediaItem {
     pub thumbnail_path: Option<PathBuf>,
     pub captured_epoch_secs: u64,
     pub size_bytes: u64,
+    /// Container-declared duration, rounded up to whole seconds; never inferred from bitrate.
+    #[serde(default)]
+    pub duration_secs: Option<u32>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub favorite: bool,
@@ -62,6 +65,7 @@ impl Default for LocalMediaItem {
             thumbnail_path: None,
             captured_epoch_secs: 0,
             size_bytes: 0,
+            duration_secs: None,
             width: None,
             height: None,
             favorite: false,
@@ -91,6 +95,7 @@ impl LocalMediaItem {
             thumbnail_path: None,
             captured_epoch_secs,
             size_bytes,
+            duration_secs: None,
             width: None,
             height: None,
             favorite: false,
@@ -587,6 +592,98 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
     Ok(items)
 }
 
+/// Read only bounded container metadata from an already-open regular file; no decoder,
+/// subprocess or network access. Incomplete/live/unknown headers have no duration.
+pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    fn bytes<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
+        let mut b = [0u8; N]; r.read_exact(&mut b).ok()?; Some(b)
+    }
+    fn seconds(value: f64) -> Option<u32> {
+        (value.is_finite() && value > 0.0 && value <= u32::MAX as f64)
+            .then(|| value.ceil() as u32)
+    }
+    fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64) -> Option<u32> {
+        let mut in_movie = false;
+        for _ in 0..256 {
+            if pos.checked_add(8)? > limit { break; }
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            let size = u32::from_be_bytes(bytes(r)?);
+            let kind = bytes::<4>(r)?;
+            let len = match size { 0 => limit - pos, 1 => u64::from_be_bytes(bytes(r)?), n => n as u64 };
+            let payload = r.stream_position().ok()?;
+            let end = pos.checked_add(len)?;
+            if end < payload || end > limit { return None; }
+            match (&kind, in_movie) {
+                (b"moov", false) => { in_movie = true; limit = end; pos = payload; }
+                (b"mvhd", true) => {
+                    let version = bytes::<1>(r)?[0];
+                    let (offset, count) = match version { 0 => (12, 4), 1 => (20, 8), _ => return None };
+                    if payload.checked_add(offset + 4 + count)? > end { return None; }
+                    r.seek(SeekFrom::Start(payload + offset)).ok()?;
+                    let scale = u32::from_be_bytes(bytes(r)?) as u64;
+                    let ticks = if count == 4 {
+                        let n = u32::from_be_bytes(bytes(r)?);
+                        if n == u32::MAX { return None; } u64::from(n)
+                    } else {
+                        let n = u64::from_be_bytes(bytes(r)?);
+                        if n == u64::MAX { return None; } n
+                    };
+                    if scale == 0 || ticks == 0 { return None; }
+                    return u32::try_from(ticks.div_ceil(scale)).ok();
+                }
+                _ => pos = end,
+            }
+        }
+        None
+    }
+    fn vint(r: &mut impl Read, id: bool) -> Option<(u64, bool)> {
+        let first = bytes::<1>(r)?[0];
+        let n = first.leading_zeros() as usize + 1;
+        if n > if id { 4 } else { 8 } { return None; }
+        let mut value = u64::from(if id { first } else { first & !(1 << (8 - n)) });
+        for _ in 1..n { value = (value << 8) | u64::from(bytes::<1>(r)?[0]); }
+        Some((value, !id && value == (1u64 << (7 * n)) - 1))
+    }
+    fn ebml(r: &mut (impl Read + Seek), mut limit: u64) -> Option<u32> {
+        let (mut level, mut scale, mut duration) = (0, 1_000_000u64, None);
+        let mut pos = 0u64;
+        for _ in 0..256 {
+            if pos >= limit { break; }
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            let (tag, _) = vint(r, true)?;
+            let (len, unknown) = vint(r, false)?;
+            let payload = r.stream_position().ok()?;
+            let end = if unknown && tag == 0x18538067 { limit } else {
+                if unknown { return None; } payload.checked_add(len)?
+            };
+            if end > limit || payload > end { return None; }
+            match (level, tag) {
+                (0, 0x18538067) | (1, 0x1549A966) => { level += 1; pos = payload; limit = end; }
+                (2, 0x2AD7B1) if (1..=8).contains(&len) => {
+                    let mut raw = [0u8; 8];
+                    r.read_exact(&mut raw[(8-len) as usize..]).ok()?;
+                    scale = u64::from_be_bytes(raw); pos = end;
+                }
+                (2, 0x4489) => {
+                    duration = Some(match len {
+                        4 => f32::from_be_bytes(bytes(r)?) as f64,
+                        8 => f64::from_be_bytes(bytes(r)?),
+                        _ => return None,
+                    });
+                    pos = end;
+                }
+                _ => pos = end,
+            }
+        }
+        seconds(duration? * scale as f64 / 1_000_000_000.0)
+    }
+
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len) } else { mp4(r, 0, len) }
+}
+
 /// Safely enumerate local Aurora game recording clips (`aurora_clip_<app_id>_*.{mp4,mkv}`,
 /// `aurora_replay_<app_id>_*.{mp4,mkv}`) under `root` (e.g. `$XDG_DATA_HOME/aurora/recordings/`).
 ///
@@ -598,6 +695,12 @@ pub fn scan_recordings_dir(
 ) -> Result<Vec<LocalMediaItem>, MediaError> {
     if contains_traversal_or_invalid_component(root) {
         return Err(MediaError::PathTraversal(root.to_path_buf()));
+    }
+    for ancestor in root.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+        let m = fs::symlink_metadata(ancestor).map_err(|source| MediaError::Io {
+            path: ancestor.to_path_buf(), source,
+        })?;
+        if crate::is_symlink_or_reparse(&m) { return Err(MediaError::SymlinkEscape(ancestor.to_owned())); }
     }
     let root_meta = fs::symlink_metadata(root).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
@@ -642,19 +745,25 @@ pub fn scan_recordings_dir(
             continue;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
+        let file = {
             use rustix::fs::{Mode, OFlags, open};
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let Ok(fd) = open(&path, flags, Mode::empty()) else {
-                continue;
-            };
-            let file = fs::File::from(fd);
-            let Ok(fmeta) = file.metadata() else {
-                continue;
-            };
-            if !fmeta.is_file() || fmeta.len() == 0 {
-                continue;
-            }
+            open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty()).ok().map(fs::File::from)
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(&path).ok()
+        };
+        #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
+        let file = fs::File::open(&path).ok();
+        let Some(mut file) = file else { continue; };
+        let Ok(fmeta) = file.metadata() else { continue };
+        if crate::is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() != meta.len() { continue; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) { continue; }
         }
 
         let file_name = path
@@ -678,15 +787,22 @@ pub fn scan_recordings_dir(
         let rel = path.strip_prefix(&canonical_root).unwrap_or(&path);
         let id = format!("recordings/{}", rel.to_string_lossy().replace('\\', "/"));
 
-        items.push(LocalMediaItem::new(
-            id,
-            app_id,
-            game_name,
-            MediaKind::Clip,
-            path,
-            captured_epoch_secs,
-            meta.len(),
-        ));
+        let mut item = LocalMediaItem::new(id, app_id, game_name, MediaKind::Clip, path,
+            captured_epoch_secs, meta.len());
+        item.duration_secs = clip_duration_secs(&mut file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let cache = canonical_root.join(".thumbnails");
+            if fs::symlink_metadata(&cache).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_dir()) {
+                let thumb = cache.join(format!("thumb_{}_{}_{}_{}_{}.jpg", fmeta.dev(), fmeta.ino(),
+                    fmeta.len(), fmeta.mtime(), fmeta.mtime_nsec()));
+                if fs::symlink_metadata(&thumb).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_file() && m.len() > 0) {
+                    item.thumbnail_path = Some(thumb);
+                }
+            }
+        }
+        items.push(item);
     }
 
     items.sort_by(|a, b| {
@@ -1589,6 +1705,21 @@ mod tests {
             };
             assert_eq!(query_media(&base, &filter), query_media(&reversed, &filter));
         }
+    }
+
+    #[test]
+    fn synthetic_movie_and_webm_metadata_never_estimate_from_size() {
+        use std::io::Cursor;
+        let mut mp4 = Vec::from([0,0,0,36,b'm',b'o',b'o',b'v', 0,0,0,28,b'm',b'v',b'h',b'd']);
+        mp4.extend([0;12]); mp4.extend(1000u32.to_be_bytes()); mp4.extend(9401u32.to_be_bytes());
+        assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), Some(10));
+        mp4.pop();
+        assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), None);
+        let mut webm = vec![0x1a,0x45,0xdf,0xa3,0x80,0x18,0x53,0x80,0x67,0xff,
+                            0x15,0x49,0xa9,0x66,0x87,0x44,0x89,0x84];
+        webm.extend(1500.0f32.to_be_bytes());
+        assert_eq!(clip_duration_secs(&mut Cursor::new(&webm)), Some(2));
+        assert_eq!(clip_duration_secs(&mut Cursor::new([0u8;256])), None);
     }
 
     #[test]

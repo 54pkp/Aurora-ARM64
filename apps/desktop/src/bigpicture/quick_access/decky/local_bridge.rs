@@ -2,9 +2,9 @@
 //!
 //! Preserves the existing Wine Cellar WebSocket bridge manager while adding a
 //! generalized, version- and hash-agnostic procfs-verified Loopback Service
-//! Proxy so ANY Decky v3 plugin with a local loopback daemon (Wine Cellar
-//! 0.1.7 / 0.1.8+, Clash Mihomo `:9090`, etc.) can be safely verified and
-//! bridged without per-plugin version/hash hardcoding:
+//! Proxy for non-declared Decky plugins with a local loopback daemon (such as
+//! Clash Mihomo on :9090). The Wine Cellar port is reserved for its declared
+//! protocol and may never be reached through the generic proxy:
 //!
 //! * accepts only `http://` or `ws://` loopback targets (`127.0.0.1`,
 //!   `localhost`, `[::1]`) on unprivileged ports (`>= 1024`), explicitly
@@ -556,6 +556,9 @@ pub(super) fn verify_loopback_ws_in_proc(
         return Err(LoopbackVerifyError::ForbiddenPort);
     }
     let target = declaration::validate_loopback_ws_url(raw_url).ok_or(LoopbackVerifyError::InvalidUrl)?;
+    if !declaration::allows_general_proxy(plugin_name, target.port) {
+        return Err(LoopbackVerifyError::ForbiddenPort);
+    }
     let plugin_policy = LoopbackPolicy::PluginOwned {
         plugin_name: plugin_name.to_owned(),
     };
@@ -835,6 +838,9 @@ impl LoopbackHttpStreams {
         req: &LoopbackHttpRequest,
     ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
         let target = parse_loopback_http_target(&req.url)?;
+        if !declaration::allows_general_proxy(plugin_name, target.port) {
+            return Err(LoopbackVerifyError::ForbiddenPort);
+        }
         let verify_target = target.clone();
         let policy = loopback_policy_for_plugin(plugin_name, target.port);
         tokio::task::spawn_blocking(move || verify_loopback_listener(&verify_target, &policy))
@@ -897,6 +903,9 @@ impl LoopbackHttpStreams {
         }
 
         let target = parse_loopback_http_target(&req.url)?;
+        if !declaration::allows_general_proxy(plugin_name, target.port) {
+            return Err(LoopbackVerifyError::ForbiddenPort);
+        }
         let policy = loopback_policy_for_plugin(plugin_name, target.port);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let task_tx = tx.clone();
@@ -1378,6 +1387,7 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
     #[tokio::test]
     async fn execute_oneshot_blocks_forbidden_targets_before_procfs() {
         for (url, expected) in [
+            ("http://127.0.0.1:8887/", LoopbackVerifyError::ForbiddenPort),
             ("http://127.0.0.1:1337/auth/token", LoopbackVerifyError::ForbiddenPort),
             ("http://127.0.0.1:80/", LoopbackVerifyError::ForbiddenPort),
             ("http://example.com:9090/configs", LoopbackVerifyError::NonLoopbackHost),
@@ -1473,6 +1483,20 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
             ),
             Err(LoopbackVerifyError::WrongOwner)
         );
+    }
+
+    #[test]
+    fn declared_service_cannot_be_reached_through_the_generic_proxy() {
+        let absent = Path::new("/this-fixture-does-not-exist");
+        for (plugin, url) in [
+            ("Other", "ws://localhost:8887/"),
+            ("Wine Cellar", "ws://localhost:8887/"),
+            ("Wine Cellar", "ws://127.0.0.1:9090/"),
+        ] {
+            assert_eq!(verify_loopback_ws_in_proc(absent, plugin, url, 1000),
+                Err(LoopbackVerifyError::ForbiddenPort));
+        }
+        assert!(declaration::allows_general_proxy("Other", 9090));
     }
 
     #[cfg(unix)]

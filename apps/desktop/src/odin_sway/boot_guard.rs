@@ -7,9 +7,9 @@
 //! failures reach [`MAX_CONSECUTIVE_FAILURES`] within [`FAILURE_WINDOW_SECS`].
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -111,17 +111,12 @@ pub(super) fn save(path: &Path, state: &BootGuardState) -> io::Result<()> {
             .create(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    let tmp = parent.join(format!(".sway-boot-guard.{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    // Exclusive, mode-0600 temp file. An old PID's file (or link) cannot
+    // block a future boot or redirect the counter write.
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -219,6 +214,96 @@ pub(super) fn fallback_message(failures: u32, last_error: &str, path: Option<&Pa
 mod tests {
     use super::*;
 
+    // Keep this fixture runnable directly with a POSIX shell on a build host
+    // that cannot run the Linux Rust test binary.
+    const PACKAGED_HANDOFF_FIXTURE: &str = r#"set -eu
+# Sandboxed integration: fake both session drivers, the desktop and the vendor
+# executable. No display, D-Bus, device node, service, real logout or cargo.
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK I3SOCK GAMESCOPE_WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AURORA_ISOLATED_PROBE AURORA_DESKTOP_FALLBACK_ACTIVE AURORA_SESSION_HANDOFF
+bundle="$PWD/bundle with spaces"; export bundle
+mkdir -p "$bundle/libexec" "$PWD/runtime"
+chmod 700 "$PWD/runtime"
+export XDG_SESSION_ID=fixture XDG_RUNTIME_DIR="$PWD/runtime" log="$PWD/log"
+export AURORA_DESKTOP_FALLBACK="$bundle/plasma" AURORA_OFFICIAL_STEAM_SESSION="$bundle/steam"
+cp "$1/launch-aurora" "$1/start-aurora-sway" "$bundle/"
+: > "$bundle/libexec/odin3-shell-graphics"
+cat > "$bundle/aurora" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$1:$2" = --odin-sway:--drm ]
+echo aurora >> "$log"
+case "$scenario" in
+  guard) exit 75 ;;
+  clean) exit 0 ;;
+  *) if [ "$(grep -c '^aurora$' "$log")" -eq 1 ]; then
+       "$bundle/launch-aurora" --switch-to-desktop
+       # No overwrite by a duplicate or a wrong-phase choice.
+       if "$bundle/launch-aurora" --switch-to-desktop 2>/dev/null; then exit 91; fi
+       if "$bundle/launch-aurora" --return-to-official-steam 2>/dev/null; then exit 92; fi
+       if [ "$scenario" = cancelled ]; then "$bundle/launch-aurora" --cancel-session-switch; fi
+       if [ "$scenario" = crash ]; then exit 42; fi
+     fi ;;
+esac
+MOCK
+cat > "$bundle/start-aurora-wayland" <<'MOCK'
+#!/bin/sh
+[ "$1" = --managed-drm ] || exit 93
+exec "$bundle/aurora" --odin-sway --drm
+MOCK
+cat > "$bundle/plasma" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$AURORA_DESKTOP_FALLBACK_ACTIVE" = 1 ]
+desk="$AURORA_SESSION_HANDOFF/menu/applications"
+grep -F -- "--return-to-game-mode \"$AURORA_SESSION_HANDOFF\"" "$desk/aurora-return-game.desktop" > /dev/null
+grep -F -- "--return-to-official-steam \"$AURORA_SESSION_HANDOFF\"" "$desk/aurora-return-steam.desktop" > /dev/null
+[ "${XDG_DATA_DIRS%%:*}" = "$AURORA_SESSION_HANDOFF/menu" ]
+echo plasma >> "$log"
+case "$scenario" in
+  roundtrip) "$bundle/launch-aurora" --return-to-game-mode "$AURORA_SESSION_HANDOFF" ;;
+  steam) "$bundle/launch-aurora" --return-to-official-steam ;;
+esac
+MOCK
+printf '%s\n' '#!/bin/sh' 'echo steam >> "$log"' > "$bundle/steam"
+chmod +x "$bundle"/aurora "$bundle"/plasma "$bundle"/steam "$bundle"/launch-aurora "$bundle"/start-aurora-*
+for driver in sway kwin; do
+  for scenario in roundtrip cancelled crash clean steam guard; do
+    export scenario
+    [ "$driver:$scenario" != kwin:guard ] || continue
+    : > "$log"
+    status=0
+    if [ "$driver" = sway ]; then "$bundle/start-aurora-sway" --drm || status=$?;
+    else "$bundle/launch-aurora" --manage-session kwin --drm || status=$?; fi
+    case "$scenario" in
+      roundtrip) expected='aurora plasma aurora '; code=0 ;;
+      cancelled|clean) expected='aurora '; code=0 ;;
+      crash) expected='aurora '; code=42 ;;
+      steam) expected='aurora plasma steam '; code=0 ;;
+      guard) expected='aurora plasma '; code=0 ;;
+    esac
+    test "$status:$(tr '\n' ' ' < "$log")" = "$code:$expected"
+    set -- "$XDG_RUNTIME_DIR"/aurora-return.*; [ ! -e "$1" ]
+    printf 'ok %s/%s\n' "$driver" "$scenario"
+  done
+done
+: > "$log"
+if DISPLAY=:fixture "$bundle/start-aurora-sway" --drm; then exit 94; fi
+if AURORA_ISOLATED_PROBE=1 "$bundle/start-aurora-sway" --drm; then exit 95; fi
+if "$bundle/launch-aurora" --return-to-game-mode "$XDG_RUNTIME_DIR"; then exit 96; fi
+[ ! -s "$log" ]; echo 'ok live-seat, probe, foreign marker denied'
+"#;
+
+    #[test]
+    fn packaged_session_owner_obeys_explicit_handoffs_and_never_replaces_a_live_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/odin3");
+        let status = std::process::Command::new("sh")
+            .args(["-c", PACKAGED_HANDOFF_FIXTURE, "handoff-fixture"])
+            .arg(packaging).current_dir(dir.path()).status().unwrap();
+        assert!(status.success());
+    }
+
+
     #[test]
     fn first_boot_failure_falls_back_to_stock_and_bounded_failures_trip_desktop_fallback() {
         let mut state = BootGuardState::default();
@@ -302,6 +387,24 @@ mod tests {
         assert!(!is_healthy_session(false, Duration::from_secs(MIN_HEALTHY_UPTIME_SECS - 1)));
         record_healthy(&mut state);
         assert_eq!(state, BootGuardState::default());
+    }
+
+    #[test]
+    fn persisted_three_failures_then_healthy_session_starts_a_new_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guard.json");
+        for launch in 1..=3 {
+            let mut state = load(&path);
+            assert_eq!(record_failure(&mut state, 100 + launch, "startup"), launch == 3);
+            save(&path, &state).unwrap();
+        }
+        assert!(matches!(evaluate(&load(&path), 104, false),
+            BootDecision::FallbackToDesktop { failures: 3, .. }));
+        clear(&path);
+        let mut fresh = load(&path);
+        assert_eq!(evaluate(&fresh, 105, false), BootDecision::Proceed);
+        assert!(!record_failure(&mut fresh, 106, "new failure"));
+        assert_eq!(fresh.consecutive_failures, 1);
     }
 
     #[test]

@@ -696,7 +696,6 @@ impl Panel {
             self.armada_pending = None;
             self.armada_apply_pending = None;
             self.armada_unconfirmed = None;
-            self.armada_telemetry = None;
             self.armada_requested = false;
             self.armada_checked = None;
             #[cfg(target_os = "linux")]

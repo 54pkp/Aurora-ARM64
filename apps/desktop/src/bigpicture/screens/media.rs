@@ -115,6 +115,7 @@ struct MediaEntry {
     modified: SystemTime,
     name: std::ffi::OsString,
     size_bytes: u64,
+    duration_secs: Option<u32>,
     source: EntrySource,
 }
 
@@ -184,6 +185,7 @@ struct Album {
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
     sizes: Vec<u64>,
+    durations: Vec<Option<u32>>,
     sources: Vec<EntrySource>,
     at: usize,
     label: String,
@@ -427,6 +429,11 @@ fn scan_filtered_with_recordings(
                     modified,
                     name: entry.file_name(),
                     size_bytes: meta.len(),
+                    duration_secs: if is_clip_file(&entry.path()) {
+                        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(fd(dir).join(entry.file_name())).ok().and_then(|mut file|
+                                local::media_manager::clip_duration_secs(&mut file))
+                    } else { None },
                     source: EntrySource::Primary,
                 });
             }
@@ -462,7 +469,7 @@ fn scan_filtered_with_recordings(
                 if parsed_app != Some(game) {
                     continue;
                 }
-                let Ok(file) = OpenOptions::new()
+                let Ok(mut file) = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(fd(&rec_fd).join(&name))
@@ -476,7 +483,8 @@ fn scan_filtered_with_recordings(
                     continue;
                 }
                 let modified = if parsed_ts > 0 {
-                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(parsed_ts)
+                    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(parsed_ts))
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
                 } else {
                     meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
                 };
@@ -484,6 +492,7 @@ fn scan_filtered_with_recordings(
                     modified,
                     name,
                     size_bytes: meta.len(),
+                    duration_secs: local::media_manager::clip_duration_secs(&mut file),
                     source: EntrySource::Recordings,
                 });
             }
@@ -498,6 +507,7 @@ fn scan_filtered_with_recordings(
 
     sort_entries(&mut files, order);
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
+    let durations = files.iter().map(|entry| entry.duration_secs).collect();
     let sources = files.iter().map(|entry| entry.source).collect();
     let names = files.into_iter().map(|entry| entry.name).collect();
     Ok(Some(Album {
@@ -507,6 +517,7 @@ fn scan_filtered_with_recordings(
         recordings_path,
         names,
         sizes,
+        durations,
         sources,
         at: 0,
         label: String::new(),
@@ -539,20 +550,9 @@ fn load_with_missing_fallback<T>(
     (!names.is_empty()).then_some(Err(ShotError::Missing))
 }
 
-const CLIP_THUMB_DIR_NAME: &str = "clip-thumbs";
-
-/// Resolve `$XDG_CACHE_HOME/aurora/clip-thumbs` for local clip first-frame thumbnails.
+/// Store derived frames beside the private recordings, never in a Steam directory.
 fn default_clip_thumb_cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
-        let base = PathBuf::from(xdg);
-        if base.is_absolute() {
-            return Some(base.join("aurora").join(CLIP_THUMB_DIR_NAME));
-        }
-    }
-    directories::BaseDirs::new()
-        .map(|d| d.cache_dir().join("aurora").join(CLIP_THUMB_DIR_NAME))
+    recording::default_recordings_dir().map(|p| p.join(".thumbnails"))
 }
 
 /// Deterministic, path-safe cache filename keyed by `(dev, ino, len, mtime, mtime_nsec)`.
@@ -572,13 +572,7 @@ fn clip_thumbnail_cache_path(cache_dir: &Path, stamp: FileStamp) -> Option<PathB
     {
         return None;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(cache_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-    } else if std::fs::create_dir_all(cache_dir).is_err() {
-        return None;
-    }
+    recording::ensure_safe_directory(cache_dir).ok()?;
     let thumb_path = cache_dir.join(clip_thumbnail_cache_key(stamp));
     if let Ok(meta) = std::fs::symlink_metadata(&thumb_path)
         && (meta.file_type().is_symlink() || !meta.is_file())
@@ -595,8 +589,9 @@ fn run_ffmpeg_thumb_once(
     seek_arg: &str,
     timeout: std::time::Duration,
 ) -> bool {
-    let Ok(mut child) = std::process::Command::new(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", seek_arg, "-i"])
+    let Ok(mut child) = recording::media_command(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
+               "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-ss", seek_arg, "-i"])
         .arg(clip_path)
         .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
         .arg(tmp_path)
@@ -642,11 +637,8 @@ fn extract_or_load_clip_thumbnail(
         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
     {
         let ffmpeg = recording::ffmpeg_binary()?;
-        let tmp_path = cache_dir.join(format!(
-            ".thumb_tmp_{}_{}.jpg",
-            std::process::id(),
-            clip_stamp.1
-        ));
+        let tmp_dir = tempfile::tempdir_in(&cache_dir).ok()?;
+        let tmp_path = tmp_dir.path().join("frame.jpg");
         let ok = run_ffmpeg_thumb_once(
             &ffmpeg,
             clip_path,
@@ -717,13 +709,13 @@ fn find_clip_player() -> Option<ClipPlayer> {
 fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::process::Command {
     match player {
         ClipPlayer::Mpv(bin) => {
-            let mut cmd = std::process::Command::new(bin);
+            let mut cmd = recording::media_command(bin);
             cmd.args(["--fs", "--keep-open=no", "--osc=yes", "--"])
                 .arg(clip_path);
             cmd
         }
         ClipPlayer::GstPlay(bin) => {
-            let mut cmd = std::process::Command::new(bin);
+            let mut cmd = recording::media_command(bin);
             cmd.arg("--interactive").arg(clip_path);
             cmd
         }
@@ -886,7 +878,7 @@ impl Album {
     /// Exact local path of the currently selected media item when still anchored
     /// to this open album, for display, playback, trimming, and locate/copy actions.
     fn current_local_path(&self) -> Option<PathBuf> {
-        self.entry_path(self.at)
+        self.backup_path()
     }
 
     fn current_kind(&self) -> Option<MediaKind> {
@@ -928,6 +920,9 @@ impl Album {
                     self.names.remove(self.at);
                     if self.at < self.sizes.len() {
                         self.sizes.remove(self.at);
+                    }
+                    if self.at < self.durations.len() {
+                        self.durations.remove(self.at);
                     }
                     if self.at < self.sources.len() {
                         self.sources.remove(self.at);
@@ -1036,10 +1031,11 @@ fn build_steam_media_items(
                 .unwrap_or(0);
             let timestamp = match item.kind {
                 MediaKind::Clip if size > 0 => {
-                    let dur = recording::estimate_clip_duration_secs(size, recording::RecordingQuality::Medium);
+                    let duration = parsed_idx.and_then(|i| album.durations.get(i).copied().flatten())
+                        .map(recording::format_duration_secs).unwrap_or_else(|| t!("Duration unknown").into());
                     format!(
                         "{} · {}",
-                        recording::format_duration_secs(dur),
+                        duration,
                         recording::format_size_bytes(size)
                     )
                 }
@@ -1188,7 +1184,7 @@ impl TrimModalState {
         if !is_clip_file(&source_path) {
             return None;
         }
-        let max_end = total_duration_secs.max(2);
+        let max_end = total_duration_secs.max(1);
         Some(Self {
             source_path,
             label,
@@ -2234,9 +2230,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
-    let show_trim = has_inspected
+    let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
-    let show_play = show_trim;
+    let show_trim = show_play && bp.media.album.as_ref().is_some_and(|a|
+        a.sources.get(a.at) == Some(&EntrySource::Recordings) && a.durations.get(a.at).copied().flatten().is_some());
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -2353,7 +2350,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
-            let duration = recording::estimate_clip_duration_secs(size_bytes, recording::RecordingQuality::Medium);
+            let duration = album.durations.get(album.at).copied().flatten()?;
             TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
         });
         if let Some(trim_state) = pending_trim {
@@ -2468,10 +2465,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             .and_then(|a| a.current_size_bytes())
             .filter(|&sz| sz > 0)
             .map(|sz| {
-                let dur = recording::estimate_clip_duration_secs(sz, recording::RecordingQuality::Medium);
+                let duration = album.and_then(|a| a.durations.get(a.at).copied().flatten())
+                    .map(recording::format_duration_secs).unwrap_or_else(|| t!("Duration unknown").into());
                 format!(
                     " · {} · {}",
-                    recording::format_duration_secs(dur),
+                    duration,
                     recording::format_size_bytes(sz)
                 )
             })
@@ -2503,9 +2501,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
-    let show_trim = has_inspected
+    let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
-    let show_play = show_trim;
+    let show_trim = show_play && bp.media.album.as_ref().is_some_and(|a|
+        a.sources.get(a.at) == Some(&EntrySource::Recordings) && a.durations.get(a.at).copied().flatten().is_some());
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -2985,7 +2984,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
-            let duration = recording::estimate_clip_duration_secs(size_bytes, recording::RecordingQuality::Medium);
+            let duration = album.durations.get(album.at).copied().flatten()?;
             TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
         });
         if let Some(trim_state) = pending_trim {
@@ -3294,6 +3293,7 @@ mod tests {
             modified: secs,
             name: name.into(),
             size_bytes: 0,
+            duration_secs: None,
             source: EntrySource::Primary,
         };
         let mut forward = vec![

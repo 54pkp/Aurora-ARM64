@@ -927,16 +927,26 @@ impl PowerMonitor {
     }
 
     /// Called only for a confirmed resume, never just a monitor reconnect or
-    /// a fresh menu probe. No power action (or retry) is issued here.
+    /// a fresh menu probe. Refresh an already-used menu without replaying any
+    /// action: physical event0 short presses are owned by armada-powerbuttond,
+    /// and odin_resume supplies the trusted logind wake, not a second key reader.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn on_wake_confirmed(&self) {
         let mut state = lock(&self.shared);
         state.confirmed_wakes = state.confirmed_wakes.wrapping_add(1);
         if state.published.indeterminate == Some(PowerAction::Sleep) {
             state.published.indeterminate = None;
+        }
+        // A previously visible menu must not retain pre-suspend capabilities, even
+        // when a hardware button (rather than our Sleep action) initiated the cycle.
+        // Preserve an uncertain restart/shutdown and never clear a worker-owned write.
+        state.published.capabilities = None;
+        if state.published.indeterminate.is_none() {
             state.published.outcome = None;
-            state.published.capabilities = None;
-            state.published.in_flight = None;
+        }
+        drop(state);
+        if self.started.load(Ordering::Acquire) {
+            self.probe(); // Read-only; refreshes the Odin generation before dispatch.
         }
     }
 
@@ -2087,7 +2097,6 @@ mod tests {
             if late {
                 monitor.set_paused(false);
                 monitor.on_wake_confirmed(); // Resume overtakes the bus timeout.
-                monitor.probe(); // Leave this new-generation menu probe queued.
             }
             release.send(()).unwrap();
             if !late {
@@ -2099,17 +2108,33 @@ mod tests {
                 }
                 monitor.set_paused(false);
                 monitor.on_wake_confirmed();
-                let status = monitor.snapshot();
-                assert!(status.indeterminate.is_none() && status.outcome.is_none());
-                assert!(status.capabilities.is_none());
-                assert!(!monitor.perform(PowerAction::Sleep), "a fresh probe is required");
-                monitor.probe();
+                // No menu reopen/reprobe needed; the confirmed wake queued it.
             }
             let status = loaded(&monitor);
             assert!(status.indeterminate.is_none() && status.outcome.is_none());
             assert_eq!(status.confirm_availability(PowerAction::Sleep), Some(Availability::Ready));
             assert_eq!(fake.inside(|inner| inner.perform_calls), cycle + 1);
         }
+    }
+
+    #[test]
+    fn physical_button_cycles_refresh_an_open_menu_without_sending_power_writes() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        for _ in 0..3 {
+            monitor.set_paused(true);
+            assert!(monitor.snapshot().confirm_availability(PowerAction::Sleep).is_none());
+            let (at_probe, release) = fake.block_availability();
+            monitor.set_paused(false);
+            monitor.on_wake_confirmed();
+            at_probe.recv_timeout(Duration::from_secs(2)).expect("wake capability refresh");
+            assert!(monitor.snapshot().confirm_availability(PowerAction::Sleep).is_none());
+            release.send(()).unwrap();
+            assert_eq!(loaded(&monitor).confirm_availability(PowerAction::Sleep), Some(Availability::Ready));
+        }
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
     }
 
     #[test]

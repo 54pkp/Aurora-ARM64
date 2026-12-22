@@ -2,6 +2,161 @@
 set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
+# A session-local return route. The vendor Steam desktop entry and SDDM defaults
+# are never replaced. The owner starts the next compositor only after the
+# previous one exited; markers are fixed choices, not shell commands or paths.
+private_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' -- "$1")" = "$(id -u):700" ]
+}
+valid_handoff() {
+  case "${XDG_RUNTIME_DIR:-}" in /*) ;; *) return 1 ;; esac
+  [ "${1%/*}" = "$XDG_RUNTIME_DIR" ] || return 1
+  case "${1##*/}" in aurora-return.??????) ;; *) return 1 ;; esac
+  private_dir "$XDG_RUNTIME_DIR" && private_dir "$1"
+}
+request_handoff() {
+  action=$1
+  dir=${2:-${AURORA_SESSION_HANDOFF:-}}
+  valid_handoff "$dir" || { echo "No active Aurora-managed physical session." >&2; return 1; }
+  IFS= read -r phase < "$dir/phase" || return 1
+  case "$phase:$action" in
+    aurora:--switch-to-desktop) target=plasma ;;
+    plasma:--return-to-game-mode) target=aurora ;;
+    plasma:--return-to-official-steam) target=steam ;;
+    aurora:--cancel-session-switch|plasma:--cancel-session-switch)
+      rm -f -- "$dir/next"; return ;;
+    *) echo "Session action not valid in $phase." >&2; return 1 ;;
+  esac
+  # Atomic, non-clobbering publication. A simultaneous click cannot replace an
+  # existing request; only the owner consumes it after the session has exited.
+  if ! ln -T -- "$dir/to-$target" "$dir/next"; then
+    echo "A session switch is already pending; cancel it before choosing another." >&2
+    return 1
+  fi
+  if [ "$phase" = plasma ]; then
+    echo "Log out of Plasma normally to finish (cancel: launch-aurora --cancel-session-switch)." >&2
+    # Ask Plasma to display its normal save/logout dialog. Never force a logout,
+    # stop a system unit or kill the graphical session if it is unavailable.
+    [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] || return 0
+    for dbus in /usr/bin/qdbus6 /usr/bin/qdbus-qt6 /usr/bin/qdbus; do
+      if [ -x "$dbus" ]; then
+        "$dbus" org.kde.LogoutPrompt /LogoutPrompt org.kde.LogoutPrompt.promptLogout || :
+        break
+      fi
+    done
+  else
+    note="Close Aurora normally to switch to Plasma. Cancel with launch-aurora --cancel-session-switch."
+    printf '%s\n' "$note" >&2
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -x /usr/bin/notify-send ]; then /usr/bin/notify-send Aurora "$note" || :; fi
+  fi
+}
+desktop_entry() {
+  # The path tokens inside double quotes may contain spaces, but never expand
+  # desktop-entry field codes, escapes, quotes or control characters.
+  case "$base$dir" in *[![:alnum:]/._\ -]*) return 1 ;; esac
+  printf '[Desktop Entry]\nType=Application\nTerminal=false\nName=%s\nExec="%s/launch-aurora" %s "%s"\n' \
+    "$1" "$base" "$2" "$dir" > "$dir/menu/applications/$3.desktop"
+}
+manage_session() {
+  driver=$1; shift
+  case "$driver:${1:-}" in sway:--drm|kwin:--drm) ;; *) return 2 ;; esac
+  shift
+  [ -n "${XDG_SESSION_ID:-}" ] && [ -z "${AURORA_ISOLATED_PROBE:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}${SWAYSOCK:-}${I3SOCK:-}${GAMESCOPE_WAYLAND_DISPLAY:-}" ] \
+    && [ "${AURORA_DESKTOP_FALLBACK_ACTIVE:-0}" != 1 ] \
+    || { echo "A free physical login seat is required; no running session was changed." >&2; return 1; }
+  case "${XDG_RUNTIME_DIR:-}" in /*) ;; *) echo "Missing per-user runtime directory." >&2; return 1 ;; esac
+  private_dir "$XDG_RUNTIME_DIR" || { echo "Runtime directory must be private and owned by this user." >&2; return 1; }
+  dir=$(mktemp -d -- "$XDG_RUNTIME_DIR/aurora-return.XXXXXX") || return 1
+  cleanup_handoff() {
+    # Remove only files created by this owner, never another session's data.
+    rm -f -- "$dir/next" "$dir/phase" "$dir/to-aurora" "$dir/to-plasma" "$dir/to-steam" \
+      "$dir/menu/applications/aurora-return-game.desktop" "$dir/menu/applications/aurora-return-steam.desktop" \
+      "$dir/menu/applications/aurora-cancel-switch.desktop"
+    rmdir -- "$dir/menu/applications" "$dir/menu" "$dir" 2>/dev/null || :
+  }
+  child=
+  stop_child() {
+    # The wrapper remains responsive to logout/service stop. Forward only to
+    # the direct child it started, never look up or terminate another session.
+    trap '' HUP INT TERM
+    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi
+    exit 1
+  }
+  run_child() {
+    "$@" <&0 & child=$!
+    result=0; wait "$child" || result=$?
+    child=
+    return "$result"
+  }
+  trap cleanup_handoff 0
+  trap stop_child HUP INT TERM
+  for choice in aurora plasma steam; do printf '%s\n' "$choice" > "$dir/to-$choice"; done
+  mkdir -p -- "$dir/menu/applications"
+  if ! desktop_entry 'Return to Game Mode (Aurora)' --return-to-game-mode aurora-return-game \
+    || ! desktop_entry 'Return to Official Steam' --return-to-official-steam aurora-return-steam \
+    || ! desktop_entry 'Cancel Pending Game Mode Switch' --cancel-session-switch aurora-cancel-switch; then
+    echo "Plasma shortcuts unavailable for this bundle path; use launch-aurora --return-to-game-mode." >&2
+  fi
+  export AURORA_SESSION_HANDOFF="$dir"
+  phase=aurora
+  while :; do
+    printf '%s\n' "$phase" > "$dir/phase"
+    status=0
+    case "$phase" in
+      aurora)
+        if [ "$driver" = sway ]; then
+          run_child "$base/start-aurora-sway" --managed-drm "$@" || status=$?
+        else
+          run_child "$base/start-aurora-wayland" --managed-drm "$@" || status=$?
+        fi
+        ;;
+      plasma)
+        desktop=${AURORA_DESKTOP_FALLBACK:-}
+        if [ -z "$desktop" ]; then
+          for candidate in /usr/bin/startplasma-wayland /usr/bin/plasma-wayland; do
+            if [ -x "$candidate" ]; then desktop=$candidate; break; fi
+          done
+        fi
+        case "$desktop" in /*) ;; *) echo "No absolute Plasma session executable; returning to login." >&2; return 75 ;; esac
+        [ -f "$desktop" ] && [ -x "$desktop" ] || { echo "Plasma session unavailable; returning to login." >&2; return 75; }
+        run_child env AURORA_DESKTOP_FALLBACK_ACTIVE=1 XDG_DATA_DIRS="$dir/menu:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
+          "$desktop" || status=$?
+        ;;
+    esac
+    next=
+    if [ -f "$dir/next" ] && [ ! -L "$dir/next" ]; then IFS= read -r next < "$dir/next" || :; rm -f -- "$dir/next"; fi
+    case "$driver:$phase:$status:$next" in
+      sway:aurora:75:*) echo "Three-start boot guard requested Plasma." >&2; phase=plasma ;;
+      *:aurora:0:plasma) phase=plasma ;;
+      *:plasma:0:aurora) phase=aurora ;;
+      *:plasma:0:steam)
+        # Only an explicit choice may invoke the installed vendor entry point.
+        # Never infer an autologin target or rewrite SDDM to select Steam.
+        official=${AURORA_OFFICIAL_STEAM_SESSION:-}
+        unset AURORA_SESSION_HANDOFF
+        if [ -z "$official" ]; then
+          # Trust only an installed, exact vendor session declaration. Do not
+          # parse/eval arbitrary desktop commands or guess the vendor binary.
+          vendor=/usr/share/wayland-sessions/gamescope-session-plus@steam.desktop
+          if [ -f "$vendor" ] && [ -x /usr/bin/gamescope-session-plus ] \
+            && grep -Fqx -e 'Exec=/usr/bin/gamescope-session-plus steam' -e 'Exec=gamescope-session-plus steam' -- "$vendor"; then
+            run_child /usr/bin/gamescope-session-plus steam; return
+          fi
+          echo "Choose the official Steam session at login; no default was changed." >&2
+          return 0
+        fi
+        case "$official" in /*) ;; *) echo "Official Steam entry must be absolute." >&2; return 1 ;; esac
+        [ -f "$official" ] && [ -x "$official" ] || { echo "Official Steam entry unavailable; returning to login." >&2; return 1; }
+        run_child "$official"; return ;;
+      *) return "$status" ;;  # Clean exit with no explicit intent, or failure.
+    esac
+  done
+}
+case "${1:-}" in
+  --manage-session) shift; [ "$#" -ge 2 ] || exit 2; manage_session "$@"; exit $? ;;
+  --switch-to-desktop|--return-to-game-mode|--return-to-official-steam|--cancel-session-switch)
+    [ "$#" -le 2 ] || exit 2; request_handoff "$@"; exit $? ;;
+esac
 role=${AURORA_WAYLAND_SESSION:-${AURORA_KWIN_SESSION:-}}
 unset AURORA_ODIN_SESSION AURORA_WAYLAND_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
 # Always restore the user's config home (even on desktop fallback) so user data

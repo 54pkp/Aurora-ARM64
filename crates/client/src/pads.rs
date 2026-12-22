@@ -423,7 +423,8 @@ pub struct LiveInput {
     pub has_motion: bool,
     pub accel: [f32; 3],
     pub gyro: [f32; 3],
-    /// Raw finite-sanitized gyro readings before bias subtraction and sensitivity scaling.
+    /// Raw gyro rate in degrees/second for calibration, before bias and sensitivity.
+    /// SDL's public live `gyro` display remains in radians/second.
     pub raw_gyro: [f32; 3],
 }
 
@@ -1409,7 +1410,7 @@ mod sdl_dyn {
             let mut gyro = [0.0f32; 3];
             let has_a = unsafe { get_data(gp, SENSOR_ACCEL, accel.as_mut_ptr(), 3) };
             let has_g = unsafe { get_data(gp, SENSOR_GYRO, gyro.as_mut_ptr(), 3) };
-            (has_a || has_g).then_some((accel, gyro))
+            super::gyro::sdl_motion_frame(has_a, accel, has_g, gyro)
         });
         (buttons, misc, touchpad, paddles, sticks, triggers, motion)
     }
@@ -1449,14 +1450,10 @@ mod sdl_dyn {
             return false;
         };
         unsafe {
-            let mut any = false;
             if has(gp, SENSOR_ACCEL) {
-                any |= enable(gp, SENSOR_ACCEL, true);
+                let _ = enable(gp, SENSOR_ACCEL, true);
             }
-            if has(gp, SENSOR_GYRO) {
-                any |= enable(gp, SENSOR_GYRO, true);
-            }
-            any
+            has(gp, SENSOR_GYRO) && enable(gp, SENSOR_GYRO, true)
         }
     }
 
@@ -1823,7 +1820,39 @@ fn dispatch_sdl_haptic(sdl: &sdl_dyn::Sdl, pads: impl Iterator<Item = (sdl_dyn::
     true
 }
 
+#[cfg(not(windows))]
+type PulseStamp = std::time::Instant;
+#[cfg(not(windows))]
+static PULSE_FEEDBACK: Mutex<Option<(String, PulseStamp, haptics::PulseFeedback)>> = Mutex::new(None);
+
+#[cfg(not(windows))]
+pub fn diagnostic_pulse_feedback(id: &str) -> Option<haptics::PulseFeedback> {
+    let feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e|e.into_inner());
+    let (key, when, state) = feedback.as_ref()?;
+    if key != id { return None; }
+    state.observed(when.elapsed())
+}
+
+#[cfg(not(windows))]
+fn record_pulse(stamp: Option<PulseStamp>, success: bool) {
+    let mut feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some((_, when, state)) = feedback.as_mut() && Some(*when) == stamp {
+        *state = if success { haptics::PulseFeedback::DriverAccepted } else { haptics::PulseFeedback::NotDelivered };
+    }
+}
+
+/// Inventory only. A named platform node does not imply readable button events or motor motion.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn odin_source_paths() -> [Option<String>; 2] { platform::odin_source_paths() }
+
 pub fn trigger_test_rumble(controller_id: &str) {
+    #[cfg(not(windows))]
+    {
+        let mut feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound repeated key autorepeat as well as the individual pulse.
+        if feedback.as_ref().is_some_and(|(_, at, _)| at.elapsed() < std::time::Duration::from_millis(350)) { return; }
+        *feedback = Some((controller_id.to_owned(), std::time::Instant::now(), haptics::PulseFeedback::Requested));
+    }
     *rumble_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(controller_id.to_string());
     RUMBLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -2350,7 +2379,7 @@ mod platform {
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
                     let (accel, gyro, has_m) = match motion {
-                        Some((a, g)) => (a, g, true),
+                        Some((a, g)) => (a, g.map(f32::to_degrees), true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
                     let mut live = build_live_input_runtime(
@@ -2372,6 +2401,7 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
                         id: o.conn_id.clone(),
@@ -2664,18 +2694,22 @@ mod platform {
     /// Kernel signatures alone cannot prove a common controller. Pair only the unique virtual
     /// outputs of a confirmed AYN Odin composite; physical USB/BT twins are never candidates.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum OdinFace { Deck, Xb360 }
+    enum OdinFace { Deck, Ds5, Xb360 }
     fn odin_face(kernel: &Path, vendor: u16, product: u16) -> Option<OdinFace> {
         let face = match (vendor, product) {
             (0x28de, 0x1205 | 0x12f0) if kernel.starts_with("/sys/devices/virtual/misc/uhid") => OdinFace::Deck,
+            (0x054c, 0x0ce6) if kernel.starts_with("/sys/devices/virtual/misc/uhid") => OdinFace::Ds5,
             (0x045e, 0x028e) if kernel.starts_with("/sys/devices/virtual/input") => OdinFace::Xb360,
             _ => return None,
         };
-        if read_hex_u16(&kernel.join("id/bustype")) != 3 { return None; }
+        let bus = read_hex_u16(&kernel.join("id/bustype"));
+        if bus != 3 && !(face == OdinFace::Ds5 && bus == 5) { return None; }
         let name = std::fs::read_to_string(kernel.join("name")).ok()?;
         let phys = std::fs::read_to_string(kernel.join("phys")).ok()?;
         let valid = match face {
             OdinFace::Deck => matches!(name.trim(), "Generic Steam Controller" | "Steam Controller" | "Steam Deck"),
+            OdinFace::Ds5 => matches!(name.trim(), "Wireless Controller" | "DualSense Wireless Controller"
+                | "Sony Interactive Entertainment Wireless Controller" | "Sony Interactive Entertainment DualSense Wireless Controller"),
             OdinFace::Xb360 => name.trim() == "Microsoft X-Box 360 pad" && phys.trim().is_empty()
                 && read_hex_u16(&kernel.join("id/version")) == 1,
         };
@@ -2684,8 +2718,8 @@ mod platform {
 
     // InputPlumber v0.83 exposes types, not devnodes. Pin the read-only lookup to one
     // daemon owner and one composite, with bounded calls off the controller sampling thread.
-    fn confirmed_odin_pair(has_xb: bool) -> Option<()> {
-        odin_pair_with(has_xb, |args| {
+    fn confirmed_odin_pair(primary: &'static str, has_xb: bool) -> Option<()> {
+        odin_pair_with(primary, has_xb, |args| {
             let output = std::process::Command::new("/usr/bin/busctl").args([
                 "--system", "--no-pager", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms",
             ]).args(args).output().ok()?;
@@ -2693,7 +2727,7 @@ mod platform {
                 .then(|| String::from_utf8(output.stdout).ok())?
         })
     }
-    fn odin_pair_with(has_xb: bool, query: impl Fn(&[&str]) -> Option<String>) -> Option<()> {
+    fn odin_pair_with(primary: &str, has_xb: bool, query: impl Fn(&[&str]) -> Option<String>) -> Option<()> {
         const BUS: &str = "org.shadowblip.InputPlumber";
         const DEV: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
         const IFACE: &str = "org.shadowblip.Input.CompositeDevice";
@@ -2716,13 +2750,16 @@ mod platform {
             types.push(scalar(prop(p, "org.shadowblip.Input.Target", "DeviceType")?)?);
         }
         types.sort_unstable();
-        let expected: &[&str] = if has_xb { &["deck-uhid", "keyboard", "mouse", "xb360"] } else { &["deck-uhid", "keyboard", "mouse"] };
-        types.iter().map(String::as_str).eq(expected.iter().copied()).then_some(())
+        if !matches!(primary, "deck-uhid" | "ds5") { return None; }
+        let mut expected = vec![primary, "keyboard", "mouse"];
+        if has_xb { expected.push("xb360"); }
+        expected.sort_unstable();
+        types.iter().map(String::as_str).eq(expected).then_some(())
     }
 
     #[test]
     fn pair_proof_is_owner_pinned_never_merges_foreign_or_duplicate_targets() {
-        let run = |name: &str, types: [&str; 4], duplicate: bool| odin_pair_with(true, |a| {
+        let run = |name: &str, primary: &str, types: [&str; 4], duplicate: bool| odin_pair_with(primary, true, |a| {
             if a[0] == "call" { return Some(r#"s ":1.9""#.into()); }
             assert_eq!(a[1], ":1.9");
             match a[4] {
@@ -2733,20 +2770,160 @@ mod platform {
             }
         });
         let full = ["mouse", "xb360", "deck-uhid", "keyboard"];
-        assert!(run("AYN Odin 3", full, false).is_some());
-        assert!(run("AYN Odin 3", full, true).is_none());
-        assert!(run("Other", full, false).is_none());
-        assert!(run("AYN Odin 3", ["mouse", "deck-uhid", "ds5", "keyboard"], false).is_none());
-        let route = OdinPair { deck: Some("/deck".into()), xb: Some("/xb".into()), verified: true, ..Default::default() };
+        assert!(run("AYN Odin 3", "deck-uhid", full, false).is_some());
+        assert!(run("AYN Odin 3", "deck-uhid", full, true).is_none());
+        assert!(run("Other", "deck-uhid", full, false).is_none());
+        assert!(run("AYN Odin 3", "deck-uhid", ["mouse", "deck-uhid", "ds5", "keyboard"], false).is_none());
+        let ds5 = ["ds5", "keyboard", "xb360", "mouse"];
+        assert!(run("AYN Odin 3", "ds5", ds5, false).is_some());
+        assert!(run("AYN Odin 3", "deck-uhid", ds5, false).is_none());
+        let route = OdinPair { primary: Some("/deck".into()), xb: Some("/xb".into()), verified: true, ..Default::default() };
         assert!(route.defer_input(Some(Path::new("/xb"))));
         assert!(!route.defer_input(Some(Path::new("/physical-xbox"))));
         assert!(!route.defer_input(None));
         assert!(!OdinPair::default().is_companion(None));
     }
 
+    // event3/event6 are observations, not stable identifiers. Only use one named
+    // platform endpoint, never a USB namesake, virtual device or recycled event.
+    fn named_platform_event(class: &Path, dev: &Path, wanted: &str) -> Option<(PathBuf, PathBuf)> {
+        let mut found = None;
+        for entry in std::fs::read_dir(class).ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(n) = name.to_str().and_then(|s| s.strip_prefix("event")) else { continue; };
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { continue; }
+            let Ok(kernel) = std::fs::canonicalize(entry.path().join("device")) else { continue; };
+            if !kernel.starts_with("/sys/devices/platform") || kernel.components().any(|c| c.as_os_str().to_str()
+                .is_some_and(|s| s.starts_with("usb") || s.starts_with("bluetooth"))) { continue; }
+            if std::fs::read_to_string(kernel.join("name")).ok().as_deref().map(str::trim) != Some(wanted) { continue; }
+            if found.is_some() { return None; }
+            found = Some((dev.join(&name), kernel));
+        }
+        found
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn odin_source_paths() -> [Option<String>; 2] {
+        ["gpio-keys-paddles", "qcom-hv-haptics"].map(|name|
+            named_platform_event(Path::new("/sys/class/input"), Path::new("/dev/input"), name)
+                .map(|(p, _)| p.display().to_string()))
+    }
+
+    struct OdinMotion {
+        kernel: PathBuf,
+        file: File,
+        last_report: Option<Instant>,
+    }
+    impl OdinMotion {
+        // Only the IMU of this specific virtual HID input parent is eligible. A
+        // Bluetooth twin, the handheld's unrelated IIO sensors, and accelerometer-
+        // only nodes must never calibrate the selected gamepad.
+        fn sibling(primary: &Path) -> Option<(PathBuf, PathBuf)> {
+            let mut found = None;
+            for entry in std::fs::read_dir(primary.parent()?).ok()?.flatten().take(64) {
+                let k = entry.path();
+                if k == primary || !std::fs::read_to_string(k.join("properties")).ok().is_some_and(|v| has_cap_bit(&v, 6)) { continue; }
+                let caps = std::fs::read_to_string(k.join("capabilities/abs")).ok()?;
+                if !(3..=5).all(|n| has_cap_bit(&caps, n)) { continue; }
+                for node in std::fs::read_dir(&k).ok()?.flatten().take(64) {
+                    let path = Path::new("/dev/input").join(node.file_name());
+                    if evdev_identity(&path).as_deref() != Some(k.as_path()) { continue; }
+                    if found.is_some() { return None; }
+                    found = Some((path, k.clone()));
+                }
+            }
+            found
+        }
+        fn sample(&mut self) -> Option<([f32; 3], [f32; 3])> {
+            let size = std::mem::size_of::<InputEvent>();
+            let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
+            for _ in 0..8 {
+                let n = input_batch(&mut self.file, &mut buf, size).ok()?;
+                if n == 0 { break; }
+                for b in buf[..n].chunks_exact(size) {
+                    let e = unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<InputEvent>()) };
+                    if e.kind == 0 && e.code == 0 { self.last_report = Some(Instant::now()); }
+                    if e.kind == 0 && e.code == 3 { self.last_report = None; }
+                }
+            }
+            if self.last_report.is_none_or(|t| t.elapsed() > Duration::from_millis(150)) { return None; }
+            let axis = |code: u32| -> Option<f32> {
+                let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
+                let req = ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + code)) as libc::Ioctl;
+                if unsafe { libc::ioctl(self.file.as_raw_fd(), req, abs.as_mut_ptr()) } < 0 { return None; }
+                super::gyro::evdev_rate(abs[0], abs[5])
+            };
+            let rate = [axis(3)?, axis(4)?, axis(5)?]; // INPUT_PROP_ACCELEROMETER: units per degree/s
+            let accel = match (axis(0), axis(1), axis(2)) {
+                (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
+                _ => [0.; 3],
+            };
+            Some((accel, rate))
+        }
+    }
+
+    #[derive(Default)]
+    struct OdinAux {
+        checked: Option<Instant>,
+        paddles: Option<(PathBuf, File)>,
+        imu: Option<OdinMotion>,
+        motor: Option<(PathBuf, PathBuf)>,
+    }
+    impl OdinAux {
+        fn refresh(&mut self, primary: &Path) {
+            if self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) { return; }
+            self.checked = Some(Instant::now());
+            let endpoint = |name| named_platform_event(Path::new("/sys/class/input"), Path::new("/dev/input"), name);
+            let pads = endpoint("gpio-keys-paddles");
+            if self.paddles.as_ref().map(|(key, _)|key) != pads.as_ref().map(|(_, key)|key) {
+                self.paddles = pads.and_then(|(path, key)| {
+                    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
+                    (evdev_identity(&path).as_ref() == Some(&key)).then_some((key, file))
+                });
+            }
+            let imu = OdinMotion::sibling(primary);
+            if self.imu.as_ref().map(|m| &m.kernel) != imu.as_ref().map(|(_, key)| key) {
+                self.imu = imu.and_then(|(path, kernel)| {
+                    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
+                    (evdev_identity(&path).as_ref() == Some(&kernel)).then_some(OdinMotion { kernel, file, last_report: None })
+                });
+            }
+            self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
+        }
+
+        fn sample(&self) -> [bool; 4] {
+            let Some((_, file)) = &self.paddles else { return [false; 4]; };
+            let mut keys = [0u8; 96];
+            let req = ((2u32 << 30) | ((keys.len() as u32) << 16) | ((b'E' as u32) << 8) | 0x18) as libc::Ioctl;
+            if unsafe { libc::ioctl(file.as_raw_fd(), req, keys.as_mut_ptr()) } < 0 { return [false; 4]; }
+            odin_paddle_bits(&keys)
+        }
+    }
+
+    fn odin_paddle_bits(keys: &[u8]) -> [bool; 4] {
+        let down = |n: usize| keys.get(n / 8).is_some_and(|v| v & (1 << (n % 8)) != 0);
+        // Stock Odin M2/C (right) and M1/Z (left) are two buttons, not four.
+        // Keep the standard SDL order R1/L1/R2/L2. Only actual GRIP2 bits add rear inputs.
+        [down(0x132) || down(0x225), down(0x135) || down(0x224), down(0x227), down(0x226)]
+    }
+
+    #[test]
+    fn odin_physical_paddles_never_invent_two_more_buttons() {
+        let mut keys = [0_u8; 96];
+        for (code, slot) in [(0x132_usize, 0), (0x135, 1), (0x227, 2), (0x226, 3)] {
+            keys[code / 8] |= 1 << (code % 8);
+            let mut expected = [false; 4]; expected[slot] = true;
+            assert_eq!(odin_paddle_bits(&keys), expected);
+            keys[code / 8] = 0;
+            assert_eq!(odin_paddle_bits(&keys), [false; 4]);
+        }
+    }
+
     #[derive(Default)]
     struct OdinPair {
-        deck: Option<PathBuf>,
+        primary: Option<PathBuf>,
+        primary_type: &'static str,
+        aux: OdinAux,
         xb: Option<PathBuf>,
         verified: bool,
         source_bound: bool,
@@ -2759,17 +2936,24 @@ mod platform {
         fn refresh<'a>(&mut self, entries: impl Iterator<Item = (Option<&'a Path>, u16, u16)>) {
             if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
                 || std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
-            let mut deck = Vec::new(); let mut xb = Vec::new();
+            let mut primary = Vec::new(); let mut xb = Vec::new();
             for (path, face) in entries.filter_map(|(p,v,d)| Some((p?, odin_face(p?, v, d)?))) {
-                match face { OdinFace::Deck => deck.push(path), OdinFace::Xb360 => xb.push(path) }
+                match face {
+                    OdinFace::Deck => primary.push((path, "deck-uhid")),
+                    OdinFace::Ds5 => primary.push((path, "ds5")),
+                    OdinFace::Xb360 => xb.push(path),
+                }
             }
             let one = |v: Vec<&Path>| (v.len() == 1).then(|| v[0].to_owned());
             let ambiguous_xb = xb.len() > 1;
-            let next = (one(deck), one(xb));
-            if self.deck != next.0 || self.xb != next.1 || self.ambiguous_xb != ambiguous_xb {
-                *self = Self { deck: next.0, xb: next.1, ambiguous_xb, ..Default::default() };
+            let (motion, primary_type) = if let [(p, kind)] = primary.as_slice() {
+                (Some((*p).to_owned()), *kind)
+            } else { (None, "") };
+            let next = (motion, one(xb));
+            if self.primary != next.0 || self.primary_type != primary_type || self.xb != next.1 || self.ambiguous_xb != ambiguous_xb {
+                *self = Self { primary: next.0, primary_type, xb: next.1, ambiguous_xb, ..Default::default() };
             }
-            if self.deck.is_none() || ambiguous_xb { return; }
+            if self.primary.is_none() || ambiguous_xb { return; }
             if let Some(rx) = &self.pending {
                 match rx.try_recv() {
                     Ok(ok) => { self.source_bound = ok; self.verified = ok && self.xb.is_some(); self.settled = true; self.pending = None; }
@@ -2777,16 +2961,23 @@ mod platform {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 }
             }
+            if self.source_bound && let Some(primary) = &self.primary { self.aux.refresh(primary); }
             if self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                 self.checked = Some(Instant::now());
                 let (tx, rx) = std::sync::mpsc::channel();
                 let has_xb = self.xb.is_some();
                 if std::thread::Builder::new().name("odin-pad-inventory".into()).spawn(move || {
-                    let _ = tx.send(confirmed_odin_pair(has_xb).is_some());
+                    let _ = tx.send(confirmed_odin_pair(primary_type, has_xb).is_some());
                 }).is_ok() { self.pending = Some(rx); }
             }
         }
-        fn is_deck(&self, p: Option<&Path>) -> bool { p.is_some() && self.deck.as_deref() == p }
+        fn bound_primary(&self, p: Option<&Path>) -> bool { self.source_bound && self.is_primary(p) }
+        fn paddles(&self, p: Option<&Path>, native: [bool; 4]) -> [bool; 4] {
+            if !self.bound_primary(p) { return native; }
+            let aux = self.aux.sample();
+            std::array::from_fn(|i| native[i] || aux[i])
+        }
+        fn is_primary(&self, p: Option<&Path>) -> bool { p.is_some() && self.primary.as_deref() == p }
         fn is_companion(&self, p: Option<&Path>) -> bool {
             self.verified && p.is_some() && self.xb.as_deref() == p
         }
@@ -2796,11 +2987,14 @@ mod platform {
                 && p.is_some() && self.xb.as_deref() == p)
         }
         fn bound_id<'a>(&self, p: Option<&Path>, id: &'a str) -> std::borrow::Cow<'a,str> {
-            if self.source_bound && self.is_deck(p) { format!("{id}#ip=odin-0").into() } else { id.into() }
+            if self.source_bound && self.is_primary(p) { format!("{id}#ip=odin-0").into() } else { id.into() }
         }
         fn note(&self) -> Option<String> {
             // Technical inventory, not an assertion that either motor physically actuated.
-            self.deck.as_ref()?;
+            self.primary.as_ref()?;
+            if self.verified && self.primary_type == "ds5" {
+                return Some(i18n::t!("InputPlumber: ds5 input; xb360 companion verified. Rumble requires advertised support.").to_string());
+            }
             Some(if self.verified { i18n::t!("InputPlumber: deck-uhid input; xb360 companion verified. Rumble requires advertised support.") }
                  else if self.xb.is_some() || self.ambiguous_xb { i18n::t!("InputPlumber: xb360 companion not verified; no shared rumble route.") }
                  else { i18n::t!("InputPlumber: no xb360 companion detected. Rumble depends on the selected device's advertised support.") }.to_owned())
@@ -2842,7 +3036,7 @@ mod platform {
                 }
             }
             if families.is_enabled(o.family) {
-                if o.family == ControllerFamily::Xbox || (pair.verified && pair.is_deck(o.kernel_input.as_deref())) {
+                if o.family == ControllerFamily::Xbox || (pair.verified && pair.is_primary(o.kernel_input.as_deref())) {
                     summary.xbox_enabled += 1;
                 } else {
                     summary.non_xbox_enabled += 1;
@@ -2952,26 +3146,20 @@ mod platform {
     /// Trigger a short rumble pulse directly via Linux evdev `EVIOCSFF` + `EV_FF`
     /// as a fallback when SDL3 rumble returns false (common on Bluetooth Xbox pads).
     fn evdev_rumble_fallback(
-        identity: Option<&Path>,
-        vendor: u16,
-        product: u16,
-        strong_magnitude: u16,
-        weak_magnitude: u16,
+        identity: Option<&Path>, vendor: u16, product: u16,
+        strong_magnitude: u16, weak_magnitude: u16, stamp: Option<super::PulseStamp>,
     ) {
-        if strong_magnitude == 0 && weak_magnitude == 0 {
-            return;
-        }
-        let Some(kernel) = identity.filter(|p| advertises_ff_rumble(Some(p))) else { return };
-        static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if RUMBLE_BUSY.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        let Some(kernel) = identity.filter(|p| advertises_ff_rumble(Some(p))) else { super::record_pulse(stamp, false); return; };
         let pads = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
-        let Some(ev_path) = exact_target(&pads, kernel, vendor, product).map(Path::to_owned) else {
-            RUMBLE_BUSY.store(false, Ordering::Release);
-            return;
-        };
-        let kernel = kernel.to_owned();
+        let Some(path) = exact_target(&pads, kernel, vendor, product) else { super::record_pulse(stamp, false); return; };
+        bounded_evdev_pulse(path.to_owned(), kernel.to_owned(), strong_magnitude, weak_magnitude, stamp);
+    }
+
+    fn bounded_evdev_pulse(ev_path: PathBuf, kernel: PathBuf, strong_magnitude: u16, weak_magnitude: u16,
+        stamp: Option<super::PulseStamp>) {
+        if strong_magnitude == 0 && weak_magnitude == 0 { super::record_pulse(stamp, false); return; }
+        static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if RUMBLE_BUSY.swap(true, Ordering::AcqRel) { super::record_pulse(stamp, false); return; }
         if std::thread::Builder::new().name("pad-ff".into()).spawn(move || {
             struct ClearGuard;
             impl Drop for ClearGuard {
@@ -3014,7 +3202,7 @@ mod platform {
             let bytes = unsafe {
                 std::slice::from_raw_parts((&play as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>())
             };
-            let _ = f.write_all(bytes);
+            super::record_pulse(stamp, f.write_all(bytes).is_ok());
             std::thread::sleep(Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50));
             let _ = unsafe { libc::ioctl(f.as_raw_fd(), eviocrmff, eff.id as libc::c_int) };
         }).is_err() {
@@ -3299,10 +3487,10 @@ mod platform {
                     });
                     summary_dirty = true;
                 }
-                let old = (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.deck.clone(), pair.xb.clone());
+                let old = (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
                 pair.refresh(pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
                     .map(|p| (p.kernel_input.as_deref(), p.vendor, p.product)));
-                summary_dirty |= old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.deck.clone(), pair.xb.clone());
+                summary_dirty |= old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
             }
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
@@ -3319,9 +3507,14 @@ mod platform {
                 summary_dirty = true;
             }
             let rumble_target = take_test_rumble();
+            let pulse_stamp = super::PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .filter(|(id, _, _)| Some(id.as_str()) == rumble_target.as_deref()).map(|(_, stamp, _)| *stamp);
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
+            let imu_frame = if ui_on && pair.source_bound {
+                pair.aux.imu.as_mut().and_then(OdinMotion::sample)
+            } else { None };
             let mut ui_list = if ui_on { Vec::with_capacity(pads.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(pads.len());
             let mut slot_idx = 0usize;
@@ -3365,10 +3558,11 @@ mod platform {
                 if rumble_target.as_deref().is_some_and(|id| id == pair.bound_id(o.kernel_input.as_deref(), &o.conn_id)) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS));
+                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, pulse_stamp));
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
+                let paddles = pair.paddles(o.kernel_input.as_deref(), paddles);
                 let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles, buttons);
                 let lx_f = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let ly_f = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -3395,7 +3589,7 @@ mod platform {
                 let want_vpad = virtual_on
                     && vpad_idx < 4
                     && cfg.families.is_enabled(o.family)
-                    && !(pair.verified && pair.is_deck(o.kernel_input.as_deref()))
+                    && !(pair.verified && pair.is_primary(o.kernel_input.as_deref()))
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 if want_vpad {
                     if o.vpad.is_none() {
@@ -3458,7 +3652,7 @@ mod platform {
                                 raw_high,
                             );
                             let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                            motor_requests.push((o.launcher_id, low, high, ms));
+                            motor_requests.push((o.launcher_id, low, high, ms, None));
                         }
                     }
                     if recreate_failed {
@@ -3473,7 +3667,9 @@ mod platform {
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
                     let (accel, gyro, has_m) = match motion {
-                        Some((a, g)) => (a, g, true),
+                        Some((a, g)) => (a, g.map(f32::to_degrees), true),
+                        None if pair.bound_primary(o.kernel_input.as_deref()) => imu_frame
+                            .map_or(([0.; 3], [0.; 3], false), |(a, g)| (a, g, true)),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
                     let mut live = build_live_input_runtime(
@@ -3495,6 +3691,7 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     let slot = (slot_idx < 4).then(|| {
                         let s = slot_idx;
@@ -3511,8 +3708,8 @@ mod platform {
                         slot,
                         battery_percent: batt,
                         backend: "SDL3",
-                        has_rumble: o.has_rumble || (pair.is_deck(o.kernel_input.as_deref()) && companion_rumble),
-                        has_gyro: o.has_gyro,
+                        has_rumble: o.has_rumble || (pair.bound_primary(o.kernel_input.as_deref()) && (companion_rumble || pair.aux.motor.is_some())),
+                        has_gyro: o.has_gyro || (pair.bound_primary(o.kernel_input.as_deref()) && imu_frame.is_some()),
                         live,
                     });
                 }
@@ -3521,13 +3718,18 @@ mod platform {
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
             let rumble_dispatched = !motor_requests.is_empty();
-            for (id, low, high, ms) in motor_requests {
+            for (id, low, high, ms, stamp) in motor_requests {
                 let Some(origin) = pads.iter().find(|p| p.launcher_id == id) else { continue; };
-                let target = if pair.is_deck(origin.kernel_input.as_deref()) {
+                let target = if pair.is_primary(origin.kernel_input.as_deref()) {
                     pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
                 } else { None }.unwrap_or(origin);
-                if !unsafe { (sdl.rumble)(target.gp, low, high, ms) } {
-                    evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high);
+                if unsafe { (sdl.rumble)(target.gp, low, high, ms) } {
+                    super::record_pulse(stamp, true);
+                } else if stamp.is_some() && pair.bound_primary(origin.kernel_input.as_deref())
+                    && let Some((path, kernel)) = &pair.aux.motor {
+                    bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, stamp);
+                } else {
+                    evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high, stamp);
                 }
             }
             let dispatched_haptic = super::dispatch_sdl_haptic(sdl, pads.iter()
@@ -3654,6 +3856,11 @@ mod platform {
                 continue;
             }
             let name = std::fs::read_to_string(dev_dir.join("name")).map(|s| s.trim().to_string()).unwrap_or_else(|_| fname.clone());
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) && name == "gpio-keys-paddles"
+                && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+                && std::fs::canonicalize(&dev_dir).ok().is_some_and(|d| d.starts_with("/sys/devices/platform")) {
+                continue; // two GPIO keys are not a player slot
+            }
             let vendor_id = read_hex_u16(&dev_dir.join("id/vendor"));
             let product_id = read_hex_u16(&dev_dir.join("id/product"));
             let bustype = read_hex_u16(&dev_dir.join("id/bustype"));
@@ -3704,6 +3911,7 @@ mod platform {
     pub(super) struct RawLinuxState {
         pub(super) buttons: u16,
         pub(super) misc: bool,
+        pub(super) paddles: [bool; 4],
         pub(super) lx: f32,
         pub(super) ly: f32,
         pub(super) rx: f32,
@@ -3793,6 +4001,11 @@ mod platform {
                     0x122 if is_deck => raw.touchpads[1].click = down,  // BTN_THUMB2 (Deck right pad click)
                     0x126 if is_deck => raw.touchpads[0].down = down,   // BTN_BASE (Deck left pad touch)
                     0x127 if is_deck => raw.touchpads[1].down = down,   // BTN_BASE2 (Deck right pad touch)
+                    // Linux BTN_GRIP{R,L,R2,L2}; never alias face buttons on generic pads.
+                    0x225 if is_deck => raw.paddles[0] = down,
+                    0x224 if is_deck => raw.paddles[1] = down,
+                    0x227 if is_deck => raw.paddles[2] = down,
+                    0x226 if is_deck => raw.paddles[3] = down,
                     0x130 => set_bit(&mut raw.buttons, 0x1000, down),   // BTN_SOUTH
                     0x131 => set_bit(&mut raw.buttons, 0x2000, down),   // BTN_EAST
                     0x134 => set_bit(&mut raw.buttons, 0x4000, down),   // BTN_WEST (X)
@@ -3897,7 +4110,7 @@ mod platform {
         *raw = RawLinuxState::default();
         const KEY_CODES: &[u16] = &[
             0x100, 0x121, 0x122, 0x126, 0x127, 0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x138,
-            0x139, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e, 0x220, 0x221, 0x222, 0x223,
+            0x139, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e, 0x220, 0x221, 0x222, 0x223, 0x224, 0x225, 0x226, 0x227,
         ];
         for &code in KEY_CODES {
             let idx = (code as usize) / 8;
@@ -4161,7 +4374,7 @@ mod platform {
         for (pad, _) in nodes {
             summary.total += 1;
             if families.is_enabled(pad.family) {
-                if pad.family == ControllerFamily::Xbox || (pair.verified && pair.is_deck(pad.kernel_path.as_deref())) {
+                if pad.family == ControllerFamily::Xbox || (pair.verified && pair.is_primary(pad.kernel_path.as_deref())) {
                     summary.xbox_enabled += 1;
                 } else {
                     summary.non_xbox_enabled += 1;
@@ -4251,6 +4464,9 @@ mod platform {
                 summary_dirty = true;
             }
             let ui_on = ui_active();
+            let imu_frame = if ui_on && pair.source_bound {
+                pair.aux.imu.as_mut().and_then(OdinMotion::sample)
+            } else { None };
             let preferred = super::slot_order();
             if !preferred.is_empty() && nodes.len() > 1 {
                 nodes.sort_by_key(|(pad, _)| pad_keys.get(&pad.launcher_id).map_or(usize::MAX, |(_, id)|
@@ -4259,6 +4475,8 @@ mod platform {
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
             let rumble_target = take_test_rumble();
+            let pulse_stamp = super::PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .filter(|(id, _, _)| Some(id.as_str()) == rumble_target.as_deref()).map(|(_, stamp, _)| *stamp);
             let mut any_readonly = false;
             // Existing periodic discovery will assign a fresh launcher ID
             // on reopen. Never busy-loop on a permanently failed node.
@@ -4288,10 +4506,12 @@ mod platform {
                 let pad_cal = cfg.calibration_for(cal_key);
                 if rumble_target.is_some() && rumble_target.as_deref() == bound.as_deref() {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
-                    if pair.is_deck(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
-                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high);
+                    if pair.is_primary(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
+                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp);
+                    } else if pair.bound_primary(pad.kernel_path.as_deref()) && let Some((path, kernel)) = &pair.aux.motor {
+                        bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, pulse_stamp);
                     } else {
-                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high);
+                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp);
                     }
                 }
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
@@ -4310,21 +4530,23 @@ mod platform {
                     ));
                 }
                 if ui_on {
-                    let live = match node {
+                    let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref()));
+                    let (accel, degrees) = motion.unwrap_or(([0.; 3], [0.; 3]));
+                    let mut live = match node {
                         OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => build_live_input_runtime(
                             raw.buttons,
                             raw.misc,
                             raw.touchpads[0].click || raw.touchpads[1].click,
-                            [false; 4],
+                            pair.paddles(pad.kernel_path.as_deref(), raw.paddles),
                             raw.lx,
                             raw.ly,
                             raw.rx,
                             raw.ry,
                             raw.lt,
                             raw.rt,
-                            [0.0; 3],
-                            [0.0; 3],
-                            false,
+                            accel,
+                            degrees,
+                            motion.is_some(),
                             &pad_cal,
                             &ergo,
                             gyro_bias,
@@ -4332,6 +4554,7 @@ mod platform {
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
+                    live.gyro = live.gyro.map(f32::to_radians);
                     list.push(DetectedController {
                         id: bound
                             .map(|id| id.into_owned())
@@ -4345,8 +4568,8 @@ mod platform {
                         battery_percent: None,
                         backend,
                         has_rumble: pad.kernel_path.as_ref().is_some_and(|k| ff_capable.contains(k))
-                            || (pair.is_deck(pad.kernel_path.as_deref()) && companion_ff.is_some()),
-                        has_gyro: false,
+                            || (pair.bound_primary(pad.kernel_path.as_deref()) && (companion_ff.is_some() || pair.aux.motor.is_some())),
+                        has_gyro: motion.is_some() && !matches!(node, OpenNode::MetadataOnly),
                         live,
                     });
                 }

@@ -289,6 +289,25 @@ def build_directory(repo):
     return path
 
 
+def verify_wire_receipts(raw):
+    """Require the denied and one-shot confirmed cases, with exact peer accounting."""
+    if len(raw) > 8192:
+        raise ValueError("oversize portable wire receipt")
+    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    if len(rows) != 2:
+        raise ValueError("missing or duplicate portable wire receipt")
+    for calls, case in enumerate(("wire_only_rejected", "wire_only_approved")):
+        expected = {"connections": 1, "inventories": 1 + calls, "disabled_checks": 1 + calls,
+                    "calls": calls, "acknowledgements": 2 + 3 * calls, "emitted": 2 * calls, "closed": True}
+        row = rows[calls]
+        if not isinstance(row, dict) or set(row) != {"case", "wire"} or row["case"] != case:
+            raise ValueError("unexpected portable wire case")
+        wire = row["wire"]
+        if (not isinstance(wire, dict) or wire != expected or
+                any(type(wire[key]) is not type(value) for key, value in expected.items())):
+            raise ValueError("unexpected portable wire accounting")
+
+
 def build(repo, files=None):
     env = dict(os.environ)
     target = build_directory(repo)
@@ -312,13 +331,14 @@ def build(repo, files=None):
     ]
     common = ["--manifest-path", str(HERE / "Cargo.toml"), "--locked", "--offline"]
 
-    def cargo(*opts):
-        subprocess.run(
-            [*command, *opts, *common], env=env, cwd=repo, stdout=sys.stderr, check=True
+    def cargo(*opts, receipt=False):
+        return subprocess.run(
+            [*command, *opts, *common], env=env, cwd=repo,
+            stdout=subprocess.PIPE if receipt else sys.stderr, check=True,
         )
 
     cargo("test", "--lib")
-    cargo("run", "--bin", "wire-only")
+    verify_wire_receipts(cargo("run", "--bin", "wire-only", receipt=True).stdout)
     if files is None:
         return None
     cargo("build", "--bin", BIN, "--target", TARGET)

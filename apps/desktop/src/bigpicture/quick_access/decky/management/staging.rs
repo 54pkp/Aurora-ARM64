@@ -80,7 +80,8 @@ fn take_save_failure() -> bool {
 /// names like `InputPlumber` or `unpublish` remain unaffected while any
 /// `Odin3 NPU Power` / `npu` / `Npu` / `NPU` variant is unconditionally locked.
 pub(super) fn is_npu_locked(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case(ODIN3_NPU_POWER) || has_npu_token(name)
+    // Keep package-tree protection independent of any relaxation in the RPC layer.
+    grants::is_npu_plugin(name) || name.trim().eq_ignore_ascii_case(ODIN3_NPU_POWER) || has_npu_token(name)
 }
 
 fn has_npu_token(s: &str) -> bool {
@@ -200,6 +201,15 @@ pub(super) struct StagePreview {
     pub root_escalated: bool,
 }
 
+impl StagePreview {
+    /// Review and commit must cover both package identities, not just the displayed label.
+    pub(super) fn touches_protected_package(&self) -> bool {
+        is_npu_locked(&self.plugin_name) || is_npu_locked(&self.dir_name)
+            || is_npu_locked(&self.target.name)
+            || self.current.as_ref().is_some_and(|p| is_npu_locked(&p.name))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GrantInvalidation {
     NotRequired,
@@ -276,7 +286,7 @@ impl StagedPlan {
         owner: Option<u64>,
         grant_store: &impl GrantStore,
     ) -> Result<CommitOutcome, StageError> {
-        if is_npu_locked(&self.preview.plugin_name) || is_npu_locked(&self.preview.dir_name) {
+        if self.preview.touches_protected_package() {
             return Err(StageError::ReadOnlyLocked);
         }
         if !valid_dir_name(&self.preview.dir_name) {
@@ -1861,10 +1871,13 @@ struct RawNameOnly {
 }
 
 fn check_live_not_npu_locked(live_dir: &Path) -> Result<(), StageError> {
-    if let Ok(bytes) = read_regular_bounded(&live_dir.join("plugin.json"), MAX_METADATA)
-        && let Ok(raw) = serde_json::from_slice::<RawNameOnly>(&bytes)
-        && is_npu_locked(&raw.name)
-    {
+    let bytes = read_regular_bounded(&live_dir.join("plugin.json"), MAX_METADATA)?;
+    let raw: RawNameOnly = serde_json::from_slice(&bytes)
+        .map_err(|_| StageError::CorruptManifest("unidentified live plugin"))?;
+    if !displayable(&raw.name) {
+        return Err(StageError::CorruptManifest("unidentified live plugin"));
+    }
+    if is_npu_locked(&raw.name) {
         return Err(StageError::ReadOnlyLocked);
     }
     Ok(())
@@ -3381,6 +3394,18 @@ mod tests {
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&outside, stage_dir.join(STATE_FILE)).unwrap();
         assert_eq!(state_lifecycle.load_state().err(), Some(StageError::StateCorrupt));
+    }
+
+    #[test]
+    fn unreadable_or_unidentified_live_manifests_never_authorize_lifecycle_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(check_live_not_npu_locked(tmp.path()).is_err());
+        fs::write(tmp.path().join("plugin.json"), b"{}").unwrap();
+        assert!(matches!(check_live_not_npu_locked(tmp.path()), Err(StageError::CorruptManifest(_))));
+        write_plugin_fixture(tmp.path(), "InputPlumber", "1.0", false, "export default 1;");
+        assert!(check_live_not_npu_locked(tmp.path()).is_ok());
+        write_plugin_fixture(tmp.path(), ODIN3_NPU_POWER, "0.1.1", false, "export default 1;");
+        assert_eq!(check_live_not_npu_locked(tmp.path()), Err(StageError::ReadOnlyLocked));
     }
 
     #[test]

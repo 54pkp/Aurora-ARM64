@@ -125,12 +125,10 @@ pub(in super::super) const REVIEW_PREVIEW_CHARS: usize = 512;
 ///
 /// Enforces the Stage 2 safety redlines without global `npu` substring bans or
 /// blanket per-plugin RPC blocks:
-/// - `Odin3 NPU Power` is strictly read-only (`get_npu_status` with empty args,
-///   pinned to audited version `0.1.1`; zero `/run/vela-npu/power/` writes).
-/// - Explicit NPU hardware write methods (`set_npu_power_mode`, `set_npu_profile`,
-///   `set_vela_service_enabled`) remain denied across all plugins, while benign
-///   Vela or third-party methods (e.g. `npu_update_status`, `check_npu_update`)
-///   are allowed.
+/// - The exact audited NPU status query is read-only. Known NPU/Vela
+///   control shapes require native per-request review; executing them also
+///   requires a verified native writer. Generic RPC never performs the write.
+/// - Benign Vela status/update methods retain the regular plugin policy.
 /// - Steam VDF files (`localconfig.vdf`, `sharedconfig.vdf`, `config.vdf`,
 ///   `shortcuts.vdf`) are strictly read-only.
 /// - Wine Cellar, Vela, LSFG, Clash, Armada Control/Store/Emulation, Tech
@@ -235,42 +233,61 @@ impl HostSafetyPolicy {
     /// True if any string argument recursively references a forbidden NPU power
     /// control path (`/run/vela-npu/power`).
     pub(in super::super) fn has_forbidden_npu_path_arg(args: &[Value]) -> bool {
+        fn protected(text: &str) -> bool {
+            let s = text.replace('\\', "/").to_ascii_lowercase();
+            HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES.iter().any(|prefix| s.contains(prefix))
+                || (s.contains("/run/vela-npu/") && s.split('/').any(|part| part == ".."))
+        }
         fn walk(v: &Value, depth: usize) -> bool {
             if depth == 0 {
                 // A subtree outside the review budget cannot be proven safe.
                 return true;
             }
             match v {
-                Value::String(s) => {
-                    let normalized = s.replace('\\', "/").to_ascii_lowercase();
-                    HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES
-                        .iter()
-                        .any(|prefix| normalized.contains(prefix))
-                }
+                Value::String(s) => protected(s),
                 Value::Array(items) => items.iter().any(|item| walk(item, depth - 1)),
-                Value::Object(map) => map.iter().any(|(k, val)| {
-                    let k_norm = k.replace('\\', "/").to_ascii_lowercase();
-                    HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES
-                        .iter()
-                        .any(|prefix| k_norm.contains(prefix))
-                        || walk(val, depth - 1)
-                }),
+                Value::Object(map) => map.iter().any(|(key, val)| protected(key) || walk(val, depth - 1)),
                 _ => false,
             }
         }
         args.iter().any(|arg| walk(arg, 16))
     }
 
-    /// True if `method` or `args` attempts a forbidden NPU hardware write
+    /// True if the *generic* RPC route must reject this hardware operation
     /// (`set_npu_power_mode`, `set_npu_profile`, `set_vela_service_enabled`, or
     /// any `/run/vela-npu/power/` path argument). Benign Vela read methods such
     /// as `npu_update_status` and `check_npu_update` return `false`.
     pub(in super::super) fn is_forbidden_npu_write(method: &str, args: &[Value]) -> bool {
-        Self::NPU_FORBIDDEN_WRITE_METHODS
-            .iter()
-            .any(|forbidden| forbidden.bytes().filter(|&b| b != b'_')
-                .eq(method.bytes().filter(|&b| b != b'_').map(|b| b.to_ascii_lowercase())))
-            || Self::has_forbidden_npu_path_arg(args)
+        Self::reserved_npu_method(method) || Self::has_forbidden_npu_path_arg(args)
+    }
+
+    fn reserved_npu_method(method: &str) -> bool {
+        if Self::NPU_FORBIDDEN_WRITE_METHODS.iter().any(|forbidden| {
+            forbidden.bytes().filter(|&b| b != b'_')
+                .eq(method.bytes().filter(|&b| b != b'_').map(|b| b.to_ascii_lowercase()))
+        }) {
+            return true;
+        }
+        // An unknown setter in the control family must not fall through to
+        // ordinary plugin RPC. Status/update polls and unrelated Vela features
+        // are not classified as power settings by a global "npu" substring.
+        let bytes = method.as_bytes();
+        if !bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"npu"))
+            && !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"vela"))
+        {
+            return false;
+        }
+        let words = Self::action_words(method);
+        let has = |expected: &[&str]| words.iter().any(|word| expected.contains(&word.as_str()));
+        has(&["set", "write", "apply", "change", "configure", "toggle", "enable", "disable", "start", "stop"])
+            && ((has(&["npu"]) && has(&["power", "profile", "preset", "voltage", "clock", "corner", "governor"]))
+                || (has(&["vela"]) && has(&["service"])))
+    }
+
+    /// This is hardware-control availability, not permission to use other Vela RPCs.
+    /// A writer may only be registered together with its native review/runtime integration.
+    pub(in super::super) fn npu_writer_available() -> bool {
+        NPU_WRITER.is_some()
     }
 
     // Split RPC identifiers, including stopSSHService and switchToDesktop.
@@ -315,6 +332,7 @@ impl HostSafetyPolicy {
     /// trusted session or native read table. The individual review is fresh.
     pub(in super::super) fn is_sensitive_method(method: &str) -> bool {
         if !Self::valid_method_name(method)
+            || Self::reserved_npu_method(method)
             || super::super::redaction::is_outbound_report_method(method)
             || super::super::redaction::is_update_or_upgrade_method(method)
         {
@@ -335,6 +353,15 @@ impl HostSafetyPolicy {
     pub(in super::super) fn base_access(plugin_name: &str, method: &str, args: &[Value]) -> Access {
         if !Self::valid_method_name(method) {
             return Access::Denied;
+        }
+        if Self::reserved_npu_method(method) {
+            // Classify the shape for native review only. This is not authority
+            // to dispatch; the session pins version/API and requires a writer.
+            return if NpuChange::from_rpc(plugin_name, method, args).is_some() {
+                Access::Confirm
+            } else {
+                Access::Denied
+            };
         }
         if Self::is_npu_plugin(plugin_name) {
             return if method == Self::NPU_ALLOWED_METHOD && args.is_empty() {
@@ -592,6 +619,9 @@ impl Identity {
     }
 
     fn access(&self, method: &str, args: &[Value]) -> Access {
+        if HostSafetyPolicy::reserved_npu_method(method) && NpuChange::parse(self, method, args).is_none() {
+            return Access::Denied;
+        }
         HostSafetyPolicy::base_access(&self.name, method, args)
     }
 
@@ -620,9 +650,110 @@ impl Identity {
     }
 }
 
+// These are the plugin RPC shapes, not a device filesystem ABI. No path,
+// descriptor, arbitrary string or unrecognised key can reach a native writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NpuChange {
+    Profile { preset: &'static str, core: Option<u8>, bus: Option<u8>, sleep: Option<bool> },
+    Service(bool),
+    Mode { mode: &'static str, auto_eco: Option<bool> },
+}
+
+impl NpuChange {
+    fn parse(identity: &Identity, method: &str, args: &[Value]) -> Option<Self> {
+        if identity.api_version != 1 || !matches!((identity.name.as_str(), identity.version.as_str()),
+            (NPU, HostSafetyPolicy::NPU_AUDITED_VERSION) | ("Vela", "0.25.1"))
+        {
+            return None;
+        }
+        Self::from_rpc(&identity.name, method, args)
+    }
+
+    fn from_rpc(name: &str, method: &str, args: &[Value]) -> Option<Self> {
+        fn token(v: &Value, allowed: &[&'static str]) -> Option<&'static str> {
+            let value = v.as_str()?;
+            allowed.iter().copied().find(|&x| x == value)
+        }
+        match (name, method, args) {
+            (NPU, "set_npu_profile", [preset] | [preset, _]) => {
+                let preset = token(preset, &["eco", "saver", "balanced", "auto", "high", "max", "custom", "passthrough"])?;
+                let (mut core, mut bus, mut sleep) = (None, None, None);
+                if let Some(opts) = args.get(1).filter(|v| !v.is_null()) {
+                    for (key, val) in opts.as_object()? {
+                        if !matches!(preset, "custom" | "auto") { return None; }
+                        match key.as_str() {
+                            "core_max" => {
+                                let n = u8::try_from(val.as_u64()?).ok()?;
+                                if ![64, 96, 128, 144, 160].contains(&n) { return None; }
+                                core = Some(n);
+                            }
+                            "bus_max" => {
+                                let n = u8::try_from(val.as_u64()?).ok()?;
+                                if ![64, 96, 128, 160].contains(&n) { return None; }
+                                bus = Some(n);
+                            }
+                            "sleep_enable" => sleep = Some(val.as_bool()?),
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(Self::Profile { preset, core, bus, sleep })
+            }
+            (NPU, "set_vela_service_enabled", [flag]) => {
+                Some(Self::Service(flag.as_bool()?))
+            }
+            ("Vela", "set_npu_power_mode", [mode] | [mode, _]) => {
+                let mode = token(mode, &["auto", "eco", "perf"])?;
+                let auto_eco = match args.get(1) {
+                    None | Some(Value::Null) => None,
+                    Some(flag) => Some(flag.as_bool()?),
+                };
+                Some(Self::Mode { mode, auto_eco })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Only the native host can install a writer. An adapter must bind the live
+/// owner, exact content identity and privilege level; an RPC name/version alone
+/// is not provenance. Its write must use a fixed-target, no-follow operation
+/// and attest again at the mutation boundary. Never use a generic Loader RPC.
+struct NpuWriter {
+    attest: fn(&Identity, NpuChange) -> bool,
+    write: fn(&Identity, NpuChange) -> Result<Value, Failure>,
+}
+
+// No audited, no-follow writer for these installed plugins is shipped here.
+// In particular the display-name/version pins and read fixtures are not one.
+const NPU_WRITER: Option<&'static NpuWriter> = None;
+
+struct NpuRequest {
+    method: String,
+    args: Vec<Value>,
+    change: NpuChange,
+    writer: &'static NpuWriter,
+}
+
+impl NpuRequest {
+    fn commit(self, identity: &Identity) -> Result<Value, Failure> {
+        if NpuChange::parse(identity, &self.method, &self.args) != Some(self.change)
+            || !(self.writer.attest)(identity, self.change)
+        {
+            return Err(Failure::Rejected);
+        }
+        (self.writer.write)(identity, self.change)
+    }
+}
+
+enum Dispatch {
+    Loader(Message),
+    Npu(NpuRequest),
+}
+
 struct Call {
     id: u64,
-    message: Message,
+    dispatch: Dispatch,
     deadline: Instant,
     response: oneshot::Sender<Result<Value, Failure>>,
 }
@@ -646,6 +777,17 @@ impl Session {
     }
 
     pub(in super::super) fn access(&self, method: &str, args: &[Value]) -> Access {
+        self.access_with_writer(method, args, NPU_WRITER)
+    }
+
+    fn access_with_writer(&self, method: &str, args: &[Value], writer: Option<&'static NpuWriter>) -> Access {
+        if HostSafetyPolicy::reserved_npu_method(method) {
+            return match (writer, NpuChange::parse(&self.identity, method, args)) {
+                (None, Some(_)) => Access::Confirm, // eligible shape; execution may be unavailable
+                (Some(w), Some(change)) if (w.attest)(&self.identity, change) => Access::Confirm,
+                _ => Access::Denied,
+            };
+        }
         let access = self.identity.access(method, args);
         let plugin = &self.identity;
         if access == Access::Confirm
@@ -667,7 +809,7 @@ impl Session {
     /// Exact, explicitly opted-in grants are checked in the native host.
     pub(in super::super) fn access_with_trust(&self, method: &str, args: &[Value], session_trusted: bool) -> Access {
         let base = self.access(method, args);
-        if base != Access::Confirm {
+        if base != Access::Confirm || HostSafetyPolicy::reserved_npu_method(method) {
             return base;
         }
         HostSafetyPolicy::session_access(&self.identity.name, method, args, session_trusted)
@@ -728,11 +870,15 @@ impl Session {
         if text.len() > LIMIT {
             return Err(Failure::Invalid);
         }
+        self.dispatch(id, Dispatch::Loader(Message::Text(text.into())), limit).await
+    }
+
+    async fn dispatch(&self, id: u64, dispatch: Dispatch, limit: Duration) -> Result<Value, Failure> {
         let (response, rx) = oneshot::channel();
         let deadline = Instant::now() + limit;
         let call = Call {
             id,
-            message: Message::Text(text.into()),
+            dispatch,
             deadline,
             response,
         };
@@ -761,6 +907,10 @@ impl Session {
     ) -> Result<Value, Failure> {
         if !kwargs.is_object() {
             return Err(Failure::Invalid);
+        }
+        // Legacy kwargs must never route a reserved method around the native adapter.
+        if HostSafetyPolicy::reserved_npu_method(method) {
+            return Err(Failure::Rejected);
         }
         let check_args = if kwargs.as_object().is_some_and(serde_json::Map::is_empty) {
             Vec::new()
@@ -847,6 +997,9 @@ impl Session {
         approval: Approval,
         limit: Duration,
     ) -> Result<Value, Failure> {
+        if HostSafetyPolicy::reserved_npu_method(method) {
+            return self.call_npu(method, args, approval, limit, NPU_WRITER).await;
+        }
         let access = self.access(method, &args);
         match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
@@ -861,6 +1014,22 @@ impl Session {
         let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
         request["args"].as_array_mut().unwrap().extend(args);
         self.dispatch_request(id, request, limit).await
+    }
+
+    // Called with the immutable request retained by the native confirmation UI.
+    // A persisted/session grant cannot mint this request. Keep the original
+    // method and values for independent validation after fresh preflight.
+    async fn call_npu(
+        &self, method: &str, args: Vec<Value>, approval: Approval, limit: Duration,
+        writer: Option<&'static NpuWriter>,
+    ) -> Result<Value, Failure> {
+        let Approval::Confirmed(seq) = approval else { return Err(Failure::Rejected) };
+        let change = NpuChange::parse(&self.identity, method, &args).ok_or(Failure::Rejected)?;
+        if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq { return Err(Failure::Rejected); }
+        let writer = writer.ok_or(Failure::Unavailable)?;
+        if !(writer.attest)(&self.identity, change) { return Err(Failure::Rejected); }
+        let req = NpuRequest { method: method.into(), args, change, writer };
+        self.dispatch(request_id(), Dispatch::Npu(req), limit).await
     }
 
     pub(in super::super) async fn next_event(&self) -> Result<Event, Failure> {
@@ -956,7 +1125,8 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         let _ = call.response.send(Err(Failure::Timeout));
                         continue;
                     }
-                    let needs_verify = wire
+                    // Control writes never use the short-lived inventory cache.
+                    let needs_verify = matches!(&call.dispatch, Dispatch::Npu(_)) || wire
                         .post_bind_verified_at
                         .is_none_or(|at| Instant::now().saturating_duration_since(at) >= VERIFY_CACHE_TTL);
                     let verified = if needs_verify {
@@ -991,11 +1161,17 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         let _ = call.response.send(Err(Failure::Timeout));
                         continue;
                     }
+                    let run_call = async {
+                        match call.dispatch {
+                            Dispatch::Loader(msg) => wire.request(call.id, msg).await,
+                            Dispatch::Npu(req) => req.commit(&wire.identity),
+                        }
+                    };
                     let result = tokio::select! {
                         biased;
                         _ = &mut revoked => break,
                         _ = call.response.closed() => break,
-                        result = timeout_at(call.deadline, wire.request(call.id, call.message)) => result.unwrap_or(Err(Failure::Timeout)),
+                        result = timeout_at(call.deadline, run_call) => result.unwrap_or(Err(Failure::Timeout)),
                     };
                     let fatal = !matches!(result, Ok(_) | Err(Failure::Rejected));
                     let _ = call.response.send(result);
@@ -1316,7 +1492,7 @@ mod resilience_tests {
     }
 
     #[test]
-    fn npu_0_1_1_remains_strictly_read_only() {
+    fn npu_0_1_1_requires_a_complete_control_request_and_pinned_identity() {
         let mut plugin = Plugin {
             name: NPU.into(),
             version: Some("0.1.1".into()),
@@ -1428,7 +1604,7 @@ mod resilience_tests {
                 "{sensitive} must remain confirmation-gated"
             );
         }
-        // Explicit NPU hardware writes stay denied everywhere.
+        // An argument-free control request is never a reviewed hardware action.
         for forbidden in [
             "set_npu_power_mode",
             "set_npu_profile",
@@ -1557,8 +1733,8 @@ mod resilience_tests {
     }
 
     #[test]
-    fn host_safety_policy_preserves_npu_redline_and_allows_benign_reads_and_large_args() {
-        // Odin3 NPU Power stays strictly read-only on get_npu_status with empty args.
+    fn host_safety_policy_separates_npu_review_from_raw_writes_and_benign_reads() {
+        // The status query is read-only; foreign or malformed control requests are denied.
         assert_eq!(
             HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[]),
             Access::ReadOnly
@@ -1576,8 +1752,8 @@ mod resilience_tests {
             Access::Denied
         );
 
-        // Non-NPU-Power plugins can call benign Vela read methods like npu_update_status,
-        // while explicit NPU writes and /run/vela-npu/power/ path args stay Denied.
+        // The raw RPC path is never a hardware writer. Benign Vela calls and
+        // typed power-control classification are separate policies.
         assert!(!HostSafetyPolicy::is_forbidden_npu_write("npu_update_status", &[]));
         assert!(!HostSafetyPolicy::is_forbidden_npu_write("check_npu_update", &[]));
         assert_eq!(

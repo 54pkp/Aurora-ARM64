@@ -866,14 +866,129 @@ pub(super) fn redact_json_value(value: &Value) -> Value {
     }
 }
 
+/// Display only. Unknown query values and opaque fragments can themselves be credentials.
+/// The only query *values* we disclose are syntactically verified IP/localhost and port.
+/// General RPC logs, reports, subscriptions and proxy URLs retain their stricter whole-URL policy.
+fn external_url_display(raw: &str) -> String {
+    let hidden = || REDACTED_URL.to_owned();
+    let Some((scheme, rest)) = raw.split_once("://") else { return hidden() };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        || contains_bidi_or_zero_width(raw)
+    {
+        return hidden();
+    }
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (userinfo, server) = match authority.rsplit_once('@') {
+        Some((_, server)) => (true, server),
+        None => (false, authority),
+    };
+    // Fail closed on ambiguous authorities (including escaped separators). This formatter
+    // is deliberately not an authorization parser and never returns the navigation target.
+    let (host, port) = if let Some(bracketed) = server.strip_prefix('[') {
+        let Some((ip, suffix)) = bracketed.split_once(']') else { return hidden() };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() { return hidden(); }
+        let port = if suffix.is_empty() { None } else if let Some(p) = suffix.strip_prefix(':') {
+            Some(p)
+        } else { return hidden() };
+        (ip, port)
+    } else {
+        let (name, port) = server.split_once(':').map_or((server, None), |(name, p)| (name, Some(p)));
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+            return hidden();
+        }
+        (name, port)
+    };
+    if host.is_empty() || port.is_some_and(|p| !valid_display_port(p)) { return hidden(); }
+    let mut out = format!("{scheme}://");
+    if userinfo { out.push_str(REDACTED); out.push('@'); }
+    out.push_str(server);
+    let (before_hash, fragment) = tail.split_once('#').map_or((tail, None), |(p, f)| (p, Some(f)));
+    let (path, query) = before_hash.split_once('?').map_or((before_hash, None), |(p, q)| (p, Some(q)));
+    out.push_str(path);
+    if let Some(query) = query {
+        out.push('?');
+        display_url_fields(query, &mut out);
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        let fields = if let Some((_, fields)) = fragment.split_once('?') {
+            out.push_str(REDACTED);
+            out.push('?');
+            fields
+        } else { fragment };
+        display_url_fields(fields, &mut out);
+    }
+    out
+}
+
+fn valid_display_port(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u16>().is_ok()
+}
+
+/// Decode only field names and only ASCII identifiers. Never percent-decode values for display.
+fn display_field_name(raw: &str) -> Option<String> {
+    if raw.len() > 128 { return None; }
+    let mut bytes = raw.bytes();
+    let mut name = String::new();
+    while let Some(mut b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            b = (hi * 16 + lo) as u8;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) { return None; }
+        name.push(char::from(b.to_ascii_lowercase()));
+    }
+    Some(name)
+}
+
+fn display_url_fields(raw: &str, out: &mut String) {
+    let mut first = true;
+    for field in raw.split(['&', ';']).filter(|f| !f.is_empty()) {
+        if !first { out.push('&'); }
+        first = false;
+        let Some((raw_name, value)) = field.split_once('=') else { out.push_str(REDACTED); continue };
+        let Some(key) = display_field_name(raw_name) else { out.push_str(REDACTED); continue };
+        let safe_value = match key.as_str() {
+            "hostname" | "host" => value.eq_ignore_ascii_case("localhost") || value.parse::<std::net::IpAddr>().is_ok(),
+            "port" => valid_display_port(value),
+            "key" | "auth" => false,
+            _ if SENSITIVE_LOG_KEYS.iter().any(|k| same_field_name(&key, k)) => false,
+            // Arbitrary keys can also be opaque tokens. Don't echo their names or values.
+            _ => { out.push_str(REDACTED); continue; }
+        };
+        out.push_str(&key);
+        out.push('=');
+        out.push_str(if safe_value { value } else { REDACTED });
+    }
+}
+
+/// Always produce valid bounded JSON, even if clipping is necessary. This is a display copy;
+/// unreviewable input is still rejected by the runtime using the original unsanitized arguments.
+pub(super) fn external_url_args_display(args: &[Value]) -> String {
+    let shown = match args {
+        [arg] => arg.get("url").and_then(Value::as_str).map(external_url_display),
+        _ => None,
+    }.unwrap_or_else(|| REDACTED_URL.to_owned());
+    let mut chars = shown.chars();
+    let mut bounded: String = chars.by_ref().take(512).collect();
+    if chars.next().is_some() { bounded.push('…'); }
+    serde_json::json!([{"url": bounded}]).to_string()
+}
+
 /// P01a.08: Format a Decky plugin RPC log or diagnostic entry with strict
 /// redaction of all URLs, tokens, WebDAV credentials, and auth headers.
 #[allow(dead_code)] // Used by host/loader diagnostic formatting and unit tests.
 pub(super) fn format_rpc_diagnostic(plugin: &str, method: &str, args: &[Value], error: Option<&str>) -> String {
     let safe_plugin = safe_log_field(plugin);
     let safe_method = safe_log_field(method);
-    let safe_args: Vec<Value> = args.iter().map(redact_json_value).collect();
-    let args_str = serde_json::to_string(&safe_args).unwrap_or_else(|_| "[]".to_owned());
+    let args_str = if method == "open_external_url" {
+        external_url_args_display(args)
+    } else {
+        let safe_args: Vec<Value> = args.iter().map(redact_json_value).collect();
+        serde_json::to_string(&safe_args).unwrap_or_else(|_| "[]".to_owned())
+    };
     match error {
         Some(err) => format!(
             "decky_rpc plugin={safe_plugin} method={safe_method} args={args_str} error={}",
@@ -1219,5 +1334,48 @@ mod wave4_tests {
         }
         assert!(log.contains("ok"));
         assert_eq!(safe_log_field(&"x".repeat(700)).chars().count(), 512);
+    }
+}
+
+#[cfg(test)]
+mod wave10_url_tests {
+    use super::*;
+
+    #[test]
+    fn credentials_never_survive_url_components() {
+        let inputs = [
+            ("http://127.0.0.1:9090/ui/yacd/?hostname=127.0.0.1&port=9090&secret=fixture-one",
+             "http://127.0.0.1:9090/ui/yacd/?hostname=127.0.0.1&port=9090&secret=[REDACTED]"),
+            ("https://example.invalid/?secret=fixture-one&token=fixture-two",
+             "https://example.invalid/?secret=[REDACTED]&token=[REDACTED]"),
+            ("https://fixture-user:fixture-pass@[::1]:9443/p#access_token=fixture-three",
+             "https://[REDACTED]@[::1]:9443/p#access_token=[REDACTED]"),
+            ("https://example.invalid/p?%61pI_KeY=fixture-one;AuTh=fixture-two#/page?bearer=fixture-three",
+             "https://example.invalid/p?api_key=[REDACTED]&auth=[REDACTED]#[REDACTED]?bearer=[REDACTED]"),
+            ("https://example.invalid/?password=fixture-one&passwd=fixture-two&apikey=fixture-three&key=fixture-four#fixture-fragment",
+             "https://example.invalid/?password=[REDACTED]&passwd=[REDACTED]&apikey=[REDACTED]&key=[REDACTED]#[REDACTED]"),
+        ];
+        for (input, expected) in inputs {
+            let out = external_url_display(input);
+            assert_eq!(out, expected);
+            assert!(!out.contains("fixture"));
+            assert_eq!(external_url_display(&out), out);
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_opaque_url_material_fails_closed() {
+        for raw in ["https://fixture.invalid\\@target.invalid/p", "file://fixture.invalid/p",
+                    "https://[::1]fixture-target/p", "http://localhost:fixture-port/", "https://a.invalid/\u{202e}fixture"] {
+            assert_eq!(external_url_display(raw), REDACTED_URL);
+        }
+        for raw in ["https://example.invalid/?opaque=fixture&port=fixture#fixture",
+                    "https://example.invalid/?hostname=localhost%26secret%3Dfixture",
+                    "https://example.invalid/?%broken=fixture",
+                    "https://example.invalid/#/fixture?password=fixture%26token%3Dfixture"] {
+            assert!(!external_url_display(raw).contains("fixture"));
+        }
+        // Strict redaction remains the default for every OTHER method and for outbound reports.
+        assert_eq!(redact_log_text("https://example.invalid/fixture"), REDACTED_URL);
     }
 }

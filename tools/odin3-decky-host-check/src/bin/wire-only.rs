@@ -63,9 +63,19 @@ async fn main() {
                     Err(loader::Failure::Rejected)
                 );
             }
+            // A reviewable read-looking name is not an automatically granted read.
+            assert_eq!(s.access("npu_update_status", &[]), Access::Confirm);
+            assert_eq!(
+                s.call("npu_update_status", Vec::new(), Approval::Automatic).await,
+                Err(loader::Failure::Rejected)
+            );
+            // A confirmation on a different operation must never turn an untyped path RPC
+            // into a power writer. Only the isolated ordinary apply_probe can reach the peer.
+            let raw = vec![json!({"path": "/run/vela-npu/power/profile"})];
+            assert_eq!(s.access("apply_probe", &raw), Access::Denied);
+            assert_eq!(s.call("apply_probe", raw, Approval::Confirmed(2)).await, Err(loader::Failure::Rejected));
             s.close().await;
-            let case = if enabled { "wire_only_approved" } else { "wire_only_rejected" };
-            println!("{}", loader::finish(case, enabled).await.unwrap());
+            println!("{}", loader::wire_only_receipt(enabled).await.unwrap());
         }
     })
     .await
