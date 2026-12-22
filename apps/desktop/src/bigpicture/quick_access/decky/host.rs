@@ -23,6 +23,17 @@ use std::{
 use tokio::sync::mpsc;
 use ui::{Theme, icons, widgets as w};
 
+// Called only after the existing grant, isolation and native confirmation checks.
+fn external_navigation_action(url: &str, open: impl FnOnce(&str) -> bool) -> Option<extensions::Action> {
+    let Some(target) = crate::links::safe_web_target(url) else {
+        return Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()));
+    };
+    if let Some((page, arg)) = crate::links::in_app(target.as_str()) {
+        return Some(extensions::Action::Navigate { page, arg });
+    }
+    (!open(target.as_str())).then(|| extensions::Action::Toast(t!("Not available in Aurora").into()))
+}
+
 fn ui_language_code() -> &'static str {
     if i18n::language() == i18n::Lang::SimplifiedChinese { "zh" } else { "en" }
 }
@@ -1111,7 +1122,7 @@ impl Host {
                     });
                 }
                 HostUiAction::NavigateExternalUrl { url } => {
-                    let _ = crate::links::open_http(&url);
+                    f.actions.extend(external_navigation_action(&url, crate::links::open_http));
                 }
             }
         }
@@ -2460,5 +2471,19 @@ mod wave4_context_tests {
         for flags in [(false,7,false,true), (true,0,false,true), (true,7,true,true), (true,7,false,false)] {
             assert!(!live_plugin_view(flags.0, flags.1, flags.2, flags.3));
         }
+    }
+}
+
+#[cfg(test)]
+mod odin_host_link_tests {
+    use super::*;
+
+    #[test]
+    fn approved_navigation_prefers_native_and_reports_blocked_external() {
+        let action = external_navigation_action("https://steamcommunity.com/market/", |_| panic!("native route escaped"));
+        assert!(matches!(action, Some(extensions::Action::Navigate { page, arg: None }) if page == "market"));
+        assert!(matches!(external_navigation_action("https://example.org/", |_| false), Some(extensions::Action::Toast(_))));
+        assert!(matches!(external_navigation_action("file:///a", |_| panic!("unsafe opener")), Some(extensions::Action::Toast(_))));
+        assert!(external_navigation_action("https://example.org/", |_| true).is_none());
     }
 }

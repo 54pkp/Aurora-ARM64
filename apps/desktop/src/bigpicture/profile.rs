@@ -736,11 +736,28 @@ fn open_game(bp: &mut BigPicture, f: &Frame, app: AppId) {
     bp.open(if owned { Page::Game(app) } else { Page::StoreApp(app) }, f.now);
 }
 
-fn open_badge(bp: &mut BigPicture, id: SteamId, badge: &model::Badge, now: f64, actions: &mut Vec<Action>) {
+fn profile_link_feedback(
+    raw: &str, blocked: bool, open: impl FnOnce(&str) -> bool, copy: impl FnOnce(String),
+) -> Option<Action> {
+    let Some(url) = crate::links::safe_web_target(raw) else {
+        return Some(Action::Toast(t!("This web link is invalid or not allowed.").into()));
+    };
+    if blocked {
+        copy(url.to_string());
+        return Some(Action::Toast(t!("Copy link").into()));
+    }
+    (!open(url.as_str())).then(|| Action::Toast(t!("Couldn't open the browser. Check your default browser and try again.").into()))
+}
+
+fn open_profile_link(ctx: &egui::Context, actions: &mut Vec<Action>, url: &str) {
+    actions.extend(profile_link_feedback(url, crate::links::external_browser_blocked_in_session(), crate::links::open_http, |text| ctx.copy_text(text)));
+}
+
+fn open_badge(bp: &mut BigPicture, ctx: &egui::Context, id: SteamId, badge: &model::Badge, now: f64, actions: &mut Vec<Action>) {
     match card_set_of(&badge.url) {
         Some((app, foil)) => bp.open(Page::ProfileCards(id, app, foil), now),
         None if !badge.url.is_empty() => {
-            crate::links::open_http(&badge.url);
+            open_profile_link(ctx, actions, &badge.url);
         }
         None => {
             let title = badge.title.trim();
@@ -1290,7 +1307,7 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
                 bp.focus.ring_around(r, tile_rad);
             }
             if hit.activated {
-                open_badge(bp, id, badge, f.now, f.actions);
+                open_badge(bp, ui.ctx(), id, badge, f.now, f.actions);
             }
         }
         y += tile + 32.0 * s;
@@ -2138,7 +2155,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             bp.focus.ring_around(rect, row_rad);
         }
         if hit.activated {
-            open_badge(bp, id, badge, f.now, f.actions);
+            open_badge(bp, ui.ctx(), id, badge, f.now, f.actions);
         }
         y += 104.0 * s;
     }
@@ -2700,7 +2717,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         rail_focused = Some(ps_r);
     }
     if ps_hit.activated {
-        crate::links::open_http("https://store.steampowered.com/points/shop");
+        open_profile_link(ui.ctx(), f.actions, "https://store.steampowered.com/points/shop");
     }
     ry += nav_step;
 
@@ -4027,13 +4044,31 @@ mod tests {
             icon: None,
             url: String::new(),
         };
-        open_badge(&mut bp, 1, &badge, 1.0, &mut actions);
+        open_badge(&mut bp, &egui::Context::default(), 1, &badge, 1.0, &mut actions);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], Action::Toast(msg) if msg.contains("Years of Service")));
 
         actions.clear();
         let empty = model::Badge { title: String::new(), detail: String::new(), ..badge };
-        open_badge(&mut bp, 1, &empty, 1.0, &mut actions);
+        open_badge(&mut bp, &egui::Context::default(), 1, &empty, 1.0, &mut actions);
         assert!(matches!(actions.as_slice(), [Action::Toast(msg)] if msg == t!("No additional badge details available")));
+    }
+}
+
+#[cfg(test)]
+mod odin_profile_link_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_profile_link_copies_only_safe_url_and_never_opens() {
+        let url = "https://store.steampowered.com/points/shop";
+        let mut copied = None;
+        let action = profile_link_feedback(url, true, |_| panic!("browser opened"), |s| copied = Some(s));
+        assert_eq!(copied.as_deref(), Some(url));
+        assert!(matches!(action, Some(Action::Toast(_))));
+        for bad in ["file:///bad", "https://user:pw@example.org/"] {
+            assert!(profile_link_feedback(bad, true, |_| panic!("opened"), |_| panic!("copied")).is_some());
+        }
+        assert!(profile_link_feedback(url, false, |s| s == url, |_| panic!("copied")).is_none());
     }
 }

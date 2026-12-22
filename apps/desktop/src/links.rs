@@ -42,10 +42,28 @@ pub fn validate_http_url(raw: &str) -> Option<reqwest::Url> {
     Some(parsed)
 }
 
-/// Open an external `https://` or `http://` URL in the user's browser.
+fn should_block_external_browser(odin_session: Option<&str>) -> bool {
+    odin_session == Some("1")
+}
+
+pub(crate) fn external_browser_blocked_in_session() -> bool {
+    should_block_external_browser(std::env::var("AURORA_ODIN_SESSION").ok().as_deref())
+}
+
+/// No external process is launched in the controller-only Odin session.
+fn try_external_open(blocked: bool, open: impl FnOnce() -> bool) -> bool {
+    !blocked && open()
+}
+
+/// The validated URL suitable for an explicit clipboard handoff.
+pub(crate) fn safe_web_target(raw: &str) -> Option<reqwest::Url> {
+    page_url(raw, false)
+}
+
+/// Open an external web URL unless this session cannot return from a browser.
 pub fn open_http(url: &str) -> bool {
     let Some(parsed) = validate_http_url(url) else { return false };
-    open::that_detached(parsed.as_str()).is_ok()
+    try_external_open(external_browser_blocked_in_session(), || open::that_detached(parsed.as_str()).is_ok())
 }
 
 /// Explicit website buttons only. Keep the user's page open on handoff failure.
@@ -78,6 +96,10 @@ fn handoff(ctx: &egui::Context, raw: &str, support: bool, ticket: Option<std::sy
         page_error(ctx, i18n::t!("This web link is invalid or not allowed."));
         return false;
     };
+    if external_browser_blocked_in_session() {
+        page_error(ctx, i18n::t!("Not available in Aurora"));
+        return false;
+    }
     // A detached launch can succeed even if the desktop opener subsequently exits
     // with an error. Wait off the UI thread, with bounded outstanding launches.
     static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -169,6 +191,15 @@ pub fn in_app(url: &str) -> Option<(String, Option<String>)> {
     let host = host.strip_prefix("www.").unwrap_or(&host);
     let parts: Vec<&str> = path.split(['?', '#']).next().unwrap_or_default().split('/').filter(|p| !p.is_empty()).collect();
     match (host, parts.as_slice()) {
+        ("steamcommunity.com", [market]) if market.eq_ignore_ascii_case("market") => {
+            return Some(("market".into(), None));
+        }
+        ("steamcommunity.com", [profiles, who, inventory])
+            if profiles.eq_ignore_ascii_case("profiles") && inventory.eq_ignore_ascii_case("inventory") =>
+        {
+            let id = who.parse::<u64>().ok().filter(|&id| id != 0)?;
+            return Some(("inventory".into(), Some(id.to_string())));
+        }
         ("steamcommunity.com", [kind, who, more @ ..]) if kind.eq_ignore_ascii_case("profiles") || kind.eq_ignore_ascii_case("id") => {
             // Profile lists Aurora shows itself; anything else opens the profile.
             let section = match more.first().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -1151,6 +1182,27 @@ mod tests {
         assert_eq!(page("https://steamcommunity.com/sharedfiles/filedetails/?id=123"), p("workshop_item", "123"));
         assert_eq!(page("https://example.com/id/x"), None);
         assert_eq!(page("https://steamcommunity.com/profiles/notanumber"), None);
+    }
+
+    #[test]
+    fn odin_does_not_call_external_opener() {
+        for (value, expected) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some("1"), true)] {
+            assert_eq!(should_block_external_browser(value), expected);
+            let mut called = false;
+            assert_eq!(try_external_open(expected, || { called = true; true }), !expected);
+            assert_eq!(called, !expected);
+        }
+        assert!(!try_external_open(false, || false));
+    }
+
+    #[test]
+    fn native_market_and_inventory_routes_are_precise() {
+        assert_eq!(in_app("https://steamcommunity.com/market/?l=english"), Some(("market".into(), None)));
+        assert_eq!(in_app("https://steamcommunity.com/profiles/76561198000000001/inventory/#753"), Some(("inventory".into(), Some("76561198000000001".into()))));
+        assert!(in_app("https://steamcommunity.com/profiles/invalid/inventory").is_none());
+        assert!(in_app("https://steamcommunity.com/profiles/0/inventory").is_none());
+        assert_ne!(in_app("https://steamcommunity.com/market/listings/753/item"), Some(("market".into(), None)));
+        assert!(in_app("https://other.example/market").is_none());
     }
 
     #[test]
