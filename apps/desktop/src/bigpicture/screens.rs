@@ -6359,6 +6359,7 @@ fn store_handoff_meta(handoff: StoreHandoff) -> (&'static str, String) {
     match handoff {
         StoreHandoff::CartCheckout => (t!("Continue to checkout"), "https://store.steampowered.com/cart".into()),
         StoreHandoff::RedeemCode => (t!("Redeem a Steam Wallet code…"), "https://store.steampowered.com/account/redeemwalletcode".into()),
+        StoreHandoff::StoreAppGift(id) => (t!("Buy as a gift…"), format!("https://store.steampowered.com/app/{id}/")),
         StoreHandoff::StoreAppPurchase(id) => (t!("Buy in the store window"), format!("https://store.steampowered.com/app/{id}/")),
     }
 }
@@ -6377,7 +6378,7 @@ impl StoreReview {
         // A previously unloaded cart does not block a live wallet or store
         // page. Never accept a cached cart or a failed/updating ticket.
         let ticket = match (&state.cart_status, handoff) {
-            (client::CartStatus::Initial(ticket), StoreHandoff::RedeemCode | StoreHandoff::StoreAppPurchase(_))
+            (client::CartStatus::Initial(ticket), StoreHandoff::RedeemCode | StoreHandoff::StoreAppPurchase(_) | StoreHandoff::StoreAppGift(_))
                 if state.online() && state.phase == client::state::Phase::LoggedIn
                     && state.steam_id != 0 && state.account != "demo" && state.cart.is_none() => ticket.clone(),
             _ => state.cart_ticket()?,
@@ -6400,6 +6401,15 @@ fn start_store_review(bp: &mut BigPicture, ui: &Ui, state: &client::State, hando
     }
 }
 fn store_cancel_focus(handoff: StoreHandoff) -> Id { Id::unique(("bp-store-handoff-cancel", handoff)) }
+
+#[derive(Debug, PartialEq, Eq)]
+enum StoreReviewChoice { Cancel, Open }
+
+fn store_review_choice(cancel: bool, open: bool, settled: bool, frame: u64, first: u64) -> Option<StoreReviewChoice> {
+    if !settled { return None; }
+    if cancel { return Some(StoreReviewChoice::Cancel); }
+    (open && frame > first).then_some(StoreReviewChoice::Open)
+}
 
 fn store_handoff_confirm(
     bp: &mut BigPicture,
@@ -6454,18 +6464,19 @@ fn store_handoff_confirm(
     let cancel = compact_row(bp, ui, f, cancel_id, row(y), icons::CARET_LEFT, t!("Cancel"), t!("Aurora")).activated;
     y += 76.0 * s;
     let open_label = match handoff {
-        StoreHandoff::StoreAppPurchase(_) => t!("Buy in the store window"),
+        StoreHandoff::StoreAppPurchase(_) | StoreHandoff::StoreAppGift(_) => t!("Buy in the store window"),
         _ => t!("Open in browser"),
     };
-    let open = compact_row(bp, ui, f, open_id, row(y), icons::EXTERNAL, open_label, t!("Opens in your browser")).activated;
+    let destination = if handoff.product_source().is_some() { t!("Aurora") } else { t!("Opens in your browser") };
+    let open = compact_row(bp, ui, f, open_id, row(y), icons::EXTERNAL, open_label, destination).activated;
     let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
-    if (cancel || (open && frame > first)) && settled {
+    if let Some(choice) = store_review_choice(cancel, open, settled, frame, first) {
         bp.store_handoff = None;
         bp.focus.current = Some(return_focus);
         bp.focus.by_pointer = false;
-        if !cancel && open {
+        if choice == StoreReviewChoice::Open {
             match handoff {
-                StoreHandoff::StoreAppPurchase(id) => {
+                StoreHandoff::StoreAppPurchase(id) | StoreHandoff::StoreAppGift(id) => {
                     bp.leave(ui.ctx());
                     f.actions.push(Action::Navigate { page: "store".into(), arg: Some(format!("app:{id}")) });
                 }
@@ -6485,7 +6496,7 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
         let return_focus = match handoff {
             StoreHandoff::CartCheckout => Id::unique("bp-cart-checkout"),
             StoreHandoff::RedeemCode => Id::unique("bp-cart-redeem"),
-            StoreHandoff::StoreAppPurchase(_) => Id::unique("bp-cart-back"),
+            StoreHandoff::StoreAppPurchase(_) | StoreHandoff::StoreAppGift(_) => Id::unique("bp-cart-back"),
         };
         return store_handoff_confirm(bp, ui, f, top, handoff, first, return_focus);
     }
@@ -7834,10 +7845,11 @@ fn store_details_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, 
 }
 
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
-    if let Some((handoff @ StoreHandoff::StoreAppPurchase(target), first)) = bp.store_handoff
+    if let Some((handoff, first)) = bp.store_handoff
+        && let Some((target, source)) = handoff.product_source()
         && target == id
     {
-        return store_handoff_confirm(bp, ui, f, top, handoff, first, Id::unique(("bp-sa-main", id)));
+        return store_handoff_confirm(bp, ui, f, top, handoff, first, source);
     }
     let s = f.s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
@@ -7944,6 +7956,18 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         }
     }
     y += 72.0 * s + 30.0 * s;
+    // Gift is a review-only handoff, including for owned paid games. Do not
+    // offer it while product data is missing, or on free-to-play pages.
+    if details.as_ref().is_some_and(|d| !d.is_free) {
+        let gift = StoreHandoff::StoreAppGift(id);
+        let (_, hit) = button(bp, ui, f, Id::unique(("bp-sa-gift", id)), pos2(left, y), 280.0 * s,
+            Some(icons::GIFT), t!("Buy as a gift…"), Kind::Secondary, None);
+        if hit.activated {
+            start_store_review(bp, ui, &f.app.state, gift);
+            ui.ctx().request_repaint();
+        }
+        y += 72.0 * s + 30.0 * s;
+    }
     if let Some(d) = &details {
         let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
         paint_store_compat_badges(ui, f, left, &mut y, d, pics_deck);
@@ -11472,6 +11496,66 @@ mod store_and_market_bp_tests {
         market_history_kind_label, market_history_summary, store_handoff_meta,
     };
     use egui::Id;
+
+    #[test]
+    fn gift_review_requires_later_deliberate_confirmation() {
+        use super::{StoreReviewChoice::{Cancel, Open}, store_review_choice};
+        assert_eq!(store_review_choice(false, true, true, 10, 10), None);
+        assert_eq!(store_review_choice(false, true, false, 11, 10), None);
+        assert_eq!(store_review_choice(true, true, true, 11, 10), Some(Cancel));
+        assert_eq!(store_review_choice(false, true, true, 11, 10), Some(Open));
+    }
+
+    fn gift_state() -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 77, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        state.wallet = Some((100, 1));
+        state
+    }
+
+    #[test]
+    fn gift_scope_rejects_owner_region_currency_and_offline_changes() {
+        use super::StoreReview;
+        let mut state = gift_state();
+        let gift = StoreHandoff::StoreAppGift(440);
+        let initial = StoreReview::capture(&state, gift).expect("live initial cart");
+        assert!(initial.current(StoreReview::capture(&state, gift).as_ref()));
+        state.steam_id += 1;
+        assert!(!initial.current(StoreReview::capture(&state, gift).as_ref()));
+        state.steam_id -= 1;
+        state.country = "CA".into();
+        assert!(!initial.current(StoreReview::capture(&state, gift).as_ref()));
+        state.country = "US".into();
+        state.wallet = Some((100, 20));
+        assert!(!initial.current(StoreReview::capture(&state, gift).as_ref()));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(StoreReview::capture(&state, gift).is_none());
+    }
+
+    #[test]
+    fn gift_back_defaults_cancel_restores_source_and_never_leaves_product() {
+        let state = gift_state();
+        let gift = StoreHandoff::StoreAppGift(440);
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.open(Page::StoreApp(440), 1.0);
+        let output = ctx.run_ui(Default::default(), |ui| {
+            super::start_store_review(&mut bp, ui, &state, gift);
+            assert_eq!(bp.focus.current, Some(super::store_cancel_focus(gift)));
+            assert!(bp.store_handoff.is_some());
+            bp.back(2.0); // shared B / Escape path
+            assert_eq!(bp.page(), Page::StoreApp(440));
+            assert_eq!(bp.focus.current, Some(Id::unique(("bp-sa-gift", 440u32))));
+            assert!(bp.store_handoff.is_none() && bp.active);
+            assert!(state.cart.is_none());
+        });
+        output.drop_without_applying_deltas();
+        let (title, url) = store_handoff_meta(gift);
+        assert_eq!(title, i18n::t!("Buy as a gift…"));
+        assert_eq!(url, "https://store.steampowered.com/app/440/");
+    }
 
     #[test]
     fn discovery_queue_steps_forward_opens_details_and_restores_focus_on_back() {

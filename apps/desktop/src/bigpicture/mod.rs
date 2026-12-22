@@ -129,6 +129,17 @@ pub(crate) enum StoreHandoff {
     CartCheckout,
     RedeemCode,
     StoreAppPurchase(AppId),
+    StoreAppGift(AppId),
+}
+
+impl StoreHandoff {
+    fn product_source(self) -> Option<(AppId, Id)> {
+        match self {
+            Self::StoreAppPurchase(id) => Some((id, Id::unique(("bp-sa-main", id)))),
+            Self::StoreAppGift(id) => Some((id, Id::unique(("bp-sa-gift", id)))),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1744,10 +1755,13 @@ impl BigPicture {
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
             return;
         }
-        if self.store_handoff.take().is_some()
+        if let Some((handoff, _)) = self.store_handoff.take()
             && matches!(self.page(), Page::Cart | Page::StoreApp(_) | Page::Wishlist)
         {
-            self.focus.current = None;
+            self.focus.current = handoff.product_source()
+                .filter(|(id, _)| self.page() == Page::StoreApp(*id))
+                .map(|(_, source)| source);
+            self.focus.by_pointer = false;
             self.focus.moved = true;
             return;
         }
