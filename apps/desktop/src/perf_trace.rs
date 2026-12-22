@@ -23,6 +23,64 @@ const WAKE_KEYS: [(Wake, &str); 6] = [
 ];
 static WAKE_COUNTS: [AtomicU32; WAKE_KEYS.len()] = [const { AtomicU32::new(0) }; WAKE_KEYS.len()];
 
+// Keep the total and per-variant snapshots coherent: client_now is derived from
+// these bins, not a second atomic that could be sampled in a different window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(crate) enum ClientCause {
+    Unhandled, Group, Presence, Catalog, Account, Notif, Download, Game, Interactive, Other,
+}
+const CLIENT_KEYS: [&str; 10] = [
+    "unhandled", "group", "presence", "catalog", "account", "notif",
+    "download", "game", "interactive", "other",
+];
+static CLIENT_COUNTS: [AtomicU32; CLIENT_KEYS.len()] =
+    [const { AtomicU32::new(0) }; CLIENT_KEYS.len()];
+
+#[inline]
+fn bump(counter: &AtomicU32) {
+    let mut n = counter.load(Ordering::Relaxed);
+    while n < u32::MAX {
+        match counter.compare_exchange_weak(n, n + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(updated) => n = updated,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn client_now(cause: ClientCause) {
+    if enabled() {
+        bump(&CLIENT_COUNTS[cause as usize]);
+    }
+}
+
+struct ClientTop([u32; CLIENT_KEYS.len()]);
+impl ClientTop {
+    fn total(&self) -> u32 {
+        self.0.iter().copied().fold(0, u32::saturating_add)
+    }
+}
+impl fmt::Display for ClientTop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Highest count first; ties are resolved in stable enum order. No
+        // String, Vec, log payload, server-supplied name, ID or dynamic key.
+        let mut counts = self.0;
+        let mut first = true;
+        loop {
+            let mut best = 0;
+            for i in 1..counts.len() {
+                if counts[i] > counts[best] { best = i; }
+            }
+            if counts[best] == 0 { return Ok(()); }
+            f.write_str(if first { " client_top=" } else { "," })?;
+            write!(f, "{}:{}", CLIENT_KEYS[best], counts[best])?;
+            counts[best] = 0;
+            first = false;
+        }
+    }
+}
+
 #[inline]
 fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
@@ -33,7 +91,7 @@ fn enabled() -> bool {
 #[inline]
 pub(crate) fn wake(cause: Wake) {
     if enabled() {
-        let _ = WAKE_COUNTS[cause as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        bump(&WAKE_COUNTS[cause as usize]);
     }
 }
 
@@ -178,8 +236,11 @@ fn end_frame(frame: &Frame) {
         let tail = p95(&mut w.ring[..n]);
         // Geometry is a snapshot of the reporting frame, not an additional rendering pass.
         let (shapes, vertices) = geometry(&frame.ctx);
+        let client = ClientTop(std::array::from_fn(|i| CLIENT_COUNTS[i].swap(0, Ordering::Relaxed)));
+        let mut wakes = WakeCauses(std::array::from_fn(|i| WAKE_COUNTS[i].swap(0, Ordering::Relaxed)));
+        wakes.0[Wake::ClientNow as usize] = client.total();
         eprintln!(
-            "{} wake_causes={}",
+            "{} wake_causes={}{}",
             Metrics(
                 w.frames as f64 / span.as_secs_f64(),
                 w.sum / w.frames as f64,
@@ -188,7 +249,7 @@ fn end_frame(frame: &Frame) {
                 vertices,
                 frame.screen
             ),
-            WakeCauses(std::array::from_fn(|i| WAKE_COUNTS[i].swap(0, Ordering::Relaxed)))
+            wakes, client
         );
         w.since = now;
         w.frames = 0;
@@ -217,6 +278,23 @@ mod tests {
         assert!(line.starts_with(&format!("{metrics} wake_causes=client_now:0,client_deferred:1,")));
         assert!(line.ends_with("controls:4,eta:4294967295"));
         assert!(line.len() < 220);
+    }
+
+    #[test]
+    fn w38a_client_suffix_optional_and_bounded() {
+        let mut counts = [0; CLIENT_KEYS.len()];
+        assert_eq!(ClientTop(counts).to_string(), "");
+        counts[ClientCause::Catalog as usize] = 2;
+        counts[ClientCause::Group as usize] = 3;
+        counts[ClientCause::Notif as usize] = 2;
+        let top = ClientTop(counts);
+        assert_eq!(top.total(), 7);
+        let wakes = WakeCauses([top.total(), 0, 0, 0, 0, 0]);
+        assert_eq!(format!("{wakes}{top}"),
+            "client_now:7,client_deferred:0,friends:0,toast_deadline:0,controls:0,eta:0 client_top=group:3,catalog:2,notif:2");
+        let max = ClientTop([u32::MAX; CLIENT_KEYS.len()]);
+        assert_eq!(max.total(), u32::MAX);
+        assert!(max.to_string().len() < 256);
     }
 
     #[test]

@@ -17,30 +17,76 @@ mod odin_boot_net;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_boot_media;
 
-/// Only the notification is coalesced. Every payload is still sent through the
-/// normal FIFO. A real frame can consume a pending timer early, so it releases
-/// the reservation before draining without moving the original deadline.
+/// Only notifications are coalesced; all payloads still use the normal FIFO.
 #[derive(Default)]
 struct PassiveDeadline(std::sync::atomic::AtomicU64);
+
+#[derive(Debug, Eq, PartialEq)]
+enum DeadlineAction { Wait(std::time::Duration), Wake, Quiet }
+
 impl PassiveDeadline {
-    const ARMED: u64 = 1 << 63;
+    const DIRTY: u64 = 1 << 63;
     const PERIOD: u64 = 2_000;
 
+    // Exactly one producer starts a timer. An early FIFO drain can clear
+    // DIRTY, but cannot disarm its absolute deadline or start a second timer.
     fn reserve(&self, now_ms: u64) -> Option<std::time::Duration> {
-        use std::sync::atomic::Ordering::AcqRel;
-        let mut old = self.0.load(std::sync::atomic::Ordering::Acquire);
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let due = now_ms.saturating_add(Self::PERIOD).min(Self::DIRTY - 1);
+        let mut old = self.0.load(Acquire);
         loop {
-            if old & Self::ARMED != 0 { return None; }
-            let due = if old > now_ms { old } else { now_ms.saturating_add(Self::PERIOD).min(Self::ARMED - 1) };
-            match self.0.compare_exchange_weak(old, due | Self::ARMED, AcqRel, std::sync::atomic::Ordering::Acquire) {
-                Ok(_) => return Some(std::time::Duration::from_millis(due.saturating_sub(now_ms))),
+            if old & Self::DIRTY != 0 { return None; }
+            let next = if old == 0 { due } else { old };
+            match self.0.compare_exchange_weak(old, next | Self::DIRTY, AcqRel, Acquire) {
+                Ok(_) if old == 0 => return Some(std::time::Duration::from_millis(due.saturating_sub(now_ms))),
+                Ok(_) => return None,
                 Err(seen) => old = seen,
             }
         }
     }
 
-    fn draining(&self) {
-        self.0.fetch_and(!Self::ARMED, std::sync::atomic::Ordering::AcqRel);
+    // Before try_recv: the FIFO will observe all packets that reserved before
+    // this point. A producer racing after us may leave one harmless wake.
+    fn starting_fifo_drain(&self) {
+        self.0.fetch_and(!Self::DIRTY, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn at_deadline(&self, now_ms: u64) -> DeadlineAction {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let mut old = self.0.load(Acquire);
+        loop {
+            if old == 0 { return DeadlineAction::Quiet; }
+            let due = old & !Self::DIRTY;
+            if now_ms < due {
+                return DeadlineAction::Wait(std::time::Duration::from_millis(due - now_ms));
+            }
+            // Retain the reservation until the single timer owner has actually
+            // issued the wake. Being preempted here must not release a second
+            // timer that could deliver two repaints back-to-back.
+            let dirty = old & Self::DIRTY != 0;
+            match self.0.compare_exchange_weak(old, if dirty { due } else { 0 }, AcqRel, Acquire) {
+                Ok(_) if dirty => return DeadlineAction::Wake,
+                Ok(_) => return DeadlineAction::Quiet,
+                Err(seen) => old = seen,
+            }
+        }
+    }
+
+    fn delivered(&self, now_ms: u64) -> Option<std::time::Duration> {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let due = now_ms.saturating_add(Self::PERIOD).min(Self::DIRTY - 1);
+        let mut old = self.0.load(Acquire);
+        loop {
+            // New payload while waking? The same timer owns the next full
+            // window. Clearing a clean reservation lets the next producer arm.
+            let dirty = old & Self::DIRTY != 0;
+            let next = if dirty { Self::DIRTY | due } else { 0 };
+            match self.0.compare_exchange_weak(old, next, AcqRel, Acquire) {
+                Ok(_) if dirty => return Some(std::time::Duration::from_millis(due.saturating_sub(now_ms))),
+                Ok(_) => return None,
+                Err(seen) => old = seen,
+            }
+        }
     }
 }
 
@@ -58,26 +104,119 @@ impl Default for ClientWakeRoutes {
     }
 }
 
-fn background_client_event(e: &Event) -> bool {
-    // This client does not emit News/PlayerCount/FriendsPlaying packets.
-    // Unrecognized events, including new interactive variants, stay immediate.
-    matches!(e, Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
-        | Event::AchievementProgress(_) | Event::Achievements { .. })
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClientWakeTier { Silent, Deferred, Immediate(crate::perf_trace::ClientCause) }
+
+fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
+    use crate::perf_trace::ClientCause as C;
+    use ClientWakeTier::*;
+    // Never synthesize a packet, inspect user text or drop an event here.
+    // Unhandled is diagnostic traffic, regardless of the visible route.
+    if matches!(e, Event::Unhandled { .. }) { return Silent; }
+    if passive_root {
+        match e {
+            Event::GroupMemberChanged { .. } | Event::GroupMembersUpdated { .. }
+            | Event::GroupHeaderUpdated(_) | Event::GroupRoomsChanged { .. } | Event::GroupAck { .. }
+            | Event::ChatGroups(_) | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_)
+            | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
+            | Event::NotificationAccess { .. } | Event::InventoryAccess { .. } | Event::FeeRules(_)
+            | Event::Regions(_) | Event::Email { .. } | Event::Level(_) | Event::Profile(_)
+            | Event::OfflinePlaytime(_) => return Silent,
+            Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
+            | Event::AchievementProgress(_) | Event::Achievements { .. } | Event::AchievementUnlocks { .. }
+            | Event::FamilyRunningApps { .. } | Event::Notifications(_) | Event::CloudPending(_)
+            | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::Wishlist(_) | Event::Cart(_)
+            | Event::FollowedApps(_) | Event::StoreRecommendations(_) | Event::Apps(_) => return Deferred,
+            _ => {}
+        }
+    }
+    // New variants and solicited replies default to immediate: presence
+    // snapshots may wait, but launch, chat, consent and transfer flows cannot.
+    Immediate(match e {
+        Event::Unhandled { .. } => C::Unhandled,
+        Event::GroupMemberChanged { .. } | Event::GroupMembersUpdated { .. } | Event::GroupHeaderUpdated(_)
+        | Event::GroupRoomsChanged { .. } | Event::GroupAck { .. } | Event::ChatGroups(_)
+        | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_) | Event::GroupMessage(_)
+        | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
+        | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
+        Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
+        Event::Apps(_) | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
+        | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
+        | Event::StoreRecommendations(_) => C::Catalog,
+        Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
+        | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_)
+        | Event::InventoryAccess { .. } => C::Account,
+        Event::NotificationAccess { .. } | Event::Notifications(_) | Event::NotificationsArrived(_) => C::Notif,
+        Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. }
+        | Event::VerifyFinished { .. } | Event::MoveProgress { .. } | Event::MoveFinished { .. }
+        | Event::BackupProgress { .. } | Event::BackupFinished { .. } | Event::RestoreProgress { .. }
+        | Event::RestoreFinished { .. } => C::Download,
+        Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. }
+        | Event::GameAttached { .. } | Event::GameOverlay { .. } | Event::GameTextInputOpen { .. }
+        | Event::GameTextInputDismiss { .. } | Event::GameAchievementsUnlocked { .. } | Event::LaunchMode { .. }
+        | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } | Event::RelaunchForSteamDrm { .. }
+        | Event::ShaderCompile { .. } | Event::ShaderCompileDone { .. } | Event::InstallScript { .. }
+        | Event::CloudReport { .. } | Event::CloudSyncing { .. } | Event::CloudSkipped { .. }
+        | Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::GameLobby { .. }
+        | Event::GameConnect { .. } => C::Game,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Event::LaunchCancelled { .. } | Event::SteamExitRequested { .. } => C::Game,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Event::HeldDownloads { .. } => C::Download,
+        Event::Link(_) | Event::ConnectionError { .. } | Event::Connecting | Event::LoggedIn { .. }
+        | Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::LoginCancelled | Event::Error(_)
+        | Event::GuardRequired { .. } | Event::GuardCodeRejected(_) | Event::QrChallenge { .. }
+        | Event::Typing { .. } | Event::Message(_) | Event::History { .. } => C::Interactive,
+        _ => C::Other,
+    })
 }
 
 #[cfg(test)]
-mod w36b_client_wake_tests {
+mod w38a_client_wake_tests {
     use super::*;
     #[test]
-    fn passive_burst_preserves_deadline_even_after_unrelated_frame() {
+    fn unrelated_frames_never_rearm_or_strand_the_timer() {
         let d = PassiveDeadline::default();
         assert_eq!(d.reserve(5).unwrap().as_millis(), 2000);
-        assert_eq!(d.reserve(6), None);
-        d.draining(); // e.g. user input rendered and drained the FIFO
-        assert_eq!(d.reserve(505).unwrap().as_millis(), 1500);
-        assert_eq!(d.reserve(2004), None);
-        d.draining();
+        for now in 6..2005 {
+            d.starting_fifo_drain();
+            assert!(d.reserve(now).is_none());
+        }
+        assert_eq!(d.at_deadline(2004), DeadlineAction::Wait(std::time::Duration::from_millis(1)));
+        assert_eq!(d.at_deadline(2005), DeadlineAction::Wake);
+        assert_eq!(d.delivered(2005), None);
         assert_eq!(d.reserve(2005).unwrap().as_millis(), 2000);
+        d.starting_fifo_drain();
+        assert_eq!(d.at_deadline(4005), DeadlineAction::Quiet); // all payloads drained
+        assert_eq!(d.at_deadline(4006), DeadlineAction::Quiet); // no idle ticker
+    }
+    #[test]
+    fn deferred_output_is_spaced_by_real_expiry_not_by_an_early_paint() {
+        let d = PassiveDeadline::default();
+        let mut starts = Vec::new();
+        let mut wakes = Vec::new();
+        for now in 0..=10_000 {
+            if now % 7 == 0 { d.starting_fifo_drain(); }
+            if d.reserve(now).is_some() { starts.push(now); }
+            if d.at_deadline(now) == DeadlineAction::Wake {
+                wakes.push(now);
+                assert_eq!(d.delivered(now), None);
+            }
+        }
+        assert_eq!(starts, [0, 2001, 4002, 6003, 8004]);
+        assert_eq!(wakes, [2000, 4001, 6002, 8003]);
+    }
+    #[test]
+    fn delayed_delivery_cannot_bunch_two_actual_wakes() {
+        let d = PassiveDeadline::default();
+        assert!(d.reserve(0).is_some());
+        assert_eq!(d.at_deadline(2000), DeadlineAction::Wake);
+        // The single timer owner is preempted before delivering its wake.
+        assert!(d.reserve(6000).is_none());
+        assert_eq!(d.delivered(8000).unwrap().as_millis(), 2000);
+        assert_eq!(d.at_deadline(9999), DeadlineAction::Wait(std::time::Duration::from_millis(1)));
+        assert_eq!(d.at_deadline(10000), DeadlineAction::Wake);
+        assert_eq!(d.delivered(10000), None);
     }
     #[test]
     fn concurrent_producers_reserve_a_single_passive_timer() {
@@ -88,13 +227,20 @@ mod w36b_client_wake_tests {
         });
     }
     #[test]
-    fn interactive_replies_are_not_presence_refreshes() {
-        assert!(background_client_event(&Event::Personas(vec![])));
-        assert!(background_client_event(&Event::AppNames(vec![])));
-        assert!(!background_client_event(&Event::GameStarted { app_id: 7 }));
-        assert!(!background_client_event(&Event::Typing { from: 7 }));
-        assert!(!background_client_event(&Event::GameAchievementsUnlocked { app_id: 7, achievements: vec![] }));
-        assert!(!ClientWakeRoutes::default().friends_open.load(std::sync::atomic::Ordering::Acquire));
+    fn tier_is_contextual_and_does_not_classify_on_private_payloads() {
+        use crate::perf_trace::ClientCause as C;
+        use ClientWakeTier::*;
+        for passive in [false, true] {
+            assert_eq!(client_wake_tier(&Event::Unhandled { emsg: 7, name: String::new() }, passive), Silent);
+            assert_eq!(client_wake_tier(&Event::Typing { from: 7 }, passive), Immediate(C::Interactive));
+            assert_eq!(client_wake_tier(&Event::GameStarted { app_id: 7 }, passive), Immediate(C::Game));
+            assert_eq!(client_wake_tier(&Event::NotificationsArrived(vec![]), passive), Immediate(C::Notif));
+        }
+        assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), true), Silent);
+        assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), false), Immediate(C::Group));
+        assert_eq!(client_wake_tier(&Event::Apps(vec![]), true), Deferred);
+        assert_eq!(client_wake_tier(&Event::Personas(vec![]), true), Deferred);
+        assert_eq!(client_wake_tier(&Event::Personas(vec![]), false), Immediate(C::Presence));
     }
 }
 
@@ -1419,31 +1565,62 @@ impl SteamApp {
         let logic_wake = eframe::LogicWake::for_context(&repaint);
         let client_wakes = ClientWakeRoutes::default();
         let worker_wakes = client_wakes.clone();
+        let timer_rt = rt.handle().clone();
+        let wake_hidden = move || {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { quiet_client.load(std::sync::atomic::Ordering::Acquire)
+                && logic_wake.as_ref().is_some_and(eframe::LogicWake::request) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { false }
+        };
         let sink: client::Sink = Arc::new(move |e| {
             use std::sync::atomic::Ordering::Acquire;
-            let passive = background_client_event(&e) && worker_wakes.passive_root.load(Acquire);
-            // A drained FIFO can be older than it looks after suspension.
-            // Stamp the existing family receipt at enqueue, not on display.
+            let friends_open = worker_wakes.friends_open.load(Acquire);
+            // An open secondary chat viewport is interactive even when ROOT is on Home.
+            let tier = client_wake_tier(&e, !friends_open && worker_wakes.passive_root.load(Acquire));
             let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
             if tx.send((e, family_received)).is_err() { return; }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if quiet_client.load(std::sync::atomic::Ordering::Acquire)
-                && logic_wake.as_ref().is_some_and(eframe::LogicWake::request)
-            {
-                // Drain state/launch events without queueing a ROOT buffer.
-                return;
-            }
-            if !passive {
-                // Urgent input/consent/messages bypass any pending passive deadline.
-                crate::perf_trace::wake(crate::perf_trace::Wake::ClientNow);
-                repaint.request_repaint_of(egui::ViewportId::ROOT);
-            } else if let Some(delay) = worker_wakes.deadline.reserve(worker_wakes.since.elapsed().as_millis() as u64) {
-                crate::perf_trace::wake(crate::perf_trace::Wake::ClientDeferred);
-                repaint.request_repaint_after_for(delay, egui::ViewportId::ROOT);
-            }
-            if worker_wakes.friends_open.load(Acquire) {
-                crate::perf_trace::wake(crate::perf_trace::Wake::Friends);
-                repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
+            match tier {
+                ClientWakeTier::Silent => return,
+                ClientWakeTier::Deferred => {
+                    let since = worker_wakes.since;
+                    let Some(mut delay) = worker_wakes.deadline.reserve(since.elapsed().as_millis() as u64)
+                        else { return; };
+                    let deadline = Arc::clone(&worker_wakes.deadline);
+                    let paint = repaint.clone();
+                    let hidden = wake_hidden.clone();
+                    // egui may consume a repaint-after on an unrelated frame. A
+                    // single runtime timer owns this window regardless of frame count.
+                    // It never wakes the UI if another frame already drained the FIFO.
+                    timer_rt.spawn(async move {
+                        loop {
+                            tokio::time::sleep(delay).await;
+                            match deadline.at_deadline(since.elapsed().as_millis() as u64) {
+                                DeadlineAction::Wait(remaining) => delay = remaining,
+                                DeadlineAction::Quiet => return,
+                                DeadlineAction::Wake => {
+                                    if !hidden() {
+                                        crate::perf_trace::wake(crate::perf_trace::Wake::ClientDeferred);
+                                        paint.request_repaint_of(egui::ViewportId::ROOT);
+                                    }
+                                    match deadline.delivered(since.elapsed().as_millis() as u64) {
+                                        Some(remaining) => delay = remaining,
+                                        None => return,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                ClientWakeTier::Immediate(cause) => {
+                    if wake_hidden() { return; }
+                    crate::perf_trace::client_now(cause);
+                    repaint.request_repaint_of(egui::ViewportId::ROOT);
+                    if friends_open {
+                        crate::perf_trace::wake(crate::perf_trace::Wake::Friends);
+                        repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
+                    }
+                }
             }
         });
         let client = if demo {
@@ -1986,7 +2163,7 @@ impl SteamApp {
             crate::launch_popup::expire_progress(self, now);
         }
         self.toasts.retain(|t| t.until > now);
-        self.client_wakes.deadline.draining();
+        self.client_wakes.deadline.starting_fifo_drain();
         while let Ok((e, family_received)) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
             let cancelling = self.login.cancelling;
