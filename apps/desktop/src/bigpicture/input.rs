@@ -215,6 +215,12 @@ pub enum Press {
     ForceQuitPrompt,
 }
 
+/// Only system hotkeys cross the background boundary. A/B and navigation
+/// stay with the fullscreen game, including the partner of a Guide chord.
+fn is_background_hotkey(p: Press) -> bool {
+    matches!(p, Press::Guide | Press::QuickAccess | Press::ToggleOsk | Press::Screenshot | Press::SaveClip)
+}
+
 /// What the last input came from: hints show buttons or keys to match.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Device {
@@ -1274,17 +1280,16 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                     }
                     if !active {
-                        for p in presses.drain(..).filter(|p| matches!(p, Press::Guide | Press::Screenshot | Press::SaveClip)) {
+                        for p in presses.drain(..).filter(|p| is_background_hotkey(*p)) {
                             if !send(PadEvent::Press(p)) {
                                 return;
                             }
-                            if matches!(p, Press::Screenshot | Press::SaveClip) {
-                                ctx.send_viewport_cmd_to(
-                                    egui::ViewportId::ROOT,
-                                    egui::ViewportCommand::RequestPaintWhileHidden,
-                                );
-                                crate::ingame::wake(&ctx, Duration::ZERO);
-                            }
+                            // Pump the background event loop, never raise or focus ROOT.
+                            ctx.send_viewport_cmd_to(
+                                egui::ViewportId::ROOT,
+                                egui::ViewportCommand::RequestPaintWhileHidden,
+                            );
+                            crate::ingame::wake(&ctx, Duration::ZERO);
                         }
                         break;
                     }
@@ -2020,6 +2025,14 @@ mod tests {
         assert_eq!(run(&[BTN_X, both, BTN_X, 0, BTN_GUIDE, 0]), [Press::ToggleOsk, Press::Guide]);
         // No overlap: two independent actions remain independent.
         assert_eq!(run(&[BTN_X, 0, BTN_GUIDE, 0]), [Press::X, Press::Guide]);
+    }
+
+    #[test]
+    fn w37_background_retains_only_system_shortcuts() {
+        let sample = [Press::A, Press::B, Press::Guide, Press::QuickAccess, Press::ToggleOsk,
+            Press::Screenshot, Press::SaveClip, Press::Move(Dir::Up)];
+        assert_eq!(sample.into_iter().filter(|p| is_background_hotkey(*p)).collect::<Vec<_>>(),
+            [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::Screenshot, Press::SaveClip]);
     }
 
     #[test]

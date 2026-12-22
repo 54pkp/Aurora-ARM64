@@ -414,6 +414,8 @@ pub struct BigPicture {
     last_tuned: Option<(bool, u8, u8)>,
     /// Controller presses waiting for the next frame.
     pub(crate) queued: Vec<Press>,
+    // One ROOT frame only. Never feed a failure-card confirm to the library tile.
+    failure_pad: Option<(i8, bool)>,
     handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
     // An actual page-local F-key edge, not a connected keyboard or mouse move.
@@ -1250,16 +1252,13 @@ impl BigPicture {
     // The error belongs to the root viewport. Never replay its dismissal
     // as Enter on the next page or let a second press reach the game tile.
     pub(crate) fn take_launch_failure(&mut self, focused: bool) -> bool {
-        let close = self.queued.iter().any(|p| matches!(p, Press::A | Press::B));
-        self.queued.clear();
-        self.modal_keys.clear();
-        self.pointer_hint = None;
-        self.handoff_tap = None;
-        // A key pressed beneath this modal must not commit on release.
-        // Keep the text, candidate page and preedit intact.
-        self.osk.discard_presses();
-        self.osk.set_confirm_down(false);
-        focused && close
+        let (direction, accept, back) = self.take_launch_progress_pad();
+        self.failure_pad = Some(if focused && !back { (direction, accept) } else { (0, false) });
+        focused && back
+    }
+
+    pub(crate) fn take_launch_failure_pad(&mut self) -> (i8, bool) {
+        self.failure_pad.take().unwrap_or_default()
     }
 
     // Consume preparation-card controls in this frame, never inject A into the
@@ -2299,6 +2298,18 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::Press(Press::SaveClip) if playing => {
                 save_clip_requested = true;
             }
+            // SDL is the fallback, not another owner. A mapped in-game UI
+            // already owns gamepad input; a simultaneous bridge capture is
+            // merged first by odin::logic's existing shared ChordDebouncer.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            PadEvent::Press(press) if signed_in && bp.active && !app.exiting && !app.demo
+                && background_drawer_press(playing, focused, bp.focus_arbitrator.overlay_active_for_game().is_some(), press)
+                && crate::odin_session::is_drm_session() =>
+            {
+                if app.overlay.push_odin_press(press) {
+                    ctx.request_repaint();
+                }
+            }
             PadEvent::Press(press) if signed_in || bp.active => {
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
@@ -2316,6 +2327,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         trigger_save_clip(app, ctx.input(|i| i.time));
     }
     show_window
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool, press: Press) -> bool {
+    playing && !focused && !drawer_owns_input
+        && matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk)
 }
 
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
@@ -5030,16 +5047,29 @@ mod guide_tests {
     }
 
     #[test]
+    fn w37_only_unowned_fullscreen_system_edges_enter_the_drawer() {
+        for press in [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::A, Press::B, Press::Screenshot] {
+            for (playing, focused, owned) in [(true, false, false), (false, false, false),
+                (true, true, false), (true, false, true)] {
+                assert_eq!(background_drawer_press(playing, focused, owned, press),
+                    playing && !focused && !owned && matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk));
+            }
+        }
+    }
+
+    #[test]
     fn launch_failure_consumes_the_whole_pad_batch_without_forwarding_enter() {
         let mut bp = BigPicture::default();
         for (focused, press, expected) in [
             (false, Press::A, false), (true, Press::Guide, false),
-            (true, Press::A, true), (true, Press::B, true),
+            (true, Press::A, false), (true, Press::B, true),
         ] {
             bp.queued.extend([press, Press::Guide]);
             bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
             bp.pointer_hint = Some(Press::A);
             assert_eq!(bp.take_launch_failure(focused), expected);
+            assert_eq!(bp.take_launch_failure_pad(), (0, focused && press == Press::A));
+            assert_eq!(bp.take_launch_failure_pad(), (0, false));
             assert!(bp.modal_keys.is_empty());
             assert!(bp.drain_presses(Vec::new(), 1.0).is_empty());
         }
@@ -6523,6 +6553,11 @@ mod w28_reveal_tests {
     }
 }
 
+// The launch-failure modal paints *after* BigPicture's normal QA capture.
+pub(crate) fn record_launch_failure_focus(app: &SteamApp, ui: &egui::Ui, response: &egui::Response, retry: bool) {
+    qa_state::record_failure(app, ui, response, retry);
+}
+
 mod qa_state {
     // Self-contained filesystem policy shared by the writer and the synthetic tests.
     mod qa_io {
@@ -6874,9 +6909,34 @@ mod qa_state {
         let guard=QA_DECKY_FOCUS.try_lock().ok()?;let d=guard.as_ref().filter(|v|v.plugin==plugin)?;
         Some((d.text.clone(),d.tab.clone()))
     }
+    pub(super) fn record_failure(app: &SteamApp, ui: &egui::Ui, response: &egui::Response, retry: bool) {
+        let bp = &app.bigpicture;
+        if !ui_enabled(ui.ctx()) || !may_capture(bp) || !response.rect.intersect(ui.clip_rect()).is_positive() { return; }
+        let fallback = Page::Tab(bp.tab);
+        let page = bp.stack.last().unwrap_or(&fallback);
+        let label = if retry { i18n::t!("Retry") } else { i18n::t!("Close") };
+        paint::qa_begin_frame(true);
+        paint::qa_record_control(ui.painter(), response.rect, label);
+        // Retry is not in the generic painter allowlist. Fall back only to
+        // this typed two-action vocabulary, never the text of the error/game.
+        let focused_label = paint::qa_lookup_label(response.rect).filter(|s| s == label)
+            .unwrap_or_else(|| label.to_owned());
+        paint::qa_begin_frame(false);
+        submit(Snapshot {
+            screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
+            focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
+            modal: Some("launch_failure"), decky_plugin: None, running_game: game(&app.state),
+        }, ui.ctx());
+    }
+
     pub(super) fn publish_frame(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context){
         let fallback=Page::Tab(bp.tab);let page=bp.stack.last().unwrap_or(&fallback);
         let modal=modal(bp,page);
+        // The later ROOT modal publishes its own actual focus after painting.
+        if modal == Some("launch_dialog") && bp.failure_pad.is_some() && may_capture(bp)
+            && app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Failed { .. })) {
+            return;
+        }
         let mut tab=Some(format!("{:?}",match page {Page::Tab(t)=>*t,_=>bp.tab}));
         let mut decky_plugin=None;
         let (mut id,mut rect,mut label)=(None,None,None);

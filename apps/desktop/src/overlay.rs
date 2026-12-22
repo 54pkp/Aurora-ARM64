@@ -769,6 +769,14 @@ impl Overlay {
         self.take_shot_requested = true;
     }
 
+    /// Feed only fullscreen drawer hotkeys, never game navigation. The consumer
+    /// drains the bridge first and keeps one debounce fence for both sources.
+    #[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+    pub(crate) fn push_odin_press(&self, press: crate::bigpicture::input::Press) -> bool {
+        let mut queue = self.sway_odin_presses.lock().unwrap_or_else(|e| e.into_inner());
+        enqueue_background_odin_press(&mut queue, press)
+    }
+
     /// Drain queued in-game Odin actions received via Sway IPC (`binding` / `tick`),
     /// such as `Press::Guide`, `Press::QuickAccess`, `Press::ToggleOsk`, and
     /// drawer-only navigation ticks.
@@ -2283,6 +2291,18 @@ fn sway_action_to_press(
         SwayIpcAction::Lb => Some(Press::Lb),
         SwayIpcAction::Rb => Some(Press::Rb),
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn enqueue_background_odin_press(queue: &mut Vec<crate::bigpicture::input::Press>, press: crate::bigpicture::input::Press) -> bool {
+    use crate::bigpicture::input::Press;
+    if !matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk)
+        || queue.len() >= MAX_QUEUED_SWAY_PRESSES || queue.last() == Some(&press)
+    {
+        return false;
+    }
+    queue.push(press);
+    true
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -5907,6 +5927,20 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn w37_background_drawer_queue_is_bounded_and_does_not_eat_distinct_chords() {
+        use crate::bigpicture::input::Press;
+        let mut q = vec![];
+        assert!(!enqueue_background_odin_press(&mut q, Press::A));
+        for p in [Press::Guide, Press::QuickAccess, Press::ToggleOsk] {
+            assert!(enqueue_background_odin_press(&mut q, p));
+            assert!(!enqueue_background_odin_press(&mut q, p));
+        }
+        assert_eq!(q, [Press::Guide, Press::QuickAccess, Press::ToggleOsk]);
+        q.resize(MAX_QUEUED_SWAY_PRESSES, Press::QuickAccess);
+        assert!(!enqueue_background_odin_press(&mut q, Press::Guide));
+    }
+
+    #[test]
     fn sway_odin_press_contract_methods_drain_and_report_empty() {
         let ctx = egui::Context::default();
         let mut overlay = Overlay::new(&ctx);
@@ -5915,7 +5949,8 @@ mod overlay_page_tests {
         #[cfg(target_os = "linux")]
         {
             use crate::bigpicture::input::Press;
-            overlay.sway_odin_presses.lock().unwrap().push(Press::Guide);
+            assert!(overlay.push_odin_press(Press::Guide));
+            assert!(!overlay.push_odin_press(Press::Guide));
             assert!(overlay.has_sway_odin_presses());
             assert_eq!(overlay.drain_sway_odin_presses(), vec![Press::Guide]);
             assert!(!overlay.has_sway_odin_presses());

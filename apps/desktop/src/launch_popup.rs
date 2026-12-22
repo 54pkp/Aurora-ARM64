@@ -67,6 +67,7 @@ pub struct LaunchPopup {
     pub since: f64,
     pub stage: Stage,
     focus: PopupFocus,
+    failure_focus: FailureFocus,
 }
 
 impl LaunchPopup {
@@ -77,6 +78,7 @@ impl LaunchPopup {
             since: now,
             stage: Stage::Launching,
             focus: PopupFocus::default(),
+            failure_focus: FailureFocus::default(),
         }
     }
 }
@@ -345,6 +347,66 @@ fn steam_pill_button(
     resp
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FailureAction {
+    Retry,
+    #[default]
+    Close,
+}
+
+impl FailureAction {
+    fn label(self) -> &'static str {
+        match self { Self::Retry => t!("Retry"), Self::Close => t!("Close") }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FailureFocus {
+    selected: FailureAction,
+    opened_frame: Option<u64>,
+}
+
+impl FailureFocus {
+    // Close is the safe initial action. The opener's Enter/A must be eaten
+    // on the first painted frame, not delivered to either the card or tile.
+    fn step(&mut self, frame: u64, retryable: bool, dir: i8, accept: bool, back: bool) -> Option<FailureAction> {
+        let armed = frame > *self.opened_frame.get_or_insert(frame);
+        if !retryable || dir > 0 {
+            self.selected = FailureAction::Close;
+        } else if dir < 0 {
+            self.selected = FailureAction::Retry;
+        }
+        if back { Some(FailureAction::Close) }
+        else if armed && accept { Some(self.selected) }
+        else { None }
+    }
+}
+
+fn retry_context_clear(app_id: AppId, playing: Option<AppId>, launching: Option<AppId>) -> bool {
+    app_id != 0 && playing.is_none() && launching.is_none()
+}
+
+fn run_retry_if_playable(activate: bool, main: crate::builtin::library::MainAction, play: impl FnOnce()) -> bool {
+    if main != crate::builtin::library::MainAction::Play { return false; }
+    if activate { play(); }
+    true
+}
+
+fn retry_library_launch(app: &mut SteamApp, app_id: AppId, activate: bool, actions: &mut Vec<extensions::Action>) -> bool {
+    use crate::builtin::library::Library;
+    // main_action may also mean Stop, Install, Update, or pause a download.
+    // Never execute those from a failure popup, including on a stale click.
+    if !retry_context_clear(app_id, app.state.playing, app.state.launching) { return false; }
+    let env = extensions::Env {
+        state: &app.state, local: &app.local, theme: &app.prefs.theme,
+        zoom: app.prefs.zoom, client: &app.client, actions,
+    };
+    app.registry.with_ext::<Library, _>("library", env, |lib, cx| {
+        let main = lib.main_action(cx, app_id);
+        run_retry_if_playable(activate, main, || lib.run_main_action(cx, app_id))
+    }).unwrap_or(false)
+}
+
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
@@ -370,7 +432,45 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let name = name.clone();
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
     let (headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
-    let mut close = false;
+    let focused = crate::bigpicture::handoff::focused(ctx);
+    let pad = app.bigpicture.take_launch_failure_pad();
+    let retryable = retry_library_launch(app, app_id, false, &mut Vec::new());
+    let (direction, accept, back) = if focused {
+        ctx.input_mut(|i| {
+            let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            (if left { -1 } else if right { 1 } else { pad.0 }, pad.1 || enter || space, dismiss || esc)
+        })
+    } else { (0, false, false) };
+    let failure = &mut app.launch_popup.as_mut().expect("checked failure popup").failure_focus;
+    let previous = failure.selected;
+    let mut action = failure.step(ctx.cumulative_frame_nr(), retryable, direction, accept, back);
+    let selected = failure.selected;
+    if selected != previous {
+        nav_sound::play_with_policy(Cue::FocusMove, policy);
+    }
+    let mut buttons = |ui: &mut egui::Ui, pal: Option<&SteamModalPalette>| {
+        ui.horizontal_wrapped(|ui| {
+            for item in [FailureAction::Retry, FailureAction::Close] {
+                if item == FailureAction::Retry && !retryable { continue; }
+                let label = item.label();
+                let selected = selected == item;
+                let response = match pal {
+                    Some(p) => steam_pill_button(ui, p, label, false, selected, true, s),
+                    None => popup_pill_button(ui, &t, label, false, selected, true, s),
+                };
+                if selected {
+                    crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
+                }
+                if focused && action.is_none() && response.clicked() {
+                    action = Some(item);
+                }
+            }
+        });
+    };
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id));
     let modal = if steam_skin {
         let pal = SteamModalPalette::steam_deck();
@@ -403,8 +503,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         });
                 }
                 ui.add_space(14.0 * s);
-                let resp = steam_pill_button(ui, &pal, t!("Close"), false, true, true, s);
-                close = resp.clicked();
+                buttons(ui, Some(&pal));
             })
     } else {
         w::modal(ctx, modal_id).show(ctx, |ui| {
@@ -417,20 +516,23 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
             }
             ui.add_space(14.0 * s);
-            let resp = popup_pill_button(ui, &t, t!("Close"), false, true, true, s);
-            close = resp.clicked();
+            buttons(ui, None);
         })
     };
-    let key_dismiss = ctx.input_mut(|i| {
-        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-    });
-    if dismiss || close || key_dismiss || modal.should_close() {
-        nav_sound::play_with_policy(Cue::Back, policy);
-        app.launch_popup = None;
-        ctx.request_repaint();
+    if focused && modal.should_close() { action = Some(FailureAction::Close); }
+    let Some(action) = action else { return };
+    app.launch_popup = None;
+    match action {
+        FailureAction::Retry => {
+            let mut actions = Vec::new();
+            if retry_library_launch(app, app_id, true, &mut actions) {
+                nav_sound::play_with_policy(Cue::Confirm, policy);
+                app.apply_actions(ctx, actions);
+            }
+        }
+        FailureAction::Close => { nav_sound::play_with_policy(Cue::Back, policy); }
     }
+    ctx.request_repaint();
 }
 
 // ARM Big Picture owns one fullscreen surface. Progress must not become
@@ -1129,6 +1231,38 @@ mod tests {
             }
             assert_eq!(painted, loading);
         }
+    }
+
+    #[test]
+    fn w37_failure_retry_dispatches_only_current_play_not_stop_or_install() {
+        use crate::builtin::library::MainAction::{Install, Play, Running, Syncing, Update};
+        assert!(retry_context_clear(7, None, None));
+        assert!(!retry_context_clear(0, None, None));
+        assert!(!retry_context_clear(7, Some(7), None));
+        assert!(!retry_context_clear(7, None, Some(9)));
+        let mut launches = 0;
+        for action in [Running, Install, Update, Syncing] {
+            assert!(!run_retry_if_playable(true, action, || launches += 1));
+        }
+        assert!(run_retry_if_playable(false, Play, || launches += 1));
+        assert_eq!(launches, 0);
+        assert!(run_retry_if_playable(true, Play, || launches += 1));
+        assert_eq!(launches, 1);
+    }
+
+    #[test]
+    fn w37_failure_defaults_close_and_explicit_retry_is_single_use() {
+        use FailureAction::{Close, Retry};
+        let mut focus = FailureFocus::default();
+        assert_eq!(focus.step(1, true, 0, true, false), None);
+        assert_eq!(focus.step(2, true, 0, true, false), Some(Close));
+        assert_eq!(focus.step(3, true, -1, false, false), None);
+        assert_eq!(focus.step(4, true, 0, true, false), Some(Retry));
+        assert_eq!(focus.step(5, true, 0, false, false), None);
+        assert_eq!(focus.step(6, true, 0, true, true), Some(Close));
+        assert_eq!(focus.step(7, false, -1, true, false), Some(Close));
+        assert_eq!(focus.step(8, true, -1, false, false), None);
+        assert_eq!(focus.step(9, true, 1, true, false), Some(Close));
     }
 
     #[test]
