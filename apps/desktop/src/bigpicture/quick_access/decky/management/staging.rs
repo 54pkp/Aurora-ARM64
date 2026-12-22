@@ -233,10 +233,21 @@ pub(super) struct CommitOutcome {
     pub grants: GrantInvalidation,
 }
 
+// Ephemeral: obtained under the commit lock, never serialized or reconstructed on restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DiskGeneration { transition: u64, grant_epoch: u64 }
+
+impl DiskGeneration {
+    fn matches(self, current: Option<&PluginRecord>) -> bool {
+        current.is_some_and(|r| r.transition_count == self.transition && r.grant_epoch == self.grant_epoch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiskRecovery { Unconfirmed, Restored, RestoredGrantsPending }
+
 impl CommitOutcome {
-    /// Confirm only the reviewed backup's exact disk identity. Never imply
-    /// live activation or grant reconciliation merely because rollback returned Ok.
-    pub(super) fn confirms_failed_upgrade(&self, failed: &Self) -> bool {
+    fn restores_exact_files(&self, failed: &Self) -> bool {
         failed.operation == Operation::Upgrade && self.operation == Operation::Rollback
             && self.plugin_name == failed.plugin_name && self.dir_name == failed.dir_name
             && !is_npu_locked(&self.plugin_name) && !is_npu_locked(&self.dir_name)
@@ -244,7 +255,17 @@ impl CommitOutcome {
                 b.dir_name == self.dir_name && b.identity.name == self.plugin_name
                     && b.identity == self.active
             })
+    }
+
+    fn confirms_failed_upgrade(&self, failed: &Self) -> bool {
+        self.restores_exact_files(failed)
             && matches!(self.grants, GrantInvalidation::NotRequired | GrantInvalidation::Cleared { .. })
+    }
+
+    fn disk_recovery(&self, failed: &Self) -> DiskRecovery {
+        if self.confirms_failed_upgrade(failed) { DiskRecovery::Restored }
+        else if self.restores_exact_files(failed) { DiskRecovery::RestoredGrantsPending }
+        else { DiskRecovery::Unconfirmed }
     }
 }
 
@@ -339,15 +360,18 @@ impl StagedPlan {
         &self.preview
     }
 
-    pub(super) fn commit(self, owner: Option<u64>) -> Result<CommitOutcome, StageError> {
-        self.commit_with_grants(owner, &LiveGrantStore)
+    #[cfg(test)]
+    pub(super) fn commit_with_grants(self, owner: Option<u64>, grant_store: &impl GrantStore) -> Result<CommitOutcome, StageError> {
+        self.commit_bound(owner, grant_store, None).map(|(outcome, _)| outcome)
     }
 
-    pub(super) fn commit_with_grants(
-        mut self,
-        owner: Option<u64>,
-        grant_store: &impl GrantStore,
-    ) -> Result<CommitOutcome, StageError> {
+    pub(super) fn commit_witnessed(self, owner: Option<u64>) -> Result<(CommitOutcome, DiskGeneration), StageError> {
+        self.commit_bound(owner, &LiveGrantStore, None)
+    }
+
+    fn commit_bound(
+        mut self, owner: Option<u64>, grant_store: &impl GrantStore, expected: Option<DiskGeneration>,
+    ) -> Result<(CommitOutcome, DiskGeneration), StageError> {
         if self.preview.touches_protected_package() {
             return Err(StageError::ReadOnlyLocked);
         }
@@ -363,8 +387,11 @@ impl StagedPlan {
         verify_plugins_root(&self.plugins_root)?;
 
         let mut state = load_state_locked(&locked.dir)?;
-        let (transition_count, grant_epoch) =
-            next_review_generations(state.plugins.get(&self.preview.plugin_name), self.generation)?;
+        let current = state.plugins.get(&self.preview.plugin_name);
+        if expected.is_some_and(|witness| !witness.matches(current)) {
+            return Err(StageError::PreconditionChanged);
+        }
+        let (transition_count, grant_epoch) = next_review_generations(current, self.generation)?;
         let staged_identity = if self.preview.operation == Operation::Uninstall {
             self.preview.target.clone()
         } else {
@@ -648,14 +675,14 @@ impl StagedPlan {
             }
         }
 
-        Ok(CommitOutcome {
+        Ok((CommitOutcome {
             operation: self.preview.operation,
             plugin_name: self.preview.plugin_name.clone(),
             dir_name: self.preview.dir_name.clone(),
             active: staged_identity,
             backup: created_backup,
             grants: grants_report,
-        })
+        }, DiskGeneration { transition: transition_count, grant_epoch }))
     }
 }
 
@@ -892,6 +919,16 @@ impl PluginLifecycle {
             staged_dir: Some(staged_dir),
             backup_id: None,
         })
+    }
+
+    /// Disk-only rollback. Check the original backup and repeat both generation
+    /// checks under the same lock as the actual restore. Not a Loader write permit.
+    pub(super) fn restore_failed_disk(
+        &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
+    ) -> Result<DiskRecovery, StageError> {
+        let plan = self.preview_failed_upgrade(failed)?;
+        let (rollback, _) = plan.commit_bound(owner, &LiveGrantStore, Some(generation))?;
+        Ok(rollback.disk_recovery(failed))
     }
 
     /// Compensation is authorized by the original upgrade, never by a plugin name
@@ -2782,9 +2819,13 @@ mod tests {
         ] {
             assert!(!bad.confirms_failed_upgrade(&failed));
         }
+        let pending = CommitOutcome { grants: GrantInvalidation::DeferredNoOwner, ..ok.clone() };
+        assert_eq!(pending.disk_recovery(&failed), DiskRecovery::RestoredGrantsPending);
+        assert_eq!(ok.disk_recovery(&failed), DiskRecovery::Restored);
         let mut changed_bytes = ok;
         changed_bytes.active.sha256 = "c".repeat(64);
         assert!(!changed_bytes.confirms_failed_upgrade(&failed));
+        assert_eq!(changed_bytes.disk_recovery(&failed), DiskRecovery::Unconfirmed);
     }
 
     struct MockGrantStore {
@@ -3756,6 +3797,36 @@ mod tests {
         assert!(matches!(delayed.commit_with_grants(Some(41),&grants),Err(StageError::PreconditionChanged)));
         assert_eq!(compute_package_digest(&lifecycle.plugins_root.join("sample")).unwrap(), first);
         assert_eq!(fs::read_dir(lifecycle.staging_root.join(WORK_DIR)).unwrap().count(),0);
+    }
+
+    #[test]
+    fn w42b_disk_receipt_rejects_stale_transition_or_grant_epoch_before_rename() {
+        let (dir, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let old = dir.path().join("v1");
+        let new = dir.path().join("v2");
+        write_plugin_fixture(&old, "Sample", "1", false, "old");
+        write_plugin_fixture(&new, "Sample", "2", false, "new");
+        let d1 = compute_package_digest(&old).unwrap();
+        let d2 = compute_package_digest(&new).unwrap();
+        lifecycle.preview_install(&old, "sample", &d1).unwrap()
+            .commit_with_grants(Some(41), &store).unwrap();
+        let (failed, generation) = lifecycle.preview_upgrade(&new, "sample", &d2).unwrap()
+            .commit_bound(Some(41), &store, None).unwrap();
+        for wrong in [
+            DiskGeneration { transition: generation.transition - 1, ..generation },
+            DiskGeneration { grant_epoch: generation.grant_epoch - 1, ..generation },
+        ] {
+            let plan = lifecycle.preview_failed_upgrade(&failed).unwrap();
+            assert!(matches!(plan.commit_bound(Some(41), &store, Some(wrong)),
+                Err(StageError::PreconditionChanged)));
+            assert_eq!(compute_package_digest(&lifecycle.plugins_root.join("sample")).unwrap(), d2);
+        }
+        let (rollback, _) = lifecycle.preview_failed_upgrade(&failed).unwrap()
+            .commit_bound(Some(41), &store, Some(generation)).unwrap();
+        assert_eq!(rollback.disk_recovery(&failed), DiskRecovery::Restored);
+        assert_eq!(compute_package_digest(&lifecycle.plugins_root.join("sample")).unwrap(), d1);
+        assert!(lifecycle.preview_failed_upgrade(&failed).is_err());
     }
 
     #[test]

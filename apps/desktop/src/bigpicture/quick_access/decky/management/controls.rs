@@ -210,8 +210,10 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
         Notice::QuarantineReviewChanged => t!("Isolation was not cleared. Refresh the plugin list and review the current package before retrying."),
         Notice::QuarantineCleared => t!("Quarantine cleared for this plugin only. No plugin was started."),
-        Notice::UpgradeRecovery { restored: true } => t!("Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed."),
-        Notice::UpgradeRecovery { restored: false } => t!("Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change."),
+        Notice::ReloadWrittenHealthUnknown => t!("Loader confirmed the package write. Plugin backend startup is unverified; crash isolation is unchanged."),
+        Notice::UpgradeRecovery { disk: staging::DiskRecovery::RestoredGrantsPending } => t!("The previous package was restored on disk. Permission cleanup is incomplete; the backend was not restarted."),
+        Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored } => t!("Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed."),
+        Notice::UpgradeRecovery { disk: staging::DiskRecovery::Unconfirmed } => t!("Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change."),
         Notice::ReadOnlyLocked => {
             t!("Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled.")
         }
@@ -1201,7 +1203,7 @@ impl StageReview {
         }
         if preview.will_create_backup {
             rows.note(t!("The current version will be backed up for rollback."));
-            rows.note(t!("If upgrade activation cannot be verified, the previous package will be restored on disk without restarting it."));
+            rows.note(t!("If Loader cannot confirm the upgrade write, Aurora will try to restore the previous files without starting them. Write confirmation alone does not verify backend startup."));
         }
         if preview.will_invalidate_grants {
             rows.note(t!("Saved permissions for this plugin will be cleared."));

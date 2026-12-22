@@ -673,6 +673,16 @@ async fn wave4_only_supported_api_versions_can_reload_and_disable_remains_availa
 }
 
 #[tokio::test]
+async fn w42b_blurred_view_does_not_send_reload_after_connect() {
+    run(async {
+        let (mut socket, mut peer) = sockets().await;
+        let result = staged_reload_write_on(&mut socket, "A", "a", "1", SHORT, || false).await;
+        assert_eq!(result, Err(Failure::Session));
+        assert!(timeout(SHORT, peer.0.next()).await.is_err());
+    }).await;
+}
+
+#[tokio::test]
 async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() {
     run(async {
         let (mut socket, mut peer) = sockets().await;
@@ -683,14 +693,14 @@ async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() 
             peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","1"]})).await;
             peer.snapshot(&data()).await;
         };
-        let (result, ()) = tokio::join!(verified_staged_reload_on(&mut socket, "A", "a", "1", LIMIT_TEST), server);
-        assert_eq!(result, Ok(()));
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", LIMIT_TEST, || true), server);
+        assert_eq!(result, Ok(ReloadWriteReceipt::ConfirmedBackendUnknown));
         let (mut socket, mut peer) = sockets().await;
         let server = async {
             let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
             peer.answer(id, &Value::Null).await;
         };
-        let (result, ()) = tokio::join!(verified_staged_reload_on(&mut socket, "A", "a", "1", SHORT), server);
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", SHORT, || true), server);
         assert_eq!(result, Err(Failure::Timeout));
     }).await;
 }
