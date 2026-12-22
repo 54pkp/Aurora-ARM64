@@ -82,7 +82,9 @@ class Element {
   hasAttribute(key) { return this.attrs.has(key); }
   matches(selector) {
     return selector.split(",").some(part => {
-      if (part === "input[type=range]") return this.tagName === "INPUT" && this.type === "range";
+      const compound = /^(button|input)\[(role|type)=([a-z]+)\]$/.exec(part);
+      if (compound) return this.tagName === compound[1].toUpperCase() &&
+        (this.getAttribute(compound[2]) ?? this[compound[2]]) === compound[3];
       if (part === ":disabled") return this.hasAttribute("disabled");
       if (part === "[inert]") return this.inert || this.hasAttribute("inert");
       if (part.startsWith(".")) return this.getAttribute("class")?.split(" ").includes(part.slice(1));
@@ -949,7 +951,7 @@ test("a consumed long press cannot also activate a click or OK action", t => {
   }
 });
 
-test("A reveals a clipped action before invoking it at either end of a scrolling form", t => {
+test("one A reveals and invokes a clipped action at either end of a scrolling form", t => {
   const {api, h, mount, active, key, document} = setup(t);
   const actions = [];
   mount(h(api.Focusable, {style: {overflowY: "auto"}},
@@ -973,10 +975,8 @@ test("A reveals a clipped action before invoking it at either end of a scrolling
     for (let i = 0; i < 4; i++) key(direction);
     assert.equal(offset, direction === "down" ? 420 : 0);
     key("accept");
-    assert.deepEqual(actions, []);
     const {top, bottom} = button.getBoundingClientRect();
     assert.ok(top >= 200 && bottom <= 380);
-    key("accept");
     assert.deepEqual(actions.splice(0), ["OK"]);
   }
 });
@@ -2639,8 +2639,7 @@ test("an uneven CSS grid does not wrap, skip a hidden card, or activate an offsc
   grid.scrollLeft=0;
   move("up"); assert.equal(active(),first);
   move("right"); assert.equal(active(),last); assert.equal(offset,216);
-  grid.scrollLeft=0; move("accept"); assert.equal(offset,216); assert.deepEqual(actions,[]);
-  move("accept"); assert.deepEqual(actions,["last"]);
+  grid.scrollLeft=0; move("accept"); assert.equal(offset,216); assert.deepEqual(actions,["last"]);
 });
 
 test("blank capsules are not focus targets; icon, zero, label action and binary controls survive", t => {
@@ -2711,4 +2710,62 @@ test("host forwards opt-in QA focus only until disposal; normal boot is silent",
   const count=actual.length;
   await settle();assert.equal(qa(active).length,count);
   active.bridge.dispose();await settle();assert.equal(qa(active).length,count);
+});
+
+test("ToggleField puts pad focus on its switch and each A/click toggles once", t => {
+  const {api, h, mount, active, key, document} = setup(t);
+  const events = [];
+  mount(h(api.ToggleField, {label: "Night mode", value: true, focusable: true,
+    onClick: () => events.push("click"), onOKButton: () => events.push("OK"),
+    onChange: next => events.push(next)}));
+  const toggle = document.querySelector("[role=switch]");
+  assert.equal(active(), toggle);
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  key("accept"); assert.deepEqual(events.splice(0), ["OK", "click", false]);
+  document.querySelector(".dfl-label").click();
+  assert.deepEqual(events.splice(0), ["click", false]);
+  toggle.click(); assert.deepEqual(events.splice(0), ["click", false]);
+  document.querySelector(".dfl-field").dispatchEvent(new UIEvent("aurora-gamepad", {detail:{key:"accept"}}));
+  assert.deepEqual(events.splice(0), ["click", false]);
+  mount(h(api.DialogCheckbox, {checked: false, value: true,
+    onActivate: () => events.push("activate"), onChange: next => events.push(next)}));
+  key("accept"); assert.deepEqual(events, ["activate", true]);
+});
+
+test("clipped ToggleField accepts after one reveal, and never toggles if still hidden", t => {
+  const {api, h, mount, active, key, document} = setup(t);
+  const changes = [];
+  mount(h("div", {style: {overflowY: "hidden"}}, h(api.ToggleField,
+    {label: "Mode", checked: false, onChange: next => changes.push(next)})));
+  const control = active();
+  const viewport = document.querySelector(".dfl-field").parentElement;
+  viewport.getBoundingClientRect = () => ({left: 0, right: 100, top: 0, bottom: 80});
+  control.position = [0, 180];
+  let reveal = null;
+  control.scrollIntoView = options => { reveal = options; };
+  key("accept"); assert.deepEqual(changes, []); assert.equal(reveal.block, "center");
+  control.scrollIntoView = options => { reveal = options; control.position = [0, 15]; };
+  key("accept"); assert.deepEqual(changes, [true]);
+  assert.deepEqual({...reveal}, {behavior: "instant", block: "center", inline: "nearest"});
+});
+
+test("role-only switch can take A; explicit tab opt-out and disabled remain excluded", t => {
+  const {h, mount, key, active} = setup(t);
+  const calls = [];
+  mount(h("section", null,
+    h("div", {role:"switch", tabIndex:-1, onClick: () => calls.push("no")}),
+    h("div", {role:"checkbox", "aria-disabled":true, onClick: () => calls.push("no")}),
+    h("div", {role:"switch", onClick: () => calls.push("custom")})));
+  assert.equal(active().getAttribute("role"), "switch");
+  key("accept"); assert.deepEqual(calls, ["custom"]);
+});
+
+test("legacy focused field proxies A to its enabled checkbox rather than the wrapper", t => {
+  const {api,h,mount,key,active,document} = setup(t);
+  const calls = [];
+  mount(h(api.Field, {label:"Old plugin", focusable:true, onClick:()=>calls.push("row")},
+    h(api.DialogCheckbox, {checked:true, onChange: next => calls.push(next)})));
+  assert.equal(active(), document.querySelector(".dfl-field"));
+  key("accept"); assert.deepEqual(calls, [false]);
+  assert.equal(active(), document.querySelector("[role=checkbox]"));
 });

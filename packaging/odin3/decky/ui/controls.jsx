@@ -140,12 +140,29 @@ export function DialogButtonPrimary(props) {
 export function DialogButtonSecondary(props) {
   return <DialogButton {...props} className={classes("dfl-secondary", props.className)}/>;
 }
-export function DialogCheckbox({checked, onChange, onClick, label, description, disabled, className, ...props}) {
-  const box = <DialogButton {...props} role="checkbox" aria-checked={!!checked} disabled={disabled}
-    className={classes("dfl-checkbox", className)} onClick={event => {
-      onClick?.(event);
+// Native buttons synthesize one click for Enter/Space. Route gamepad OK to
+// the same click path; preventDefault remains a plugin's explicit veto.
+function binaryActions(checked, onChange, onClick, onActivate, onOKButton) {
+  return {
+    onClick(event) {
+      (onClick ?? onActivate)?.(event);
       if (!event.defaultPrevented) onChange?.(!checked);
-    }}>{checked ? "✓" : ""}</DialogButton>;
+    },
+    onOKButton(event) {
+      const button = event.currentTarget;
+      if (readOnly || button.closest(":disabled,[aria-disabled=true],[inert]")) return true;
+      if (onOKButton !== (onClick ?? onActivate)) onOKButton?.(event);
+      if (!event.defaultPrevented && button.isConnected && !button.disabled) button.click();
+      return true;
+    },
+  };
+}
+export function DialogCheckbox({checked, value, onChange, onClick, onActivate, onOKButton,
+  label, description, disabled, className, ...props}) {
+  const selected = !!(checked ?? value);
+  const box = <DialogButton {...props} role="checkbox" aria-checked={selected} disabled={disabled}
+    className={classes("dfl-checkbox", className)}
+    {...binaryActions(selected, onChange, onClick, onActivate, onOKButton)}>{selected ? "✓" : ""}</DialogButton>;
   return label != null || description != null ?
     <Field {...{label, description, disabled}}>{box}</Field> : box;
 }
@@ -211,16 +228,20 @@ export function ButtonItem({label, description, bottomSeparator, layout, childre
   </Field>;
 }
 
-export function Toggle({checked, onChange, onClick, className, ...props}) {
-  return <DialogButton {...props} role="switch" aria-checked={!!checked}
-    className={classes("dfl-toggle", className)} onClick={event => {
-      onClick?.(event);
-      if (!event.defaultPrevented) onChange?.(!checked);
-    }}><span aria-hidden="true"/></DialogButton>;
+export function Toggle({checked, value, onChange, onClick, onActivate, onOKButton, className, ...props}) {
+  const selected = !!(checked ?? value);
+  return <DialogButton {...props} role="switch" aria-checked={selected}
+    className={classes("dfl-toggle", className)}
+    {...binaryActions(selected, onChange, onClick, onActivate, onOKButton)}><span aria-hidden="true"/></DialogButton>;
 }
-export function ToggleField({checked, onChange, disabled, label, description, ...props}) {
-  return <Field {...props} {...{label, description, disabled}}>
-    <Toggle checked={checked} onChange={onChange} disabled={disabled}
+export function ToggleField({checked, value, onChange, disabled, label, description,
+  onClick, onActivate, onOKButton, focusable, ...props}) {
+  const control = React.useRef(null);
+  return <Field {...props} {...{label, description, disabled}} focusable={false}
+    onClick={() => control.current?.click()}
+    onOKButton={() => { if (!readOnly && !disabled) control.current?.click(); }}>
+    <Toggle ref={control} checked={!!(checked ?? value)}
+      {...{onChange, onClick, onActivate, onOKButton, focusable, disabled}}
       aria-label={typeof label === "string" ? label : props["aria-label"]}/>
   </Field>;
 }

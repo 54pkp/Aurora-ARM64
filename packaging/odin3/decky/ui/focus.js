@@ -18,7 +18,8 @@ const buttonNames = {
   start: "START", select: "SELECT",
 };
 export const padEvent = "aurora-gamepad";
-const selector = "button,input,textarea,select,[tabindex],a[href],[role=button],[role=tab]";
+const binaryRoles = "[role=switch],[role=checkbox],[role=radio],[role=option]";
+const selector = "button,input,textarea,select,[tabindex],a[href],[role=button],[role=tab]," + binaryRoles;
 const layers = [];
 let editing, press, marked, focusAttempt, virtualFocus = false;
 const observed = new WeakSet();
@@ -216,7 +217,7 @@ function observeFocus(root) {
 function candidates(root) {
   if (!root) return [];
   const items = Array.from(root.querySelectorAll(selector)).filter(node =>
-    node.tabIndex >= 0 && usable(node));
+    (node.tabIndex >= 0 || (!node.hasAttribute("tabindex") && node.matches(binaryRoles))) && usable(node));
   return items.filter(node => !node.hasAttribute("data-decky-group") ||
     !items.some(child => child !== node && node.contains(child)));
 }
@@ -592,10 +593,22 @@ export function move(key) {
   if (!Object.hasOwn(buttonNames, key) || !beginPadInput()) return;
   const root = scope();
   if (!root) return;
-  const current = currentFocus();
+  let current = currentFocus();
   if (!root.contains(current) || !usable(current)) return focusFirst();
   const adjusting = (key === "left" || key === "right") && current.matches("input[type=range]");
-  if ((key === "accept" || adjusting) && current !== root && clipped(current)) return focus(current);
+  if (key === "accept" && current !== root) {
+    if (current.matches(".dfl-field")) {
+      const child = current.querySelector("button[role=switch],input[type=checkbox],button[role=checkbox]");
+      if (child) {
+        if (!usable(child) || !focus(child)) return;
+        current = child;
+      }
+    }
+    if (clipped(current)) {
+      current.scrollIntoView({behavior: "instant", block: "center", inline: "nearest"});
+      if (clipped(current) || currentFocus() !== current || !root.contains(current) || !usable(current)) return;
+    }
+  } else if (adjusting && clipped(current)) return focus(current);
   if (dispatch(current, key)) return;
   if (key === "accept") {
     if (!readOnly && current !== root) flushSync(() => current.click());
