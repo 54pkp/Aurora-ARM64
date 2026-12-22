@@ -1203,9 +1203,9 @@ fn mark_teardown(stage: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveBatchAction, FloatingPlacement, FloatingRefresh, TextRequestKey, Frame, Message,
-        ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
-        classify_active_batch, fold_parked_work, passive_toast_suppressed_for_scanout,
+        ActiveBatchAction, CommitLatch, FloatingPlacement, FloatingRefresh, Frame, Host, Message,
+        ParkedOutcome, SurfaceInputPolicy, TeardownPlan, TextRequestKey, UnixStream, Work,
+        classify_active_batch, fold_parked_work, mpsc, passive_toast_suppressed_for_scanout,
     };
 
     fn dummy_frame() -> Frame {
