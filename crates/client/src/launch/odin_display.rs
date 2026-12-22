@@ -460,6 +460,54 @@ fn current_session() -> DisplaySession {
     )
 }
 
+/// Advisory UI evidence only; no endpoint connection or launch is attempted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XwaylandAvailability {
+    /// The parent's DISPLAY is missing or empty; automatic selection will skip Xwayland.
+    NoDisplay,
+    /// A local address is consistent with the managed Sway handoff, not proof it works.
+    LocalAddress,
+    /// No managed local X11 address could be confirmed (e.g. bare "0").
+    Unverified,
+}
+
+fn parent_x11_display_missing(display: Option<&OsStr>) -> bool {
+    display.is_none_or(OsStr::is_empty)
+}
+
+fn classify_xwayland_availability(
+    session: DisplaySession,
+    sway_session_hint: bool,
+    display: Option<&OsStr>,
+) -> XwaylandAvailability {
+    if session != DisplaySession::OdinWayland {
+        return XwaylandAvailability::Unverified;
+    }
+    if parent_x11_display_missing(display) {
+        return XwaylandAvailability::NoDisplay;
+    }
+    if sway_session_hint
+        && display.and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(':'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        XwaylandAvailability::LocalAddress
+    } else {
+        XwaylandAvailability::Unverified
+    }
+}
+
+/// Report the address Aurora received, never claim that the X11 socket is live
+/// or that a game uses it. Only Sway's local :N handshake shape is recognized.
+pub fn xwayland_availability() -> XwaylandAvailability {
+    let sway_session_hint = env::var("AURORA_SWAY_PID").ok()
+        .and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid > 1)
+        && env::var_os("SWAYSOCK").is_some_and(|name| !name.is_empty());
+    classify_xwayland_availability(
+        current_session(), sway_session_hint, env::var_os("DISPLAY").as_deref(),
+    )
+}
+
 pub fn gamescope_display_present() -> bool {
     current_session() == DisplaySession::GamescopeDisplay
 }
@@ -575,7 +623,7 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
     // prefer_direct_scanout is a preference, not a license to reconfigure an output.
     if route == Choice::Unchanged
         || child_display_disabled(cmd, opts, route)
-        || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
+        || (route == Choice::Xwayland && parent_x11_display_missing(env::var_os("DISPLAY").as_deref()))
     {
         return;
     }
@@ -631,6 +679,43 @@ mod tests {
         assert!(child_display_disabled(&cmd, &next, wayland));
         let explicit = UserOptions::parse("WAYLAND_DISPLAY= env WAYLAND_DISPLAY=wayland-2 %command%");
         assert!(!child_display_disabled(&cmd, &explicit, wayland));
+    }
+
+    #[test]
+    fn xwayland_availability_reports_missing_and_keeps_nonempty_launch_semantics() {
+        use DisplaySession::*;
+        use XwaylandAvailability::*;
+        for display in [None, Some(OsStr::new(""))] {
+            assert!(parent_x11_display_missing(display));
+            assert_eq!(classify_xwayland_availability(OdinWayland, true, display), NoDisplay);
+        }
+        for value in [":0", ":12"] {
+            let display = Some(OsStr::new(value));
+            assert!(!parent_x11_display_missing(display));
+            assert_eq!(classify_xwayland_availability(OdinWayland, true, display), LocalAddress);
+            assert_eq!(classify_xwayland_availability(OdinWayland, false, display), Unverified);
+            assert_eq!(classify_xwayland_availability(GamescopeDisplay, true, display), Unverified);
+            assert_eq!(classify_xwayland_availability(Other, true, display), Unverified);
+        }
+        for value in ["0", ":0.0", "host:0", ":", " :0", ":a"] {
+            let display = Some(OsStr::new(value));
+            // Preserve the launcher's nonempty check; the UI does not attest a live endpoint.
+            assert!(!parent_x11_display_missing(display));
+            assert_eq!(classify_xwayland_availability(OdinWayland, true, display), Unverified);
+        }
+    }
+
+    #[test]
+    fn xwayland_advisory_does_not_override_explicit_child_settings() {
+        let mut cmd = Command::new("/not-run");
+        cmd.env("DISPLAY", ":0");
+        let user = UserOptions::parse("DISPLAY=:0 env -- DISPLAY= %command%");
+        assert!(child_display_disabled(&cmd, &user, Choice::Xwayland));
+        let user = UserOptions::parse("DISPLAY= env -- DISPLAY=:7 %command%");
+        assert!(!child_display_disabled(&cmd, &user, Choice::Xwayland));
+        assert!(config(Choice::Xwayland, Support::ProtonWayland, None, &["WINE_GRAPHICS_DRIVER"]).is_empty());
+        assert!(config(Choice::Xwayland, Support::ProtonWayland, None, &["PROTON_USE_WAYLAND"]).is_empty());
+        assert_eq!(cmd.get_envs().count(), 1);
     }
 
     #[test]
