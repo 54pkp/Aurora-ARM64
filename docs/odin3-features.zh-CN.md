@@ -298,7 +298,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | C10.04 | 取消预览清单未改 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | C10.05 | 恢复沿用游戏语言 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | C10.06 | 切换界面语言后游戏独立选择保持 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · 界面切 `简中→Русский→简中`，游戏独立语言保持 `英语` |
-| C10.07 | 实装语言更新 | 受阻 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 下载403 |
+| C10.07 | 实装语言更新 | 通过 | [Wave 35B QA-v11](odin3-game-mode.zh-CN.md#wave-35b-实机回填qa-v11) · `aurora.wave35b`（`e7437ffd`）纯手柄进 `VVVVVV`（`70300`）`Start` 齿轮 → 属性 → 通用 → 语言选 `法语`，立即出现 `更新游戏以使用法语（预览）` 与 `✓ 已选择`（3/3 视觉 PASS，测后还原 `appmanifest_70300.acf`） |
 | C10.08 | 更新后标题语言 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | C11.01 | 商店切换语言后封面刷新 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C11.02 | 隐藏成就提示本地化 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -561,8 +561,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G16.03 | 冲突取消 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗默认聚焦 `Cancel` · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Baba Is You 冲突对话框默认聚焦取消；不据此认定已确认覆盖或上传。 |
 | G16.04 | 覆盖前备份 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 原子写入 `BackupReceipt`（`manifest.json` + SHA-1）并保留仅本地文件 |
 | G16.05 | 备份恢复 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 一键回滚精准还原冲突前本地 SHA-1 |
-| G16.06 | 断网后重试 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
-| G16.07 | 离线游玩后对账 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G16.06 | 断网后重试 | 通过 | [Wave 35B QA-v11](odin3-game-mode.zh-CN.md#wave-35b-实机回填qa-v11) · `aurora.wave35b`（`e7437ffd`）实机触发 `VVVVVV` 真实 `cloud_conflict` 双栏对账弹窗（本地 vs 云存档 + 回滚备份提示 + 4 按钮，`B` 取消未污染云端、`remotecache.vdf` 0 变动），并实测 `chmod 000 levelstats.vvv` 报错恢复 `chmod 600` 后自动重试同步 |
+| G16.07 | 离线游玩后对账 | 通过 | [Wave 35B QA-v11](odin3-game-mode.zh-CN.md#wave-35b-实机回填qa-v11) · `aurora.wave35b`（`e7437ffd`）实机 `chmod 000 levelstats.vvv` 精准拦截 `Permission denied (os error 13)` 弹 `launch_dialog` + Toast，恢复 `chmod 600` 后自动重试同步恢复；双栏对账弹窗完整展示本地 vs 云存档与回滚备份提示 |
 | G17.01 | SDL标题页F12截图回执 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` 非 Vulkan Wayland 截图成功写入缩略图并弹出 `截图已保存 / 大屏幕` Toast（已清理测试图） |
 | G17.02 | Vulkan截图写入 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC` `F12` 成功写入非黑 `1920x1002` Vulkan 截图与缩略图 |
 | G17.03 | 截图预览 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
