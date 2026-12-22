@@ -288,8 +288,64 @@ fn code(v: &Value) -> Option<i32> {
     }
 }
 
+type WalletRates = Result<(i32, model::fees::Rules), WalletFeeReject>;
+
+// Fixed, data-free codes for the first rejection in the existing quote path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalletFeeReject {
+    ListingPageUnavailable,
+    MarketHomeUnavailable,
+    WalletAssignmentUnavailable,
+    FeesDisabled,
+    InvalidFeeFlag,
+    MissingCurrency,
+    InvalidCurrency,
+    ConflictingCurrency,
+    UnsupportedCurrency,
+    MissingMinimum,
+    InvalidMinimum,
+    MissingPercent,
+    InvalidPercent,
+    MissingBase,
+    InvalidBase,
+    MissingPublisherDefault,
+    InvalidPublisherDefault,
+    Unauthenticated,
+    QuoteCurrencyMismatch,
+}
+
+impl WalletFeeReject {
+    fn code(self) -> &'static str {
+        match self {
+            Self::ListingPageUnavailable => "listing.page_unavailable",
+            Self::MarketHomeUnavailable => "market_home.page_unavailable",
+            Self::WalletAssignmentUnavailable => "wallet.assignment_unavailable",
+            Self::FeesDisabled => "wallet.fees_disabled",
+            Self::InvalidFeeFlag => "wallet.fee_flag_invalid",
+            Self::MissingCurrency => "wallet.currency_missing",
+            Self::InvalidCurrency => "wallet.currency_invalid",
+            Self::ConflictingCurrency => "wallet.currency_conflict",
+            Self::UnsupportedCurrency => "wallet.currency_unsupported",
+            Self::MissingMinimum => "wallet.fee_minimum_missing",
+            Self::InvalidMinimum => "wallet.fee_minimum_invalid",
+            Self::MissingPercent => "wallet.fee_percent_missing",
+            Self::InvalidPercent => "wallet.fee_percent_invalid",
+            Self::MissingBase => "wallet.fee_base_missing",
+            Self::InvalidBase => "wallet.fee_base_invalid",
+            Self::MissingPublisherDefault => "wallet.publisher_default_missing",
+            Self::InvalidPublisherDefault => "wallet.publisher_default_invalid",
+            Self::Unauthenticated => "quote.unauthenticated",
+            Self::QuoteCurrencyMismatch => "quote.currency_mismatch",
+        }
+    }
+}
+
 fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
-    let v = wallet_assignment(body)?;
+    checked_wallet_rates(body).ok()
+}
+
+fn checked_wallet_rates(body: &str) -> WalletRates {
+    let v = wallet_assignment(body).ok_or(WalletFeeReject::WalletAssignmentUnavailable)?;
     validate_wallet_rates(&v)
 }
 
@@ -381,7 +437,8 @@ fn wallet_field_type(v: Option<&Value>) -> &'static str {
     }
 }
 
-fn validate_wallet_rates(v: &Value) -> Option<(i32, model::fees::Rules)> {
+fn validate_wallet_rates(v: &Value) -> WalletRates {
+    use WalletFeeReject::*;
     tracing::debug!(currency_type = wallet_field_type(v.get("wallet_currency")),
         minimum_type = wallet_field_type(v.get("wallet_fee_minimum")),
         base_type = wallet_field_type(v.get("wallet_fee_base")),
@@ -389,20 +446,28 @@ fn validate_wallet_rates(v: &Value) -> Option<(i32, model::fees::Rules)> {
     // Old pages omit this flag. If present, never invent fee rules
     // from a disabled or malformed wallet even if stale rates are present.
     if let Some(flag) = v.get("wallet_fee") {
-        if flag.as_bool() != Some(true) && code(flag) != Some(1) { return None; }
+        let flag_code = code(flag);
+        if flag.as_bool() != Some(true) && flag_code != Some(1) {
+            return Err(if flag.as_bool() == Some(false) || flag_code == Some(0) {
+                FeesDisabled
+            } else {
+                InvalidFeeFlag
+            });
+        }
     }
-    let currency = record_market_currency(v)?;
-    if !known_currency(currency) { return None; }
-    let rate = |k: &str| {
-        let x = v.get(k)?;
-        x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok()).filter(|v| (0.0..=1.0).contains(v))
+    let currency = checked_record_market_currency(v)?;
+    if !known_currency(currency) { return Err(UnsupportedCurrency); }
+    let rate = |k: &str, missing, invalid| {
+        let x = v.get(k).ok_or(missing)?;
+        x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok())
+            .filter(|v| (0.0..=1.0).contains(v)).ok_or(invalid)
     };
-    let units = |k: &str| wallet_fee_units(v.get(k)?);
-    Some((currency, model::fees::Rules {
-        minimum: units("wallet_fee_minimum")?,
-        percent: rate("wallet_fee_percent")?,
-        base: units("wallet_fee_base")?,
-        game_default: rate("wallet_publisher_fee_percent_default")?,
+    let units = |k: &str, missing, invalid| wallet_fee_units(v.get(k).ok_or(missing)?).ok_or(invalid);
+    Ok((currency, model::fees::Rules {
+        minimum: units("wallet_fee_minimum", MissingMinimum, InvalidMinimum)?,
+        percent: rate("wallet_fee_percent", MissingPercent, InvalidPercent)?,
+        base: units("wallet_fee_base", MissingBase, InvalidBase)?,
+        game_default: rate("wallet_publisher_fee_percent_default", MissingPublisherDefault, InvalidPublisherDefault)?,
     }))
 }
 
@@ -466,24 +531,28 @@ pub fn listing_url(app: AppId, hash_name: &str) -> String {
 }
 
 /// What an item's market page tells us: order book, price history, fee rules.
-#[derive(Default)]
 struct Page {
     name_id: Option<u64>,
-    rules: Option<(i32, model::fees::Rules)>,
+    rules: WalletRates,
     book: Option<Value>,
     history: Option<Value>,
 }
 
 async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signed_in: bool) -> Page {
-    let Ok(body) = community_page(http, &listing_url(app, hash_name), true).await else { return Page::default() };
+    let Ok(body) = community_page(http, &listing_url(app, hash_name), true).await else {
+        return Page { name_id: None, rules: Err(WalletFeeReject::ListingPageUnavailable), book: None, history: None };
+    };
     let rules = if !signed_in {
-        None
+        Err(WalletFeeReject::Unauthenticated)
     } else if let Some(v) = wallet_assignment(&body) {
+        // A present listing wallet is authoritative even when its rates fail validation.
         validate_wallet_rates(&v)
     } else {
         // Only the authenticated wallet can supply fee rules; never synthesize them.
-        let home = community_page(http, &format!("{COMMUNITY}/market/"), false).await.ok();
-        home.as_deref().and_then(wallet_rates)
+        match community_page(http, &format!("{COMMUNITY}/market/"), false).await {
+            Ok(home) => checked_wallet_rates(&home),
+            Err(_) => Err(WalletFeeReject::MarketHomeUnavailable),
+        }
     };
     Page {
         // Older market pages load the order book with a separate request.
@@ -498,12 +567,13 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signe
     }
 }
 
-fn quote_wallet_rules(rules: Option<(i32, model::fees::Rules)>, currency: i32, authenticated: bool) -> Option<model::fees::Rules> {
+fn quote_wallet_rules(rules: WalletRates, currency: i32, authenticated: bool) -> Result<model::fees::Rules, WalletFeeReject> {
     let (wallet_currency, rules) = rules?;
     let currency_match = wallet_currency == currency;
-    tracing::debug!(authenticated, currency_match, minimum_minor = rules.minimum,
-        base_minor = rules.base, "market parsed fee rules");
-    (authenticated && currency_match).then_some(rules)
+    tracing::debug!(authenticated, currency_match, "market parsed fee rules");
+    if !authenticated { return Err(WalletFeeReject::Unauthenticated); }
+    if !currency_match { return Err(WalletFeeReject::QuoteCurrencyMismatch); }
+    Ok(rules)
 }
 
 /// Parse the JSON object starting at `marker` inside a JS string literal.
@@ -565,7 +635,13 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
     let authenticated = web.is_some_and(|w| w.me != 0);
     tracing::debug!(authenticated, "market full quote");
     let page = listing_page(http, app, hash_name, authenticated).await;
-    out.fee_rules = quote_wallet_rules(page.rules, currency, authenticated);
+    out.fee_rules = match quote_wallet_rules(page.rules, currency, authenticated) {
+        Ok(rules) => Some(rules),
+        Err(reject) => {
+            tracing::debug!(reason_code = reject.code(), "market fee rules rejected");
+            None
+        }
+    };
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
         if book.get("eCurrency").and_then(market_currency_tag) == Some(currency) && matches_request(book, currency) {
@@ -1300,13 +1376,17 @@ fn normalized_market_currency(raw: i32) -> Option<i32> {
 }
 
 fn record_market_currency(v: &Value) -> Option<i32> {
+    checked_record_market_currency(v).ok()
+}
+
+fn checked_record_market_currency(v: &Value) -> Result<i32, WalletFeeReject> {
     let mut agreed = None;
     for value in [v.get("wallet_currency"), v.get("currencyid")].into_iter().flatten() {
-        let current = market_currency_tag(value)?;
-        if agreed.is_some_and(|c| c != current) { return None; }
+        let current = market_currency_tag(value).ok_or(WalletFeeReject::InvalidCurrency)?;
+        if agreed.is_some_and(|c| c != current) { return Err(WalletFeeReject::ConflictingCurrency); }
         agreed = Some(current);
     }
-    agreed
+    agreed.ok_or(WalletFeeReject::MissingCurrency)
 }
 
 fn decode_market_currency(v: Option<&Value>) -> i32 {
@@ -1642,11 +1722,11 @@ mod tests {
     fn w42a_decimal_wallet_fee_uses_minor_units_only_for_authenticated_matching_wallet() {
         for currency in [23, 24] {
             let body = format!(r#"<script>var g_rgWalletInfo = {{"wallet_fee":1,"wallet_currency":"{currency}","wallet_fee_minimum":"0.01","wallet_fee_base":"0.00","wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.10"}};</script>"#);
-            let evidence = super::wallet_rates(&body);
+            let evidence = super::checked_wallet_rates(&body);
             let rates = super::quote_wallet_rules(evidence, currency, true).unwrap();
             assert_eq!((rates.minimum, rates.base), (1, 0));
-            assert!(super::quote_wallet_rules(evidence, if currency == 23 {24} else {23}, true).is_none());
-            assert!(super::quote_wallet_rules(evidence, currency, false).is_none());
+            assert!(super::quote_wallet_rules(evidence, if currency == 23 {24} else {23}, true).is_err());
+            assert!(super::quote_wallet_rules(evidence, currency, false).is_err());
             assert!(super::wallet_rates(&body.replace("\"wallet_fee\":1", "\"wallet_fee\":0")).is_none());
             assert!(super::wallet_rates(&body.replace("\"0.00\"", "\"0.009\"")).is_none());
         }
@@ -1714,6 +1794,126 @@ mod tests {
         assert!(super::matches_request(&serde_json::json!({"ecurrency":"23"}), 23));
         let x = serde_json::json!({"listingid":1, "asset":{}, "buy_orderid":2});
         assert_eq!(super::buy_order(&x).unwrap().currency, 0);
+    }
+
+    fn w42d_wallet_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "wallet_currency": 23,
+            "wallet_fee_minimum": "0.01",
+            "wallet_fee_percent": "0.05",
+            "wallet_fee_base": "0.02",
+            "wallet_publisher_fee_percent_default": "0.10"
+        })
+    }
+
+    #[test]
+    fn w42d_fee_diagnostic_accepts_decimal_and_legacy_shapes() {
+        use serde_json::json;
+        let decimal = w42d_wallet_fixture();
+        let mut legacy = decimal.clone();
+        legacy["wallet_fee_minimum"] = json!(1);
+        legacy["wallet_fee_base"] = json!("2");
+        legacy["wallet_fee_percent"] = json!(0.05);
+        legacy["wallet_publisher_fee_percent_default"] = json!(0.10);
+        legacy["currencyid"] = json!("2023");
+        for wallet in [decimal, legacy] {
+            let (currency, rules) = super::validate_wallet_rates(&wallet).unwrap();
+            assert_eq!(currency, 23);
+            assert_eq!((rules.minimum, rules.base, rules.percent, rules.game_default), (1, 2, 0.05, 0.10));
+        }
+        let mut explicit_zero = w42d_wallet_fixture();
+        explicit_zero["wallet_publisher_fee_percent_default"] = json!(0);
+        assert_eq!(super::validate_wallet_rates(&explicit_zero).unwrap().1.game_default, 0.0);
+    }
+
+    #[test]
+    fn w42d_fee_diagnostic_distinguishes_missing_and_invalid_fields() {
+        use super::WalletFeeReject::*;
+        use serde_json::json;
+        for (key, missing, invalid, values) in [
+            ("wallet_fee_minimum", MissingMinimum, InvalidMinimum, vec![json!(null), json!(0.01), json!("0.001")]),
+            ("wallet_fee_percent", MissingPercent, InvalidPercent, vec![json!(null), json!("NaN"), json!(-0.01), json!("1.01")]),
+            ("wallet_fee_base", MissingBase, InvalidBase, vec![json!(null), json!("21474836.48"), json!("1e-2")]),
+            ("wallet_publisher_fee_percent_default", MissingPublisherDefault, InvalidPublisherDefault,
+                vec![json!(null), json!(false), json!("NaN"), json!("inf"), json!(1.01), json!("-0.1")]),
+        ] {
+            let mut wallet = w42d_wallet_fixture();
+            wallet.as_object_mut().unwrap().remove(key);
+            assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(missing), "{key}");
+            for value in values {
+                wallet[key] = value;
+                assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(invalid), "{key}");
+            }
+        }
+        assert_eq!(MissingPublisherDefault.code(), "wallet.publisher_default_missing");
+        assert_eq!(InvalidPublisherDefault.code(), "wallet.publisher_default_invalid");
+    }
+
+    #[test]
+    fn w42d_fee_diagnostic_preserves_flag_currency_and_first_rejection_order() {
+        use super::WalletFeeReject::*;
+        use serde_json::json;
+        let mut wallet = w42d_wallet_fixture();
+        for flag in [json!(true), json!(1), json!("1")] {
+            wallet["wallet_fee"] = flag;
+            assert!(super::validate_wallet_rates(&wallet).is_ok());
+        }
+        for (flag, reject) in [
+            (json!(false), FeesDisabled), (json!(0), FeesDisabled), (json!("0"), FeesDisabled),
+            (json!(null), InvalidFeeFlag), (json!(2), InvalidFeeFlag), (json!("true"), InvalidFeeFlag),
+        ] {
+            wallet["wallet_fee"] = flag;
+            assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(reject));
+        }
+        wallet["wallet_fee"] = json!(0);
+        wallet["currencyid"] = json!(2001);
+        wallet["wallet_fee_minimum"] = json!("0.001");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(FeesDisabled));
+        wallet.as_object_mut().unwrap().remove("wallet_fee");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(ConflictingCurrency));
+        wallet["currencyid"] = json!("2023");
+        wallet["wallet_fee_percent"] = json!("NaN");
+        wallet["wallet_fee_base"] = json!(-1);
+        wallet.as_object_mut().unwrap().remove("wallet_publisher_fee_percent_default");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(InvalidMinimum));
+        wallet["wallet_fee_minimum"] = json!("0.01");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(InvalidPercent));
+        wallet["wallet_fee_percent"] = json!("0.05");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(InvalidBase));
+        wallet["wallet_fee_base"] = json!(0);
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(MissingPublisherDefault));
+        for (currency, reject) in [(json!(null), InvalidCurrency), (json!(2000), InvalidCurrency),
+            (json!(4023), InvalidCurrency), (json!(999), UnsupportedCurrency)] {
+            let mut wallet = w42d_wallet_fixture();
+            wallet["wallet_currency"] = currency;
+            assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(reject));
+        }
+        let mut wallet = w42d_wallet_fixture();
+        wallet.as_object_mut().unwrap().remove("wallet_currency");
+        assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(MissingCurrency));
+        wallet["currencyid"] = json!("2023");
+        assert_eq!(super::validate_wallet_rates(&wallet).unwrap().0, 23);
+    }
+
+    #[test]
+    fn w42d_fee_diagnostic_preserves_quote_gates_and_wallet_rejection() {
+        use super::WalletFeeReject::*;
+        use serde_json::json;
+        let wallet = w42d_wallet_fixture();
+        let evidence = super::validate_wallet_rates(&wallet);
+        assert!(super::quote_wallet_rules(evidence, 23, true).is_ok());
+        assert_eq!(super::quote_wallet_rules(evidence, 1, true).err(), Some(QuoteCurrencyMismatch));
+        assert_eq!(super::quote_wallet_rules(evidence, 23, false).err(), Some(Unauthenticated));
+        assert_eq!(super::checked_wallet_rates("<p>no wallet assignment</p>").err(), Some(WalletAssignmentUnavailable));
+
+        let mut invalid = wallet.clone();
+        invalid["wallet_publisher_fee_percent_default"] = json!(null);
+        let body = format!("g_rgWalletInfo = {invalid}; g_rgWalletInfo = {wallet};");
+        assert_eq!(super::checked_wallet_rates(&body).err(), Some(InvalidPublisherDefault));
+        assert!(super::wallet_rates(&body).is_none());
+        assert_eq!(super::quote_wallet_rules(super::checked_wallet_rates(&body), 23, true).err(),
+            Some(InvalidPublisherDefault));
+        assert_eq!(QuoteCurrencyMismatch.code(), "quote.currency_mismatch");
     }
 
     #[test]
