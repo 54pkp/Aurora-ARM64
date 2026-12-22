@@ -256,6 +256,8 @@ fn is_env_wrapper(word: &str) -> bool {
 
 fn known_wrapper(word: &str) -> Option<(WrapperKind, &'static str)> {
     match word {
+        // ArmadaOS installs this wrapper in libexec; never resolve its bare name via PATH.
+        "/usr/libexec/armada/armada-game-launch" => Some((WrapperKind::Armada, "/usr/libexec/armada/armada-game-launch")),
         "armada-run" | "/usr/bin/armada-run" | "/bin/armada-run" => {
             Some((WrapperKind::Armada, "/usr/bin/armada-run"))
         }
@@ -660,7 +662,7 @@ fn compose_launch_inner(
 
     let mut env_segments: Vec<Vec<String>> = Vec::new();
     let mut inline_env_pairs: Vec<(String, String)> = Vec::new();
-    let mut has_armada = false;
+    let mut armada_path: Option<&'static str> = None;
     let mut has_gamemode = false;
     let mut npu_path: Option<&'static str> = None;
     let mut has_lsfg = false;
@@ -708,7 +710,9 @@ fn compose_launch_inner(
         if let Some((kind, path)) = known_wrapper(word) {
             i += 1;
             match kind {
-                WrapperKind::Armada => has_armada = true,
+                WrapperKind::Armada => {
+                    armada_path.get_or_insert(path);
+                }
                 WrapperKind::GameMode => has_gamemode = true,
                 WrapperKind::Npu => {
                     npu_path.get_or_insert(path);
@@ -748,7 +752,7 @@ fn compose_launch_inner(
         .chain(inline_env_pairs.iter())
         .map(|(k, v)| (k.as_str(), v.as_str()));
     let mut user_sig = signals_from_env(user_env_pairs);
-    if has_armada {
+    if armada_path.is_some() {
         user_sig.armada_on = true;
     }
     if npu_path.is_some() {
@@ -807,8 +811,8 @@ fn compose_launch_inner(
     for seg in env_segments {
         wrapper.extend(seg);
     }
-    if plugins.armada_control || has_armada {
-        wrapper.push("/usr/bin/armada-run".into());
+    if plugins.armada_control || armada_path.is_some() {
+        wrapper.push(armada_path.unwrap_or("/usr/bin/armada-run").into());
     }
     if plugins.gamemode || has_gamemode {
         wrapper.push("/usr/bin/gamemoderun".into());
@@ -1331,6 +1335,36 @@ mod tests {
         assert_eq!(UserOptions::for_game(&args.user).is_err(), STANDALONE_ARM);
         // The existing parser is still used unchanged for shortcuts.
         assert_eq!(UserOptions::parse(&args.user).wrapper, ["steam"]);
+    }
+
+    #[test]
+    fn armada_libexec_is_checked_by_exact_path_and_round_trips_with_either_engine() {
+        const SYSTEM: &str = "/usr/libexec/armada/armada-game-launch";
+        let spec = PluginLaunchSpec { armada_control: true, ..Default::default() };
+        for (name, canonical) in [("lsfg-vk", "/usr/bin/lsfg-vk"), ("vela", "/usr/bin/vela")] {
+            let raw = format!(r#"MANGOHUD=1 {SYSTEM} armada-run {name} %command% -novid "slot two""#);
+            let first = compose_steam_launch(&raw, &spec, true).unwrap();
+            assert_eq!(first.wrapper, [SYSTEM, canonical]);
+            assert!(first.env.contains(&("MANGOHUD".into(), "1".into())));
+            assert_eq!(first.args, ["-novid", "slot two"]);
+            let rendered = first.to_launch_options();
+            assert_eq!(compose_steam_launch(&rendered, &spec, true).unwrap(), first);
+            let prepared = checked_composition(&raw, &spec, false, true, |_| true, || false).unwrap();
+            assert_eq!(prepared.wrapper, first.wrapper);
+            assert_eq!(checked(&rendered).unwrap(), prepared);
+            // A later duplicate must not hide failure of an original prefix trust check.
+            assert_eq!(check(UserOptions::parse(&raw), |p| p != SYSTEM, || false), Err(UNAVAILABLE));
+        }
+        assert_eq!(checked(&format!("armada-run {SYSTEM} %command%")).unwrap().wrapper,
+                   ["/usr/bin/armada-run"]);
+        assert_eq!(compose_steam_launch("%command%", &spec, true).unwrap().wrapper,
+                   ["/usr/bin/armada-run"]);
+        for bad in ["armada-game-launch", "/tmp/armada-game-launch",
+                    "/usr/libexec/armada/../armada/armada-game-launch"] {
+            let raw = format!("{bad} %command%");
+            assert_eq!(checked(&raw), Err(UNKNOWN));
+            assert_eq!(compose_steam_launch(&raw, &spec, true), Err(WrapperComposeError::Policy(UNKNOWN)));
+        }
     }
 
     #[test]

@@ -133,6 +133,7 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
             .or_else(|| raw.strip_prefix('\'').and_then(|w| w.strip_suffix('\''))).unwrap_or(raw);
         let executable = word.strip_prefix("/usr/bin/").or_else(|| word.strip_prefix("/bin/")).unwrap_or(word);
         let kind = match executable {
+            _ if word == "/usr/libexec/armada/armada-game-launch" => 2,
             "lsfg-vk" => 0, "vela" | "vela-run" | "vela-launch" => 1, "armada-run" => 2,
             "env" => { prefix = true; continue; }
             "gamemoderun" | "mangohud" => { prefix = false; continue; }
@@ -2524,6 +2525,26 @@ mod tests {
         let mut existing = full.clone();
         add_tools(&mut existing, json!([]), &BTreeMap::new(), MAX_BYTES);
         assert_eq!(existing, full);
+    }
+
+    #[test]
+    fn armada_libexec_readout_requires_the_complete_prefix_token() {
+        const SYSTEM: &str = "/usr/libexec/armada/armada-game-launch";
+        let single = launch_wrapper_readout(&format!("{SYSTEM} %command%")).unwrap();
+        assert_eq!(single.names, ["armada"]);
+        for (engine, label) in [("lsfg-vk", "lsfg-vk"), ("vela", "vela")] {
+            let raw = format!(r#"MANGOHUD=1 "{SYSTEM}" armada-run {engine} %command% "slot two""#);
+            let out = launch_wrapper_readout(&raw).unwrap();
+            assert_eq!(out.names, ["armada", label]);
+            assert_eq!(out.duplicates, ["armada"]);
+            assert!(out.conflicts.is_empty());
+        }
+        for bad in ["armada-game-launch", "/tmp/armada-game-launch",
+                    "/usr/bin//usr/libexec/armada/armada-game-launch",
+                    "/usr/libexec/armada/../armada/armada-game-launch"] {
+            assert!(launch_wrapper_readout(&format!("{bad} %command%")).is_none());
+        }
+        assert!(launch_wrapper_readout(&format!("%command% {SYSTEM}")).unwrap().names.is_empty());
     }
 
     #[test]

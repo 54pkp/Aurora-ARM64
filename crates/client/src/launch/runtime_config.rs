@@ -2672,6 +2672,7 @@ fn is_redirecting_env_var(key: &str, value: &str) -> bool {
 
 fn canonical_safe_wrapper(word: &str) -> Option<(&'static str, &'static str)> {
     match word {
+        "/usr/libexec/armada/armada-game-launch" => Some(("armada", "/usr/libexec/armada/armada-game-launch")),
         "armada-run" | "/usr/bin/armada-run" | "/bin/armada-run" => {
             Some(("armada", "/usr/bin/armada-run"))
         }
@@ -3123,6 +3124,26 @@ mod tests {
 
         // Steam's global config.vdf was never modified.
         assert_eq!(std::fs::read_to_string(&steam_cfg).unwrap(), "\"InstallConfigStore\" {}");
+    }
+
+    #[test]
+    fn armada_libexec_validates_without_rewriting_or_weakening_legacy_paths() {
+        const SYSTEM: &str = "/usr/libexec/armada/armada-game-launch";
+        let only = validate_per_game_launch_options(&format!("{SYSTEM} %command%")).unwrap();
+        assert_eq!(only.wrapper, [SYSTEM]);
+        for (engine, canonical) in [("lsfg-vk", "/usr/bin/lsfg-vk"), ("vela", "/usr/bin/vela")] {
+            let raw = format!(r#"MANGOHUD=1 {SYSTEM} {engine} %command% "slot two""#);
+            let prepared = validate_per_game_launch_options(&raw).unwrap();
+            assert_eq!(prepared.wrapper, [SYSTEM, canonical]);
+            assert_eq!(prepared.args, ["slot two"]);
+            assert!(prepared.env.contains(&("MANGOHUD".into(), "1".into())));
+        }
+        assert_eq!(canonical_safe_wrapper("armada-run"), Some(("armada", "/usr/bin/armada-run")));
+        for bad in ["armada-game-launch", "/tmp/armada-game-launch",
+                    "/usr/libexec/armada/../armada/armada-game-launch"] {
+            assert!(canonical_safe_wrapper(bad).is_none());
+            assert!(validate_per_game_launch_options(&format!("{bad} %command%")).is_err());
+        }
     }
 
     #[test]
