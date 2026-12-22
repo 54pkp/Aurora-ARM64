@@ -7,6 +7,8 @@ use model::AppId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::io::{self, Read};
+use std::path::Path;
 
 /// Default maximum number of active controller slots exposed to games/launcher.
 pub const DEFAULT_MAX_SLOTS: usize = 4;
@@ -949,17 +951,14 @@ impl fmt::Display for PaddleConfigError {
 
 impl std::error::Error for PaddleConfigError {}
 
-fn default_paddle_config_version() -> u32 {
-    PADDLE_CONFIG_VERSION
-}
-
 /// Global back-paddle bindings plus optional per-game overrides keyed by [`AppId`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct PaddleConfig {
-    #[serde(default = "default_paddle_config_version")]
     pub version: u32,
+    #[serde(default)]
     pub global: PaddleMapping,
+    #[serde(default)]
     pub per_game: BTreeMap<AppId, PaddleMapping>,
 }
 
@@ -979,6 +978,12 @@ impl PaddleConfig {
         app_id
             .and_then(|id| self.per_game.get(&id))
             .unwrap_or(&self.global)
+    }
+
+    /// A copy for one polling frame (0 denotes the launcher). Never copy the override map.
+    pub(super) fn effective_mapping(&self, app_id: AppId) -> Option<PaddleMapping> {
+        let map = self.effective_for_app((app_id != 0).then_some(app_id));
+        (!map.is_all_unbound()).then_some(*map)
     }
 
     pub fn set_global(&mut self, mapping: PaddleMapping) {
@@ -1034,6 +1039,45 @@ impl PaddleConfig {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+
+const MAX_PADDLE_CONFIG_BYTES: u64 = 128 * 1024;
+
+/// A missing, unsupported or malformed private config leaves physical input untouched.
+pub(super) fn load_paddle_config(path: &Path) -> PaddleConfig {
+    let read = || -> Option<PaddleConfig> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_PADDLE_CONFIG_BYTES { return None; }
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() { return None; }
+        let mut raw = String::new();
+        file.take(MAX_PADDLE_CONFIG_BYTES + 1).read_to_string(&mut raw).ok()?;
+        if raw.len() as u64 > MAX_PADDLE_CONFIG_BYTES { return None; }
+        PaddleConfig::from_json(&raw).ok()
+    };
+    read().unwrap_or_default()
+}
+
+/// Stage in the same directory. An invalid, oversized, or failed write cannot
+/// truncate the previously working file, including on Windows.
+pub(super) fn save_paddle_config(path: &Path, cfg: &PaddleConfig) -> io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    cfg.validate().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(ErrorKind::InvalidInput.into()),
+        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), cfg).map_err(Error::other)?;
+    if tmp.as_file().metadata()?.len() > MAX_PADDLE_CONFIG_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "paddle config exceeds size limit"));
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 #[cfg(test)]
@@ -1390,6 +1434,35 @@ mod tests {
         // Unbound paddle contributes zero bits.
         let unbound = PaddleMapping::default();
         assert_eq!(unbound.apply_to_buttons(0x0010, [true, true, true, true]), 0x0010);
+    }
+
+    #[test]
+    fn paddle_disk_roundtrip_replacement_and_safe_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paddle_config.json");
+        let mut cfg = PaddleConfig::default();
+        cfg.global.set(Paddle::Paddle2, PaddleAction::X);
+        save_paddle_config(&path, &cfg).unwrap();
+        cfg.set_app_override(570, PaddleMapping::new(
+            PaddleAction::A, PaddleAction::B, PaddleAction::L3, PaddleAction::R3,
+        )).unwrap();
+        save_paddle_config(&path, &cfg).unwrap();
+        assert_eq!(load_paddle_config(&path), cfg);
+        let original = std::fs::read(&path).unwrap();
+        let mut invalid = cfg.clone();
+        invalid.version += 1;
+        assert!(save_paddle_config(&path, &invalid).is_err());
+        let mut huge = cfg.clone();
+        huge.per_game.extend((1..4096).map(|id| (id, cfg.global)));
+        assert!(save_paddle_config(&path, &huge).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        for raw in [br#"{"version":0}"#.as_slice(), br#"{"global":{"paddle1":"a"}}"#, b"bad json"] {
+            std::fs::write(&path, raw).unwrap();
+            assert_eq!(load_paddle_config(&path), PaddleConfig::default());
+        }
+        std::fs::write(&path, vec![b'x'; MAX_PADDLE_CONFIG_BYTES as usize + 1]).unwrap();
+        assert_eq!(load_paddle_config(&path), PaddleConfig::default());
+        assert!(save_paddle_config(dir.path(), &cfg).is_err());
     }
 
     #[test]

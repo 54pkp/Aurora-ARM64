@@ -260,10 +260,10 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             "ctrl-global-virtual-target",
             t!("Default virtual controller target"),
             target_note,
-            global_target.label_localized(is_zh_cn()).to_string(),
+            global_target.label().to_string(),
             target_idx == 0,
             target_idx + 1 >= targets.len(),
-            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |bp, f, ctx, change| {
+            menu_step(targets.map(client::pads::emulation::EmulatedDevice::label), Some(target_idx), |bp, f, ctx, change| {
                 let cur = game_input::effective_global_target();
                 let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
                 let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
@@ -715,7 +715,7 @@ pub(super) fn hub_family_toggle(profile: HubProfile, cfg: &client::ControllerSet
 pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates::ControllerTemplateId,
     cfg: &client::ControllerSettings) -> Vec<Row> {
     use client::pads::templates::ControllerTemplateId;
-    let locale = if is_zh_cn() { "zh-CN" } else { "en" };
+    let locale = i18n::language().code();
     let back_label = if pane == HubPane::Overview { t!("Back to Controller")
         } else { t!("Back to controller settings") };
     let mut rows = vec![hub_button(HUB_BACK, back_label, act(|bp, _, _| { back_hub(bp); }))];
@@ -785,8 +785,8 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
                 let i = targets.iter().position(|target| *target == current).unwrap_or(0);
                 rows.push(choice("ctrl-hub-launch-target", t!("Default virtual controller"),
                     t!("Used by games without an override."),
-                    current.label_localized(is_zh_cn()).into(), i == 0, i + 1 == targets.len(),
-                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |bp, f, ctx, change| {
+                    current.label().into(), i == 0, i + 1 == targets.len(),
+                    menu_step(targets.map(EmulatedDevice::label), Some(i), move |bp, f, ctx, change| {
                         let current = game_input::effective_global_target();
                         let next = change.item(&targets, current);
                         let result = game_input::set_global_target(next);

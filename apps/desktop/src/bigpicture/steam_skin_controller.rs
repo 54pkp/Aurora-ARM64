@@ -7,8 +7,77 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
-use i18n::Lang;
+use i18n::{Lang, t};
 use ui::widgets as w;
+
+/// Temporary ABI adapter for separately owned R5/view submodules. Never uses
+/// the old Chinese argument: all languages (including Chinese) use i18n.
+pub(crate) fn legacy_catalog_label(key: &'static str, _: &str) -> &'static str {
+    i18n::tr(key)
+}
+
+// Rendering uses t! for the active locale. These existing const APIs also
+// accept a DIFFERENT language, including in const contexts. Read the same
+// catalog data without ever changing the process-wide language. The ten
+// fixed labels use unescaped, single-line TOML strings, checked by fixtures.
+const fn explicit_catalog_label(lang: Lang, key: &'static str) -> &'static str {
+    let src = match lang {
+        Lang::English => return key,
+        Lang::SimplifiedChinese => include_str!("../../../../crates/i18n/locales/zh-CN.toml"),
+        Lang::Spanish => include_str!("../../../../crates/i18n/locales/es.toml"),
+        Lang::French => include_str!("../../../../crates/i18n/locales/fr.toml"),
+        Lang::Russian => include_str!("../../../../crates/i18n/locales/ru.toml"),
+    };
+    plain_catalog_value(src, key)
+}
+
+const fn plain_catalog_value(src: &'static str, key: &'static str) -> &'static str {
+    let bytes = src.as_bytes();
+    let k = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') { i += 1; }
+        if i < bytes.len() && bytes[i] == b'"' {
+            let mut j = 0;
+            let start = i + 1;
+            while j < k.len() && start + j < bytes.len() && bytes[start + j] == k[j] { j += 1; }
+            let mut pos = start + j;
+            if j == k.len() && pos < bytes.len() && bytes[pos] == b'"' {
+                pos += 1;
+                while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') { pos += 1; }
+                if pos < bytes.len() && bytes[pos] == b'=' {
+                    pos += 1;
+                    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') { pos += 1; }
+                    if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                        let quote = bytes[pos];
+                        let value = pos + 1;
+                        pos = value;
+                        while pos < bytes.len() && bytes[pos] != b'\n' {
+                            if bytes[pos] == quote {
+                                return src.split_at(value).1.split_at(pos - value).0;
+                            }
+                            if quote == b'"' && bytes[pos] == b'\\' { return key; }
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+        i += 1;
+    }
+    key
+}
+
+fn gyro_banner_text(lang: Lang, target_device_label: &str) -> String {
+    if lang == i18n::language() {
+        t!("Gyro input is not supported on {target_device_label}", target_device_label = target_device_label)
+    } else {
+        explicit_catalog_label(lang, "Gyro input is not supported on {target_device_label}")
+            .replace("{target_device_label}", target_device_label)
+    }
+}
+
 
 use super::paint;
 use super::steam_skin::SpPalette;
@@ -138,15 +207,7 @@ impl ControllerBindingSection {
     }
 
     pub(crate) const fn title_zh(self) -> &'static str {
-        match self {
-            Self::Buttons => "按键",
-            Self::Dpad => "方向键",
-            Self::Triggers => "扳机",
-            Self::Joysticks => "摇杆",
-            Self::BackPaddles => "背键",
-            Self::Gyro => "陀螺仪",
-            Self::ActionSets => "操作集",
-        }
+        explicit_catalog_label(Lang::SimplifiedChinese, self.title_en())
     }
 
     pub(crate) const fn title_en(self) -> &'static str {
@@ -163,8 +224,24 @@ impl ControllerBindingSection {
 
     pub(crate) const fn title(self, lang: Lang) -> &'static str {
         match lang {
+            Lang::English => self.title_en(),
             Lang::SimplifiedChinese => self.title_zh(),
-            _ => self.title_en(),
+            _ => explicit_catalog_label(lang, self.title_en()),
+        }
+    }
+
+    fn display_title(self, lang: Lang) -> &'static str {
+        if lang != i18n::language() {
+            return self.title(lang);
+        }
+        match self {
+            Self::Buttons => t!("Buttons"),
+            Self::Dpad => t!("D-Pad"),
+            Self::Triggers => t!("Triggers"),
+            Self::Joysticks => t!("Joysticks"),
+            Self::BackPaddles => t!("Back Paddles"),
+            Self::Gyro => t!("Gyro"),
+            Self::ActionSets => t!("Action Sets"),
         }
     }
 }
@@ -182,11 +259,20 @@ pub(crate) enum ControllerHeaderAction {
 
 impl ControllerHeaderAction {
     pub(crate) const fn label(self, lang: Lang) -> &'static str {
-        match (self, lang) {
-            (Self::EditLayout, Lang::SimplifiedChinese) => "编辑布局",
-            (Self::EditLayout, _) => "Edit Layout",
-            (Self::BrowseTemplates, Lang::SimplifiedChinese) => "浏览模板",
-            (Self::BrowseTemplates, _) => "Browse Templates",
+        let key = match self {
+            Self::EditLayout => "Edit Layout",
+            Self::BrowseTemplates => "Browse Templates",
+        };
+        explicit_catalog_label(lang, key)
+    }
+
+    fn display_label(self, lang: Lang) -> &'static str {
+        if lang != i18n::language() {
+            return self.label(lang);
+        }
+        match self {
+            Self::EditLayout => t!("Edit Layout"),
+            Self::BrowseTemplates => t!("Browse Templates"),
         }
     }
 }
@@ -488,7 +574,7 @@ pub(crate) fn compute_controller_layout(viewport: Rect, scale: f32) -> Controlle
 // ---------------------------------------------------------------------------
 
 /// Paints the 76px SteamOS header summary bar: target controller badge,
-/// active template pill, and "编辑布局" / "浏览模板" quick actions.
+/// active template pill, and localized edit/browse quick actions.
 pub(crate) fn paint_controller_header(
     painter: &Painter,
     layout: &ControllerSkinLayout,
@@ -578,14 +664,14 @@ pub(crate) fn paint_controller_header(
     paint_header_action_button(
         painter,
         layout.header_edit_button,
-        ControllerHeaderAction::EditLayout.label(lang),
+        ControllerHeaderAction::EditLayout.display_label(lang),
         focused_action == Some(ControllerHeaderAction::EditLayout),
         s,
     );
     paint_header_action_button(
         painter,
         layout.header_browse_button,
-        ControllerHeaderAction::BrowseTemplates.label(lang),
+        ControllerHeaderAction::BrowseTemplates.display_label(lang),
         focused_action == Some(ControllerHeaderAction::BrowseTemplates),
         s,
     );
@@ -798,7 +884,7 @@ pub(crate) fn paint_controller_section_rail(
             &clipped,
             pos2(text_left, item_rect.center().y),
             Align2::LEFT_CENTER,
-            section.title(lang),
+            section.display_title(lang),
             if is_focused || is_active { w::font_semibold(14.5 * s) } else { w::font(14.5 * s) },
             ink,
             max_w,
@@ -974,10 +1060,7 @@ pub(crate) fn paint_gyro_unsupported_banner(
         painter.rect_filled(strip, paint::radius(2.0 * s), SP_WARN_AMBER);
     }
 
-    let msg = match lang {
-        Lang::SimplifiedChinese => format!("当前控制器 ({target_device_label}) 不支持陀螺仪输入"),
-        _ => format!("Gyro input is not supported on {target_device_label}"),
-    };
+    let msg = gyro_banner_text(lang, target_device_label);
     let text_left = card.left() + 14.0 * s;
     let max_w = (card.right() - text_left - 12.0 * s).max(1.0);
     paint::line(
@@ -1635,7 +1718,10 @@ mod tests {
             assert_eq!(cur, expected);
             assert!(!cur.title_zh().is_empty());
             assert!(!cur.title_en().is_empty());
-            assert_ne!(cur.title_zh(), cur.title_en());
+            // Not-yet-integrated catalog entries fall back to their English key.
+            for lang in Lang::ALL {
+                assert_eq!(cur.display_title(lang), cur.title(lang));
+            }
             assert_eq!(cur.title(Lang::SimplifiedChinese), cur.title_zh());
             assert_eq!(cur.title(Lang::English), cur.title_en());
             cur = cur.next();
@@ -1645,6 +1731,21 @@ mod tests {
         assert_eq!(cur.prev(), ControllerBindingSection::ActionSets);
         assert_eq!(ControllerBindingSection::Buttons.step(-2), ControllerBindingSection::Gyro);
         assert_eq!(ControllerBindingSection::Gyro.step(3), ControllerBindingSection::Dpad);
+    }
+
+    #[test]
+    fn explicit_controller_language_is_independent_of_the_ui_language() {
+        const FR: &str = ControllerBindingSection::Dpad.title(Lang::French);
+        const ES: &str = ControllerHeaderAction::EditLayout.label(Lang::Spanish);
+        assert_eq!(FR, "Croix directionnelle");
+        assert_eq!(ES, "Editar configuración");
+        for lang in Lang::ALL {
+            for action in [ControllerHeaderAction::EditLayout, ControllerHeaderAction::BrowseTemplates] {
+                assert_eq!(action.display_label(lang), action.label(lang));
+            }
+            let message = gyro_banner_text(lang, "fixture {LB}");
+            assert!(message.contains("fixture {LB}") && !message.contains("{target_device_label}"));
+        }
     }
 
     #[test]

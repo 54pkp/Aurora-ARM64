@@ -459,6 +459,8 @@ pub(in super::super) fn post_commit_sync_message(
     }))
 }
 
+// Transport acknowledgement only. The production entry point also reads the
+// post-commit inventory below; a null response is not evidence of membership.
 async fn sync_after_stage_commit_on(
     socket: &mut Socket,
     op: PostCommitSync,
@@ -491,6 +493,36 @@ async fn sync_after_stage_commit_on(
     .await
     .map_err(|_| Failure::Timeout)
     .and_then(|inner| inner)
+}
+
+// One deadline covers the single lifecycle request and its readback. Never
+// replay a lifecycle request on mismatch, timeout, or connection loss.
+async fn verified_stage_commit_on(
+    socket: &mut Socket, op: PostCommitSync, plugin_name: &str, dir_name: &str, limit: Duration,
+) -> Result<(), Failure> {
+    timeout(limit, async {
+        sync_after_stage_commit_on(socket, op, plugin_name, dir_name, limit).await?;
+        // Reload has its own event + version verification in verified_staged_reload_on.
+        if op == PostCommitSync::Reload {
+            return Ok(());
+        }
+        let mut wire = Wire {
+            socket,
+            expected: None,
+            observed: false,
+            ignore_unsolicited_lifecycle_events: true,
+        };
+        let state = wire.snapshot().await?;
+        verify_stage_membership(&state, plugin_name, op == PostCommitSync::Import)
+    }).await.map_err(|_| Failure::Timeout)?
+}
+
+fn verify_stage_membership(state: &Snapshot, plugin_name: &str, expected_present: bool) -> Result<(), Failure> {
+    let present = state.plugins().iter().any(|plugin| plugin.name == plugin_name);
+    if !is_supported_loader_version(state.loader_version()) || present != expected_present {
+        return Err(Failure::Unavailable);
+    }
+    Ok(())
 }
 
 // Only clear crash isolation for a staged replacement after the matching import
@@ -547,7 +579,7 @@ pub(in super::super) async fn sync_after_stage_commit(
     let dir_name = dir_name.to_owned();
     protected(async move {
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
-        let result = sync_after_stage_commit_on(&mut ws, op, &plugin_name, &dir_name, WRITE_TIMEOUT).await;
+        let result = verified_stage_commit_on(&mut ws, op, &plugin_name, &dir_name, WRITE_TIMEOUT).await;
         close(&mut ws).await;
         result
     })
@@ -860,6 +892,91 @@ impl Wire<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stage_inventory_receipt_tests {
+    use super::*;
+
+    fn inventory(version: &str, names: &[&str]) -> Snapshot {
+        Snapshot {
+            version: version.to_owned(),
+            plugins: names.iter().map(|name| Entry {
+                name: (*name).to_owned(), version: None, hidden: false, disabled: true,
+            }).collect(),
+            settings: Settings { order: vec![], hidden: vec![], disabled: vec![], alphabetical: false },
+        }
+    }
+
+    #[test]
+    fn import_needs_exact_name_in_loader_inventory() {
+        assert_eq!(verify_stage_membership(&inventory("v3.3.1", &["Fixture"]), "Fixture", true), Ok(()));
+        for names in [&[][..], &["fixture"][..], &["Other"][..]] {
+            assert_eq!(verify_stage_membership(&inventory("v3.3.1", names), "Fixture", true), Err(Failure::Unavailable));
+        }
+    }
+
+    #[test]
+    fn uninstall_needs_target_absent_not_empty_inventory() {
+        for names in [&[][..], &["Other"][..], &["fixture"][..]] {
+            assert_eq!(verify_stage_membership(&inventory("v3.3.1", names), "Fixture", false), Ok(()));
+        }
+        assert_eq!(verify_stage_membership(&inventory("v3.3.1", &["Fixture"]), "Fixture", false), Err(Failure::Unavailable));
+    }
+
+    // Ephemeral loopback peer, never the installed Loader. Each transcript
+    // allows one lifecycle request, then only the six bounded inventory reads.
+    #[tokio::test]
+    async fn null_ack_is_followed_by_inventory_on_the_same_socket() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const LIMIT_TEST: Duration = Duration::from_secs(4);
+
+        for (op, name_in_loader, expected) in [
+            (PostCommitSync::Import, "Fixture", Ok(())),
+            (PostCommitSync::Import, "fixture", Err(Failure::Unavailable)),
+            (PostCommitSync::Uninstall, "Other", Ok(())),
+            (PostCommitSync::Uninstall, "Fixture", Err(Failure::Unavailable)),
+        ] {
+            timeout(LIMIT_TEST, async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+                let mut client = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+                let mut peer = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+                let (route, args) = if op == PostCommitSync::Import {
+                    ("loader/import_plugins", json!([]))
+                } else {
+                    ("utilities/uninstall_plugin", json!(["Fixture"]))
+                };
+                let serve = async {
+                    for (route, args, value) in [
+                        (route, args, Value::Null),
+                        ("updater/get_version_info", json!([]), json!({"current":"v3.3.1"})),
+                        ("loader/get_plugins", json!([]), json!([{"name":name_in_loader,"version":"1","load_type":1,"disabled":false}])),
+                        ("utilities/settings/get", json!(["pluginOrder", []]), json!([])),
+                        ("utilities/settings/get", json!(["hiddenPlugins", []]), json!([])),
+                        ("utilities/settings/get", json!(["disabled_plugins", []]), json!([])),
+                        ("utilities/settings/get", json!(["sortPlugins", false]), json!(false)),
+                    ] {
+                        let frame = peer.next().await.unwrap().unwrap();
+                        let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                        let id = request["id"].as_u64().unwrap();
+                        assert_eq!(request, json!({"type":0,"id":id,"route":route,"args":args}));
+                        peer.send(Message::Text(json!({"type":1,"id":id,"result":value}).to_string().into())).await.unwrap();
+                        let ack = peer.next().await.unwrap().unwrap();
+                        assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"type":3,"id":id}));
+                    }
+                };
+                let (result, ()) = tokio::join!(verified_stage_commit_on(&mut client, op, "Fixture", "fixture", LIMIT_TEST), serve);
+                assert_eq!(result, expected);
+            }).await.expect("offline Loader transcript stalled");
+        }
+    }
+
+    #[test]
+    fn unsupported_loader_is_not_evidence_of_removal() {
+        assert_eq!(verify_stage_membership(&inventory("v2.9.0", &[]), "Fixture", false), Err(Failure::Unavailable));
+    }
+}
 
 #[cfg(test)]
 mod version_compat_tests {

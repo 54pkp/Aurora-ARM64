@@ -28,19 +28,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use ui::{icons, widgets as w};
 
-fn is_zh() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
-fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
-    if is_zh() { zh_cn } else { en }
-}
+// Adjacent R5 editors still pass their old fallback argument; the shared
+// adapter ignores it and resolves the English key in the current catalog.
+use crate::bigpicture::steam_skin_controller::legacy_catalog_label as zh;
 
 #[path = "controller_gap9.rs"]
 mod gap9;
 
-fn locale_code() -> &'static str {
-    if is_zh() { "zh-CN" } else { "en" }
+pub(super) fn locale_code() -> &'static str {
+    i18n::language().code()
 }
 
 const CONTROLLER_CONFIG_FILENAME: &str = "game_controller_config.json";
@@ -92,9 +88,9 @@ impl GyroBehaviorMode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => zh("Off", "关闭"),
-            Self::AsRightStick => zh("As Right Stick", "映射为右摇杆"),
-            Self::AsMouse => zh("As Mouse", "映射为鼠标"),
+            Self::Off => t!("Off"),
+            Self::AsRightStick => t!("As Right Stick"),
+            Self::AsMouse => t!("As Mouse"),
         }
     }
 }
@@ -121,10 +117,10 @@ impl TriggerCurvePreset {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Linear => zh("Linear", "线性"),
-            Self::Relaxed => zh("Relaxed", "柔和"),
-            Self::Aggressive => zh("Aggressive", "灵敏"),
-            Self::HairTrigger => zh("Hair Trigger", "微动扳机"),
+            Self::Linear => t!("Linear"),
+            Self::Relaxed => t!("Relaxed"),
+            Self::Aggressive => t!("Aggressive"),
+            Self::HairTrigger => t!("Hair Trigger"),
         }
     }
 }
@@ -233,11 +229,9 @@ impl VirtualMenuConfig {
 
     fn summary(&self) -> String {
         if !self.enabled {
-            zh("Off (4-8 slots)", "关闭（支持 4-8 槽位）").to_owned()
-        } else if is_zh() {
-            format!("已启用 · {} 个槽位", self.slots.len().clamp(Self::MIN_SLOTS, Self::MAX_SLOTS))
+            t!("Off (4-8 slots)").to_owned()
         } else {
-            format!("On · {} slots", self.slots.len().clamp(Self::MIN_SLOTS, Self::MAX_SLOTS))
+            t!("On · {count} slots", count = self.slots.len().clamp(Self::MIN_SLOTS, Self::MAX_SLOTS))
         }
     }
 }
@@ -287,7 +281,7 @@ impl GameControllerConfig {
     }
 
     fn action_set_name(&self) -> &'static str {
-        ACTION_SET_NAMES[self.active_action_set % ACTION_SET_NAMES.len()]
+        preset_action_label(ACTION_SET_NAMES[self.active_action_set % ACTION_SET_NAMES.len()])
     }
 }
 
@@ -403,6 +397,39 @@ fn update_controller_config(app_id: AppId, update: impl FnOnce(&mut GameControll
             Ok(()) => *guard = next,
             Err(err) => tracing::warn!(kind = ?err.kind(), "controller settings were not saved"),
         }
+    }
+}
+
+// Each operation always advances for a valid game. The settings API returns
+// the PREVIOUS value on persistence failure (None can be a valid next target).
+fn cycle_target_saved(app_id: AppId) -> bool {
+    let before = game_input::per_game_virtual_target_override(app_id);
+    game_input::cycle_virtual_target_with_global(app_id, 1) != before
+}
+
+fn toggle_face_saved(app_id: AppId) -> bool {
+    let before = game_input::virtual_face_layout(app_id);
+    toggle_face_layout(app_id) != before
+}
+
+// Keep serialized gamepad mappings, external/user labels and glyphs intact.
+fn preset_action_label(raw: &str) -> &str {
+    match raw {
+        "Default" => t!("Default"),
+        "Combat" => t!("Combat"),
+        "Menu" => t!("Menu"),
+        "Unbound" => t!("Unbound"),
+        "Screenshot" => t!("Screenshot"),
+        "Quick Access" => t!("Quick Access"),
+        "Quick Save" => t!("Quick Save"),
+        "Quick Load" => t!("Quick Load"),
+        "Inventory" => t!("Inventory"),
+        "Map" => t!("Map"),
+        "Weapon 1" => t!("Weapon 1"),
+        "Weapon 2" => t!("Weapon 2"),
+        "Heal" => t!("Heal"),
+        "Interact" => t!("Interact"),
+        _ => raw,
     }
 }
 
@@ -525,7 +552,7 @@ fn build_steam_controller_spec(
         "ABXY",
         t!("Face button labels"),
         face_layout_label(face_layout),
-        Some(zh("Toggle", "切换").to_owned()),
+        Some(t!("Toggle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Buttons, SteamRowAction::ToggleFaceLayout));
 
@@ -534,7 +561,7 @@ fn build_steam_controller_spec(
         "PAD",
         t!("Virtual controller target"),
         target_row_value,
-        Some(zh("Cycle", "切换").to_owned()),
+        Some(t!("Cycle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Buttons, SteamRowAction::CycleVirtualTarget));
 
@@ -542,8 +569,8 @@ fn build_steam_controller_spec(
     rows.push(BindingRowSpec::new(
         ControllerBindingSection::Dpad,
         "DPAD",
-        zh("Directional Pad", "方向键"),
-        zh("8-Way Standard", "八向标准"),
+        t!("Directional Pad"),
+        t!("8-Way Standard"),
         None,
     ));
     actions.push((ControllerBindingSection::Dpad, SteamRowAction::CycleActionSet));
@@ -552,9 +579,9 @@ fn build_steam_controller_spec(
     rows.push(BindingRowSpec::new(
         ControllerBindingSection::Triggers,
         "LT/RT",
-        zh("Trigger response curve", "扳机响应曲线"),
+        t!("Trigger response curve"),
         cfg.trigger_curve.label(),
-        Some(zh("Cycle", "切换").to_owned()),
+        Some(t!("Cycle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Triggers, SteamRowAction::CycleTriggerCurve));
 
@@ -562,18 +589,18 @@ fn build_steam_controller_spec(
     rows.push(BindingRowSpec::new(
         ControllerBindingSection::Joysticks,
         "LS/RS",
-        zh("Stick deadzone", "摇杆死区"),
+        t!("Stick deadzone"),
         format!("{}%", cfg.stick_deadzone_pct),
-        Some(zh("Cycle", "切换").to_owned()),
+        Some(t!("Cycle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Joysticks, SteamRowAction::CycleStickDeadzone));
 
     // Back Paddles (L4 / R4 / L5 / R5)
     for (idx, (glyph, label, mapped)) in [
-        ("L4", zh("Left Rear Upper", "左背上键"), cfg.back_paddles.l4.as_str()),
-        ("R4", zh("Right Rear Upper", "右背上键"), cfg.back_paddles.r4.as_str()),
-        ("L5", zh("Left Rear Lower", "左背下键"), cfg.back_paddles.l5.as_str()),
-        ("R5", zh("Right Rear Lower", "右背下键"), cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
+        ("L4", t!("Left Rear Upper"), cfg.back_paddles.l4.as_str()),
+        ("R4", t!("Right Rear Upper"), cfg.back_paddles.r4.as_str()),
+        ("L5", t!("Left Rear Lower"), cfg.back_paddles.l5.as_str()),
+        ("R5", t!("Right Rear Lower"), cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
     ]
     .into_iter()
     .enumerate()
@@ -582,8 +609,8 @@ fn build_steam_controller_spec(
             ControllerBindingSection::BackPaddles,
             glyph,
             label,
-            mapped,
-            Some(if idx == 3 { zh("Edit commands", "编辑指令") } else { zh("Cycle", "切换") }.to_owned()),
+            preset_action_label(mapped),
+            Some(if idx == 3 { t!("Edit commands") } else { t!("Cycle") }.to_owned()),
         );
         row.is_modified = mapped != "Unbound";
         rows.push(row);
@@ -597,9 +624,9 @@ fn build_steam_controller_spec(
     let mut gyro_row = BindingRowSpec::new(
         ControllerBindingSection::Gyro,
         "GYRO",
-        zh("Gyro behavior", "陀螺仪行为"),
+        t!("Gyro behavior"),
         cfg.gyro_behavior.label(),
-        Some(zh("Cycle", "切换").to_owned()),
+        Some(t!("Cycle").to_owned()),
     );
     gyro_row.is_modified = cfg.gyro_behavior != GyroBehaviorMode::Off;
     rows.push(gyro_row);
@@ -609,7 +636,7 @@ fn build_steam_controller_spec(
     rows.push(BindingRowSpec::new(
         ControllerBindingSection::ActionSets,
         "SET",
-        zh("Active Action Set", "当前操作集"),
+        t!("Active Action Set"),
         cfg.action_set_name(),
         Some("LB / RB".to_owned()),
     ));
@@ -620,7 +647,7 @@ fn build_steam_controller_spec(
         "RAD",
         t!("Radial menu"),
         cfg.radial_menu.summary(),
-        Some(zh("4-8 slots", "4-8 槽位").to_owned()),
+        Some(t!("4-8 slots").to_owned()),
     );
     radial_row.is_modified = cfg.radial_menu.enabled;
     rows.push(radial_row);
@@ -635,8 +662,8 @@ fn build_steam_controller_spec(
                 ControllerBindingSection::ActionSets,
                 format!("R{}", idx + 1),
                 format!("{} #{}", t!("Radial menu"), idx + 1),
-                slot.as_str(),
-                Some(zh("Cycle", "切换").to_owned()),
+                preset_action_label(slot),
+                Some(t!("Cycle").to_owned()),
             ));
             actions.push((
                 ControllerBindingSection::ActionSets,
@@ -650,7 +677,7 @@ fn build_steam_controller_spec(
         "TCH",
         t!("Touch menu"),
         cfg.touch_menu.summary(),
-        Some(zh("4-8 slots", "4-8 槽位").to_owned()),
+        Some(t!("4-8 slots").to_owned()),
     );
     touch_row.is_modified = cfg.touch_menu.enabled;
     rows.push(touch_row);
@@ -665,8 +692,8 @@ fn build_steam_controller_spec(
                 ControllerBindingSection::ActionSets,
                 format!("T{}", idx + 1),
                 format!("{} #{}", t!("Touch menu"), idx + 1),
-                slot.as_str(),
-                Some(zh("Cycle", "切换").to_owned()),
+                preset_action_label(slot),
+                Some(t!("Cycle").to_owned()),
             ));
             actions.push((
                 ControllerBindingSection::ActionSets,
@@ -681,7 +708,7 @@ fn build_steam_controller_spec(
         target_device_label: active_target.label().to_owned(),
         steam_input_enabled,
         gyro_supported: active_target.is_motion_capable(),
-        action_set_names: ACTION_SET_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+        action_set_names: ACTION_SET_NAMES.iter().map(|s| preset_action_label(s).to_owned()).collect(),
         active_action_set: cfg.active_action_set % ACTION_SET_NAMES.len(),
         binding_rows: rows,
     };
@@ -720,6 +747,33 @@ fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine
     engine
 }
 
+fn template_mode_label(mode: templates::BindingMode) -> &'static str {
+    use templates::BindingMode;
+    match mode {
+        BindingMode::JoystickMove => t!("Movement"),
+        BindingMode::JoystickCamera => t!("Camera"),
+        BindingMode::AsMouse => t!("Mouse"),
+        BindingMode::DirectionalPad => t!("D-Pad"),
+        BindingMode::WasdKeys => "WASD",
+        BindingMode::ArrowKeys => t!("Arrow keys"),
+        BindingMode::StandardFaceButtons => "Xbox (ABXY)",
+        BindingMode::NintendoSwappedFaceButtons => "Nintendo (BAYX)",
+        BindingMode::KeyboardActions => t!("Keyboard"),
+        BindingMode::BrowserShortcuts => t!("Browser shortcuts"),
+        BindingMode::BrowserNavigation => t!("Browser navigation"),
+        BindingMode::MouseClicks => t!("Mouse buttons"),
+        BindingMode::ScrollWheel => t!("Scroll wheel"),
+        BindingMode::AnalogTriggers => t!("Triggers"),
+        BindingMode::ShoulderButtons => t!("Bumpers"),
+        BindingMode::GripModifiers => t!("Grip modifiers"),
+        BindingMode::GyroAsMouse => t!("Gyro as mouse"),
+        BindingMode::GyroAsJoystick => t!("Gyro as joystick"),
+        BindingMode::SystemMenu => t!("System menu"),
+        BindingMode::GameNativeDefault => t!("Game actions"),
+        BindingMode::Disabled => t!("Disabled"),
+    }
+}
+
 fn action_layers_summary(layout: &GameControllerLayout) -> String {
     let engine = build_action_layer_engine(layout);
     let binding_count = engine
@@ -728,21 +782,12 @@ fn action_layers_summary(layout: &GameControllerLayout) -> String {
         .unwrap_or(0);
     let layers = engine.layer_stack().as_slice();
     let layer_list = if layers.is_empty() {
-        zh("None", "无").to_owned()
+        t!("None").to_owned()
     } else {
         layers.join(" → ")
     };
-    if is_zh() {
-        format!(
-            "动作集 Default · {binding_count} 项绑定 · 活动动作层: {layer_list} · 覆盖: {}",
-            layout.binding_overrides.len()
-        )
-    } else {
-        format!(
-            "Action Set Default · {binding_count} bindings · Active Layers: {layer_list} · Overrides: {}",
-            layout.binding_overrides.len()
-        )
-    }
+    t!("Action Set Default · {binding_count} bindings · Active Layers: {layer_list} · Overrides: {overrides}",
+        binding_count = binding_count, layer_list = layer_list, overrides = layout.binding_overrides.len())
 }
 
 fn template_snapshot_badge(
@@ -796,18 +841,9 @@ enum TemplateSnapshotFailure {
 impl TemplateSnapshotFailure {
     fn message(self) -> &'static str {
         match self {
-            Self::Read => zh(
-                "Could not read layout snapshots or their format is unsupported. The file was not overwritten.",
-                "布局快照无法读取，或文件格式不受支持。原文件未被覆盖。",
-            ),
-            Self::Invalid => zh(
-                "This layout snapshot could not be applied. Nothing was saved.",
-                "无法应用此布局快照，未保存任何更改。",
-            ),
-            Self::Write => zh(
-                "Could not save layout snapshots. You can retry.",
-                "无法保存布局快照，可以重试。",
-            ),
+            Self::Read => t!("Could not read layout snapshots or their format is unsupported. The file was not overwritten."),
+            Self::Invalid => t!("This layout snapshot could not be applied. Nothing was saved."),
+            Self::Write => t!("Could not save layout snapshots. You can retry."),
         }
     }
 }
@@ -912,7 +948,7 @@ fn gap4_r5_legend(ui: &Ui, board: Rect, unit: f32) {
     }
     p.line_segment([left-vec2(26.0*unit,0.0),left+vec2(26.0*unit,0.0)],Stroke::new(8.0*unit,outline));
     p.line_segment([left-vec2(0.0,26.0*unit),left+vec2(0.0,26.0*unit)],Stroke::new(8.0*unit,outline));
-    let label = zh("LT / RT: not bindable", "LT / RT：不支持绑定");
+    let label = t!("LT / RT: not bindable");
     paint::line(&p,pos2(center.x,body.bottom()+32.0*unit),Align2::CENTER_CENTER,label,
         w::font(21.0*unit),ink,body.width());
 }
@@ -958,12 +994,12 @@ mod w195_gap4_r5 {
 
 fn r5_press_label(v: R5Press) -> &'static str {
     match v {
-        R5Press::Regular => zh("Regular press", "普通按压"),
-        R5Press::Double => zh("Double press (300 ms)", "双击（300 毫秒）"),
-        R5Press::Long => zh("Long press (500 ms)", "长按（500 毫秒）"),
-        R5Press::Start => zh("Start press", "开始按压"),
-        R5Press::Release => zh("Release press", "释放按压"),
-        R5Press::ChordLb => zh("Chord: LB + R5", "组合键：LB + R5"),
+        R5Press::Regular => t!("Regular press"),
+        R5Press::Double => t!("Double press (300 ms)"),
+        R5Press::Long => t!("Long press (500 ms)"),
+        R5Press::Start => t!("Start press"),
+        R5Press::Release => t!("Release press"),
+        R5Press::ChordLb => t!("Chord: LB + R5"),
     }
 }
 
@@ -981,36 +1017,33 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
     match page {
         R5Page::Menu => vec![
             (
-                zh("Select R5 command", "为 R5 选择指令"),
-                p.main.label().into(),
+                t!("Select R5 command"),
+                preset_action_label(p.main.label()).into(),
                 R5Edit::Open(R5Page::Main),
             ),
             (
-                zh("Press type", "按压方式"),
+                t!("Press type"),
                 r5_press_label(p.press).into(),
                 R5Edit::Open(R5Page::Trigger),
             ),
             (
-                zh("Add/edit subcommand", "添加或编辑子指令"),
-                p.sub.label().into(),
+                t!("Add/edit subcommand"),
+                preset_action_label(p.sub.label()).into(),
                 R5Edit::Open(R5Page::Sub),
             ),
             (
-                zh("Edit multi-binding timing", "编辑多重绑定时机"),
+                t!("Edit multi-binding timing"),
                 format!(
                     "{}: {} ms · {}: {} ms",
-                    p.main.label(),
+                    preset_action_label(p.main.label()),
                     p.main_delay_ms,
-                    p.sub.label(),
+                    preset_action_label(p.sub.label()),
                     p.delay_ms
                 ),
                 R5Edit::Open(R5Page::Timing),
             ),
             (
-                zh(
-                    "Restore previous simple R5 mapping",
-                    "恢复原来的简单 R5 映射",
-                ),
+                t!("Restore previous simple R5 mapping"),
                 empty(),
                 R5Edit::Restore,
             ),
@@ -1022,12 +1055,12 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
                 let selected = if main { p.main == b } else { p.sub == b };
                 (
                     if b == R5Button::Unbound {
-                        zh("Unbound", "不绑定")
+                        t!("Unbound")
                     } else {
                         b.label()
                     },
                     if selected {
-                        zh("Selected", "已选择").into()
+                        t!("Selected").into()
                     } else {
                         empty()
                     },
@@ -1045,7 +1078,7 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
             (
                 r5_press_label(v),
                 if p.press == v {
-                    zh("Selected", "已选择").into()
+                    t!("Selected").into()
                 } else {
                     empty()
                 },
@@ -1055,42 +1088,42 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
         .collect(),
         R5Page::Timing => vec![
             (
-                zh("Primary start: earlier", "主指令开始：提前"),
+                t!("Primary start: earlier"),
                 format!("{} ms (−50)", p.main_delay_ms),
                 R5Edit::MainDelay(-50),
             ),
             (
-                zh("Primary start: later", "主指令开始：延后"),
+                t!("Primary start: later"),
                 format!("{} ms (+50)", p.main_delay_ms),
                 R5Edit::MainDelay(50),
             ),
             (
-                zh("Primary duration: shorter", "主指令持续：缩短"),
+                t!("Primary duration: shorter"),
                 format!("{} ms (−50)", p.main_duration_ms),
                 R5Edit::MainDuration(-50),
             ),
             (
-                zh("Primary duration: longer", "主指令持续：延长"),
+                t!("Primary duration: longer"),
                 format!("{} ms (+50)", p.main_duration_ms),
                 R5Edit::MainDuration(50),
             ),
             (
-                zh("Subcommand start: earlier", "子指令开始：提前"),
+                t!("Subcommand start: earlier"),
                 format!("{} ms (−50)", p.delay_ms),
                 R5Edit::Delay(-50),
             ),
             (
-                zh("Subcommand start: later", "子指令开始：延后"),
+                t!("Subcommand start: later"),
                 format!("{} ms (+50)", p.delay_ms),
                 R5Edit::Delay(50),
             ),
             (
-                zh("Subcommand duration: shorter", "子指令持续：缩短"),
+                t!("Subcommand duration: shorter"),
                 format!("{} ms (−50)", p.duration_ms),
                 R5Edit::Duration(-50),
             ),
             (
-                zh("Subcommand duration: longer", "子指令持续：延长"),
+                t!("Subcommand duration: longer"),
                 format!("{} ms (+50)", p.duration_ms),
                 R5Edit::Duration(50),
             ),
@@ -1169,12 +1202,12 @@ fn r5_timeline_ui(ui: &Ui, area: Rect, s: f32, p: R5Program) {
     paint.text(pos2(left, area.top()), egui::Align2::LEFT_TOP, "0 ms", font.clone(), frame);
     paint.text(pos2(right, area.top()), egui::Align2::RIGHT_TOP, format!("{end} ms"), font.clone(), frame);
     for (index, name, button, start, duration) in [
-        (0, zh("Primary", "主指令"), p.main, p.main_delay_ms, p.main_duration_ms),
-        (1, zh("Sub", "子指令"), p.sub, p.delay_ms, p.duration_ms),
+        (0, t!("Primary"), p.main, p.main_delay_ms, p.main_duration_ms),
+        (1, t!("Sub"), p.sub, p.delay_ms, p.duration_ms),
     ] {
         let y = area.top() + (36.0 + index as f32 * 28.0) * s;
         paint.text(pos2(area.left(), y), egui::Align2::LEFT_CENTER,
-            format!("{name}: {}", button.label()), font.clone(), fg);
+            format!("{name}: {}", preset_action_label(button.label())), font.clone(), fg);
         paint.line_segment([pos2(left, y), pos2(right, y)], egui::Stroke::new(s, frame));
         if button == R5Button::Unbound { continue; }
         if duration > 0 {
@@ -1259,6 +1292,7 @@ enum View {
 enum Notice {
     Saved,
     Kept,
+    ControllerSaveFailed,
     TemplateApplied,
     TemplateReverted,
     TemplateSnapshotFailed(TemplateSnapshotFailure),
@@ -1336,6 +1370,14 @@ pub(in crate::bigpicture) struct Picker {
 }
 
 impl Picker {
+    fn record_controller_save(&mut self, saved: bool) {
+        if !saved {
+            self.notice = Some(Notice::ControllerSaveFailed);
+        } else if matches!(self.notice, Some(Notice::ControllerSaveFailed)) {
+            self.notice = None;
+        }
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.view != View::Closed
     }
@@ -2006,7 +2048,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if let Some(unit)=controller_sheet_unit(bp,ui,screen,s)
             && let Some(source)=picker.gap4_touch_source.as_ref() {
             let mut names:Vec<String>=match page {
-                Gap4Touch::Mode=>[zh("None","无"),zh("As mouse","作鼠标用"),zh("Use template mode","使用模板行为")]
+                Gap4Touch::Mode=>[t!("None"),t!("As mouse"),t!("Use template mode")]
                     .into_iter().map(str::to_owned).collect(),
                 Gap4Touch::Sensitivity=>GAP4_TOUCH_PERCENT.iter().map(|p|format!("{p}%")).collect(),
             };
@@ -2016,8 +2058,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 gap4_touch_selected(source,page),unit,s);
             if picker.gap4_touch_failed {
                 paint::line(ui.painter(),screen.left_top()+vec2(14.0*unit,6.0*unit),egui::Align2::LEFT_TOP,
-                    zh("Settings changed or could not be saved. Go back and reopen.",
-                       "设置已更改或无法保存，请返回后重开。"),w::font(22.0*unit),egui::Color32::WHITE,
+                    t!("Settings changed or could not be saved. Go back and reopen."),w::font(22.0*unit),egui::Color32::WHITE,
                     (screen.width()-28.0*unit).max(1.0));
             }
             match response {
@@ -2067,9 +2108,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if let Some(unit) = controller_sheet_unit(bp, ui, screen, s) {
             if picker.view == View::GyroIntro {
                 let card = Rect::from_center_size(screen.center(), vec2(780.0 * unit, 290.0 * unit));
-                let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(zh("Gyro behavior", "陀螺仪行为")), s);
+                let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(t!("Gyro behavior")), s);
                 let inside = chrome.content_rect.shrink(16.0*s);
-                let description = zh("Choose how this game uses motion input.", "选择这个游戏使用陀螺仪输入的方式。");
+                let description = t!("Choose how this game uses motion input.");
                 ui.painter().text(inside.left_top(),egui::Align2::LEFT_TOP,icons::CONTROLLER,
                     w::font(28.0*s),egui::Color32::from_rgb(184,188,191));
                 paint::line(ui.painter(), inside.left_top()+vec2(40.0*s,0.0), egui::Align2::LEFT_TOP, description,
@@ -2077,7 +2118,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let button = Rect::from_min_max(pos2(inside.left(), inside.bottom()-46.0*s), inside.max);
                 bp.focus.current = Some(key(0));
                 let ok = primitives::sp_button(ui,&mut bp.focus,key(0),button,screen,None,
-                    zh("OK","确定"),SpButtonKind::Neutral,None,s);
+                    t!("OK"),SpButtonKind::Neutral,None,s);
                 if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) { picker.back(); }
                 else if ready && ok.activated { picker.switch(View::GyroChoices); }
             } else {
@@ -2098,7 +2139,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 (None,None) => apply(),
                                 _ => false,
                             };
-                            if !ok { f.actions.push(extensions::Action::Toast(zh("Gyro setting was not saved.","陀螺仪设置未保存。").into())); }
+                            if !ok { f.actions.push(extensions::Action::Toast(t!("Gyro setting was not saved.").into())); }
                         }
                         picker.back();
                     }
@@ -2212,30 +2253,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::R5(page) => {
                 let program = r5_effective(&controller_config(id));
                 let title = match page {
-                    R5Page::Menu => zh("R5 commands", "R5 指令"),
-                    R5Page::Main => zh("Select R5 command", "为 R5 选择指令"),
-                    R5Page::Trigger => zh("Press type", "按压方式"),
-                    R5Page::Sub => zh("Select a gamepad subcommand", "选择手柄子指令"),
-                    R5Page::Timing => zh("Multi-binding timing", "多重绑定时机"),
+                    R5Page::Menu => t!("R5 commands"),
+                    R5Page::Main => t!("Select R5 command"),
+                    R5Page::Trigger => t!("Press type"),
+                    R5Page::Sub => t!("Select a gamepad subcommand"),
+                    R5Page::Timing => t!("Multi-binding timing"),
                 };
                 heading(ui, f, &mut y, title);
-                note(ui, f, &mut y, zh("Per-game virtual gamepad mapping; no keyboard output.",
-                    "本游戏的虚拟手柄映射，不发送键盘按键。"));
+                note(ui, f, &mut y, t!("Per-game virtual gamepad mapping; no keyboard output."));
                 if page == R5Page::Timing {
-                    note(ui, f, &mut y, zh("Times are relative to activation. Held commands stop on release.",
-                        "时间相对于触发点；持续按压类指令松开即停止。"));
+                    note(ui, f, &mut y, t!("Times are relative to activation. Held commands stop on release."));
                     let preview = Rect::from_min_size(pos2(left, y), vec2(width, 82.0 * s));
                     r5_timeline_ui(ui, preview, s, program);
                     y = preview.bottom();
-                    note(ui, f, &mut y, zh("Primary duration 0 = original hold or pulse.", "主指令持续 0 毫秒表示沿用按压或单次触发。"));
+                    note(ui, f, &mut y, t!("Primary duration 0 = original hold or pulse."));
                 }
                 if picker.r5_save_failed {
-                    note(ui, f, &mut y, zh("Could not save; the previous binding is unchanged.", "保存失败，原有绑定未改变。"));
+                    note(ui, f, &mut y, t!("Could not save; the previous binding is unchanged."));
                 }
                 if matches!(page,R5Page::Main | R5Page::Sub)
                     && controller_sheet_unit(bp,ui,f.view,s).is_some() {
                     let preview = compact_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
-                        zh("Keyboard preview","键盘预览"),zh("Not an output binding","不绑定或发送按键"));
+                        t!("Keyboard preview"),t!("Not an output binding"));
                     y += step;
                     if ready && preview.activated {
                         picker.switch(View::R5(page));
@@ -2296,14 +2335,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, match notice {
                         Notice::Saved => t!("Local layout preference updated."),
                         Notice::Kept => t!("Current layout kept."),
-                        Notice::TemplateApplied => zh(
-                            "Layout snapshot saved. The game's current controller bindings were not changed.",
-                            "布局快照已保存。游戏当前的手柄映射没有改变。",
-                        ),
-                        Notice::TemplateReverted => zh(
-                            "Reverted to previous controller template snapshot.",
-                            "已还原为上一个控制器模板快照。",
-                        ),
+                        Notice::ControllerSaveFailed => t!("Could not save controller settings."),
+                        Notice::TemplateApplied => t!("Layout snapshot saved. The game's current controller bindings were not changed."),
+                        Notice::TemplateReverted => t!("Reverted to previous controller template snapshot."),
                         Notice::TemplateSnapshotFailed(error) => error.message(),
                     });
                 }
@@ -2320,21 +2354,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if matches!(tpl_status,templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing)
                     && let Some(u)=controller_sheet_unit(bp,ui,f.view,s)
                     && let Some(pad)=gap4_touch_binding(&active_tpl_layout) {
-                    note(ui,f,&mut y,zh("Right trackpad – local layout preference, not device settings.",
-                        "右触控板：仅编辑本地布局偏好，不更改设备设置。"));
+                    note(ui,f,&mut y,t!("Right trackpad – local layout preference, not device settings."));
                     let sensitivity=pad.sensitivity_percent.or(active_tpl_layout.trackpad_sensitivity_percent).unwrap_or(100);
                     let mode=match pad.mode {
-                        templates::BindingMode::Disabled=>zh("None","无").to_owned(),
-                        templates::BindingMode::AsMouse=>zh("As mouse","作鼠标用").to_owned(),
-                        templates::BindingMode::JoystickCamera=>zh("Joystick camera","摇杆镜头").to_owned(),
-                        templates::BindingMode::DirectionalPad=>zh("Directional pad","方向键").to_owned(),
-                        templates::BindingMode::ScrollWheel=>zh("Scroll wheel","滚轮").to_owned(),
-                        templates::BindingMode::GameNativeDefault=>zh("Game default","游戏默认").to_owned(),
-                        _=>zh("Custom layout behavior","自定义布局行为").to_owned(),
+                        templates::BindingMode::Disabled=>t!("None").to_owned(),
+                        templates::BindingMode::AsMouse=>t!("As mouse").to_owned(),
+                        templates::BindingMode::JoystickCamera=>t!("Joystick camera").to_owned(),
+                        templates::BindingMode::DirectionalPad=>t!("Directional pad").to_owned(),
+                        templates::BindingMode::ScrollWheel=>t!("Scroll wheel").to_owned(),
+                        templates::BindingMode::GameNativeDefault=>t!("Game default").to_owned(),
+                        _=>t!("Custom layout behavior").to_owned(),
                     };
                     for (page,tag,title,value) in [
-                        (Gap4Touch::Mode,"gap4-right-pad",zh("Right trackpad behavior","右触控板行为"),mode),
-                        (Gap4Touch::Sensitivity,"gap4-pad-sens",zh("Right trackpad sensitivity","右触控板灵敏度"),format!("{sensitivity}%")),
+                        (Gap4Touch::Mode,"gap4-right-pad",t!("Right trackpad behavior"),mode),
+                        (Gap4Touch::Sensitivity,"gap4-pad-sens",t!("Right trackpad sensitivity"),format!("{sensitivity}%")),
                     ] {
                         let id=stage2_key(tag); let row=rect(y);
                         if picker.gap4_touch_return==Some(page) { bp.focus.current=Some(id); picker.gap4_touch_return=None; }
@@ -2395,7 +2428,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     ) == InputModeState::SteamInputActive;
                     let (spec, row_actions) = build_steam_controller_spec(
                         game_title,
-                        active_tpl_layout.template_id.name(locale_code()).to_owned(),
+                        i18n::tr(active_tpl_layout.template_id.name_en()).to_owned(),
                         active_target,
                         target_row_value,
                         active_face,
@@ -2610,7 +2643,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 let r=Rect::from_min_max(pos2(band.left()+g,cell.top()),cell.max);
                                 let h=bp.focus.item(ui,gear_id,r,clip,Place::Page);
                                 paint_control(r,h.focused,icons::GEAR);
-                                if let Some(res)=h.response { res.on_hover_text(zh("Edit R5 commands","编辑 R5 指令")); }
+                                if let Some(res)=h.response { res.on_hover_text(t!("Edit R5 commands")); }
                                 (h.focused,h.activated)
                             }).unwrap_or((false,false));
                             if hit.focused || gear_hit.0 { bp.focus.hide_ring(); focused_row_action=Some(action); }
@@ -2647,10 +2680,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if ready && hit.activated {
                             match action {
                                 SteamRowAction::CycleVirtualTarget => {
-                                    let _ = game_input::cycle_virtual_target_with_global(id, 1);
+                                    picker.record_controller_save(cycle_target_saved(id));
                                 }
                                 SteamRowAction::ToggleFaceLayout => {
-                                    let _ = toggle_face_layout(id);
+                                    picker.record_controller_save(toggle_face_saved(id));
                                 }
                                 SteamRowAction::CycleTriggerCurve => {
                                     update_controller_config(id, |c| {
@@ -2753,7 +2786,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     .slots
                                     .iter()
                                     .enumerate()
-                                    .map(|(i, label)| (format!("R{}", i + 1), label.as_str()))
+                                    .map(|(i, label)| (format!("R{}", i + 1), preset_action_label(label)))
                                     .collect();
                                 let slot_refs: Vec<(&str, &str)> = owned
                                     .iter()
@@ -2779,7 +2812,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     .slots
                                     .iter()
                                     .enumerate()
-                                    .map(|(i, label)| (format!("T{}", i + 1), label.as_str()))
+                                    .map(|(i, label)| (format!("T{}", i + 1), preset_action_label(label)))
                                     .collect();
                                 let slot_refs: Vec<(&str, &str)> = owned
                                     .iter()
@@ -2820,7 +2853,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && target_hit.activated {
-                        let _ = game_input::cycle_virtual_target_with_global(id, 1);
+                        picker.record_controller_save(cycle_target_saved(id));
                         ui.ctx().request_repaint();
                     }
 
@@ -2837,7 +2870,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && face_hit.activated {
-                        let _ = toggle_face_layout(id);
+                        picker.record_controller_save(toggle_face_saved(id));
                         ui.ctx().request_repaint();
                     }
 
@@ -2849,7 +2882,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("action-set"),
                         rect(y),
                         icons::SLIDERS,
-                        zh("Active Action Set", "当前操作集"),
+                        t!("Active Action Set"),
                         cfg.action_set_name(),
                     );
                     y += step;
@@ -2865,7 +2898,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("gyro-behavior"),
                         rect(y),
                         icons::SLIDERS,
-                        zh("Gyro behavior", "陀螺仪行为"),
+                        t!("Gyro behavior"),
                         cfg.gyro_behavior.label(),
                     );
                     y += step;
@@ -2882,7 +2915,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("stick-deadzone"),
                         rect(y),
                         icons::SLIDERS,
-                        zh("Stick deadzone", "摇杆死区"),
+                        t!("Stick deadzone"),
                         &deadzone_val,
                     );
                     y += step;
@@ -2898,7 +2931,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("trigger-curve"),
                         rect(y),
                         icons::SLIDERS,
-                        zh("Trigger response curve", "扳机响应曲线"),
+                        t!("Trigger response curve"),
                         cfg.trigger_curve.label(),
                     );
                     y += step;
@@ -2925,7 +2958,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             rect(y),
                             icons::CONTROLLER,
                             label,
-                            val,
+                            preset_action_label(val),
                         );
                         y += step;
                         if ready && p_hit.activated {
@@ -2978,8 +3011,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("builtin-templates"),
                         rect(y),
                         icons::SLIDERS,
-                        zh("Steam Deck templates (7)", "Steam Deck 内置模板（7 套）"),
-                        active_tpl_layout.template_id.name(locale_code()),
+                        t!("Steam Deck templates (7)"),
+                        i18n::tr(active_tpl_layout.template_id.name_en()),
                     );
                     y += step;
                     note(ui, f, &mut y, &action_layers_summary(&active_tpl_layout));
@@ -3118,10 +3151,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     ui,
                     f,
                     &mut y,
-                    zh(
-                        "Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings.",
-                        "Steam Deck 内置控制器模板。快照仅供预览，不会改变游戏当前的手柄映射。",
-                    ),
+                    t!("Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings."),
                 );
                 note(ui, f, &mut y, &action_layers_summary(&layout_for_summary));
                 if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
@@ -3139,7 +3169,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         key(1),
                         rect(y),
                         icons::RESTORE,
-                        zh("Revert previous template snapshot", "还原上一个模板快照"),
+                        t!("Revert previous template snapshot"),
                         "",
                     );
                     y += step;
@@ -3157,7 +3187,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         key(idx + 2),
                         rect(y),
                         icon,
-                        tpl_id.name(locale_code()),
+                        i18n::tr(tpl_id.name_en()),
                         value,
                     );
                     y += step;
@@ -3169,34 +3199,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::TemplatePreview(tpl_id) => {
                 let tpl = tpl_id.template();
                 let preview_layout = GameControllerLayout::for_app(id, tpl_id);
-                note(ui, f, &mut y, tpl.name(locale_code()));
-                note(ui, f, &mut y, tpl.description(locale_code()));
+                note(ui, f, &mut y, i18n::tr(tpl.name_en));
+                note(ui, f, &mut y, i18n::tr(tpl.description_en));
                 note(ui, f, &mut y, &action_layers_summary(&preview_layout));
                 if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
                     note(ui, f, &mut y, error.message());
                 }
-                let flags_text = if is_zh() {
-                    format!(
-                        "陀螺仪: {} · 任天堂 ABXY 互换: {}",
-                        if tpl.gyro_enabled { "开启" } else { "关闭" },
-                        if tpl.nintendo_face_swap { "开启" } else { "关闭" },
-                    )
-                } else {
-                    format!(
-                        "Gyro: {} · Nintendo ABXY Swap: {}",
-                        if tpl.gyro_enabled { "On" } else { "Off" },
-                        if tpl.nintendo_face_swap { "On" } else { "Off" },
-                    )
-                };
+                let flags_text = t!("Gyro: {gyro} · Nintendo ABXY Swap: {swap}",
+                    gyro = if tpl.gyro_enabled { t!("On") } else { t!("Off") },
+                    swap = if tpl.nintendo_face_swap { t!("On") } else { t!("Off") });
                 note(ui, f, &mut y, &flags_text);
                 note(
                     ui,
                     f,
                     &mut y,
-                    zh(
-                        "Saving this snapshot does not change the game's current controller bindings.",
-                        "保存此快照不会改变游戏当前的手柄映射。",
-                    ),
+                    t!("Saving this snapshot does not change the game's current controller bindings."),
                 );
                 let apply_hit = compact_row(
                     bp,
@@ -3205,7 +3222,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     key(1),
                     rect(y),
                     icons::CHECK,
-                    zh("Save layout snapshot", "保存布局快照"),
+                    t!("Save layout snapshot"),
                     "",
                 );
                 y += step;
@@ -3215,9 +3232,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 for binding in &tpl.bindings {
                     let line = format!(
-                        "{}  →  {:?}",
-                        binding.source.label(locale_code()),
-                        binding.mode
+                        "{}  →  {}",
+                        i18n::tr(binding.source.label_en()),
+                        template_mode_label(binding.mode)
                     );
                     note(ui, f, &mut y, &line);
                 }
@@ -3261,6 +3278,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn controller_save_notice_survives_failure_and_clears_only_on_success() {
+        let mut picker = super::Picker::default();
+        picker.record_controller_save(false);
+        assert!(matches!(picker.notice, Some(super::Notice::ControllerSaveFailed)));
+        picker.record_controller_save(true);
+        assert!(picker.notice.is_none());
+        picker.notice = Some(super::Notice::Kept);
+        picker.record_controller_save(true);
+        assert!(matches!(picker.notice, Some(super::Notice::Kept)));
+    }
+
     use super::*;
 
     #[test]

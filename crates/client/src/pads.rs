@@ -731,6 +731,74 @@ fn load_gyro_bias_from_path(path: &std::path::Path) -> gyro::GyroBias {
         .unwrap_or_default()
 }
 
+/// All reads on the default (unbound) polling path avoid locking, disk I/O,
+/// allocations and walking the per-game map after the initial snapshot.
+struct RuntimePaddles {
+    cfg: Mutex<reorder::PaddleConfig>,
+    any_bound: std::sync::atomic::AtomicBool,
+}
+
+impl RuntimePaddles {
+    fn has_bindings(cfg: &reorder::PaddleConfig) -> bool {
+        !cfg.global.is_all_unbound() || cfg.per_game.values().any(|m| !m.is_all_unbound())
+    }
+
+    fn new(cfg: reorder::PaddleConfig) -> Self {
+        Self { any_bound: Self::has_bindings(&cfg).into(), cfg: Mutex::new(cfg) }
+    }
+
+    fn publish(&self, cfg: reorder::PaddleConfig) {
+        let any = Self::has_bindings(&cfg);
+        let mut guard = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = cfg;
+        self.any_bound.store(any, std::sync::atomic::Ordering::Release);
+    }
+
+    fn save_and_publish(&self, path: &std::path::Path, cfg: reorder::PaddleConfig) -> std::io::Result<()> {
+        reorder::save_paddle_config(path, &cfg)?;
+        self.publish(cfg);
+        Ok(())
+    }
+
+    fn effective_mapping(&self, app_id: AppId) -> Option<reorder::PaddleMapping> {
+        if !self.any_bound.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner()).effective_mapping(app_id)
+    }
+}
+
+const PADDLE_CONFIG_FILE: &str = "paddle_config.json";
+
+fn runtime_paddles() -> &'static RuntimePaddles {
+    static STORE: OnceLock<RuntimePaddles> = OnceLock::new();
+    STORE.get_or_init(|| RuntimePaddles::new(reorder::load_paddle_config(
+        &crate::store::config_dir().join(PADDLE_CONFIG_FILE),
+    )))
+}
+
+/// A cheap UI snapshot; opening a detail page need not clone all per-game settings.
+pub fn global_paddle_mapping() -> reorder::PaddleMapping {
+    runtime_paddles().effective_mapping(0).unwrap_or_default()
+}
+
+/// Read the full private profile for editing. Pollers only copy a resolved four-button mapping.
+pub fn paddle_config() -> reorder::PaddleConfig {
+    runtime_paddles().cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Save before publishing. A failure leaves both the previous mapping and file intact.
+pub fn reload_paddle_config(cfg: reorder::PaddleConfig) -> std::io::Result<()> {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    runtime_paddles().save_and_publish(&crate::store::config_dir().join(PADDLE_CONFIG_FILE), cfg)
+}
+
+#[inline]
+fn apply_configured_paddles(
+    mapping: Option<reorder::PaddleMapping>, buttons: u16, paddles: [bool; 4],
+) -> u16 {
+    mapping.map_or(buttons, |m| m.apply_to_buttons(buttons, paddles))
+}
+
 fn gyro_config_lock() -> &'static Mutex<gyro::GyroConfig> {
     static CONFIG: OnceLock<Mutex<gyro::GyroConfig>> = OnceLock::new();
     CONFIG.get_or_init(|| Mutex::new(gyro::load_config(&crate::store::config_dir().join("gyro_config.json"))))
@@ -1011,12 +1079,14 @@ fn build_live_input_runtime(
     ergo: &haptics::ControllerErgonomicsProfile,
     bias: gyro::GyroBias,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    paddle_mapping: Option<reorder::PaddleMapping>,
 ) -> LiveInput {
     let c = cal.clamped();
     let raw_buttons = buttons;
     let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
+    let mapped_buttons = apply_configured_paddles(paddle_mapping, mapped_buttons, paddles);
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
     let game_trig = game_cfg.map(|g| g.trigger_curve);
     let (lx, ly) = apply_stick_ergonomics(raw_lx, raw_ly, c.left_deadzone, ergo.left_stick, game_dz);
@@ -1129,12 +1199,14 @@ fn build_virtual_pad_state(
     cal: &PadCalibration,
     ergo: &haptics::ControllerErgonomicsProfile,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    paddle_mapping: Option<reorder::PaddleMapping>,
     gyro_frame: Option<GyroPadFrame>,
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
     let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
+    let mapped_buttons = apply_configured_paddles(paddle_mapping, mapped_buttons, paddles);
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
     let game_trig = game_cfg.map(|g| g.trigger_curve);
     let raw_lx = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -2305,6 +2377,7 @@ mod platform {
             let gyro_bias = super::gyro_bias();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
+            let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
                 pads.sort_by_key(|o| {
@@ -2346,7 +2419,7 @@ mod platform {
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 launcher_pads.push(build_launcher_sample(
                     o.id,
-                    buttons,
+                    super::apply_configured_paddles(paddle_mapping, buttons, paddles),
                     misc,
                     lx_f,
                     ly_f,
@@ -2366,6 +2439,7 @@ mod platform {
                     &pad_cal,
                     &ergo,
                     game_cfg.as_ref(),
+                    paddle_mapping,
                     super::GyroPadFrame::capture(pad_cal.gyro_enabled,
                         motion.map(|(_, rate)| rate.map(f32::to_degrees)),
                         gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()),
@@ -2492,6 +2566,7 @@ mod platform {
                         &ergo,
                         gyro_bias,
                         game_cfg.as_ref(),
+                        paddle_mapping,
                     );
                     if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
                         Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
@@ -2679,6 +2754,7 @@ mod platform {
                                 &ergo,
                                 gyro_bias,
                                 game_cfg.as_ref(),
+                                None,
                             );
                             list.push(DetectedController {
                                 id: XINPUT_IDS[i].to_owned(),
@@ -3593,6 +3669,7 @@ mod platform {
             let gyro_bias = super::gyro_bias();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
+            let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
                 pads.sort_by_key(|o| super::slot_order_rank(&preferred_slots, o.vendor, o.product,
@@ -3669,7 +3746,7 @@ mod platform {
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 launcher_pads.push(build_launcher_sample(
                     o.launcher_id,
-                    buttons,
+                    super::apply_configured_paddles(paddle_mapping, buttons, paddles),
                     misc,
                     lx_f,
                     ly_f,
@@ -3722,6 +3799,7 @@ mod platform {
                             &pad_cal,
                             &ergo,
                             game_cfg.as_ref(),
+                            paddle_mapping,
                             super::GyroPadFrame::capture(pad_cal.gyro_enabled,
                                 motion.map(|(_, rate)| rate.map(f32::to_degrees)).or_else(|| {
                                     imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
@@ -3792,6 +3870,7 @@ mod platform {
                         &ergo,
                         gyro_bias,
                         game_cfg.as_ref(),
+                        paddle_mapping,
                     );
                     if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
                         Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
@@ -4594,7 +4673,9 @@ mod platform {
             }
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
-            let game_cfg = crate::input_config::active_game_controller_config();
+            let game_id = crate::input_config::active_game_app_id();
+            let game_cfg = crate::input_config::game_controller_config(game_id);
+            let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             for (idx, (pad, node)) in nodes.iter_mut().enumerate() {
                 let backend = match node {
                     OpenNode::Evdev { .. } => "evdev",
@@ -4620,10 +4701,14 @@ mod platform {
                         evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp);
                     }
                 }
+                let mut paddles = [false; 4];
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
+                    if ui_on || paddle_mapping.is_some() {
+                        paddles = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
+                    }
                     launcher_pads.push(build_launcher_sample(
                         pad.launcher_id,
-                        raw.buttons,
+                        super::apply_configured_paddles(paddle_mapping, raw.buttons, paddles),
                         raw.misc,
                         raw.lx,
                         raw.ly,
@@ -4643,7 +4728,7 @@ mod platform {
                             raw.buttons,
                             raw.misc,
                             raw.touchpads[0].click || raw.touchpads[1].click,
-                            pair.paddles(pad.kernel_path.as_deref(), raw.paddles),
+                            paddles,
                             raw.lx,
                             raw.ly,
                             raw.rx,
@@ -4657,6 +4742,7 @@ mod platform {
                             &ergo,
                             gyro_bias,
                             game_cfg.as_ref(),
+                            paddle_mapping,
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
@@ -5426,6 +5512,7 @@ mod tests {
             &ergo,
             bias,
             Some(&game_cfg),
+            None,
         );
         assert_eq!(live.buttons, 0x1000 | 0x2000);
         // Aggressive left stick yields larger deflection than Wide right stick for identical raw 0.55.
@@ -5445,11 +5532,54 @@ mod tests {
             &ergo,
             Some(&game_cfg),
             None,
+            None,
         );
         assert_eq!(vstate.buttons, 0x1000 | 0x4000);
         assert!(vstate.lx > vstate.rx && vstate.rx > 0);
         assert_eq!(vstate.lt, 255);
         assert_eq!(vstate.rt, 0);
+    }
+
+    #[test]
+    fn paddles_resolve_per_game_and_merge_with_physical_and_legacy_bits() {
+        use reorder::{Paddle, PaddleAction as A, PaddleConfig, PaddleMapping};
+        let store = RuntimePaddles::new(PaddleConfig::default());
+        let mut legacy = crate::input_config::GameControllerRuntimeConfig::default();
+        legacy.back_paddles.r4 = "Y".into();
+        legacy.back_paddles.l5 = "Unbound".into();
+        let pressed = [true, false, false, true];
+        let physical = 0x0004;
+        let output = |id| build_virtual_pad_state(
+            physical, pressed, [0; 4], [0; 2], &PadCalibration::default(),
+            &haptics::ControllerErgonomicsProfile::default(), Some(&legacy),
+            store.effective_mapping(id), None,
+        );
+        let original = output(0);
+        assert_eq!(original.buttons, physical | A::Y.xinput_bit());
+        assert_eq!(store.effective_mapping(570), None);
+        let mut cfg = PaddleConfig::default();
+        cfg.global.set(Paddle::Paddle1, A::A);
+        cfg.global.set(Paddle::Paddle4, A::Rb);
+        cfg.set_app_override(570, PaddleMapping::new(A::B, A::Unbound, A::Unbound, A::L3)).unwrap();
+        cfg.set_app_override(42, PaddleMapping::default()).unwrap();
+        store.publish(cfg);
+        assert_eq!(output(0).buttons, original.buttons | A::A.xinput_bit() | A::Rb.xinput_bit());
+        assert_eq!(output(999), output(0));
+        assert_eq!(output(570).buttons, original.buttons | A::B.xinput_bit() | A::L3.xinput_bit());
+        assert_eq!(output(42), original); // explicit all-unbound overrides a bound global profile
+        let bad_target = tempfile::tempdir().unwrap();
+        assert!(store.save_and_publish(bad_target.path(), PaddleConfig::default()).is_err());
+        assert_eq!(output(570).buttons, original.buttons | A::B.xinput_bit() | A::L3.xinput_bit());
+        let live = build_live_input_runtime(
+            physical, false, false, pressed, 0., 0., 0., 0., 0., 0., [0.; 3], [0.; 3], false,
+            &PadCalibration::default(), &haptics::ControllerErgonomicsProfile::default(),
+            gyro::GyroBias::default(), Some(&legacy), store.effective_mapping(570),
+        );
+        assert_eq!(live.raw_buttons, physical);
+        assert_eq!(live.buttons, output(570).buttons);
+        store.publish(PaddleConfig::default());
+        assert_eq!(output(570), original);
+        assert_eq!(apply_configured_paddles(store.effective_mapping(0), physical, pressed), physical);
     }
 
     #[test]
@@ -5500,7 +5630,7 @@ mod tests {
         let pad = |enabled, frame, buttons| build_virtual_pad_state(
             buttons, [false; 4], [0, 0, 20_000, 0], [0; 2],
             &PadCalibration { gyro_enabled: enabled, ..Default::default() },
-            &haptics::ControllerErgonomicsProfile::default(), None, frame,
+            &haptics::ControllerErgonomicsProfile::default(), None, None, frame,
         );
         let base = pad(true, None, 0);
         let right = sample(GyroBehavior::AsRightStick, GyroActivation::AlwaysOn);
@@ -5542,6 +5672,7 @@ mod tests {
             &ergo,
             gyro::GyroBias::default(),
             None,
+            None,
         );
         assert_eq!(bad.raw_gyro, [0.0, 0.0, 0.0]);
 
@@ -5568,6 +5699,7 @@ mod tests {
                     &cal,
                     &ergo,
                     active_bias,
+                    None,
                     None,
                 );
                 if pass > 0 {

@@ -54,16 +54,35 @@ fn save_emulation_preset_at(
     Ok(())
 }
 
-const STORAGE: &str = "Storage changed. Select the library again.";
-const PLATFORM: &str = "The saved compatibility choice is unavailable for this installation.";
-const LIBRARY: &str = "The game folder is unavailable. Check the library drive or SD card.";
-const GLOBAL: &str = "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.";
-const MISSING: &str = "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.";
-const EMPTY: &str = "No compatible Proton installation was found. Check the library drive and installed tools.";
-const RUNTIME: &str = "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.";
-const EXEC: &str = "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.";
-const ENTRY: &str = "The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version.";
-const ACCESS: &str = "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue {
+    Storage,
+    Platform,
+    Library,
+    Global,
+    Missing,
+    Empty,
+    Runtime,
+    LauncherNotExecutable,
+    EntryNotExecutable,
+    Access,
+}
+
+// Keep the diagnostic independent of the display language until it is painted.
+fn issue_text(issue: Issue) -> &'static str {
+    match issue {
+        Issue::Storage => t!("Storage changed. Select the library again."),
+        Issue::Platform => t!("The saved compatibility choice is unavailable for this installation."),
+        Issue::Library => t!("The game folder is unavailable. Check the library drive or SD card."),
+        Issue::Global => t!("The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."),
+        Issue::Missing => t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."),
+        Issue::Empty => t!("No compatible Proton installation was found. Check the library drive and installed tools."),
+        Issue::Runtime => t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."),
+        Issue::LauncherNotExecutable => t!("The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility."),
+        Issue::EntryNotExecutable => t!("The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version."),
+        Issue::Access => t!("Cannot read the compatibility tool or its runtime. Check library permissions and refresh."),
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Route<'a> {
@@ -84,23 +103,23 @@ fn route<'a>(choice: Option<&'a str>, native: Option<(bool, bool)>) -> Route<'a>
 
 // Only the direct entry is executed by Aurora. The container may handle
 // its Proton script differently. Mode bits alone never establish success.
-fn problem(mode: std::io::Result<Option<u32>>, runtime: bool) -> Option<&'static str> {
+fn problem(mode: std::io::Result<Option<u32>>, runtime: bool) -> Option<Issue> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     match mode {
         Ok(Some(bits)) if bits & 0o111 != 0 => None,
-        Ok(Some(_)) => Some(if runtime { ENTRY } else { EXEC }),
-        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Some(ACCESS),
-        _ => Some(if runtime { RUNTIME } else { MISSING }),
+        Ok(Some(_)) => Some(if runtime { Issue::EntryNotExecutable } else { Issue::LauncherNotExecutable }),
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Some(Issue::Access),
+        _ => Some(if runtime { Issue::Runtime } else { Issue::Missing }),
     }
 }
 
 // The container entry point can be on a different volume from its Proton
 // script. Check the script too, without imposing the direct launcher mode.
-fn container_script_issue(script: std::io::Result<bool>, missing: &'static str) -> Option<&'static str> {
+fn container_script_issue(script: std::io::Result<bool>, missing: Issue) -> Option<Issue> {
     use std::io::ErrorKind::{NotFound, NotADirectory};
     match script {
         Ok(true) => None,
-        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Some(ACCESS),
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Some(Issue::Access),
         _ => Some(missing),
     }
 }
@@ -111,12 +130,12 @@ struct Check {
     tool: Option<CompatTool>,
     runtime: Option<PathBuf>,
     linux: bool,
-    issue: Option<&'static str>,
+    issue: Option<Issue>,
     source: Option<Source>,
 }
 
 impl Check {
-    fn read(id: AppId, source: Result<Source, &'static str>, choice: Option<String>) -> Self {
+    fn read(id: AppId, source: Result<Source, Issue>, choice: Option<String>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let mut result = Self { choice, tool: None, runtime: None, linux: false, issue: None, source: None };
         let source = match source {
@@ -130,14 +149,14 @@ impl Check {
         result.source = Some(source);
         match request {
             Route::Linux => result.linux = true,
-            Route::WrongBuild => result.issue = Some(PLATFORM),
+            Route::WrongBuild => result.issue = Some(Issue::Platform),
             Route::Default | Route::Named(_) => {
                 let root = local::find_steam_root();
                 let global = client::proton_override();
                 let (name, missing) = match request {
-                    Route::Named(name) => (Some(name), MISSING),
-                    _ if global.is_some() => (global.as_deref(), GLOBAL),
-                    _ => (None, EMPTY),
+                    Route::Named(name) => (Some(name), Issue::Missing),
+                    _ if global.is_some() => (global.as_deref(), Issue::Global),
+                    _ => (None, Issue::Empty),
                 };
                 let tool = root.as_ref().and_then(|root| match name {
                     Some(name) => compat::named_tool(root, name),
@@ -149,7 +168,7 @@ impl Check {
                     let path = if runtime.is_some() { result.runtime.clone() } else { Some(tool.script()) };
                     result.issue = match path {
                         Some(path) => problem(path.metadata().map(|m| m.is_file().then(|| m.permissions().mode())), runtime.is_some()),
-                        None => Some(RUNTIME),
+                        None => Some(Issue::Runtime),
                     };
                     if runtime.is_some() && result.issue.is_none() {
                         result.issue = container_script_issue(tool.script().metadata().map(|m| m.is_file()), missing);
@@ -211,7 +230,7 @@ fn description(check: &Check) -> String {
     let mut line = if label.is_empty() || label == name { name } else { format!("{name} · {label}") };
     if let Some(issue) = check.issue {
         line.push_str(" — ");
-        line.push_str(&i18n::tr_dyn(issue));
+        line.push_str(issue_text(issue));
     }
     line
 }
@@ -412,32 +431,32 @@ fn pending_operation(state: &client::State, id: AppId) -> bool {
 
 // Probe only when opening, refreshing or explicitly selecting/applying.
 // A missing Linux build alone cannot establish that Windows files exist.
-fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, &'static str> {
+fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, Issue> {
     let state = &f.app.state;
     if pending_operation(state, id) {
-        return Err(STORAGE);
+        return Err(Issue::Storage);
     }
     let app = state.apps.as_ref().and_then(|apps| apps.get(&id))
-        .filter(|app| app.app_id == id && !app.is_dlc()).ok_or(PLATFORM)?;
+        .filter(|app| app.app_id == id && !app.is_dlc()).ok_or(Issue::Platform)?;
     let game = bp.installation(f.app, id)
         .filter(|g| g.app_id == id && g.install_dir == dir
             && matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired))
-        .ok_or(LIBRARY)?;
-    let volume = match bp.slot.volume_for_action(f.app, id, super::MainAction::Play).map_err(|_| STORAGE)? {
+        .ok_or(Issue::Library)?;
+    let volume = match bp.slot.volume_for_action(f.app, id, super::MainAction::Play).map_err(|_| Issue::Storage)? {
         Some(volume) => volume,
         None => {
             let volume = match odin_storage::scanned_library(&game.library) {
                 Ok(volume) => volume,
                 Err(StorageError::ReadOnly | StorageError::PermissionDenied | StorageError::SpaceUnknown) => {
-                    LibraryId::for_launch(&game.library).map_err(|_| STORAGE)?
+                    LibraryId::for_launch(&game.library).map_err(|_| Issue::Storage)?
                 }
-                Err(_) => return Err(STORAGE),
+                Err(_) => return Err(Issue::Storage),
             };
-            volume.check_launch(dir).map_err(|_| STORAGE)?;
+            volume.check_launch(dir).map_err(|_| Issue::Storage)?;
             volume
         }
     };
-    let native = client::compatibility_build(app, dir)?;
+    let native = client::compatibility_build(app, dir).map_err(|_| Issue::Library)?;
     Ok(Source { volume, native })
 }
 
@@ -642,6 +661,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue_text_covers_every_diagnostic() {
+        let issues = [Issue::Storage, Issue::Platform, Issue::Library, Issue::Global, Issue::Missing, Issue::Empty, Issue::Runtime, Issue::LauncherNotExecutable, Issue::EntryNotExecutable, Issue::Access];
+        let labels: std::collections::HashSet<_> = issues.into_iter().map(issue_text).collect();
+        assert_eq!(labels.len(), issues.len());
+        assert!(!labels.contains(""));
+    }
+
+    #[test]
     fn automatic_follows_the_installed_build_but_never_rewrites_a_pin() {
         assert_eq!(route(None, Some((true, false))), Route::Linux);
         assert_eq!(route(Some("custom"), Some((true, false))), Route::WrongBuild);
@@ -657,9 +684,9 @@ mod tests {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
         for runtime in [false, true] {
             assert_eq!(problem(Ok(Some(0o755)), runtime), None);
-            assert_eq!(problem(Ok(Some(0o644)), runtime), Some(if runtime { ENTRY } else { EXEC }));
-            assert_eq!(problem(Err(NotFound.into()), runtime), Some(if runtime { RUNTIME } else { MISSING }));
-            assert_eq!(problem(Err(PermissionDenied.into()), runtime), Some(ACCESS));
+            assert_eq!(problem(Ok(Some(0o644)), runtime), Some(if runtime { Issue::EntryNotExecutable } else { Issue::LauncherNotExecutable }));
+            assert_eq!(problem(Err(NotFound.into()), runtime), Some(if runtime { Issue::Runtime } else { Issue::Missing }));
+            assert_eq!(problem(Err(PermissionDenied.into()), runtime), Some(Issue::Access));
         }
     }
 
@@ -688,21 +715,21 @@ mod tests {
         assert!(!check.unchanged(&newer, &alias, &None));
         newer.runtime = Some("/other/runtime/_v2-entry-point".into());
         assert!(!check.unchanged(&newer, &alias, &alias));
-        newer.issue = Some(RUNTIME);
+        newer.issue = Some(Issue::Runtime);
         assert!(!newer.can_apply());
         newer.choice = None;
         assert!(!newer.can_apply()); // Missing source must block even an automatic reset.
-        let absent = Check::read(7, Err(STORAGE), None);
+        let absent = Check::read(7, Err(Issue::Storage), None);
         assert!(!absent.can_apply());
     }
 
     #[test]
     fn container_checks_script_separately_from_runtime_entry() {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
-        assert_eq!(container_script_issue(Ok(true), MISSING), None);
-        assert_eq!(container_script_issue(Ok(false), MISSING), Some(MISSING));
-        assert_eq!(container_script_issue(Err(NotFound.into()), GLOBAL), Some(GLOBAL));
-        assert_eq!(container_script_issue(Err(PermissionDenied.into()), MISSING), Some(ACCESS));
+        assert_eq!(container_script_issue(Ok(true), Issue::Missing), None);
+        assert_eq!(container_script_issue(Ok(false), Issue::Missing), Some(Issue::Missing));
+        assert_eq!(container_script_issue(Err(NotFound.into()), Issue::Global), Some(Issue::Global));
+        assert_eq!(container_script_issue(Err(PermissionDenied.into()), Issue::Missing), Some(Issue::Access));
     }
 
     #[test]
@@ -813,7 +840,7 @@ mod tests {
             tool: None,
             runtime: None,
             linux: false,
-            issue: Some(MISSING),
+            issue: Some(Issue::Missing),
             source: None,
         };
         let warning = missing_compat_tool_warning(&saved).expect("missing tool warning");

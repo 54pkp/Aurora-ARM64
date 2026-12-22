@@ -185,6 +185,7 @@ fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, iso
         && plugin.version.as_deref().is_some_and(|v| !v.is_empty())
         && !context::is_strictly_read_only_plugin(&plugin.name)
         && !management::is_npu_protected(&plugin.name)
+        && !local_bridge::is_declared_plugin(plugin)
 }
 
 impl Drop for Panel {
@@ -2888,6 +2889,14 @@ mod tests {
 
     #[test]
     fn collection_disclosure_gates_only_non_root_non_npu_plugins() {
+        let wine = Plugin {
+            version: Some("0.1.7".into()),
+            loaded_version: Some("0.1.7".into()),
+            ..loaded_plugin("Wine Cellar")
+        };
+        assert!(!wine.root);
+        assert!(!needs_collection_disclosure(&wine, 76561198000000001, true, false));
+
         let mut tech = loaded_plugin("Tech Collections");
         assert!(needs_collection_disclosure(&tech, 76561198000000001, true, false));
         assert!(!needs_collection_disclosure(&tech, 0, true, false));

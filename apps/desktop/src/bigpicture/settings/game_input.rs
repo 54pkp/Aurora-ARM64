@@ -12,8 +12,31 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-fn is_zh() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
+// Some legacy controller-detail surfaces have no action sink here and ignore
+// the setter's return. Keep one bounded, game-scoped visible failure receipt;
+// do not claim that an uncommitted mapping is active.
+thread_local! {
+    static GAME_SAVE_FAILURE: std::cell::Cell<Option<model::AppId>> = const { std::cell::Cell::new(None) };
+}
+
+fn game_save_receipt<T>(id: model::AppId, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => {
+            if GAME_SAVE_FAILURE.get() == Some(id) {
+                GAME_SAVE_FAILURE.set(None);
+            }
+            Some(value)
+        }
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "could not persist per-game controller settings");
+            GAME_SAVE_FAILURE.set(Some(id));
+            None
+        }
+    }
+}
+
+fn game_save_failed(id: model::AppId) -> bool {
+    GAME_SAVE_FAILURE.get() == Some(id)
 }
 
 /// Per-game virtual controller target preference stored strictly in Aurora JSON.
@@ -225,12 +248,13 @@ fn format_target_row_value(
     override_target: Option<EmulatedDevice>,
     global_target: EmulatedDevice,
 ) -> String {
+    // Brand names and InputPlumber IDs stay canonical; the type label and the
+    // inherited-value template both use the ordinary locale catalog.
     let label = |target: EmulatedDevice| {
-        crate::bigpicture::odin::controller_target::ArmadaControllerTarget::from_armada_id(target.inputplumber_target_id())
-            .map_or_else(|| target.label_localized(is_zh()), |profile| profile.display_name(i18n::language()))
+        format!("{}: {} ({})", t!("Controller"), target.label(), target.inputplumber_target_id())
     };
     match override_target {
-        Some(target) => label(target).to_owned(),
+        Some(target) => label(target),
         None => t!(
             "Follow global ({target})",
             target = label(global_target)
@@ -273,7 +297,12 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
     let override_target = guard.per_game_target_override(app_id);
     let global_target = guard.effective_global_target(system_default);
     drop(guard);
-    format_target_row_value(override_target, global_target)
+    let value = format_target_row_value(override_target, global_target);
+    if game_save_failed(app_id) {
+        format!("{} · {value}", t!("Could not save controller settings."))
+    } else {
+        value
+    }
 }
 
 pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
@@ -283,8 +312,8 @@ pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     if app_id == 0 {
         return None;
     }
-    commit_virtual_change(|store| store.cycle_target_override(app_id, delta))
-        .unwrap_or_else(|_| per_game_virtual_target_override(app_id))
+    game_save_receipt(app_id, commit_virtual_change(|store| store.cycle_target_override(app_id, delta)))
+        .unwrap_or_else(|| per_game_virtual_target_override(app_id))
 }
 
 pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceButtonLayout {
@@ -298,7 +327,9 @@ pub(in crate::bigpicture) fn set_virtual_face_layout(
     app_id: model::AppId,
     layout: FaceButtonLayout,
 ) -> bool {
-    app_id != 0 && commit_virtual_change(|store| store.set_face_layout(app_id, layout)).unwrap_or(false)
+    app_id != 0 && game_save_receipt(
+        app_id, commit_virtual_change(|store| store.set_face_layout(app_id, layout)),
+    ).unwrap_or(false)
 }
 
 pub(in crate::bigpicture) fn global_face_layout() -> FaceButtonLayout {
@@ -1028,12 +1059,56 @@ mod tests {
         assert_eq!(cycle_optional_target(Some(EmulatedDevice::DeckUhid), -1), None);
         assert_eq!(
             format_target_row_value(None, EmulatedDevice::DeckUhid),
-            t!("Follow global ({target})", target = crate::bigpicture::odin::controller_target::ArmadaControllerTarget::DeckUhid.display_name(i18n::language()))
+            t!("Follow global ({target})", target = format!("{}: Steam Deck (deck-uhid)", t!("Controller")))
         );
         assert_eq!(
             format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
-            crate::bigpicture::odin::controller_target::ArmadaControllerTarget::Ds5.display_name(i18n::language())
+            format!("{}: DualSense (ds5)", t!("Controller"))
         );
+    }
+
+    #[test]
+    fn controller_feedback_is_scoped_to_the_failed_game_and_cleared_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"fixture").unwrap();
+        let mut store = GameVirtualControllerStore::default();
+        let before = store.clone();
+        let change = |s: &mut GameVirtualControllerStore| s.set_face_layout(42, FaceButtonLayout::NintendoABXY);
+        assert_eq!(game_save_receipt(42, commit_virtual_change_at(&blocker.join("game.json"), &mut store, change)), None);
+        assert!(game_save_failed(42));
+        assert_eq!(store, before);
+        assert!(!game_save_failed(7));
+        assert_eq!(game_save_receipt(7, Ok(())), Some(()));
+        assert!(game_save_failed(42));
+        assert_eq!(game_save_receipt(42, commit_virtual_change_at(&dir.path().join("game.json"), &mut store, change)), Some(true));
+        assert!(!game_save_failed(42));
+    }
+
+    #[test]
+    fn all_locales_use_the_catalog_for_explicit_and_inherited_controller_targets() {
+        // The i18n selector is process-global. Run this one case in its own
+        // test process so concurrent UI tests never see a different language.
+        const CHILD: &str = "AURORA_TEST_SLOT10_CONTROLLER_LOCALES";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().expect("named test thread").to_owned();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str()]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let mut categories = std::collections::BTreeSet::new();
+        for lang in i18n::Lang::ALL {
+            i18n::set_language(lang);
+            let category = t!("Controller");
+            assert!(categories.insert(category), "missing/distinct category for {}", lang.code());
+            for target in EmulatedDevice::ARMADA_IP_TARGETS {
+                let value = format!("{category}: {} ({})", target.label(), target.inputplumber_target_id());
+                assert_eq!(format_target_row_value(Some(target), EmulatedDevice::DeckUhid), value);
+                assert_eq!(format_target_row_value(None, target), t!("Follow global ({target})", target = value));
+            }
+        }
     }
 
     #[test]

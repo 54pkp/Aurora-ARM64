@@ -122,9 +122,9 @@ fn scaling_mode_label(mode: ScalingMode) -> &'static str {
     match mode {
         ScalingMode::Auto => t!("Auto"),
         ScalingMode::Integer => t!("Integer"),
-        ScalingMode::Fit => "Fit",
-        ScalingMode::Fill => "Fill",
-        ScalingMode::Stretch => "Stretch",
+        ScalingMode::Fit => t!("Fit"),
+        ScalingMode::Fill => t!("Fill"),
+        ScalingMode::Stretch => t!("Stretch"),
     }
 }
 
@@ -497,6 +497,51 @@ pub(super) fn pre_launch_target(active_app: Option<AppId>, running_app: Option<A
     (running_app != Some(active)).then_some(active)
 }
 
+#[derive(Clone, Copy)]
+enum ScopeEdit {
+    PerGame(bool),
+    Reset,
+}
+
+fn armada_target(profile: PerformanceProfile) -> ArmadaPowerProfile {
+    profile.armada_power_profile.map(armada_from_preset).unwrap_or_default()
+}
+
+/// Mutate the saved scope first. Only the resulting effective profile describes
+/// the hardware target. A pre-launch edit still persists but never touches the device.
+fn edit_scope(
+    store: &mut ProfileStore, app: Option<AppId>, running: Option<AppId>, edit: ScopeEdit,
+) -> (bool, Option<ArmadaPowerProfile>) {
+    let before = armada_target(store.active_profile(app));
+    let changed = match edit {
+        ScopeEdit::PerGame(on) => app.is_some_and(|id| store.set_per_game_enabled(id, on)),
+        ScopeEdit::Reset => store.reset_active(app),
+    };
+    if !changed || pre_launch_target(app, running).is_some() {
+        return (changed, None);
+    }
+    let after = armada_target(store.active_profile(app));
+    // Reset is an explicit request to reconcile the device, even if both stored
+    // profiles resolve to Balanced. A checkbox change alone must not re-apply it.
+    let apply = matches!(edit, ScopeEdit::Reset) || before != after;
+    (true, apply.then_some(after))
+}
+
+/// A configuration/request trace, not a claim that hardware confirmed the value.
+fn trace_scope(
+    store: &ProfileStore, app: Option<AppId>, action: &'static str,
+    store_ready: bool, request: Option<ArmadaPowerProfile>,
+) {
+    let profile = store.active_profile(app);
+    tracing::info!(
+        target: "aurora-perf",
+        action, app_id = ?app, scope = ?store.active_scope(app),
+        armada_target = armada_target(profile).as_dbus_str(),
+        fps_limit = ?profile.fps_limit.as_u32(), refresh_target = ?profile.refresh_target.as_hz(),
+        store_ready, armada_request = ?request, "effective performance profile"
+    );
+}
+
 /// Builds a validated `busctl` command to switch the Armada power profile,
 /// strictly enforcing `FORBIDDEN_NPU_PREFIX` (zero writes to `/run/vela-npu/power/`).
 pub(super) fn build_armada_profile_command(profile: ArmadaPowerProfile) -> Result<ArgvCommand, ArmadaPowerError> {
@@ -693,6 +738,7 @@ impl Panel {
         if self.last_app != normalized {
             self.saver.request_flush_async();
             self.last_app = normalized;
+            trace_scope(&self.store, normalized, "observe_app", self.loaded && self.pending_load.is_none(), None);
             self.armada_pending = None;
             self.armada_apply_pending = None;
             self.armada_unconfirmed = None;
@@ -1045,7 +1091,15 @@ impl Panel {
                 t!("Use per-game profile"),
                 per_game_on,
             ) {
-                changed |= self.store.set_per_game_enabled(app_id, next);
+                let (edited, request) = edit_scope(&mut self.store, Some(app_id), f.app.state.playing, ScopeEdit::PerGame(next));
+                changed |= edited;
+                if edited {
+                    trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
+                                self.loaded && self.pending_load.is_none(), request);
+                }
+                if let Some(next_armada) = request {
+                    self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
+                }
             }
         }
 
@@ -1283,11 +1337,13 @@ impl Panel {
             )
             && rows.active
         {
-            changed |= self.store.reset_active(active_app);
-            if pre_launch_target(active_app, f.app.state.playing).is_none()
-                && let Some(global_preset) = self.store.global.armada_power_profile
-            {
-                self.apply_armada_profile(armada_from_preset(global_preset), isolated, f, rows.ui.ctx().clone());
+            let (edited, request) = edit_scope(&mut self.store, active_app, f.app.state.playing, ScopeEdit::Reset);
+            changed |= edited;
+            if edited {
+                trace_scope(&self.store, active_app, "reset", self.loaded && self.pending_load.is_none(), request);
+            }
+            if let Some(next_armada) = request {
+                self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
             }
         }
 
@@ -1878,6 +1934,60 @@ mod tests {
         assert_eq!(env_a.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("30"));
         assert_eq!(env_a.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
         assert_eq!(env_b, base);
+    }
+
+    #[test]
+    fn toggling_the_live_game_applies_only_effective_armada_changes() {
+        let mut store = ProfileStore::default();
+        let game = Some(570);
+        let toggle = |store: &mut ProfileStore, on| edit_scope(store, game, game, ScopeEdit::PerGame(on));
+        // The seed is copied from global: enabling an identical profile must not write hardware.
+        assert_eq!(toggle(&mut store, true), (true, None));
+        assert!(store.update_active(game, |p| p.armada_power_profile = Some(PowerProfilePreset::Performance)));
+        assert_eq!(toggle(&mut store, false), (true, Some(ArmadaPowerProfile::Balanced)));
+        assert_eq!(toggle(&mut store, true), (true, Some(ArmadaPowerProfile::Performance)));
+        assert_eq!(toggle(&mut store, true), (false, None));
+        store.global.armada_power_profile = Some(PowerProfilePreset::Eco);
+        assert_eq!(toggle(&mut store, false), (true, Some(ArmadaPowerProfile::Eco)));
+        // A different running game is never a hardware target for a pre-launch edit.
+        assert_eq!(edit_scope(&mut store, game, Some(730), ScopeEdit::PerGame(true)), (true, None));
+        assert_eq!(store.active_profile(game).armada_power_profile, Some(PowerProfilePreset::Performance));
+        store.global.armada_power_profile = None;
+        store.update_active(game, |p| p.armada_power_profile = Some(PowerProfilePreset::Balanced));
+        assert_eq!(toggle(&mut store, false), (true, None)); // explicit vs implicit Balanced
+    }
+
+    #[test]
+    fn reset_uses_the_post_reset_active_profile_and_restores_implicit_balanced() {
+        let mut store = ProfileStore::default();
+        let game = Some(570);
+        store.set_per_game_enabled(570, true);
+        store.update_active(game, |p| p.armada_power_profile = Some(PowerProfilePreset::Performance));
+        assert_eq!(edit_scope(&mut store, game, game, ScopeEdit::Reset), (true, Some(ArmadaPowerProfile::Balanced)));
+        assert_eq!(edit_scope(&mut store, game, game, ScopeEdit::Reset), (false, None));
+        // The active per-game default is Balanced even when global is explicitly Eco.
+        store.global.armada_power_profile = Some(PowerProfilePreset::Eco);
+        store.update_active(game, |p| p.armada_power_profile = Some(PowerProfilePreset::Performance));
+        assert_eq!(edit_scope(&mut store, game, game, ScopeEdit::Reset), (true, Some(ArmadaPowerProfile::Balanced)));
+        assert_eq!(store.global.armada_power_profile, Some(PowerProfilePreset::Eco));
+        store.update_active(game, |p| p.armada_power_profile = Some(PowerProfilePreset::Performance));
+        assert_eq!(edit_scope(&mut store, game, None, ScopeEdit::Reset), (true, None));
+        assert_eq!(edit_scope(&mut store, None, None, ScopeEdit::Reset), (true, Some(ArmadaPowerProfile::Balanced)));
+    }
+
+    #[test]
+    fn fit_fill_stretch_follow_the_selected_catalog() {
+        for (lang, expected) in [
+            (i18n::Lang::English, ["Fit", "Fill", "Stretch"]),
+            (i18n::Lang::SimplifiedChinese, ["适应屏幕", "填充屏幕", "拉伸"]),
+            (i18n::Lang::Spanish, ["Ajustar", "Rellenar", "Estirar"]),
+            (i18n::Lang::French, ["Ajuster", "Remplir", "Étirer"]),
+            (i18n::Lang::Russian, ["По размеру", "Заполнить", "Растянуть"]),
+        ] {
+            crate::builtin::with_language(lang, || {
+                assert_eq!([ScalingMode::Fit, ScalingMode::Fill, ScalingMode::Stretch].map(scaling_mode_label), expected);
+            });
+        }
     }
 
     #[test]

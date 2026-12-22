@@ -747,10 +747,6 @@ const AUDIO_GAIN_STEPS_PCT: [u8; 16] = [
 ];
 const SAFE_VOLUME_STEPS_PCT: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
 
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
 /// Explanatory toast copy when the user activates a disabled Toggle row.
 pub(crate) fn disabled_toggle_toast(note: &str) -> String {
     let trimmed = note.trim();

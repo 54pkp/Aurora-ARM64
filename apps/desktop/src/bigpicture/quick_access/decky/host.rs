@@ -179,6 +179,7 @@ fn local_preview(
     let (approved_owner, name, version) = disclosure?;
     if isolated || !logged_in || plugin.root || name != plugin.name || version.is_empty()
         || plugin.version.as_deref() != Some(version)
+        || super::local_bridge::is_declared_plugin(plugin)
     {
         return None;
     }
@@ -1405,6 +1406,25 @@ mod tests {
         assert_eq!(grant_owner(0, true, false), None);
         assert_eq!(grant_owner(7, false, false), None);
         assert_eq!(grant_owner(7, true, true), None);
+    }
+
+    #[test]
+    fn declared_wine_cellar_never_receives_a_collection_preview() {
+        let owner = 76561198000000001;
+        let wine = Plugin {
+            name: "Wine Cellar".into(),
+            version: Some("0.1.7".into()),
+            loaded_version: Some("0.1.7".into()),
+            status: super::super::inventory::Status::Loaded,
+            root: false,
+            api_version: Some(1),
+        };
+        for disclosure in [None, Some((owner, "Wine Cellar", "0.1.7"))] {
+            let preview = local_preview(&wine, owner, true, false, disclosure);
+            assert!(preview.is_none());
+            // Eligible for native bridge review; this does not imply authorization.
+            assert!(bridge_allowed(true, false, preview.is_some(), false, false));
+        }
     }
 
     #[test]

@@ -45,8 +45,19 @@ pub(crate) const MEDIA_GRID_COLUMNS: usize = 3;
 pub(crate) const MEDIA_TILE_ASPECT: f32 = 16.0 / 9.0;
 /// Minimum interactive touch/controller target height floor in logical px.
 pub(crate) const MIN_INTERACTIVE_HEIGHT: f32 = 44.0;
-pub(crate) const LOCAL_ONLY_BADGE_TEXT: &str = "仅本地";
-pub(crate) const PRIVACY_REDACTED_PLACEHOLDER: &str = "已隐藏消息内容";
+/// Old media views still import this fixed Chinese label as a const `&str`.
+/// Keep that interface intact until those views can call the runtime accessor.
+pub(crate) const LOCAL_ONLY_BADGE_TEXT: &str = super::system::accessibility::fixed_label(
+    i18n::Lang::SimplifiedChinese, "Local only",
+);
+
+#[inline]
+fn local_only_badge() -> &'static str {
+    i18n::t!("Local only")
+}
+
+/// Stable English catalog key; use the translated text for display.
+pub(crate) const PRIVACY_REDACTED_PLACEHOLDER: &str = "Message preview hidden";
 
 #[inline]
 fn rect_is_finite(r: Rect) -> bool {
@@ -859,7 +870,7 @@ pub(crate) struct ChatMessageView {
 /// Apply privacy redaction to a chat preview or bubble body.
 pub(crate) fn redact_preview(text: &str, privacy_mode: bool) -> String {
     if privacy_mode && !text.is_empty() {
-        PRIVACY_REDACTED_PLACEHOLDER.to_owned()
+        i18n::tr(PRIVACY_REDACTED_PLACEHOLDER).to_owned()
     } else {
         text.to_owned()
     }
@@ -1620,7 +1631,7 @@ pub(crate) fn paint_media_tile_with_texture(
             p,
             tile.local_badge_rect.center(),
             Align2::CENTER_CENTER,
-            i18n::t!("Local only"),
+            local_only_badge(),
             w::font_bold(11.0 * s),
             STEAM_TEXT_PRIMARY,
             (tile.local_badge_rect.width() - 6.0 * s).max(1.0),
@@ -1845,7 +1856,7 @@ mod tests {
     #[test]
     fn friends_collapsible_sections_and_privacy_redaction() {
         assert_eq!(redact_preview("一起打黑神话吗？", false), "一起打黑神话吗？");
-        assert_eq!(redact_preview("一起打黑神话吗？", true), PRIVACY_REDACTED_PLACEHOLDER);
+        assert_eq!(redact_preview("一起打黑神话吗？", true), i18n::t!("Message preview hidden"));
         assert_eq!(redact_preview("", true), "");
 
         let bounds = logical_viewport(1280.0, 800.0, 1.0);
@@ -2111,7 +2122,25 @@ mod tests {
         assert_eq!(STEAM_DOWNLOAD_NET_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(STEAM_DOWNLOAD_DISK_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(STEAM_FOCUS_RING, Color32::from_rgb(0xff, 0xff, 0xff));
-        assert_eq!(LOCAL_ONLY_BADGE_TEXT, "仅本地");
+    }
+
+    #[test]
+    fn badge_and_private_previews_follow_each_language_switch() {
+        for (lang, badge, hidden) in [
+            (i18n::Lang::English, "Local only", "Message preview hidden"),
+            (i18n::Lang::Spanish, "Solo local", "Vista previa del mensaje oculta"),
+            (i18n::Lang::French, "Local uniquement", "Aperçu du message masqué"),
+            (i18n::Lang::Russian, "Только локально", "Предпросмотр сообщения скрыт"),
+            (i18n::Lang::SimplifiedChinese, "仅本地", "已隐藏消息内容"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let painted = local_only_badge();
+                assert_eq!(painted, badge);
+                assert_eq!(redact_preview("secret", true), hidden);
+                assert_eq!(redact_preview("", true), "");
+                assert_eq!(redact_preview("secret", false), "secret");
+            });
+        }
     }
 
     #[test]

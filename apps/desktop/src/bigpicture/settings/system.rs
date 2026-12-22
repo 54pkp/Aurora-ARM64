@@ -1634,13 +1634,14 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     active
 }
 
-fn pair_focus(fresh: bool, current: Option<Id>, cancel: Id, confirm: Id) -> Id {
-    if !fresh && current == Some(confirm) { confirm } else { cancel }
+fn pair_focus(fresh: bool, current: Option<Id>, cancel: Id, confirm: Option<Id>) -> Id {
+    if fresh { return cancel; }
+    confirm.filter(|id| current == Some(*id)).unwrap_or(cancel)
 }
 
-fn pair_choice(fresh: bool, cancel: bool, pair: bool) -> Option<bluez_manager::BtPairDecision> {
+fn pair_choice(fresh: bool, cancel: bool, pair: bool, can_confirm: bool) -> Option<bluez_manager::BtPairDecision> {
     if fresh { None } else if cancel { Some(bluez_manager::BtPairDecision::Reject) }
-    else if pair { Some(bluez_manager::BtPairDecision::Confirm) } else { None }
+    else if can_confirm && pair { Some(bluez_manager::BtPairDecision::Confirm) } else { None }
 }
 
 pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
@@ -1661,15 +1662,27 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     }
     ui.ctx().request_repaint_after(Duration::from_millis(150));
     let Some(prompt) = prompt else {
-        if let Some(modal) = bp.settings.bt_pair_modal.take() { restore_modal_origin(bp, modal.origin); }
-        return false; // Just Works: don't invent an approval dialog.
+        if let Some(modal) = bp.settings.bt_pair_modal.take() {
+            bp.focus.take_press();
+            restore_modal_origin(bp, modal.origin);
+            return true; // Do not let the closing prompt activate the device row below.
+        }
+        return false; // No current Agent1 prompt for this session.
     };
     let cancel = Id::unique("bt-pair-cancel");
     let confirm = Id::unique("bt-pair-confirm");
     let origin = bt_origin(&prompt.mac);
-    let mut modal = bp.settings.bt_pair_modal.take().filter(|m| m.prompt.id == prompt.id)
-        .unwrap_or(BtPairModal { prompt, origin, fresh: true, pointer_armed: false });
-    bp.focus.current = Some(pair_focus(modal.fresh, bp.focus.current, cancel, confirm));
+    let mut modal = match bp.settings.bt_pair_modal.take() {
+        Some(mut m) if m.prompt.id == prompt.id => {
+            // DisplayPasskey updates the entered count without creating a new dialog.
+            m.prompt = prompt;
+            m
+        }
+        _ => BtPairModal { prompt, origin, fresh: true, pointer_armed: false },
+    };
+    use bluez_manager::BtPairPromptKind::*;
+    let can_confirm = !matches!(modal.prompt.kind, DisplayPasskey { .. });
+    bp.focus.current = Some(pair_focus(modal.fresh, bp.focus.current, cancel, can_confirm.then_some(confirm)));
     if modal.fresh { bp.focus.take_press(); }
     bp.preferred = Some(cancel);
     let screen = ui.ctx().content_rect();
@@ -1684,15 +1697,25 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     p.rect_filled(card, paint::radius(10. * s), bg);
     let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
     let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
-    for (frac, label, size) in [(0.11, t!("Confirm Bluetooth pairing").to_owned(), 23.0),
+    let (title, value, size, instructions) = match modal.prompt.kind {
+        ConfirmPasskey(key) => (t!("Confirm Bluetooth pairing"), bluez_manager::format_passkey_six_digits(key),
+            34.0, t!("Check that both devices show the same code.").to_owned()),
+        AuthorizeJustWorks => (t!("Confirm Bluetooth pairing"), t!("Pair this device?").to_owned(),
+            25.0, t!("This device has no comparison code.").to_owned()),
+        DisplayPasskey { passkey, entered } => (t!("Type this code on the keyboard"),
+            bluez_manager::format_passkey_six_digits(passkey), 34.0,
+            t!("Digits entered: {entered}/6. Press Enter when done.", entered = entered)),
+    };
+    for (frac, label, size) in [(0.11, title.to_owned(), 23.0),
         (0.25, name, 19.0), (0.36, modal.prompt.mac.clone(), 16.0),
-        (0.51, bluez_manager::format_passkey_six_digits(modal.prompt.passkey), 34.0),
-        (0.68, t!("Check that both devices show the same code.").to_owned(), 17.0)] {
+        (0.51, value, size), (0.68, instructions, 17.0)] {
         paint::line(&p, row(frac), Align2::CENTER_CENTER, &label, w::font_semibold(size * s), fg, card.width() * 0.92);
     }
     let mut choices = [false; 2];
-    for (i, (id, label)) in [(cancel, t!("Cancel")), (confirm, t!("Pair"))].into_iter().enumerate() {
-        let rect = Rect::from_center_size(pos2(card.left() + card.width() * (0.26 + 0.48 * i as f32), row(0.86).y),
+    for (i, (id, label)) in [(cancel, t!("Cancel")), (confirm, t!("Pair"))].into_iter()
+        .take(if can_confirm { 2 } else { 1 }).enumerate() {
+        let x = if can_confirm { 0.26 + 0.48 * i as f32 } else { 0.5 };
+        let rect = Rect::from_center_size(pos2(card.left() + card.width() * x, row(0.86).y),
             vec2(card.width() * 0.43, card.height() * 0.15));
         let pointer_ok = modal.pointer_armed;
         let controller = bp.focus.controller_press_on(id);
@@ -1703,7 +1726,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     }
     let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
     if let Some(choice) = if esc { Some(bluez_manager::BtPairDecision::Reject) }
-        else { pair_choice(modal.fresh, choices[0], choices[1]) } {
+        else { pair_choice(modal.fresh, choices[0], choices[1], can_confirm) } {
         session.answer(modal.prompt.id, choice);
         restore_modal_origin(bp, origin);
     } else {
@@ -2479,16 +2502,28 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn keyboard_has_no_confirm_action_even_if_old_confirm_focus_or_input_remains() {
+        use bluez_manager::BtPairDecision;
+        let cancel = Id::unique("keyboard-cancel");
+        let confirm = Id::unique("keyboard-confirm");
+        assert_eq!(pair_focus(false, Some(confirm), cancel, None), cancel);
+        assert_eq!(pair_choice(false, false, true, false), None);
+        assert_eq!(pair_choice(false, true, true, false), Some(BtPairDecision::Reject));
+        assert_eq!(pair_choice(true, false, true, true), None);
+        assert_eq!(pair_choice(false, false, true, true), Some(BtPairDecision::Confirm));
+    }
+
+    #[test]
     fn comparison_defaults_cancel_and_back_sends_reject_to_original_row() {
         use bluez_manager::{BtPairDecision, BtPairSession};
         let (cancel, confirm) = (Id::unique("test-cancel"), Id::unique("test-confirm"));
-        assert_eq!(pair_focus(true, Some(confirm), cancel, confirm), cancel);
-        assert_eq!(pair_focus(false, Some(confirm), cancel, confirm), confirm);
-        assert_eq!(pair_choice(true, false, true), None);
-        assert_eq!(pair_choice(false, true, true), Some(BtPairDecision::Reject));
+        assert_eq!(pair_focus(true, Some(confirm), cancel, Some(confirm)), cancel);
+        assert_eq!(pair_focus(false, Some(confirm), cancel, Some(confirm)), confirm);
+        assert_eq!(pair_choice(true, false, true, true), None);
+        assert_eq!(pair_choice(false, true, true, true), Some(BtPairDecision::Reject));
         let mut bp = BigPicture::default();
         let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
-        let mut answer = session.request(42).unwrap();
+        let mut answer = session.request(bluez_manager::BtPairPromptKind::ConfirmPasskey(42)).unwrap();
         bp.settings.bt_pair_session = Some(session.clone());
         let origin = bt_origin(&session.mac);
         bp.settings.bt_pair_modal = Some(BtPairModal { prompt: session.visible_prompt().unwrap(),

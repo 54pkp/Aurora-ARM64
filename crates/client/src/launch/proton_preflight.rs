@@ -27,7 +27,7 @@ pub fn format_missing_compat_tool(name: &str) -> String {
 pub fn missing_compat_tool_name(err: &str) -> Option<&str> {
     let rest = err.strip_prefix(MISSING_COMPAT_TOOL_PREFIX)?;
     let name = rest.strip_suffix(MISSING_COMPAT_TOOL_SUFFIX)?;
-    (!name.is_empty()).then_some(name)
+    (!name.trim().is_empty() && !name.chars().any(char::is_control)).then_some(name)
 }
 
 /// Standard entry binary candidates searched relative to a compatibility tool
@@ -82,10 +82,20 @@ pub enum BinaryArch {
 }
 
 impl BinaryArch {
+    /// Locale-neutral English label for architecture diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Arm64 => "ARM64 (aarch64)",
+            Self::X86 => "x86 (32-bit)",
+            Self::X86_64 => "x86-64 (64-bit)",
+            Self::Unknown => "Unknown architecture",
+        }
+    }
+
     /// Human-readable Chinese label for diagnostics.
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Arm64 => "ARM64 (aarch64)",
+            Self::Arm64 => self.label(),
             Self::X86 => "x86 (32 位)",
             Self::X86_64 => "x86-64 (64 位)",
             Self::Unknown => "未知架构",
@@ -1449,7 +1459,26 @@ mod tests {
             Some("Proton Experimental")
         );
 
-        assert_eq!(missing_compat_tool_name(&format_missing_compat_tool("")), None);
+        for bad in ["", "  ", "\u{2003}", "\t", "GE\nProton", "A\0B", "A\u{85}B"] {
+            assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(bad)), None);
+        }
+        for good in ["GE-Proton", "Pi's 工具", " Experimental "] {
+            assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(good)), Some(good));
+        }
         assert_eq!(missing_compat_tool_name("Unrelated error"), None);
+        assert_eq!(missing_compat_tool_name(&format!("{msg} extra")), None);
+    }
+
+    #[test]
+    fn architecture_labels_cover_all_variants_without_changing_chinese_diagnostics() {
+        for (arch, en, zh) in [
+            (BinaryArch::Arm64, "ARM64 (aarch64)", "ARM64 (aarch64)"),
+            (BinaryArch::X86, "x86 (32-bit)", "x86 (32 位)"),
+            (BinaryArch::X86_64, "x86-64 (64-bit)", "x86-64 (64 位)"),
+            (BinaryArch::Unknown, "Unknown architecture", "未知架构"),
+        ] {
+            assert_eq!(arch.label(), en);
+            assert_eq!(arch.label_zh(), zh);
+        }
     }
 }

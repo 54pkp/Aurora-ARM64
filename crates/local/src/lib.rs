@@ -357,7 +357,434 @@ pub fn remember_install_location(id: &odin_storage::LibraryId) -> std::result::R
 /// Steam lists. They work with or without a Steam install.
 pub fn extra_libraries() -> Vec<PathBuf> {
     let Some(text) = libraries_file().and_then(|f| fs::read_to_string(f).ok()) else { return Vec::new() };
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).filter(|p| p.is_dir()).collect()
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && *l != isolated_library::PRIVATE_MARKER)
+        .map(PathBuf::from).filter(|p| p.is_dir()).collect()
+}
+
+/// Aurora-only registration. The legacy desktop API below also syncs Steam;
+/// the game-mode flow must never delegate to it.
+pub use isolated_library::{add_aurora_library_isolated, discover_writable_library_candidates, LibraryCandidate};
+
+mod isolated_library {
+    use super::{libraries_file, same_library_path};
+    use std::{fs, io, path::{Component, Path, PathBuf}};
+    use std::io::{Read, Write};
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+
+    fn check_path(path: &Path) -> io::Result<&str> {
+        path.to_str().filter(|s| path.is_absolute() && s.trim() == *s
+            && !s.chars().any(char::is_control)
+            && !path.components().any(|c| matches!(c, Component::ParentDir)))
+            .ok_or_else(|| invalid("expected an absolute path without traversal or control characters"))
+    }
+
+    fn redirected(m: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT, including junctions
+        }
+        #[cfg(not(windows))]
+        { m.file_type().is_symlink() }
+    }
+
+    /// Keep the destination directory stable across validation and creation.
+    struct Directory {
+        anchor: PathBuf,
+        #[cfg(target_os = "linux")]
+        fd: fs::File,
+        #[cfg(windows)]
+        _held: Vec<fs::File>,
+    }
+
+    impl Directory {
+        fn open(path: &Path, create: bool) -> io::Result<Self> {
+            check_path(path)?;
+            let mut anchor = PathBuf::new();
+            #[cfg(target_os = "linux")]
+            let mut last = None;
+            #[cfg(windows)]
+            let mut held = Vec::new();
+            for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                let next = ancestor.file_name().map_or_else(|| ancestor.to_owned(), |n| anchor.join(n));
+                let entry = match fs::symlink_metadata(&next) {
+                    Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                        match fs::create_dir(&next) {
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            other => other?,
+                        }
+                        fs::symlink_metadata(&next)?
+                    }
+                    other => other?,
+                };
+                if redirected(&entry) || !entry.is_dir() {
+                    return Err(invalid("expected a real directory, not a link or reparse point"));
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+                    // O_PATH pins directories without opening a raced FIFO/device for I/O.
+                    let file = fs::File::options().read(true).custom_flags(0o10000000).open(&next)?;
+                    let m = file.metadata()?;
+                    if !m.is_dir() || (m.dev(), m.ino()) != (entry.dev(), entry.ino()) {
+                        return Err(invalid("directory changed during validation"));
+                    }
+                    anchor = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+                    last = Some(file);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Open the reparse point itself; no delete sharing while this guard lives.
+                    let f = fs::OpenOptions::new().access_mode(0x80).share_mode(3)
+                        .custom_flags(0x0200_0000 | 0x0020_0000).open(&next)?;
+                    let m = f.metadata()?;
+                    if !m.is_dir() || redirected(&m) { return Err(invalid("redirected directory")); }
+                    held.push(f);
+                }
+                #[cfg(not(target_os = "linux"))]
+                { anchor = next; }
+            }
+            Ok(Self {
+                anchor,
+                #[cfg(target_os = "linux")]
+                fd: last.ok_or_else(|| invalid("no directory"))?,
+                #[cfg(windows)]
+                _held: held,
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn identity(&self) -> io::Result<(u64, u64, u64)> {
+            use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+            let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", self.fd.as_raw_fd()))?;
+            let mount = info.lines().find_map(|s| s.strip_prefix("mnt_id:")?.trim().parse().ok())
+                .ok_or_else(|| invalid("cannot identify mounted volume"))?;
+            let m = self.fd.metadata()?;
+            Ok((mount, m.dev(), m.ino()))
+        }
+    }
+
+    fn writable(path: &Path) -> io::Result<()> {
+        if fs::metadata(path)?.permissions().readonly() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only directory"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::{ffi::{c_char, c_int, CString}, os::unix::ffi::OsStrExt};
+            unsafe extern "C" {
+                fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
+            }
+            let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("invalid path"))?;
+            // AT_FDCWD, W_OK|X_OK, AT_EACCESS: account for ACLs and read-only mounts without a write probe.
+            if unsafe { faccessat(-100, name.as_ptr(), 3, 0x200) } != 0 { return Err(io::Error::last_os_error()); }
+        }
+        Ok(())
+    }
+
+    fn check_apps(root: &Directory, create: bool) -> io::Result<()> {
+        writable(&root.anchor)?;
+        let path = root.anchor.join("steamapps");
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !create { return Ok(()); }
+                match fs::create_dir(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    other => other?,
+                }
+                fs::symlink_metadata(&path)?
+            }
+            other => other?,
+        };
+        if redirected(&meta) || !meta.is_dir() { return Err(invalid("steamapps is not a real directory")); }
+        writable(&path)
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct LibraryCandidate {
+        pub path: PathBuf,
+        pub available_bytes: u64,
+        #[cfg(target_os = "linux")]
+        identity: (u64, u64, u64),
+    }
+
+    #[cfg(target_os = "linux")]
+    fn media_mounts() -> io::Result<Vec<(u64, PathBuf)>> {
+        // mountinfo is per-process. Use only exact, read-write /run/media/<user>/<volume> mounts.
+        let table = fs::read_to_string("/proc/self/mountinfo")?;
+        Ok(table.lines().filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mut cols = left.split_ascii_whitespace();
+            let id = cols.next()?.parse().ok()?;
+            let point = cols.nth(3)?;
+            if !cols.next()?.split(',').any(|v| v == "rw")
+                || !right.split_ascii_whitespace().nth(2)?.split(',').any(|v| v == "rw") { return None; }
+            let path = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
+                .replace("\\012", "\n").replace("\\134", "\\"));
+            let relative = path.strip_prefix("/run/media").ok()?;
+            (relative.components().count() == 2).then_some((id, path))
+        }).collect())
+    }
+
+    /// Read-only discovery; Windows deliberately defers folder selection to the desktop entry.
+    pub fn discover_writable_library_candidates(existing: &[PathBuf]) -> Vec<LibraryCandidate> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut roots: Vec<_> = media_mounts().unwrap_or_default().into_iter()
+                .map(|(id, p)| (Some(id), p)).collect();
+            if let Some(home) = directories::BaseDirs::new() {
+                roots.push((None, home.home_dir().to_owned()));
+            }
+            let mut out = Vec::new();
+            for (expected_mount, path) in roots {
+                if check_path(&path).is_err() || path.parent().is_none()
+                    || existing.iter().any(|p| same_library_path(p, &path) || (expected_mount.is_some() && p.starts_with(&path)))
+                    || out.iter().any(|c: &LibraryCandidate| c.path == path) { continue; }
+                let Ok(dir) = Directory::open(&path, false) else { continue };
+                let Ok(identity) = dir.identity() else { continue };
+                if expected_mount.is_some_and(|m| m != identity.0) || check_apps(&dir, false).is_err() { continue; }
+                let Ok(available_bytes) = fs4::available_space(&dir.anchor) else { continue };
+                if available_bytes > 0 { out.push(LibraryCandidate { path, available_bytes, identity }); }
+            }
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+            out
+        }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = existing; Vec::new() }
+    }
+
+    fn private_file() -> io::Result<PathBuf> {
+        libraries_file().ok_or_else(|| io::Error::other("no Aurora settings folder"))
+    }
+
+    /// Register an explicitly chosen, existing folder, never the legacy Steam synchronizer.
+    pub fn add_aurora_library_isolated(path: &Path) -> io::Result<()> {
+        register(path, &private_file()?, None)
+    }
+
+    impl LibraryCandidate {
+        /// UI confirmation checks the identity the picker actually displayed; never adopt a replacement SD.
+        pub fn add_aurora_library_isolated(&self) -> io::Result<()> {
+            register(&self.path, &private_file()?, Some(self))
+        }
+    }
+
+    // Existing parsers consume absolute paths one per line. This comment preserves that
+    // format while preventing later desktop/steamhost sync from exporting private roots.
+    pub(super) const PRIVATE_MARKER: &str = "# aurora-library: local-only";
+    const CONFIG_LIMIT: u64 = 1024 * 1024;
+
+    pub(super) fn private_roots(text: &str) -> Vec<PathBuf> {
+        text.lines().zip(text.lines().skip(1)).filter_map(|(mark, raw)| {
+            let path = Path::new(raw.trim());
+            (mark == PRIVATE_MARKER && check_path(path).is_ok()).then(|| path.to_owned())
+        }).collect()
+    }
+
+    pub(super) fn sync_exclusions() -> io::Result<Vec<PathBuf>> {
+        let Some(file) = libraries_file() else { return Ok(Vec::new()); };
+        Ok(private_roots(&read_config(&file, false)?))
+    }
+
+    fn read_config(file: &Path, for_update: bool) -> io::Result<String> {
+        let entry = match fs::symlink_metadata(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            other => other?,
+        };
+        if redirected(&entry) || !entry.is_file() { return Err(invalid("libraries.txt is not a regular file")); }
+        if for_update && entry.permissions().readonly() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only libraries.txt")); }
+        let mut opts = fs::File::options();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(0o4000); } // O_NONBLOCK
+        #[cfg(windows)]
+        { use std::os::windows::fs::OpenOptionsExt; opts.custom_flags(0x0020_0000); }
+        let f = opts.open(file)?;
+        let m = f.metadata()?;
+        if !m.is_file() || redirected(&m) { return Err(invalid("libraries.txt changed during validation")); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (m.dev(), m.ino()) != (entry.dev(), entry.ino()) { return Err(invalid("libraries.txt changed")); }
+        }
+        let mut text = String::new();
+        f.take(CONFIG_LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > CONFIG_LIMIT { return Err(invalid("libraries.txt is too large")); }
+        Ok(text)
+    }
+
+    fn replace_config(dir: &Directory, text: &[u8]) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        for _ in 0..32 {
+            let tmp = dir.anchor.join(format!(".libraries.{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            let mut f = match opts.open(&tmp) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                other => other?,
+            };
+            let result = f.write_all(text).and_then(|()| f.sync_all());
+            drop(f);
+            let result = result.and_then(|()| fs::rename(&tmp, dir.anchor.join("libraries.txt")));
+            if result.is_err() { let _ = fs::remove_file(tmp); }
+            return result;
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot reserve temporary libraries.txt"))
+    }
+
+    fn register(path: &Path, config: &Path, expected: Option<&LibraryCandidate>) -> io::Result<()> {
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writer = WRITER.lock().map_err(|_| io::Error::other("library configuration unavailable"))?;
+        let name = check_path(path)?;
+        if path.parent().is_none() { return Err(invalid("refusing filesystem root")); }
+        let root = Directory::open(path, false)?;
+        #[cfg(target_os = "linux")]
+        {
+            let identity = root.identity()?;
+            if expected.is_some_and(|c| c.identity != identity) {
+                return Err(invalid("selected volume changed; select it again"));
+            }
+            if path.starts_with("/run/media") && !media_mounts()?.iter().any(|(m, p)| *m == identity.0 && path.starts_with(p)) {
+                return Err(invalid("selected volume is no longer mounted read-write"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = expected;
+        check_apps(&root, false)?;
+        let dir = Directory::open(config.parent().ok_or_else(|| invalid("no settings folder"))?, true)?;
+        writable(&dir.anchor)?;
+        let mut text = read_config(&dir.anchor.join("libraries.txt"), true)?;
+        if text.lines().any(|line| same_library_path(Path::new(line.trim()), path)) { return check_apps(&root, true); }
+        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+        text.push_str(PRIVATE_MARKER);
+        text.push('\n');
+        text.push_str(name);
+        text.push('\n');
+        if text.len() as u64 > CONFIG_LIMIT { return Err(invalid("libraries.txt would exceed its size limit")); }
+        check_apps(&root, true)?;
+        replace_config(&dir, text.as_bytes())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Fixture(PathBuf);
+        impl Fixture {
+            fn new() -> Self {
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                loop {
+                    let path = std::env::temp_dir().join(format!("aurora-isolated-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+                    match fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create fixture: {e}"),
+                    }
+                }
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+
+        #[test]
+        fn private_registration_is_idempotent_and_never_touches_steam_vdf() {
+            let fixture = Fixture::new();
+            let root = fixture.0.join("target");
+            let cfg = fixture.0.join("Aurora").join("libraries.txt");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(cfg.parent().unwrap()).unwrap();
+            fs::write(&cfg, b"offline-drive").unwrap();
+            register(&root, &cfg, None).unwrap();
+            let apps = root.join("steamapps");
+            assert!(apps.is_dir());
+            assert!(!apps.join("libraryfolders.vdf").exists());
+            assert!(!root.join("config/libraryfolders.vdf").exists());
+            let expected = format!("offline-drive\n{PRIVATE_MARKER}\n{}\n", root.display());
+            let excluded = private_roots(&expected);
+            assert_eq!(excluded, [root.clone()]);
+            assert!(!crate::sync_nonprivate_steam_libraries(&root, std::slice::from_ref(&root), &excluded).unwrap());
+            assert!(!apps.join("libraryfolders.vdf").exists());
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), expected);
+            fs::write(apps.join("libraryfolders.vdf"), b"untouched: steamapps").unwrap();
+            fs::create_dir(root.join("config")).unwrap();
+            fs::write(root.join("config/libraryfolders.vdf"), b"untouched: config").unwrap();
+            register(&root, &cfg, None).unwrap();
+            assert!(!crate::sync_nonprivate_steam_libraries(&root, std::slice::from_ref(&root), &excluded).unwrap());
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), expected);
+            assert_eq!(fs::read(apps.join("libraryfolders.vdf")).unwrap(), b"untouched: steamapps");
+            assert_eq!(fs::read(root.join("config/libraryfolders.vdf")).unwrap(), b"untouched: config");
+            assert_eq!(fs::read_dir(cfg.parent().unwrap()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn refuses_missing_relative_traversal_and_readonly_without_registering() {
+            let fixture = Fixture::new();
+            let root = fixture.0.join("target");
+            let cfg = fixture.0.join("Aurora").join("libraries.txt");
+            for path in [root.clone(), PathBuf::from("relative"), fixture.0.join("other/../target")] {
+                assert!(register(&path, &cfg, None).is_err(), "{path:?}");
+            }
+            assert!(!root.exists());
+            fs::create_dir(&root).unwrap();
+            let original = fs::metadata(&root).unwrap().permissions();
+            let mut blocked = original.clone();
+            blocked.set_readonly(true);
+            fs::set_permissions(&root, blocked).unwrap();
+            let result = register(&root, &cfg, None);
+            fs::set_permissions(&root, original).unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(!cfg.exists());
+            assert!(!root.join("steamapps").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_ancestor_steamapps_and_config_symlinks() {
+            use std::os::unix::fs::symlink;
+            let fixture = Fixture::new();
+            let target = fixture.0.join("real");
+            let alias = fixture.0.join("alias");
+            let cfg = fixture.0.join("config/libraries.txt");
+            fs::create_dir_all(target.join("volume")).unwrap();
+            symlink(&target, &alias).unwrap();
+            assert!(register(&alias.join("volume"), &cfg, None).is_err());
+            assert!(!target.join("volume/steamapps").exists());
+            symlink(&alias, target.join("volume/steamapps")).unwrap();
+            assert!(register(&target.join("volume"), &cfg, None).is_err());
+            fs::remove_file(target.join("volume/steamapps")).unwrap();
+            fs::create_dir(cfg.parent().unwrap()).unwrap();
+            let guard = fixture.0.join("guard");
+            fs::write(&guard, "preserve").unwrap();
+            symlink(&guard, &cfg).unwrap();
+            assert!(register(&target.join("volume"), &cfg, None).is_err());
+            assert_eq!(fs::read_to_string(&guard).unwrap(), "preserve");
+            assert!(!target.join("volume/steamapps").exists());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn changed_candidate_identity_never_registers_a_replacement() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("target");
+            let cfg = fixture.0.join("config/libraries.txt");
+            fs::create_dir(&path).unwrap();
+            let shown = LibraryCandidate { identity: Directory::open(&path, false).unwrap().identity().unwrap(),
+                available_bytes: 1, path: path.clone() };
+            fs::rename(&path, fixture.0.join("old")).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(register(&path, &cfg, Some(&shown)).is_err());
+            assert!(!path.join("steamapps").exists());
+            assert!(!cfg.exists());
+        }
+    }
 }
 
 /// Remember a library folder (and give it a `steamapps` folder).
@@ -437,9 +864,15 @@ fn same_library_path(a: &Path, b: &Path) -> bool {
 ///
 /// Returns `Ok(true)` if any `libraryfolders.vdf` file was updated.
 pub fn sync_steam_library_folders(steam_root: &Path, libraries: &[PathBuf]) -> std::io::Result<bool> {
+    let excluded = isolated_library::sync_exclusions()?;
+    sync_nonprivate_steam_libraries(steam_root, libraries, &excluded)
+}
+
+fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], excluded: &[PathBuf]) -> std::io::Result<bool> {
     let valid_libs: Vec<&Path> = libraries
         .iter()
         .map(PathBuf::as_path)
+        .filter(|lib| !excluded.iter().any(|p| same_library_path(p, lib)))
         .filter(|lib| lib.join("steamapps").is_dir())
         .collect();
     if valid_libs.is_empty() {

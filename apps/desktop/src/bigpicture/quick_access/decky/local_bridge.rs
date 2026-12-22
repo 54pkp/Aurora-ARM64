@@ -24,6 +24,12 @@ mod procfs;
 mod protocol;
 mod wine_cellar;
 
+/// Routing hint only: reserve declared names for the dedicated review flow.
+/// Never grants a capability; the bridge still verifies version, hashes, peer and consent.
+pub(super) fn is_declared_plugin(plugin: &super::inventory::Plugin) -> bool {
+    declaration::candidate(plugin).is_some()
+}
+
 pub(super) use declaration::REVIEW_ID;
 pub(super) use manager::{
     BridgeCommand, BridgeOutput, BridgeStatus, Prepared, prepare, start,

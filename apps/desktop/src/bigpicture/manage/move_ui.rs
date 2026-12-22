@@ -412,6 +412,139 @@ fn complete_pair(incomplete: &[PathBuf], from: &Path, to: &Path) -> bool {
     !incomplete.iter().any(|root| root == from || root == to)
 }
 
+// A local scan can remove the InstalledGame row entirely, so the normal move
+// renderer may not run on the frame after the card disappears. Remember only
+// the last source shown in this account, app, viewport and visit. Never infer
+// that an uninstalled game belongs on removable storage.
+#[derive(Clone, PartialEq)]
+struct MoveSourceVisit {
+    owner: model::SteamId,
+    game: AppId,
+    page: u64,
+    root: std::sync::Arc<Path>,
+    missing: bool,
+}
+
+fn source_key(ctx: &egui::Context) -> Id {
+    Id::unique(("manage-move-source", ctx.viewport_id()))
+}
+
+fn remember_source(ctx: &egui::Context, owner: model::SteamId, game: AppId, page: u64,
+                   root: &Path, missing: bool) -> bool {
+    // Resolve viewport_id before grabbing egui's data lock, never inside it.
+    let key = source_key(ctx);
+    ctx.data_mut(|d| {
+        if d.get_temp::<MoveSourceVisit>(key).is_some_and(|s| {
+            (s.owner, s.game, s.page, s.missing) == (owner, game, page, missing) && s.root.as_ref() == root
+        }) { return false; }
+        d.insert_temp(key, MoveSourceVisit { owner, game, page, root: root.into(), missing });
+        true
+    })
+}
+
+fn missing_origin<'a>(
+    previous: Option<&'a MoveSourceVisit>, owner: model::SteamId, game: AppId, page: u64,
+    current: Option<&'a Path>, present: impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    let previous = previous.filter(|p| (p.owner, p.game, p.page) == (owner, game, page));
+    // Do not silently substitute another copy on the internal drive.
+    previous.map(|p| p.root.as_ref()).filter(|root| !present(root))
+        .or_else(|| current.filter(|root| !present(root)))
+}
+
+fn source_available(libraries: &[PathBuf], root: &Path) -> bool {
+    libraries.iter().any(|p| p == root)
+        && !matches!(local::odin_storage::scanned_library(root),
+                     Err(StorageError::Unavailable | StorageError::LibraryChanged))
+}
+
+fn rescan_requested(activated: bool, fresh: bool, allowed: bool) -> Option<extensions::Action> {
+    (activated && fresh && allowed).then_some(extensions::Action::ReloadLocal)
+}
+
+fn missing_source_row(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, game: AppId,
+    root: &Path, busy: bool, y: &mut f32, left: f32, width: f32,
+) {
+    let ctx = ui.ctx();
+    let owner = f.app.state.steam_id;
+    let first = remember_source(ctx, owner, game, bp.page_since.to_bits(), root, true);
+
+    // Dropping the probe and consent cannot dispatch a move. A press meant for
+    // Confirm or Uninstall must never activate the recovery control this visit.
+    bp.manage.review = None;
+    bp.manage.confirm_uninstall = false;
+    bp.manage.next_focus = None;
+    let safe = Id::unique(("manage-move-rescan", owner, game));
+    let visible = ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
+        && bp.quick_access.is_none() && super::super::handoff::focused(ctx);
+    if first && visible {
+        bp.preferred = Some(safe);
+        bp.focus.current = Some(safe);
+        bp.focus.pause_frame();
+        ctx.request_repaint();
+    }
+    let s = f.s;
+    let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::AMBER } else { f.t.away };
+    *y = paint::wrapped(ui.painter(), pos2(left, *y),
+        t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries."),
+        w::font(18.0 * s), color, width, usize::MAX).bottom() + 10.0 * s;
+    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
+    let hit = compact_row(bp, ui, f, safe, rect, icons::DRIVES, t!("Rescan libraries"),
+        if busy { t!("Busy") } else { "" });
+    *y = rect.bottom() + (8.0 * s).max(6.0);
+    let allowed = visible && !busy && !bp.focus.moved && !f.app.demo && !f.app.exiting
+        && owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
+        && ctx.current_pass_index() == 0;
+    if let Some(action) = rescan_requested(hit.activated, !first, allowed) {
+        if !f.actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
+            super::super::screens::forget_folder_check(ctx);
+            f.actions.push(action);
+        }
+        bp.focus.current = Some(safe);
+        bp.focus.pause_frame();
+        ctx.request_repaint();
+    }
+}
+
+// Called before install/retry actions in both skins, including when a new scan
+// removed the row so the normal move section cannot be entered.
+pub(super) fn missing_source_before_actions(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, busy: bool,
+    y: &mut f32, width: f32,
+) -> bool {
+    if f.app.demo || f.app.exiting || f.app.state.steam_id == 0
+        || f.app.state.phase != client::state::Phase::LoggedIn { return false; }
+    let key = source_key(ui.ctx());
+    let old = ui.ctx().data(|d| d.get_temp::<MoveSourceVisit>(key));
+    let live = bp.installation(f.app, id);
+    if live.is_some_and(|g| is_soundtrack_target(&f.app.state, &f.app.local, g)) { return false; }
+    let root = missing_origin(old.as_ref(), f.app.state.steam_id, id, bp.page_since.to_bits(),
+        live.map(|g| g.library.as_path()), |p| source_available(&f.app.local.libraries, p))
+        .map(Path::to_owned);
+    if let Some(root) = root {
+        let left = f.view.left() + f.pad;
+        missing_source_row(bp, ui, f, id, &root, busy, y, left, width);
+        return true;
+    }
+    // A confirmed uninstall while the volume is still present is not a lost card.
+    if let Some(g) = live {
+        remember_source(ui.ctx(), f.app.state.steam_id, id, bp.page_since.to_bits(), &g.library, false);
+    } else if old.is_some() {
+        ui.ctx().data_mut(|d| d.remove::<MoveSourceVisit>(key));
+    }
+    false
+}
+
+fn move_save_protection_note() -> &'static str {
+    t!("Installed content and its library records move, including saves inside the game folder. Other local saves and Steam Cloud data stay in place. If either library has a Proton prefix for this game, the move stops without overwriting it.")
+}
+
+fn paint_move_save_protection(ui: &Ui, left: f32, y: f32, width: f32, scale: f32, color: egui::Color32) -> f32 {
+    paint::wrapped(ui.painter(), pos2(left, y), move_save_protection_note(),
+        w::font(18.0 * scale), color, width, usize::MAX).bottom() + 10.0 * scale
+}
+
 pub(super) fn show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -451,16 +584,18 @@ pub(super) fn show(
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
     let enabled = !busy && interactable;
+    let source_present = source_available(&f.app.local.libraries, &g.library);
+    if !source_present {
+        missing_source_row(bp, ui, f, id, &g.library, busy, y, left, width);
+        return;
+    }
     // The picker shows the configured path. The scanner may report the
     // same destination by its canonical root instead. No I/O in this loop.
     let complete = |dest: &Path, root: &Path| {
         let incomplete = &f.app.local.incomplete_scans;
         complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
     };
-    let source_present = f.app.local.libraries.contains(&g.library);
-    let source_lib = source_present
-        .then(|| local::odin_storage::scanned_library(&g.library).ok())
-        .flatten();
+    let source_lib = local::odin_storage::scanned_library(&g.library).ok();
     let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let had_review = bp.manage.review.is_some();
     let next = bp.manage.next_focus.take();
@@ -478,7 +613,7 @@ pub(super) fn show(
             && r.updated == g.last_updated
             && r.size == g.size_on_disk
             && r.state == g.state
-            && source_present && f.app.local.libraries.contains(&r.destination)
+            && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
@@ -511,6 +646,9 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
+        // Read-only on every confirmation (including a same-mount rename);
+        // neither a focused action nor proof that cloud sync has completed.
+        *y = paint_move_save_protection(ui, left, *y, width, s, c_dim);
         if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
             *y = paint::wrapped(
                 ui.painter(),
@@ -695,7 +833,7 @@ pub(super) fn show(
         );
         let choice = if is_same {
             Err(StorageError::Occupied)
-        } else if source_present && dest_present {
+        } else if dest_present {
             Selection::capture(&g.library, &dest)
         } else {
             Err(StorageError::Unavailable)
@@ -792,6 +930,41 @@ pub(super) fn show(
         .bottom()
             + 10.0 * s;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm() {
+    let old = MoveSourceVisit { owner: 3, game: 17, page: 9, root: Path::new("card").into(), missing: false };
+    let card = old.root.as_ref();
+    let internal = Path::new("internal");
+    let mounted = |p: &Path| p == internal;
+    assert_eq!(missing_origin(None, 3, 17, 9, Some(card), mounted), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 17, 9, None, mounted), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(internal), mounted), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(card), |_| true), None);
+    for (owner, game, page) in [(4, 17, 9), (3, 12, 9), (3, 17, 10)] {
+        assert_eq!(missing_origin(Some(&old), owner, game, page, None, mounted), None);
+    }
+    assert!(rescan_requested(true, false, true).is_none());
+    assert!(rescan_requested(true, true, false).is_none());
+    assert!(rescan_requested(false, true, true).is_none());
+    assert!(matches!(rescan_requested(true, true, true), Some(extensions::Action::ReloadLocal)));
+}
+
+#[cfg(test)]
+#[test]
+fn every_move_review_explains_save_protection_independently_of_capacity_probe() {
+    assert!(format_preflight_space_line(0, true).is_none());
+    let ctx = egui::Context::default();
+    let out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0))), ..Default::default()
+    }, |ui| {
+        let next = paint_move_save_protection(ui, 16.0, 20.0, 360.0, 1.0, egui::Color32::WHITE);
+        assert!(next > 30.0, "note must reserve space above the confirmation buttons");
+    });
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+        if text.galley.job.text == move_save_protection_note())));
 }
 
 #[cfg(test)]

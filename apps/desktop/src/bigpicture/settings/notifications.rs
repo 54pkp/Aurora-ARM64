@@ -95,11 +95,50 @@ pub(super) fn set_osk_position(
     settings.osk_prefs.position = target;
     settings.osk_prefs.sanitize();
     save(&settings.osk_prefs);
-    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+    publish_osk_prefs(ctx, &settings.osk_prefs);
 }
 
+// draw_settings_dropdown_host takes a synchronous FnOnce(&OskPreferences)
+// without a Frame. Transfer that one save's receipt into its owning egui
+// context in publish_osk_prefs; never keep warnings shared across UI frames.
+thread_local! {
+    static OSK_DROPDOWN_FEEDBACK: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+const OSK_WARNING_KEY: &str = "aurora_osk_save_warning";
+
+fn report_osk_save(result: std::io::Result<()>, emit: impl FnOnce(Action)) {
+    if let Err(error) = result {
+        tracing::warn!(kind = ?error.kind(), "could not persist on-screen keyboard preferences");
+        emit(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
+    }
+}
+
+pub(super) fn persist_osk_prefs_or_toast(prefs: &OskPreferences, emit: impl FnOnce(Action)) {
+    report_osk_save(prefs.save_to_disk(), emit);
+}
+
+// Signature shared with the full-screen dropdown host and its offscreen tests.
 pub(super) fn persist_osk_prefs(prefs: &OskPreferences) {
-    let _ = prefs.save_to_disk();
+    persist_osk_prefs_or_toast(prefs, defer_osk_dropdown_feedback);
+}
+
+fn defer_osk_dropdown_feedback(action: Action) {
+    if let Action::Toast(message) = action {
+        OSK_DROPDOWN_FEEDBACK.set(Some(message));
+    }
+}
+
+fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
+    let warning = OSK_DROPDOWN_FEEDBACK.take();
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone());
+        let id = Id::unique(OSK_WARNING_KEY);
+        if let Some(message) = warning {
+            d.insert_temp(id, message);
+        } else {
+            d.remove::<String>(id);
+        }
+    });
 }
 
 pub(super) fn set_osk_theme(
@@ -110,7 +149,7 @@ pub(super) fn set_osk_theme(
     settings.osk_prefs.theme = target;
     settings.osk_prefs.sanitize();
     save(&settings.osk_prefs);
-    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), settings.osk_prefs.clone()));
+    publish_osk_prefs(ctx, &settings.osk_prefs);
 }
 
 pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
@@ -122,9 +161,11 @@ pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
         prefs.theme.display_name(lang).to_string(),
         theme_idx == 0,
         theme_idx + 1 >= OskThemePreset::ALL.len(),
-        step_act(|bp, _, ctx, delta| {
+        step_act(|bp, f, ctx, delta| {
             let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
-            set_osk_theme(&mut bp.settings, ctx, target, persist_osk_prefs);
+            set_osk_theme(&mut bp.settings, ctx, target, |prefs| {
+                persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a));
+            });
         }),
     )
 }
@@ -138,9 +179,11 @@ pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row 
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
         pos_idx + 1 >= OskPositionMode::ALL.len(),
-        step_act(|bp, _, ctx, delta| {
+        step_act(|bp, f, ctx, delta| {
             let target = step_osk_position(bp.settings.osk_prefs.position, delta);
-            set_osk_position(&mut bp.settings, ctx, target, persist_osk_prefs);
+            set_osk_position(&mut bp.settings, ctx, target, |prefs| {
+                persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a));
+            });
         }),
     )
 }
@@ -633,8 +676,7 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
         bp.settings.osk_prefs = OskPreferences::load_or_default();
-        let loaded = bp.settings.osk_prefs.clone();
-        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), loaded));
+        publish_osk_prefs(ctx, &bp.settings.osk_prefs);
     }
     let lang = i18n::language();
     let prefs = bp.settings.osk_prefs.clone().sanitized();
@@ -668,12 +710,11 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             prefs.scale_pct <= osk_prefs::SCALE_PCT_MIN,
             prefs.scale_pct >= osk_prefs::SCALE_PCT_MAX,
             scale_frac,
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let next = step_osk_scale_pct(bp.settings.osk_prefs.scale_pct, delta);
                 bp.settings.osk_prefs.set_scale_pct(next);
-                let _ = bp.settings.osk_prefs.save_to_disk();
-                let updated = bp.settings.osk_prefs.clone();
-                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
         slider_choice(
@@ -684,12 +725,11 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             prefs.opacity_pct <= osk_prefs::OPACITY_PCT_MIN,
             prefs.opacity_pct >= osk_prefs::OPACITY_PCT_MAX,
             opacity_frac,
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let next = step_osk_opacity_pct(bp.settings.osk_prefs.opacity_pct, delta);
                 bp.settings.osk_prefs.set_opacity_pct(next);
-                let _ = bp.settings.osk_prefs.save_to_disk();
-                let updated = bp.settings.osk_prefs.clone();
-                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
         slider_choice(
@@ -700,15 +740,14 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
             prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
             sens_frac,
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let next = step_osk_trackpad_sensitivity_pct(
                     bp.settings.osk_prefs.trackpad_sensitivity_pct,
                     delta,
                 );
                 bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
-                let _ = bp.settings.osk_prefs.save_to_disk();
-                let updated = bp.settings.osk_prefs.clone();
-                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
         toggle(
@@ -716,12 +755,11 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             t!("Key hover haptics"),
             t!("Play a subtle rumble pulse when moving focus across virtual keys."),
             prefs.key_hover_haptics,
-            act(|bp, _, ctx| {
+            act(|bp, f, ctx| {
                 bp.settings.osk_prefs.key_hover_haptics =
                     !bp.settings.osk_prefs.key_hover_haptics;
-                let _ = bp.settings.osk_prefs.save_to_disk();
-                let updated = bp.settings.osk_prefs.clone();
-                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
         Row::Info {
@@ -750,14 +788,16 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             note,
             enabled_now,
             !is_last_enabled,
-            act(move |bp, _, ctx| {
+            act(move |bp, f, ctx| {
                 if bp.settings.osk_prefs.toggle_language(input_lang) {
-                    let _ = bp.settings.osk_prefs.save_to_disk();
-                    let updated = bp.settings.osk_prefs.clone();
-                    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                    publish_osk_prefs(ctx, &bp.settings.osk_prefs);
                 }
             }),
         ));
+    }
+    if let Some(message) = ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))) {
+        out.insert(0, Row::Info { label: message, value: String::new() });
     }
     out
 }
@@ -784,6 +824,37 @@ mod notif_persist_tests {
             assert_eq!(shown, active);
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn osk_save_failure_keeps_live_choice_and_success_really_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"existing file").unwrap();
+        let mut prefs = OskPreferences::default();
+        prefs.set_scale_pct(125);
+        let path = blocker.join("osk_prefs.json");
+        let mut actions = Vec::new();
+        report_osk_save(prefs.save_to_path(&path), |a| actions.push(a));
+        assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+            if message == t!("Settings applied for this session, but failed to save to disk.")));
+        assert_eq!(prefs.scale_pct, 125);
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"existing file");
+
+        let ctx = egui::Context::default();
+        report_osk_save(prefs.save_to_path(&path), defer_osk_dropdown_feedback);
+        publish_osk_prefs(&ctx, &prefs);
+        let receipt = || ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY)));
+        assert_eq!(receipt().as_deref(), Some(t!("Settings applied for this session, but failed to save to disk.")));
+        assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(prefs.clone()));
+        let other_view = egui::Context::default();
+        assert!(other_view.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))).is_none());
+
+        let good = dir.path().join("osk_prefs.json");
+        report_osk_save(prefs.save_to_path(&good), |_| panic!("successful save must be quiet"));
+        publish_osk_prefs(&ctx, &prefs);
+        assert!(receipt().is_none());
+        assert_eq!(OskPreferences::load_from_path(&good), prefs);
     }
 
     #[test]

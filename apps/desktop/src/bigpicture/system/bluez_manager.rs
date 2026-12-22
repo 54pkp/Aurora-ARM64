@@ -676,12 +676,19 @@ pub fn build_pair_and_connect_cmds(mac: &str) -> Result<Vec<ArgvCommand>, BluezE
 }
 
 /// A request belongs to exactly one locally initiated pairing session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BtPairPromptKind {
+    ConfirmPasskey(u32),
+    AuthorizeJustWorks,
+    DisplayPasskey { passkey: u32, entered: u16 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BtPasskeyPrompt {
     pub id: u64,
     pub mac: String,
     pub device_name: String,
-    pub passkey: u32,
+    pub kind: BtPairPromptKind,
     pub requested_at: Instant,
 }
 
@@ -689,15 +696,29 @@ pub(crate) struct BtPasskeyPrompt {
 pub(crate) enum BtPairDecision { Confirm, Reject, Cancel }
 
 pub(crate) fn format_passkey_six_digits(key: u32) -> String {
-    // RequestConfirmation rejects out-of-range values, never truncate a key.
     format!("{:03} {:03}", key / 1000, key % 1000)
 }
+
+type PairAnswer = tokio::sync::oneshot::Sender<BtPairDecision>;
+#[cfg(any(target_os = "linux", test))]
+type PairResponse = tokio::sync::oneshot::Receiver<BtPairDecision>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairPhase { Ready, Decision, Keyboard, Finished }
 
 struct PairState {
     active: bool,
     visible_at: Instant,
-    used: bool,
-    pending: Option<(BtPasskeyPrompt, tokio::sync::oneshot::Sender<BtPairDecision>)>,
+    phase: PairPhase,
+    // DisplayPasskey is a notification, never a request the UI can approve.
+    pending: Option<(BtPasskeyPrompt, Option<PairAnswer>)>,
+}
+
+impl PairState {
+    fn cancel(&mut self) {
+        self.active = false;
+        if let Some((_, Some(tx))) = self.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
+    }
 }
 
 pub(crate) struct BtPairSession {
@@ -711,7 +732,7 @@ const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
         Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, visible_at: Instant::now(), used: false, pending: None,
+            active: true, visible_at: Instant::now(), phase: PairPhase::Ready, pending: None,
         }) })
     }
 
@@ -723,10 +744,7 @@ impl BtPairSession {
         let view_lost = now.saturating_duration_since(state.visible_at) >= PAIR_VIEW_LEASE;
         let stale = state.pending.as_ref().is_some_and(|(p, _)|
             now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT);
-        if view_lost || stale {
-            state.active = false;
-            if let Some((_, tx)) = state.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
-        }
+        if view_lost || stale { state.cancel(); }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -746,32 +764,104 @@ impl BtPairSession {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn request(&self, passkey: u32) -> Option<tokio::sync::oneshot::Receiver<BtPairDecision>> {
+    fn prompt(&self, kind: BtPairPromptKind, now: Instant) -> BtPasskeyPrompt {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        BtPasskeyPrompt { id: NEXT.fetch_add(1, AtomicOrdering::Relaxed), mac: self.mac.clone(),
+            device_name: self.device_name.clone(), kind, requested_at: now }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn request(&self, kind: BtPairPromptKind) -> Option<PairResponse> {
+        use BtPairPromptKind::{AuthorizeJustWorks, ConfirmPasskey};
+        if !matches!(kind, AuthorizeJustWorks | ConfirmPasskey(0..=999_999)) { return None; }
         let now = Instant::now();
         let mut s = self.locked();
         Self::expire(&mut s, now);
-        if !s.active || s.used || passkey > 999_999 { return None; }
+        if !s.active || s.phase != PairPhase::Ready { return None; }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        s.used = true;
-        s.pending = Some((BtPasskeyPrompt { id: NEXT.fetch_add(1, AtomicOrdering::Relaxed),
-            device_name: self.device_name.clone(), mac: self.mac.clone(), passkey, requested_at: now }, tx));
+        s.phase = PairPhase::Decision;
+        s.pending = Some((self.prompt(kind, now), Some(tx)));
         Some(rx)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn display(&self, passkey: u32, entered: u16) -> bool {
+        use BtPairPromptKind::DisplayPasskey;
+        if passkey > 999_999 || entered > 6 { return false; }
+        let now = Instant::now();
+        let mut s = self.locked();
+        Self::expire(&mut s, now);
+        if !s.active { return false; }
+        let kind = DisplayPasskey { passkey, entered };
+        if let Some((prompt, None)) = &mut s.pending {
+            if matches!(prompt.kind, DisplayPasskey { passkey: key, .. } if key == passkey) {
+                // Backspace/clear can decrease the count. Keep the original id and deadline.
+                prompt.kind = kind;
+                return true;
+            }
+        }
+        if s.phase != PairPhase::Ready { return false; }
+        s.phase = PairPhase::Keyboard;
+        s.pending = Some((self.prompt(kind, now), None));
+        true
     }
 
     pub(crate) fn answer(&self, id: u64, choice: BtPairDecision) -> bool {
         let mut s = self.locked();
         Self::expire(&mut s, Instant::now());
-        if !s.active || !s.pending.as_ref().is_some_and(|(p, _)| p.id == id) { return false; }
+        if !s.active || !s.pending.as_ref().is_some_and(|(p, tx)|
+            p.id == id && (tx.is_some() || choice != BtPairDecision::Confirm)) { return false; }
         let (_, tx) = s.pending.take().expect("checked above under lock");
         if choice != BtPairDecision::Confirm { s.active = false; }
-        tx.send(choice).is_ok()
+        if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel(); return false; }
+        true
     }
 
-    pub(crate) fn cancel(&self) {
+    #[cfg(any(target_os = "linux", test))]
+    fn daemon_cancel(&self) {
         let mut s = self.locked();
-        s.active = false;
-        if let Some((_, tx)) = s.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
+        // Agent1.Cancel also means "stop displaying this keyboard passkey".
+        // It is not a success receipt; Device1.Pair and Paired remain authoritative.
+        Self::expire(&mut s, Instant::now());
+        match s.phase {
+            PairPhase::Keyboard => s.pending = None,
+            PairPhase::Finished => (),
+            _ => s.cancel(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_pair(&self) -> bool {
+        let mut s = self.locked();
+        Self::expire(&mut s, Instant::now());
+        if !s.active || matches!(&s.pending, Some((_, Some(_)))) { return false; }
+        s.phase = PairPhase::Finished;
+        s.pending = None;
+        true
+    }
+
+    pub(crate) fn cancel(&self) { self.locked().cancel(); }
+}
+
+/// Fixed when the dedicated, non-default agent is registered for a selected device.
+#[cfg(any(target_os = "linux", test))]
+struct PairBinding { owner: String, device: String }
+
+#[cfg(any(target_os = "linux", test))]
+impl PairBinding {
+    fn is_owner(&self, sender: Option<&str>) -> bool { sender == Some(self.owner.as_str()) }
+
+    fn selected(&self, sender: Option<&str>, device: &str) -> bool {
+        self.is_owner(sender) && device == self.device.as_str()
+    }
+
+    fn request(&self, sender: Option<&str>, device: &str, session: &BtPairSession, kind: BtPairPromptKind) -> Option<PairResponse> {
+        if !self.selected(sender, device) { return None; }
+        session.request(kind)
+    }
+
+    fn display(&self, sender: Option<&str>, device: &str, session: &BtPairSession, passkey: u32, entered: u16) -> bool {
+        self.selected(sender, device) && session.display(passkey, entered)
     }
 }
 
@@ -1021,21 +1111,27 @@ pub(crate) mod native {
     }
 
     struct PairAgent {
-        owner: String,
+        binding: PairBinding,
         unregistering: Arc<AtomicBool>,
-        device: String,
         session: Arc<BtPairSession>,
         ctx: egui::Context,
     }
 
     impl PairAgent {
         fn sender(&self, header: &zbus::message::Header<'_>) -> Result<(), AgentError> {
-            if header.sender().is_some_and(|n| n.as_str() == self.owner) { Ok(()) }
+            if self.binding.is_owner(header.sender().map(|name| name.as_str())) { Ok(()) }
             else { Err(AgentError::Rejected("Not the active BlueZ daemon".into())) }
         }
-        fn stop(&self, header: &zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.sender(header)?;
-            self.session.cancel(); self.ctx.request_repaint(); Ok(())
+
+        async fn ask(&self, header: &zbus::message::Header<'_>, device: &OwnedObjectPath, kind: BtPairPromptKind) -> Result<(), AgentError> {
+            let rx = self.binding.request(header.sender().map(|n| n.as_str()), device.as_str(), &self.session, kind)
+                .ok_or_else(|| AgentError::Rejected("Not an available request for the selected device".into()))?;
+            self.ctx.request_repaint();
+            match tokio::time::timeout(PAIR_PROMPT_TIMEOUT, rx).await {
+                Ok(Ok(BtPairDecision::Confirm)) if self.session.active() => Ok(()),
+                Ok(Ok(BtPairDecision::Reject)) => Err(AgentError::Rejected("User declined pairing".into())),
+                _ => { self.session.cancel(); self.ctx.request_repaint(); Err(AgentError::Canceled("Pairing canceled".into())) }
+            }
         }
     }
 
@@ -1043,38 +1139,37 @@ pub(crate) mod native {
     impl PairAgent {
         async fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32,
             #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.sender(&header)?;
-            if device.as_str() != self.device.as_str() || passkey > 999_999 {
-                return Err(AgentError::Rejected("Not the selected device or invalid passkey".into()));
+            self.ask(&header, &device, BtPairPromptKind::ConfirmPasskey(passkey)).await
+        }
+        async fn request_authorization(&self, device: OwnedObjectPath,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            self.ask(&header, &device, BtPairPromptKind::AuthorizeJustWorks).await
+        }
+        async fn display_passkey(&self, device: OwnedObjectPath, passkey: u32, entered: u16,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
+            if !self.binding.display(header.sender().map(|n| n.as_str()), device.as_str(), &self.session, passkey, entered) {
+                return Err(AgentError::Rejected("Not an active keyboard display for the selected device".into()));
             }
-            let rx = self.session.request(passkey).ok_or_else(|| AgentError::Rejected("No available pairing request".into()))?;
             self.ctx.request_repaint();
-            let choice = tokio::time::timeout(PAIR_PROMPT_TIMEOUT, rx).await;
-            match choice {
-                Ok(Ok(BtPairDecision::Confirm)) if self.session.active() => Ok(()),
-                Ok(Ok(BtPairDecision::Reject)) => Err(AgentError::Rejected("User rejected comparison".into())),
-                _ => { self.session.cancel(); self.ctx.request_repaint(); Err(AgentError::Canceled("Pairing canceled".into())) }
-            }
+            Ok(())
         }
         async fn cancel(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.stop(&header)
+            self.sender(&header)?;
+            self.session.daemon_cancel(); self.ctx.request_repaint(); Ok(())
         }
         async fn release(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
             self.sender(&header)?;
-            if self.unregistering.load(AtomicOrdering::Acquire) { Ok(()) } else { self.stop(&header) }
+            if !self.unregistering.load(AtomicOrdering::Acquire) {
+                self.session.cancel(); self.ctx.request_repaint();
+            }
+            Ok(())
         }
-        // No incoming pairing or authorization of services by implication.
+        // Pairing does not authorize any service on this or another device.
         async fn authorize_service(&self, device: OwnedObjectPath, uuid: &str,
             #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
             self.sender(&header)?;
             let _ = (device, uuid);
             Err(AgentError::Rejected("Service authorization is not granted by pairing".into()))
-        }
-        async fn request_authorization(&self, device: OwnedObjectPath,
-            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.sender(&header)?;
-            let _ = device;
-            Err(AgentError::Rejected("Incoming pairing not requested".into()))
         }
     }
 
@@ -1090,7 +1185,7 @@ pub(crate) mod native {
             Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|e| e.to_string())?;
         let owner: zbus::names::OwnedUniqueName = owner_reply.body().deserialize().map_err(|e| e.to_string())?;
         let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
-        bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), owner: owner.as_str().into(), device: device.clone(),
+        bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
             session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
         if !session.active() { return Err("Pairing canceled".into()); }
         bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
@@ -1098,6 +1193,7 @@ pub(crate) mod native {
         let pair = async {
             if !session.active() { return Err("Pairing canceled".to_owned()); }
             bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await.map_err(|e| e.to_string())?;
+            if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
             Ok(())
         };
         let canceled = async {
@@ -1354,12 +1450,12 @@ mod wave8_pair_tests {
         assert_eq!(format_passkey_six_digits(42), "000 042");
         assert_eq!(format_passkey_six_digits(123456), "123 456");
         let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
-        assert!(session.visible_prompt().is_none()); // No challenge for Just Works.
-        assert!(session.request(1_000_000).is_none());
-        let mut rx = session.request(42).unwrap();
+        assert!(session.visible_prompt().is_none()); // No prompt until BlueZ requests one.
+        assert!(session.request(BtPairPromptKind::ConfirmPasskey(1_000_000)).is_none());
+        let mut rx = session.request(BtPairPromptKind::ConfirmPasskey(42)).unwrap();
         let prompt = session.visible_prompt().unwrap();
-        assert_eq!(prompt.mac, session.mac); assert_eq!(prompt.passkey, 42);
-        assert!(session.request(17).is_none());
+        assert_eq!(prompt.mac, session.mac); assert_eq!(prompt.kind, BtPairPromptKind::ConfirmPasskey(42));
+        assert!(session.request(BtPairPromptKind::ConfirmPasskey(17)).is_none());
         assert!(!session.answer(prompt.id + 1, BtPairDecision::Confirm));
         assert!(session.answer(prompt.id, BtPairDecision::Confirm));
         assert_eq!(rx.try_recv(), Ok(BtPairDecision::Confirm));
@@ -1371,7 +1467,7 @@ mod wave8_pair_tests {
     fn daemon_cancel_and_expiry_do_not_leave_a_confirmable_request() {
         for expired in [false, true] {
             let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
-            let mut rx = session.request(0).unwrap();
+            let mut rx = session.request(BtPairPromptKind::ConfirmPasskey(0)).unwrap();
             let id = session.visible_prompt().unwrap().id;
             if expired {
                 let mut state = session.locked();
@@ -1383,5 +1479,112 @@ mod wave8_pair_tests {
             assert!(session.visible_prompt().is_none());
             assert!(!session.answer(id, BtPairDecision::Confirm));
         }
+    }
+
+    fn selected_fixture() -> (PairBinding, Arc<BtPairSession>) {
+        (PairBinding { owner: ":1.42".into(), device: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into() },
+         BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into()))
+    }
+
+    #[test]
+    fn justworks_requires_the_pinned_sender_exact_path_and_explicit_decision() {
+        use BtPairPromptKind::AuthorizeJustWorks;
+        for choice in [BtPairDecision::Confirm, BtPairDecision::Reject] {
+            let (binding, session) = selected_fixture();
+            let selected = binding.device.as_str();
+            for (sender, device) in [(None, selected), (Some(":1.43"), selected),
+                (Some("org.bluez"), selected),
+                (Some(":1.42"), "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+                (Some(":1.42"), "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_00")] {
+                assert!(binding.request(sender, device, &session, AuthorizeJustWorks).is_none());
+                assert!(!binding.display(sender, device, &session, 42, 0));
+                assert!(session.visible_prompt().is_none());
+            }
+            let mut rx = binding.request(Some(":1.42"), selected, &session, AuthorizeJustWorks).unwrap();
+            assert!(rx.try_recv().is_err()); // No silent success before a user decision.
+            let p = session.visible_prompt().unwrap();
+            assert_eq!(p.kind, AuthorizeJustWorks);
+            assert!(!session.finish_pair()); // A pending decision is not a completed Pair.
+            assert!(!binding.display(Some(":1.42"), selected, &session, 42, 0));
+            assert!(session.answer(p.id, choice));
+            assert_eq!(rx.try_recv(), Ok(choice));
+            assert_eq!(session.active(), choice == BtPairDecision::Confirm);
+            assert!(binding.request(Some(":1.42"), selected, &session, AuthorizeJustWorks).is_none());
+        }
+    }
+
+    #[test]
+    fn keyboard_updates_keep_id_and_deadline_and_cannot_approve_pairing() {
+        use BtPairPromptKind::{AuthorizeJustWorks, DisplayPasskey};
+        let (binding, session) = selected_fixture();
+        let show = |key, entered| binding.display(Some(":1.42"), &binding.device, &session, key, entered);
+        assert!(!show(1_000_000, 0)); assert!(!show(42, 7));
+        assert!(show(42, 0));
+        let first = session.visible_prompt().unwrap();
+        for entered in [1, 4, 3, 6, 6] {
+            assert!(show(42, entered));
+            let updated = session.visible_prompt().unwrap();
+            assert_eq!((updated.id, updated.requested_at), (first.id, first.requested_at));
+            assert_eq!(updated.kind, DisplayPasskey { passkey: 42, entered });
+        }
+        assert!(!show(43, 1)); assert!(!show(42, 7));
+        assert!(!session.answer(first.id + 1, BtPairDecision::Reject));
+        assert!(!session.answer(first.id, BtPairDecision::Confirm));
+        assert!(session.request(AuthorizeJustWorks).is_none());
+        assert!(session.answer(first.id, BtPairDecision::Reject));
+        assert!(!session.active()); assert!(session.visible_prompt().is_none()); assert!(!show(42, 0));
+    }
+
+    #[test]
+    fn expired_display_or_abandoned_decision_cannot_finish_pairing() {
+        let (_, session) = selected_fixture();
+        assert!(session.display(42, 0)); assert!(session.display(42, 5));
+        let mut state = session.locked();
+        let now = state.pending.as_ref().unwrap().0.requested_at + PAIR_PROMPT_TIMEOUT;
+        state.visible_at = now;
+        BtPairSession::expire(&mut state, now);
+        drop(state);
+        assert!(!session.finish_pair()); assert!(session.visible_prompt().is_none());
+
+        let (_, session) = selected_fixture();
+        let rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let id = session.visible_prompt().unwrap().id;
+        drop(rx);
+        assert!(!session.answer(id, BtPairDecision::Confirm)); assert!(!session.active());
+    }
+
+    #[test]
+    fn daemon_dismisses_keyboard_but_only_device_pair_can_finish_it() {
+        let (binding, session) = selected_fixture();
+        assert!(binding.display(Some(":1.42"), &binding.device, &session, 0, 0));
+        session.daemon_cancel(); session.daemon_cancel();
+        assert!(session.visible_prompt().is_none()); assert!(session.active());
+        assert!(!session.display(0, 1)); // Cannot resurrect the original challenge.
+        assert!(session.finish_pair());
+        session.daemon_cancel(); // Late Cancel after Device1.Pair is only dismissal.
+        assert!(session.active()); assert!(session.visible_prompt().is_none());
+        session.cancel(); assert!(!session.finish_pair());
+    }
+
+    #[test]
+    fn cancel_and_view_loss_clear_authorization_or_keyboard_progress() {
+        for keyboard in [false, true] {
+            let (_, session) = selected_fixture();
+            if keyboard { assert!(session.display(42, 0)); }
+            let mut response = (!keyboard).then(|| session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap());
+            let id = session.visible_prompt().unwrap().id;
+            {
+                let mut s = session.locked();
+                let now = s.visible_at + PAIR_VIEW_LEASE;
+                BtPairSession::expire(&mut s, now);
+            }
+            assert!(!session.active()); assert!(session.visible_prompt().is_none());
+            assert!(!session.answer(id, BtPairDecision::Confirm)); assert!(!session.display(42, 3));
+            if let Some(rx) = response.as_mut() { assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel)); }
+        }
+        let (_, session) = selected_fixture();
+        let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        session.daemon_cancel();
+        assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel)); assert!(!session.active());
     }
 }

@@ -15,9 +15,8 @@ use ui::widgets as w;
 
 use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot};
 
-fn label(en: &'static str, zh: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
-}
+// Kept as an import for the independently owned view_only submodule.
+use crate::bigpicture::steam_skin_controller::legacy_catalog_label as label;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewVisit {
@@ -130,7 +129,7 @@ pub(super) fn remember_parsed_document(
 }
 
 fn layout_unresolved() -> &'static str {
-    label("Layout not resolved from the available cache.", "现有缓存中未解析此布局。")
+    i18n::t!("Layout not resolved from the available cache.")
 }
 
 fn opener_id(game: AppId) -> Id {
@@ -175,7 +174,7 @@ fn begin(
         evidence.and_then(|asset| asset.document.as_ref()),
         evidence.and_then(|asset| asset.template.as_ref()),
         evidence.and_then(|asset| asset.cfg.as_ref()),
-        i18n::language().code(),
+        super::controller_layout::locale_code(),
     ) else { return false };
     state.active = Some(ActiveView {
         origin, scope, choice: choice.clone(), snapshot,

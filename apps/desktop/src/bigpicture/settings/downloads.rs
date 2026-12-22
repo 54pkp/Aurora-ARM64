@@ -511,6 +511,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             f.actions.push(Action::ReloadLocal);
         }),
     });
+    append_add_library_rows(&mut out, ctx, &f.app.local.libraries);
     out.push(Row::Button {
         key: "storage-desktop".into(),
         icon: icons::FOLDER,
@@ -636,6 +637,12 @@ pub(super) fn start_storage_probe(
         #[cfg(not(target_os = "linux"))]
         let proc_mounts: Option<String> = None;
 
+        // Keep mounted-volume enumeration and free-space queries out of the render loop.
+        let roots: Vec<_> = summaries.iter().map(|(path, _)| path.clone()).collect();
+        let candidates = local::discover_writable_library_candidates(&roots);
+        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES),
+            std::sync::Arc::new(CandidateSnapshot { roots, candidates })));
+
         let entries = summaries
             .into_iter()
             .map(|(path, summary)| {
@@ -698,12 +705,220 @@ pub(super) fn start_storage_probe(
     rx
 }
 
+const LIBRARY_CANDIDATES: &str = "bp-storage-library-candidates";
+const LIBRARY_SELECTION: &str = "bp-storage-library-selection";
+const LIBRARY_REVIEW: &str = "bp-storage-library-review";
+const ADD_LIBRARY: &str = "storage-add-aurora-library";
+
+#[derive(Clone)]
+struct LibraryReview {
+    candidate: local::LibraryCandidate,
+    visit: f64,
+}
+
+struct CandidateSnapshot {
+    roots: Vec<PathBuf>,
+    candidates: Vec<local::LibraryCandidate>,
+}
+
+fn append_add_library_rows(out: &mut Vec<Row>, ctx: &egui::Context, roots: &[PathBuf]) {
+    let cached = ctx.data(|d| d.get_temp::<std::sync::Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
+    let Some(snapshot) = cached.filter(|snapshot| snapshot.roots == roots) else {
+        out.push(Row::Info { label: t!("Add Aurora game library").into(), value: t!("Checking available volumes...").into() });
+        return;
+    };
+    let candidates = &snapshot.candidates;
+    if candidates.is_empty() {
+        out.push(Row::Info { label: t!("Add Aurora game library").into(),
+            value: t!("No new writable volume is available.").into() });
+        return;
+    }
+    let key = Id::unique(LIBRARY_SELECTION);
+    let selection = ctx.data(|d| d.get_temp::<PathBuf>(key));
+    let index = candidates.iter().position(|c| selection.as_ref() == Some(&c.path)).unwrap_or(0);
+    let selected = candidates[index].clone();
+    let label = |c: &local::LibraryCandidate| format!("{} ({})", c.path.display(),
+        t!("{free} free", free = ui::bytes(c.available_bytes)));
+    let entries: Vec<_> = candidates.iter().map(|c| (c.path.display().to_string(), label(c))).collect();
+    let paths: Vec<_> = candidates.iter().map(|c| c.path.clone()).collect();
+    out.push(choice("storage-aurora-volume", t!("Target volume"), "", label(&selected),
+        index == 0, index + 1 == paths.len(), keyed_menu_step(entries, Some(index), move |_, _, ctx, change| {
+            let i = change.index(paths.len(), index);
+            ctx.data_mut(|d| d.insert_temp(key, paths[i].clone()));
+        })));
+    out.push(action_row(ADD_LIBRARY, icons::FOLDER, t!("Add Aurora game library"), act(move |bp, _, ctx| {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_REVIEW), LibraryReview { candidate: selected, visit: bp.page_since }));
+        focus_library_review_cancel(bp);
+        ctx.request_repaint();
+    })));
+}
+
+fn review_cancel_id() -> Id { Id::unique("bp-add-library-cancel") }
+fn review_add_id() -> Id { Id::unique("bp-add-library-confirm") }
+fn add_library_row_id() -> Id { Id::unique(("bp-set-row", STORAGE, ADD_LIBRARY)) }
+
+fn focus_library_review_cancel(bp: &mut BigPicture) {
+    let id = review_cancel_id();
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.preferred = Some(id);
+}
+
+fn library_review_owns_focus(bp: &BigPicture) -> bool {
+    matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
+        && [bp.settings.last_focus, bp.focus.current].into_iter().flatten()
+            .any(|id| id == review_cancel_id() || id == review_add_id())
+}
+
+fn dismiss_library_review(bp: &mut BigPicture) -> bool {
+    if !library_review_owns_focus(bp) { return false; }
+    let origin = add_library_row_id();
+    bp.focus.redirect_direction(origin);
+    bp.settings.last_focus = Some(origin);
+    bp.settings.rows_paused = Some(origin);
+    bp.preferred = Some(origin);
+    true
+}
+
+enum ReviewResult {
+    Waiting,
+    Cancelled,
+    Submitted(std::io::Result<()>),
+}
+
+fn review_choice(cancel: bool, add: bool, submit: impl FnOnce() -> std::io::Result<()>) -> ReviewResult {
+    if cancel { ReviewResult::Cancelled }
+    else if add { ReviewResult::Submitted(submit()) }
+    else { ReviewResult::Waiting }
+}
+
+fn show_add_library_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool) -> bool {
+    let key = Id::unique(LIBRARY_REVIEW);
+    let Some(review) = ui.ctx().data(|d| d.get_temp::<LibraryReview>(key)) else { return false };
+    if review.visit != bp.page_since || !library_review_owns_focus(bp) {
+        // Direct B already restored the original row, or the visit ended. Never replay this review.
+        ui.ctx().data_mut(|d| d.remove::<LibraryReview>(key));
+        return false;
+    }
+    let candidate = review.candidate;
+    let cancel_id = review_cancel_id();
+    let add_id = review_add_id();
+    if ![Some(cancel_id), Some(add_id)].contains(&bp.focus.current) { focus_library_review_cancel(bp); }
+    bp.preferred = Some(cancel_id);
+
+    let s = f.s;
+    let bounds = f.view.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(bounds);
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let inset = (24.0 * s).min(bounds.width() * 0.06);
+    let width = (bounds.width() - 2.0 * inset).clamp(1.0, 680.0 * s);
+    let card = Rect::from_center_size(bounds.center(), vec2(width, (350.0 * s).min(bounds.height())));
+    let radius = paint::radius(6.0 * s);
+    p.rect_filled(bounds, CornerRadius::ZERO, Color32::from_black_alpha(180));
+    p.rect_filled(card, radius, bg);
+    let text_width = (card.width() - 2.0 * inset).max(1.0);
+    let mut top = card.top() + inset;
+    let free = t!("{free} free", free = ui::bytes(candidate.available_bytes));
+    let lines = [
+        (t!("Add Aurora game library"), w::font_bold(24.0 * s)),
+        (candidate.path.to_str().unwrap_or(""), w::font(20.0 * s)),
+        (free.as_str(), w::font(18.0 * s)),
+        (t!("Only Aurora's local library list will be updated. Steam files will not be changed."), w::font(18.0 * s)),
+    ];
+    let h = (50.0 * s).min(card.height() * 0.25);
+    let y = card.bottom() - inset - h;
+    let text_clip = Rect::from_min_max(card.min, pos2(card.right(), y - 4.0 * s));
+    let body_painter = p.with_clip_rect(text_clip.intersect(bounds));
+    for (line, font) in lines {
+        let shape = layout_wrapped(&body_painter, line, font, fg, text_width, usize::MAX);
+        let height = shape.size().y;
+        body_painter.galley(pos2(card.left() + inset, top), shape, fg);
+        top += height + 4.0 * s;
+    }
+    // Do not let A commit an unreadable target on an unusually small viewport.
+    let can_confirm = top <= y;
+    let half = (text_width * 0.5 - 5.0 * s).max(1.0);
+    let mut button = |id, x, label| {
+        let rect = Rect::from_min_size(pos2(x, y), vec2(half, h));
+        let hit = bp.focus.item(ui, id, rect, bounds, Place::Bar);
+        p.rect_filled(rect, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
+        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18.0 * s),
+            if hit.focused { f.t.on_accent } else { fg });
+        hit.activated
+    };
+    let cancelled = button(cancel_id, card.left() + inset, t!("Cancel"));
+    let add = can_confirm && button(add_id, card.right() - inset - half, t!("Add library"));
+    bp.settings.last_focus = bp.focus.current;
+    let decision = review_choice(cancelled || ui.input(|i| i.key_pressed(egui::Key::Escape)), add, || {
+        candidate.add_aurora_library_isolated()
+    });
+    match decision {
+        ReviewResult::Waiting => return true,
+        ReviewResult::Cancelled => {}
+        ReviewResult::Submitted(Ok(())) => {
+            bp.settings.storage_cache = None;
+            ui.ctx().data_mut(|d| d.remove::<std::sync::Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
+            f.actions.push(Action::ReloadLocal);
+            f.actions.push(Action::Toast(t!("Aurora game library added.").into()));
+        }
+        ReviewResult::Submitted(Err(e)) => {
+            f.actions.push(Action::Toast(format!("{}: {e}", t!("Could not add Aurora game library"))));
+        }
+    }
+    dismiss_library_review(bp);
+    ui.ctx().data_mut(|d| d.remove::<LibraryReview>(key));
+    true
+}
+
+#[cfg(test)]
+mod add_library_flow_tests {
+    use super::*;
+
+    #[test]
+    fn review_defaults_to_cancel_and_controller_back_restores_the_add_row() {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Settings);
+        bp.settings.open_at(STORAGE);
+        focus_library_review_cancel(&mut bp);
+        assert_eq!(bp.focus.current, Some(review_cancel_id()));
+        assert_eq!(bp.preferred, Some(review_cancel_id()));
+        // Real settings B routing must claim this press before any page pop.
+        assert!(consume_active_settings_back(&mut bp));
+        assert_eq!(bp.focus.current, Some(add_library_row_id()));
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(!library_review_owns_focus(&bp));
+    }
+
+    #[test]
+    fn idle_or_cancel_never_enters_the_disk_write_branch() {
+        let fail = || -> std::io::Result<()> { panic!("unexpected library write") };
+        assert!(matches!(review_choice(false, false, fail), ReviewResult::Waiting));
+        assert!(matches!(review_choice(true, false, fail), ReviewResult::Cancelled));
+        assert!(matches!(review_choice(true, true, fail), ReviewResult::Cancelled));
+        let mut submitted = 0;
+        assert!(matches!(review_choice(false, true, || { submitted += 1; Ok(()) }), ReviewResult::Submitted(Ok(()))));
+        assert_eq!(submitted, 1);
+    }
+
+    #[test]
+    fn no_candidate_is_read_only_in_both_skins() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES),
+            std::sync::Arc::new(CandidateSnapshot { roots: Vec::new(), candidates: Vec::new() })));
+        let mut rows = Vec::new();
+        append_add_library_rows(&mut rows, &ctx, &[]);
+        assert!(matches!(&rows[..], [Row::Info { value, .. }] if value == t!("No new writable volume is available.")));
+    }
+}
+
 pub(super) fn show_eject_confirm_modal(
     bp: &mut BigPicture,
     ui: &mut Ui,
     f: &mut Frame,
     steam_skin: bool,
 ) -> bool {
+    if show_add_library_review(bp, ui, f, steam_skin) { return true; }
     let Some(mut modal) = bp.settings.eject_confirm.take() else {
         return false;
     };
@@ -996,6 +1211,8 @@ pub(super) fn enter_storage_details(
 }
 
 pub(super) fn close_storage_details(bp: &mut BigPicture) -> bool {
+    // This is the shared storage Back hook, before the launcher's page pop (both skins).
+    if dismiss_library_review(bp) { return true; }
     if !storage_details_open(bp) {
         return false;
     }

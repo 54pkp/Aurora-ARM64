@@ -1,6 +1,6 @@
 //! SteamOS / Steam Deck Game Mode in-game non-web UI skin:
 //! 1. Left slide-in Steam Overlay drawer (`InGameOverlaySpec` & `paint_ingame_overlay_drawer`)
-//! 2. Bottom-right non-focus-stealing SteamOS toasts (`SteamToastSpec`, `compute_toast_rect`, `paint_steam_toast`)
+//! 2. Corner-anchored non-focus-stealing SteamOS toasts (`SteamToastSpec`, `compute_toast_rect`, `paint_steam_toast`)
 //! 3. Hold-Guide shortcut chord cheat-sheet overlay (`ChordSheetLayout` & `paint_chord_sheet`)
 //!
 //! All painters operate purely on `&egui::Painter` and never allocate focusable
@@ -646,6 +646,11 @@ pub(crate) fn is_rare_achievement(rare_percent: f32) -> bool {
     rare_percent.is_finite() && (0.0..=RARE_ACHIEVEMENT_THRESHOLD).contains(&rare_percent)
 }
 
+fn toast_fade_phases(duration_ms: u32) -> (u32, u32) {
+    let max_phase = (duration_ms / 3).max(1);
+    (250.min(max_phase), 400.min(max_phase))
+}
+
 /// Deterministic slide-in / hold / fade-out opacity curve in `0.0..=1.0`.
 ///
 /// - `elapsed_ms == 0` or `elapsed_ms >= duration_ms` or `duration_ms == 0` -> `0.0`
@@ -657,9 +662,7 @@ pub(crate) fn toast_opacity(elapsed_ms: u32, duration_ms: u32) -> f32 {
         return 0.0;
     }
 
-    let max_phase = (duration_ms / 3).max(1);
-    let fade_in_ms = 250_u32.min(max_phase);
-    let fade_out_ms = 400_u32.min(max_phase);
+    let (fade_in_ms, fade_out_ms) = toast_fade_phases(duration_ms);
     let fade_out_start = duration_ms.saturating_sub(fade_out_ms);
 
     if elapsed_ms < fade_in_ms {
@@ -676,28 +679,38 @@ pub(crate) fn toast_opacity(elapsed_ms: u32, duration_ms: u32) -> f32 {
     }
 }
 
-/// Compute the resting bottom-right toast rectangle (`340x76` logical px, `20px` margin),
-/// clamped safely inside `viewport` so it never has negative dimensions or overflows.
+/// Match Big Picture's merged preference, including in the renderer's independent context.
+pub(crate) fn toast_reduced_motion(bp: &mut super::BigPicture, prefs: &crate::app::Prefs) -> bool {
+    super::merged_decky_live_accessibility(prefs, bp.settings.ensure_accessibility_loaded()).0
+}
+
+/// The legacy single-card layout.
 pub(crate) fn compute_toast_rect(viewport: Rect) -> Rect {
-    let viewport = sanitize_viewport(viewport);
-    let vp_w = viewport.width().max(0.0);
-    let vp_h = viewport.height().max(0.0);
+    compute_toast_rect_in_corner(viewport, Align2::RIGHT_BOTTOM, 0.0)
+}
 
-    let margin_x = TOAST_MARGIN.min(vp_w * 0.10);
-    let margin_y = TOAST_MARGIN.min(vp_h * 0.10);
-
-    let max_w = (vp_w - 2.0 * margin_x).max(0.0);
-    let max_h = (vp_h - 2.0 * margin_y).max(0.0);
-
-    let w = TOAST_WIDTH.min(max_w);
-    let h = TOAST_HEIGHT.min(max_h);
-
-    let right = (viewport.right() - margin_x).max(viewport.left() + w);
-    let bottom = (viewport.bottom() - margin_y).max(viewport.top() + h);
-    let left = (right - w).max(viewport.left());
-    let top = (bottom - h).max(viewport.top());
-
-    Rect::from_min_size(pos2(left, top), vec2(w, h))
+/// Stack away from the selected edge. An extra card that cannot fit gets zero
+/// height instead of being clamped back onto a previous card.
+pub(crate) fn compute_toast_rect_in_corner(viewport: Rect, corner: Align2, stack_offset_y: f32) -> Rect {
+    let vp = sanitize_viewport(viewport);
+    let mut room = vp.shrink2(vec2(
+        TOAST_MARGIN.min(vp.width() * 0.10),
+        TOAST_MARGIN.min(vp.height() * 0.10),
+    ));
+    let full_height = room.height().max(0.0);
+    let h = full_height.min(TOAST_HEIGHT);
+    let dy = if stack_offset_y.is_finite() {
+        stack_offset_y.clamp(0.0, full_height)
+    } else {
+        full_height
+    };
+    if corner.y() == egui::Align::Min {
+        room.min.y = (room.min.y + dy).min(room.max.y);
+    } else {
+        room.max.y = (room.max.y - dy).max(room.min.y);
+    }
+    let size = vec2(room.width().clamp(0.0, TOAST_WIDTH), if room.height() >= h { h } else { 0.0 });
+    corner.align_size_within_rect(size, room)
 }
 
 /// Resolve the toast border color (gold/blue rare glow for rare achievements `<= 10.0%`).
@@ -723,20 +736,58 @@ pub(crate) fn paint_steam_toast(
     viewport: Rect,
     spec: &SteamToastSpec,
 ) -> Option<Rect> {
+    paint_steam_toast_in_corner(painter, viewport, spec, Align2::RIGHT_BOTTOM, false)
+}
+
+pub(crate) fn paint_steam_toast_in_corner(
+    painter: &Painter,
+    viewport: Rect,
+    spec: &SteamToastSpec,
+    corner: Align2,
+    reduced_motion: bool,
+) -> Option<Rect> {
+    let card = if corner == Align2::RIGHT_BOTTOM {
+        compute_toast_rect(viewport)
+    } else {
+        compute_toast_rect_in_corner(viewport, corner, 0.0)
+    };
+    paint_steam_toast_at(painter, viewport, spec, corner, reduced_motion, card)
+}
+
+fn animated_toast_rect(base_rect: Rect, viewport: Rect, corner: Align2, alpha: f32, reduced_motion: bool) -> Rect {
+    let slide = if reduced_motion { 0.0 } else { (1.0 - alpha) * 14.0 };
+    let dy = if corner.y() == egui::Align::Min {
+        -slide.min((base_rect.top() - viewport.top()).max(0.0))
+    } else {
+        slide.min((viewport.bottom() - base_rect.bottom()).max(0.0))
+    };
+    base_rect.translate(vec2(0.0, dy))
+}
+
+/// Paint a pre-laid-out card, clipping animation to the space owned by this stack.
+pub(crate) fn paint_steam_toast_at(
+    painter: &Painter,
+    viewport: Rect,
+    spec: &SteamToastSpec,
+    corner: Align2,
+    reduced_motion: bool,
+    base_rect: Rect,
+) -> Option<Rect> {
     let viewport = sanitize_viewport(viewport);
+    if !viewport.is_positive() || !base_rect.is_positive() || spec.elapsed_ms >= spec.duration_ms {
+        return None;
+    }
+    // The game renderer has its own repaint gate. Tick only during the two
+    // fades, and sleep until fade-out when the card is steady.
+    let (fade_in, fade_out) = toast_fade_phases(spec.duration_ms);
+    let until_fade_out = spec.duration_ms.saturating_sub(fade_out).saturating_sub(spec.elapsed_ms);
+    let next_ms = if spec.elapsed_ms < fade_in || until_fade_out == 0 { 16 } else { until_fade_out };
+    painter.ctx().request_repaint_after(std::time::Duration::from_millis(u64::from(next_ms)));
     let alpha = toast_opacity(spec.elapsed_ms, spec.duration_ms);
-    if alpha <= 0.001 || !viewport.is_positive() {
+    if alpha <= 0.001 {
         return None;
     }
-
-    let base_rect = compute_toast_rect(viewport);
-    if !base_rect.is_positive() {
-        return None;
-    }
-
-    // Subtle upward slide-in during entry, clamped strictly inside viewport.
-    let slide_dy = ((1.0 - alpha) * 14.0).min((viewport.bottom() - base_rect.bottom()).max(0.0));
-    let rect = base_rect.translate(vec2(0.0, slide_dy));
+    let rect = animated_toast_rect(base_rect, viewport, corner, alpha, reduced_motion);
 
     let vp_painter = painter.with_clip_rect(viewport.intersect(painter.clip_rect()));
     let corner = paint::radius(8.0);
@@ -1570,6 +1621,36 @@ mod tests {
             assert_non_negative(r, "tiny toast");
             assert_inside(r, vp, "tiny toast");
         }
+    }
+
+    #[test]
+    fn four_corner_stack_stays_inside_and_reduced_motion_only_disables_travel() {
+        let origin = pos2(57.0, 31.0);
+        let big = Rect::from_min_size(origin, vec2(1280.0, 720.0));
+        let tiny = Rect::from_min_size(origin, vec2(32.0, 18.0));
+        let entry = toast_opacity(100, 5000);
+        assert!(0.0 < entry && entry < 1.0);
+        for anchor in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+            let first = compute_toast_rect_in_corner(big, anchor, 0.0);
+            let next = compute_toast_rect_in_corner(big, anchor, TOAST_HEIGHT + 20.0);
+            let expected = big.shrink(TOAST_MARGIN);
+            assert_eq!(anchor.pos_in_rect(&first), anchor.pos_in_rect(&expected));
+            assert_inside(first, big, "first card");
+            assert_inside(next, big, "second card");
+            assert!(!rects_overlap_strict(first, next));
+            let moving = animated_toast_rect(next, big, anchor, entry, false);
+            assert_ne!(moving, next);
+            assert_inside(moving, big, "entering card");
+            assert!(!rects_overlap_strict(first, moving));
+            assert_eq!(animated_toast_rect(next, big, anchor, entry, true), next);
+            assert_eq!(animated_toast_rect(next, big, anchor, 1.0, false), next);
+            let small = compute_toast_rect_in_corner(tiny, anchor, 0.0);
+            assert_inside(small, tiny, "small card");
+            let full = compute_toast_rect_in_corner(tiny, anchor, TOAST_HEIGHT + 20.0);
+            assert_inside(full, tiny, "exhausted stack");
+            assert!(!full.is_positive());
+        }
+        assert_eq!(compute_toast_rect(big), compute_toast_rect_in_corner(big, Align2::RIGHT_BOTTOM, 0.0));
     }
 
     #[test]

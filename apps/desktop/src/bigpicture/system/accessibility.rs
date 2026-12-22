@@ -5,6 +5,85 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Resolves **fixed** labels requested for a specific language. Production UI
+/// calls use the normal `t!` lookup. The i18n crate only exposes the current
+/// language; compatibility accessors (some of them const) must not mutate it.
+/// These particular catalog values are plain single-line strings. The
+/// all-language parity test checks them against the canonical TOML translator.
+pub(crate) const fn fixed_label(lang: i18n::Lang, key: &'static str) -> &'static str {
+    let src = match lang {
+        i18n::Lang::English => "",
+        i18n::Lang::French => include_str!("../../../../../crates/i18n/locales/fr.toml"),
+        i18n::Lang::Spanish => include_str!("../../../../../crates/i18n/locales/es.toml"),
+        i18n::Lang::Russian => include_str!("../../../../../crates/i18n/locales/ru.toml"),
+        i18n::Lang::SimplifiedChinese => include_str!("../../../../../crates/i18n/locales/zh-CN.toml"),
+    };
+    let bytes = src.as_bytes();
+    let k = key.as_bytes();
+    let mut end = bytes.len();
+    // New catalog entries are normally appended. All indices returned below
+    // are at ASCII delimiters, hence valid UTF-8 boundaries.
+    while end > 0 {
+        let mut start = end;
+        while start > 0 && bytes[start - 1] != b'\n' { start -= 1; }
+        let mut last = end;
+        while last > start && matches!(bytes[last - 1], b'\r' | b' ' | b'\t') { last -= 1; }
+        if last > start + k.len() + 5 && bytes[start] == b'"' && bytes[last - 1] == b'"' {
+            let mut n = 0;
+            while n < k.len() && bytes[start + 1 + n] == k[n] { n += 1; }
+            let mut p = start + 1 + n;
+            if n == k.len() && bytes[p] == b'"' {
+                p += 1;
+                while p < last && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+                if p < last && bytes[p] == b'=' {
+                    p += 1;
+                    while p < last && matches!(bytes[p], b' ' | b'\t') { p += 1; }
+                    if p + 1 < last && bytes[p] == b'"' {
+                        return src.split_at(last - 1).0.split_at(p + 1).1;
+                    }
+                }
+            }
+        }
+        end = start.saturating_sub(1);
+    }
+    // Match the translator's English fallback, including context-tagged keys.
+    let mut i = 0;
+    while i < k.len() && k[i] != b'|' { i += 1; }
+    key.split_at(i).0
+}
+
+/// Old const accessors take an explicit locale and cannot call the runtime
+/// translator. Resolve their literals from that same catalog at compile time:
+/// selecting a language costs one match, even inside a per-frame settings row.
+macro_rules! const_label {
+    ($lang:expr, t!($key:literal)) => {{
+        use i18n::Lang::*;
+        use crate::bigpicture::system::accessibility::fixed_label as get;
+        match $lang {
+            English => const { get(English, $key) },
+            Spanish => const { get(Spanish, $key) },
+            French => const { get(French, $key) },
+            Russian => const { get(Russian, $key) },
+            SimplifiedChinese => const { get(SimplifiedChinese, $key) },
+        }
+    }};
+}
+pub(crate) use const_label;
+
+/// Only explicit off-screen language requests use the compatibility path.
+/// Literal keys remain visible to the repository's translation-coverage scan.
+macro_rules! label_for {
+    ($lang:expr, t!($key:literal)) => {{
+        let requested = $lang;
+        if requested == i18n::language() {
+            i18n::t!($key)
+        } else {
+            crate::bigpicture::system::accessibility::fixed_label(requested, $key)
+        }
+    }};
+}
+pub(crate) use label_for;
+
 /// Minimum supported Big Picture UI text scale percentage.
 pub const MIN_UI_TEXT_SCALE_PCT: u8 = 100;
 /// Maximum supported Big Picture UI text scale percentage.
@@ -49,21 +128,34 @@ impl ColorblindFilterMode {
         }
     }
 
-    /// Simplified Chinese (`zh-CN`) display label.
+    /// Const compatibility accessor for an explicitly Chinese label.
     pub const fn label_zh_cn(self) -> &'static str {
+        self.from_catalog(i18n::Lang::SimplifiedChinese)
+    }
+
+    #[cfg(test)]
+    const fn catalog_key(self) -> &'static str {
         match self {
-            Self::None => "关闭",
-            Self::Protanopia => "红色盲（红弱）",
-            Self::Deuteranopia => "绿色盲（绿弱）",
-            Self::Tritanopia => "蓝黄色盲（蓝弱）",
+            Self::None => "None|colorblind filter",
+            _ => self.label_en(),
         }
     }
 
-    /// Localized display label for an [`i18n::Lang`] value.
+    /// Localize for the requested language without changing the process locale.
     pub const fn label(self, lang: i18n::Lang) -> &'static str {
         match lang {
+            i18n::Lang::English => self.label_en(),
             i18n::Lang::SimplifiedChinese => self.label_zh_cn(),
-            _ => self.label_en(),
+            other => self.from_catalog(other),
+        }
+    }
+
+    const fn from_catalog(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::None => const_label!(lang, t!("None|colorblind filter")),
+            Self::Protanopia => const_label!(lang, t!("Protanopia (Red-Weak)")),
+            Self::Deuteranopia => const_label!(lang, t!("Deuteranopia (Green-Weak)")),
+            Self::Tritanopia => const_label!(lang, t!("Tritanopia (Blue-Yellow)")),
         }
     }
 }
@@ -80,7 +172,7 @@ pub enum MagnifierZoom {
     X3_0,
 }
 
-/// UI labels for the Steam Game Mode Accessibility settings screen (`en` and `zh-CN`).
+/// UI labels for the Steam Game Mode Accessibility settings screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessibilityLabels {
     pub high_contrast: &'static str,
@@ -98,19 +190,22 @@ impl AccessibilityLabels {
         colorblind_filter: "Colorblind Filter",
     };
 
-    /// Simplified Chinese (`zh-CN`) labels.
-    pub const ZH_CN: Self = Self {
-        high_contrast: "高对比度",
-        reduced_motion: "减弱动态效果",
-        ui_text_scale: "界面文字缩放",
-        colorblind_filter: "色盲滤镜",
-    };
+    pub const ZH_CN: Self = Self::from_catalog(i18n::Lang::SimplifiedChinese);
 
-    /// Select labels for an [`i18n::Lang`] value.
+    const fn from_catalog(lang: i18n::Lang) -> Self {
+        Self {
+            high_contrast: const_label!(lang, t!("High Contrast")),
+            reduced_motion: const_label!(lang, t!("Reduce Motion")),
+            ui_text_scale: const_label!(lang, t!("UI Text Scale")),
+            colorblind_filter: const_label!(lang, t!("Colorblind Filter")),
+        }
+    }
+
     pub const fn for_lang(lang: i18n::Lang) -> Self {
         match lang {
+            i18n::Lang::English => Self::EN,
             i18n::Lang::SimplifiedChinese => Self::ZH_CN,
-            _ => Self::EN,
+            other => Self::from_catalog(other),
         }
     }
 }
@@ -235,20 +330,39 @@ mod tests {
     }
 
     #[test]
-    fn labels_zh_cn_and_en_coverage() {
-        for mode in ColorblindFilterMode::ALL {
-            assert!(!mode.label_en().is_empty());
-            assert!(!mode.label_zh_cn().is_empty());
-            assert_eq!(mode.label(i18n::Lang::English), mode.label_en());
-            assert_eq!(mode.label(i18n::Lang::SimplifiedChinese), mode.label_zh_cn());
+    fn accessibility_labels_match_the_selected_catalog_without_changing_it() {
+        for active in i18n::Lang::ALL {
+            crate::builtin::with_language(active, || {
+                for mode in ColorblindFilterMode::ALL {
+                    let canonical = i18n::tr(mode.catalog_key());
+                    assert_eq!(mode.label(active), canonical);
+                    assert_eq!(fixed_label(active, mode.catalog_key()), canonical);
+                    assert_eq!(mode.label(i18n::Lang::English), mode.label_en());
+                    assert_eq!(mode.label(i18n::Lang::SimplifiedChinese), mode.label_zh_cn());
+                }
+                // Also catch an accidentally missing or English-only catalog entry;
+                // equality with the translator alone would accept its fallback.
+                let expected = match active {
+                    i18n::Lang::English => "Protanopia (Red-Weak)",
+                    i18n::Lang::SimplifiedChinese => "红色盲（红弱）",
+                    i18n::Lang::Spanish => "Protanopia (déficit de rojo)",
+                    i18n::Lang::French => "Protanopie (déficience du rouge)",
+                    i18n::Lang::Russian => "Протанопия (слабое восприятие красного)",
+                };
+                assert_eq!(ColorblindFilterMode::Protanopia.label(active), expected);
+                let labels = AccessibilityLabels::for_lang(active);
+                for (key, actual) in [
+                    ("High Contrast", labels.high_contrast),
+                    ("Reduce Motion", labels.reduced_motion),
+                    ("UI Text Scale", labels.ui_text_scale),
+                    ("Colorblind Filter", labels.colorblind_filter),
+                ] {
+                    assert_eq!(actual, i18n::tr(key));
+                    assert_eq!(fixed_label(active, key), actual);
+                }
+                assert_eq!(i18n::language(), active);
+            });
         }
-
-        let en = AccessibilityLabels::for_lang(i18n::Lang::English);
-        let zh = AccessibilityLabels::for_lang(i18n::Lang::SimplifiedChinese);
-        assert_ne!(en.high_contrast, zh.high_contrast);
-        assert_ne!(en.reduced_motion, zh.reduced_motion);
-        assert_ne!(en.ui_text_scale, zh.ui_text_scale);
-        assert_ne!(en.colorblind_filter, zh.colorblind_filter);
     }
 
     #[test]

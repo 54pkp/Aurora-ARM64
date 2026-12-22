@@ -18,7 +18,7 @@
 //!   `ENABLE_HDR_WSI`.
 
 use super::system::accessibility::{
-    ColorblindFilterMode, DEFAULT_COLORBLIND_STRENGTH, clamp_colorblind_strength,
+    ColorblindFilterMode, DEFAULT_COLORBLIND_STRENGTH, clamp_colorblind_strength, const_label,
 };
 use egui::{Color32, CornerRadius, Id, LayerId, Order, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -176,23 +176,21 @@ impl ColorPreset {
     /// All presets in Game Mode UI order.
     pub(crate) const ALL: [Self; 4] = [Self::Native, Self::Srgb, Self::Boosted, Self::Custom];
 
-    /// Simplified Chinese display name.
     pub(crate) const fn label_zh(self) -> &'static str {
-        match self {
-            Self::Native => "原生色域",
-            Self::Srgb => "sRGB 标准",
-            Self::Boosted => "鲜艳",
-            Self::Custom => "自定义",
-        }
+        self.label_for_lang(i18n::Lang::SimplifiedChinese)
     }
 
-    /// English display name.
     pub(crate) const fn label_en(self) -> &'static str {
+        self.label_for_lang(i18n::Lang::English)
+    }
+
+    /// Preserve explicit-language and const behavior for legacy callers.
+    pub(crate) const fn label_for_lang(self, lang: i18n::Lang) -> &'static str {
         match self {
-            Self::Native => "Native",
-            Self::Srgb => "sRGB",
-            Self::Boosted => "Boosted",
-            Self::Custom => "Custom",
+            Self::Native => const_label!(lang, t!("Native|color preset")),
+            Self::Srgb => const_label!(lang, t!("sRGB|color preset")),
+            Self::Boosted => const_label!(lang, t!("Boosted|color preset")),
+            Self::Custom => const_label!(lang, t!("Custom")),
         }
     }
 
@@ -321,18 +319,19 @@ impl HdrColorGuard {
         self.hdr_active || self.auto_hdr_active
     }
 
-    /// Localized `(zh, en)` notice shown when HDR protection pauses color adjustment.
+    /// Keep the original language order and const signature.
     pub(crate) const fn localized_notice(&self) -> Option<(&'static str, &'static str)> {
+        match (self.notice_for_lang(i18n::Lang::SimplifiedChinese), self.notice_for_lang(i18n::Lang::English)) {
+            (Some(zh), Some(en)) => Some((zh, en)),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn notice_for_lang(&self, lang: i18n::Lang) -> Option<&'static str> {
         if self.hdr_active {
-            Some((
-                "HDR 已启用，为保护硬件 HDR LUT 已自动暂停显示颜色调整（已回退为单位矩阵）。",
-                "HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).",
-            ))
+            Some(const_label!(lang, t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")))
         } else if self.auto_hdr_active {
-            Some((
-                "Auto-HDR 已启用，为保护硬件 HDR LUT 已自动暂停显示颜色调整（已回退为单位矩阵）。",
-                "Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).",
-            ))
+            Some(const_label!(lang, t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")))
         } else {
             None
         }
@@ -1234,6 +1233,37 @@ mod tests {
         engine.reset_to_default();
         assert_eq!(engine.settings, DisplayColorSettings::default());
         assert_eq!(compute_ctm_3x3(&engine.to_pass_params(false, 0.0)), IDENTITY_CTM);
+    }
+
+    #[test]
+    fn selectable_color_presets_and_hdr_notice_match_the_active_catalog() {
+        for (lang, boosted) in [
+            (i18n::Lang::English, "Boosted"),
+            (i18n::Lang::French, "Vif"),
+            (i18n::Lang::Spanish, "Vívido"),
+            (i18n::Lang::Russian, "Насыщенный"),
+            (i18n::Lang::SimplifiedChinese, "鲜艳"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for (preset, key) in [
+                    (ColorPreset::Native, "Native|color preset"),
+                    (ColorPreset::Srgb, "sRGB|color preset"),
+                    (ColorPreset::Boosted, "Boosted|color preset"),
+                    (ColorPreset::Custom, "Custom"),
+                ] {
+                    let shown = preset.label_for_lang(lang);
+                    assert_eq!(shown, i18n::tr(key));
+                    if preset == ColorPreset::Boosted { assert_eq!(shown, boosted); }
+                }
+                for (guard, key) in [
+                    (HdrColorGuard::HDR_ACTIVE, "HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."),
+                    (HdrColorGuard::AUTO_HDR_ACTIVE, "Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."),
+                ] {
+                    assert_eq!(guard.notice_for_lang(lang), Some(i18n::tr(key)));
+                }
+                assert!(HdrColorGuard::SDR.localized_notice().is_none());
+            });
+        }
     }
 
     #[test]

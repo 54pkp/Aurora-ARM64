@@ -1,7 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Align2, CornerRadius, Margin, Stroke, vec2};
+use super::ToastPlacement;
+use crate::bigpicture::system::notif_rules::ToastCorner;
+use egui::{Align, Align2, CornerRadius, Margin, Rect, Stroke, vec2};
 use i18n::t;
 use model::{Achievement, AppId};
 use ui::{Theme, icons, widgets as w};
@@ -231,14 +233,22 @@ impl Notifications {
         (!title.is_empty()).then_some(title)
     }
 
-    pub(super) fn show(&self, ctx: &egui::Context, theme: &Theme) {
-        if self.quiet {
-            return;
-        }
-        let Some(achievement) = self.queue.front().filter(|_| self.visible()) else { return };
-        let content = ctx.content_rect();
+    pub(super) fn show(
+        &self, ctx: &egui::Context, theme: &Theme, corner: ToastCorner,
+        reduced_motion: bool, overlay_open: bool,
+    ) -> Option<Rect> {
+        self.show_at(ctx, theme, ToastPlacement::from_policy(ctx.content_rect(), corner, overlay_open), reduced_motion)
+    }
+
+    /// Returns the occupied footprint for the ordinary HUD stack, including
+    /// Aurora's actual layout height rather than an estimate based on font size.
+    fn show_at(
+        &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
+    ) -> Option<Rect> {
+        let achievement = self.queue.front().filter(|_| self.visible())?;
+        let content = placement.bounds;
         if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
-            return;
+            return None;
         }
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
             let duration_ms = TOAST_DURATION.as_millis() as u32;
@@ -276,18 +286,22 @@ impl Notifications {
                 egui::Order::Foreground,
                 egui::Id::unique("overlay-achievement-notification-steam"),
             ));
-            let _ = crate::bigpicture::steam_skin_overlay::paint_steam_toast(&painter, content, &spec);
-            return;
+            use crate::bigpicture::steam_skin_overlay as skin;
+            if placement.anchor == Align2::RIGHT_BOTTOM && !reduced_motion {
+                let _ = skin::paint_steam_toast(&painter, content, &spec);
+            } else {
+                let _ = skin::paint_steam_toast_in_corner(&painter, content, &spec, placement.anchor, reduced_motion);
+            }
+            // Reserve the resting slot even during an almost-transparent fade.
+            return Some(skin::compute_toast_rect_in_corner(content, placement.anchor, 0.0));
         }
         let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
         let text_w = (max_w - 76.0).max(100.0);
-        egui::Area::new(egui::Id::unique("overlay-achievement-notification"))
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -22.0))
-            .interactable(false)
-            .order(egui::Order::Foreground)
+        let area = placement.area(egui::Id::unique("overlay-achievement-notification"), 20.0, 22.0)
             .show(ctx, |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(content));
                 egui::Frame::new()
                     .fill(theme.raised)
                     .stroke(Stroke::new(1.0, theme.accent))
@@ -311,12 +325,76 @@ impl Notifications {
                         });
                     });
             });
+        Some(area.response.rect.intersect(content))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_and_achievement_paint_separate_cards_in_each_corner_on_both_skins() {
+        use super::super::{render_toasts_hud, sync_overlay_active_skin_ctx};
+        use crate::app::Toast;
+        use egui::{FontDefinitions, FontFamily, Id, Shape};
+
+        let theme = Theme::aurora();
+        let screen = Rect::from_min_size(egui::pos2(35.0, 47.0), vec2(1280.0, 720.0));
+        let toasts = [Toast::feedback_for_test("HUD probe", "", 5.0)];
+        for steam in [false, true] {
+            for corner in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+                let ctx = egui::Context::default();
+                let mut fonts = FontDefinitions::default();
+                let fallback = fonts.families[&FontFamily::Proportional].clone();
+                for family in ["semibold", "bold"] {
+                    fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                sync_overlay_active_skin_ctx(&ctx, steam);
+                let mut notices = Notifications::default();
+                notices.start(7);
+                notices.enqueue_stored(7, &[Achievement { name: "Ach probe".into(), ..Default::default() }]);
+                notices.expires = Some(Instant::now() + Duration::from_secs(3));
+                let render = || {
+                    let mut achievement = None;
+                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, true);
+                        achievement = notices.show_at(ui.ctx(), &theme, placement, true);
+                        render_toasts_hud(
+                            &toasts, false, steam, ui.ctx(), &theme, 1.0, true, placement.after(achievement), true,
+                        );
+                    });
+                    (achievement.expect("achievement footprint"), out)
+                };
+                let _ = render(); // egui Area measures itself on its first pass.
+                let (achievement, out) = render();
+                let hud_label = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == "HUD probe" =>
+                        Some(s.shape.visual_bounding_rect().intersect(s.clip_rect)),
+                    _ => None,
+                }).expect("visible HUD label");
+                assert!(hud_label.is_positive());
+                let hud = if steam {
+                    // Check the actual painted outer card, not just its label.
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Rect(r) if (r.rect.width() - crate::bigpicture::steam_skin_overlay::TOAST_WIDTH).abs() < 0.1
+                            && (r.rect.height() - crate::bigpicture::steam_skin_overlay::TOAST_HEIGHT).abs() < 0.1
+                            && r.rect.contains(hud_label.center()) => Some(r.rect),
+                        _ => None,
+                    }).expect("painted Steam HUD card")
+                } else {
+                    ctx.memory(|m| m.area_rect(Id::unique("ov-toasts-hud"))).expect("Aurora HUD area")
+                };
+                assert!(screen.expand(1.0).contains_rect(achievement));
+                assert!(screen.expand(1.0).contains_rect(hud));
+                assert!(!achievement.intersect(hud).is_positive(), "{steam:?} {corner:?}: {achievement:?} {hud:?}");
+                assert_eq!(achievement.center().x < screen.center().x, corner.x() == Align::Min);
+                assert_eq!(hud.center().x < screen.center().x, corner.x() == Align::Min);
+                assert_eq!(achievement.center().y < hud.center().y, corner.y() == Align::Min);
+            }
+        }
+    }
 
     #[test]
     fn quiet_discards_current_pending_and_late_unlocks() {
@@ -439,7 +517,7 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run_ui(raw, |ui| {
-            n.show(ui.ctx(), &Theme::default());
+            let _ = n.show(ui.ctx(), &Theme::default(), ToastCorner::BottomRight, false, false);
         });
         let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
@@ -522,7 +600,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let theme = Theme::aurora();
         let mut out_steam = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            n.show(ui.ctx(), &theme);
+            let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
         });
         out_steam.textures_delta.clear();
         assert!(!out_steam.shapes.is_empty(), "SteamGameMode achievement toast must emit shapes");
@@ -540,7 +618,7 @@ mod tests {
             );
         });
         let mut out_default = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            n.show(ui.ctx(), &theme);
+            let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
         });
         out_default.textures_delta.clear();
         assert!(!out_default.shapes.is_empty(), "AuroraDefault achievement toast must continue rendering");
@@ -622,7 +700,7 @@ mod tests {
                 n.expires = Some(Instant::now() + Duration::from_secs(3));
             }
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                n.show(ui.ctx(), &theme);
+                let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
             });
             out.textures_delta.clear();
             [ALPHA, BETA, STALE].map(|name| visible_labels(&out.shapes, name))

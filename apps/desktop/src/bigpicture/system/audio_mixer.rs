@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::time::SystemTime;
 
+use super::accessibility::{const_label, label_for};
+#[cfg(test)]
+use super::accessibility::fixed_label;
 use serde::{Deserialize, Serialize};
 
 /// Filename for persisted Game Mode audio preferences under Aurora's config directory.
@@ -38,33 +41,40 @@ pub enum AudioDeviceKind {
     UsbAudio,
 }
 
+/// Legacy settings pass only a Chinese/non-Chinese bit. For a non-Chinese
+/// screen, retain its actual language (not just English). A mismatching bit
+/// still permits an explicit English/Chinese call without changing the locale.
+fn audio_label_language(zh_cn: bool) -> i18n::Lang {
+    match (zh_cn, i18n::language()) {
+        (true, _) => i18n::Lang::SimplifiedChinese,
+        (false, i18n::Lang::SimplifiedChinese) => i18n::Lang::English,
+        (false, current) => current,
+    }
+}
+
 impl AudioDeviceKind {
-    /// Localized display label (`zh_cn == true` for Simplified Chinese, `false` for English).
+    /// Keep the original bool-based const API exactly as it was.
     pub const fn display_name(self, zh_cn: bool) -> &'static str {
         if zh_cn { self.label_zh_cn() } else { self.label_en() }
     }
 
-    /// English display label for Steam Game Mode Audio UI.
     pub const fn label_en(self) -> &'static str {
-        match self {
-            Self::BuiltInSpeakers => "Built-in Speakers",
-            Self::WiredHeadphones => "Wired Headphones",
-            Self::HdmiDisplayPort => "HDMI / DisplayPort",
-            Self::BluetoothA2dp => "Bluetooth Audio (A2DP)",
-            Self::BluetoothHandsfree => "Bluetooth Headset (HFP/HSP)",
-            Self::UsbAudio => "USB Audio",
-        }
+        self.label_for_lang(i18n::Lang::English)
     }
 
-    /// Simplified Chinese (`zh-CN`) display label for Steam Game Mode Audio UI.
     pub const fn label_zh_cn(self) -> &'static str {
+        self.label_for_lang(i18n::Lang::SimplifiedChinese)
+    }
+
+    /// Language-aware replacement for callers that previously had only a bool.
+    pub const fn label_for_lang(self, lang: i18n::Lang) -> &'static str {
         match self {
-            Self::BuiltInSpeakers => "内置扬声器",
-            Self::WiredHeadphones => "有线耳机",
-            Self::HdmiDisplayPort => "HDMI / DisplayPort 音频",
-            Self::BluetoothA2dp => "蓝牙音频 (A2DP)",
-            Self::BluetoothHandsfree => "蓝牙通话耳机 (HFP/HSP)",
-            Self::UsbAudio => "USB 音频设备",
+            Self::BuiltInSpeakers => const_label!(lang, t!("Built-in Speakers")),
+            Self::WiredHeadphones => const_label!(lang, t!("Wired Headphones")),
+            Self::HdmiDisplayPort => const_label!(lang, t!("HDMI / DisplayPort")),
+            Self::BluetoothA2dp => const_label!(lang, t!("Bluetooth Audio (A2DP)")),
+            Self::BluetoothHandsfree => const_label!(lang, t!("Bluetooth Headset (HFP/HSP)")),
+            Self::UsbAudio => const_label!(lang, t!("USB Audio")),
         }
     }
 
@@ -150,17 +160,16 @@ pub struct BluetoothAudioCardInfo {
 impl BluetoothAudioCardInfo {
     /// Short localized summary of the active profile mode (`A2DP` vs `HFP/HSP`).
     pub fn active_mode_label(&self, zh_cn: bool) -> &'static str {
+        let lang = audio_label_language(zh_cn);
         let low = self.active_profile.to_ascii_lowercase();
         if low.contains("a2dp") {
-            if zh_cn { "高音质 (A2DP)" } else { "High Fidelity (A2DP)" }
+            label_for!(lang, t!("High Fidelity (A2DP)"))
         } else if low.contains("headset") || low.contains("hfp") || low.contains("hsp") {
-            if zh_cn { "通话耳机 (HFP/HSP)" } else { "Handsfree (HFP/HSP)" }
+            label_for!(lang, t!("Handsfree (HFP/HSP)"))
         } else if low == "off" {
-            if zh_cn { "已关闭" } else { "Off" }
-        } else if zh_cn {
-            "默认配置"
+            label_for!(lang, t!("Off|Bluetooth profile"))
         } else {
-            "Default"
+            label_for!(lang, t!("Default|Bluetooth profile"))
         }
     }
 }
@@ -1310,9 +1319,43 @@ Clients
             AudioDeviceKind::BluetoothHandsfree,
             AudioDeviceKind::UsbAudio,
         ];
-        for kind in kinds {
-            assert!(!kind.display_name(false).is_empty());
-            assert!(!kind.display_name(true).is_empty());
+        for active in i18n::Lang::ALL {
+            crate::builtin::with_language(active, || {
+                let zh = active == i18n::Lang::SimplifiedChinese;
+                for kind in kinds {
+                    assert_eq!(kind.label_for_lang(active), i18n::tr(kind.label_en()));
+                    assert_eq!(kind.display_name(false), kind.label_en());
+                    assert_eq!(kind.display_name(true), kind.label_zh_cn());
+                    assert_eq!(kind.label_zh_cn(), fixed_label(i18n::Lang::SimplifiedChinese, kind.label_en()));
+                }
+                for (profile, key) in [
+                    ("a2dp-sink", "High Fidelity (A2DP)"),
+                    ("headset-head-unit", "Handsfree (HFP/HSP)"),
+                    ("hfp", "Handsfree (HFP/HSP)"),
+                    ("hsp", "Handsfree (HFP/HSP)"),
+                    ("off", "Off|Bluetooth profile"),
+                    ("unrecognized", "Default|Bluetooth profile"),
+                ] {
+                    let card = BluetoothAudioCardInfo {
+                        card_name: String::new(), device_name: String::new(),
+                        active_profile: profile.to_owned(), active_codec: BluetoothAudioCodec::Unknown,
+                        profiles: Vec::new(),
+                    };
+                    assert_eq!(card.active_mode_label(zh), i18n::tr(key));
+                    if profile == "a2dp-sink" {
+                        let expected = match active {
+                            i18n::Lang::English => "High Fidelity (A2DP)",
+                            i18n::Lang::SimplifiedChinese => "高音质 (A2DP)",
+                            i18n::Lang::Spanish => "Alta fidelidad (A2DP)",
+                            i18n::Lang::French => "Haute fidélité (A2DP)",
+                            i18n::Lang::Russian => "Высокое качество (A2DP)",
+                        };
+                        assert_eq!(card.active_mode_label(zh), expected);
+                    }
+                    assert_eq!(card.active_mode_label(!zh), fixed_label(audio_label_language(!zh), key));
+                }
+                assert_eq!(active, i18n::language());
+            });
         }
     }
 

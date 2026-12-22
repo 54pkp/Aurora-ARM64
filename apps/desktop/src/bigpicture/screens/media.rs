@@ -16,7 +16,8 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, SystemTime};
 use tokio::sync::oneshot;
 
 const PAGE_SIZE: usize = 8;
@@ -750,28 +751,102 @@ fn ffplay_reported_error(mut stderr: impl std::io::Read) -> std::io::Result<bool
     }
 }
 
-fn launch_clip_playback_blocking(clip_path: &Path) -> Result<(), &'static str> {
+type PlaybackResult = Result<(), &'static str>;
+
+fn wait_clip_player(child: &mut std::process::Child, cancel: &AtomicBool) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            // An already-exited child may race the signal. Always reap the exact child we spawned.
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn run_clip_player(mut cmd: std::process::Command, check_stderr: bool, cancel: &AtomicBool) -> PlaybackResult {
+    if cancel.load(Ordering::Acquire) { return Ok(()); }
+    let failed = t!("This video can't be played");
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    cmd.stderr(if check_stderr { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    let mut child = cmd.spawn().map_err(|_| failed)?;
+    // ffplay sometimes reports a decoder failure but exits zero. Drain continuously; waiting
+    // first can fill its stderr pipe, while a blocking read here would prevent cancellation.
+    let drain = if let Some(stderr) = child.stderr.take() {
+        match std::thread::Builder::new().name("clip-stderr".into()).spawn(move || ffplay_reported_error(stderr)) {
+            Ok(reader) => Some(reader),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed);
+            }
+        }
+    } else { None };
+    let exit = wait_clip_player(&mut child, cancel);
+    let clean = drain.is_none_or(|reader| matches!(reader.join(), Ok(Ok(false))));
+    if cancel.load(Ordering::Acquire) && exit.is_ok() { return Ok(()); }
+    match exit {
+        // Cancellation is not a failed decode, even if stderr had already reported an error.
+        Ok(None) => Ok(()),
+        Ok(Some(status)) if status.success() && clean => Ok(()),
+        _ => Err(failed),
+    }
+}
+
+/// One read-only tap on the existing launcher reader, scoped to the external player.
+fn playback_back_edge<'a>(armed: &mut std::collections::HashSet<String>, pads: impl Iterator<Item = (&'a str, u16)> + Clone, swap: bool) -> bool {
+    let bit = if swap { 0x1000 } else { 0x2000 }; // logical Back uses physical A in swapped mode
+    armed.retain(|id| pads.clone().any(|(present, _)| present == id.as_str()));
+    let mut pressed = false;
+    for (id, buttons) in pads {
+        if buttons & bit == 0 {
+            if !armed.contains(id) { armed.insert(id.to_owned()); }
+        } else {
+            pressed |= armed.remove(id); // a held/reconnected pad must first return to neutral
+        }
+    }
+    pressed
+}
+
+fn launch_clip_playback_blocking(clip_path: &Path, cancel: Arc<AtomicBool>) -> PlaybackResult {
+    if cancel.load(Ordering::Acquire) { return Ok(()); }
     let validated = recording::validate_clip_source_no_symlinks(clip_path)
         .map_err(|_| t!("This video can't be played"))?;
     let player = find_clip_player().ok_or_else(missing_clip_player_message)?;
-    let mut cmd = build_clip_player_command(&player, &validated);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-    let ok = match player {
-        ClipPlayer::Ffplay(_) => {
-            // ffplay can exit 0 even for a demux/decode failure. Drain its
-            // error-only stream on this blocking worker; do not retain or display paths.
-            let mut child = cmd.stderr(std::process::Stdio::piped()).spawn()
-                .map_err(|_| t!("This video can't be played"))?;
-            let clean = child.stderr.take().is_some_and(|stderr| matches!(ffplay_reported_error(stderr), Ok(false)));
-            child.wait().is_ok_and(|s| s.success()) && clean
+    // A fullscreen external player owns keyboard focus, so normal unfocused launcher B
+    // events are deliberately discarded. Read just the Back edge for the playback session;
+    // never grab another input device or replace the primary launcher subscription.
+    let stop = Arc::clone(&cancel);
+    let armed = std::sync::Mutex::new(std::collections::HashSet::new());
+    let _pad_owner = client::DetectionSnapshot::inspect_inputs(move |pads| {
+        let buttons = pads.controllers.iter().map(|p| (p.id.as_str(), p.live.raw_buttons));
+        if playback_back_edge(&mut armed.lock().unwrap_or_else(|e| e.into_inner()), buttons, super::super::input::swapped_ab()) {
+            stop.store(true, Ordering::Release);
         }
-        _ => cmd.stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(t!("This video can't be played"))
-    }
+    });
+    run_clip_player(build_clip_player_command(&player, &validated), matches!(player, ClipPlayer::Ffplay(_)), &cancel)
+}
+
+/// Gallery replacement (navigation, sign-out, leaving Big Picture) drops this guard even
+/// when the media page will never be painted again. The worker owns and reaps its child.
+struct PendingPlayback {
+    origin: Id,
+    cancel: Arc<AtomicBool>,
+    result: oneshot::Receiver<PlaybackResult>,
+}
+
+impl Drop for PendingPlayback {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
 }
 
 fn resolve_validated_clip_path(
@@ -1307,7 +1382,7 @@ pub(in crate::bigpicture) struct Gallery {
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     pending_clip_op: Option<oneshot::Receiver<Result<Option<PathBuf>, &'static str>>>,
-    pending_playback: Option<(Id, oneshot::Receiver<Result<(), &'static str>>)>,
+    pending_playback: Option<PendingPlayback>,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -1486,8 +1561,8 @@ impl Gallery {
     /// Dismiss any active confirmation modal (Delete / Share), clip trim modal,
     /// or fullscreen preview without exiting the Media page, clearing any armed
     /// destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
-    #[allow(dead_code)]
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
+        if self.cancel_playback() { return true; }
         if self.filter_dropdown_open {
             self.filter_dropdown_open = false;
             self.pending_focus = Some(control_id(0));
@@ -1601,11 +1676,34 @@ impl Gallery {
             return;
         }
         if self.tab == MediaTab::Screenshots {
+            self.cancel_playback();
             self.tab = MediaTab::Clips;
         }
         // Ignore a scan started before the save and scan the new file's scope.
         self.pending = None;
         self.pending_focus_clip = Some(path);
+    }
+
+    fn start_playback(&mut self, origin: Id, source: PathBuf, f: &Frame, ctx: &egui::Context) {
+        if self.pending_playback.is_some() { return; }
+        let (tx, result) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pending_playback = Some(PendingPlayback { origin, cancel: Arc::clone(&cancel), result });
+        let wake = ctx.clone();
+        f.app._rt.spawn_blocking(move || {
+            let result = launch_clip_playback_blocking(&source, cancel);
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn cancel_playback(&mut self) -> bool {
+        let Some(play) = &self.pending_playback else { return false; };
+        // Keep the receiver until the child has really stopped; a second A cannot overlap it.
+        play.cancel.store(true, Ordering::Release);
+        self.pending_focus = Some(play.origin);
+        true
     }
 
     fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
@@ -1624,6 +1722,7 @@ impl Gallery {
         self.trim = None;
         self.pending_focus_clip = None;
         self.pending_clip_op = None;
+        // Dropping the playback guard cancels the old scope without focusing its stale row.
         self.pending_playback = None;
         self.select_index = None;
         if was_modal
@@ -1681,6 +1780,7 @@ impl Gallery {
             && !switch
             && next_tab != self.tab
         {
+            self.cancel_playback();
             self.tab = next_tab;
             self.confirm = None;
             self.trim = None;
@@ -1895,34 +1995,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
 
-    // Poll local clip playback worker and restore focus cleanly on exit.
-    if let Some((_, rx)) = &mut bp.media.pending_playback {
-        match rx.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) => {}
-            Ok(Ok(())) => {
-                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
-                    bp.media.pending_focus = Some(return_focus);
-                    restore_focus(&mut bp.focus, return_focus);
-                }
-                ui.ctx().request_repaint();
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
-                    bp.media.pending_focus = Some(return_focus);
-                    restore_focus(&mut bp.focus, return_focus);
-                }
-                f.app.toast(f.now, t!("Clip playback worker stopped unexpectedly"), "");
-                ui.ctx().request_repaint();
-            }
-            Ok(Err(err_msg)) => {
-                if let Some((return_focus, _)) = bp.media.pending_playback.take() {
-                    bp.media.pending_focus = Some(return_focus);
-                    restore_focus(&mut bp.focus, return_focus);
-                }
-                f.app.toast(f.now, err_msg, "");
-                ui.ctx().request_repaint();
-            }
+    // Restore the initiating control for either skin. An intentional B must not show an
+    // error, including when a decode error and the user's cancellation arrived together.
+    let playback_result = bp.media.pending_playback.as_mut().and_then(|p| match p.result.try_recv() {
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => Some(Err(t!("Clip playback worker stopped unexpectedly"))),
+        Ok(result) => Some(result),
+    });
+    if let Some(result) = playback_result
+        && let Some(play) = bp.media.pending_playback.take()
+    {
+        bp.media.pending_focus = Some(play.origin);
+        restore_focus(&mut bp.focus, play.origin);
+        if !play.cancel.load(Ordering::Acquire) && let Err(message) = result {
+            f.app.toast(f.now, message, "");
         }
+        ui.ctx().request_repaint();
     }
 
     // Confirmation modal (Delete / Share): Cancel is always first and default-focused.
@@ -2441,15 +2529,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         && bp.media.page_step == 0
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
-        let (tx, rx) = oneshot::channel();
-        bp.media.pending_playback = Some((clip_play_action_id(), rx));
-        let ctx_bg = ui.ctx().clone();
-        f.app._rt.spawn_blocking(move || {
-            let res = launch_clip_playback_blocking(&source_path);
-            let _ = tx.send(res);
-            ctx_bg.request_repaint();
-        });
-        ui.ctx().request_repaint();
+        bp.media.start_playback(clip_play_action_id(), source_path, f, ui.ctx());
     }
 
     if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
@@ -3075,15 +3155,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
         let return_focus = tile_play_origin.unwrap_or_else(clip_play_action_id);
-        let (tx, rx) = oneshot::channel();
-        bp.media.pending_playback = Some((return_focus, rx));
-        let ctx_bg = ui.ctx().clone();
-        f.app._rt.spawn_blocking(move || {
-            let res = launch_clip_playback_blocking(&source_path);
-            let _ = tx.send(res);
-            ctx_bg.request_repaint();
-        });
-        ui.ctx().request_repaint();
+        bp.media.start_playback(return_focus, source_path, f, ui.ctx());
     }
 
     if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
@@ -4066,6 +4138,61 @@ mod tests {
         let cmd = build_clip_player_command(&ClipPlayer::Ffplay("ffplay".into()), clip);
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["-fs", "-autoexit", "-loglevel", "error", "--", "-clip with spaces.mp4"]);
+    }
+
+    #[test]
+    fn scoped_playback_back_needs_a_neutral_edge_and_honors_swap() {
+        let mut armed = std::collections::HashSet::new();
+        let mut frame = |buttons: &[(&str, u16)], swap| playback_back_edge(&mut armed, buttons.iter().copied(), swap);
+        assert!(!frame(&[("one", 0x2000)], false)); // was already held when the player opened
+        assert!(!frame(&[("one", 0)], false));
+        assert!(frame(&[("one", 0x2000)], false));
+        assert!(!frame(&[("one", 0x2000)], false));
+        assert!(!frame(&[], true)); // disconnect forgets any armed device
+        assert!(!frame(&[("two", 0x1000)], true));
+        assert!(!frame(&[("two", 0x2000)], true));
+        assert!(frame(&[("two", 0x1000)], true));
+    }
+
+    #[test]
+    fn playback_back_keeps_origin_and_losing_gallery_cancels_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, result) = oneshot::channel();
+        let origin = clip_play_action_id();
+        let mut gallery = Gallery::default();
+        gallery.pending_playback = Some(PendingPlayback { origin, cancel: Arc::clone(&cancel), result });
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert_eq!(gallery.pending_focus, Some(origin));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(gallery.pending_playback.is_some()); // no overlapping launch before the reap
+        cancel.store(false, Ordering::Release);
+        drop(gallery);
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelled_player_is_reaped_and_decode_errors_are_distinct_from_normal_exit() {
+        let cancel = AtomicBool::new(false);
+        let mut child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                cancel.store(true, Ordering::Release);
+            });
+            assert!(wait_clip_player(&mut child, &cancel).unwrap().is_none());
+        });
+        assert!(child.try_wait().unwrap().is_some());
+        let cmd = |script: &str| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        cancel.store(false, Ordering::Release);
+        assert!(run_clip_player(cmd("exit 0"), true, &cancel).is_ok());
+        assert!(run_clip_player(cmd("exit 1"), false, &cancel).is_err());
+        assert!(run_clip_player(cmd("echo decoder-error >&2; exit 0"), true, &cancel).is_err());
+        cancel.store(true, Ordering::Release);
+        assert!(run_clip_player(cmd("exit 1"), true, &cancel).is_ok());
     }
 
     #[test]

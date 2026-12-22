@@ -238,19 +238,11 @@ impl BackendCaps {
             BackendUnavailableReason::PortalSelectionRequired => i18n::t!("A portal-selected screen is required"),
             #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::MissingPipeWirePlugin => {
-                if i18n::language() == i18n::Lang::SimplifiedChinese {
-                    "录制不可用：系统缺少 GStreamer pipewiresrc 插件"
-                } else {
-                    "Recording unavailable: GStreamer pipewiresrc plugin not installed"
-                }
+                i18n::t!("Recording unavailable: GStreamer pipewiresrc plugin not installed")
             }
             #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::UnsupportedCompositor => {
-                if i18n::language() == i18n::Lang::SimplifiedChinese {
-                    "录制不可用：当前桌面不支持 Wayland 录屏且缺少 pipewiresrc 插件"
-                } else {
-                    "Recording unavailable: compositor lacks Wayland screencopy & pipewiresrc"
-                }
+                i18n::t!("Recording unavailable: compositor lacks Wayland screencopy & pipewiresrc")
             }
         }
     }
@@ -338,11 +330,7 @@ fn unavailable_reason() -> &'static str {
 
 #[cfg(target_os = "linux")]
 fn capture_exited_reason() -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        "录制进程异常退出，当前设备无法采集画面"
-    } else {
-        "Recording process exited unexpectedly"
-    }
+    i18n::t!("Recording process exited unexpectedly")
 }
 
 /// Return the current UNIX timestamp in seconds.
@@ -624,16 +612,21 @@ fn is_ring_segment_extension(path: &Path) -> bool {
 /// Reject any `..` component or symlink along `path` (or its existing ancestors)
 /// and verify that `path` is a regular supported clip file.
 pub(crate) fn validate_clip_source_no_symlinks(path: &Path) -> Result<PathBuf, &'static str> {
+    validate_clip_file(path, is_supported_clip_extension(path))
+}
+
+// The trim-only TS allowance does not broaden quota pruning, normal playback, or the concat demuxer.
+fn validate_clip_file(path: &Path, supported: bool) -> Result<PathBuf, &'static str> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
-        return Err("Clip path must be absolute");
+        return Err(i18n::t!("Clip path must be absolute"));
     }
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err("Clip path must not traverse parent directories");
+            return Err(i18n::t!("Clip path must not traverse parent directories"));
         }
     }
-    if !is_supported_clip_extension(path) {
-        return Err("Unsupported clip file extension");
+    if !supported {
+        return Err(i18n::t!("Unsupported clip file extension"));
     }
 
     // Walk every ancestor component to reject symlink directories/files.
@@ -643,15 +636,15 @@ pub(crate) fn validate_clip_source_no_symlinks(path: &Path) -> Result<PathBuf, &
         if matches!(comp, Component::RootDir | Component::Prefix(_)) {
             continue;
         }
-        let meta = fs::symlink_metadata(&cur).map_err(|_| "Clip file not found")?;
+        let meta = fs::symlink_metadata(&cur).map_err(|_| i18n::t!("Clip file not found"))?;
         if meta.file_type().is_symlink() {
-            return Err("Symlink traversal rejected");
+            return Err(i18n::t!("Symlink traversal rejected"));
         }
     }
 
-    let meta = fs::symlink_metadata(path).map_err(|_| "Clip file not found")?;
+    let meta = fs::symlink_metadata(path).map_err(|_| i18n::t!("Clip file not found"))?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-        return Err("Clip source must be a non-empty regular file");
+        return Err(i18n::t!("Clip source must be a non-empty regular file"));
     }
     Ok(path.to_path_buf())
 }
@@ -966,13 +959,12 @@ pub(crate) fn format_size_bytes(bytes: u64) -> String {
 
 /// Build the sibling output path for a locally trimmed clip without overwriting
 /// the source file.
-fn trimmed_output_path(source: &Path, range: ClipTrimRange) -> Result<PathBuf, &'static str> {
-    let parent = source.parent().ok_or("Missing source parent directory")?;
+fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRange) -> Result<PathBuf, &'static str> {
     let stem = source
         .file_stem()
         .and_then(OsStr::to_str)
         .filter(|s| !s.is_empty() && !s.starts_with('.'))
-        .ok_or("Invalid clip filename")?;
+        .ok_or_else(|| i18n::t!("Invalid clip filename"))?;
     // Exports are always MP4, even when the selected source is Matroska.
     let ext = "mp4";
     let prefix = format!("{stem}_trim_{}_{}", range.start_secs, range.end_secs);
@@ -984,10 +976,27 @@ fn trimmed_output_path(source: &Path, range: ClipTrimRange) -> Result<PathBuf, &
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
             Ok(_) => continue,
-            Err(_) => return Err("Unable to inspect clip destination"),
+            Err(_) => return Err(i18n::t!("Unable to inspect clip destination")),
         }
     }
-    Err("No unused clip filename available")
+    Err(i18n::t!("No unused clip filename available"))
+}
+
+const TRIM_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts";
+
+fn validate_trim_source(root: &Path, source: &Path) -> Result<PathBuf, &'static str> {
+    let direct = source.parent() == Some(root);
+    // Permit the actual replay writer's private shape, not arbitrary sibling or nested media.
+    let replay = source.parent().is_some_and(|dir| {
+        dir.parent() == Some(root.join(RING_SUBDIR_NAME).as_path())
+            && dir.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_prefix("session-"))
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+            && is_ring_segment_extension(source)
+    });
+    if !direct && !replay { return Err(i18n::t!("Only Aurora recordings can be trimmed")); }
+    let ts = source.file_name().and_then(OsStr::to_str).is_some_and(|n| !n.starts_with('.'))
+        && source.extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("ts"));
+    validate_clip_file(source, is_supported_clip_extension(source) || ts)
 }
 
 /// Return the cached `ffmpeg` binary path on Linux (non-blocking if warm).
@@ -1657,26 +1666,25 @@ impl RecordingManager {
         range: ClipTrimRange,
     ) -> Result<PathBuf, &'static str> {
         if !range.is_valid() {
-            return Err("Trim start must be earlier than trim end");
+            return Err(i18n::t!("Trim start must be earlier than trim end"));
         }
-        let root = default_recordings_dir().ok_or("Local recording directory is unavailable")?;
-        if source.parent() != Some(root.as_path()) { return Err(i18n::t!("Only Aurora recordings can be trimmed")); }
-        let validated = validate_clip_source_no_symlinks(source)?;
-        ensure_safe_directory(&root).map_err(|_| "Unsafe recordings directory")?;
+        let root = default_recordings_dir().ok_or_else(|| i18n::t!("Local recording directory is unavailable"))?;
+        let validated = validate_trim_source(&root, source)?;
+        ensure_safe_directory(&root).map_err(|_| i18n::t!("Unsafe recordings directory"))?;
         let Some(ffmpeg) = resolve_backend_caps().ffmpeg else { return Err(i18n::t!("Clip export requires ffmpeg")); };
-        let out_path = trimmed_output_path(&validated, range)?;
-        let work = tempfile::tempdir_in(&root).map_err(|_| "Cannot create a private export directory")?;
+        let out_path = trimmed_output_path(&root, &validated, range)?;
+        let work = tempfile::tempdir_in(&root).map_err(|_| i18n::t!("Cannot create a private export directory"))?;
         let tmp = work.path().join("trim.mp4");
         let ok = media_command(&ffmpeg)
             .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file",
-                   "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-ss", &range.start_secs.to_string(), "-i"])
+                   "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
             .arg(&validated)
             .args(["-t", &(range.end_secs - range.start_secs).to_string(), "-c", "copy", "-movflags", "+faststart"])
             .arg(&tmp).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-        if !ok || !is_valid_non_empty_file(&tmp) { return Err("Failed to trim clip locally"); }
+        if !ok || !is_valid_non_empty_file(&tmp) { return Err(i18n::t!("Failed to trim clip locally")); }
         // Unlike rename, hard_link never replaces an existing original, symlink or earlier trim.
-        fs::hard_link(&tmp, &out_path).map_err(|_| "Could not publish clip without overwriting media")?;
+        fs::hard_link(&tmp, &out_path).map_err(|_| i18n::t!("Could not publish clip without overwriting media"))?;
         Ok(out_path)
     }
 }
@@ -2184,6 +2192,54 @@ mod tests {
         assert!(!c2.exists());
         assert!(c3.exists());
         assert!(ignored.exists());
+    }
+
+    #[test]
+    fn trim_demuxer_and_private_replay_inputs_preserve_the_source() {
+        assert!(TRIM_FORMATS.split(',').any(|f| f == "mpegts"));
+        assert!(!TRIM_FORMATS.split(',').any(|f| matches!(f, "concat" | "hls")));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let session = root.join(RING_SUBDIR_NAME).join("session-ab12");
+        fs::create_dir_all(&session).unwrap();
+        for source in [root.join("clip.ts"), root.join("clip.mp4"), root.join("clip.mkv"),
+                       session.join("ring_1700000000_000011.ts")] {
+            fs::write(&source, b"untouched").unwrap();
+            let checked = validate_trim_source(root, &source).unwrap();
+            let result = trimmed_output_path(root, &checked, ClipTrimRange { start_secs: 0, end_secs: 1 }).unwrap();
+            assert_eq!(result.parent(), Some(root));
+            assert_ne!(result, source);
+            assert_eq!(result.extension().unwrap(), "mp4");
+            assert_eq!(fs::read(&source).unwrap(), b"untouched");
+        }
+        for source in [session.join("other.ts"), root.join("not-a-session/ring_1_1.ts"),
+                       root.join(".ring/session-ab12/../session-ab12/ring_1_1.ts")] {
+            assert!(validate_trim_source(root, &source).is_err());
+        }
+        assert!(!is_supported_clip_extension(Path::new("clip.ts")), "do not broaden quota pruning");
+    }
+
+    #[test]
+    fn trim_errors_resolve_in_each_requested_language() {
+        const TEST_LANG: &str = "AURORA_TEST_TRIM_LANGUAGE";
+        if let Some(code) = std::env::var_os(TEST_LANG) {
+            let lang = i18n::Lang::from_code(code.to_str().unwrap()).unwrap();
+            i18n::set_language(lang);
+            let range = ClipTrimRange { start_secs: 2, end_secs: 1 };
+            assert_eq!(RecordingManager::trim_clip_local(Path::new("unused"), range),
+                Err(i18n::t!("Trim start must be earlier than trim end")));
+            assert_eq!(validate_clip_file(Path::new("relative.mp4"), true), Err(i18n::t!("Clip path must be absolute")));
+            let caps = BackendCaps { unavailable_reason: BackendUnavailableReason::MissingPipeWirePlugin, ..Default::default() };
+            assert_eq!(caps.unavailable_reason_text(), i18n::t!("Recording unavailable: GStreamer pipewiresrc plugin not installed"));
+            return;
+        }
+        // i18n::set_language is process-global. Keep unrelated parallel tests in their original locale.
+        for lang in ["en", "zh-CN", "es", "fr", "ru"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["trim_errors_resolve_in_each_requested_language", "--test-threads=1"])
+                .env(TEST_LANG, lang).status().unwrap();
+            assert!(status.success(), "failed for {lang}");
+        }
     }
 
     #[test]

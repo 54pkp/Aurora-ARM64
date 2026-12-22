@@ -140,13 +140,24 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
                 (display, false)
             }
         }
-        EffectiveRuntime::Unavailable { reason } => (i18n::tr_dyn(reason), true),
+        EffectiveRuntime::Unavailable { reason } => {
+            let text = client::missing_compat_tool_name(reason)
+                .map(|name| missing_tool_message(&clean_label(name)))
+                .unwrap_or_else(|| i18n::tr_dyn(reason));
+            (text, true)
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn clean_label(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(96).collect()
+}
+
+/// Translate the template before inserting the untrusted tool label.
+#[cfg(any(target_os = "linux", test))]
+fn missing_tool_message(name: &str) -> String {
+    t!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.", name = name)
 }
 
 /// One selectable option in the per-game Compatibility Tool picker.
@@ -255,11 +266,17 @@ pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
 
 /// Show remediation even when the picker is collapsed or hosted by Steam Properties.
 #[cfg(any(target_os = "linux", test))]
-fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<&'static str> {
+fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<String> {
     if !snap.resolution.selected_tool_valid {
-        Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh."))
+        if let Some(saved) = snap.config.compat_tool.as_deref() {
+            let name = clean_label(saved);
+            if !name.trim().is_empty() {
+                return Some(missing_tool_message(&name));
+            }
+        }
+        Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned())
     } else if snap.has_windows_build && !snap.has_native_build && snap.tools.is_empty() {
-        Some(t!("Install a compatible Proton tool, then refresh compatibility tools."))
+        Some(t!("Install a compatible Proton tool, then refresh compatibility tools.").to_owned())
     } else {
         None
     }
@@ -503,9 +520,33 @@ pub(super) fn show(
 
     // 2. Per-game Compatibility Tool selector (Automatic / Proton / Wine Cellar).
     let remedy = tool_remedy(&snap);
-    if let Some(text) = remedy {
+    if let Some(text) = remedy.as_deref() {
         *y = paint::wrapped(ui.painter(), pos2(left + 4.0 * s, *y), text,
             w::font_medium(17.5 * s), text_warn, width - 8.0 * s, usize::MAX).bottom() + 8.0 * s;
+    }
+    // Keep recovery reachable in both skins, independently of the tool picker.
+    if !snap.resolution.selected_tool_valid && snap.config.compat_tool.is_some() {
+        if runtime_row(bp, ui, f, Id::unique(("bp-manage-compat-reset", id)),
+            Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+            icons::REFRESH, t!("Reset to Automatic"), "").activated && !busy
+        {
+            match runtime_config::set_compat_tool(id, None) {
+                Ok(_) => {
+                    bp.compat_cache = None;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        bp.odin_display_cache = None;
+                        client::odin_display::forget_launch_preview(id, &installed.install_dir);
+                    }
+                    bp.manage.runtime.invalidate();
+                    ui.ctx().request_repaint();
+                }
+                Err(err) => {
+                    f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string())));
+                }
+            }
+        }
+        *y += row_step;
     }
     if !external_tool_picker {
     let tool_icon = if snap
@@ -940,6 +981,10 @@ mod tests {
         let missing = tool_remedy(&snap).unwrap();
         snap.resolution.selected_tool_valid = false;
         assert_ne!(tool_remedy(&snap), Some(missing));
+        snap.config.compat_tool = Some("GE-\u{7}Proton 测试".into());
+        assert_eq!(tool_remedy(&snap), Some(missing_tool_message("GE-Proton 测试")));
+        snap.config.compat_tool = Some(" \u{7}".into());
+        assert_eq!(tool_remedy(&snap).as_deref(), Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.")));
         snap.resolution.selected_tool_valid = true;
         snap.tools = sample_tools();
         assert_eq!(tool_remedy(&snap), None);
@@ -1042,6 +1087,13 @@ mod tests {
             }),
             ("proton_11".to_owned(), false)
         );
+
+        let long_name = "測".repeat(120);
+        let named_reason = format!("Selected compatibility tool '{long_name}' is unavailable. Reset to Automatic or choose an installed tool.");
+        let (label, warn) = runtime_summary(&EffectiveRuntime::Unavailable { reason: named_reason });
+        assert!(warn);
+        let capped = "測".repeat(96);
+        assert_eq!(label, t!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.", name = capped));
 
         let (reason, warn) = runtime_summary(&EffectiveRuntime::Unavailable {
             reason: "No installed Proton".into(),

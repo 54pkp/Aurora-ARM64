@@ -3122,10 +3122,21 @@ fn content(
     let popups = app.refresh_popups();
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
-    let achievement_shown = notifications_enabled && app.overlay.achievement_notifications.visible();
-    toasts_hud(app, &ctx, chrome_t, achievement_shown, main_now, in_game_renderer, popups.corner);
-    if notifications_enabled {
-        app.overlay.achievement_notifications.show(&ctx, chrome_t);
+    if (notifications_enabled && app.overlay.achievement_notifications.visible()) || !app.toasts.is_empty() {
+        let corner = popups.corner;
+        let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
+            &mut app.bigpicture, &app.prefs,
+        );
+        let occupied = if notifications_enabled {
+            app.overlay.achievement_notifications.show(&ctx, chrome_t, corner, reduced_motion, app.overlay.open)
+        } else {
+            None
+        };
+        let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open).after(occupied);
+        render_toasts_hud(
+            &app.toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
+            main_now, in_game_renderer, placement, reduced_motion,
+        );
     }
     overview_window(app, &ctx, chrome_t);
     achievements_window(app, &ctx, chrome_t);
@@ -4992,27 +5003,61 @@ fn toast_remaining_ms(until: f64, main_now: f64) -> u32 {
     ((until - main_now).max(0.0) * 1000.0) as u32
 }
 
-fn toasts_hud(
-    app: &SteamApp,
-    ctx: &egui::Context,
-    t: &Theme,
-    achievement_shown: bool,
-    main_now: f64,
-    in_game_renderer: bool,
-    corner: crate::bigpicture::system::notif_rules::ToastCorner,
-) {
-    render_toasts_hud(
-        &app.toasts,
-        app.prefs.hide_chat_previews,
-        app.overlay.open,
-        is_steam_skin(app, ctx),
-        ctx,
-        t,
-        achievement_shown,
-        main_now,
-        in_game_renderer,
-        corner,
-    );
+/// Both skins and both kinds of toast share one anchor and one usable rectangle.
+/// The renderer supports all four Align2 corners even though the current policy
+/// exposes only three of them in Settings.
+#[derive(Clone, Copy)]
+struct ToastPlacement {
+    anchor: Align2,
+    bounds: Rect,
+}
+
+impl ToastPlacement {
+    fn from_policy(bounds: Rect, corner: crate::bigpicture::system::notif_rules::ToastCorner, open: bool) -> Self {
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        // The complement of the right and bottom edges is top-left. This
+        // adapter will also position that choice when the policy exposes it.
+        let right = matches!(corner, ToastCorner::BottomRight | ToastCorner::TopRight);
+        let bottom = matches!(corner, ToastCorner::BottomRight | ToastCorner::BottomLeft);
+        let anchor = match (right, bottom) {
+            (true, true) => Align2::RIGHT_BOTTOM,
+            (true, false) => Align2::RIGHT_TOP,
+            (false, true) => Align2::LEFT_BOTTOM,
+            (false, false) => Align2::LEFT_TOP,
+        };
+        Self::new(bounds, anchor, open)
+    }
+
+    fn new(mut bounds: Rect, anchor: Align2, open: bool) -> Self {
+        if open && anchor.y() == Align::Min {
+            bounds.min.y = (bounds.min.y + STRIP).min(bounds.max.y);
+        }
+        Self { anchor, bounds }
+    }
+
+    fn after(mut self, occupied: Option<Rect>) -> Self {
+        if let Some(rect) = occupied.filter(|rect| rect.is_positive()) {
+            if self.anchor.y() == Align::Min {
+                self.bounds.min.y = (rect.bottom() + 8.0).clamp(self.bounds.top(), self.bounds.bottom());
+            } else {
+                self.bounds.max.y = (rect.top() - 8.0).clamp(self.bounds.top(), self.bounds.bottom());
+            }
+        }
+        self
+    }
+
+    fn area(self, id: egui::Id, margin_x: f32, margin_y: f32) -> egui::Area {
+        let inner = self.bounds.shrink2(vec2(
+            margin_x.min(self.bounds.width() * 0.10),
+            margin_y.min(self.bounds.height() * 0.10),
+        ));
+        egui::Area::new(id)
+            .pivot(self.anchor)
+            .fixed_pos(self.anchor.pos_in_rect(&inner))
+            .constrain(false)
+            .interactable(false)
+            .order(egui::Order::Foreground)
+    }
 }
 
 fn steam_hud_toast_spec(
@@ -5033,10 +5078,10 @@ fn steam_hud_toast_spec(
         return None;
     }
     let remaining_ms = toast_remaining_ms(toast.until, main_now);
-    let duration_ms = 4000_u32;
+    let duration_ms = 5000_u32;
     let elapsed_ms = duration_ms
         .saturating_sub(remaining_ms)
-        .clamp(250, duration_ms.saturating_sub(1));
+        .clamp(1, duration_ms - 1);
     let (kind, hide_preview) = if is_feedback {
         (
             SteamToastKind::SystemFeedback {
@@ -5066,88 +5111,41 @@ fn steam_hud_toast_spec(
 fn render_toasts_hud(
     toasts: &[crate::app::Toast],
     hide_chat_previews: bool,
-    overlay_open: bool,
     steam_skin: bool,
     ctx: &egui::Context,
     t: &Theme,
-    achievement_shown: bool,
     main_now: f64,
     in_game_renderer: bool,
-    corner: crate::bigpicture::system::notif_rules::ToastCorner,
+    placement: ToastPlacement,
+    reduced_motion: bool,
 ) {
-    use crate::bigpicture::system::notif_rules::ToastCorner;
-    if toasts.is_empty() || (!in_game_renderer && is_odin_session()) {
+    let content = placement.bounds;
+    if toasts.is_empty() || !content.is_positive() || (!in_game_renderer && is_odin_session()) {
         return;
     }
-    let content = ctx.content_rect();
     let max_w = achievement_notifications::toast_max_width(content.width());
     let max_h = achievement_notifications::toast_max_height(content.height());
     if steam_skin {
-        use crate::bigpicture::steam_skin_overlay::{
-            self, TOAST_HEIGHT, TOAST_MARGIN, TOAST_WIDTH,
-        };
-        let base_bottom_offset = if achievement_shown && corner == ToastCorner::BottomRight {
-            max_h + 18.0
-        } else {
-            0.0
-        };
-        egui::Area::new(egui::Id::unique("ov-toasts-hud-steam"))
-            .fixed_pos(content.min)
-            .default_size(content.size())
-            .interactable(false)
-            .constrain(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let p = ui.painter();
-                for (idx, toast) in toasts.iter().rev().take(3).enumerate() {
-                    let Some(spec) = steam_hud_toast_spec(toast, hide_chat_previews, main_now)
-                    else {
-                        continue;
-                    };
-                    let slot_vp = match corner {
-                        ToastCorner::BottomRight => {
-                            let y_shift = base_bottom_offset + (idx as f32) * (TOAST_HEIGHT + 10.0);
-                            Rect::from_min_max(
-                                content.min,
-                                pos2(content.max.x, (content.max.y - y_shift).max(content.min.y)),
-                            )
-                        }
-                        ToastCorner::TopRight => {
-                            let top_inset = if overlay_open { STRIP + 12.0 } else { 0.0 };
-                            let y_top = content.min.y + top_inset + (idx as f32) * (TOAST_HEIGHT + 10.0);
-                            let y_bottom = (y_top + TOAST_HEIGHT + 2.0 * TOAST_MARGIN).min(content.max.y);
-                            Rect::from_min_max(pos2(content.min.x, y_top), pos2(content.max.x, y_bottom))
-                        }
-                        ToastCorner::BottomLeft => {
-                            let y_shift = (idx as f32) * (TOAST_HEIGHT + 10.0);
-                            let max_x = (content.min.x + TOAST_WIDTH + 2.0 * TOAST_MARGIN).min(content.max.x);
-                            Rect::from_min_max(
-                                content.min,
-                                pos2(max_x, (content.max.y - y_shift).max(content.min.y)),
-                            )
-                        }
-                    };
-                    let _ = steam_skin_overlay::paint_steam_toast(p, slot_vp, &spec);
-                }
-            });
+        use crate::bigpicture::steam_skin_overlay as skin;
+        let id = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("ov-toasts-hud-steam"));
+        let painter = ctx.layer_painter(id);
+        // 20 px clears the next card's full 14 px of entry travel as well.
+        let step = skin::TOAST_HEIGHT + 20.0;
+        for (idx, spec) in toasts.iter().rev().take(3)
+            .filter_map(|toast| steam_hud_toast_spec(toast, hide_chat_previews, main_now))
+            .enumerate()
+        {
+            let card = skin::compute_toast_rect_in_corner(content, placement.anchor, step * idx as f32);
+            if !card.is_positive() {
+                break;
+            }
+            let _ = skin::paint_steam_toast_at(&painter, content, &spec, placement.anchor, reduced_motion, card);
+        }
         return;
     }
-    let (align, offset) = match corner {
-        ToastCorner::BottomRight => {
-            let bottom_y = if achievement_shown { -(22.0 + max_h + 12.0) } else { -16.0 };
-            (Align2::RIGHT_BOTTOM, vec2(-16.0, bottom_y))
-        }
-        ToastCorner::TopRight => {
-            let top_y = if overlay_open { STRIP + 12.0 } else { 16.0 };
-            (Align2::RIGHT_TOP, vec2(-16.0, top_y))
-        }
-        ToastCorner::BottomLeft => (Align2::LEFT_BOTTOM, vec2(16.0, -16.0)),
-    };
-    egui::Area::new(egui::Id::unique("ov-toasts-hud"))
-        .anchor(align, offset)
-        .interactable(false)
-        .order(egui::Order::Foreground)
+    placement.area(egui::Id::unique("ov-toasts-hud"), 16.0, 16.0)
         .show(ctx, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(content));
             ui.set_max_width(max_w);
             for toast in toasts.iter().rev().take(3) {
                 let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
@@ -5861,6 +5859,42 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn policy_corners_share_the_same_anchor_and_clear_the_open_overlay_strip() {
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        let screen = Rect::from_min_size(pos2(31.0, 47.0), vec2(1280.0, 720.0));
+        for (policy, anchor) in [
+            (ToastCorner::BottomRight, Align2::RIGHT_BOTTOM),
+            (ToastCorner::TopRight, Align2::RIGHT_TOP),
+            (ToastCorner::BottomLeft, Align2::LEFT_BOTTOM),
+        ] {
+            let closed = ToastPlacement::from_policy(screen, policy, false);
+            assert_eq!(closed.anchor, anchor);
+            assert_eq!(closed.bounds, screen);
+            let open = ToastPlacement::from_policy(screen, policy, true);
+            assert_eq!(open.anchor, anchor);
+            let inset = if anchor.y() == Align::Min { STRIP } else { 0.0 };
+            assert_eq!(open.bounds.top(), screen.top() + inset);
+        }
+    }
+
+    #[test]
+    fn steam_hud_tracks_the_five_second_lifetime_from_the_first_frame() {
+        use crate::bigpicture::steam_skin_overlay::toast_opacity;
+
+        let toast = crate::app::Toast::feedback_for_test("Shot", "", 5.0);
+        let start = steam_hud_toast_spec(&toast, false, 0.0).unwrap();
+        assert_eq!((start.duration_ms, start.elapsed_ms), (5000, 1));
+        let entry = steam_hud_toast_spec(&toast, false, 0.1).unwrap();
+        assert_eq!(entry.elapsed_ms, 100);
+        let alpha = toast_opacity(entry.elapsed_ms, entry.duration_ms);
+        assert!(alpha > 0.0 && alpha < 1.0);
+        let hold = steam_hud_toast_spec(&toast, false, 1.0).unwrap();
+        assert_eq!(toast_opacity(hold.elapsed_ms, hold.duration_ms), 1.0);
+        let exit = steam_hud_toast_spec(&toast, false, 4.9).unwrap();
+        assert!(toast_opacity(exit.elapsed_ms, exit.duration_ms) < 1.0);
+    }
+
+    #[test]
     fn toasts_hud_renders_shapes_while_ingame_taken_and_uses_main_clock() {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let theme = Theme::default();
@@ -5880,16 +5914,8 @@ mod overlay_page_tests {
             };
             let out = ctx.run_ui(raw, |ui| {
                 render_toasts_hud(
-                    &toasts,
-                    false,
-                    false,
-                    steam_skin,
-                    ui.ctx(),
-                    &theme,
-                    false,
-                    500.0,
-                    true,
-                    corner,
+                    &toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true,
+                    ToastPlacement::from_policy(ui.ctx().content_rect(), corner, false), false,
                 );
             });
             assert!(

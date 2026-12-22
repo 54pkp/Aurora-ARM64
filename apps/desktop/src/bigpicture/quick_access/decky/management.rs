@@ -111,6 +111,29 @@ enum Notice {
     QuarantineCleared,
 }
 
+// Keep the frozen disk receipt separate from transient refresh_error. The
+// controls module also consumes Notice for ordinary (non-staging) operations.
+#[derive(Debug, Default, Copy, Clone)]
+struct StageReceipt {
+    synced: bool,
+}
+
+impl StageReceipt {
+    fn list_notice(self, notice: Notice) -> (Notice, Option<&'static str>) {
+        if !self.synced && matches!(notice, Notice::StageApplied { .. }) {
+            (Notice::Start, Some(t!("The plugin change was saved to disk, but the Loader state was not verified. Refresh the list or reload Decky Loader.")))
+        } else {
+            (notice, None)
+        }
+    }
+
+    fn clears_isolation(self, operation: staging::Operation, plugin: &str) -> bool {
+        self.synced && !is_npu_protected(plugin) && matches!(
+            operation, staging::Operation::Install | staging::Operation::Upgrade | staging::Operation::Rollback
+        )
+    }
+}
+
 struct Review {
     plan: PendingChange,
     choice: Choice,
@@ -523,6 +546,7 @@ pub(super) struct Management {
     retiring_stage: Option<JoinHandle<()>>,
     grants: Grants,
     notice: Notice,
+    stage_receipt: StageReceipt,
     refresh_error: Option<Failure>,
     moved_row: Option<Id>,
     suppress: bool,
@@ -1670,12 +1694,12 @@ impl Management {
                         // The on-disk transaction and live Loader sync are separate
                         // outcomes. Keep isolation and show the second error on failure.
                         self.refresh_error = sync_error;
-                        if sync_error.is_none()
-                            && matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback)
-                            && !is_npu_protected(&outcome.plugin_name)
-                        {
+                        self.stage_receipt = StageReceipt { synced: sync_error.is_none() };
+                        if self.stage_receipt.clears_isolation(operation, &outcome.plugin_name) {
                             lock_health_guard().on_plugin_reload(&outcome.plugin_name);
-                            super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
+                            if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
+                                super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
+                            }
                         }
                         self.notice = Notice::StageApplied {
                             operation,
@@ -2231,9 +2255,18 @@ impl Management {
                 launch_options: launch_options.as_deref(),
                 armada_tweaks_active: self.armada_tweaks_active,
             };
+            let (notice, disk_only) = self.stage_receipt.list_notice(self.notice);
+            if let Some(message) = disk_only {
+                rows.note(message);
+                if matches!(self.notice, Notice::StageApplied {
+                    grants: staging::GrantInvalidation::Incomplete { .. } | staging::GrantInvalidation::DeferredNoOwner, ..
+                }) {
+                    rows.note(t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions."));
+                }
+            }
             let list_intent = controls::list(
                 rows,
-                self.notice,
+                notice,
                 self.refresh_error,
                 self.catalog.as_ref(),
                 owner.is_some(),
@@ -2392,6 +2425,34 @@ impl Drop for Management {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stage_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn disk_only_notice_replaces_success_without_masking_other_notices() {
+        for operation in [staging::Operation::Install, staging::Operation::Uninstall] {
+            let applied = Notice::StageApplied { operation, grants: staging::GrantInvalidation::Cleared { revoked: 0 } };
+            let unverified = StageReceipt { synced: false };
+            let (notice, warning) = unverified.list_notice(applied);
+            assert_eq!(notice, Notice::Start);
+            assert_eq!(warning, Some(t!("The plugin change was saved to disk, but the Loader state was not verified. Refresh the list or reload Decky Loader.")));
+            assert_eq!(StageReceipt { synced: true }.list_notice(applied), (applied, None));
+            assert_eq!(unverified.list_notice(Notice::Unknown), (Notice::Unknown, None));
+        }
+    }
+
+    #[test]
+    fn only_a_verified_non_npu_install_may_clear_old_isolation() {
+        let verified = StageReceipt { synced: true };
+        let unverified = StageReceipt { synced: false };
+        assert!(verified.clears_isolation(staging::Operation::Install, "Fixture"));
+        assert!(!unverified.clears_isolation(staging::Operation::Install, "Fixture"));
+        assert!(!verified.clears_isolation(staging::Operation::Uninstall, "Fixture"));
+        assert!(!verified.clears_isolation(staging::Operation::Install, "Odin3 NPU Power"));
+    }
+}
 
 #[cfg(test)]
 mod grants_tests {

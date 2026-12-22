@@ -22,6 +22,37 @@ enum FailureKind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageRecovery { Mount, WriteAccess, Prefix, Check }
+
+impl StorageRecovery {
+    fn detail(lower: &str) -> Option<Self> {
+        [
+            (Self::Prefix, &["proton save path", "proton save data exists", "proton prefix conflict", "compatdata conflict"][..]),
+            (Self::WriteAccess, &["read-only", "read only", "erofs", "write-protected", "permission denied", "eacces", "access denied"][..]),
+            (Self::Mount, &["not mounted", "unmounted", "sd card removed", "sd card was removed",
+                "sd card is missing", "microsd removed", "microsd is missing", "missing sd card",
+                "missing microsd", "no medium found", "enomedium", "sd card is unavailable",
+                "source library is missing", "original library is unavailable",
+                "selected library is unavailable", "library is offline", "library or mount changed",
+                "storage changed", "no such device", "enodev", "stale file handle", "estale"][..]),
+        ].into_iter().find_map(|(kind, terms)| terms.iter().any(|s| lower.contains(*s)).then_some(kind))
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Mount => t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
+            Self::WriteAccess => t!("Check that the original library is writable and that Aurora has permission to use it. Rescan it in Storage before retrying."),
+            Self::Prefix => t!("Check both libraries in Storage. Keep the existing Proton prefixes and saves; do not delete or overwrite them to retry the move."),
+            Self::Check => t!("Check the library and installation folder before trying again."),
+        }
+    }
+}
+
+fn recovery_focus(current: Option<Id>, retry: Id, safe: Id) -> Option<Id> {
+    (current.is_none() || current == Some(retry)).then_some(safe)
+}
+
 fn classify_failure(error: Option<&str>) -> FailureKind {
     if is_cancelled_error(error) {
         return FailureKind::Cancelled;
@@ -33,40 +64,14 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
 
     // Check storage/mount/capacity failures first so disk errors on a full,
     // read-only, or removed SD card never look like transient retryable errors.
-    const STORAGE_FATAL: &[&str] = &[
-        "insufficient space",
-        "no space",
-        "enospc",
-        "disk full",
-        "drive is full",
-        "read-only",
-        "read only",
-        "erofs",
-        "permission denied",
-        "eacces",
-        "access denied",
-        "selected library is unavailable",
-        "library is offline",
-        "library or mount changed",
-        "storage changed",
-        "staging or destination changed",
-        "proton save path",
-        "proton save data exists",
-        "original game folder is unavailable",
-        "game folder is unavailable",
-        "unsafe or redirected",
-        "library folder is unsafe",
-        "cannot identify",
-        "cannot determine available space",
-        "required space is too large",
-        "size overflow",
-        "confirm the installation location",
-        "no such device",
-        "enodev",
-        "stale file handle",
-        "estale",
+    const OTHER_STORAGE_FATAL: &[&str] = &[
+        "insufficient space", "no space", "enospc", "disk full", "drive is full",
+        "staging or destination changed", "original game folder is unavailable",
+        "game folder is unavailable", "unsafe or redirected", "library folder is unsafe",
+        "cannot identify", "cannot determine available space", "required space is too large",
+        "size overflow", "confirm the installation location",
     ];
-    if STORAGE_FATAL.iter().any(|needle| lower.contains(needle)) {
+    if StorageRecovery::detail(&lower).is_some() || OTHER_STORAGE_FATAL.iter().any(|s| lower.contains(*s)) {
         return FailureKind::StorageFatal;
     }
 
@@ -190,7 +195,7 @@ impl RetryTracker {
                 self.in_failure = false;
             }
             TransferLifecycle::Failed => {
-                if !self.in_failure {
+                if !self.in_failure || self.last_kind != failure {
                     self.in_failure = true;
                     match failure {
                         Some(kind @ (FailureKind::TransientNetwork | FailureKind::TransientDisk)) => {
@@ -318,6 +323,11 @@ pub(super) fn show(
     y: &mut f32,
     width: f32,
 ) -> bool {
+    let storage_busy = busy || super::progress::worker_active(&f.app.state, id)
+        || f.app.state.playing == Some(id) || f.app.state.launching == Some(id);
+    if super::move_ui::missing_source_before_actions(bp, ui, f, id, storage_busy, y, width) {
+        return true;
+    }
     let st = &f.app.state;
     let download = st.downloads.get(&id);
     let queued = st.download_queue.contains(&id);
@@ -345,6 +355,31 @@ pub(super) fn show(
     let title_active = st.playing == Some(id) || st.launching == Some(id);
     let soundtrack = is_soundtrack_app(st, &f.app.local, id);
     let busy = busy || title_active || soundtrack || f.app.exiting || f.app.demo || worker;
+    // Inspecting a local disk does not require network connectivity. A known
+    // fatal storage error must not be masked by an offline/network retry hint.
+    if failure_kind == Some(FailureKind::StorageFatal) && !busy
+        && !st.download_held(id) && !st.restoring.as_ref().is_some_and(|r| r.app_id == id)
+        && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
+    {
+        let reason = failed.and_then(|d| d.error.as_deref())
+            .and_then(|s| StorageRecovery::detail(&s.to_ascii_lowercase())).unwrap_or(StorageRecovery::Check);
+        *y = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y), reason.hint(),
+            w::font(18.0 * f.s), c_away, width, usize::MAX).bottom() + 10.0 * f.s;
+
+        let selected = bp.installation(f.app, id).map(|g| g.library.clone());
+        let retry = Id::unique(("manage-reselect", st.steam_id, id, &selected));
+        let safe = Id::unique(("manage-recovery-storage", st.steam_id, id));
+        if let Some(safe) = recovery_focus(bp.focus.current, retry, safe)
+            && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
+            && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        {
+            bp.preferred = Some(safe);
+            bp.focus.current = Some(safe);
+            bp.focus.pause_frame(); // never replay A from a vanished Retry row
+            ui.ctx().request_repaint();
+        }
+        return super::progress::storage_row(bp, ui, f, id, y, width);
+    }
     if !busy && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
         && offline_retry(st.online(), failed.is_some(), reviewed)
     {
@@ -653,6 +688,37 @@ fn failure_classification_separates_cancelled_transient_and_fatal_storage() {
     for raw in [None, Some(""), Some("   "), Some("Depot manifest identity mismatch")] {
         assert_eq!(classify_failure(raw), FailureKind::Other);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fatal_storage_recovery_beats_network_words_and_never_retries_on_a_timer() {
+    use StorageRecovery::{Mount, Prefix, WriteAccess};
+    for (error, expected) in [
+        ("network offline: microSD card not mounted", Mount),
+        ("target library is offline; temporarily unavailable", Mount),
+        ("EROFS: read-only filesystem", WriteAccess),
+        ("The Proton save path for this game already exists in the original library.", Prefix),
+        ("Could not verify this game's Proton save paths. Check both library drives and try again.", Prefix),
+    ] {
+        assert_eq!(classify_failure(Some(error)), FailureKind::StorageFatal);
+        assert_eq!(StorageRecovery::detail(&error.to_ascii_lowercase()), Some(expected));
+        assert!(!expected.hint().is_empty());
+        assert_eq!(route_choice(Choice::Update, None, &[], &[], Some(FailureKind::StorageFatal)), Choice::CheckLocation);
+    }
+    assert_eq!(classify_failure(Some("network offline")), FailureKind::TransientNetwork);
+    let retry = Id::unique("old-retry");
+    let safe = Id::unique("inspect-storage");
+    assert_eq!(recovery_focus(Some(retry), retry, safe), Some(safe));
+    assert_eq!(recovery_focus(None, retry, safe), Some(safe));
+    assert_eq!(recovery_focus(Some(safe), retry, safe), None);
+    assert_eq!(recovery_focus(Some(Id::unique("tab")), retry, safe), None);
+    let mut tracker = RetryTracker::default();
+    tracker.observe(5, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 1.0);
+    assert!(tracker.remaining_cooldown(1.0) > 0);
+    tracker.observe(5, TransferLifecycle::Failed, Some(FailureKind::StorageFatal), 1.1);
+    assert_eq!(tracker.remaining_cooldown(1.1), 0);
+    assert_eq!(tracker.attempts, 0);
 }
 
 #[cfg(test)]

@@ -364,6 +364,8 @@ pub struct BigPicture {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
     quick_access: Option<quick_access::QuickAccess>,
+    // One return ticket for a Settings visit explicitly entered from QAM.
+    qam_return_section: Option<quick_access::Section>,
     pub(crate) system: system::SystemMonitor,
     /// Logind capability/actions for the system power submenu. No bus work
     /// happens until the user opens that page.
@@ -645,6 +647,7 @@ impl BigPicture {
         self.entered_at = ctx.input(|i| i.time);
         self.home_manage = None;
         self.tab = Tab::Home;
+        self.qam_return_section = None;
         self.stack.clear();
         self.menu = None;
         self.quick_access = None;
@@ -774,6 +777,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.qam_return_section = None;
         self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
@@ -1005,6 +1009,12 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account(my_id);
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
+            | client::Event::GameStarted { .. })
+        {
+            self.qam_return_section = None;
+        }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if matches!(event, client::Event::Link(_) | client::Event::LoggedOut { .. }
             | client::Event::LoggedIn { .. } | client::Event::LoginFailed(_)
@@ -1155,6 +1165,7 @@ impl BigPicture {
         self.home_manage = None;
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
+        self.qam_return_section = None;
         self.stack.clear();
         self.support_pending = None;
         self.store_handoff = None;
@@ -1272,6 +1283,7 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        self.qam_return_section = None;
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
@@ -1676,6 +1688,9 @@ impl BigPicture {
         } else {
             self.stack.push(page);
         }
+        if self.qam_return_section.is_some() && !self.stack.contains(&Page::Settings) {
+            self.qam_return_section = None;
+        }
         self.arrive(now, 0.0);
     }
 
@@ -1750,8 +1765,16 @@ impl BigPicture {
         }
         if !self.stack.is_empty() {
             self.remember();
-            self.stack.pop();
+            let popped = self.stack.pop();
             self.arrive(now, -1.0);
+            if matches!(popped, Some(Page::Settings))
+                && !matches!(self.stack.last(), Some(Page::Settings))
+                && let Some(section) = self.qam_return_section.take()
+                && self.can_restore_qam()
+            {
+                self.quick_access = Some(quick_access::QuickAccess::new(now, section));
+                self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+            }
         } else if self.in_game() {
             self.active = false;
         } else if self.tab != Tab::Home {
@@ -1774,6 +1797,7 @@ impl BigPicture {
         let keep = self.focus.current;
         self.remember();
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
+        self.qam_return_section = None;
         self.stack.clear();
         self.tab = tab;
         if tab == Tab::Home {
@@ -1801,6 +1825,40 @@ impl BigPicture {
     pub(crate) fn open_settings_at(&mut self, section: usize, now: f64) {
         self.settings.open_at(section);
         self.open(Page::Settings, now);
+    }
+
+    pub(crate) fn open_settings_from_qam(&mut self, section: usize, return_qam: quick_access::Section, now: f64) {
+        let depth = self.stack.len();
+        self.open_settings_at(section, now);
+        if self.stack.len() == depth {
+            // PIN-gated navigation did not create a Settings visit.
+            return;
+        }
+        self.qam_return_section = (!self.in_game() && self.playback == Playback::Idle).then_some(return_qam);
+        self.quick_access = None;
+        if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+    }
+
+    fn can_restore_qam(&self) -> bool {
+        self.active && !self.in_game() && self.playback == Playback::Idle
+            && self.menu.is_none() && self.quick_access.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
+            && !self.pin_modal_open() && !self.osk_open() && !self.launch_dialog
+            && self.shortcut_picker.is_none() && !self.chat_emoticon_picker
+            && self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::LauncherBase
+    }
+
+    /// Also observes shortcut launches, which do not emit the Steam GameStarted event.
+    fn update_playback(&mut self, target: Playback) -> bool {
+        let launched = self.playback == Playback::Idle && target != Playback::Idle;
+        if launched {
+            self.qam_return_section = None;
+        }
+        self.playback = target;
+        launched
     }
 
     /// Observe an explicit `(wall_utc, monotonic_ms)` clock sample and wake
@@ -2155,11 +2213,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
-    let game_just_launched = bp.playback == Playback::Idle && target != Playback::Idle;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.refresh_decky_target(target, &shortcuts);
-    bp.playback = target;
-    if game_just_launched {
+    if bp.update_playback(target) {
         // P-P1-10: Trim decoded cover textures from GPU/RAM when launching a game.
         crate::image_cache::trim_for_game_launch(ctx);
     }
@@ -4950,6 +5006,81 @@ mod guide_tests {
         let unknown = Playback::resolve(None, &[RunningShortcut { app_id: Some(0), ..one }]);
         assert!(unknown.profile().is_none());
         assert_ne!(unknown, Playback::Idle);
+    }
+
+    #[test]
+    fn qam_reorder_returns_only_after_the_last_settings_layer() {
+        use quick_access::Section;
+        use focus_arbitrator::{FocusEvent, ForegroundLayer};
+        for skin in [steam_skin_switch::ActiveSkin::AuroraDefault, steam_skin_switch::ActiveSkin::SteamGameMode] {
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.skin.set_skin(skin);
+            bp.open(Page::Game(570), 0.0);
+            bp.quick_access = Some(quick_access::QuickAccess::new(1.0, Section::System));
+            bp.apply_focus_event(FocusEvent::OpenRightQam);
+            bp.open_settings_from_qam(settings::CONTROLLER, Section::System, 2.0);
+            assert_eq!(bp.page(), Page::Settings);
+            assert!(bp.quick_access.is_none());
+            bp.open(Page::Settings, 3.0);
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.qam_return_section, Some(Section::System));
+            assert!(bp.quick_access.is_none());
+            bp.back(5.0);
+            assert_eq!(bp.page(), Page::Game(570));
+            assert_eq!(bp.quick_access.as_ref().map(|qa| qa.section), Some(Section::System));
+            assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+            assert_eq!(bp.qam_return_section, None);
+            bp.quick_access = None;
+            bp.apply_focus_event(FocusEvent::CloseTopOverlay);
+            bp.open_settings_at(settings::CONTROLLER, 6.0);
+            bp.back(7.0);
+            assert!(bp.quick_access.is_none());
+        }
+    }
+
+    #[test]
+    fn qam_reorder_return_is_discarded_at_lifecycle_boundaries() {
+        use quick_access::Section;
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let arm = |bp: &mut BigPicture| {
+            bp.open_settings_from_qam(settings::CONTROLLER, Section::System, 1.0);
+            assert_eq!(bp.qam_return_section, Some(Section::System));
+        };
+        bp.bind_chat_account(1);
+        arm(&mut bp);
+        bp.bind_chat_account(2);
+        assert!(bp.qam_return_section.is_none());
+        arm(&mut bp);
+        bp.switch_tab(Tab::Library, 2.0, true);
+        assert!(bp.stack.is_empty() && bp.qam_return_section.is_none());
+        arm(&mut bp);
+        assert!(bp.update_playback(Playback::Steam(570)));
+        assert!(bp.qam_return_section.is_none());
+        assert!(!bp.update_playback(Playback::Idle));
+        bp.back(3.0);
+        assert!(bp.quick_access.is_none());
+        arm(&mut bp);
+        bp.open_menu(4.0);
+        assert!(bp.qam_return_section.is_none());
+        bp.menu = None;
+        bp.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        arm(&mut bp);
+        bp.leave(&egui::Context::default());
+        assert!(bp.qam_return_section.is_none());
+    }
+
+    #[test]
+    fn qam_reorder_never_reopens_over_modal_or_game_surface() {
+        use quick_access::Section;
+        for (modal, surface) in [(true, PictureSurface::Launcher), (false, PictureSurface::Pages)] {
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.open_settings_from_qam(settings::CONTROLLER, Section::System, 1.0);
+            bp.launch_dialog = modal;
+            bp.surface = surface;
+            bp.back(2.0);
+            assert!(bp.qam_return_section.is_none() && bp.quick_access.is_none());
+        }
     }
 
     #[test]
