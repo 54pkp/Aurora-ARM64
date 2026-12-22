@@ -273,16 +273,32 @@ pub fn paint_qam_field_surface(p: &Painter, rect: Rect, focused: bool, scale: f3
 }
 
 // Budget the optional glyph and badge from the inner width, not the whole row.
-fn action_columns(row: Rect, scale: f32, has_icon: bool, value_width: f32) -> [Rect; 3] {
+fn action_columns(row: Rect, scale: f32, has_icon: bool, label_width: f32, value_width: f32) -> [Rect; 3] {
     let pad = (16.0 * scale).min(row.width() * 0.1);
     let left = row.left() + pad;
     let right = row.right() - pad;
     let width = (right - left).max(0.0);
     let icon_w = if has_icon { (28.0 * scale).min(width * 0.23) } else { 0.0 };
-    let val_w = value_width.max(0.0).min((width - icon_w) * 0.47);
-    let gap = if val_w > 0.0 { (8.0 * scale).min(width * 0.05) } else { 0.0 };
+    let room = width - icon_w;
+    let gap = if value_width > 0.0 { (8.0 * scale).min(width * 0.05) } else { 0.0 };
+    let usable = (room - gap).max(0.0);
+    let min_label = (usable - room * 0.47).max(0.0);
+    let label_need = label_width.max(0.0);
+    let value_need = value_width.max(0.0);
+    let val_w = value_need.min(usable - label_need.min(min_label));
     let col = |a, b| Rect::from_min_max(pos2(a, row.top()), pos2(b, row.bottom()));
-    [col(left, left + icon_w), col(left + icon_w, right - val_w - gap), col(right - val_w, right)]
+    let glyph = col(left, left + icon_w);
+    // If a short caption and its full badge each fit, but not side by side,
+    // use the two lines of the same hit target instead of shrinking the text.
+    if label_need <= min_label && value_need > val_w && value_need <= room
+        && row.height() >= 38.0 * scale
+    {
+        let mid = row.center().y;
+        return [glyph,
+            Rect::from_min_max(pos2(glyph.right(), row.top()), pos2(right, mid)),
+            Rect::from_min_max(pos2(glyph.right(), mid), pos2(right, row.bottom()))];
+    }
+    [glyph, col(glyph.right(), right - val_w - gap), col(right - val_w, right)]
 }
 
 /// Paints a Steam Game Mode QAM action/navigation row with crisp `#ffffff`/`#0e141b`
@@ -317,7 +333,19 @@ pub fn paint_qam_action_row(
         palette.text_primary
     };
     let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
-    let cols = action_columns(row_rect, s, !icon.is_empty(), paint::text_width(painter, value, w::font_medium(14.0 * s)));
+    paint_action_contents(painter, row_rect, icon, label, value, s, fg, val_fg);
+}
+
+/// Shared text geometry; the caller retains its skin's surface and focus behavior.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_action_contents(
+    painter: &Painter, row_rect: Rect, icon: &str, label: &str, value: &str,
+    s: f32, fg: Color32, val_fg: Color32,
+) {
+    paint::qa_record_control(painter, row_rect, label);
+    let cols = action_columns(row_rect, s, !icon.is_empty(),
+        paint::text_width(painter, label, w::font_medium(15.0 * s)).ceil(),
+        paint::text_width(painter, value, w::font_medium(14.0 * s)).ceil());
     for (col, text, font, color, align) in [
         (cols[0], icon, w::font(19.0 * s), fg, Align2::LEFT_CENTER),
         (cols[1], label, w::font_medium(15.0 * s), fg, Align2::LEFT_CENTER),
@@ -341,7 +369,7 @@ mod tests {
             for s in [1.0, 1.5] {
                 for icon in [false, true] {
                     for value in [0.0, 1200.0] {
-                        let [glyph, label, badge] = action_columns(row, s, icon, value);
+                        let [glyph, label, badge] = action_columns(row, s, icon, 1200.0, value);
                         assert!(row.contains_rect(label) && label.width() > 0.0);
                         assert!(glyph.right() <= label.left() && label.right() <= badge.left());
                         assert_eq!(glyph.width() > 0.0, icon);
@@ -350,6 +378,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w36_refresh_lends_or_stacks_but_keeps_long_caption_share() {
+        for width in [300.0, 348.0] {
+            for s in [1.0, 1.5] {
+                let row = Rect::from_min_size(pos2(10.0, 0.0), vec2(width, 48.0 * s));
+                let short = 52.0 * s;
+                let version = 125.0 * s;
+                let [glyph, caption, badge] = action_columns(row, s, true, short, version);
+                assert!(caption.width() >= short && badge.width() >= version);
+                assert!(glyph.right() <= caption.left() && row.contains_rect(badge));
+                assert!(caption.right() <= badge.left() || caption.bottom() <= badge.top());
+                let [_, long, clipped] = action_columns(row, s, true, 1200.0, 1200.0);
+                let room = width - 60.0 * s;
+                assert!(long.width() >= room * 0.53 - 8.0 * s - 0.01);
+                assert!(long.right() <= clipped.left());
+            }
+        }
+    }
+
+    #[test]
+    fn w36_refresh_version_galley_is_not_elided_with_measured_fonts() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let fallback = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families.insert(w::font_medium(14.0).family, fallback);
+        ctx.set_fonts(defs);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [300.0, 348.0] {
+                for s in [1.0, 1.5] {
+                    let row = Rect::from_min_size(pos2(0., 0.), vec2(width, 48. * s));
+                    let p = ui.painter();
+                    let label = "Refresh";
+                    let value = "Decky Loader 3.2.0";
+                    let label_w = paint::text_width(p, label, w::font_medium(15.0 * s)).ceil();
+                    let value_w = paint::text_width(p, value, w::font_medium(14.0 * s)).ceil();
+                    let [_, caption, badge] = action_columns(row, s, true, label_w, value_w);
+                    assert!(caption.width() >= label_w && badge.width() >= value_w);
+                    let mut job = egui::text::LayoutJob::simple(value.into(), w::font_medium(14. * s),
+                        Color32::WHITE, badge.width());
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    assert!(!p.layout_job(job).elided);
+                }
+            }
+        });
     }
 
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;

@@ -65,7 +65,7 @@ pub fn row_height(preferred: f32, s: f32) -> f32 {
 }
 
 /// Standard interactive pill button height at scale `s`, never dropping below [`MIN_HIT_TARGET_PX`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn pill_height(s: f32) -> f32 {
     row_height(56.0, s)
 }
@@ -191,6 +191,15 @@ pub(super) fn qa_allow_game_title(title: Option<&str>) {
 /// Only static UI vocabulary can be published as a control. Never record arbitrary
 /// row notes/values, user-selected names, chat text or a path component.
 const CONTROL: &[&str] = &[
+    "Disable plugin", "Enable plugin", "Reload plugin",
+    "Hide from plugin list", "Show in plugin list", "Move up",
+    "Move down", "Clear quarantine", "Sort alphabetically",
+    "Use manual order", "Install plugin", "Install plugin (Local ZIP)",
+    "Install plugin (Store)", "Upgrade plugin", "Roll back plugin",
+    "Uninstall plugin", "Refresh", "Refresh plugin list",
+    "Saved permissions", "Check updates", "Confirm install",
+    "Confirm upgrade", "Confirm rollback", "Confirm uninstall",
+    "Reset quarantine & retry",
     "Clear shader cache (this game only)", "Clean compatibility prefix (preserves saves)",
     "Confirm shader cache cleanup", "Confirm compatibility prefix cleanup", "Confirm cleanup",
     "Uninstalling…", "Size on disk", "Location", "Security", "In-game overlay", "Appearance",
@@ -1342,6 +1351,20 @@ mod w28_control_tests {
         assert_eq!(qa_lookup_catalog(r), None);
         qa_begin_frame(false);
         assert_eq!(qa_choice_label("Brightness"), None);
+    }
+    #[test]
+    fn w36_decky_controls_only_accept_static_actions() {
+        for key in ["Disable plugin", "Install plugin (Local ZIP)", "Refresh", "Confirm rollback",
+                    "Reset quarantine & retry"] {
+            assert_eq!(qa_control_label(key), Some(key));
+            let localized = i18n::tr(key);
+            assert_eq!(qa_control_label(localized), Some(localized));
+            assert!(qa_control_label(&format!("{localized}: PrivatePlugin")).is_none());
+        }
+        for private in ["PrivatePlugin", "Disable plugin PrivatePlugin", "/private/Plugin.zip",
+                        "Reset quarantine: PrivatePlugin", "Decky Loader 3.2.0"] {
+            assert!(qa_control_label(private).is_none());
+        }
     }
     #[test]
     fn fixed_controls_are_reportable_but_free_text_is_not() {

@@ -260,7 +260,20 @@ pub(super) fn list(
             t!("Decky Loader {version}", version = version)
         })
         .unwrap_or_default();
-    if rows.button(qa_id("decky-manage-refresh"), icons::REFRESH, t!("Refresh"), &version, false) {
+    let id = qa_id("decky-manage-refresh");
+    let label = t!("Refresh");
+    let refresh = if crate::bigpicture::quick_access::is_steam_skin(rows.ui.ctx()) {
+        crate::bigpicture::quick_access::qa_button(rows, id, icons::REFRESH, label, &version, false)
+    } else {
+        let rect = rows.next_rect(if rows.open_style { 56.0 } else { 50.0 });
+        let hit = rows.tile(id, rect);
+        crate::bigpicture::steam_skin_panels::paint_action_contents(
+            rows.ui.painter(), rect, icons::REFRESH, label, &version, rows.s,
+            rows.theme.text, rows.theme.text_dim,
+        );
+        hit.activated
+    };
+    if refresh {
         return Some(Intent::Refresh);
     }
     if show_grants && rows.button(qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
