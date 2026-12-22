@@ -3133,6 +3133,16 @@ impl BigPicture {
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
             && (!family || ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_text_editing"))).unwrap_or(false));
         // Leave the physical keyboard and the next frame's injected Tab/Enter for egui.
+        #[cfg(target_os = "linux")]
+        {
+            let receipt_owner = (!conflict_open && !activate_open && !pin_open && !self.launch_dialog
+                && !self.is_lock_screen_active() && !self.guide_chord_sheet && self.menu.is_none()
+                && !self.chat_input_blocked && app.state.phase == client::state::Phase::LoggedIn)
+                .then_some(app.state.steam_id);
+            if let Some(qa) = &mut self.quick_access {
+                qa.capture_receipt_text(&ctx, receipt_owner);
+            }
+        }
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
