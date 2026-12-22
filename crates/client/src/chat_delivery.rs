@@ -37,6 +37,46 @@ pub(crate) fn may_invite(me: u64, owner: u64, friend: u64, relation: Option<mode
     owner != 0 && owner == me && friend != 0 && friend != owner && relation == Some(model::Relationship::Friend)
 }
 
+/// Local admission only. Queued is not a transport or delivery acknowledgment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerReceipt { Queued, WrongSession, NotFriend, PeerUnavailable, Unsupported, QueueClosed }
+
+impl Client {
+    /// Submit a direct message or invite only against a verified UI snapshot.
+    /// Returns synchronously and does not put refused commands on either queue.
+    pub fn queue_peer_checked(&self, state: &crate::state::State, owner: u64, command: Command) -> PeerReceipt {
+        let peer = match &command {
+            Command::SendMessage { to, .. } => *to,
+            Command::InviteToLobby { owner: sender, friend, app_id, lobby } if *sender == owner && *app_id != 0 && *lobby != 0 => *friend,
+            Command::InviteToChatGroup { owner: sender, friend, group_id, .. } if *sender == owner && *group_id != 0 => *friend,
+            _ => return PeerReceipt::Unsupported,
+        };
+        if !state.online() || crate::family::viewer(state) != Some(owner) {
+            return PeerReceipt::WrongSession;
+        }
+        if !may_invite(state.steam_id, owner, peer, state.friends.get(&peer).copied()) {
+            return PeerReceipt::NotFriend;
+        }
+        if !state.personas.get(&peer).is_some_and(|p| p.steam_id == peer &&
+            !matches!(p.state, model::PersonaState::Offline | model::PersonaState::Invisible)) {
+            return PeerReceipt::PeerUnavailable;
+        }
+        let queued = match &self.tx {
+            ClientTx::Custom(tx) => tx.send(command).is_ok(),
+            ClientTx::Engine(tx, inbox) => {
+                let direct = matches!(&command, Command::SendMessage { .. });
+                let mut queued = session::Queued::new(command, inbox);
+                if direct {
+                    // Bind an admitted text to its owner as well as its queue stamp.
+                    queued.chat = Some(Attempt::new(owner, || {}).0);
+                }
+                tx.send(queued).is_ok()
+            }
+        };
+        if queued { PeerReceipt::Queued } else { PeerReceipt::QueueClosed }
+    }
+}
+
 pub(crate) fn stamp(cmd: &Command) -> Option<u64> {
     matches!(cmd, Command::SendMessage { .. } | Command::SendGroupMessage { .. }
         | Command::SendChatAttachment { .. } | Command::InviteToChatGroup { .. }
@@ -185,6 +225,28 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n03_n04_chat_delivery_blocks_invites_to_blocked_or_offline_peers() {
+        use model::{Persona, PersonaState, Relationship};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let mut state = crate::state::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        for (relation, presence, receipt) in [
+            (Relationship::Blocked, PersonaState::Online, PeerReceipt::NotFriend),
+            (Relationship::Friend, PersonaState::Invisible, PeerReceipt::PeerUnavailable),
+            (Relationship::Friend, PersonaState::Offline, PeerReceipt::PeerUnavailable),
+        ] {
+            state.friends.insert(8, relation);
+            state.personas.insert(8, Persona { steam_id: 8, state: presence, ..Default::default() });
+            for command in [Command::SendMessage { to: 8, text: String::new() },
+                Command::InviteToLobby { owner: 7, friend: 8, app_id: 1, lobby: 2 }] {
+                assert_eq!(client.queue_peer_checked(&state, 7, command), receipt);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
 
     #[test]
     fn stale_queue_and_other_owner_cannot_reach_rpc() {

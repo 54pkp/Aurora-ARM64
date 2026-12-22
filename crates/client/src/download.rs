@@ -227,16 +227,25 @@ pub enum ThrottleDeferReason {
 /// identify the source or authorize a resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseOrigin {
-    Manual,
-    GameplayPolicy,
+    User,
+    InGame,
     ScheduleWindow,
     Sleep,
+    NetworkLost,
+}
+
+// Keep existing callers' names source compatible. The worker stores one of
+// the canonical origins above; these are aliases, not additional states.
+#[allow(non_upper_case_globals)]
+impl PauseOrigin {
+    pub const Manual: Self = Self::User;
+    pub const GameplayPolicy: Self = Self::InGame;
 }
 
 impl ThrottleDeferReason {
     fn pause_origin(self) -> Option<PauseOrigin> {
         match self {
-            Self::BlockedWhilePlaying => Some(PauseOrigin::GameplayPolicy),
+            Self::BlockedWhilePlaying => Some(PauseOrigin::InGame),
             Self::OutsideScheduleWindow { .. } => Some(PauseOrigin::ScheduleWindow),
             Self::AutoUpdatesDisabled => None,
         }
@@ -505,7 +514,7 @@ impl WorkerThrottle {
     pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
         self.forget_sleep();
         self.owns_pause = false;
-        self.pause_origin = (!resume).then_some(PauseOrigin::Manual);
+        self.pause_origin = (!resume).then_some(PauseOrigin::User);
         self.resume_override = resume && playing;
     }
 
@@ -528,32 +537,55 @@ impl WorkerThrottle {
         &mut self, p: &depot::Progress, playing: bool,
         per_game_override: GameplayThrottleOverride, connection_pause: bool, online: bool,
     ) -> bool {
-        let ctx = self.context(playing, per_game_override);
-        let paused = p.paused.load(Ordering::Acquire);
-        let decision = apply_active_throttle(p, &ctx);
-        self.transition(decision, paused, connection_pause, online)
+        let reconcile = |worker: &mut Self| {
+            let ctx = worker.context(playing, per_game_override);
+            let paused = p.paused.load(Ordering::Acquire);
+            let decision = apply_active_throttle(p, &ctx);
+            worker.transition(decision, paused, connection_pause, online)
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { odin::with_pause_window(p, || reconcile(self)) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { reconcile(self) }
     }
 
     /// Only signal a resume. The session revalidates the target before
     /// clearing Progress.paused, never from a detached progress ticker.
     fn transition(&mut self, decision: ThrottleDecision, paused: bool, connection_pause: bool, online: bool) -> bool {
-        // Never acquire a pause already owned by a person or a distinct
-        // controller. In particular, another game's exit is not consent.
-        if matches!(self.pause_origin, Some(PauseOrigin::Manual | PauseOrigin::Sleep)) {
+        use PauseOrigin::{InGame, NetworkLost, ScheduleWindow, Sleep, User};
+        if matches!(self.pause_origin, Some(User | Sleep | ScheduleWindow)) {
             return false;
         }
+
+        // The session sets connection_pause only when it actually stopped this
+        // worker (or when its explicit resume was requested while offline).
+        // An offline link and an already-paused bit alone confer no authority.
+        if self.pause_origin.is_none() && paused && connection_pause {
+            self.pause_origin = Some(NetworkLost);
+        }
         if let Some(reason) = decision.defer_reason() {
-            if !paused || connection_pause {
-                self.pause_origin = reason.pause_origin();
-                self.owns_pause = self.pause_origin == Some(PauseOrigin::GameplayPolicy);
+            if (!paused && self.pause_origin.is_none())
+                || (online && self.pause_origin == Some(NetworkLost))
+            {
+                // Reconnect into a still-blocked game: transfer the hold
+                // without opening the worker between the two controllers.
+                if let Some(origin) = reason.pause_origin() {
+                    self.pause_origin = Some(origin);
+                    self.owns_pause = origin == InGame;
+                }
             }
             return false;
         }
-        if self.pause_origin == Some(PauseOrigin::ScheduleWindow) {
+        if self.pause_origin == Some(InGame) && self.owns_pause && !online {
+            // Game exited during an outage. Connectivity, not a second
+            // game exit, now owns the final gate.
+            self.pause_origin = Some(NetworkLost);
+            self.owns_pause = false;
             return false;
         }
-        let release_game = self.owns_pause && self.pause_origin == Some(PauseOrigin::GameplayPolicy);
-        if online && (release_game || connection_pause) {
+        if online && paused && (self.pause_origin == Some(NetworkLost)
+            || (self.pause_origin == Some(InGame) && self.owns_pause))
+        {
             self.owns_pause = false;
             self.pause_origin = None;
             return true;
@@ -2696,6 +2728,45 @@ mod throttle_tests {
         assert!(!p.cancel.load(Ordering::Acquire));
         assert!(worker.transition(allow, true, false, true));
         assert!(!worker.transition(allow, true, false, true));
+    }
+
+    #[test]
+    fn l09_09_ingame_pause_resumes_on_exit_without_overriding_user_pause() {
+        let allow = ThrottleDecision::Allow { cap_bytes_per_sec: None, limit_kbps: 0 };
+        let block = ThrottleDecision::Defer { reason: ThrottleDeferReason::BlockedWhilePlaying };
+        for manual in [false, true] {
+            let mut worker = WorkerThrottle::default();
+            assert!(!worker.transition(block, false, false, true));
+            assert_eq!(worker.pause_origin, Some(PauseOrigin::InGame));
+            if manual { worker.manual(false, true); }
+            assert_eq!(worker.transition(allow, true, false, true), !manual);
+            assert_eq!(worker.pause_origin, manual.then_some(PauseOrigin::User));
+            assert!(!worker.transition(allow, true, false, true));
+        }
+    }
+
+    #[test]
+    fn l08_11_network_drop_and_recovery_resumes_held_download_cleanly() {
+        let allow = ThrottleDecision::Allow { cap_bytes_per_sec: None, limit_kbps: 0 };
+        let game = ThrottleDecision::Defer { reason: ThrottleDeferReason::BlockedWhilePlaying };
+        let mut worker = WorkerThrottle::default();
+        assert!(!worker.transition(allow, true, false, false)); // anonymous paused worker
+        assert!(!worker.transition(allow, true, false, true));
+        assert!(!worker.transition(allow, true, true, false));
+        assert_eq!(worker.pause_origin, Some(PauseOrigin::NetworkLost));
+        assert!(!worker.transition(game, true, true, false));
+        assert_eq!(worker.pause_origin, Some(PauseOrigin::NetworkLost));
+        assert!(!worker.transition(game, true, true, true)); // reconnect while playing
+        assert_eq!(worker.pause_origin, Some(PauseOrigin::InGame));
+        assert!(!worker.transition(allow, true, false, false)); // game exits while offline
+        assert_eq!(worker.pause_origin, Some(PauseOrigin::NetworkLost));
+        assert!(worker.transition(allow, true, false, true));
+        assert!(!worker.transition(allow, true, false, true));
+        for origin in [PauseOrigin::User, PauseOrigin::Sleep, PauseOrigin::ScheduleWindow] {
+            worker.pause_origin = Some(origin);
+            assert!(!worker.transition(allow, true, true, true));
+            assert_eq!(worker.pause_origin, Some(origin));
+        }
     }
 
     #[test]

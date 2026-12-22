@@ -79,6 +79,14 @@ use crate::protocol::SIGNAL_PREFIX;
 
 #[derive(Default)]
 struct Lobbies {
+    /// Connection lifetime and per-lobby barriers for replies already in flight.
+    epoch: u64,
+    revision: u64,
+    list_request: u64,
+    offline: bool,
+    joining: HashSet<u64>,
+    membership_requests: HashMap<u64, std::sync::Arc<Mutex<()>>>,
+    lifecycle: HashMap<u64, (u64, bool)>, // last change, explicitly left
     known: HashMap<u64, Lobby>,
     joined: HashSet<u64>,
     list: Vec<u64>,
@@ -92,6 +100,48 @@ struct Lobbies {
     unsent: HashSet<(u64, bool)>,
     favorites: Vec<FavoriteServer>,
     favorites_fetched: Option<Instant>,
+}
+
+impl Lobbies {
+    fn stamp(&self) -> (u64, u64) { (self.epoch, self.revision) }
+
+    fn current(&self, stamp: (u64, u64), lobby: u64) -> bool {
+        !self.offline && self.epoch == stamp.0
+            && self.lifecycle.get(&lobby).is_none_or(|(rev, _)| *rev <= stamp.1)
+    }
+
+    fn accepts_push(&self, stamp: (u64, u64), lobby: u64) -> bool {
+        self.current(stamp, lobby) && !self.lifecycle.get(&lobby).is_some_and(|(_, left)| *left)
+    }
+
+    fn membership_gate(&mut self, lobby: u64) -> std::sync::Arc<Mutex<()>> {
+        self.membership_requests.entry(lobby).or_default().clone()
+    }
+
+    fn boundary(&mut self, lobby: u64, left: bool) {
+        self.revision += 1;
+        self.lifecycle.insert(lobby, (self.revision, left));
+    }
+
+    fn forget_lobby(&mut self, lobby: u64) -> bool {
+        self.boundary(lobby, true);
+        self.known.remove(&lobby);
+        self.list.retain(|id| *id != lobby);
+        self.chat.remove(&lobby);
+        for member in [false, true] {
+            self.unsent.remove(&(lobby, member));
+            self.generation.remove(&(lobby, member));
+        }
+        let joining = self.joining.remove(&lobby);
+        self.joined.remove(&lobby) || joining
+    }
+
+    fn connection(&mut self, online: bool) {
+        if self.offline == online {
+            let epoch = self.epoch + 1;
+            *self = Self { epoch, offline: !online, ..Self::default() };
+        }
+    }
 }
 
 static L: LazyLock<Mutex<Lobbies>> = LazyLock::new(Default::default);
@@ -284,9 +334,10 @@ extern "C" fn filter_count(_t: This, max: i32) {
 }
 
 extern "C" fn request_list(_t: This) -> u64 {
-    let (filters, count) = {
+    let (filters, count, stamp, request) = {
         let mut l = lobbies();
-        (std::mem::take(&mut l.filters), std::mem::take(&mut l.count))
+        l.list_request += 1;
+        (std::mem::take(&mut l.filters), std::mem::take(&mut l.count), l.stamp(), l.list_request)
     };
     let call = lock().new_call();
     std::thread::spawn(move || {
@@ -295,16 +346,18 @@ extern "C" fn request_list(_t: This) -> u64 {
             _ => Vec::new(),
         };
         crate::log!("lobby list: {} found", found.len());
-        {
-            let mut l = lobbies();
-            l.list = found.iter().map(|x| x.id).collect();
-            for x in found {
-                // Keep members of lobbies we're in; lists don't carry them.
-                let members = l.known.get(&x.id).map(|k| k.members.clone()).unwrap_or_default();
-                l.known.insert(x.id, Lobby { members, ..x });
-            }
+        let mut l = lobbies();
+        if l.offline || l.epoch != stamp.0 || l.list_request != request {
+            lock().complete(call, LOBBY_MATCH_LIST, vec![0; 4], true);
+            return;
         }
-        let n = lobbies().list.len() as u32;
+        let found: Vec<_> = found.into_iter().filter(|x| l.current(stamp, x.id)).collect();
+        let n = found.len() as u32;
+        l.list = found.iter().map(|x| x.id).collect();
+        for x in found {
+            // List responses omit members and must not overwrite a live joined snapshot.
+            if !l.joined.contains(&x.id) { l.known.insert(x.id, x); }
+        }
         let mut b = Bytes::new(4);
         b.u32(0, n);
         lock().complete(call, LOBBY_MATCH_LIST, b.0, false);
@@ -330,6 +383,7 @@ extern "C" fn lobby_by_index(_t: This, i: i32) -> crate::vt::CSteamID {
 // ------------------------------------------------------ joining, leaving
 
 extern "C" fn create(_t: This, kind: i32, max_members: i32) -> u64 {
+    let stamp = lobbies().stamp();
     let call = lock().new_call();
     std::thread::spawn(move || {
         let (eresult, lobby) = match crate::ipc::request(Request::LobbyCreate { kind, max_members }) {
@@ -338,10 +392,17 @@ extern "C" fn create(_t: This, kind: i32, max_members: i32) -> u64 {
         };
         crate::log!("create lobby: {eresult} {lobby}");
         let ok = eresult == state::RESULT_OK && lobby != 0;
+        let mut l = lobbies();
+        if !l.current(stamp, lobby) {
+            let mut failed = Bytes::new(16);
+            failed.i32(0, state::RESULT_NO_CONNECTION);
+            lock().complete(call, LOBBY_CREATED, failed.0, true);
+            return;
+        }
         if ok {
-            let me = me();
+            let me = me_cached(&l);
             let name = lock().session.as_ref().map(|s| s.persona_name.clone()).unwrap_or_default();
-            let mut l = lobbies();
+            l.boundary(lobby, false);
             l.joined.insert(lobby);
             l.known.insert(
                 lobby,
@@ -362,15 +423,33 @@ extern "C" fn create(_t: This, kind: i32, max_members: i32) -> u64 {
 }
 
 extern "C" fn join(_t: This, lobby: u64) -> u64 {
+    let (stamp, gate) = {
+        let mut l = lobbies();
+        l.joining.insert(lobby);
+        let left = l.lifecycle.get(&lobby).is_some_and(|(_, left)| *left);
+        l.boundary(lobby, left);
+        (l.stamp(), l.membership_gate(lobby))
+    };
     let call = lock().new_call();
     std::thread::spawn(move || {
+        let _request = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !lobbies().current(stamp, lobby) {
+            lock().complete(call, LOBBY_ENTER, enter(lobby, 5), true);
+            return;
+        }
         let (response, info) = match crate::ipc::request(Request::LobbyJoin { lobby }) {
             Some(Reply::LobbyJoined { response, lobby }) => (response, lobby),
             _ => (5, None),
         };
         crate::log!("join lobby {lobby}: {response}");
-        if let Some(info) = info {
-            let mut l = lobbies();
+        let mut l = lobbies();
+        if !l.current(stamp, lobby) {
+            lock().complete(call, LOBBY_ENTER, enter(lobby, 5), true);
+            return;
+        }
+        l.joining.remove(&lobby);
+        if let Some(info) = info.filter(|_| response == 1) {
+            l.boundary(lobby, false);
             l.joined.insert(lobby);
             l.known.insert(lobby, info);
         }
@@ -386,12 +465,16 @@ extern "C" fn join(_t: This, lobby: u64) -> u64 {
 }
 
 extern "C" fn leave(_t: This, lobby: u64) {
-    let was_in = lobbies().joined.remove(&lobby);
-    if was_in {
-        lobbies().chat.remove(&lobby);
-        std::thread::spawn(move || crate::ipc::request(Request::LobbyLeave { lobby }));
-        crate::p2p::left_lobby(lobby);
-    }
+    let (stamp, gate) = {
+        let mut l = lobbies();
+        if !l.forget_lobby(lobby) { return; }
+        (l.stamp(), l.membership_gate(lobby))
+    };
+    std::thread::spawn(move || {
+        let _request = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if lobbies().current(stamp, lobby) { crate::ipc::request(Request::LobbyLeave { lobby }); }
+    });
+    crate::p2p::left_lobby(lobby);
 }
 
 extern "C" fn invite(_t: This, lobby: u64, user: u64) -> bool {
@@ -448,12 +531,14 @@ extern "C" fn get_data(_t: This, lobby: u64, key: *const c_char) -> *const c_cha
 
 /// Send the lobby's (or our member) data to Steam, newest state only.
 fn send_data(lobby: u64, member: bool) {
-    let generation = {
+    let (stamp, generation) = {
         let mut l = lobbies();
+        if l.offline || !l.joined.contains(&lobby) { return; }
+        let stamp = l.stamp();
         l.unsent.insert((lobby, member));
         let g = l.generation.entry((lobby, member)).or_insert(0);
         *g += 1;
-        *g
+        (stamp, *g)
     };
     std::thread::spawn(move || {
         // Games often set several keys in a row: send once.
@@ -461,7 +546,7 @@ fn send_data(lobby: u64, member: bool) {
         let me = me();
         let req = {
             let l = lobbies();
-            if l.generation.get(&(lobby, member)) != Some(&generation) {
+            if !l.current(stamp, lobby) || l.generation.get(&(lobby, member)) != Some(&generation) {
                 return;
             }
             let Some(x) = l.known.get(&lobby) else { return };
@@ -471,7 +556,7 @@ fn send_data(lobby: u64, member: bool) {
         let r = crate::ipc::request(req);
         crate::log!("lobby {lobby} data sent (member: {member}): {r:?}");
         let mut l = lobbies();
-        if l.generation.get(&(lobby, member)) == Some(&generation) {
+        if l.current(stamp, lobby) && l.generation.get(&(lobby, member)) == Some(&generation) {
             l.unsent.remove(&(lobby, member));
         }
     });
@@ -558,6 +643,13 @@ extern "C" fn set_member_data(_t: This, lobby: u64, key: *const c_char, value: *
 extern "C" fn request_data(_t: This, lobby: u64) -> bool {
     if lobby == 0 {
         return false;
+    }
+    {
+        let mut l = lobbies();
+        if l.offline { return false; }
+        // An explicit browse may read this lobby again, without superseding
+        // the queued Leave RPC or accepting polls older than the leave.
+        if let Some((_, left)) = l.lifecycle.get_mut(&lobby) { *left = false; }
     }
     std::thread::spawn(move || crate::ipc::request(Request::LobbyRefresh { lobby }));
     true
@@ -650,25 +742,33 @@ pub fn start_events() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         std::thread::spawn(|| loop {
+            let before = lobbies().stamp();
             match crate::ipc::request(Request::Poll) {
                 Some(Reply::Events { events }) => {
-                    for e in events {
-                        apply(e);
-                    }
+                    let stamp = {
+                        let mut l = lobbies();
+                        l.connection(true);
+                        if l.epoch == before.0 { before } else { l.stamp() }
+                    };
+                    for e in events { apply(e, stamp); }
                 }
-                _ => std::thread::sleep(std::time::Duration::from_secs(2)),
+                _ => {
+                    lobbies().connection(false);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
             }
         });
     });
 }
 
-fn apply(e: GameEvent) {
+fn apply(e: GameEvent, stamp: (u64, u64)) {
     match e {
         GameEvent::LobbyData(new) => {
             let id = new.id;
             let mut changed_members = Vec::new();
             {
                 let mut l = lobbies();
+                if !l.accepts_push(stamp, id) { return; }
                 let old = l.known.remove(&id);
                 let mut new = new;
                 let me = me_cached(&l);
@@ -698,17 +798,18 @@ fn apply(e: GameEvent) {
                     }
                 }
                 l.known.insert(id, new);
+                let mut g = lock();
+                g.post(LOBBY_DATA_UPDATE, data_update(id, id, true));
+                for m in changed_members {
+                    g.post(LOBBY_DATA_UPDATE, data_update(id, m, true));
+                }
             }
             crate::p2p::lobby_changed(id);
-            let mut g = lock();
-            g.post(LOBBY_DATA_UPDATE, data_update(id, id, true));
-            for m in changed_members {
-                g.post(LOBBY_DATA_UPDATE, data_update(id, m, true));
-            }
         }
         GameEvent::LobbyMember { lobby, user, name, joined } => {
             {
                 let mut l = lobbies();
+                if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
                 if let Some(x) = l.known.get_mut(&lobby) {
                     x.members.retain(|m| m.steam_id != user);
                     if joined {
@@ -716,18 +817,20 @@ fn apply(e: GameEvent) {
                     }
                     x.num_members = x.members.len() as i32;
                 }
+                // EChatMemberStateChange: 1 entered, 2 left.
+                post(LOBBY_CHAT_UPDATE, chat_update(lobby, user, if joined { 1 } else { 2 }));
             }
             crate::p2p::lobby_changed(lobby);
-            // EChatMemberStateChange: 1 entered, 2 left.
-            post(LOBBY_CHAT_UPDATE, chat_update(lobby, user, if joined { 1 } else { 2 }));
         }
         GameEvent::LobbyChat { lobby, sender, data } => {
+            let mut l = lobbies();
+            if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
             if let Some(payload) = data.strip_prefix(SIGNAL_PREFIX) {
+                drop(l);
                 crate::p2p::signal(sender, payload);
                 return;
             }
             let id = {
-                let mut l = lobbies();
                 let c = l.chat.entry(lobby).or_default();
                 c.push((sender, data));
                 (c.len() - 1) as u32
@@ -737,6 +840,8 @@ fn apply(e: GameEvent) {
             post(LOBBY_CHAT_MSG, b.0);
         }
         GameEvent::LobbyGameServer { lobby, ip, port, server } => {
+            let l = lobbies();
+            if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
             let mut b = Bytes::new(24);
             b.u64(0, lobby).u64(8, server).u32(16, ip).u32(20, port as u32);
             post(LOBBY_GAME_CREATED, b.0);
@@ -784,6 +889,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn g14_lobby_reconnect_clears_stale_unsent_and_rejects_old_generation_updates() {
+        let mut l = Lobbies::default();
+        let id = 71;
+        for disconnect in [false, true] {
+            l.joined.insert(id);
+            l.known.insert(id, Lobby { id, ..Default::default() });
+            l.chat.insert(id, vec![(12, vec![42])]);
+            l.unsent.insert((id, false));
+            l.generation.insert((id, false), 1);
+            let before = l.stamp();
+            assert!(l.accepts_push(before, id));
+            if disconnect {
+                l.connection(false);
+                assert!(!l.accepts_push(l.stamp(), id));
+                l.connection(true);
+            } else {
+                assert!(l.forget_lobby(id));
+                assert!(!l.accepts_push(l.stamp(), id));
+            }
+            assert!(!l.joined.contains(&id) && !l.known.contains_key(&id));
+            assert!(l.unsent.is_empty() && l.chat.is_empty() && l.generation.is_empty());
+            l.boundary(id, false); // Same lobby ID on a new membership.
+            assert!(!l.accepts_push(before, id));
+            assert!(l.accepts_push(l.stamp(), id));
+        }
+    }
+
+    #[test]
     fn callback_sizes() {
         assert_eq!(data_update(1, 2, true).len(), 24);
         assert_eq!(chat_update(1, 2, 1).len(), 32);
@@ -804,7 +937,7 @@ mod tests {
             active: true,
             user_initiated: true,
             app_id: 553420,
-        });
+        }, (0, 0));
         let payload = {
             let mut g = lock();
             let pos = g

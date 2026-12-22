@@ -14,11 +14,11 @@ use crate::ifaces::This;
 use crate::protocol::{GameServer, Reply, Request};
 use crate::state::{Bytes, on_game_thread};
 use crate::vt::Fp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_void};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub fn imp(name: &str) -> Option<Fp> {
@@ -73,8 +73,41 @@ struct List {
     /// Boxed so GetServerDetails pointers stay put.
     items: Vec<Box<[u8; ITEM]>>,
     refreshing: bool,
+    callbacks: Arc<CallbackGate>,
     cancelled: Arc<AtomicBool>,
     kind: ListKind,
+}
+
+// Release may race a callback on another thread or be called by the callback
+// itself. Never hold the registry mutex while calling into the game or waiting.
+#[derive(Default)]
+struct CallbackGate {
+    owner: Mutex<Option<(std::thread::ThreadId, usize)>>,
+    idle: Condvar,
+}
+
+struct CallbackLease(Arc<CallbackGate>);
+
+impl Drop for CallbackLease {
+    fn drop(&mut self) {
+        let mut owner = self.0.owner.lock().unwrap();
+        if let Some((_, depth)) = owner.as_mut() {
+            *depth -= 1;
+            if *depth == 0 {
+                *owner = None;
+                self.0.idle.notify_all();
+            }
+        }
+    }
+}
+
+impl CallbackGate {
+    fn wait_for_other_thread(&self) {
+        let here = std::thread::current().id();
+        let _guard = self.idle.wait_while(self.owner.lock().unwrap(), |owner| {
+            owner.as_ref().is_some_and(|(id, _)| *id != here)
+        }).unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +115,28 @@ struct Servers {
     next: usize,
     lists: HashMap<usize, List>,
     queries: HashMap<i32, Arc<AtomicBool>>,
+}
+
+impl Servers {
+    fn live_list(&mut self, h: usize, epoch: &Arc<AtomicBool>) -> Option<&mut List> {
+        self.lists.get_mut(&h).filter(|l| Arc::ptr_eq(&l.cancelled, epoch) && !epoch.load(Ordering::Acquire))
+    }
+}
+
+fn begin_callback(h: usize, epoch: &Arc<AtomicBool>) -> Option<CallbackLease> {
+    let gate = s().live_list(h, epoch)?.callbacks.clone();
+    let here = std::thread::current().id();
+    let mut owner = gate.idle.wait_while(gate.owner.lock().unwrap(), |holder| {
+        holder.as_ref().is_some_and(|(id, _)| *id != here)
+    }).unwrap();
+    if epoch.load(Ordering::Acquire) { return None; }
+    if let Some((_, depth)) = owner.as_mut() {
+        *depth += 1;
+    } else {
+        *owner = Some((here, 1));
+    }
+    drop(owner);
+    Some(CallbackLease(gate))
 }
 
 static S: LazyLock<Mutex<Servers>> = LazyLock::new(|| Mutex::new(Servers { next: 0x5000, ..Default::default() }));
@@ -116,11 +171,21 @@ macro_rules! virt {
 
 const A2S_INFO: &[u8] = b"\xFF\xFF\xFF\xFFTSource Engine Query\0";
 
-fn cstr(d: &[u8], at: &mut usize) -> String {
-    let start = (*at).min(d.len());
-    let end = d[start..].iter().position(|b| *b == 0).map(|p| start + p).unwrap_or(d.len());
-    *at = (end + 1).min(d.len() + 1);
-    String::from_utf8_lossy(&d[start..end]).into_owned()
+fn cstr(d: &[u8], at: &mut usize) -> Option<String> {
+    let tail = d.get(*at..)?;
+    let len = tail.iter().position(|b| *b == 0)?;
+    *at += len + 1;
+    Some(String::from_utf8_lossy(&tail[..len]).into_owned())
+}
+
+fn challenge(d: &[u8]) -> Option<&[u8]> {
+    (d.len() == 9 && d.starts_with(&[0xff, 0xff, 0xff, 0xff, b'A'])).then(|| &d[5..])
+}
+
+fn info_source(sent: &HashMap<(u32, u16), Instant>, key: (u32, u16), broadcast: bool) -> bool {
+    let ip = Ipv4Addr::from(key.0);
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+        && (sent.contains_key(&key) || (broadcast && sent.contains_key(&(u32::MAX, key.1))))
 }
 
 /// An A2S_INFO reply ('I') into a server entry.
@@ -129,16 +194,16 @@ fn parse_info(d: &[u8], ip: u32, query_port: u16) -> Option<GameServer> {
         return None;
     }
     let mut at = 6;
-    let name = cstr(d, &mut at);
-    let map = cstr(d, &mut at);
-    let game_dir = cstr(d, &mut at);
-    let description = cstr(d, &mut at);
+    let name = cstr(d, &mut at)?;
+    let map = cstr(d, &mut at)?;
+    let game_dir = cstr(d, &mut at)?;
+    let description = cstr(d, &mut at)?;
     let b = d.get(at..at + 9)?;
     let app_id = u16::from_le_bytes([b[0], b[1]]) as u32;
     let (players, max_players, bots) = (b[2] as u32, b[3] as u32, b[4] as u32);
     let (password, secure) = (b[7] == 1, b[8] == 1);
     at += 9;
-    let version_text = cstr(d, &mut at);
+    let version_text = cstr(d, &mut at)?;
     let mut s = GameServer { ip, query_port, game_port: query_port, app_id, name, map, game_dir, description, players, max_players, bots, password, secure, ..Default::default() };
     s.version = version_text.split('.').fold(0u32, |v, p| v.saturating_mul(10).saturating_add(p.parse::<u32>().unwrap_or(0)));
     if let Some(&edf) = d.get(at) {
@@ -152,11 +217,12 @@ fn parse_info(d: &[u8], ip: u32, query_port: u16) -> Option<GameServer> {
             at += 8;
         }
         if edf & 0x40 != 0 {
+            d.get(at..at + 2)?;
             at += 2;
-            cstr(d, &mut at);
+            cstr(d, &mut at)?;
         }
         if edf & 0x20 != 0 {
-            s.tags = cstr(d, &mut at);
+            s.tags = cstr(d, &mut at)?;
         }
         if edf & 0x01 != 0 {
             let id = u64::from_le_bytes(d.get(at..at + 8)?.try_into().ok()?);
@@ -178,17 +244,20 @@ fn query_all(targets: &[(u32, u16)], wait: Duration, cancelled: &AtomicBool, bro
     let _ = sock.set_broadcast(broadcast);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(5)));
     let mut sent: HashMap<(u32, u16), Instant> = HashMap::new();
+    let mut challenged = HashSet::new();
     let mut next = 0;
     let mut last_batch = Instant::now() - Duration::from_secs(1);
     let mut finished: Option<Instant> = None;
-    let mut buf = [0u8; 1500];
+    let mut buf = [0u8; 16 * 1024 + 1];
+    if targets.is_empty() { return out; }
     while !cancelled.load(Ordering::Relaxed) {
         // ~500 queries a second, so neither the link nor routers choke.
         if next < targets.len() && last_batch.elapsed() >= Duration::from_millis(50) {
             last_batch = Instant::now();
             for &(ip, port) in &targets[next..(next + 25).min(targets.len())] {
-                let _ = sock.send_to(A2S_INFO, addr(ip, port));
-                sent.insert((ip, port), Instant::now());
+                if sock.send_to(A2S_INFO, addr(ip, port)).is_ok() {
+                    sent.insert((ip, port), Instant::now());
+                }
             }
             next = (next + 25).min(targets.len());
         }
@@ -201,12 +270,14 @@ fn query_all(targets: &[(u32, u16)], wait: Duration, cancelled: &AtomicBool, bro
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
         let SocketAddr::V4(from) = from else { continue };
         let key = (u32::from(*from.ip()), from.port());
+        if n == buf.len() || !info_source(&sent, key, broadcast) || out.contains_key(&key)
+            || cancelled.load(Ordering::Acquire) { continue; }
         let d = &buf[..n];
-        // S2C_CHALLENGE: ask again with the challenge appended (the ping
-        // counts from this second query).
-        if n >= 9 && d[..4] == [0xFF; 4] && d[4] == b'A' {
+        // Retry only the exact challenge, only once per solicited endpoint.
+        if let Some(cookie) = challenge(d) {
+            if (broadcast && challenged.len() >= 512) || !challenged.insert(key) { continue; }
             let mut q = A2S_INFO.to_vec();
-            q.extend_from_slice(&d[5..9]);
+            q.extend_from_slice(cookie);
             let _ = sock.send_to(&q, SocketAddr::V4(from));
             sent.insert(key, Instant::now());
             continue;
@@ -214,6 +285,7 @@ fn query_all(targets: &[(u32, u16)], wait: Duration, cancelled: &AtomicBool, bro
         if let Some(s) = parse_info(d, key.0, key.1) {
             let ping = sent.get(&key).map(|t| t.elapsed().as_millis() as u32).unwrap_or(0);
             out.insert(key, (s, ping.max(1)));
+            if broadcast && out.len() >= 512 { break; }
         }
     }
     out
@@ -227,23 +299,34 @@ fn query_one(ip: u32, port: u16, kind: u8, want: u8, cancelled: &AtomicBool) -> 
     sock.send_to(&q, addr(ip, port)).ok()?;
     let start = Instant::now();
     let mut parts: HashMap<u8, Vec<u8>> = HashMap::new();
-    let mut buf = [0u8; 1500];
+    let mut buf = [0u8; 16 * 1024 + 1];
+    let mut retried = false;
+    let mut fragments = None;
+    let mut part_bytes = 0;
     while start.elapsed() < Duration::from_secs(3) && !cancelled.load(Ordering::Relaxed) {
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if from != addr(ip, port) || n == buf.len() || cancelled.load(Ordering::Acquire) { continue; }
         let d = &buf[..n];
-        if n >= 9 && d[..4] == [0xFF; 4] && d[4] == b'A' {
+        if let Some(cookie) = challenge(d) {
+            if retried { continue; }
+            retried = true;
             q.truncate(5);
-            q.extend_from_slice(&d[5..9]);
+            q.extend_from_slice(cookie);
             sock.send_to(&q, addr(ip, port)).ok()?;
         } else if n >= 5 && d[..4] == [0xFF; 4] && d[4] == want {
             return Some(d[5..].to_vec());
         } else if n >= 12 && d[..4] == [0xFE, 0xFF, 0xFF, 0xFF] {
             // Split reply (Source format): id, total, number, max size.
+            let group = u32::from_le_bytes(d[4..8].try_into().ok()?);
             let (total, number) = (d[8], d[9]);
+            if group & 0x8000_0000 != 0 || number >= total || n == 12 { continue; }
+            if *fragments.get_or_insert((group, total)) != (group, total) || parts.contains_key(&number) { continue; }
+            part_bytes += n - 12;
+            if part_bytes > 512 * 1024 { return None; }
             parts.insert(number, d[12..].to_vec());
             if parts.len() == total as usize {
                 let whole: Vec<u8> = (0..total).flat_map(|i| parts.remove(&i).unwrap_or_default()).collect();
-                if whole.len() >= 5 && whole[4] == want {
+                if whole.starts_with(&[0xff, 0xff, 0xff, 0xff, want]) {
                     return Some(whole[5..].to_vec());
                 }
                 return None;
@@ -295,13 +378,15 @@ fn new_list(app_id: u32, filter: String, response: usize, kind: ListKind) -> usi
     let mut st = s();
     st.next += 8;
     let h = st.next;
-    st.lists.insert(h, List { app_id, filter, response, items: Vec::new(), refreshing: true, cancelled: Arc::new(AtomicBool::new(false)), kind });
+    st.lists.insert(h, List { app_id, filter, response, items: Vec::new(), refreshing: true, callbacks: Arc::default(), cancelled: Arc::new(AtomicBool::new(false)), kind });
     h
 }
 
 /// Fetch and query a list, then tell the game server by server.
-fn run_list(h: usize) {
-    let Some((app_id, filter, response, cancelled, kind)) = s().lists.get(&h).map(|l| (l.app_id, l.filter.clone(), l.response, l.cancelled.clone(), l.kind)) else { return };
+fn run_list(h: usize, expected: Option<&Arc<AtomicBool>>) {
+    let Some((app_id, filter, response, cancelled, kind)) = s().lists.get(&h)
+        .filter(|l| expected.is_none_or(|epoch| Arc::ptr_eq(epoch, &l.cancelled)))
+        .map(|l| (l.app_id, l.filter.clone(), l.response, l.cancelled.clone(), l.kind)) else { return };
     std::thread::spawn(move || {
         let (listed, fresh) = match kind {
             ListKind::Lan => {
@@ -366,18 +451,15 @@ fn run_list(h: usize) {
                 }
             })
             .collect();
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(l) = s().lists.get_mut(&h) {
-            l.items = items;
-        }
         on_game_thread(move || {
-            if cancelled.load(Ordering::Relaxed) || !s().lists.contains_key(&h) {
-                return;
+            let Some(_lease) = begin_callback(h, &cancelled) else { return };
+            {
+                let mut st = s();
+                let Some(l) = st.live_list(h, &cancelled) else { return };
+                l.items = items;
             }
             for (i, ok) in answered.iter().enumerate() {
-                if cancelled.load(Ordering::Relaxed) || !s().lists.contains_key(&h) {
+                if cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 if *ok {
@@ -386,10 +468,9 @@ fn run_list(h: usize) {
                     virt!(response, 1, fn(usize, i32), h, i as i32);
                 }
             }
-            if cancelled.load(Ordering::Relaxed) || !s().lists.contains_key(&h) {
-                return;
-            }
-            if let Some(l) = s().lists.get_mut(&h) {
+            {
+                let mut st = s();
+                let Some(l) = st.live_list(h, &cancelled) else { return };
                 l.refreshing = false;
             }
             let result = if answered.is_empty() { NONE_LISTED } else if answered.iter().any(|a| *a) { RESPONDED } else { FAILED };
@@ -403,7 +484,7 @@ extern "C" fn internet(_t: This, app_id: u32, filters: *const *const u8, n: u32,
         return 0;
     }
     let h = new_list(app_id, filter_text(filters, n), response as usize, ListKind::Internet);
-    run_list(h);
+    run_list(h, None);
     h
 }
 
@@ -412,7 +493,7 @@ extern "C" fn lan(_t: This, app_id: u32, response: *mut c_void) -> usize {
         return 0;
     }
     let h = new_list(app_id, String::new(), response as usize, ListKind::Lan);
-    run_list(h);
+    run_list(h, None);
     h
 }
 
@@ -421,7 +502,7 @@ extern "C" fn friends(_t: This, app_id: u32, filters: *const *const u8, n: u32, 
         return 0;
     }
     let h = new_list(app_id, filter_text(filters, n), response as usize, ListKind::Friends);
-    run_list(h);
+    run_list(h, None);
     h
 }
 
@@ -430,7 +511,7 @@ extern "C" fn favorites(_t: This, app_id: u32, filters: *const *const u8, n: u32
         return 0;
     }
     let h = new_list(app_id, filter_text(filters, n), response as usize, ListKind::Favorites);
-    run_list(h);
+    run_list(h, None);
     h
 }
 
@@ -439,7 +520,7 @@ extern "C" fn history(_t: This, app_id: u32, filters: *const *const u8, n: u32, 
         return 0;
     }
     let h = new_list(app_id, filter_text(filters, n), response as usize, ListKind::History);
-    run_list(h);
+    run_list(h, None);
     h
 }
 
@@ -453,10 +534,10 @@ extern "C" fn empty_list(_t: This, app_id: u32, _filters: *const *const u8, _n: 
     };
     let r = response as usize;
     on_game_thread(move || {
-        if cancelled.load(Ordering::Relaxed) || !s().lists.contains_key(&h) {
-            return;
-        }
-        if let Some(l) = s().lists.get_mut(&h) {
+        let Some(_lease) = begin_callback(h, &cancelled) else { return };
+        {
+            let mut st = s();
+            let Some(l) = st.live_list(h, &cancelled) else { return };
             l.refreshing = false;
         }
         virt!(r, 2, fn(usize, i32), h, NONE_LISTED);
@@ -465,8 +546,10 @@ extern "C" fn empty_list(_t: This, app_id: u32, _filters: *const *const u8, _n: 
 }
 
 extern "C" fn release(_t: This, h: usize) {
-    if let Some(l) = s().lists.remove(&h) {
-        l.cancelled.store(true, Ordering::Relaxed);
+    let removed = { s().lists.remove(&h) };
+    if let Some(l) = removed {
+        l.cancelled.store(true, Ordering::Release);
+        l.callbacks.wait_for_other_thread();
     }
 }
 
@@ -476,20 +559,27 @@ extern "C" fn details(_t: This, h: usize, i: i32) -> *const u8 {
 }
 
 extern "C" fn cancel(_t: This, h: usize) {
-    if let Some(l) = s().lists.get_mut(&h) {
-        l.cancelled.store(true, Ordering::Relaxed);
+    let gate = {
+        let mut st = s();
+        let Some(l) = st.lists.get_mut(&h) else { return };
+        l.cancelled.store(true, Ordering::Release);
         l.refreshing = false;
-    }
+        l.callbacks.clone()
+    };
+    gate.wait_for_other_thread();
 }
 
 extern "C" fn refresh(_t: This, h: usize) {
-    if let Some(l) = s().lists.get_mut(&h) {
+    let (epoch, gate) = {
+        let mut st = s();
+        let Some(l) = st.lists.get_mut(&h) else { return };
+        l.cancelled.store(true, Ordering::Release);
         l.cancelled = Arc::new(AtomicBool::new(false));
         l.refreshing = true;
-    } else {
-        return;
-    }
-    run_list(h);
+        (l.cancelled.clone(), l.callbacks.clone())
+    };
+    gate.wait_for_other_thread();
+    run_list(h, Some(&epoch));
 }
 
 extern "C" fn is_refreshing(_t: This, h: usize) -> bool {
@@ -510,18 +600,17 @@ extern "C" fn refresh_server(_t: This, h: usize, i: i32) {
     };
     std::thread::spawn(move || {
         let found = query_all(&[(ip, port)], Duration::from_secs(2), &cancelled, false);
-        let ok = if let Some((f, ping)) = found.get(&(ip, port)) {
-            if let Some(slot) = s().lists.get_mut(&h).and_then(|l| l.items.get_mut(i as usize)) {
-                *slot = item(&GameServer { ip, query_port: port, ..f.clone() }, *ping, true);
-            }
-            true
-        } else {
-            false
-        };
         on_game_thread(move || {
-            if !cancelled.load(Ordering::Relaxed) && s().lists.contains_key(&h) {
-                virt!(response, if ok { 0 } else { 1 }, fn(usize, i32), h, i);
-            }
+            let Some(_lease) = begin_callback(h, &cancelled) else { return };
+            let ok = if let Some((f, ping)) = found.get(&(ip, port)) {
+                let mut st = s();
+                let Some(slot) = st.live_list(h, &cancelled).and_then(|l| l.items.get_mut(i as usize)) else { return };
+                **slot = *item(&GameServer { ip, query_port: port, ..f.clone() }, *ping, true);
+                true
+            } else {
+                false
+            };
+            virt!(response, if ok { 0 } else { 1 }, fn(usize, i32), h, i);
         });
     });
 }
@@ -575,17 +664,17 @@ extern "C" fn players(_t: This, ip: u32, port: u16, response: *mut c_void) -> i3
     }
     let (id, cancelled) = new_query();
     std::thread::spawn(move || {
-        let list = query_one(ip, port, b'U', b'D', &cancelled).map(|d| {
+        let list = query_one(ip, port, b'U', b'D', &cancelled).and_then(|d| {
             let mut at = 1;
             let mut out = Vec::new();
-            for _ in 0..d.first().copied().unwrap_or(0) {
+            for _ in 0..*d.first()? {
                 at += 1;
-                let name = cstr(&d, &mut at);
-                let Some(b) = d.get(at..at + 8) else { break };
+                let name = cstr(&d, &mut at)?;
+                let b = d.get(at..at + 8)?;
                 out.push((name, i32::from_le_bytes(b[0..4].try_into().unwrap()), f32::from_le_bytes(b[4..8].try_into().unwrap())));
                 at += 8;
             }
-            out
+            Some(out)
         });
         on_game_thread(move || {
             done(id);
@@ -615,10 +704,10 @@ extern "C" fn rules(_t: This, ip: u32, port: u16, response: *mut c_void) -> i32 
     }
     let (id, cancelled) = new_query();
     std::thread::spawn(move || {
-        let list = query_one(ip, port, b'V', b'E', &cancelled).map(|d| {
-            let n = d.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+        let list = query_one(ip, port, b'V', b'E', &cancelled).and_then(|d| {
+            let n = u16::from_le_bytes(d.get(..2)?.try_into().ok()?);
             let mut at = 2;
-            (0..n).map_while(|_| (at < d.len()).then(|| (cstr(&d, &mut at), cstr(&d, &mut at)))).collect::<Vec<_>>()
+            (0..n).map(|_| Some((cstr(&d, &mut at)?, cstr(&d, &mut at)?))).collect::<Option<Vec<_>>>()
         });
         on_game_thread(move || {
             done(id);
@@ -649,6 +738,45 @@ extern "C" fn cancel_server_query(_t: This, id: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g14_refresh_generation_and_reentrant_release_are_isolated() {
+        // No worker, UDP or C++ callback required.
+        let h = new_list(2, String::new(), 0, ListKind::Lan);
+        let old = s().lists[&h].cancelled.clone();
+        let lease = begin_callback(h, &old).unwrap();
+        let new = {
+            let mut st = s();
+            let l = st.lists.get_mut(&h).unwrap();
+            l.cancelled.store(true, Ordering::Release);
+            l.cancelled = Arc::new(AtomicBool::new(false));
+            l.cancelled.clone()
+        };
+        assert!(s().live_list(h, &old).is_none());
+        assert!(s().live_list(h, &new).is_some());
+        // Release on the callback's own thread must not wait for itself.
+        release(std::ptr::null_mut(), h);
+        assert!(begin_callback(h, &new).is_none());
+        drop(lease);
+    }
+
+    #[test]
+    fn g14_info_challenge_requires_exact_shape_and_solicited_source() {
+        let exact = [255, 255, 255, 255, b'A', 1, 2, 3, 4];
+        assert_eq!(challenge(&exact), Some(&exact[5..]));
+        assert!(challenge(&exact[..8]).is_none());
+        let mut padded = exact.to_vec();
+        padded.push(0);
+        assert!(challenge(&padded).is_none());
+        let mut sent = HashMap::new();
+        sent.insert((u32::MAX, 27015), Instant::now());
+        let key = (u32::from(Ipv4Addr::LOCALHOST), 27015);
+        assert!(info_source(&sent, key, true));
+        assert!(!info_source(&sent, key, false));
+        assert!(!info_source(&sent, (key.0, 27016), true));
+        let mut at = 0;
+        assert!(cstr(b"unterminated", &mut at).is_none());
+    }
 
     #[test]
     fn parses_a2s_info_and_item_layout() {

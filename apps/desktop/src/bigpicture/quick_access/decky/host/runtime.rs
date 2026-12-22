@@ -3203,10 +3203,19 @@ async fn serve<'a>(
                             reply(write,id,Err(t!("Permission denied"))).await?;
                             continue;
                         }
-                        if let Some(value)=services::answer(&info,method,&msg["args"]){
-                            if client.events.is_closed(){return Ok(())}
-                            reply(write,id,Ok(value)).await?;
-                            continue;
+                        if !matches!(
+                            method,
+                            "collection_sync_local"
+                                | "collection_remove_apps"
+                                | "collection_delete_local"
+                        ) {
+                            if let Some(value) = services::answer(&info, method, &msg["args"]) {
+                                if client.events.is_closed() {
+                                    return Ok(());
+                                }
+                                reply(write, id, Ok(value)).await?;
+                                continue;
+                            }
                         }
                         if method == "open_file_picker" {
                             if fixture || npu_locked {

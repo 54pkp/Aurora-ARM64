@@ -24,6 +24,11 @@ struct WakeDebouncer {
     coalesced_bounces: usize,
 }
 
+// A debounced GUI edge need not correspond to a suppressed logind fd edge.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelayEdge { None, Rearm, DropAlreadyQuiesced }
+
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 impl Default for WakeDebouncer {
     fn default() -> Self {
@@ -82,6 +87,22 @@ impl WakeDebouncer {
             }
             *previous = Some(offset);
         }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn logind_signal(&mut self, preparing: bool, edge: Option<Action>, now: Instant) -> (Option<Action>, DelayEdge) {
+        let immediate = edge.and_then(|a| self.on_action(a, now));
+        let delay = if edge == Some(Action::Resume) {
+            // A duplicate false notification is not another wake acquisition.
+            DelayEdge::Rearm
+        } else if preparing && immediate.is_none() {
+            // The prior prepare already quiesced the GUI. A true/false/true
+            // bounce still owns a freshly reacquired fd; do not hold up sleep.
+            DelayEdge::DropAlreadyQuiesced
+        } else {
+            DelayEdge::None
+        };
+        (immediate, delay)
     }
 
     fn remaining(&self, now: Instant) -> Option<Duration> {
@@ -203,7 +224,7 @@ pub(crate) use live::{start_test, start_test_with_inhibitor};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod live {
     use super::{
-        Action, Input, InputStamp, KeepAliveReceipt, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
+        Action, DelayEdge, Input, InputStamp, KeepAliveReceipt, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
         state::State,
     };
     use crate::bigpicture::system::display_ergonomics::KeepAliveWhat;
@@ -544,28 +565,26 @@ mod live {
                                 }
                             }
                             LoopTick::Signal(Ok(preparing)) => {
-                                if !preparing {
-                                    // Immediately re-acquire the delay inhibitor fd on wake
-                                    // before debounce completes so back-to-back sleeps stay guarded.
-                                    session.reacquire_inhibitor().await;
-                                    if check_clock_jump {
-                                        last_clock_offset = clock_suspend_offset_ms();
+                                let (immediate, delay) = debouncer.logind_signal(
+                                    preparing, state.signal(preparing), std::time::Instant::now(),
+                                );
+                                match delay {
+                                    DelayEdge::Rearm => {
+                                        session.reacquire_inhibitor().await;
+                                        if check_clock_jump { last_clock_offset = clock_suspend_offset_ms(); }
                                     }
+                                    DelayEdge::DropAlreadyQuiesced => session.release_inhibitor(),
+                                    DelayEdge::None => {}
                                 }
-                                if let Some(action) = state.signal(preparing) {
-                                    if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
-                                        if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
-                                            let _ = quiesce_rx.borrow_and_update();
-                                        }
-                                        emit(immediate);
-                                        if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
-                                            let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
-                                            session.release_inhibitor();
-                                        }
+                                if let Some(immediate) = immediate {
+                                    if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
+                                        let _ = quiesce_rx.borrow_and_update();
                                     }
-                                } else if preparing {
-                                    // Bounced sleep while already in sleep state: release inhibitor immediately.
-                                    session.release_inhibitor();
+                                    emit(immediate);
+                                    if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
+                                        let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
+                                        session.release_inhibitor();
+                                    }
                                 }
                             }
                             LoopTick::Signal(Err(_)) => break,
@@ -1136,6 +1155,58 @@ mod transition_tests {
         assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 3), None);
         d.observe_clock_offset(&mut offset, Some(8000), t + WAKE_DEBOUNCE * 3);
         assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 4), Some(Action::Resume));
+    }
+
+    #[test]
+    fn s07_11_double_suspend_during_download_preserves_pause_origin_and_inhibitor() {
+        use super::{Action, DelayEdge, Duration, Instant, WakeDebouncer, WAKE_DEBOUNCE};
+        use super::recovery::{CurrentState, DownloadResumeTick, Recovery};
+        use super::state::State;
+        let now = Instant::now();
+        let offline = CurrentState { playing_app: None, shortcut_running: false, shortcut_profile: None,
+            bigpicture_active: true, launcher_hidden: false, is_online: false, is_reconnecting: true,
+            wants_offline: false, demo: false };
+        let ticket = (17, 9);
+        for manually_paused in [false, true] {
+            let mut monitor = WakeDebouncer::default();
+            let mut state = State::default();
+            let mut recovery = Recovery::default();
+            let mut fd = true;
+            let (mut acquire, mut release, mut prepare) = (0, 0, 0);
+            assert_eq!(state.snapshot(false), None);
+            for (i, asleep) in [true, false, false, true, true, false].into_iter().enumerate() {
+                let at = now + Duration::from_millis(i as u64);
+                let (gui, effect) = monitor.logind_signal(asleep, state.signal(asleep), at);
+                match effect {
+                    DelayEdge::Rearm if !fd => { fd = true; acquire += 1; }
+                    DelayEdge::DropAlreadyQuiesced if fd => { fd = false; release += 1; }
+                    _ => {}
+                }
+                if gui == Some(Action::PrepareForSleep) {
+                    prepare += 1;
+                    assert_eq!(recovery.sleep_downloads.capture(Some((ticket, manually_paused))),
+                        (!manually_paused).then_some(ticket.0));
+                    assert!(fd);
+                    fd = false; release += 1;
+                }
+                assert!(monitor.poll_settled(at).is_none());
+            }
+            assert!(fd);
+            assert_eq!((prepare, release, acquire), (1, 2, 2));
+            let settled = now + WAKE_DEBOUNCE + Duration::from_millis(6);
+            assert_eq!(monitor.poll_settled(settled), Some(Action::Resume));
+            assert_eq!(monitor.poll_settled(settled), None);
+            // Only the live Steam link lets the original worker consume a
+            // wake; the monitor itself never unpauses on a timer or raw edge.
+            recovery.on_wake(settled, offline, false);
+            let held = Some((ticket, true));
+            let first = recovery.sleep_downloads.tick(settled, offline, held);
+            assert_eq!(matches!(first, Some(DownloadResumeTick::Wait(_))), !manually_paused);
+            let online = CurrentState { is_online: true, is_reconnecting: false, ..offline };
+            assert_eq!(recovery.sleep_downloads.tick(settled, online, held),
+                (!manually_paused).then_some(DownloadResumeTick::Resume(ticket.0)));
+            assert_eq!(recovery.sleep_downloads.tick(settled, online, held), None);
+        }
     }
 
     #[test]

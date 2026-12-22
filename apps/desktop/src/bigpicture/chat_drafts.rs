@@ -59,7 +59,7 @@ fn sanitize_in_place(text: &mut String) {
     }
 }
 
-fn has_visible_content(text: &str) -> bool {
+pub(super) fn has_visible_content(text: &str) -> bool {
     text.chars().any(|ch| !ch.is_whitespace() && !is_disallowed_control(ch))
 }
 

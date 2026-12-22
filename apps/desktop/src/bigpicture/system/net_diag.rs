@@ -690,6 +690,15 @@ pub(crate) fn nmcli_wifi_readback_with_dns(raw: &str, failed: Option<WifiDnsFail
             }
             row.state = state;
         } else if key == "GENERAL.CON-PATH" {
+            // A new activation on the same device/profile is a new lease,
+            // even when NetworkManager repeats STATE=100 (connected).
+            if !row.activation_path.is_empty() && value != row.activation_path {
+                row.detail.ssid.clear();
+                row.detail.ip4_address.clear();
+                row.detail.gateway.clear();
+                row.detail.dns.clear();
+                row.connectivity = None;
+            }
             row.activation_path = value.to_owned();
         } else if key == "GENERAL.IP4-CONNECTIVITY" {
             row.connectivity = value.split_whitespace().next().and_then(|v| v.parse().ok());

@@ -341,6 +341,14 @@ fn confirmation(selected: Option<Id>, ready: bool, shortcut: bool, platform: &st
     }
 }
 
+// Discovery may omit the path altogether or retain it with a failed probe.
+fn withdraw_missing_approval(picker: &mut Picker, choice: &mut PathBuf, probe: Option<&Probe>) {
+    if !choice.as_os_str().is_empty() && probe.is_none_or(Result::is_err) {
+        let intended = choice.clone();
+        picker.select(choice, &intended, &Err(StorageError::ConfirmationRequired));
+    }
+}
+
 pub(crate) fn locations(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     y: &mut f32, picker: &mut Picker, chosen: &Path,
@@ -417,11 +425,20 @@ pub(crate) fn locations(
     let mut changed = false;
     let mut details = Details::default();
     if let Some(entries) = ready {
+        // Keep the path as the user's intent, never the pre-unplug approval.
+        // Even the same card returning at the same path must be picked again.
+        let listed = entries.iter().find(|(path, _)| path == chosen);
+        if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
+            withdraw_missing_approval(picker, path, listed.map(|(_, probe)| probe));
+        }
         for (index, (path, probe)) in entries.iter().enumerate() {
             // A release can arrive several frames after a card swap.
             let key = Id::unique(("bp-install-lib", owner, id, first, path));
             let incomplete = f.app.local.incomplete_scans.contains(path);
             let (usable, status) = preflight_target_status(incomplete, probe, estimated_bytes);
+            let status = if path == chosen && matches!(probe, Err(StorageError::Unavailable | StorageError::LibraryChanged)) {
+                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
+            } else { status };
             let matches = picker.marks_selected(chosen, path, probe);
             let is_chosen = matches || (path == chosen && !usable);
             // A replacement at the same path must not inherit preferred focus.
@@ -453,18 +470,15 @@ pub(crate) fn locations(
         if entries.is_empty() {
             heading(ui, f, y, t!("No library folders found"));
         }
-        if had_choice && targets.chosen.is_none() {
-            *y = paint::wrapped(
-                ui.painter(),
-                pos2(left, *y),
-                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."),
-                w::font(18.0 * s),
-                c_dim,
-                width,
-                usize::MAX,
-            )
-            .bottom()
-                + 14.0 * s;
+        if had_choice && listed.is_none() {
+            // Keep an identifiable, non-dispatching row even when discovery
+            // no longer returns this mount. Recheck stays the focus fallback.
+            let height = (62.0 * s).max(44.0);
+            let _ = compact_row(bp, ui, f, refresh.with(("missing", chosen)),
+                Rect::from_min_size(pos2(left, *y), vec2(width, height)), icons::DRIVES,
+                &chosen.display().to_string(),
+                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."));
+            *y += height + (14.0 * s).max(8.0);
         }
         if let Some(detail) = details.resolve(had_choice) {
             *y = paint::wrapped(ui.painter(), pos2(left, *y), &detail.title, w::font(18.0 * s),
@@ -767,6 +781,37 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g02a_05_missing_removable_drive_never_falls_back_to_internal_and_recovers_after_remount() {
+        fn fixture(path: &str, mount: u64) -> Probe {
+            let id = serde_json::from_value(serde_json::json!({
+                "root":path, "canonical":path, "boot":"fixture", "mount":mount,
+                "unique_mount":mount, "mount_point":path, "device":1,
+                "root_inode":2, "apps_inode":3, "apps_device":1
+            })).unwrap();
+            Ok((id, Space { available: 1 << 30, allocation_unit: 4096 }))
+        }
+        let sd = Path::new("/media/test/SD");
+        let internal = Path::new("/internal");
+        let mut choice = PathBuf::new();
+        let mut picker = Picker::default();
+        picker.select(&mut choice, sd, &fixture("/media/test/SD", 3));
+        withdraw_missing_approval(&mut picker, &mut choice, None);
+        assert!(!picker.marks_selected(&choice, sd, &fixture("/media/test/SD", 3)));
+        let card = fixture("/media/test/SD", 4);
+        assert_eq!(choice, sd);
+        assert!(!picker.marks_selected(&choice, internal, &fixture("/internal", 2)));
+        assert!(!picker.marks_selected(&choice, sd, &card));
+        let key = Id::unique("remounted");
+        let mut rows = Targets::default();
+        rows.add(key, true, picker.marks_selected(&choice, sd, &card));
+        assert_eq!(confirmation(rows.selected, true, false, "linux"), Location::Review);
+        picker.select(&mut choice, sd, &card);
+        rows.add(key, true, picker.marks_selected(&choice, sd, &card));
+        assert!(matches!(confirmation(rows.selected, true, false, "linux"), Location::Stable(_)));
+        assert!(!picker.marks_selected(&choice, sd, &fixture("/media/test/SD", 5)));
+    }
 
     #[test]
     fn install_target_focus_does_not_substitute_another_drive() {

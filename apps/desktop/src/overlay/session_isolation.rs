@@ -100,6 +100,21 @@ pub(super) fn evaluate_renderer_toggle(
     ToggleDecision::Allow
 }
 
+/// One retirement path for launch, account and renderer generations. It must not
+/// focus a native window (which may now belong to a different game).
+pub(super) fn retire_presentation(
+    app: AppId,
+    notices: &mut super::achievement_notifications::Notifications,
+    receipts: &mut super::screenshot_receipts::ReceiptLog,
+    (focused, had_focus, game_window): (&mut bool, &mut bool, &mut isize),
+) {
+    notices.start(app);
+    receipts.clear();
+    *focused = false;
+    *had_focus = false;
+    *game_window = 0;
+}
+
 /// Panel open/pin/opacity state strictly scoped to the active running AppID.
 pub(super) struct PanelScope {
     active_app: Option<AppId>,
@@ -299,6 +314,28 @@ impl PanelScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g13_overlay_session_isolation_clears_achievements_and_receipts_on_exit_or_switch() {
+        use super::super::{achievement_notifications::Notifications, screenshot_receipts::ReceiptLog};
+        let mut notices = Notifications::default();
+        let mut receipts = ReceiptLog::default();
+        let ctx = egui::Context::default();
+        for (active, next) in [(7, 0), (7, 8), (7, 7)] { // Exit, switch, same-app generation.
+            notices.start(active);
+            notices.enqueue_stored(active, &[model::Achievement::default()]);
+            notices.update(true, &ctx);
+            receipts.record_saved(active, 11, None);
+            let (mut focused, mut had, mut window) = (true, true, 42);
+            assert!(notices.visible() && receipts.latest_for(active, 11).is_some());
+            retire_presentation(next, &mut notices, &mut receipts, (&mut focused, &mut had, &mut window));
+            assert!(!notices.visible() && receipts.latest_for(active, 11).is_none());
+            assert!(receipts.latest_for(next, 12).is_none());
+            assert_eq!((focused, had, window), (false, false, 0));
+            notices.update(true, &ctx);
+            assert!(!notices.visible());
+        }
+    }
 
     #[test]
     fn switching_or_exiting_games_resets_pinned_panels_opacity_and_window_epoch() {

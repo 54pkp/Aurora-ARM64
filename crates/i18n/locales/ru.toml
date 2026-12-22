@@ -5670,3 +5670,5 @@
 "FFmpeg could not export the clip" = "FFmpeg не смог экспортировать клип"
 "Trim end exceeds source duration" = "Конец обрезки превышает длительность исходного файла"
 "Trim produced an empty clip" = "В результате обрезки получился пустой клип"
+"Market region unavailable or restricted. Selling is disabled." = "Регион Торговой площадки недоступен или ограничен. Продажа отключена."
+"Wallet currency unavailable. Selling is disabled." = "Валюта кошелька недоступна. Продажа отключена."

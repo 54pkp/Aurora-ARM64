@@ -18,10 +18,10 @@ use super::protocol;
 use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
-    CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_path,
-    detect_missing_configured_tools, find_installed_tool, inspect_tool_selection,
-    is_valid_dir_name, is_valid_tool_name, pick_fallback_tool, plan_compat_write,
-    verified_compat_tools_dir,
+    CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_dir_shallow,
+    confine_compat_tool_path, detect_missing_configured_tools, find_installed_tool,
+    inspect_tool_selection, is_valid_dir_name, is_valid_tool_name, pick_fallback_tool,
+    plan_compat_write, verified_compat_tools_dir,
 };
 use i18n::t;
 use serde_json::{Map, Value, json};
@@ -822,7 +822,36 @@ fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
 /// folders missing a valid regular `proton` launcher script.
 #[allow(dead_code)]
 pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, CompatWriteError> {
-    let compat_root = verified_compat_tools_dir(steam_root)?;
+    let compat_root = match verified_compat_tools_dir(steam_root) {
+        Ok(dir) => dir,
+        Err(CompatWriteError::UnverifiedCompatRoot) => {
+            if !steam_root.is_absolute() {
+                return Err(CompatWriteError::UnverifiedCompatRoot);
+            }
+            let root_meta = fs::symlink_metadata(steam_root)
+                .map_err(|_| CompatWriteError::UnverifiedCompatRoot)?;
+            if local::is_symlink_or_reparse(&root_meta) {
+                return Err(CompatWriteError::SymlinkRejected);
+            }
+            if !root_meta.is_dir() {
+                return Err(CompatWriteError::UnverifiedCompatRoot);
+            }
+            let canon_root = fs::canonicalize(steam_root)
+                .map_err(|_| CompatWriteError::UnverifiedCompatRoot)?;
+            let compat_dir = canon_root.join("compatibilitytools.d");
+            let compat_missing = matches!(
+                fs::symlink_metadata(&compat_dir),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            let steamapps_meta = fs::symlink_metadata(canon_root.join("steamapps"))
+                .map_err(|_| CompatWriteError::UnverifiedCompatRoot)?;
+            if compat_missing && !local::is_symlink_or_reparse(&steamapps_meta) && steamapps_meta.is_dir() {
+                return Ok(CompatDirScan::default());
+            }
+            return Err(CompatWriteError::UnverifiedCompatRoot);
+        }
+        Err(err) => return Err(err),
+    };
     let discovered: Vec<CompatToolEntry> = local::compat::compat_tools(steam_root)
         .iter()
         .map(CompatToolEntry::from)
@@ -855,7 +884,7 @@ pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, C
             scan.rejected_entries.push(leaf);
             continue;
         }
-        let Ok(confined) = confine_compat_tool_path(steam_root, &leaf) else {
+        let Ok(confined) = confine_compat_tool_dir_shallow(steam_root, &leaf) else {
             scan.rejected_entries.push(leaf);
             continue;
         };
@@ -969,9 +998,9 @@ pub(super) fn compat_tools_snapshot(
     let snapshot_verified = snapshot_tools.is_some_and(Value::is_array);
     let root_verified=if let Some(root)=steam_root {
         // Never display a stale snapshot as local discovery. Invalid/missing
-        // directories, unreadable entries and incomplete scans are diagnostics.
-        let audit=scan_compat_tool_dir(root).ok()?;
-        if !audit.rejected_entries.is_empty(){return None;}
+        // roots or unreadable directories fail closed, while stray non-Proton
+        // entries inside compatibilitytools.d are skipped individually.
+        let _audit = scan_compat_tool_dir(root).ok()?;
         true
     }else{false};
     if !snapshot_verified && !root_verified {
@@ -2351,6 +2380,37 @@ mod tests {
 
         // Steam config.vdf is never mutated.
         assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+    }
+
+    #[test]
+    fn compat_tools_snapshot_allows_proton_internal_symlinks_and_skips_stray_entries() {
+        let (_tmp, root, compat) = setup_root();
+        let proton_lib = compat.join("GE-Proton10-34/files/lib");
+        fs::create_dir_all(&proton_lib).unwrap();
+        let real_so = proton_lib.join("libvkd3d.so.1");
+        fs::write(&real_so, b"elf").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_so, proton_lib.join("libvkd3d.so")).unwrap();
+
+        // Stray non-Proton file and empty folder alongside valid Proton tool.
+        fs::write(compat.join("README.txt"), b"stray").unwrap();
+        fs::create_dir_all(compat.join("not-a-tool")).unwrap();
+
+        let scan = scan_compat_tool_dir(&root).expect("shallow scan should succeed");
+        assert!(scan.tools.iter().any(|t| t.name == "GE-Proton10-34"));
+        assert!(scan.rejected_entries.iter().any(|n| n == "README.txt"));
+        assert!(scan.rejected_entries.iter().any(|n| n == "not-a-tool"));
+
+        let discovered = compat_tools_snapshot(None, Some(&root))
+            .expect("stray entries must be skipped without discarding valid tools");
+        let rows = discovered.as_array().unwrap();
+        assert!(rows.iter().any(|r| r["strToolName"] == "GE-Proton10-34"));
+
+        // Missing compatibilitytools.d with a valid steamapps directory still succeeds.
+        let valve_only = tempfile::tempdir().unwrap();
+        fs::create_dir_all(valve_only.path().join("steamapps")).unwrap();
+        assert!(scan_compat_tool_dir(valve_only.path()).is_ok());
+        assert!(compat_tools_snapshot(None, Some(valve_only.path())).is_some());
     }
 
     #[test]

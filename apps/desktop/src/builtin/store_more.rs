@@ -126,6 +126,9 @@ impl CartRegion {
 }
 
 pub struct Gift {
+    ticket: std::sync::Arc<()>,
+    first_paint: bool,
+    source: Option<egui::Id>,
     region: CartRegion,
     pub app: AppId,
     pub package: u32,
@@ -965,7 +968,10 @@ impl Store {
     pub(super) fn cart_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         w::page_title(ui, t, t!("Your cart"), None);
         if !self.cart_editable(ctx) {
-            self.cart_browser = None;
+            if self.cart_browser.take().is_some()
+                && let Some((_, source, _)) = ui.data(|d| d.get_temp::<(StoreLink, egui::Id, u64)>(ui.make_persistent_id("cart-link-source"))) {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
             if !matches!(ctx.state.cart_status, client::CartStatus::Failed(_) | client::CartStatus::Unconfirmed(_)) {
                 let note = if self.cart_pending { t!("Loading…") } else { Self::cart_note(ctx.state) };
                 ui.label(w::text(note, 14.0, t.text_dim));
@@ -995,6 +1001,7 @@ impl Store {
         let Some(lines) = ctx.state.cart.clone() else { return };
         if lines.is_empty() {
             w::empty(ui, t, icons::CART, t!("Your cart is empty"), t!("Add games from the store; it's the same cart as on Steam's website."));
+            self.store_browser_review(ui, t, ctx, false);
             return;
         }
         ui.label(w::text(t!("Cart prices are from when each copy was added."), 13.0, t.text_dim));
@@ -1025,50 +1032,62 @@ impl Store {
             return;
         }
         ui.add_space(10.0);
+        self.store_browser_review(ui, t, ctx, true);
+    }
+
+    fn store_browser_review(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, nonempty: bool) {
         let region_id = ui.make_persistent_id("cart-browser-region");
-        if self.cart_browser.is_some()
-            && ui.data(|d| d.get_temp::<CartRegion>(region_id)) != Some(CartRegion::current(ctx, &self.locale.0))
-        {
-            self.cart_browser = None;
-            ctx.toast(t!("Store region or currency changed. Review your cart again."));
-            return;
-        }
-        if self.cart_browser.is_none() {
-            if w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg).clicked() {
+        let link_id = ui.make_persistent_id("cart-link-source");
+        let frame = ui.ctx().cumulative_frame_nr();
+        let region = CartRegion::current(ctx, &ctx.state.country);
+        for link in [StoreLink::Checkout, StoreLink::Refund] {
+            if link == StoreLink::Checkout && !nonempty { continue; }
+            let source = ui.push_id(link as u8, |ui| w::button(ui, t, None, link.title(), w::Kind::Secondary, w::Size::Md)).inner;
+            if source.clicked() && self.cart_browser.is_none() {
                 ui.data_mut(|d| {
-                    d.insert_temp(region_id, CartRegion::current(ctx, &self.locale.0));
-                    d.insert_temp(ui.make_persistent_id("cart-browser-focus-cancel"), true);
+                    d.insert_temp(region_id, region.clone());
+                    d.insert_temp(link_id, (link, source.id, frame));
                 });
                 self.cart_browser = ctx.state.cart_ticket();
             }
-        } else {
-            ui.push_id("cart-browser-review", |ui| {
-                const CART_URL: &str = "https://store.steampowered.com/cart";
-                let notice = Self::external_purchase_notice(&self.locale.0, ctx.state.wallet.map(|w| w.1));
-                ui.add(egui::Label::new(CART_URL).selectable(true));
-                ui.label(w::text(t!("Open the Steam cart in your browser? Check the signed-in account before continuing."), 14.0, t.text));
-                ui.label(w::text(&notice.region_currency, 13.0, t.text_dim));
-                ui.add(egui::Label::new(w::text(notice.regional_restriction, 13.0, t.text_dim)).wrap());
-                ui.add(egui::Label::new(w::text(notice.fee_and_browser_boundary, 13.0, t.away)).wrap());
-                ui.horizontal_wrapped(|ui| {
-                    let cancel_resp = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
-                    let focus_id = ui.make_persistent_id("cart-browser-focus-cancel");
-                    if ui.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false) {
-                        cancel_resp.request_focus();
-                        ui.data_mut(|d| d.insert_temp(focus_id, false));
-                    }
-                    let cancel = cancel_resp.clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.viewport().focused.unwrap_or(i.raw.focused)
-                            || i.viewport().minimized == Some(true)
-                            || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
-                    let confirm = w::button(ui, t, None, t!("Open in browser"), w::Kind::Primary, w::Size::Md).clicked();
-                    if confirm_cart_browser(&mut self.cart_browser, ctx.state.cart_ticket(), confirm, cancel)
-                        && !crate::links::open_http(CART_URL) {
-                        ctx.toast(t!("Couldn't open the browser. Check your default browser and try again."));
-                    }
-                });
-            });
         }
+        if self.cart_browser.is_none() { return; }
+        let Some((link, source, opened)) = ui.data(|d| d.get_temp::<(StoreLink, egui::Id, u64)>(link_id)) else {
+            self.cart_browser = None;
+            return;
+        };
+        let live = ctx.state.cart_ticket();
+        if ui.data(|d| d.get_temp::<CartRegion>(region_id)) != Some(region)
+            || !self.cart_browser.as_ref().zip(live.as_ref()).is_some_and(|(a,b)| std::sync::Arc::ptr_eq(a,b))
+            || (link == StoreLink::Checkout && !nonempty) {
+            self.cart_browser = None;
+            ui.memory_mut(|m| m.request_focus(source));
+            ctx.toast(t!("Store region or currency changed. Review your cart again."));
+            return;
+        }
+        let notice = Self::external_purchase_notice(&ctx.state.country, ctx.state.wallet.map(|w| w.1));
+        let modal = w::modal(ui.ctx(), link_id.with("review")).show(ui.ctx(), |ui| {
+            ui.heading(link.title());
+            ui.label(link.url());
+            ui.label(notice.region_currency.as_str());
+            ui.label(notice.regional_restriction);
+            ui.label(notice.fee_and_browser_boundary);
+            let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+            let focus_key = link_id.with(("focus", opened));
+            if !ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false) {
+                cancel.request_focus();
+                ui.data_mut(|d| d.insert_temp(focus_key, true));
+            }
+            let open = w::button(ui, t, None, t!("Open in browser"), w::Kind::Primary, w::Size::Md);
+            (cancel.clicked(), open.clicked())
+        });
+        let cancel = modal.inner.0 || modal.should_close() || ui.input(|i| !i.viewport().focused.unwrap_or(i.raw.focused)
+            || i.viewport().minimized == Some(true) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if confirm_cart_browser(&mut self.cart_browser, live, modal.inner.1 && frame > opened, cancel)
+            && !crate::links::open_http(link.url()) {
+            ctx.toast(t!("Couldn't open the browser. Check your default browser and try again."));
+        }
+        if self.cart_browser.is_none() { ui.memory_mut(|m| m.request_focus(source)); }
     }
 
     // ---------- purchase box helpers ----------
@@ -1088,7 +1107,7 @@ impl Store {
         if copies > 0 {
             let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
             if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &self.locale.0), app: id, package: pkg, name: name.to_string(), price, owned });
+                self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country), app: id, package: pkg, name: name.to_string(), price, owned });
             }
         } else if w::button(ui, t, Some(icons::CART), if owned { t!("Add gift to cart") } else { t!("Add to cart") }, w::Kind::Primary, w::Size::Lg).clicked() {
             self.add_to_cart(ctx, id, pkg, name, price, owned);
@@ -1102,7 +1121,7 @@ impl Store {
             let Some(ticket) = self.begin_cart_edit(ctx) else { return };
             ctx.send(Command::CartAdd { package_id: package, gift: owned, gift_to: None, ticket });
         }
-        self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &self.locale.0), app, package, name: name.to_string(), price, owned });
+        self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country), app, package, name: name.to_string(), price, owned });
     }
 
     /// Steam's "Added to your cart!" window: every copy of this game in the
@@ -1110,7 +1129,7 @@ impl Store {
     pub(super) fn cart_popup_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(pop) = self.cart_popup.clone() else { return };
         if !self.cart_editable(ctx) || self.gift.is_some() { return; }
-        if pop.region != CartRegion::current(ctx, &self.locale.0) {
+        if pop.region != CartRegion::current(ctx, &ctx.state.country) {
             self.cart_popup = None;
             ctx.toast(t!("Store region or currency changed. Review your cart again."));
             return;
@@ -1182,18 +1201,18 @@ impl Store {
             CartAct::Remove(line) => ctx.send(Command::CartRemove { line_item_id: line, ticket }),
             CartAct::ChooseFriend(line) => {
                 // Viewing the picker must not start a region check for the previous recipient.
-                self.gift = Some(Gift { region: CartRegion::current(ctx, &self.locale.0), app, package, name: name.to_string(), to: None, line: Some(line), search: String::new(), checks: Default::default() });
+                self.gift = Some(Gift { ticket, first_paint: true, source: None, region: CartRegion::current(ctx, &ctx.state.country), app, package, name: name.to_string(), to: None, line: Some(line), search: String::new(), checks: Default::default() });
             }
         }
     }
 
     pub(super) fn gift_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if !self.cart_editable(ctx) {
-            self.gift = None;
-            return;
-        }
-        if self.gift.as_ref().is_some_and(|g| g.region != CartRegion::current(ctx, &self.locale.0)) {
-            self.gift = None;
+        if self.gift.as_ref().is_some_and(|g| !self.cart_editable(ctx)
+            || !ctx.state.cart_ticket().is_some_and(|t| std::sync::Arc::ptr_eq(&g.ticket, &t))
+            || g.region != CartRegion::current(ctx, &ctx.state.country)) {
+            if let Some(source) = self.gift.take().and_then(|g| g.source) {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
             self.cart_popup = None;
             ctx.toast(t!("Store region or currency changed. Review your cart again."));
             return;
@@ -1218,6 +1237,12 @@ impl Store {
             }
         }
         let Some(g) = &mut self.gift else { return };
+        let first = std::mem::take(&mut g.first_paint);
+        if first {
+            g.source = ui.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(("gift-source", g.line))))
+                .or_else(|| ui.memory(|m| m.focused()));
+        }
+        let notice = Self::external_purchase_notice(&ctx.state.country, ctx.state.wallet.map(|w| w.1));
         let mut close = false;
         let mut send = None;
         let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("gift", ctx.state.steam_id, g.package, g.line))).show(ui.ctx(), |ui| {
@@ -1225,6 +1250,8 @@ impl Store {
             ui.label(w::text_bold(t!("Buy {name} as a gift", name = g.name), 19.0, t.text));
             ui.label(w::text(t!("Pick a friend. The gift goes into your cart and is delivered after checkout."), 13.0, t.text_dim));
             ui.add_space(8.0);
+            ui.label(w::text(&notice.region_currency, 13.0, t.text_dim));
+            ui.label(w::text(notice.regional_restriction, 13.0, t.text_dim));
             w::search(ui, t, &mut g.search, &t!("Search friends"), ui.available_width());
             ui.add_space(6.0);
             // Online friends first, then by name; avatar and status on each row.
@@ -1283,25 +1310,27 @@ impl Store {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ok = if g.line.is_some() { t!("Save recipient in cart") } else { t!("Add gift to cart") };
-                if ui.add_enabled_ui(g.to.is_some(), |ui| w::button(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                if first { cancel.request_focus(); }
+                close |= cancel.clicked();
+                if ui.add_enabled_ui(g.to.is_some(), |ui| w::button(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() && !first {
                     send = g.to.map(|to| (g.package, to));
-                }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    close = true;
                 }
             });
         });
         // Dismissing the top modal wins over any row action from this frame.
         close |= modal.should_close();
-        if !close && let Some((package, to)) = send && let Some(ticket) = self.begin_cart_edit(ctx) {
+        let mut pending = Some(g.ticket.clone());
+        let accepted = confirm_cart_browser(&mut pending, ctx.state.cart_ticket(), send.is_some(), close);
+        if accepted && let Some((package, to)) = send && let Some(ticket) = self.begin_cart_edit(ctx) {
             match self.gift.as_ref().and_then(|g| g.line) {
                 Some(line) => ctx.send(Command::CartModify { line_item_id: line, gift: true, gift_to: Some(to), ticket }),
                 None => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: Some(to), ticket }),
             }
             close = true;
         }
-        if close {
-            self.gift = None;
+        if close && let Some(source) = self.gift.take().and_then(|g| g.source) {
+            ui.memory_mut(|m| m.request_focus(source));
         }
     }
 
@@ -1518,6 +1547,21 @@ fn package_title(id: u32, title: Option<&str>) -> String {
 
 // A second explicit press must refer to the same live cart. A cancel,
 // replacement or loss of focus invalidates even a simultaneous press.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreLink { Checkout, Refund }
+
+impl StoreLink {
+    fn title(self) -> &'static str {
+        match self { Self::Checkout => t!("Continue to checkout"), Self::Refund => t!("Request a refund") }
+    }
+    fn url(self) -> &'static str {
+        match self {
+            Self::Checkout => "https://store.steampowered.com/cart",
+            Self::Refund => "https://help.steampowered.com/en/wizard/HelpWithPurchase",
+        }
+    }
+}
+
 fn confirm_cart_browser(
     pending: &mut Option<std::sync::Arc<()>>, live: Option<std::sync::Arc<()>>, confirm: bool, cancel: bool,
 ) -> bool {
@@ -1532,6 +1576,26 @@ fn confirm_cart_browser(
 mod cart_review_tests {
     use super::{Store, confirm_cart_browser};
     use std::sync::Arc;
+
+    #[test]
+    fn n02_store_more_gift_and_refund_cancel_leaves_cart_and_session_unmutated() {
+        let mut state = client::State::default();
+        state.account = "test-owner".into();
+        state.steam_id = 17;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.cart = Some(Vec::new());
+        let ticket = Arc::new(());
+        state.cart_status = client::CartStatus::Ready(ticket.clone());
+        // Both gift mutation and refund browser handoff require a positive
+        // result from this side-effect-free gate; dismiss wins over submit.
+        let mut pending = Some(ticket.clone());
+        assert!(!confirm_cart_browser(&mut pending, state.cart_ticket(), true, true));
+        assert!(pending.is_none());
+        assert_eq!(state.cart.as_ref().unwrap().len(), 0);
+        assert!(Arc::ptr_eq(&ticket, &state.cart_ticket().unwrap()));
+        assert_eq!(super::StoreLink::Refund.url(), "https://help.steampowered.com/en/wizard/HelpWithPurchase");
+    }
 
     #[test]
     fn browser_review_is_explicit_current_cancelable_and_single_use() {
@@ -1616,12 +1680,16 @@ fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[mode
                             Some(id) => {
                                 let name = gift_recipient(id, &ctx.state.persona(id).name);
                                 ui.add(egui::Label::new(w::text(format!("{}  {}", icons::USER, t!("For {name}", name = name)), 12.5, t.accent)).wrap());
-                                if ui.link(w::text(t!("Change"), 12.5, t.text_dim)).clicked() {
+                                let source = ui.link(w::text(t!("Change"), 12.5, t.text_dim));
+                                if source.clicked() {
+                                    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("gift-source", Some(l.line_item_id))), source.id));
                                     act = Some(CartAct::ChooseFriend(l.line_item_id));
                                 }
                             }
                             None => {
-                                if ui.link(w::text(format!("{}  {}", icons::USER, t!("Choose a friend…")), 12.5, t.accent)).on_hover_text(t!("Or pick who gets it on Steam's checkout page")).clicked() {
+                                let source = ui.link(w::text(format!("{}  {}", icons::USER, t!("Choose a friend…")), 12.5, t.accent)).on_hover_text(t!("Or pick who gets it on Steam's checkout page"));
+                                if source.clicked() {
+                                    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("gift-source", Some(l.line_item_id))), source.id));
                                     act = Some(CartAct::ChooseFriend(l.line_item_id));
                                 }
                             }

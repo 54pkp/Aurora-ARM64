@@ -241,6 +241,16 @@ fn quoted_item_fee(rules: Option<fees::Rules>, item_fee: Option<f64>) -> Option<
     if rules.is_some_and(|r| !(0.0..=1.0).contains(&r.game_default)) { None } else { item_fee }
 }
 
+impl Inventory {
+    pub(crate) fn listing_preview_gate(state: &client::State, app: AppId, hash: &str, currency: i32) -> MarketFeeGate {
+        let key = (app, hash.to_owned());
+        let rules = state.market_fee_rules(app, hash);
+        MarketFeeGate::for_quote(market_restricted(state, &key, None),
+            app != 0 && !hash.trim().is_empty() && state.market_currency() == Some(currency),
+            false, rules, None)
+    }
+}
+
 fn sale_fee_gate(state: &client::State, owner: SteamId, key: &(AppId, String), item_fee: Option<f64>,
     in_flight: bool, reviewed_country: Option<&str>) -> MarketFeeGate {
     let can_query = owner != 0 && owner == state.steam_id && state.account != "demo"
@@ -607,7 +617,7 @@ impl Inventory {
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
         let Some(currency) = wallet_currency(ctx) else {
-            if mine { let _ = fee_notice(ui, t, MarketFeeGate::Missing { retry: false }); }
+            if mine { ui.label(w::text(MarketFeeGate::wallet_unavailable_reason(), 12.5, t.away)); }
             return;
         };
         let key = (app, item.market_hash_name.clone());
@@ -1497,6 +1507,21 @@ mod write_tests {
         state.wallet = Some((0, 23));
         state.quote_currency = Some(23);
         state
+    }
+
+    #[test]
+    fn n07_08_inventory_market_disables_listing_when_fee_rules_or_currency_missing() {
+        let mut state = fee_state();
+        let key = (12, "quoted item".to_string());
+        let gate = |state: &client::State| Inventory::listing_preview_gate(state, key.0, &key.1, 23);
+        assert!(matches!(gate(&state), MarketFeeGate::Missing { .. }));
+        state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23,
+            fee_rules: Some(fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.1 }), ..Default::default() }));
+        assert_eq!(gate(&state), MarketFeeGate::ReviewOnly);
+        state.wallet = None;
+        assert!(matches!(gate(&state), MarketFeeGate::Missing { .. }));
+        state.market_prices.insert(key.clone(), Err("This region is restricted".into()));
+        assert_eq!(gate(&state), MarketFeeGate::Restricted);
     }
 
     #[test]

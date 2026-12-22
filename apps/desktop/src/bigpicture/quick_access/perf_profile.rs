@@ -839,7 +839,12 @@ impl Panel {
             self.armada_requested = false;
             self.armada_checked = None;
             #[cfg(target_os = "linux")]
-            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+            {
+                self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+                // Inventory is global, but tweak receipts belong to one game.
+                // Withdraw the previous receipt even before the next poll.
+                self.armada_tweaks_active = false;
+            }
             self.save_error = false;
             #[cfg(test)]
             self.sync_active_override(normalized);
@@ -2634,6 +2639,34 @@ mod tests {
         let app = super::super::perf_profile_app(state.playing, page);
         panel.observe_app(app);
         (app, panel.poll_conflict_probe(app, state))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn p10_08_cross_plugin_conflict_notice_tracks_active_game_switch_and_clears_on_exit() {
+        let (a,b) = (401,402);
+        let mut panel = Panel::default();
+        panel.store.global.fps_limit = FpsLimit::Off;
+        assert!(panel.store.set_per_game_enabled(a,true));
+        panel.store.update_active(Some(a), |p| p.fps_limit = FpsLimit::Fps40);
+        let original = panel.store.clone();
+        let plugins = ["LSFG-VK + SGSR", "Vela", "Armada Control"].map(str::to_owned);
+        panel.observe_app(Some(a));
+        panel.armada_tweaks_active = true;
+        let a_notices = panel.conflict_notices(panel.store.active_profile(Some(a)),None,&plugins);
+        assert!(a_notices.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen && n.plugins.len() == 2));
+        assert!(a_notices.iter().any(|n| n.kind == PluginConflictKind::PowerProfileOverlap && n.armada_tweaks_active));
+        panel.observe_app(Some(b));
+        assert_eq!(panel.store.active_profile(Some(b)).fps_limit,FpsLimit::Off);
+        assert!(!panel.armada_tweaks_active);
+        let b_notices = panel.conflict_notices(panel.store.active_profile(Some(b)),None,&plugins);
+        assert!(b_notices.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen));
+        assert!(b_notices.iter().all(|n| !n.armada_tweaks_active));
+        panel.armada_tweaks_active = true;
+        panel.observe_app(None);
+        assert!(!panel.armada_tweaks_active);
+        assert!(panel.conflict_notices(panel.store.active_profile(None),None,&[]).is_empty());
+        assert_eq!(panel.store, original);
     }
 
     #[cfg(target_os = "linux")]

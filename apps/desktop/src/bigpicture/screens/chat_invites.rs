@@ -228,7 +228,9 @@ fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -
         return None;
     }
     let (from, time, ordinal, invite) = raw_tail(state, target)?;
-    if matches!(state.friends.get(&from), Some(Relationship::Blocked | Relationship::Ignored)) {
+    if matches!(state.friends.get(&from), Some(Relationship::Blocked | Relationship::Ignored))
+        || state.personas.get(&from).is_some_and(|p| matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
+    {
         return None;
     }
     if now_unix.is_some_and(|now| is_expired(time, now)) {
@@ -266,7 +268,9 @@ struct InviteGuard {
     scope: Option<Id>,
     retired: Option<Id>,
     last_online: Option<Id>,
-    decided: Option<(Id, InviteDecision)>,
+    // A re-ordered tail must not re-offer a previously dismissed lobby.
+    // Bounded per-surface state contains only opaque IDs, never connect strings.
+    decisions: [Option<(Id, InviteDecision)>; 16],
     focus_keys: Option<(Id, Id)>,
     presented: Option<(Id, u64)>,
     history_focus: Option<Id>,
@@ -291,11 +295,8 @@ impl InviteGuard {
         if self.retired == Some(id) {
             return false;
         }
-        if matches!(self.decided, Some((did, InviteDecision::Declined | InviteDecision::Dismissed)) if did == id) {
+        if matches!(self.decision(id), InviteDecision::Declined | InviteDecision::Dismissed) {
             return false;
-        }
-        if self.decided.is_some_and(|(did, _)| did != id) {
-            self.decided = None;
         }
         self.retired = None;
         self.last_online = Some(id);
@@ -315,14 +316,15 @@ impl InviteGuard {
     }
 
     fn decision(&self, id: Id) -> InviteDecision {
-        match self.decided {
-            Some((did, decision)) if did == id => decision,
-            _ => InviteDecision::Pending,
-        }
+        self.decisions.iter().flatten().find_map(|(key, decision)| (*key == id).then_some(*decision))
+            .unwrap_or(InviteDecision::Pending)
     }
 
     fn record(&mut self, id: Id, decision: InviteDecision) {
-        self.decided = Some((id, decision));
+        let end = self.decisions.iter().position(|entry| entry.is_some_and(|(key, _)| key == id))
+            .unwrap_or(self.decisions.len() - 1);
+        self.decisions[..=end].rotate_right(1);
+        self.decisions[0] = Some((id, decision));
         self.feedback = matches!(decision, InviteDecision::Declined | InviteDecision::Dismissed)
             .then(|| (id, std::time::Instant::now()));
     }
@@ -786,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_invite_is_scoped_to_the_sender_and_current_game() {
+    fn n04_09_chat_invites_dedup_same_second_lobbies_and_restore_focus_on_back() {
         let mut state = client::State::default();
         state.phase = client::state::Phase::LoggedIn;
         state.steam_id = 1;
@@ -802,6 +804,7 @@ mod tests {
             invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
             group_invite: None, media: vec![],
         });
+        let first_id = invite_id(&state, target).unwrap();
         let first = latest(&state, target).unwrap();
         assert!(first.friend);
         state.personas.get_mut(&2).unwrap().lobby = Some(6);
@@ -814,6 +817,29 @@ mod tests {
         assert!(second.friend);
         let key = |card| Id::unique(("bp-invite", state.steam_id, target, card));
         assert_ne!(key(first), key(second));
+        let second_id = invite_id(&state, target).unwrap();
+        let scope = Id::unique((state.steam_id, target));
+        let mut guard = InviteGuard::default();
+        assert!(guard.allow(scope, true, Some(first_id)));
+        guard.record(first_id, InviteDecision::Dismissed);
+        assert!(guard.allow(scope, true, Some(second_id)));
+        guard.record(second_id, InviteDecision::Accepted);
+        assert!(!guard.allow(scope, true, Some(first_id)));
+        assert_eq!(guard.decision(second_id), InviteDecision::Accepted);
+        let origin = Id::unique(("fixture-history-row", target));
+        let saved = ReaderReturn { scope, via: second_id, focus: origin, follow: false,
+            position: 60.5, target_position: 90.25 };
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(return_key(false), saved));
+        let mut bp = BigPicture::default();
+        restore_reader_state(&mut bp, target, take_reader(&ctx, false, scope, Some(second_id)).unwrap());
+        assert_eq!(bp.focus.current, Some(origin));
+        assert!(take_reader(&ctx, false, scope, Some(second_id)).is_none());
+        for presence in [PersonaState::Offline, PersonaState::Invisible] {
+            state.personas.get_mut(&2).unwrap().state = presence;
+            assert!(latest(&state, target).is_none());
+        }
+        state.personas.get_mut(&2).unwrap().state = PersonaState::Online;
         state.link = client::Link::Offline;
         assert!(latest(&state, target).is_none());
         state.link = client::Link::Online;

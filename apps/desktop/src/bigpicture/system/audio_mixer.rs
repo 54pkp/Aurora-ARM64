@@ -1227,6 +1227,8 @@ enum HotplugAction { Mute(ArgvCommand), Restore(ReplugPlan) }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeadphoneUnplugGuard {
     personal: Option<(AudioOutputDevice, String)>,
+    // The shared worker may be busy. Only this observation may hand its cap to Controls.
+    pub(super) speaker_needs_cap: bool,
     fallback: Option<Fallback>,
     // A busy one-slot worker is not a successful restore. Hold only this
     // exact observed output/epoch, and for no longer than the worker lease.
@@ -1250,6 +1252,7 @@ impl HeadphoneUnplugGuard {
         current: Option<&AudioOutputDevice>,
         auto_mute_on_unplug: bool,
     ) -> Option<ArgvCommand> {
+        self.speaker_needs_cap = false;
         let output = current?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         let (key, epoch) = Self::host_witness(output);
@@ -1274,11 +1277,13 @@ impl HeadphoneUnplugGuard {
                     std::sync::Arc::downgrade(&self.lifetime));
             }
         }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-        if action.is_none() && was_personal && self.fallback.is_some() {
+        if action.is_none() && was_personal && self.fallback.is_some()
+            && output.device_kind == AudioDeviceKind::BuiltInSpeakers {
             // Turning off auto-mute does not disable the separate ceiling.
-            Self::queue_hotplug(HotplugWork::Speakers { key, observed: output.clone(), epoch, mute: false },
-                std::sync::Arc::downgrade(&self.lifetime));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+            if Self::queue_hotplug(HotplugWork::Speakers { key, observed: output.clone(), epoch, mute: false },
+                std::sync::Arc::downgrade(&self.lifetime)) { return None; }
+            self.speaker_needs_cap = true;
             return None;
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
@@ -1289,6 +1294,7 @@ impl HeadphoneUnplugGuard {
                 if Self::queue_hotplug(HotplugWork::Speakers { key, observed: output.clone(), epoch, mute: true },
                     std::sync::Arc::downgrade(&self.lifetime))
                 { return None; } // Typed job owns this mute; never send it a second time.
+                self.speaker_needs_cap = true;
                 Some(command) // Existing speaker-mute queue remains the fail-safe.
             }
             HotplugAction::Restore(plan) => {
@@ -1314,6 +1320,13 @@ impl HeadphoneUnplugGuard {
     fn transition(&mut self, output: &AudioOutputDevice, key: &str, epoch: u64, enabled: bool) -> Option<HotplugAction> {
         if !output.is_default || key.is_empty() {
             self.reset();
+            return None;
+        }
+        // HDMI is external but not personal: protect the next speaker level
+        // without requesting headphone auto-mute or automatic HDMI restoration.
+        if output.device_kind == AudioDeviceKind::HdmiDisplayPort {
+            self.reset();
+            self.personal = Some((output.clone(), key.to_owned()));
             return None;
         }
         if output.device_kind.protects_speaker_fallback() {
@@ -1342,7 +1355,7 @@ impl HeadphoneUnplugGuard {
         }
         if let Some((personal, personal_key)) = self.personal.take() {
             self.lifetime = std::sync::Arc::new(());
-            let mute = (enabled && !output.muted).then(|| set_sink_mute(&output.id, true).ok()).flatten();
+            let mute = (enabled && personal.device_kind.protects_speaker_fallback() && !output.muted).then(|| set_sink_mute(&output.id, true).ok()).flatten();
             self.fallback = Some(Fallback { personal, personal_key, speaker_key: key.to_owned(),
                 epoch, requested_mute: mute.is_some(), edge: ReturnEdge::default() });
             return mute.map(HotplugAction::Mute);

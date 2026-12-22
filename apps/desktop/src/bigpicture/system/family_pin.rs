@@ -381,6 +381,8 @@ impl PinLockRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PinLockController {
     record: PinLockRecord,
+    // Runtime only: a verification grant must never move to another owner.
+    session_owner: Option<model::SteamId>,
     state: PinLockState,
     failed_attempts: u32,
 }
@@ -393,6 +395,7 @@ impl PinLockController {
             record.cooldown_until_secs = None;
             return Self {
                 record,
+                session_owner: None,
                 state: PinLockState::Unlocked,
                 failed_attempts: 0,
             };
@@ -408,6 +411,7 @@ impl PinLockController {
         };
         Self {
             record,
+            session_owner: None,
             state,
             failed_attempts,
         }
@@ -617,6 +621,16 @@ impl PinLockController {
         if matches!(self.state, PinLockState::Unlocked) {
             self.state = PinLockState::Locked;
         }
+    }
+
+    /// Revoke verification on owner changes. The existing device PIN remains
+    /// rate-limited across all identities because they share one credential.
+    pub(crate) fn bind_session_owner(&mut self, owner: Option<model::SteamId>) {
+        let owner = owner.filter(|id| *id != 0);
+        if self.session_owner != owner || owner.is_none() {
+            self.lock();
+        }
+        self.session_owner = owner;
     }
 
     /// Apply `lock_on_wake` policy when the handheld resumes from sleep.

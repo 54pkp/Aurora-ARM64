@@ -75,9 +75,17 @@ mod managed_session {
             && handoff.parent() == Some(runtime) && suffix.is_some_and(|s|
                 s.len() == 6 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
             && safe_dirs(runtime, uid) && private_dir(runtime, uid) && private_dir(handoff, uid)
-            && marker(&handoff.join("phase"), b"aurora\n", 1).is_some()
+            && return_ready(handoff)
             && marker(&handoff.join("to-plasma"), b"plasma\n", 1).is_some()
-            && fs::symlink_metadata(handoff.join("next")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    // A returned launcher owns input only after the wrapper consumed Plasma's
+    // previous choice. Reject dangling links and unreadable markers as well.
+    pub(super) fn return_ready(handoff: &Path) -> bool {
+        marker(&handoff.join("phase"), b"aurora\n", 1).is_some()
+            && marker(&handoff.join("to-aurora"), b"aurora\n", 1).is_some()
+            && fs::symlink_metadata(handoff.join("next"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }
 
     pub(super) fn published(handoff: &Path) -> bool {
@@ -97,22 +105,97 @@ mod managed_session {
     }
 }
 
-/// Publish the fixed choice with the existing non-clobbering helper. No shell,
-/// compositor/Steam control, process termination or automatic retry here.
-pub(crate) fn request_managed_desktop_switch(launcher: &Path, handoff: &Path) -> Result<(), String> {
+// The existing guard's pause is bounded and does not return its ACK status.
+// Read the live property on the same unique daemon owner before publishing.
+#[cfg(target_os = "linux")]
+async fn desktop_intercept_mode() -> Option<u32> {
+    use zbus::{Connection, Proxy, proxy::{CacheProperties, MethodFlags}, zvariant::OwnedValue};
+    const BUS: &str = "org.shadowblip.InputPlumber";
+    let bus = Connection::system().await.ok()?;
+    let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
+        .destination("org.freedesktop.DBus").ok()?.path("/org/freedesktop/DBus").ok()?
+        .interface("org.freedesktop.DBus").ok()?.cache_properties(CacheProperties::No).build().await.ok()?;
+    let flags = MethodFlags::NoAutoStart;
+    let owner: String = dbus.call_with_flags("GetNameOwner", flags.into(), &(BUS,)).await.ok()??;
+    if !owner.starts_with(':') { return None; }
+    let props = zbus::proxy::Builder::<Proxy>::new(&bus).destination(owner.as_str()).ok()?
+        .path("/org/shadowblip/InputPlumber/CompositeDevice0").ok()?
+        .interface("org.freedesktop.DBus.Properties").ok()?.cache_properties(CacheProperties::No).build().await.ok()?;
+    let mode: OwnedValue = props.call_with_flags("Get", flags.into(),
+        &("org.shadowblip.Input.CompositeDevice", "InterceptMode")).await.ok()??;
+    let still_owner: String = dbus.call_with_flags("GetNameOwner", flags.into(), &(BUS,)).await.ok()??;
+    if still_owner != owner { return None; }
+    u32::try_from(mode).ok()
+}
+
+pub(crate) fn desktop_mode_receipt(rt: &tokio::runtime::Runtime) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        if !managed_desktop_switch_target().is_some_and(|(l,h)| l.as_path() == launcher && h.as_path() == handoff) {
-            return Err("Unavailable".into());
-        }
-        let runtime = handoff.parent().ok_or("Unavailable")?;
-        let status = std::process::Command::new(launcher).arg("--switch-to-desktop").arg(handoff)
-            .env_clear().env("PATH", "/usr/bin:/bin").env("XDG_RUNTIME_DIR", runtime)
-            .stdin(std::process::Stdio::null()).status().map_err(|_| "Unavailable".to_owned())?;
-        if status.success() && managed_session::published(handoff) { Ok(()) } else { Err("Unavailable".into()) }
+        let limit = std::time::Duration::from_millis(350);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let mode = tokio::time::timeout(limit, desktop_intercept_mode()).await.ok().flatten();
+            let _ = tx.send(mode);
+        });
+        rx.recv_timeout(limit).ok().flatten()
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (launcher, handoff); Err("Unavailable".into()) }
+    { let _ = rt; None }
+}
+
+// Check the same live phase again after the controller pause/readback: either
+// step can outlive a cancel, a phase change, or a competing publication.
+#[cfg(any(test, target_os = "linux"))]
+fn guarded_desktop_handoff(
+    valid: impl Fn() -> bool,
+    pause_and_read_mode: impl FnOnce() -> Option<u32>,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !valid() || pause_and_read_mode() != Some(0) || !valid() {
+        return Err("Unavailable".into());
+    }
+    publish()
+}
+
+/// Publish the fixed choice with the existing non-clobbering helper.
+pub(crate) fn request_managed_desktop_switch(
+    launcher: &Path, handoff: &Path, pause_and_read_mode: impl FnOnce() -> Option<u32>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let valid = || managed_desktop_switch_target()
+            .is_some_and(|(l, h)| l.as_path() == launcher && h.as_path() == handoff);
+        guarded_desktop_handoff(valid, pause_and_read_mode, || {
+            let runtime = handoff.parent().ok_or("Unavailable")?;
+            let status = std::process::Command::new(launcher).arg("--switch-to-desktop").arg(handoff)
+                .env_clear().env("PATH", "/usr/bin:/bin").env("XDG_RUNTIME_DIR", runtime)
+                .stdin(std::process::Stdio::null()).status().map_err(|_| "Unavailable".to_owned())?;
+            if status.success() && managed_session::published(handoff) { Ok(()) } else { Err("Unavailable".into()) }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (launcher, handoff, pause_and_read_mode); Err("Unavailable".into()) }
+}
+
+#[test]
+fn a04_managed_desktop_switch_verifies_phase_and_releases_controller_before_handoff() {
+    use std::cell::{Cell, RefCell};
+    for (entry, after_pause, mode, expected) in [
+        (false, true, Some(0), false), (true, false, Some(0), false),
+        (true, true, None, false), (true, true, Some(2), false), (true, true, Some(0), true),
+    ] {
+        let phase_ok = Cell::new(entry);
+        let trace = RefCell::new(Vec::new());
+        let result = guarded_desktop_handoff(
+            || { trace.borrow_mut().push("phase/next"); phase_ok.get() },
+            || { trace.borrow_mut().push("pause/read"); phase_ok.set(after_pause); mode },
+            || { trace.borrow_mut().push("publish"); Ok(()) },
+        );
+        assert_eq!(result.is_ok(), expected);
+        assert_eq!(trace.borrow().contains(&"publish"), expected);
+        if expected { assert_eq!(&*trace.borrow(), &["phase/next", "pause/read", "phase/next", "publish"]); }
+        if !entry { assert_eq!(&*trace.borrow(), &["phase/next"]); }
+    }
 }
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,7 +224,9 @@ fn managed_switch_rejects_foreign_or_linked_targets_and_checks_publication() {
     let plasma = dir.join("to-plasma");
     fs::write(&phase, b"aurora\n").unwrap();
     fs::write(&plasma, b"plasma\n").unwrap();
-    for p in [&phase, &plasma] { fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap(); }
+    let aurora = dir.join("to-aurora");
+    fs::write(&aurora, b"aurora\n").unwrap();
+    for p in [&phase, &plasma, &aurora] { fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap(); }
     let valid = || managed_session::valid(&exe, &runtime, &launcher, &dir);
     assert!(valid());
     assert!(!managed_session::valid(&exe, &runtime, Path::new("launch-aurora"), &dir));
@@ -557,7 +642,7 @@ pub(crate) fn active_download_id(state: &client::State) -> Option<model::AppId> 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DownloadConsent {
     worker: Option<(model::AppId, u64)>,
-    rows: Vec<(model::AppId, bool, bool)>,
+    rows: Vec<(model::AppId, bool, bool, bool)>,
     queued: Vec<model::AppId>,
 }
 
@@ -566,7 +651,7 @@ impl DownloadConsent {
         use model::DownloadPhase::{Done, Failed, Queued};
         let mut rows: Vec<_> = state.downloads.values()
             .filter(|d| !matches!(d.phase, Done | Failed))
-            .map(|d| (d.app_id, d.paused, d.phase == Queued)).collect();
+            .map(|d| (d.app_id, d.paused, d.phase == Queued, d.phase == model::DownloadPhase::Downloading)).collect();
         rows.sort_unstable();
         let mut queued = state.download_queue.clone();
         queued.sort_unstable();
@@ -580,9 +665,14 @@ impl DownloadConsent {
 
     /// Recheck at frame review AND at activation; the latter closes the gap
     /// if a paused job resumes between those two observations.
-    pub(crate) fn recheck(&self, state: &client::State, modal: &mut ConfirmModal) -> bool {
-        if *self != Self::capture(state) { modal.cancel(); }
-        !modal.is_invalidated()
+    pub(crate) fn recheck(&self, live: &Self, invalidate: impl FnOnce()) -> bool {
+        if self == live { return true; }
+        invalidate();
+        false
+    }
+
+    pub(crate) fn recheck_modal(&self, state: &client::State, modal: &mut ConfirmModal) -> bool {
+        self.recheck(&Self::capture(state), || modal.cancel()) && !modal.is_invalidated()
     }
 }
 
@@ -2586,6 +2676,26 @@ mod tests {
     }
 
     #[test]
+    fn s08_08_active_download_start_invalidates_stale_power_confirm_modal() {
+        use model::{DownloadPhase, DownloadStatus};
+        let mut state = client::State::default();
+        state.downloads.insert(2, DownloadStatus { app_id: 2, phase: DownloadPhase::Preparing, ..Default::default() });
+        let observed = DownloadConsent::capture(&state);
+        let mut modal = ConfirmModal::open(DestructiveAction::PowerOff);
+        let ctx = ConfirmContext { active_download: Some(2), power_availability: Some(Availability::Ready), ..Default::default() };
+        assert!(!modal.review(ctx));
+        assert!(modal.review(ctx));
+        modal.set_focus(ConfirmFocus::Confirm);
+        state.downloads.get_mut(&2).unwrap().phase = DownloadPhase::Downloading;
+        assert!(!observed.recheck_modal(&state, &mut modal));
+        assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+        assert_eq!(modal.try_confirm(ctx), None);
+        // A later update that matches the original observation cannot re-arm this modal.
+        state.downloads.get_mut(&2).unwrap().phase = DownloadPhase::Preparing;
+        assert!(!observed.recheck_modal(&state, &mut modal));
+    }
+
+    #[test]
     fn w20_active_job_start_or_same_id_resume_revokes_exit_shutdown_restart() {
         use model::{DownloadPhase, DownloadStatus};
         for action in [DestructiveAction::ExitAurora, DestructiveAction::PowerOff, DestructiveAction::Restart] {
@@ -2600,12 +2710,12 @@ mod tests {
                 assert!(!modal.review(ctx)); assert!(modal.review(ctx));
                 modal.set_focus(ConfirmFocus::Confirm);
                 state.downloads.get_mut(&1).unwrap().downloaded += 32;
-                assert!(before.recheck(&state, &mut modal)); // byte progress alone is not a new transfer
+                assert!(before.recheck_modal(&state, &mut modal)); // byte progress alone is not a new transfer
                 if start_new {
                     state.downloads.insert(3, DownloadStatus { app_id: 3, phase: DownloadPhase::Preparing, ..Default::default() });
                 } else { state.downloads.get_mut(&2).unwrap().paused = false; }
                 assert_eq!(active_download_id(&state), ctx.active_download);
-                assert!(!before.recheck(&state, &mut modal));
+                assert!(!before.recheck_modal(&state, &mut modal));
                 assert_eq!(modal.focus(), ConfirmFocus::Cancel);
                 modal.set_focus(ConfirmFocus::Confirm);
                 assert_eq!(modal.try_confirm(ctx), None);

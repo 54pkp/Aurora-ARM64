@@ -8,7 +8,9 @@ const UNAVAILABLE: &str = "Unable to join. Check your friend's game and try agai
 static EPOCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_epoch() -> u64 {
-    EPOCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering::Relaxed;
+    // Exhaustion fails closed rather than ever reissuing a live epoch.
+    EPOCH_COUNTER.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).unwrap_or(0)
 }
 
 /// Account + connection-epoch token bound to a single pending game/lobby join.
@@ -19,6 +21,8 @@ pub(crate) struct PendingJoinToken {
     pub(crate) friend: SteamId,
     pub(crate) app_id: AppId,
     pub(crate) connect: String,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    issued: u64,
 }
 
 /// Tracks the active logged-in account and connection epoch so any pending
@@ -50,6 +54,14 @@ impl JoinEpoch {
         self.epoch = if new_account != 0 { next_epoch() } else { 0 };
     }
 
+    fn active_for(&self, account: SteamId, online: bool) -> bool {
+        online && account != 0 && self.account == account && self.epoch != 0
+    }
+
+    fn permits_game(&self, account: SteamId, online: bool, app: AppId, live_game: Option<AppId>) -> bool {
+        self.active_for(account, online) && app != 0 && live_game == Some(app)
+    }
+
     pub(crate) fn issue_token(
         &self,
         friend: SteamId,
@@ -73,6 +85,8 @@ impl JoinEpoch {
             friend,
             app_id,
             connect,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            issued: odin_stop::order(),
         })
     }
 
@@ -83,15 +97,21 @@ impl JoinEpoch {
         relation: Option<Relationship>,
         persona: Option<&Persona>,
     ) -> bool {
-        online
-            && self.account != 0
-            && self.epoch != 0
-            && token.account == self.account
+        self.active_for(token.account, online)
             && token.epoch == self.epoch
             && token.friend != self.account
             && relation == Some(Relationship::Friend)
             && valid_presence(persona, token.friend, token.app_id, &token.connect)
     }
+}
+
+/// A pending launch and the interval between Stop and process teardown are
+/// not joinable even while the old playing-app value is still visible.
+fn live_game(st: &Online) -> Option<AppId> {
+    st.playing.filter(|app| {
+        st.running.contains_key(app) && !st.pending_play.contains(app)
+            && st.stop_flags.get(app).is_some_and(|f| !f.load(std::sync::atomic::Ordering::Acquire))
+    })
 }
 
 /// Validate a direct `Command::JoinRunningGame` through the active `JoinEpoch`
@@ -101,14 +121,16 @@ pub(super) fn allow_direct_join_running(
     st: &Online,
     token: &PendingJoinToken,
 ) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !st.stop_routes.get(&token.app_id).is_some_and(|gate| gate.accepts_join(token.issued)) {
+        return false;
+    }
     st.join_epoch.validate_token(
         token,
         st.link == Link::Online,
         st.friends.get(&token.friend).copied(),
         st.personas.get(&token.friend),
-    ) && st.playing == Some(token.app_id)
-        && st.running.contains_key(&token.app_id)
-        && !st.pending_play.contains(&token.app_id)
+    ) && st.join_epoch.permits_game(st.me, st.link == Link::Online, token.app_id, live_game(st))
 }
 
 /// Validate an outgoing `Command::InviteToLobby` against the live online
@@ -120,10 +142,12 @@ pub(super) fn allow_lobby_invite(
     lobby: u64,
     friend: SteamId,
 ) -> bool {
-    st.link == Link::Online
-        && lobby != 0
-        && app_id != 0
-        && st.playing == Some(app_id)
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !st.stop_routes.get(&app_id).is_some_and(|gate| gate.accepts_join(odin_stop::order())) {
+        return false;
+    }
+    lobby != 0
+        && st.join_epoch.permits_game(owner, st.link == Link::Online, app_id, live_game(st))
         && crate::chat_delivery::may_invite(
             st.me,
             owner,
@@ -330,6 +354,32 @@ mod tests {
         assert!(!epoch.validate_token(&fresh, true, Some(Relationship::Friend), Some(&p)));
         epoch.on_account_switch(100);
         assert!(!epoch.validate_token(&fresh, true, Some(Relationship::Friend), Some(&p)));
+    }
+
+    #[test]
+    fn g14_friend_join_epoch_invalidates_stale_invite_across_reconnect_and_switch() {
+        let mut epoch = JoinEpoch::new(100);
+        let p = Persona {
+            steam_id: 31, game_app_id: Some(7), state: PersonaState::Online,
+            lobby: Some(55), ..Default::default()
+        };
+        let old = epoch.issue_token(31, 7, "+connect_lobby 55").unwrap();
+        let valid = |e: &JoinEpoch, token: &PendingJoinToken| {
+            e.validate_token(token, true, Some(Relationship::Friend), Some(&p))
+        };
+        assert!(valid(&epoch, &old) && epoch.permits_game(100, true, 7, Some(7)));
+        // An exit or Stop immediately removes live_game even if the transport is up.
+        assert!(!epoch.permits_game(100, true, 7, None));
+        assert!(!epoch.permits_game(100, true, 7, Some(17)));
+        epoch.invalidate();
+        assert!(!valid(&epoch, &old) && !epoch.permits_game(100, true, 7, Some(7)));
+        epoch.on_reconnect(100);
+        assert!(!valid(&epoch, &old));
+        let fresh = epoch.issue_token(31, 7, "+connect_lobby 55").unwrap();
+        assert!(valid(&epoch, &fresh));
+        epoch.on_account_switch(200);
+        assert!(!valid(&epoch, &fresh) && !epoch.permits_game(100, true, 7, Some(7)));
+        assert!(!epoch.permits_game(200, false, 7, Some(7)));
     }
 
     #[test]

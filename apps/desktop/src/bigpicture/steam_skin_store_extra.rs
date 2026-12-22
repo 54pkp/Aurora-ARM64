@@ -624,6 +624,10 @@ impl WishlistPageFocus {
 pub(crate) enum MarketFeeGate { Overview, Restricted, Missing { retry: bool }, ReviewOnly }
 
 impl MarketFeeGate {
+    pub(crate) fn wallet_unavailable_reason() -> &'static str {
+        i18n::t!("Wallet currency unavailable. Selling is disabled.")
+    }
+
     pub(crate) fn for_quote(restricted: bool, can_query: bool, in_flight: bool,
         rules: Option<model::fees::Rules>, item_fee: Option<f64>) -> Self {
         if restricted { return Self::Restricted; }
@@ -638,7 +642,7 @@ impl MarketFeeGate {
     pub(crate) fn reason(self) -> Option<&'static str> {
         match self {
             Self::Overview => Some(i18n::t!("Read-only · No transactions")),
-            Self::Restricted => Some(i18n::t!("Regional restrictions apply: availability, gift eligibility, and key redemption depend on your Steam store region.")),
+            Self::Restricted => Some(i18n::t!("Market region unavailable or restricted. Selling is disabled.")),
             Self::Missing { .. } => Some(i18n::t!("Market fees unavailable. Selling is disabled.")),
             Self::ReviewOnly => None,
         }

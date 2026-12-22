@@ -229,7 +229,10 @@ impl ReviewChange {
             || !self.before.appids.is_subset(visible) || !self.after.is_subset(visible) { return None; }
         // The evidence shown to the user must agree with the requested operation.
         match self.kind {
-            ChangeKind::Delete if !self.after.is_empty() => return None,
+            // A native grant is independently checked by the staging service;
+            // never describe an ordinary shelf as a deletable test fixture.
+            ChangeKind::Delete if !self.after.is_empty()
+                || !norm.strip_prefix("agy-test-").is_some_and(|suffix| !suffix.trim().is_empty()) => return None,
             ChangeKind::Remove if !self.after.is_subset(&self.before.appids) => return None,
             _ => {}
         }
@@ -764,6 +767,41 @@ mod tests {
             assert!(!preview.toggle(&id));
             assert_eq!(preview.commit_plan(718,&[]), Err(PreviewError::NothingSelected));
         }
+    }
+
+    #[test]
+    fn p08_collection_preview_filter_edit_and_repeat_import_are_idempotent_without_vdf_write() {
+        let visible = BTreeSet::from([10, 20, 30]);
+        let name = "agy-test-lab";
+        let input = CandidateInput { name: name.into(), category: Some("GPU".into()), appids: vec![20,10,10] };
+        let make = |live: &[ExistingCollection]| ManualPreview::new(718, Some(718), "Tech Collections",
+            &visible, live, std::slice::from_ref(&input)).unwrap();
+        let mut first = make(&[]);
+        let id = first.candidates()[0].id.clone();
+        first.set_filter(PreviewFilter { category: Some("Other".into()), ..Default::default() });
+        assert!(!first.toggle(&id));
+        first.set_filter(PreviewFilter { category: Some("gpu".into()), ..Default::default() });
+        assert!(first.toggle(&id));
+        let plan = first.commit_plan(718, &[]).unwrap();
+        assert_eq!(plan.target, ImportTarget::AuroraLocalOnly);
+        assert!(!plan.touches_steam_files);
+        let before = ExistingCollection { name: name.into(), appids: plan.collections[0].appids.clone() };
+        let live = std::slice::from_ref(&before);
+        let mut replay = make(live);
+        assert_eq!(replay.candidates()[0].duplicate, DuplicateStatus::Unchanged);
+        assert!(!replay.toggle(&id));
+        assert_eq!(replay.commit_plan(718, &[name]), Err(PreviewError::NothingSelected));
+        let mut edit = ReviewChange { owner:718, id:7, before:before.clone(), kind:ChangeKind::Replace,
+            after:BTreeSet::from([20,30]) };
+        let row = edit.candidate(718,&visible,live).unwrap();
+        assert_eq!((row.duplicate, row.selected), (DuplicateStatus::ModifyMembers, false));
+        assert_eq!(row.id, id);
+        assert_eq!(before.appids, BTreeSet::from([10,20]));
+        edit.kind = ChangeKind::Delete;
+        edit.after.clear();
+        assert_eq!(edit.candidate(718,&visible,live).unwrap().duplicate, DuplicateStatus::DeleteIssued);
+        edit.before.name = "My games".into();
+        assert!(edit.candidate(718,&visible,std::slice::from_ref(&edit.before)).is_none());
     }
 
     #[test]

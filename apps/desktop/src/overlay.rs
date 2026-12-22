@@ -581,7 +581,8 @@ pub struct Overlay {
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
     /// In-flight background screenshot encode/save tasks (off the UI thread).
-    screenshot_saves: Vec<(AppId, u32, Option<Instant>, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
+    screenshot_saves: Vec<screenshot_receipts::CaptureWorker>,
+    capture_gate: screenshot_receipts::CaptureGate,
     post_game_shots: screenshot_receipts::PostGameShots,
     /// Strictly local screenshot capture receipts for the active session.
     screenshot_receipts: screenshot_receipts::ReceiptLog,
@@ -592,6 +593,8 @@ pub struct Overlay {
     /// Whether the Sway `["binding", "tick"]` IPC listener has been spawned.
     #[cfg(target_os = "linux")]
     sway_ipc_started: bool,
+    #[cfg(target_os = "linux")]
+    sway_retired: Arc<AtomicBool>,
     /// Cross-thread queue of Odin overlay/drawer actions received via Sway IPC.
     #[cfg(target_os = "linux")]
     sway_odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
@@ -623,6 +626,7 @@ pub struct Overlay {
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
     last_toast_sig: Vec<(String, String, u64)>,
     last_achievement_visible: bool,
+    hud_quiet: HudQuiet,
 }
 
 impl Drop for Overlay {
@@ -723,12 +727,15 @@ impl Overlay {
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
+            capture_gate: Default::default(),
             post_game_shots: Default::default(),
             screenshot_receipts: Default::default(),
             take_shot_requested: false,
             shot_pressed,
             #[cfg(target_os = "linux")]
             sway_ipc_started: false,
+            #[cfg(target_os = "linux")]
+            sway_retired: Default::default(),
             #[cfg(target_os = "linux")]
             sway_odin_presses: Arc::new(std::sync::Mutex::new(Vec::new())),
             notes_app: None,
@@ -746,6 +753,7 @@ impl Overlay {
             recording_status: None,
             last_toast_sig: Vec::new(),
             last_achievement_visible: false,
+            hud_quiet: Default::default(),
         }
     }
 
@@ -807,9 +815,10 @@ impl Overlay {
             .filter(|&p| p > 0);
         let shot_flag = self.shot_pressed.clone();
         let odin_presses = self.sway_odin_presses.clone();
+        let retired = self.sway_retired.clone();
         let wake = LinuxWake::new(ctx);
         rt.spawn(async move {
-            run_sway_ipc_listener(sock_path, expected_pid, shot_flag, odin_presses, wake).await;
+            run_sway_ipc_listener(sock_path, expected_pid, shot_flag, odin_presses, retired, wake).await;
         });
     }
 
@@ -826,6 +835,14 @@ impl Overlay {
         self.standalone_sample.hide();
         self.confirm_stop = None;
         self.flush_notes();
+        // GameStarted creates a fresh launch identity even if AppId is unchanged.
+        if self.game.is_some_and(|(id, _)| id == app_id) {
+            if let Some(mut old) = self.ingame.take() {
+                release_overlay_focus(&old.ctx, true);
+                old.set_open(false);
+            }
+            self.panels.end_game();
+        }
         let switched = self.panels.begin_game(app_id);
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
         if switched || (self.game.is_some() && !same_app) {
@@ -848,7 +865,8 @@ impl Overlay {
         // A new game (including a same-AppId relaunch) cannot inherit an old receipt.
         self.post_game_shots = Default::default();
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
-        self.achievement_notifications.start(app_id);
+        self.screenshot_saves.clear();
+        self.retire_presentation(app_id);
         self.asked = false;
         self.enabled = app_id != 0 && enabled;
         self.checked = None;
@@ -954,8 +972,8 @@ impl Overlay {
 
     pub(crate) fn finish_game_screenshots(&mut self, app: AppId, account: u32, permitted: bool) -> bool {
         let launch = self.game.filter(|(running, _)| *running == app).map(|(_, since)| since);
-        let pending = launch.is_some() && self.screenshot_saves.iter().any(|(g, a, start, _)| {
-            *g == app && *a == account && *start == launch
+        let pending = launch.is_some() && self.screenshot_saves.iter().any(|job| {
+            job.key.game == app && job.key.owner == account && job.key.launch == launch && Instant::now() < job.deadline
         });
         self.post_game_shots.stopped(app, account, launch, pending, permitted, Instant::now())
     }
@@ -967,7 +985,7 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         self.flush_notes();
-        self.achievement_notifications = Default::default();
+        self.retire_presentation(0);
         self.achievement_window_visible = false;
         self.achievements = Default::default();
         self.game = None;
@@ -1389,6 +1407,48 @@ impl Overlay {
         self.panels.active_pin_opacity(self.enabled)
     }
 
+    fn retire_presentation(&mut self, app_id: AppId) {
+        if let Some(s) = &self.ingame {
+            release_overlay_focus(&s.ctx, true);
+        }
+        session_isolation::retire_presentation(
+            app_id, &mut self.achievement_notifications, &mut self.screenshot_receipts,
+            (&mut self.focused, &mut self.had_focus, &mut self.game_window),
+        );
+        self.capture_gate = Default::default();
+        self.take_shot_requested = false;
+        self.shot_pressed.store(false, Ordering::Release);
+        self.pending.clear();
+        self.achievement_window_visible = false;
+        self.last_toast_sig.clear();
+        self.last_achievement_visible = false;
+    }
+
+    fn claim_capture(&mut self, key: screenshot_receipts::CaptureKey, now: Instant) -> bool {
+        let busy = self.screenshot_saves.iter().any(|job| job.key == key);
+        self.capture_gate.claim(key, busy, now)
+    }
+
+    fn renderer_boundary(&mut self) {
+        let app_id = self.game.map_or(0, |(id, _)| id);
+        self.retire_presentation(app_id);
+        self.screenshot_saves.clear();
+        self.post_game_shots = Default::default();
+        self.panels.clear_for_account();
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.confirm_stop = None;
+        self.open = false;
+        self.suspended = false;
+        self.pressed.store(false, Ordering::Release);
+        self.checked = None;
+        self.foreground_check = None;
+        self.game_hypr_addr = None;
+        self.game_hypr_ws = None;
+        self.hypr_placed = false;
+        #[cfg(target_os = "linux")]
+        self.hypr_state.lock().unwrap_or_else(|e| e.into_inner()).cancel_placement();
+    }
+
     fn retire_game_tools(&mut self) {
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.close_panel(Win::Notes);
@@ -1450,7 +1510,7 @@ impl Overlay {
         self.raise_pages = false;
         self.community = Default::default();
         self.achievements = Default::default();
-        self.achievement_notifications = Default::default();
+        self.retire_presentation(0);
         self.timer = OverlayTimerState::new();
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
@@ -1818,26 +1878,29 @@ fn post_game_error_is_logged_but_not_announced() {
 
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    if app.overlay.sway_retired.swap(false, Ordering::AcqRel) {
+        app.overlay.renderer_boundary();
+    }
     // Always drain completed background screenshot saves even if the game has
     // already disconnected, associating gallery invalidation with the originating game.
     let now = ctx.input(|i| i.time);
     let mut completed_saves = Vec::new();
-    app.overlay.screenshot_saves.retain_mut(|(origin_app, origin_account, launch, rx)| match rx.try_recv() {
-        Ok(res) => {
-            completed_saves.push((*origin_app, *origin_account, *launch, res));
+    let poll_now = Instant::now();
+    app.overlay.screenshot_saves.retain_mut(|job| {
+        if let Some(result) = job.poll(poll_now) {
+            completed_saves.push((job.key, result));
             false
-        }
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            completed_saves.push((*origin_app, *origin_account, *launch, Err(t!("Screenshot save worker stopped.").into())));
-            false
+        } else {
+            ctx.request_repaint_after_for(job.deadline.saturating_duration_since(poll_now), egui::ViewportId::ROOT);
+            true
         }
     });
     let current_account = model::account_id(app.state.steam_id);
-    for (origin_app, origin_account, launch, saved) in completed_saves {
+    for (key, saved) in completed_saves {
+        let screenshot_receipts::CaptureKey { game: origin_app, owner: origin_account, launch } = key;
         let same_account = origin_account != 0 && origin_account == current_account;
-        let current = same_account && launch.is_some()
-            && app.overlay.game == launch.map(|start| (origin_app, start));
+        let current = key.is_current(current_account, app.overlay.game);
         let idle = app.overlay.game.is_none() && app.state.playing.is_none()
             && app.state.launching.is_none()
             && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
@@ -1847,13 +1910,16 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             current_account, idle, receipt_now);
         match saved {
             Ok(path) => {
-                tracing::info!("screenshot saved for app {origin_app}: {}", path.display());
+                if current || launcher_shot { app.overlay.capture_gate.settled(key, receipt_now); }
+                tracing::debug!("screenshot worker completed for app {origin_app}");
                 let late = ended && app.overlay.post_game_shots.late_saved(origin_app, origin_account, launch,
                     current_account, idle, receipt_now);
                 if current && let Some(start) = launch {
                     app.overlay.post_game_shots.record(origin_app, origin_account, start);
                 }
-                if current || ended || launcher_shot {
+                // Post-game management has its own opt-in lease; it must not
+                // repopulate the retired in-game receipt log.
+                if current || launcher_shot {
                     app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
                 }
                 if late && app.prefs.bp_manage_screenshots_after_game && !app.demo
@@ -1875,7 +1941,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
                 let (record, notify) = failed_shot_disposition(current, ended, launcher_shot);
-                if record {
+                if record && !ended {
                     app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
                 }
                 if notify {
@@ -1904,11 +1970,19 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
         let session = renderer_session(app, ctx, conn);
         if session.conn.is_closed() {
-            // A disconnected renderer can still have complete captures in its queue.
-            drain_renderer(app, ctx, session);
+            // An unbound dead connection has no authenticated launch lease.
+            // Only retire_game drains a renderer still owned by its ending launch.
             continue;
         }
-        retire_ingame(app, ctx);
+        if app.overlay.ingame.is_some() {
+            // A replacement is not a final game stop. Discard old input/captures
+            // rather than stamping buffered frames with the new connection.
+            app.overlay.renderer_boundary();
+            if let Some(mut old) = app.overlay.ingame.take() {
+                old.set_open(false);
+                old.run(ctx, false, |_| {});
+            }
+        }
         // Shift+Tab to toggle overlay, F12 to take a screenshot.
         session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
         app.overlay.ingame = Some(session);
@@ -1940,8 +2014,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
         release_overlay_focus(&s.ctx, true);
-        app.overlay.take_shot_requested = false;
         app.overlay.ingame = None;
+        app.overlay.renderer_boundary();
         app.overlay.open = false;
         app.overlay.suspended = false;
         app.overlay.focused = false;
@@ -2043,10 +2117,13 @@ pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
+    if origin_app == 0 { return; } // A renderer is never the launcher screenshot source.
     let account_id = model::account_id(app.state.steam_id);
-    if let Some(ok) = res.screenshot_saved.filter(|_| app.overlay.game.is_some_and(|(id, _)| id == origin_app)) {
+    let Some(key) = screenshot_receipts::CaptureKey::for_game(origin_app, account_id, app.overlay.game) else { return; };
+    if let Some(ok) = res.screenshot_saved {
         let now = ctx.input(|i| i.time);
         if ok {
+            if !app.overlay.claim_capture(key, Instant::now()) { return; }
             app.overlay.screenshots_dirty = true;
             if let Some((_, since)) = app.overlay.game {
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
@@ -2064,13 +2141,14 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
                 tracing::debug!(
                     "in-process screenshot capture unavailable for app {origin_app}; falling back to Wayland grim"
                 );
-            } else {
+            } else if app.overlay.claim_capture(key, Instant::now()) {
                 app.overlay.screenshot_receipts.record_failed(origin_app, account_id, t!("Capture unavailable."));
                 app.toast(now, t!("Couldn't save screenshot"), "");
             }
         }
     }
     if let Some((w, h, rgb)) = res.screenshot_rgb {
+        if !app.overlay.claim_capture(key, Instant::now()) { return; }
         let app_id = origin_app;
         let logged_in = app.state.phase == client::state::Phase::LoggedIn;
         let demo = app.demo;
@@ -2079,9 +2157,12 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         let wake = LinuxWake::new(ctx);
         #[cfg(not(target_os = "linux"))]
         let ctx_clone = ctx.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.overlay.screenshot_saves.push((app_id, account_id, app.overlay.game.filter(|(id, _)| *id == app_id).map(|(_, start)| start), rx));
+        let (job, tx) = screenshot_receipts::CaptureWorker::new(key, Instant::now());
+        let deadline = job.deadline;
+        app.overlay.screenshot_saves.push(job);
+        ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
         app._rt.spawn_blocking(move || {
+            if tx.is_closed() || Instant::now() >= deadline { return; }
             let res = screenshot_receipts::save_local_screenshot(
                 &steam_root,
                 account_id,
@@ -2112,13 +2193,22 @@ fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app
     let demo = app.demo;
     let steam_root = app.local.steam_root.clone();
     let wake = LinuxWake::new(ctx);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.overlay.screenshot_saves.push((app_id, account_id, app.overlay.game.filter(|(id, _)| *id == app_id).map(|(_, start)| start), rx));
+    let Some(key) = screenshot_receipts::CaptureKey::for_game(app_id, account_id, app.overlay.game) else { return false; };
+    // Already handled means no second worker, failure toast, or gallery refresh.
+    if !app.overlay.claim_capture(key, Instant::now()) { return true; }
+    let (job, tx) = screenshot_receipts::CaptureWorker::new(key, Instant::now());
+    let deadline = job.deadline;
+    app.overlay.screenshot_saves.push(job);
+    ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
     app._rt.spawn_blocking(move || {
+        if tx.is_closed() || Instant::now() >= deadline { return; }
         let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
             .map_err(|e| e.detail())
             .and_then(|_| screenshot_receipts::capture_wayland_screenshot_png())
             .and_then(|png| {
+                if tx.is_closed() || Instant::now() >= deadline {
+                    return Err(t!("Screenshot save worker stopped.").into());
+                }
                 screenshot_receipts::save_local_screenshot_png(
                     &steam_root,
                     account_id,
@@ -2256,6 +2346,7 @@ async fn run_sway_ipc_listener(
     expected_pid: Option<i32>,
     shot_flag: Arc<AtomicBool>,
     odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
+    retired: Arc<AtomicBool>,
     wake: LinuxWake,
 ) {
     use std::time::Duration;
@@ -2330,6 +2421,12 @@ async fn run_sway_ipc_listener(
                 handle_sway_ipc_event(kind, &payload, &shot_flag, &odin_presses, || wake.request());
             }
         }
+        if subscribed {
+            shot_flag.store(false, Ordering::Release);
+            odin_presses.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            retired.store(true, Ordering::Release);
+            wake.request();
+        }
         tracing::debug!("sway ipc listener: disconnected from {sock_path}, reconnecting");
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -2365,6 +2462,36 @@ fn suppress_passive_in_drm() -> bool {
     { false }
 }
 
+/// DND is a presentation decision: never delete unrelated desktop feedback,
+/// but never replay an in-game card that was suppressed during its lifetime.
+#[derive(Default)]
+struct HudQuiet {
+    muted: bool,
+    hidden_through: Option<f64>,
+}
+
+impl HudQuiet {
+    fn observe(&mut self, muted: bool, now: f64) {
+        if (muted || self.muted) && now.is_finite() {
+            self.hidden_through = Some(now + f64::from(HUD_TOAST_MS) / 1000.0);
+        }
+        self.muted = muted;
+    }
+
+    fn allowed<'a>(&self, queue: &'a [crate::app::Toast]) -> &'a [crate::app::Toast] {
+        if self.muted { return &[]; }
+        // SteamApp appends in main clock order; every toast has the same TTL.
+        let first = self.hidden_through.map_or(0, |until| queue.partition_point(|t| t.until <= until));
+        &queue[first..]
+    }
+}
+
+fn sync_hud_quiet(app: &mut SteamApp, now: f64) {
+    let quiet = app.prefs.do_not_disturb ||
+        crate::bigpicture::system::notif_rules::live_policy().effective_dnd(app.overlay.game.is_some());
+    app.overlay.hud_quiet.observe(quiet, now);
+}
+
 fn hud_candidates(toasts: &[crate::app::Toast], feedback_only: bool) -> impl Iterator<Item = &crate::app::Toast> {
     toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback()).take(3)
 }
@@ -2391,6 +2518,7 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let main_now = ctx.input(|i| i.time);
     app.toasts.retain(|t| t.until > main_now);
     let popups = app.refresh_popups();
+    sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     load_once(app);
     let Some(mut s) = app.overlay.ingame.take() else { return };
@@ -2404,7 +2532,7 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let active = app.overlay.open && enabled && session_ok;
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
     let feedback_only = suppress_passive_in_drm();
-    let toast_sig = overlay_toast_signature(&app.toasts, app.prefs.hide_chat_previews, feedback_only);
+    let toast_sig = overlay_toast_signature(app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, feedback_only);
     let has_toasts = !toast_sig.is_empty();
     if toast_sig != app.overlay.last_toast_sig {
         app.overlay.last_toast_sig = toast_sig;
@@ -2548,6 +2676,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     let main_now = ctx.input(|i| i.time);
     app.toasts.retain(|t| t.until > main_now);
     let popups = app.refresh_popups();
+    sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = app.overlay.enabled && app.prefs.overlay_enabled && popups.achievements;
     if notifications_enabled && app.overlay.game.is_some_and(|(id, _)| matches!(app.state.launch_modes.get(&id), Some(client::LaunchMode::HeadlessHost { .. }))) {
@@ -2568,7 +2697,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
             return;
         }
         if app.overlay.game.is_some() {
-            let toast_fallback_visible = !app.toasts.is_empty() && app.overlay.game_front;
+            let toast_fallback_visible = !app.overlay.hud_quiet.allowed(&app.toasts).is_empty() && app.overlay.game_front;
             let want_fallback_ui =
                 app.overlay.open || (app.overlay.any_pinned() && app.overlay.game_front) || toast_fallback_visible;
             if want_fallback_ui != app.overlay.fallback_vp_active
@@ -2619,7 +2748,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     let ingame = app.overlay.ingame.is_some();
     let main_now = ctx.input(|i| i.time);
     app.toasts.retain(|t| t.until > main_now);
-    let toast_fallback_visible = !app.toasts.is_empty() && app.overlay.game_front && !is_odin_session();
+    let toast_fallback_visible = !app.overlay.hud_quiet.allowed(&app.toasts).is_empty() && app.overlay.game_front && !is_odin_session();
     // Pinned windows and passive toasts only float over the game, not over other apps.
     if !ingame
         && !active
@@ -3152,9 +3281,10 @@ fn content(
     let in_game_renderer = capture.is_some();
     fps_hud(app, &ctx, chrome_t, capture);
     let popups = app.refresh_popups();
+    sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
-    if (notifications_enabled && app.overlay.achievement_notifications.visible()) || !app.toasts.is_empty() {
+    if (notifications_enabled && app.overlay.achievement_notifications.visible()) || !app.overlay.hud_quiet.allowed(&app.toasts).is_empty() {
         let corner = popups.corner;
         let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
             &mut app.bigpicture, &app.prefs,
@@ -3166,7 +3296,7 @@ fn content(
             None
         };
         render_toasts_hud(
-            &app.toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
+            app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
             main_now, in_game_renderer, placement.after(occupied), reduced_motion,
             app.overlay.game.is_some() && suppress_passive_in_drm(),
         );
@@ -3233,7 +3363,7 @@ fn content(
     app.route_overlay_actions(routed, actions);
     // The clock and session time (faster cadence while toasts are visible so
     // fade/expiry clears promptly).
-    if !app.toasts.is_empty() {
+    if !app.overlay.hud_quiet.allowed(&app.toasts).is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -5057,10 +5187,12 @@ const HUD_TOAST_MS: u32 = 5_000;
 
 fn hud_elapsed_ms(until: f64, main_now: f64) -> Option<u32> {
     let start = until - f64::from(HUD_TOAST_MS) / 1000.0;
-    if !until.is_finite() || !main_now.is_finite() || main_now < start || main_now >= until {
+    // Subtracting five seconds can put a freshly enqueued card an ULP in the future.
+    let roundoff = 4.0 * f64::EPSILON * until.abs().max(1.0);
+    if !until.is_finite() || !main_now.is_finite() || main_now + roundoff < start || main_now >= until {
         return None;
     }
-    Some((((main_now - start) * 1000.0) as u32).min(HUD_TOAST_MS - 1))
+    Some((((main_now - start).max(0.0) * 1000.0) as u32).min(HUD_TOAST_MS - 1))
 }
 
 /// Both skins and both kinds of toast share one anchor and one usable rectangle.
@@ -5973,6 +6105,39 @@ mod overlay_page_tests {
             assert_eq!(next.center().x < screen.center().x, anchor.x() == Align::Min);
             assert_eq!(achievement.center().y < next.center().y, anchor.y() == Align::Min);
         }
+    }
+
+    #[test]
+    fn g12_achievement_and_system_toasts_share_corner_anchor_and_dnd_suppression() {
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        let screen = Rect::from_min_size(pos2(19.0, 31.0), vec2(800.0, 480.0));
+        let stale = crate::app::Toast::feedback_for_test("system", "", 5.1);
+        let new = crate::app::Toast::feedback_for_test("new", "", 6.0);
+        let queue = [stale, new];
+        for (corner, anchor) in [(ToastCorner::TopLeft, Align2::LEFT_TOP), (ToastCorner::TopRight, Align2::RIGHT_TOP),
+                                 (ToastCorner::BottomLeft, Align2::LEFT_BOTTOM), (ToastCorner::BottomRight, Align2::RIGHT_BOTTOM)] {
+            let shared = ToastPlacement::from_policy(screen, corner, true);
+            let resting = crate::bigpicture::steam_skin_overlay::compute_toast_rect_in_corner(shared.bounds, shared.anchor, 0.0);
+            let system = shared.after(Some(resting));
+            let next = crate::bigpicture::steam_skin_overlay::compute_toast_rect_in_corner(system.bounds, system.anchor, 0.0);
+            assert_eq!((shared.anchor, system.anchor), (anchor, anchor));
+            assert!(screen.contains_rect(resting) && screen.contains_rect(next) && !resting.intersect(next).is_positive());
+        }
+        let ctx = egui::Context::default();
+        let mut ach = achievement_notifications::Notifications::default();
+        ach.start(7);
+        ach.enqueue_stored(7, &[model::Achievement::default()]);
+        ach.update(true, &ctx);
+        assert!(ach.visible());
+        let mut hud = HudQuiet::default();
+        hud.observe(true, 0.2);
+        ach.set_quiet(true);
+        assert!(!ach.visible() && hud.allowed(&queue).is_empty());
+        hud.observe(false, 0.3);
+        ach.set_quiet(false);
+        assert!(!ach.visible() && hud.allowed(&queue).len() == 1);
+        assert_eq!(hud_elapsed_ms(5.1, 0.1), Some(0));
+        assert_eq!(hud_elapsed_ms(6.0, 6.0), None);
     }
 
     #[test]

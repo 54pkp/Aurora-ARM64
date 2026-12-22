@@ -101,7 +101,11 @@ fn apply_family_change(
             candidate.set_policy(policy);
             return match save(&candidate) {
                 Ok(()) => { ctrl.set_policy(policy); None }
-                Err(_) => Some(Action::Toast(t!("Could not save this change. Protection remains on.").into())),
+                Err(_) => {
+                    // A failed relaxation must not leave a live verification grant.
+                    ctrl.lock();
+                    Some(Action::Toast(t!("Could not save this change. Protection remains on.").into()))
+                }
             };
         }
         ctrl.set_policy(policy);
@@ -240,6 +244,22 @@ mod persistence_tests {
 
     fn assert_session_only(notice: Option<Action>) {
         assert!(matches!(notice, Some(Action::Toast(text)) if text == t!("This Family View change is active for this session only. It could not be saved.")));
+    }
+
+    #[test]
+    fn c03_security_policy_save_failure_preserves_active_lock_and_surfaces_receipt() {
+        let mut ctrl = family_pin::PinLockController::unconfigured();
+        ctrl.set_pin(&family_pin::PinCode::from_digits("1357").unwrap());
+        let mut policy = ctrl.policy();
+        policy.restrict_store_and_settings = true;
+        ctrl.set_policy(policy);
+        let notice = apply_family_change(&mut ctrl, FamilyChange::Restrict, failed_save);
+        assert!(matches!(notice, Some(Action::Toast(text)) if text == t!("Could not save this change. Protection remains on.")));
+        assert_eq!(ctrl.policy(), policy);
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+        assert!(!ctrl.can_access_surface(family_pin::RestrictedSurface::Settings));
+        assert_session_only(apply_family_change(&mut ctrl, FamilyChange::Lock, failed_save));
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
     }
 
     #[test]

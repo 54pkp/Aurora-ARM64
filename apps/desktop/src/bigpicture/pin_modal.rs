@@ -195,7 +195,7 @@ pub(crate) fn retire_session(bp: &mut super::BigPicture) {
         bp.focus.by_pointer = false;
     }
     if let Some(ctrl) = &mut bp.pin_controller {
-        ctrl.lock(); // preserves failed attempts and a running cooldown
+        ctrl.bind_session_owner(None); // revoke grants, preserve device cooldown
     }
 }
 
@@ -460,13 +460,14 @@ impl PinLockModal {
     }
 
     fn accepts_session(&mut self, owner: Option<model::SteamId>, ctrl: &mut PinLockController) -> bool {
-        if let Some(owner) = owner && self.bound_owner.is_none_or(|bound| bound == owner) {
+        if let Some(owner) = owner.filter(|id| *id != 0) && self.bound_owner.is_none_or(|bound| bound == owner) {
+            ctrl.bind_session_owner(Some(owner));
             self.bound_owner = Some(owner);
             return true;
         }
         self.handle_back();
         self.opener = None;
-        ctrl.lock();
+        ctrl.bind_session_owner(None);
         false
     }
 
@@ -1543,6 +1544,28 @@ mod tests {
         assert!(!modal.accepts_session(None, &mut ctrl));
         assert_eq!(ctrl.state(), before);
         assert!(!modal.push_digit(1, &ctrl, 13));
+    }
+
+    #[test]
+    fn fresh_modal_never_inherits_another_accounts_unlock_or_resets_device_backoff() {
+        let mut ctrl = configured_controller("1234");
+        let mut first = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        assert!(first.accepts_session(Some(7), &mut ctrl));
+        for d in [1, 2, 3, 4] { assert!(first.push_digit(d, &ctrl, 1)); }
+        assert_eq!(first.submit(&mut ctrl, 1), PinModalOutcome::Unlocked);
+        let mut second = PinLockModal::open(PinModalPurpose::Unlock, 2);
+        assert!(second.accepts_session(Some(8), &mut ctrl));
+        assert_eq!(ctrl.state(), PinLockState::Locked);
+        for now in [2, 3, 4] {
+            for _ in 0..4 { assert!(second.push_digit(9, &ctrl, now)); }
+            assert_eq!(second.submit(&mut ctrl, now), PinModalOutcome::Pending);
+        }
+        let blocked = ctrl.remaining_cooldown_secs(4);
+        assert!(blocked > 0);
+        assert!(!second.accepts_session(Some(0), &mut ctrl));
+        let mut returning = PinLockModal::open(PinModalPurpose::Unlock, 4);
+        assert!(returning.accepts_session(Some(7), &mut ctrl));
+        assert_eq!(ctrl.remaining_cooldown_secs(4), blocked);
     }
 
     #[test]

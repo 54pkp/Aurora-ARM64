@@ -5532,3 +5532,5 @@
 "FFmpeg could not export the clip" = "FFmpeg 无法导出该剪辑"
 "Trim end exceeds source duration" = "裁剪结束时间超过源文件时长"
 "Trim produced an empty clip" = "裁剪生成的剪辑为空"
+"Market region unavailable or restricted. Selling is disabled." = "市场地区不可用或受限，已禁用出售。"
+"Wallet currency unavailable. Selling is disabled." = "钱包货币不可用，已禁用出售。"

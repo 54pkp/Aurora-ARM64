@@ -155,13 +155,10 @@ pub fn normalize_mac(mac: &str) -> Result<String, BluezError> {
     Ok(mac.to_ascii_uppercase())
 }
 
-/// Validates a BlueZ HCI adapter name (`hci0`, `hci1`, ...).
+/// Checks that a BlueZ operation targets this handheld's onboard controller (`hci0`).
 /// Rejects Wi-Fi names (`phy0`), path traversal (`../`), or injection strings.
 pub fn is_valid_hci_adapter(adapter: &str) -> bool {
-    let Some(suffix) = adapter.strip_prefix("hci") else {
-        return false;
-    };
-    !suffix.is_empty() && suffix.len() <= 4 && suffix.bytes().all(|b| b.is_ascii_digit())
+    adapter == DEFAULT_ADAPTER
 }
 
 // ---------------------------------------------------------------------------
@@ -524,18 +521,13 @@ pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
     entries
 }
 
-/// Finds the primary Bluetooth `hci*` rfkill entry (preferring `hci0`, otherwise
-/// the first `RfkillKind::Bluetooth` entry with a valid `hci*` adapter name).
-/// Never returns a Wi-Fi (`phy0`) or non-`hci*` entry.
+/// Only the positively identified onboard rfkill0/hci0 can authorize a write.
+/// Missing, duplicate, contradictory or other-controller rows are not substitutes.
 pub fn find_bluetooth_rfkill(entries: &[RfkillEntry]) -> Option<&RfkillEntry> {
-    entries
-        .iter()
-        .find(|e| e.kind == RfkillKind::Bluetooth && e.name == DEFAULT_ADAPTER)
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|e| e.kind == RfkillKind::Bluetooth && is_valid_hci_adapter(&e.name))
-        })
+    let mut rows = entries.iter().filter(|e| e.index == 0 || e.name == DEFAULT_ADAPTER);
+    let e = rows.next()?;
+    (rows.next().is_none() && e.index == 0 && e.name == DEFAULT_ADAPTER
+        && e.kind == RfkillKind::Bluetooth && e.raw_type.eq_ignore_ascii_case("bluetooth")).then_some(e)
 }
 
 /// Merges Bluetooth-only rfkill state into [`BluetoothAdapterState`], strictly
@@ -557,7 +549,7 @@ pub fn apply_bluetooth_rfkill(state: &mut BluetoothAdapterState, entries: &[Rfki
 
 /// Verifies that an [`ArgvCommand`] obeys the SSH-safe Bluetooth radio guard:
 /// - Only allowlisted non-shell binaries (`bluetoothctl`, `rfkill`).
-/// - `rfkill` commands may ONLY target `"bluetooth"` or a numeric index explicitly
+/// - `rfkill` commands may ONLY target the numeric onboard index 0 explicitly
 ///   classified as [`RfkillKind::Bluetooth`] in `rfkill_entries` — NEVER `"all"`,
 ///   `"wifi"`, `"wlan"`, `phy0`, or an unknown index.
 /// - `bluetoothctl` commands must not contain control characters and any device-targeted
@@ -590,26 +582,9 @@ pub fn validate_safe_radio_command(
                 )));
             }
             let target = cmd.args[1].as_str();
-            if target.eq_ignore_ascii_case("bluetooth") {
+            if target == "0" && let Some(entry) = find_bluetooth_rfkill(rfkill_entries) {
+                if action == "unblock" && entry.hard_blocked { return Err(BluezError::HardBlocked); }
                 return Ok(());
-            }
-            if let Ok(index) = target.parse::<u32>() {
-                let mut matches = rfkill_entries.iter().filter(|e| e.index == index);
-                if let Some(entry) = matches.next() {
-                    if matches.next().is_none() && entry.kind == RfkillKind::Bluetooth
-                        && entry.raw_type.eq_ignore_ascii_case("bluetooth") && is_valid_hci_adapter(&entry.name)
-                    {
-                        if action == "unblock" && entry.hard_blocked { return Err(BluezError::HardBlocked); }
-                        return Ok(());
-                    }
-                    return Err(BluezError::UnsafeRfkillTarget(format!(
-                        "{index} ({}: {})",
-                        entry.name, entry.raw_type
-                    )));
-                }
-                return Err(BluezError::UnsafeRfkillTarget(format!(
-                    "unverified rfkill index {index}"
-                )));
             }
             Err(BluezError::UnsafeRfkillTarget(target.to_owned()))
         }
@@ -806,6 +781,7 @@ enum PairPhase { Ready, Decision, Keyboard, Finished }
 
 struct PairState {
     active: bool,
+    saw_connection: bool,
     visible_at: Instant,
     phase: PairPhase,
     entry: Option<PairEntry>,
@@ -832,7 +808,7 @@ const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
         Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
+            active: true, saw_connection: false, visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
         }) })
     }
 
@@ -960,6 +936,18 @@ impl BtPairSession {
         true
     }
 
+    // Pair starts from an ordinarily disconnected device. A witnessed falling
+    // edge (or loss of this specific BlueZ object) invalidates its UI and waiter.
+    #[cfg(any(test, target_os = "linux"))]
+    fn observe_connection(&self, connected: Option<bool>) {
+        let mut s = self.locked();
+        match connected {
+            Some(true) => s.saw_connection = true,
+            Some(false) if !s.saw_connection => {}
+            _ => s.cancel(),
+        }
+    }
+
     pub(crate) fn cancel(&self) { self.locked().cancel(); }
 }
 
@@ -1022,22 +1010,15 @@ impl BluetoothScanSession {
 
     /// Remaining scan seconds at `now` (`0` when stopped or expired).
     pub fn remaining_secs_at(&self, now: Instant) -> u64 {
-        if self.stop_flag.load(AtomicOrdering::Acquire) {
-            return 0;
-        }
-        let elapsed = now.saturating_duration_since(self.started_at);
-        if elapsed >= self.duration {
-            0
-        } else {
-            let rem = self.duration.saturating_sub(elapsed);
-            rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0))
-        }
+        if self.is_expired_at(now) { return 0; }
+        let rem = self.duration.saturating_sub(now.saturating_duration_since(self.started_at));
+        rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0))
     }
 
     /// Returns `true` if the scan window has elapsed or was explicitly stopped.
     pub fn is_expired_at(&self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.started_at) >= self.duration { self.stop(); }
         self.stop_flag.load(AtomicOrdering::Acquire)
-            || now.saturating_duration_since(self.started_at) >= self.duration
     }
 
     /// Returns `true` while the scan is still within its bounded window and not stopped.
@@ -1062,34 +1043,15 @@ impl Drop for BluetoothScanSession {
 /// If `bt_entry` is provided, it MUST have `kind == RfkillKind::Bluetooth` (Wi-Fi /
 /// `phy0` entries are unconditionally rejected), and unblocking a hard-blocked
 /// adapter returns [`BluezError::HardBlocked`].
-/// If `bt_entry` is `None`, emits `rfkill <action> bluetooth` (never `wifi` or `all`).
+/// Missing or non-onboard entries fail closed; never emit a class-wide command.
 pub fn build_rfkill_bluetooth_cmd(
     block: bool,
     bt_entry: Option<&RfkillEntry>,
 ) -> Result<ArgvCommand, BluezError> {
     let action = if block { "block" } else { "unblock" };
-    let target = match bt_entry {
-        Some(entry) => {
-            if entry.kind != RfkillKind::Bluetooth || !is_valid_hci_adapter(&entry.name) {
-                return Err(BluezError::UnsafeRfkillTarget(format!(
-                    "{} ({}: {})",
-                    entry.index, entry.name, entry.raw_type
-                )));
-            }
-            if !block && entry.hard_blocked {
-                return Err(BluezError::HardBlocked);
-            }
-            entry.index.to_string()
-        }
-        None => "bluetooth".to_owned(),
-    };
-
-    let cmd = ArgvCommand::new("rfkill", [action, target.as_str()]);
-    let check_slice: &[RfkillEntry] = match bt_entry {
-        Some(e) => std::slice::from_ref(e),
-        None => &[],
-    };
-    validate_safe_radio_command(&cmd, check_slice)?;
+    let entry = bt_entry.ok_or_else(|| BluezError::UnsafeRfkillTarget("rfkill0/hci0 not observed".into()))?;
+    let cmd = ArgvCommand::new("rfkill", [action, "0"]);
+    validate_safe_radio_command(&cmd, std::slice::from_ref(entry))?;
     Ok(cmd)
 }
 
@@ -1101,16 +1063,14 @@ pub fn build_set_adapter_power_cmds(
     rfkill_entries: &[RfkillEntry],
 ) -> Result<Vec<ArgvCommand>, BluezError> {
     let mut cmds = Vec::new();
-    let bt_entry = find_bluetooth_rfkill(rfkill_entries);
-
+    let entry = find_bluetooth_rfkill(rfkill_entries)
+        .ok_or_else(|| BluezError::UnsafeRfkillTarget("rfkill0/hci0 not observed".into()))?;
     if enable {
-        if let Some(entry) = bt_entry {
-            if entry.hard_blocked {
-                return Err(BluezError::HardBlocked);
-            }
-            if entry.soft_blocked {
-                cmds.push(build_rfkill_bluetooth_cmd(false, Some(entry))?);
-            }
+        if entry.hard_blocked {
+            return Err(BluezError::HardBlocked);
+        }
+        if entry.soft_blocked {
+            cmds.push(build_rfkill_bluetooth_cmd(false, Some(entry))?);
         }
         cmds.push(ArgvCommand::new("bluetoothctl", ["power", "on"]));
     } else {
@@ -1343,7 +1303,20 @@ pub(crate) mod native {
             Ok(())
         };
         let canceled = async {
-            while session.active() { tokio::time::sleep(Duration::from_millis(100)).await; }
+            while session.active() {
+                // Bound to the unique daemon owner and selected hci0 Device1;
+                // never infer disconnection from another device or touch Wi-Fi.
+                let read = async {
+                    let r = bus.call_method(Some(owner.as_str()), device.as_str(), Some(PROPS),
+                        "Get", &(DEVICE, "Connected")).await.ok()?;
+                    let v: OwnedValue = r.body().deserialize().ok()?;
+                    bool::try_from(&v).ok()
+                };
+                let connected = tokio::time::timeout(Duration::from_secs(1), read).await.ok().flatten();
+                session.observe_connection(connected);
+                if !session.active() { break; }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
         };
         let result = tokio::select! {
             r = pair => r,
@@ -1396,6 +1369,13 @@ pub(crate) mod native {
     }
 
     pub(crate) async fn scan(name: &str, stop: Arc<AtomicBool>) -> Result<(), String> {
+        // A failed/cancelled worker must not leave the panel counting down a
+        // discovery which no longer exists. This owns only this session's flag.
+        struct ScanEnded(Arc<AtomicBool>);
+        impl Drop for ScanEnded {
+            fn drop(&mut self) { self.0.store(true, AtomicOrdering::Release); }
+        }
+        let _ended = ScanEnded(Arc::clone(&stop));
         let adapter = hci_path(name)?;
         // Keep one unique bus sender for both discovery calls; closing the connection
         // also releases only this application's discovery session.
@@ -1415,11 +1395,12 @@ pub(crate) mod native {
         use super::*;
         #[test]
         fn only_hci_scoped_device_paths() {
-            assert_eq!(hci_path("hci1").unwrap(), "/org/bluez/hci1");
+            assert_eq!(hci_path("hci0").unwrap(), "/org/bluez/hci0");
+            assert!(hci_path("hci1").is_err());
             assert!(hci_path("phy0").is_err());
             assert!(hci_path("hci0/other").is_err());
-            assert_eq!(device_path("/org/bluez/hci1","aa:bb:cc:dd:ee:ff").unwrap(),
-                "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF");
+            assert_eq!(device_path("/org/bluez/hci0","aa:bb:cc:dd:ee:ff").unwrap(),
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
             assert!(device_path("/org/bluez/hci0","bad").is_err());
         }
     }
@@ -1458,8 +1439,9 @@ mod tests {
         assert_eq!(rows[0].kind, RfkillKind::Wifi);
         let mut adapter = BluetoothAdapterState { powered: true, ..Default::default() };
         apply_bluetooth_rfkill(&mut adapter, &rows);
-        assert!(adapter.hard_blocked && !adapter.soft_blocked && !adapter.powered);
-        assert!(matches!(build_set_adapter_power_cmds(true, &rows), Err(BluezError::HardBlocked)));
+        // hci2 is not a replacement for the interrupted onboard sample.
+        assert!(!adapter.hard_blocked && !adapter.soft_blocked && adapter.powered);
+        assert!(matches!(build_set_adapter_power_cmds(true, &rows), Err(BluezError::UnsafeRfkillTarget(_))));
     }
 
     #[test]
@@ -1504,7 +1486,7 @@ mod tests {
         assert!(!is_valid_mac("AA:BB:CC:DD:EE:FF; rm -rf /"));
 
         assert!(is_valid_hci_adapter("hci0"));
-        assert!(is_valid_hci_adapter("hci12"));
+        assert!(!is_valid_hci_adapter("hci12"));
         assert!(!is_valid_hci_adapter("phy0"));
         assert!(!is_valid_hci_adapter("hci"));
         assert!(!is_valid_hci_adapter("../hci0"));
@@ -1628,6 +1610,50 @@ mod tests {
     }
 
     #[test]
+    fn s02_bluez_timeout_and_disconnect_clear_pending_pair_without_touching_wifi_rfkill() {
+        for stop in 0..4 {
+            let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
+            let mut waiter = session.request(BtPairPromptKind::RequestPasskey).unwrap();
+            let prompt = session.visible_prompt().unwrap();
+            let mut draft = session.take_entry(prompt.id).unwrap();
+            draft.text.push_str("000001");
+            session.observe_connection(Some(false)); // not yet connected is normal
+            assert!(session.active());
+            match stop {
+                0 => session.cancel(),
+                1 => {
+                    let mut s = session.locked();
+                    let deadline = prompt.requested_at + PAIR_PROMPT_TIMEOUT;
+                    s.visible_at = deadline;
+                    BtPairSession::expire(&mut s, deadline);
+                }
+                2 => { session.observe_connection(Some(true)); session.observe_connection(Some(false)); }
+                _ => session.observe_connection(None), // selected object vanished
+            }
+            assert_eq!(waiter.try_recv(), Ok(BtPairDecision::Cancel));
+            assert!(!session.return_entry(prompt.id, draft));
+            assert!(session.visible_prompt().is_none() && !session.active());
+            assert!(!session.answer(prompt.id, BtPairDecision::SubmitPasskey(1)));
+        }
+        let scan = BluetoothScanSession::new_default();
+        let deadline = scan.started_at + Duration::from_secs(SCAN_TIMEOUT_SECS);
+        assert_eq!(scan.remaining_secs_at(deadline), 0);
+        assert!(scan.stop_flag().load(AtomicOrdering::Acquire));
+        assert_eq!(scan.remaining_secs_at(scan.started_at), 0, "expired handle cannot revive");
+        let rows = sample_rfkill();
+        for action in ["block", "unblock"] {
+            for target in ["1", "phy0", "all", "wifi", "bluetooth", "00"] {
+                assert!(validate_safe_radio_command(&ArgvCommand::new("rfkill", [action, target]), &rows).is_err());
+            }
+            assert!(validate_safe_radio_command(&ArgvCommand::new("rfkill", [action, "0"]), &rows).is_ok());
+        }
+        assert!(build_rfkill_bluetooth_cmd(true, None).is_err());
+        let mut other = rows[0].clone(); other.name = "hci1".into();
+        assert!(build_rfkill_bluetooth_cmd(false, Some(&other)).is_err());
+        assert!(build_set_adapter_power_cmds(true, &[rows[0].clone(), rows[0].clone()]).is_err());
+    }
+
+    #[test]
     fn bounded_scan_session_clamps_to_15s_and_stops_on_drop() {
         let session = BluetoothScanSession::new(Duration::from_secs(99));
         let now = session.started_at;
@@ -1635,6 +1661,9 @@ mod tests {
         assert!(!session.is_expired_at(now + Duration::from_secs(14)));
         assert!(session.is_expired_at(now + Duration::from_secs(15)));
 
+        let flag = session.stop_flag();
+        assert!(flag.load(AtomicOrdering::Acquire), "the deadline also signals the worker");
+        let session = BluetoothScanSession::new_default();
         let flag = session.stop_flag();
         assert!(!flag.load(AtomicOrdering::Acquire));
         drop(session);

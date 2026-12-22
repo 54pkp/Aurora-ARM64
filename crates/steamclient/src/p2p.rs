@@ -24,9 +24,9 @@ use crate::ifaces::{This, put, slice};
 use crate::protocol::Request;
 use crate::state::{Bytes, lock};
 use crate::vt::Fp;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub fn imp(name: &str) -> Option<Fp> {
@@ -117,6 +117,52 @@ impl Peer {
         let now = Instant::now();
         Peer { receive_token: rand::random::<u64>() | 1, token: 0, candidates: Vec::new(), addr: None, since: now, last_ping: now - Duration::from_secs(1), last_heard: None, waiting: VecDeque::new(), channels: HashMap::new(), failed: false, announced: false, answered: false, rtt: None, official: false }
     }
+
+    fn expire(&mut self) {
+        self.failed = true;
+        self.addr = None;
+        self.token = 0;
+        self.waiting.clear();
+        self.channels.clear(); // includes early, assembling and unacked
+        self.last_heard = None;
+        self.official = false;
+    }
+
+    fn reopen(&mut self) {
+        // Reuse no transport state, including the old receive capability.
+        let old = self.receive_token;
+        loop {
+            *self = Self::new();
+            if self.receive_token != old { break; }
+        }
+    }
+
+    fn accepts(&self, token: u64) -> bool {
+        !self.failed && self.token != 0 && token == self.receive_token
+    }
+
+    fn timed_out(&self, now: Instant) -> bool {
+        if self.failed || self.official { return false; }
+        if self.addr.is_some() {
+            self.last_heard.is_some_and(|t| now.saturating_duration_since(t) > LINK_TIMEOUT)
+        } else {
+            let waited = now.saturating_duration_since(self.since);
+            waited > CONNECT_TIMEOUT || (!self.answered && waited > NO_ANSWER_TIMEOUT)
+        }
+    }
+}
+
+struct RelayPolicy {
+    enabled: bool,
+    // Track advertised relay addresses so disabling relays also gates
+    // previously negotiated candidates, not just future advertisements.
+    advertised: HashMap<u64, HashSet<SocketAddr>>,
+}
+
+impl RelayPolicy {
+    fn permits(&self, peer: u64, addr: SocketAddr) -> bool {
+        self.enabled || !self.advertised.get(&peer).is_some_and(|set| set.contains(&addr))
+    }
 }
 
 /// Things the endpoint needs from outside (Steam signalling, callbacks), so
@@ -147,6 +193,7 @@ pub struct Endpoint {
     jingle: Mutex<crate::jingle::Jingle>,
     jsock: Mutex<HashMap<u64, Arc<UdpSocket>>>,
     stun: bool,
+    relay: Mutex<RelayPolicy>,
     stun_server: Mutex<Option<SocketAddr>>,
 }
 
@@ -172,6 +219,7 @@ impl Endpoint {
             jingle: Mutex::new(crate::jingle::Jingle::new()),
             jsock: Mutex::new(HashMap::new()),
             stun,
+            relay: Mutex::new(RelayPolicy { enabled: true, advertised: HashMap::new() }),
             stun_server: Mutex::new(None),
         });
         let e = ep.clone();
@@ -224,6 +272,8 @@ impl Endpoint {
             return;
         };
         crate::log!("p2p: signal from {from}: {} address(es)", candidates.len());
+        // A late answer is not a new inbound connection after Close/timeout.
+        if answer && !self.peers.lock().unwrap().get(&from).is_some_and(|p| !p.failed) { return; }
         // They run Aurora: no libjingle session with them.
         if self.jingle.lock().unwrap().knows(from) {
             self.jingle.lock().unwrap().forget(from);
@@ -231,13 +281,22 @@ impl Endpoint {
         }
         {
             let mut peers = self.peers.lock().unwrap();
-            let p = peers.entry(from).or_insert_with(Peer::new);
-            if p.token != token {
-                // A new session on their side: start over.
-                p.addr = None;
-                p.channels.clear();
-                p.failed = false;
-                p.since = Instant::now();
+            let p = if answer {
+                let Some(p) = peers.get_mut(&from) else { return };
+                p
+            } else {
+                peers.entry(from).or_insert_with(Peer::new)
+            };
+            if answer && p.addr.is_some() && p.token != token { return; }
+            if p.failed {
+                if answer { return; } // an answer to an expired attempt
+                p.reopen();
+            } else if p.token != 0 && p.token != token {
+                // A connecting peer's answer already knows our current token.
+                // A new inbound request, in contrast, starts a fresh pair.
+                let advertised = p.receive_token;
+                p.reopen();
+                if answer { p.receive_token = advertised; }
             }
             p.token = token;
             p.answered = true;
@@ -256,8 +315,7 @@ impl Endpoint {
             let fresh = !peers.contains_key(&to);
             let p = peers.entry(to).or_insert_with(Peer::new);
             if p.failed {
-                p.failed = false;
-                p.since = Instant::now();
+                p.reopen();
                 true
             } else {
                 fresh
@@ -322,6 +380,8 @@ impl Endpoint {
             }
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
             let d = &buf[..n];
+            let current = self.jsock.lock().unwrap().get(&id).is_some_and(|s| Arc::ptr_eq(s, &sock));
+            if !current || !self.relay.lock().unwrap().permits(id, from) { continue; }
             if let Some(addr) = parse_stun_response(d) {
                 public = true;
                 self.jingle.lock().unwrap().set_public(id, addr);
@@ -346,8 +406,20 @@ impl Endpoint {
         if self.peers.lock().unwrap().get(&from).is_some_and(|p| p.answered) {
             return; // a Aurora player: our own protocol
         }
+        let is_relay = c.kind.eq_ignore_ascii_case("relay");
+        if is_relay {
+            let Ok(ip) = c.address.parse() else { return };
+            let mut policy = self.relay.lock().unwrap();
+            if !policy.enabled { return; }
+            let set = policy.advertised.entry(from).or_default();
+            let addr = SocketAddr::new(ip, c.port);
+            if set.len() >= 64 && !set.contains(&addr) { return; }
+            set.insert(addr);
+        }
         let Some(local) = self.official_socket(from) else { return };
         {
+            let policy = self.relay.lock().unwrap();
+            if is_relay && !policy.enabled { return; }
             let mut j = self.jingle.lock().unwrap();
             j.ensure(from, local);
             j.on_candidate(from, c);
@@ -363,8 +435,10 @@ impl Endpoint {
                 return;
             }
             {
+                let relay = self.relay.lock().unwrap();
                 let socks = self.jsock.lock().unwrap();
                 for (peer, to, d) in &out.datagrams {
+                    if !relay.permits(*peer, *to) { continue; }
                     if let Some(s) = socks.get(peer) {
                         let _ = s.send_to(d, to);
                     }
@@ -406,9 +480,7 @@ impl Endpoint {
                     let mut peers = self.peers.lock().unwrap();
                     match peers.get_mut(&id) {
                         Some(p) if p.addr.is_none() => {
-                            p.failed = true;
-                            p.official = false;
-                            p.waiting.clear();
+                            p.expire();
                             true
                         }
                         Some(_) => false,
@@ -510,7 +582,26 @@ impl Endpoint {
         };
         self.flush_official();
         self.jsock.lock().unwrap().remove(&peer);
+        self.relay.lock().unwrap().advertised.remove(&peer);
         self.peers.lock().unwrap().remove(&peer).is_some() || official
+    }
+
+    fn set_allow_relay(&self, allow: bool) {
+        let mut relay = self.relay.lock().unwrap();
+        if relay.enabled == allow { return; }
+        relay.enabled = allow;
+        if !allow {
+            let mut j = self.jingle.lock().unwrap();
+            for id in relay.advertised.keys().copied() {
+                if j.link(id).is_some_and(|(a, _, via)| via || !relay.permits(id, a)) {
+                    j.forget(id);
+                    self.jsock.lock().unwrap().remove(&id);
+                    if let Some(p) = self.peers.lock().unwrap().get_mut(&id) {
+                        if p.addr.is_none() { p.expire(); }
+                    }
+                }
+            }
+        }
     }
 
     /// (connected, connecting, failed, address).
@@ -579,7 +670,7 @@ impl Endpoint {
         {
             let mut peers = self.peers.lock().unwrap();
             let Some(p) = peers.get_mut(&src) else { return };
-            if p.token == 0 || token != p.receive_token {
+            if !p.accepts(token) {
                 return;
             }
             p.last_heard = Some(Instant::now());
@@ -720,21 +811,8 @@ impl Endpoint {
                     let _ = self.socket.send_to(&b, a);
                 }
             }
-            let waited = p.since.elapsed();
-            if p.addr.is_none() && !p.failed && (waited > CONNECT_TIMEOUT || !p.answered && waited > NO_ANSWER_TIMEOUT) {
-                if !p.answered {
-                    crate::log!("p2p: {id} never answered (not on Aurora?)");
-                }
-                p.failed = true;
-                p.waiting.clear();
-                failed.push(*id);
-            }
-            // Connected, but nothing heard for a while (they quit or the
-            // path broke): drop the link so it reconnects on the next send.
-            if p.addr.is_some() && p.last_heard.is_some_and(|t| t.elapsed() > LINK_TIMEOUT) {
-                p.addr = None;
-                p.failed = true;
-                p.channels.clear();
+            if p.timed_out(now) {
+                p.expire();
                 failed.push(*id);
             }
             let Some(addr) = p.addr else { continue };
@@ -856,10 +934,14 @@ impl Outside for Steam {
     }
 }
 
-static EP: LazyLock<Option<Arc<Endpoint>>> = LazyLock::new(|| {
+static EP: OnceLock<Option<Arc<Endpoint>>> = OnceLock::new();
+static RELAY_PREFERENCE: Mutex<bool> = Mutex::new(true);
+
+fn make_endpoint(allow_relay: bool) -> Option<Arc<Endpoint>> {
     let me = lock().me();
     match Endpoint::start(me, Box::new(Steam), true) {
         Ok(e) => {
+            e.set_allow_relay(allow_relay);
             crate::log!("p2p: listening on UDP {}", e.port());
             Some(e)
         }
@@ -868,13 +950,13 @@ static EP: LazyLock<Option<Arc<Endpoint>>> = LazyLock::new(|| {
             None
         }
     }
-});
+}
 
 fn ep() -> Option<&'static Arc<Endpoint>> {
-    if lock().session.is_none() {
-        return None;
-    }
-    EP.as_ref()
+    if lock().session.is_none() { return None; }
+    if let Some(ready) = EP.get() { return ready.as_ref(); }
+    let policy = RELAY_PREFERENCE.lock().unwrap();
+    EP.get_or_init(|| make_endpoint(*policy)).as_ref()
 }
 
 /// A signalling message arrived from another player.
@@ -930,10 +1012,12 @@ extern "C" fn close_channel(_t: This, _user: u64, _channel: i32) -> bool {
 /// P2PSessionState_t: active, connecting, error, relay, bytes and packets
 /// queued, remote IP and port.
 extern "C" fn session_state(_t: This, user: u64, out: *mut u8) -> bool {
-    let Some((active, connecting, failed, addr, queued)) = ep().and_then(|e| e.state(user)) else { return false };
+    let Some(e) = ep() else { return false };
+    let Some((active, connecting, failed, addr, queued)) = e.state(user) else { return false };
+    let via_relay = e.jingle.lock().unwrap().link(user).is_some_and(|(_, _, via)| via);
     if !out.is_null() {
         let mut b = Bytes::new(20);
-        b.u8(0, active as u8).u8(1, connecting as u8).u8(2, if failed { 4 } else { 0 }).i32(8, queued as i32);
+        b.u8(0, active as u8).u8(1, connecting as u8).u8(2, if failed { 4 } else { 0 }).u8(3, via_relay as u8).i32(8, queued as i32);
         if let Some(SocketAddr::V4(a)) = addr {
             b.u32(12, u32::from(*a.ip())).u32(16, a.port() as u32);
         }
@@ -942,7 +1026,12 @@ extern "C" fn session_state(_t: This, user: u64, out: *mut u8) -> bool {
     true
 }
 
-extern "C" fn allow_relay(_t: This, _allow: bool) -> bool {
+extern "C" fn allow_relay(_t: This, allow: bool) -> bool {
+    if lock().session.is_none() { return false; }
+    // Setting a preference must not bind a socket or start discovery.
+    let mut policy = RELAY_PREFERENCE.lock().unwrap();
+    *policy = allow;
+    if let Some(Some(e)) = EP.get() { e.set_allow_relay(allow); }
     true
 }
 
@@ -950,6 +1039,49 @@ extern "C" fn allow_relay(_t: This, _allow: bool) -> bool {
 mod tests {
     use super::*;
     use std::sync::Weak;
+
+    #[test]
+    fn g14_p2p_reopen_after_link_timeout_resets_token_and_reliable_window() {
+        let mut p = Peer::new();
+        let old = p.receive_token;
+        let now = Instant::now();
+        p.token = 9;
+        p.answered = true;
+        p.addr = Some(SocketAddr::from(([127, 0, 0, 1], 1234)));
+        p.last_heard = Some(now);
+        p.waiting.push_back((3, true, vec![17]));
+        let ch = p.channels.entry(3).or_default();
+        ch.unacked.insert(4, (vec![4], now, 1));
+        ch.early.insert(7, (0, 1, vec![7]));
+        ch.assembling.push(99);
+        ch.next_seq = 5;
+        assert!(!p.timed_out(now + LINK_TIMEOUT));
+        assert!(p.timed_out(now + LINK_TIMEOUT + Duration::from_millis(1)));
+        p.expire();
+        assert!(!p.accepts(old));
+        assert!(p.waiting.is_empty() && p.channels.is_empty());
+        p.reopen();
+        assert_ne!(old, p.receive_token);
+        p.token = 10;
+        assert!(!p.accepts(old) && p.accepts(p.receive_token));
+        let ch = p.channels.entry(3).or_default();
+        assert_eq!((ch.next_seq, ch.expect), (0, 0));
+        assert!(ch.unacked.is_empty() && ch.early.is_empty() && ch.assembling.is_empty());
+        p.answered = true;
+        assert!(p.timed_out(p.since + CONNECT_TIMEOUT + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn disabling_relay_keeps_direct_addresses_available() {
+        let direct = SocketAddr::from(([127, 0, 0, 1], 1001));
+        let relay = SocketAddr::from(([127, 0, 0, 1], 1002));
+        let mut policy = RelayPolicy { enabled: true, advertised: HashMap::new() };
+        policy.advertised.entry(8).or_default().insert(relay);
+        assert!(policy.permits(8, relay));
+        policy.enabled = false;
+        assert!(!policy.permits(8, relay));
+        assert!(policy.permits(8, direct));
+    }
 
     /// Signalling between two endpoints in one process (stands in for Steam).
     struct Wire {

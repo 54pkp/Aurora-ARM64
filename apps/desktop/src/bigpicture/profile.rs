@@ -102,7 +102,7 @@ fn evaluate_comment_post(online: bool, draft: &str) -> CommentPostGuard {
         CommentPostGuard::Offline
     } else {
         let trimmed = draft.trim();
-        if trimmed.is_empty() {
+        if !super::chat_drafts::has_visible_content(trimmed) {
             CommentPostGuard::EmptyDraft
         } else if trimmed.chars().count() > 1000 {
             CommentPostGuard::TooLong
@@ -251,11 +251,21 @@ pub(crate) struct ProfileState {
     pub review_page: u32,
     pub comment_draft: String,
     pub comment_open: bool,
+    comment_scope: Option<(SteamId, SteamId)>,
     comment_start: HashMap<SteamId, u32>,
     pub edit: EditState,
 }
 
 impl ProfileState {
+    fn bind_comment_scope(&mut self, owner: SteamId, subject: SteamId) {
+        let scope = (owner != 0 && subject != 0).then_some((owner, subject));
+        if self.comment_scope != scope || scope.is_none() {
+            self.comment_scope = scope;
+            self.comment_open = false;
+            self.comment_draft.clear();
+        }
+    }
+
     pub(crate) fn active_text_open(&self, page: &Page) -> bool {
         match page {
             Page::Profile(_) => self.comment_open,
@@ -360,7 +370,8 @@ impl ProfileState {
             Event::Reviews { steam_id, page, .. } => {
                 self.lists_requested.remove(&(*steam_id, 2, *page));
             }
-            Event::CommentPosted { result: Ok(()), .. } => {
+            Event::CommentPosted { steam_id, result: Ok(()) }
+                if self.comment_scope == Some((my_id, *steam_id)) => {
                 self.comment_draft.clear();
                 self.comment_open = false;
             }
@@ -1542,6 +1553,10 @@ fn profile_most_played(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f3
     y + 24.0 * s
 }
 
+fn profile_friend_columns(width: f32, scale: f32) -> usize {
+    if width >= (2.0 * 250.0 + 14.0) * scale { 2 } else { 1 }
+}
+
 fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32) -> f32 {
     let friends = f.app.state.friend_list();
     if friends.is_empty() {
@@ -1555,9 +1570,9 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
     if section_header_button(bp, ui, f, left, &mut y, width, &title, btn) {
         bp.switch_tab(Tab::Friends, f.now, true);
     }
-    let cols = 2;
+    let cols = profile_friend_columns(width, s);
     let gap = 14.0 * s;
-    let cell_w = (width - gap) / cols as f32;
+    let cell_w = (width - gap * (cols - 1) as f32) / cols as f32;
     let cell_h = 74.0 * s;
     let steam_skin = is_steam_skin(ui.ctx());
     let cell_rad = surface_radius(12.0, steam_skin, s);
@@ -1590,9 +1605,15 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
     y + 24.0 * s
 }
 
+fn comment_composer_layout(width: f32, post: f32, scale: f32) -> (f32, bool) {
+    let remaining = width - post - 16.0 * scale;
+    if remaining >= 200.0 * scale { (remaining, false) } else { (width.max(0.0), true) }
+}
+
 fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
     let s = f.s;
     let online = can_fetch(&f.app.state);
+    bp.profile.bind_comment_scope(f.app.state.steam_id, id);
     let total = match f.app.state.comments.get(&id) {
         Some(Ok(c)) => c.total,
         _ => 0,
@@ -1636,7 +1657,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
     let comp_rad = surface_radius(12.0, steam_skin, s);
     let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
     let post_w = paint::pill_width(ui, true, t!("Post comment"), s);
-    let composer_w = (width - post_w - 16.0 * s).max(200.0 * s);
+    let (composer_w, stacked) = comment_composer_layout(width, post_w, s);
     let composer_r = Rect::from_min_size(pos2(left, y), vec2(composer_w, 64.0 * s));
     if bp.profile.comment_open {
         bp.osk.field_rect = Some(composer_r);
@@ -1686,7 +1707,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         ui,
         f,
         Id::unique(("bp-prof-c-post", id)),
-        pos2(composer_r.right() + 16.0 * s, y),
+        if stacked { pos2(left, composer_r.bottom() + 8.0 * s) } else { pos2(composer_r.right() + 16.0 * s, y) },
         post_w,
         Some(icons::SEND),
         t!("Post comment"),
@@ -1698,6 +1719,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
             let trimmed = bp.profile.comment_draft.trim().to_string();
             f.app.client.send(Command::PostComment { steam_id: id, text: trimmed });
         } else if let Some(msg) = comment_guard_feedback(post_guard, &f.app.state) {
+            set_focus(bp, Id::unique(("bp-prof-c-input", id)));
             f.actions.push(Action::Toast(msg.into()));
         }
     }
@@ -2036,12 +2058,19 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         return y - top + 340.0 * s;
     }
 
-    bp.preferred = Some(Id::unique(("bp-prof-badge", id, 0usize)));
+    // Retain the same visual row when a refreshed badge list is reordered.
+    // Only truly indistinguishable duplicates need a relative occurrence number.
+    let mut occurrences = HashMap::<Id, usize>::new();
     let row_rad = surface_radius(12.0, steam_skin, s);
     let icon_rad = surface_radius(8.0, steam_skin, s);
     for (i, badge) in b.items.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 92.0 * s));
-        let hit = bp.focus.item(ui, Id::unique(("bp-prof-badge", id, i)), rect, ui.clip_rect(), Place::Page);
+        let identity = Id::unique(("bp-prof-badge", id, badge.url.as_str(), badge.title.as_str()));
+        let occurrence = occurrences.entry(identity).or_default();
+        let row_id = Id::unique((identity, *occurrence));
+        *occurrence += 1;
+        if i == 0 { bp.preferred = Some(row_id); }
+        let hit = bp.focus.item(ui, row_id, rect, ui.clip_rect(), Place::Page);
         if rect.intersects(ui.clip_rect()) {
             let pt = skin_t.as_ref().unwrap_or(&f.t);
             ui.painter().rect_filled(rect, paint::radius(row_rad), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
@@ -3822,7 +3851,22 @@ mod tests {
     }
 
     #[test]
-    fn back_navigation_and_pagination_preserve_gamepad_focus() {
+    fn n06_profile_pagination_and_comment_guard_preserve_focus_across_offline_and_switch() {
+        assert_eq!(profile_friend_columns(600.0, 1.0), 2);
+        assert_eq!(profile_friend_columns(600.0, 1.5), 1);
+        assert_eq!(comment_composer_layout(440.0, 165.0, 1.5), (440.0, true));
+        assert_eq!(comment_composer_layout(700.0, 165.0, 1.5), (511.0, false));
+        let mut profile = ProfileState::default();
+        profile.bind_comment_scope(11, 42);
+        profile.comment_draft = "fixture".into();
+        profile.comment_open = true;
+        assert_eq!(evaluate_comment_post(false, &profile.comment_draft), CommentPostGuard::Offline);
+        profile.bind_comment_scope(11, 42);
+        assert_eq!(profile.comment_draft, "fixture");
+        assert!(profile.comment_open);
+        profile.bind_comment_scope(12, 42);
+        assert!(profile.comment_draft.is_empty() && !profile.comment_open);
+        assert_eq!(evaluate_comment_post(true, "\u{2060}\t"), CommentPostGuard::EmptyDraft);
         let me = 76561198000000001;
         let mut bp = BigPicture::default();
         bp.open(Page::Profile(me), 1.0);

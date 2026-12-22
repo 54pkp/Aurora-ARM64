@@ -35,6 +35,30 @@ fn send_interactive(app: &SteamApp, cmd: client::Command) {
     }
 }
 
+// The UI only needs the QR variant. Do not clone the raw challenge into a
+// frame snapshot, and erase the rendered copy whenever the form replaces it.
+impl Drop for crate::login::LoginQr {
+    fn drop(&mut self) {
+        if let Self::Ready { dark, .. } = self {
+            dark.fill(false);
+            std::hint::black_box(dark.as_slice());
+        }
+    }
+}
+
+fn frame_phase(phase: &Phase) -> Phase {
+    match phase {
+        Phase::Qr(_) => Phase::Qr(String::new()),
+        other => other.clone(),
+    }
+}
+
+fn wipe_qr_challenge(phase: &mut Phase) {
+    if let Phase::Qr(challenge) = phase {
+        crate::login::wipe_secret(challenge);
+    }
+}
+
 fn retire_picker_draft(form: &mut crate::login::LoginForm) {
     crate::login::wipe_secret(&mut form.account);
     crate::login::wipe_secret(&mut form.password);
@@ -49,6 +73,7 @@ fn retire_picker_draft(form: &mut crate::login::LoginForm) {
 }
 
 fn retire_login_ui(bp: &mut BigPicture, app: &mut SteamApp) {
+    wipe_qr_challenge(&mut app.state.phase);
     app.state.last_error = None;
     app.state.guard_error = None;
     bp.osk = Default::default();
@@ -188,6 +213,28 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
 
 #[cfg(test)]
 #[test]
+fn c02_account_switch_and_logout_wipe_secrets_and_reset_qr_state() {
+    use crate::login::{LoginForm, LoginQr};
+    // Entirely synthetic. Do not touch the credential store or dispatch a login.
+    let mut form = LoginForm::default();
+    form.password = "fixture-password".into();
+    form.code = "fixture-guard".into();
+    form.receive_qr("fixture-old");
+    let mut phase = Phase::Qr("fixture-old".into());
+    assert!(matches!(frame_phase(&phase), Phase::Qr(s) if s.is_empty()));
+    retire_picker_draft(&mut form);
+    wipe_qr_challenge(&mut phase);
+    assert!(form.password.is_empty() && form.code.is_empty());
+    assert!(matches!(form.qr, LoginQr::Idle));
+    assert!(matches!(phase, Phase::Qr(ref s) if s.is_empty()));
+    form.password = "fixture-logout".into();
+    form.code = "second-code".into();
+    assert!(form.admit_event(&client::Event::LoggedOut { reason: "fixture".into() }));
+    assert!(form.password.is_empty() && form.code.is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn qr_refresh_password_retry_and_switch_respect_the_current_storage_choice() {
     use crate::login::{LoginForm, RememberAction};
     use client::{Command, Event};
@@ -287,7 +334,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
 
     // Never compose account names, passwords or Guard codes into candidates.
     bp.osk.allow_pinyin(false);
-    let phase = app.state.phase.clone();
+    let phase = frame_phase(&app.state.phase);
     let splash = crate::login::wants_splash(app) && app.ask_language.is_none();
     let show_form = crate::login::shows_form(app);
     let screen_kind = if app.ask_language.is_some() {
@@ -2087,6 +2134,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         if compact_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), false)
             && !bp.focus.moved && let Some(cmd) = f.app.login.request_qr(phase, true)
         {
+            wipe_qr_challenge(&mut f.app.state.phase);
             f.app.state.last_error = None;
             bp.focus.current = None;
             send_interactive(f.app, cmd);

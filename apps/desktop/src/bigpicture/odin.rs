@@ -125,6 +125,8 @@ pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<ProbeEvent>>,
     enabled: bool,
     paused: bool,
+    managed_entry_checked: bool,
+    pub(super) handoff_login: super::handoff::LoginWatch,
     game: Playback,
     controller: Option<bridge::Bridge>,
     target_guard: Option<controller_target::TargetSwitchGuard>,
@@ -138,6 +140,20 @@ pub(super) struct GameMenu {
 }
 
 impl GameMenu {
+    pub(super) fn switch_managed_desktop(
+        &mut self, rt: &tokio::runtime::Runtime, launcher: &std::path::Path, handoff: &std::path::Path,
+    ) -> bool {
+        if self.paused { return false; } // Never roll back a sleep/other owner's pause.
+        let mut did_pause = false;
+        let result = super::system::power::request_managed_desktop_switch(launcher, handoff, || {
+            self.invalidate_input(true);
+            did_pause = true;
+            super::system::power::desktop_mode_receipt(rt)
+        });
+        if did_pause && result.is_err() { self.invalidate_input(false); }
+        result.is_ok()
+    }
+
     pub(super) fn revoke_decky(&mut self) {
         if let Some(drawer) = &mut self.drawer
             && let Some(qa) = &mut drawer.sheet.quick_access
@@ -148,6 +164,7 @@ impl GameMenu {
     }
 
     pub(super) fn close_for_account_change(&mut self) {
+        self.handoff_login.retire();
         self.warm = None;
         if let Some(tl) = &mut self.toast_layer
             && !tl.closing
@@ -1756,6 +1773,23 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
 }
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    let bp = &mut app.bigpicture;
+    if bp.odin.handoff_login.observe(&app.state) {
+        // Drop input collected while the old login still owned the view.
+        bp.handoff_tap = None;
+        bp.queued.clear();
+        bp.modal_keys.clear();
+        bp.pointer_hint = None;
+    }
+    if !bp.odin.managed_entry_checked {
+        // A new managed process must not claim the controller on a stale
+        // Plasma receipt. The wrapper owns cleanup; never unlink its markers.
+        if !app.demo && crate::odin_session::is_drm_session()
+            && std::env::var_os("AURORA_SESSION_HANDOFF").is_some()
+            && super::system::power::managed_desktop_switch_target().is_none()
+        { return; }
+        bp.odin.managed_entry_checked = true;
+    }
     flush_pending_text_replies(&app.client, &mut app.bigpicture.odin.pending_text_replies);
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,

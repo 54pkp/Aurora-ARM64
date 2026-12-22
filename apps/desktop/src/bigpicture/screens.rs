@@ -6118,6 +6118,44 @@ fn store_handoff_meta(handoff: StoreHandoff) -> (&'static str, String) {
     }
 }
 
+// Capture at the source click, not on the next paint: the account or cart
+// can already have changed by the time the confirmation is first displayed.
+#[derive(Clone)]
+struct StoreReview {
+    owner: model::SteamId,
+    country: String,
+    currency: Option<i32>,
+    ticket: std::sync::Arc<()>,
+}
+impl StoreReview {
+    fn capture(state: &client::State, handoff: StoreHandoff) -> Option<Self> {
+        // A previously unloaded cart does not block a live wallet or store
+        // page. Never accept a cached cart or a failed/updating ticket.
+        let ticket = match (&state.cart_status, handoff) {
+            (client::CartStatus::Initial(ticket), StoreHandoff::RedeemCode | StoreHandoff::StoreAppPurchase(_))
+                if state.online() && state.phase == client::state::Phase::LoggedIn
+                    && state.steam_id != 0 && state.account != "demo" && state.cart.is_none() => ticket.clone(),
+            _ => state.cart_ticket()?,
+        };
+        Some(Self { owner: state.steam_id, country: state.country.clone(),
+            currency: state.wallet.map(|w| w.1), ticket })
+    }
+    fn current(&self, live: Option<&Self>) -> bool {
+        live.is_some_and(|v| v.owner == self.owner && v.country == self.country
+            && v.currency == self.currency && std::sync::Arc::ptr_eq(&v.ticket, &self.ticket))
+    }
+}
+fn start_store_review(bp: &mut BigPicture, ui: &Ui, state: &client::State, handoff: StoreHandoff) {
+    if let Some(scope) = StoreReview::capture(state, handoff) {
+        let first = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(Id::unique("bp-store-review"), (handoff, first, scope)));
+        bp.store_handoff = Some((handoff, first));
+        bp.focus.current = Some(store_cancel_focus(handoff));
+        bp.focus.by_pointer = false;
+    }
+}
+fn store_cancel_focus(handoff: StoreHandoff) -> Id { Id::unique(("bp-store-handoff-cancel", handoff)) }
+
 fn store_handoff_confirm(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -6135,8 +6173,14 @@ fn store_handoff_confirm(
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::handoff::focused(ui.ctx());
-    if !page_active || bp.in_game() || frame < first {
+    let current = ui.ctx().data(|d| d.get_temp::<(StoreHandoff, u64, StoreReview)>(Id::unique("bp-store-review")))
+        .is_some_and(|(action, opened, scope)| action == handoff && opened == first
+            && scope.current(StoreReview::capture(&f.app.state, handoff).as_ref()));
+    if !page_active || bp.in_game() || frame < first || !current {
         bp.store_handoff = None;
+        bp.focus.current = Some(return_focus);
+        bp.focus.by_pointer = false;
+        ui.ctx().request_repaint();
         return 0.0;
     }
     let s = f.s;
@@ -6157,7 +6201,7 @@ fn store_handoff_confirm(
     line(&url, f.t.text_faint);
     y += 10.0 * s;
 
-    let cancel_id = Id::unique(("bp-store-handoff-cancel", handoff));
+    let cancel_id = store_cancel_focus(handoff);
     let open_id = Id::unique(("bp-store-handoff-open", handoff));
     // Cancel is always the default focus to prevent accidental external handoffs or purchases.
     bp.preferred = Some(cancel_id);
@@ -6242,7 +6286,7 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
         let (r_chk, hit_chk) = button(bp, ui, f, Id::unique("bp-cart-checkout"), pos2(x, y), 0.0,
             Some(icons::EXTERNAL), checkout_label, Kind::Secondary, None);
         if hit_chk.activated {
-            bp.store_handoff = Some((StoreHandoff::CartCheckout, ui.ctx().cumulative_frame_nr()));
+            start_store_review(bp, ui, &f.app.state, StoreHandoff::CartCheckout);
             ui.ctx().request_repaint();
             return y - top + 90.0 * s;
         }
@@ -6255,7 +6299,7 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
         let (r_redeem, hit_redeem) = button(bp, ui, f, Id::unique("bp-cart-redeem"), pos2(x, y), 0.0,
             Some(icons::EXTERNAL), redeem_label, Kind::Secondary, None);
         if hit_redeem.activated {
-            bp.store_handoff = Some((StoreHandoff::RedeemCode, ui.ctx().cumulative_frame_nr()));
+            start_store_review(bp, ui, &f.app.state, StoreHandoff::RedeemCode);
             ui.ctx().request_repaint();
             return y - top + 90.0 * s;
         }
@@ -6793,7 +6837,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
         let page_key = Id::unique(("bp-market-page", tab));
         let mut page = ui.ctx().data(|d| d.get_temp::<usize>(page_key)).unwrap_or(0);
         let mut row_owned: Vec<(String, String, String, bool)> = Vec::new();
-        let mut row_prices: Vec<(u64, i32)> = Vec::new();
+        let mut row_prices = Vec::new();
         let mut total_items: usize = 0;
         let status = match tab {
             MarketTab::BuyOrders => match &f.app.state.my_listings {
@@ -6807,7 +6851,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                     for order in data.buy_orders.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let (title, price) = market_buy_order_summary(order);
                         row_owned.push((title, price, t!("Buy orders").to_string(), true));
-                        row_prices.push((order.price, order.currency));
+                        row_prices.push((order.price, order.currency, order.app_id, order.market_hash_name.clone()));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("No buy orders right now"))
@@ -6827,7 +6871,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                     for entry in history.entries.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let (title, price) = market_history_summary(entry);
                         row_owned.push((title, price, market_history_kind_label(entry.kind).to_string(), false));
-                        row_prices.push((entry.price, entry.currency));
+                        row_prices.push((entry.price, entry.currency, entry.app_id, entry.market_hash_name.clone()));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("No market history yet"))
@@ -6851,7 +6895,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                             market_money(l.buyer_pays, l.currency)
                         };
                         row_owned.push((l.name.clone(), price, t!("On sale").to_string(), true));
-                        row_prices.push((l.buyer_pays, l.currency));
+                        row_prices.push((l.buyer_pays, l.currency, l.app_id, l.market_hash_name.clone()));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("Nothing on the market"))
@@ -7077,14 +7121,15 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
 
         // Read-only seller fee preview for the focused (or first visible) market item.
         if let Some(preview_idx) = focused_row_idx.or_else(|| (!row_prices.is_empty()).then_some(0))
-            && let Some(&(buyer_price, currency)) = row_prices.get(preview_idx)
+            && let Some(&(buyer_price, currency, app_id, ref hash)) = row_prices.get(preview_idx)
             && buyer_price > 0
         {
-            let fee = client::market::preview_seller_fees(
-                buyer_price,
-                model::fees::DEFAULT_GAME,
-                &f.app.state.fee_rules,
-            );
+            // A wallet-wide default is not evidence for this listing. Only
+            // an authenticated item quote in the same live currency can supply a preview.
+            let rules = f.app.state.market_fee_rules(app_id, hash);
+            let gate = crate::builtin::inventory::Inventory::listing_preview_gate(&f.app.state, app_id, hash, currency);
+            let fee = rules.filter(|_| gate == ssse::MarketFeeGate::ReviewOnly)
+                .map(|r| client::market::preview_seller_fees(buyer_price, r.game_default, &r));
             let card_rect = Rect::from_min_size(
                 pos2(layout.panel.left(), footer_y),
                 vec2(layout.panel.width(), 56.0 * s),
@@ -7097,7 +7142,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 egui::Stroke::new(1.0 * s, SpPalette::GREYNEUTRAL_8),
                 egui::StrokeKind::Inside,
             );
-            let line = format!(
+            let line = if let Some(fee) = fee { format!(
                 "{}: {}   ·   {}: {}   ·   {}: {}   ·   {}: {}",
                 t!("Buyer pays"),
                 market_money(fee.buyer_pays, currency),
@@ -7107,7 +7152,9 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 market_money(fee.steam_fee, currency),
                 t!("Game fee"),
                 market_money(fee.game_fee, currency),
-            );
+            ) } else if gate != ssse::MarketFeeGate::Restricted && f.app.state.market_currency() != Some(currency) {
+                ssse::MarketFeeGate::wallet_unavailable_reason().to_owned()
+            } else { gate.reason().unwrap_or_else(|| t!("Market fees unavailable. Selling is disabled.")).to_owned() };
             paint::line(
                 ui.painter(),
                 pos2(card_rect.left() + 16.0 * s, card_rect.center().y),
@@ -7511,7 +7558,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
             // Show regional, currency/fee, and no-automatic-purchase pre-confirmation before leaving Big Picture.
-            bp.store_handoff = Some((StoreHandoff::StoreAppPurchase(id), ui.ctx().cumulative_frame_nr()));
+            start_store_review(bp, ui, &f.app.state, StoreHandoff::StoreAppPurchase(id));
             ui.ctx().request_repaint();
         }
         let x = r.right() + 20.0 * s;
@@ -10863,6 +10910,18 @@ mod store_and_market_bp_tests {
         bp.back(7.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Store));
         assert_eq!(bp.focus.current, Some(dq_entry));
+    }
+
+    #[test]
+    fn n02_store_handoff_confirm_defaults_cancel_and_invalidates_on_currency_or_offline() {
+        use super::{StoreReview, store_cancel_focus};
+        let before = StoreReview { owner: 1, country: "US".into(), currency: Some(1), ticket: std::sync::Arc::new(()) };
+        assert_eq!(store_cancel_focus(StoreHandoff::CartCheckout), egui::Id::unique(("bp-store-handoff-cancel", StoreHandoff::CartCheckout)));
+        assert!(before.current(Some(&before.clone())));
+        assert!(!before.current(None));
+        assert!(!before.current(Some(&StoreReview { currency: Some(3), ..before.clone() })));
+        assert!(!before.current(Some(&StoreReview { owner: 2, ..before.clone() })));
+        assert!(!before.current(Some(&StoreReview { ticket: std::sync::Arc::new(()), ..before.clone() })));
     }
 
     #[test]

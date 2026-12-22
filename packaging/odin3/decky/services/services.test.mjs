@@ -925,3 +925,19 @@ test("a late collection receipt cannot edit its replacement or create an idempot
   assert.equal(store.GetCollection(group.id).apps.has(shortcut.appid),true);
   assert.equal(calls.length,1);
 });
+
+test("NewUnsavedCollection assigns provisional local ID before Save and switches to authoritative host ID on Save", async t => {
+  const {collectionStore:store,calls}=setup(t,snapshot,async (method, args)=>{
+    if (method==="collection_sync_local") return {ok:true,id:"shelf-42",name:args.name,count:args.appids.length};
+    return true;
+  });
+  const draft=store.NewUnsavedCollection("Offline Tech",undefined,[game]);
+  assert.match(draft.id, /^aurora-local-pending-\d+$/);
+  assert.equal(store.GetCollection(draft.id), undefined);
+  await assert.rejects(draft.Delete());
+  assert.equal(calls.length, 0);
+  assert.equal(await draft.Save(), true);
+  assert.equal(draft.id, "shelf-42");
+  assert.equal(store.GetCollection("shelf-42").displayName, "Offline Tech");
+  assert.deepEqual(calls, [["collection_sync_local", {name:"Offline Tech", appids:[game.appid]}]]);
+});

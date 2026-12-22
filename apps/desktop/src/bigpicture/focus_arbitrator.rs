@@ -719,7 +719,8 @@ mod tests {
         assert!(eff3.layer_changed);
         let eff4 = state.apply_event(FocusEvent::OpenOsk);
         assert!(!eff4.layer_changed);
-        assert_eq!(state.layer_stack().len(), 4);
+        assert_eq!(state.active_layer(), ForegroundLayer::OnScreenKeyboard);
+        assert_eq!(state.layer_stack().len(), 3);
     }
 
     #[test]

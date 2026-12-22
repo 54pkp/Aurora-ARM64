@@ -11,13 +11,15 @@ use ui::{Theme, icons, widgets as w};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
-const MAX_QUEUED_TOASTS: usize = 32;
+// One visible card and at most two waiting; never replay minutes of old unlocks.
+const MAX_QUEUED_TOASTS: usize = 3;
 const MAX_TOAST_TITLE_CHARS: usize = 96;
 const MAX_TOAST_BODY_CHARS: usize = 160;
 
 #[derive(Default)]
 pub(super) struct Notifications {
     session: Option<(AppId, u64)>,
+    last_since: u64,
     next_poll: Option<Instant>,
     seen: HashSet<u32>,
     seen_keys: HashSet<String>,
@@ -38,7 +40,7 @@ pub(super) fn sanitize_scale(scale: f32) -> f32 {
 
 pub(super) fn toast_max_width(viewport_width: f32) -> f32 {
     if viewport_width.is_finite() && viewport_width > 0.0 {
-        (viewport_width - 40.0).clamp(180.0, 310.0)
+        (viewport_width - 40.0_f32.min(viewport_width * 0.20)).clamp(1.0, 310.0)
     } else {
         310.0
     }
@@ -46,7 +48,7 @@ pub(super) fn toast_max_width(viewport_width: f32) -> f32 {
 
 pub(super) fn toast_max_height(viewport_height: f32) -> f32 {
     if viewport_height.is_finite() && viewport_height > 0.0 {
-        (viewport_height - 44.0).clamp(56.0, 88.0)
+        (viewport_height - 44.0).clamp(56.0, 88.0).min(viewport_height * 0.8)
     } else {
         88.0
     }
@@ -112,12 +114,15 @@ fn achievement_dedup_key(achievement: &Achievement) -> Option<String> {
 
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
-        *self = Self { quiet: self.quiet, private: self.private, ..Self::default() };
+        *self = Self { quiet: self.quiet, private: self.private, last_since: self.last_since, ..Self::default() };
         if app_id == 0 {
             return;
         }
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        self.session = Some((app_id, since));
+        // The IPC poll reply echoes seconds, not a request ID. Do not accept a
+        // previous generation's reply if two starts land in the same second.
+        self.last_since = since.max(self.last_since.saturating_add(1));
+        self.session = Some((app_id, self.last_since));
     }
 
     pub(super) fn set_quiet(&mut self, quiet: bool) {
@@ -133,6 +138,7 @@ impl Notifications {
             // Skip the muted interval, including the ambiguous transition second.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             *since = (*since).max(now.saturating_add(1));
+            self.last_since = self.last_since.max(*since);
         }
     }
 
@@ -298,7 +304,7 @@ impl Notifications {
         let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
-        let text_w = (max_w - 76.0).max(100.0);
+        let text_w = (max_w - 76.0).clamp(1.0, 234.0);
         let area = placement.area(egui::Id::unique("overlay-achievement-notification"), 20.0, 22.0)
             .show(ctx, |ui| {
                 ui.multiply_opacity(alpha);
@@ -459,7 +465,7 @@ mod tests {
     #[test]
     fn toast_width_and_title_stay_bounded_for_small_screens_and_long_labels() {
         assert_eq!(toast_max_width(240.0), 200.0);
-        assert_eq!(toast_max_width(180.0), 180.0);
+        assert_eq!(toast_max_width(180.0), 144.0);
         assert_eq!(toast_max_width(1280.0), 310.0);
         assert_eq!(toast_max_width(0.0), 310.0);
         assert_eq!(toast_max_width(f32::NAN), 310.0);

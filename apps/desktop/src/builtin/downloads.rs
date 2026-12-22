@@ -759,6 +759,13 @@ impl Extension for Downloads {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        if exit_review_owns_input(ui.ctx()) {
+            // Draw read-only underneath the quit dialog. The same worker is
+            // still running: "Stay" must not replay a remove/reorder/resume.
+            self.park_for_exit_review();
+            self.speed_card(ui, &t, ctx);
+            return;
+        }
         self.sync_limits(ctx);
         self.sample(ctx);
         let summary = TransferSummary::from_state(ctx.state);
@@ -854,7 +861,21 @@ impl Extension for Downloads {
     }
 }
 
+// Match both quit surfaces and the frame before egui has promoted the modal.
+fn exit_review_owns_input(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().close_requested()) || ctx.memory(|m| m.top_modal_layer().is_some_and(|layer| {
+        layer.id == egui::Id::unique("confirm-exit") || layer.id == egui::Id::unique("confirm-exit-steam")
+    }))
+}
+
 impl Downloads {
+    fn park_for_exit_review(&mut self) {
+        // Only discard uncommitted UI gestures. The engine queue, last sent
+        // limits, persisted window and any already-submitted order stay put.
+        self.dragging = None;
+        self.cancel_review = None;
+    }
+
     /// The settings, for Big Picture's settings page.
     pub(crate) fn tv_settings(&self) -> DownloadSettings {
         self.settings.clone()
@@ -1667,7 +1688,8 @@ pub(crate) mod held_ui {
         let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL));
         let seen = Seen {
             frame: ctx.cumulative_frame_nr(), owner: state.steam_id, big_picture,
-            stamp: input.as_ref().map(|i| i.stamp()), focused: crate::bigpicture::handoff::focused(ctx),
+            stamp: input.as_ref().map(|i| i.stamp()),
+            focused: crate::bigpicture::handoff::focused(ctx) && !exit_review_owns_input(ctx),
         };
         let key = egui::Id::unique("download-confirmation-view");
         let continued = ctx.data_mut(|d| {
@@ -2309,6 +2331,33 @@ mod download_policy_tests {
         assert!(!s.throttle_policy(true).auto_updates_enabled);
         s.schedule = false;
         assert!(s.throttle_policy(true).allowed_window.is_none());
+    }
+
+    #[test]
+    fn l08_14_stay_discards_only_unsubmitted_download_gestures() {
+        let mut page = Downloads::new(Default::default());
+        page.settings.schedule = true;
+        page.settings.schedule_from = 23;
+        page.settings.schedule_to = 7;
+        page.settings.limit_bandwidth = true;
+        page.settings.limit_kbps = 512;
+        page.sent = Some(page.settings.effective_limits());
+        let policy = page.settings.throttle_policy(true);
+        let limits = page.sent;
+        page.pending_order = Some(vec![24, 12]);
+        page.dragging = Some(12);
+        page.cancel_review = Some(DesktopCancelReview {
+            owner: 3, id: 12, row: CancelRow::Queued, online: true, opened: 4, last: 4,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            ticket: None,
+        });
+        // Repeated frames and the dismissal do not submit or restore a job.
+        page.park_for_exit_review();
+        page.park_for_exit_review();
+        assert!(page.cancel_review.is_none() && page.dragging.is_none());
+        assert_eq!(page.pending_order.as_deref(), Some([24, 12].as_slice()));
+        assert_eq!(page.settings.throttle_policy(true), policy);
+        assert_eq!(page.sent, limits);
     }
 
     #[test]

@@ -169,6 +169,20 @@ pub(super) fn open(req: &InstallRequest) -> Result<Placement, StorageError> {
     inspect(&req.library, req.app_id, target)
 }
 
+// A disconnect or gameplay tick can race the final publication barrier.
+// Under the same phase lock used by the installer, apply policy only to a
+// live transfer. This never starts a worker or changes its pinned target.
+pub(super) fn with_pause_window(p: &depot::Progress, reconcile: impl FnOnce() -> bool) -> bool {
+    use std::sync::atomic::Ordering;
+    let phase = p.phase.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*phase, depot::Phase::Finishing | depot::Phase::Done)
+        || p.cancel.load(Ordering::Acquire) || p.ended.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    reconcile()
+}
+
 // O_PATH pins steamapps but cannot itself be locked. Reopen through
 // that handle, never through a second lookup of the mount path.
 fn lock_directory(directory: &File) -> Result<std::sync::Arc<File>, StorageError> {
@@ -297,6 +311,20 @@ pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_and_cancellation_never_grant_automatic_resume() {
+        use std::sync::atomic::Ordering;
+        let p = depot::Progress::default();
+        assert!(with_pause_window(&p, || true));
+        p.cancel.store(true, Ordering::Release);
+        assert!(!with_pause_window(&p, || panic!("cancelled worker")));
+        p.cancel.store(false, Ordering::Release);
+        for phase in [depot::Phase::Finishing, depot::Phase::Done] {
+            *p.phase.lock().unwrap() = phase;
+            assert!(!with_pause_window(&p, || panic!("published worker")));
+        }
+    }
 
     #[test]
     fn directory_lock_survives_the_async_owner_and_does_not_create_files() {

@@ -900,6 +900,51 @@ pub fn confine_compat_tool_path(
     }
 }
 
+/// Shallow read-only confinement for `<steam_root>/compatibilitytools.d/<dir_name>`.
+/// Verifies `steam_root`, `compatibilitytools.d`, and the direct child tool directory
+/// are all non-symlink directories whose canonical parent is `compat_root`, without
+/// recursively rejecting legitimate symlinks (e.g. `.so` links) or large file trees
+/// inside real Proton installations. Destructive removal must continue using
+/// [`confine_compat_tool_path`].
+pub fn confine_compat_tool_dir_shallow(
+    steam_root: &Path,
+    dir_name: &str,
+) -> Result<ConfinedTarget, CompatWriteError> {
+    if !is_valid_dir_name(dir_name) {
+        return Err(CompatWriteError::PathOutsideCompatDir);
+    }
+    let compat_root = verified_compat_tools_dir(steam_root)?;
+    let candidate = compat_root.join(dir_name);
+    if candidate.parent() != Some(compat_root.as_path()) {
+        return Err(CompatWriteError::PathOutsideCompatDir);
+    }
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CompatWriteError::SymlinkRejected);
+            }
+            if !meta.is_dir() {
+                return Err(CompatWriteError::PathOutsideCompatDir);
+            }
+            let canon = fs::canonicalize(&candidate).map_err(|_| CompatWriteError::PathOutsideCompatDir)?;
+            if canon.parent() != Some(compat_root.as_path()) {
+                return Err(CompatWriteError::PathOutsideCompatDir);
+            }
+            Ok(ConfinedTarget {
+                compat_root,
+                path: canon,
+                exists: true,
+            })
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ConfinedTarget {
+            compat_root,
+            path: candidate,
+            exists: false,
+        }),
+        Err(err) => Err(CompatWriteError::IoFailed(err.to_string())),
+    }
+}
+
 /// Find an installed compatibility tool by exact (case-insensitive) internal name.
 pub fn find_installed_tool<'a>(
     installed: &'a [CompatToolEntry],

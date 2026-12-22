@@ -306,6 +306,12 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
 /// Return None for an unavailable fact or unsupported command. In particular
 /// settingsStore is populated by explicit snapshot values, not an RPC here.
 pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Value> {
+    if matches!(
+        method,
+        "collection_sync_local" | "collection_remove_apps" | "collection_delete_local"
+    ) {
+        return None;
+    }
     if let Some(review) = tech::stage(snapshot, method, args) { return Some(review); }
     match method {
         "get_game_context" if args.as_object()?.is_empty() && snapshot.get("readOnly")==Some(&Value::Bool(true)) =>
@@ -2945,6 +2951,19 @@ mod tests {
             "data": encode_base64(&png),
         }))
         .is_err());
+    }
+
+    #[test]
+    fn answer_does_not_intercept_collection_mutations_so_native_modal_handles_them() {
+        let snap = json!({
+            "accountScope": "acct-1",
+            "auroraNativeReview": "1",
+            "collections": [],
+            "apps": [],
+        });
+        assert!(answer(&snap, "collection_sync_local", &json!({"name": "DLSS", "appids": [10]})).is_none());
+        assert!(answer(&snap, "collection_remove_apps", &json!({"name": "DLSS", "appids": [10]})).is_none());
+        assert!(answer(&snap, "collection_delete_local", &json!({"name": "DLSS"})).is_none());
     }
 }
 

@@ -5,6 +5,106 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_RECEIPTS: usize = 16;
+const CAPTURE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+pub(super) const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CaptureKey {
+    pub(super) game: AppId,
+    pub(super) owner: u32,
+    pub(super) launch: Option<std::time::Instant>,
+}
+
+impl CaptureKey {
+    pub(super) fn is_current(self, owner: u32, active: Option<(AppId, std::time::Instant)>) -> bool {
+        self.owner != 0 && self.owner == owner && self.launch.is_some() && active == self.launch.map(|t| (self.game, t))
+    }
+
+
+    pub(super) fn for_game(game: AppId, owner: u32, active: Option<(AppId, std::time::Instant)>) -> Option<Self> {
+        if owner == 0 || active.map_or(0, |(id, _)| id) != game { return None; }
+        Some(Self { game, owner, launch: active.map(|(_, t)| t) })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CaptureGate {
+    recent: Option<(CaptureKey, std::time::Instant)>,
+}
+
+impl CaptureGate {
+    /// The renderer and compositor do not share a wire event ID. Coalesce
+    /// simultaneous edges within one owner/launch only; allow deliberate retries.
+    pub(super) fn claim(&mut self, key: CaptureKey, busy: bool, now: std::time::Instant) -> bool {
+        if busy || self.recent.is_some_and(|(k, t)| k == key && now.saturating_duration_since(t) < CAPTURE_DEBOUNCE) {
+            return false;
+        }
+        self.recent = Some((key, now));
+        true
+    }
+
+    pub(super) fn settled(&mut self, key: CaptureKey, now: std::time::Instant) {
+        self.recent = Some((key, now));
+    }
+}
+
+type SaveResult = Result<PathBuf, String>;
+pub(super) struct CaptureWorker {
+    pub(super) key: CaptureKey,
+    pub(super) deadline: std::time::Instant,
+    rx: tokio::sync::oneshot::Receiver<SaveResult>,
+}
+
+impl CaptureWorker {
+    pub(super) fn new(key: CaptureKey, now: std::time::Instant) -> (Self, tokio::sync::oneshot::Sender<SaveResult>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self { key, deadline: now + WORKER_TIMEOUT, rx }, tx)
+    }
+
+    pub(super) fn poll(&mut self, now: std::time::Instant) -> Option<SaveResult> {
+        // Even a delivered result is no longer allowed to refresh after expiry.
+        if now >= self.deadline {
+            self.rx.close();
+            return Some(Err(t!("Screenshot save worker stopped.").into()));
+        }
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) =>
+                Some(Err(t!("Screenshot save worker stopped.").into())),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn g17_screenshot_receipt_rejects_stale_launch_and_deduplicates_vulkan_wayland() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let k = CaptureKey::for_game(7, 11, Some((7, t))).unwrap();
+    let relaunch = CaptureKey::for_game(7, 11, Some((7, t + Duration::from_secs(2)))).unwrap();
+    assert!(k.is_current(11, Some((7, t))));
+    assert!(!k.is_current(11, None) && !k.is_current(12, Some((7, t))));
+    assert!(!k.is_current(11, Some((7, t + Duration::from_secs(2)))));
+    assert_ne!(k, relaunch);
+    assert!(CaptureKey::for_game(7, 11, Some((8, t))).is_none());
+    assert!(CaptureKey::for_game(7, 0, Some((7, t))).is_none());
+    assert!(CaptureKey::for_game(7, 11, None).is_none());
+    let mut gate = CaptureGate::default();
+    assert!(gate.claim(k, false, t)); // Vulkan
+    assert!(!gate.claim(k, false, t + Duration::from_millis(10))); // Same key, Wayland
+    assert!(!gate.claim(k, true, t + Duration::from_secs(1))); // Outstanding worker
+    assert!(gate.claim(relaunch, false, t + Duration::from_secs(2)));
+    let (mut worker, late) = CaptureWorker::new(k, t);
+    assert!(worker.poll(t).is_none());
+    let deadline = worker.deadline;
+    assert!(worker.poll(deadline).unwrap().is_err());
+    assert!(late.send(Ok(PathBuf::from("synthetic"))).is_err());
+    let (mut expired, tx) = CaptureWorker::new(k, t);
+    tx.send(Ok(PathBuf::from("synthetic-ready"))).unwrap();
+    assert!(expired.poll(t + WORKER_TIMEOUT).unwrap().is_err());
+}
 
 /// At most one ended launch is retained, never historical screenshot paths.
 /// Long enough for a local PNG worker; fail closed for a stale/hung worker.
@@ -669,22 +769,49 @@ fn parse_focused_sway_output(raw_json: &str) -> Option<String> {
     })
 }
 
+// Never wait on a full stdout/stderr pipe or a non-exiting capture tool.
+// An unnamed temporary file has no shareable path; stdout size is bounded.
+#[cfg(target_os = "linux")]
+fn timed_output(cmd: &mut std::process::Command, timeout: std::time::Duration, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek};
+    use std::process::Stdio;
+    let mut data = tempfile::tempfile().map_err(wayland_capture_failed_err)?;
+    let out = data.try_clone().map_err(wayland_capture_failed_err)?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::null())
+        .spawn().map_err(wayland_tool_unavailable_err)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        let result = child.try_wait();
+        if let Ok(Some(status)) = result { break status; }
+        if result.is_err() || std::time::Instant::now() >= deadline || !data.metadata().is_ok_and(|m| m.len() <= limit) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(wayland_capture_failed_err("capture worker exceeded its limits"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if !status.success() { return Err(wayland_capture_failed_err(status)); }
+    if data.metadata().map_err(wayland_capture_failed_err)?.len() > limit {
+        return Err(wayland_capture_failed_err("capture data too large"));
+    }
+    let mut bytes = Vec::new();
+    data.rewind().map_err(wayland_capture_failed_err)?;
+    data.take(limit + 1).read_to_end(&mut bytes).map_err(wayland_capture_failed_err)?;
+    if bytes.len() as u64 > limit { return Err(wayland_capture_failed_err("capture data too large")); }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "linux")]
 fn query_focused_sway_output() -> Option<String> {
     let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
     if !has_sway {
         return None;
     }
-    let output = std::process::Command::new("swaymsg")
-        .args(["-t", "get_outputs", "-r"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let output = timed_output(
+        std::process::Command::new("swaymsg").args(["-t", "get_outputs", "-r"]),
+        std::time::Duration::from_millis(750), 1024 * 1024,
+    ).ok()?;
+    let stdout = std::str::from_utf8(&output).ok()?;
     parse_focused_sway_output(stdout)
 }
 
@@ -851,7 +978,25 @@ fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
         }
     }
 
-    let conn = Connection::connect_to_env().map_err(wayland_tool_unavailable_err)?;
+    // Each capture owns its own socket. Never shut down the GUI's display
+    // connection or a descriptor inherited through WAYLAND_SOCKET.
+    let display = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())
+        .map(PathBuf::from).ok_or_else(|| wayland_tool_unavailable_err("no Wayland display"))?;
+    let path = if display.is_absolute() { display } else {
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute())
+            .ok_or_else(|| wayland_tool_unavailable_err("no runtime directory"))?.join(display)
+    };
+    let socket = std::os::unix::net::UnixStream::connect(path).map_err(wayland_tool_unavailable_err)?;
+    let closer = socket.try_clone().map_err(wayland_capture_failed_err)?;
+    let (_finish, done) = std::sync::mpsc::channel::<()>();
+    // registry_queue_init and every roundtrip below can block inside Wayland.
+    // Shut down only this FD pair at the deadline, including during negotiation.
+    let _watchdog = std::thread::Builder::new().name("shot-wlr-deadline".into()).spawn(move || {
+        if matches!(done.recv_timeout(std::time::Duration::from_secs(4)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            let _ = closer.shutdown(std::net::Shutdown::Both);
+        }
+    }).map_err(wayland_capture_failed_err)?;
+    let conn = Connection::from_socket(socket).map_err(wayland_tool_unavailable_err)?;
     let (globals, mut queue) = registry_queue_init::<ScreencopyState>(&conn).map_err(wayland_capture_failed_err)?;
     let qh = queue.handle();
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(wayland_tool_unavailable_err)?;
@@ -988,7 +1133,7 @@ fn capture_spectacle_png_with(spectacle_bin: &OsStr) -> Result<Vec<u8>, String> 
         .arg(&tmp_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(wayland_tool_unavailable_err)?;
 
@@ -1015,20 +1160,17 @@ fn capture_spectacle_png_with(spectacle_bin: &OsStr) -> Result<Vec<u8>, String> 
     };
 
     if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-        }
-        drop(tmp);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            wayland_capture_failed_err(status)
-        } else {
-            wayland_capture_failed_err(msg)
-        });
+        return Err(wayland_capture_failed_err(status));
     }
-
-    let bytes = std::fs::read(&tmp_path).map_err(wayland_capture_failed_err)?;
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    let file = std::fs::File::open(&tmp_path).map_err(wayland_capture_failed_err)?;
+    if file.metadata().map_err(wayland_capture_failed_err)?.len() > MAX_BYTES {
+        return Err(wayland_capture_failed_err("capture data too large"));
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(wayland_capture_failed_err)?;
+    if bytes.len() as u64 > MAX_BYTES { return Err(wayland_capture_failed_err("capture data too large")); }
     // Explicitly drop NamedTempFile so the temporary PNG is immediately unlinked.
     drop(tmp);
     if !bytes.starts_with(PNG_MAGIC) {
@@ -1039,23 +1181,14 @@ fn capture_spectacle_png_with(spectacle_bin: &OsStr) -> Result<Vec<u8>, String> 
 
 #[cfg(target_os = "linux")]
 pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, String> {
-    let output = std::process::Command::new(grim_bin)
-        .args(["-t", "png", "-"])
-        .output()
-        .map_err(wayland_tool_unavailable_err)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            wayland_capture_failed_err(output.status)
-        } else {
-            wayland_capture_failed_err(msg)
-        });
-    }
-    if !output.stdout.starts_with(PNG_MAGIC) {
+    let bytes = timed_output(
+        std::process::Command::new(grim_bin).args(["-t", "png", "-"]),
+        std::time::Duration::from_secs(8), 128 * 1024 * 1024,
+    )?;
+    if !bytes.starts_with(PNG_MAGIC) {
         return Err(wayland_capture_failed_err("invalid PNG data"));
     }
-    Ok(output.stdout)
+    Ok(bytes)
 }
 
 #[cfg(target_os = "linux")]

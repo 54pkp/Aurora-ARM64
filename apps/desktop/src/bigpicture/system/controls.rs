@@ -285,6 +285,9 @@ enum Request {
     Levels { target: Target, volume: Option<u8>, mute: bool },
     Unmute { target: Target, seen: u16 },
     Switch { from: Target, to: Target },
+    SpeakerFallback { from: Target, to: Target, ceiling: u8 },
+    // Unlike an explicit slider value this request may only reduce the live level.
+    LimitSpeaker { target: Target, ceiling: u8, mute: bool },
 }
 
 #[derive(Clone, Default)]
@@ -298,6 +301,7 @@ struct Job {
     read_audio: bool,
     read_radios: bool,
     read_mixer: bool,
+    read_wifi: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
@@ -317,6 +321,7 @@ impl Job {
             && !self.read_sysfs
             && !self.read_radios
             && !self.read_mixer
+            && !self.read_wifi
             && self.audio.is_none()
             && self.light.is_none()
             && self.radio.is_none()
@@ -423,7 +428,9 @@ struct Report {
 impl Request {
     fn valid_for(&self, audio: &Audio, require_muted: bool) -> bool {
         match self {
-            Self::Switch { from, to } => {
+            Self::LimitSpeaker { target, .. } => audio.current.target == *target
+                && output_to_mixer_device(&audio.current, audio.volume, audio.muted).device_kind == AudioDeviceKind::BuiltInSpeakers,
+            Self::Switch { from, to } | Self::SpeakerFallback { from, to, .. } => {
                 audio.current.target == *from && audio.outputs.iter().any(|o| o.target == *to)
             }
             Self::Unmute { target, seen } => audio.current.target == *target && audio.muted && audio.volume == *seen,
@@ -465,7 +472,9 @@ fn is_preferred_internal_audio(output: &Output) -> bool {
         || text.contains("dock")
         || text.contains("usb")
         || text.contains("bluez")
-        || text.contains("bluetooth");
+        || text.contains("bluetooth")
+        || text.contains("headphone")
+        || text.contains("headset");
     !external
         && (text.contains("speaker")
             || text.contains("internal")
@@ -535,17 +544,66 @@ pub(crate) fn resolve_display_hotplug<'a>(
         .or_else(|| outputs.iter().find(|o| valid(o)))
 }
 
-fn adjust_audio(
-    backend: &mut impl Backend,
+fn adjust_audio<B: Backend>(
+    backend: &mut B,
     request: &Request,
     require_muted: bool,
     allowed: &dyn Fn() -> bool,
+) -> (Option<Audio>, bool) {
+    // Backends without a verified standby read must not guess its level.
+    adjust_audio_with_standby(backend, request, require_muted, allowed, |_, _| None)
+}
+
+fn adjust_audio_with_standby<B: Backend>(
+    backend: &mut B,
+    request: &Request,
+    require_muted: bool,
+    allowed: &dyn Fn() -> bool,
+    read_standby: impl Fn(&mut B, &Target) -> Option<(u16, bool)>,
 ) -> (Option<Audio>, bool) {
     let Some(before) = backend.audio() else { return (None, false) };
     if !allowed() || !request.valid_for(&before, require_muted) {
         return (Some(before), false);
     }
     match request {
+        Request::SpeakerFallback { to, ceiling, .. } => {
+            // Never expose a boosted standby sink and then try to fix it after
+            // the speaker is audible. Failure to establish identity/levels is
+            // not permission to select it. Never issue an unmute here.
+            let Some((level, muted)) = read_standby(backend, to) else { return (Some(before), false) };
+            let safe = audio_mixer::hotplug_volume(level, *ceiling);
+            if level > u16::from(safe) && (!allowed() || !backend.set_volume(to, safe)) {
+                return (backend.audio(), false);
+            }
+            let Some(live) = backend.audio() else { return (None, false) };
+            if !request.valid_for(&live, false) || !allowed()
+                || !read_standby(backend, to).is_some_and(|(v, m)| v <= u16::from(safe) && m == muted) {
+                return (Some(live), false);
+            }
+            let sent = allowed() && backend.select(to);
+            let after = backend.audio();
+            let ok = sent && after.as_ref().is_some_and(|a| &a.current.target == to
+                && a.volume <= u16::from(safe) && a.muted == muted);
+            (after, ok)
+        }
+        Request::LimitSpeaker { target, ceiling, mute } => {
+            let mut live = before;
+            if *mute && !live.muted {
+                let sent = allowed() && backend.set_mute(target, true);
+                let Some(next) = backend.audio() else { return (None, false) };
+                if !sent || !request.valid_for(&next, false) || !next.muted {
+                    return (Some(next), false);
+                }
+                live = next;
+            }
+            let safe = audio_mixer::hotplug_volume(live.volume, *ceiling);
+            if live.volume <= u16::from(safe) { return (Some(live), true); }
+            let sent = allowed() && backend.set_volume(target, safe);
+            let after = backend.audio();
+            let ok = sent && after.as_ref().is_some_and(|a| request.valid_for(a, false)
+                && a.volume == u16::from(safe) && a.muted == live.muted);
+            (after, ok)
+        }
         Request::Switch { to, .. } => {
             let wrote = allowed() && backend.select(to);
             // Never reuse the old device's volume or mute after a switch.
@@ -848,6 +906,45 @@ fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOut
 // The budget applies to the complete set of read-only audio commands, not once per child.
 const DRAWER_LEVEL_BUDGET: Duration = Duration::from_millis(50);
 
+// The legacy Host expresses Bluetooth power as a class operation. Bind its
+// real command boundary to the onboard device without changing independent,
+// explicitly requested Wi-Fi/airplane controls.
+struct OnboardRadioExec<E>(E);
+impl<E: host::Executor> host::Executor for OnboardRadioExec<E> {
+    fn begin(&mut self, deadline: Instant) { self.0.begin(deadline); }
+    fn track_output_policy(&self) -> bool { self.0.track_output_policy() }
+    fn invalidate_radio_cache(&mut self) { self.0.invalidate_radio_cache(); }
+    fn sleep_settle(&mut self, t: Duration) { self.0.sleep_settle(t); }
+    fn ssh_env_active(&self) -> bool { self.0.ssh_env_active() }
+    fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> { self.0.read_proc_net_tcp(path) }
+    fn list_power_supplies(&mut self) -> Option<Vec<String>> { self.0.list_power_supplies() }
+    fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
+        self.0.read_power_supply_field(name, field)
+    }
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        use super::bluez_manager as bt;
+        match (tool, args) {
+            ("rfkill", ["block" | "unblock", "bluetooth"]) => {
+                let raw = self.0.command("rfkill", &["list", "0"])?;
+                let entries = bt::parse_rfkill_list(&raw);
+                let cmd = bt::build_rfkill_bluetooth_cmd(args[0] == "block", bt::find_bluetooth_rfkill(&entries)).ok()?;
+                self.0.command("rfkill", &[&cmd.args[0], &cmd.args[1]])
+            }
+            ("bluetoothctl", ["power", "on" | "off"]) => {
+                let power = if args[1] == "on" { "true" } else { "false" };
+                self.0.command("/usr/bin/busctl", &["--system", "set-property", "org.bluez", "/org/bluez/hci0",
+                    "org.bluez.Adapter1", "Powered", "b", power])
+            }
+            ("bluetoothctl", ["show"]) => {
+                let raw = self.0.command("/usr/bin/cat", &["/sys/class/bluetooth/hci0/address"])?;
+                let mac = bt::normalize_mac(raw.trim()).ok()?;
+                self.0.command("bluetoothctl", &["show", &mac])
+            }
+            _ => self.0.command(tool, args),
+        }
+    }
+}
+
 struct LevelExec<'a, E>(&'a mut E);
 
 impl<E: host::Executor> host::Executor for LevelExec<'_, E> {
@@ -865,15 +962,47 @@ impl<E: host::Executor> host::Executor for LevelExec<'_, E> {
     }
 }
 
+/// Read a named inactive sink with the same index/serial and level parsers
+/// as the regular backend. This adapter only exposes read-only calls; the
+/// selected inactive sink is never advertised to the UI as a real default.
+struct StandbyLevelExec<'a, E> { exec: &'a mut E, target: &'a Target }
+impl<E: host::Executor> host::Executor for StandbyLevelExec<'_, E> {
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        match (self.target, tool, args) {
+            (Target::Pulse { name, .. } | Target::PulsePort { name, .. }, "pactl", ["get-default-sink"]) =>
+                Some(name.clone()),
+            (Target::Pulse { .. } | Target::PulsePort { .. }, "pactl",
+                ["--format=json", "list", "sinks"] | ["list", "short", "sinks"] |
+                ["get-sink-volume" | "get-sink-mute", _]) => self.exec.command(tool, args),
+            (Target::Wire { id, .. }, "wpctl", ["inspect", "@DEFAULT_AUDIO_SINK@"]) =>
+                self.exec.command(tool, &["inspect", &id.to_string()]),
+            (Target::Wire { id, .. }, "wpctl", ["get-volume", seen]) if seen.parse::<u32>().ok() == Some(*id) =>
+                self.exec.command(tool, args),
+            _ => None,
+        }
+    }
+}
+
+fn standby_levels<E: host::Executor>(host: &mut host::Host<E>, target: &Target) -> Option<(u16, bool)> {
+    let audio = host::Host { exec: StandbyLevelExec { exec: &mut host.exec, target } }.audio()?;
+    (&audio.current.target == target).then_some((audio.volume, audio.muted))
+}
+
 fn execute_host<E: host::Executor>(host: &mut host::Host<E>, job: &Job, running: &dyn Fn() -> bool) -> Report {
     if job.read_levels {
         execute(&mut host::Host { exec: LevelExec(&mut host.exec) }, job, running)
     } else {
-        execute(host, job, running)
+        execute_with_audio(host, job, running, |h, req, muted, fresh|
+            adjust_audio_with_standby(h, req, muted, fresh, standby_levels))
     }
 }
 
-fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
+fn execute<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool) -> Report {
+    execute_with_audio(backend, job, running, adjust_audio)
+}
+
+fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool,
+    apply_audio: impl Fn(&mut B, &Request, bool, &dyn Fn() -> bool) -> (Option<Audio>, bool)) -> Report {
     let started = Instant::now();
     backend.begin(started + if job.read_levels { DRAWER_LEVEL_BUDGET } else { Duration::from_secs(3) });
     let mut report = Report::default();
@@ -905,7 +1034,7 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
     if let Some(req) = &job.audio {
         let queued = job.audio_queued_at.or(job.queued_at).unwrap_or(started);
         let audio_fresh = || running() && queued.elapsed() < Duration::from_secs(2);
-        let (audio, ok) = adjust_audio(backend, req, job.require_muted, &audio_fresh);
+        let (audio, ok) = apply_audio(backend, req, job.require_muted, &audio_fresh);
         report.audio = audio;
         report.audio_error = !ok;
     } else if job.read_audio || job.read_levels {
@@ -978,6 +1107,10 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
             report.radio_error = err;
         }
         report.wifi_status = msg;
+    } else if job.read_wifi && running() {
+        // Already on the slow worker; rescan=false never changes radio state.
+        backend.begin(Instant::now() + Duration::from_secs(2));
+        report.wifi = Some(backend.wifi_snapshot(false));
     }
     if job.read_sysfs && running() {
         // A slow audio query must not consume the telemetry budget.
@@ -1082,6 +1215,7 @@ impl State {
             || self.queued.read_audio
             || self.queued.read_radios
             || self.queued.read_mixer
+            || self.queued.read_wifi
             || self.queued.radio.is_some()
             || self.queued.wifi.is_some()
     }
@@ -1133,6 +1267,7 @@ impl State {
             read_audio: std::mem::take(&mut self.queued.read_audio),
             read_radios: std::mem::take(&mut self.queued.read_radios),
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
+            read_wifi: std::mem::take(&mut self.queued.read_wifi),
             radio_queued_at: self.queued.radio_queued_at.take(),
             wifi_queued_at: self.queued.wifi_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
@@ -1235,11 +1370,19 @@ impl State {
                 // Only auto-mute speakers on passive hotplug refreshes when user enabled auto_mute_on_unplug.
                 let allow_auto_mute =
                     job.read_audio && job.audio.is_none() && prefs.auto_mute_on_unplug;
-                if self.unplug_guard.observe_active_output(Some(&dev), allow_auto_mute).is_some()
-                    && self.queued.audio.is_none()
-                {
-                    self.queued.levels(&audio.current.target, None, true);
-                    self.queued.audio_queued_at = Some(now);
+                let mute = self.unplug_guard.observe_active_output(Some(&dev), allow_auto_mute).is_some();
+                if self.queued.audio.is_none() {
+                    let ceiling = prefs.max_safe_volume_pct;
+                    if self.unplug_guard.speaker_needs_cap
+                        && u16::from(audio_mixer::hotplug_volume(audio.volume, ceiling)) < audio.volume {
+                        self.queued.audio = Some(Request::LimitSpeaker {
+                            target: audio.current.target, ceiling, mute,
+                        });
+                        self.queued.audio_queued_at = Some(now);
+                    } else if mute {
+                        self.queued.levels(&audio.current.target, None, true);
+                        self.queued.audio_queued_at = Some(now);
+                    }
                 }
             }
         }
@@ -1250,7 +1393,7 @@ impl State {
             }
             self.mixer_at = Some(Instant::now());
         }
-        if job.wifi.is_some() {
+        if job.wifi.is_some() || job.read_wifi {
             if let Some(wifi) = report.wifi {
                 self.report.wifi = Some(wifi);
             }
@@ -1323,6 +1466,21 @@ impl State {
             self.radios_at = Some(Instant::now());
         }
         if job.read_sysfs {
+            use super::telemetry::Wifi;
+            let old = &self.report.health;
+            let next = &report.health;
+            let new_association = next.wifi == Wifi::Connected &&
+                (old.wifi != Wifi::Connected || old.wifi_details.ssid != next.wifi_details.ssid);
+            if next.wifi != Wifi::Connected || new_association {
+                // Keep saved profiles/AP inventory, never stale "active" badges,
+                // lease, DNS or gateway from the preceding association.
+                if let Some(snap) = &mut self.report.wifi {
+                    snap.detail = None;
+                    for profile in &mut snap.saved { profile.active = false; }
+                    for network in &mut snap.networks { network.in_use = false; }
+                }
+                self.queued.read_wifi = new_association;
+            }
             self.report.health = report.health;
             if self.report.health.bluetooth.power == BluetoothPower::Unknown
                 && let Some(radios) = self.report.radios
@@ -1346,7 +1504,7 @@ impl State {
     fn switching(&self) -> bool {
         [&self.queued, &self.active, &self.active_fast]
             .iter()
-            .any(|j| matches!(j.audio, Some(Request::Switch { .. })))
+            .any(|j| matches!(j.audio, Some(Request::Switch { .. } | Request::SpeakerFallback { .. })))
     }
 
     fn level_fields(&self) -> (Option<(u32, u32, u8)>, Option<(u16, bool)>) {
@@ -1509,6 +1667,8 @@ fn run_slow(shared: Shared, mut host: impl Backend) {
                 return;
             }
             state.complete_slow(result, audio_gen, light_gen);
+            // A passive unplug can enqueue a safety write on the other lane.
+            if state.has_fast_work() { cv.notify_all(); }
             if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
                 std::mem::take(&mut state.wake)
             } else {
@@ -1593,7 +1753,9 @@ impl SystemMonitor {
             .name("bp-sys-ctrl".into())
             .spawn(move || {
                 if let Some(host) = host::Live::new() {
+                    let host = host::Host { exec: OnboardRadioExec(host.exec) };
                     let fast_started = host::Live::new().is_some_and(|fast_host| {
+                        let fast_host = host::Host { exec: OnboardRadioExec(fast_host.exec) };
                         let fast_shared = Arc::clone(&shared);
                         std::thread::Builder::new()
                             .name("bp-sys-fast".into())
@@ -1889,9 +2051,13 @@ impl SystemMonitor {
                 && s.active_fast.audio.is_none()
                 && s.queued.audio.is_none()
             {
-                s.queued.audio = Some(Request::Switch {
-                    from: audio.current.target.clone(),
-                    to: fallback.target.clone(),
+                let from = audio.current.target.clone();
+                let to = fallback.target.clone();
+                s.queued.audio = Some(if is_preferred_internal_audio(fallback) {
+                    let ceiling = s.live_audio_prefs().max_safe_volume_pct;
+                    Request::SpeakerFallback { from, to, ceiling }
+                } else {
+                    Request::Switch { from, to }
                 });
                 switched = true;
             }
@@ -2135,12 +2301,23 @@ impl SystemMonitor {
         std::thread::Builder::new()
             .name("bp-bt-quick-conn".into())
             .spawn(move || {
-                let cmd_opt = match prevalidated_cmd {
-                    Some(cmd) => Some(cmd),
-                    None => pick_first_paired_bt_connect_cmd(&adapter_owned),
-                };
-                if let Some(cmd) = cmd_opt {
-                    let _ = run_bounded_bt_cmd(&cmd, Duration::from_secs(3));
+                // An hci0 label passed to an unscoped bluetoothctl subprocess
+                // does not bind its default controller. Use the actual BlueZ path.
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    let _ = rt.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(3), async {
+                            let cmd = match prevalidated_cmd {
+                                Some(c) => c,
+                                None => {
+                                    let (_, devices) = bluez_manager::native::snapshot(&adapter_owned).await.ok()?;
+                                    let candidate = devices.into_iter().find(|d| d.paired && !d.connected)?;
+                                    build_hci_quick_connect_cmd(&adapter_owned, &candidate.mac).ok()?
+                                }
+                            };
+                            let bus = zbus::Connection::system().await.ok()?;
+                            bluez_manager::native::device_action(&bus, &adapter_owned, &cmd).await.ok()
+                        }).await
+                    });
                 }
                 {
                     let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2174,81 +2351,6 @@ pub(crate) fn build_hci_quick_connect_cmd(
     Ok(cmd)
 }
 
-fn run_bounded_bt_cmd(cmd: &super::bluez_manager::ArgvCommand, timeout: Duration) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let program = if cmd.program == "bluetoothctl" && std::path::Path::new("/usr/bin/bluetoothctl").is_file() {
-        "/usr/bin/bluetoothctl"
-    } else {
-        cmd.program.as_str()
-    };
-    let mut child = Command::new(program)
-        .args(&cmd.args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    let exited_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    if !exited_ok {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(512);
-    child.stdout.take()?.take(32 * 1024).read_to_end(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
-}
-
-fn pick_first_paired_bt_connect_cmd(adapter: &str) -> Option<super::bluez_manager::ArgvCommand> {
-    use super::bluez_manager;
-    if !bluez_manager::is_valid_hci_adapter(adapter) {
-        return None;
-    }
-    let paired_cmd = bluez_manager::ArgvCommand::new("bluetoothctl", ["devices", "Paired"]);
-    bluez_manager::validate_safe_radio_command(&paired_cmd, &[]).ok()?;
-    let paired_out = run_bounded_bt_cmd(&paired_cmd, Duration::from_millis(1200))?;
-    let paired = bluez_manager::parse_bluetoothctl_devices(&paired_out);
-
-    let connected_cmd = bluez_manager::ArgvCommand::new("bluetoothctl", ["devices", "Connected"]);
-    let connected_macs: std::collections::HashSet<String> =
-        if bluez_manager::validate_safe_radio_command(&connected_cmd, &[]).is_ok() {
-            run_bounded_bt_cmd(&connected_cmd, Duration::from_millis(1200))
-                .map(|out| {
-                    bluez_manager::parse_bluetoothctl_devices(&out)
-                        .into_iter()
-                        .map(|d| d.mac)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            std::collections::HashSet::new()
-        };
-
-    let candidate = paired
-        .into_iter()
-        .find(|d| !connected_macs.contains(&d.mac))?;
-    build_hci_quick_connect_cmd(adapter, &candidate.mac).ok()
-}
-
 #[test]
 fn case_refresh_does_not_transfer_held_steps_to_new_levels() {
     let panel = Backlight { path: "panel".into(), max: 7 };
@@ -2278,6 +2380,108 @@ fn case_refresh_does_not_transfer_held_steps_to_new_levels() {
     assert!(status.controls.audio_error && status.controls.light_error);
     assert_eq!(status.volume_percent, Some(10));
     assert_eq!(status.brightness_percent, Some(71));
+}
+
+#[test]
+fn s01_05_audio_sink_removal_falls_back_to_speaker_with_volume_ceiling() {
+    let output = |name: &str, index| Output {
+        target: Target::Pulse { name: name.into(), index }, label: name.into(),
+    };
+    let speaker = output("alsa_output.internal.speaker", 0);
+    let bt = output("bluez_output.AA_BB", 2);
+    let dock = output("hdmi-dock", 3);
+    let sample = |o: &Output, pct, muted| Audio {
+        current: o.clone(), outputs: vec![o.clone()], volume: pct, muted,
+    };
+    #[derive(Default)]
+    struct Mixer { live: Option<Audio>, standby: Option<Audio>, writes: Vec<(Option<u8>, bool)> }
+    impl Backend for Mixer {
+        fn audio(&mut self) -> Option<Audio> { self.live.clone() }
+        fn set_volume(&mut self, target: &Target, level: u8) -> bool {
+            let a = self.live.as_mut().filter(|a| &a.current.target == target)
+                .or_else(|| self.standby.as_mut().filter(|a| &a.current.target == target)).unwrap();
+            a.volume = u16::from(level); self.writes.push((Some(level), a.muted)); true
+        }
+        fn set_mute(&mut self, target: &Target, mute: bool) -> bool {
+            let a = self.live.as_mut().unwrap(); assert_eq!(&a.current.target, target);
+            assert!(mute, "speaker protection never unmutes"); a.muted = mute;
+            self.writes.push((None, mute)); true
+        }
+        fn select(&mut self, to: &Target) -> bool {
+            let ready = self.standby.take().unwrap();
+            assert_eq!(&ready.current.target, to);
+            assert!(ready.volume <= 72, "speaker must already be safe before selection");
+            self.live = Some(ready); true
+        }
+        fn light(&mut self) -> Option<Light> { unreachable!() }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool { unreachable!() }
+        fn telemetry(&mut self) -> Health { unreachable!() }
+    }
+    for (level, muted) in [(145, false), (0, false), (0, true)] {
+        let mut external = sample(&bt, 150, false);
+        external.outputs.push(speaker.clone());
+        let mut mixer = Mixer { live: Some(external), standby: Some(sample(&speaker, level, muted)), ..Default::default() };
+        let request = Request::SpeakerFallback { from: bt.target.clone(), to: speaker.target.clone(), ceiling: 72 };
+        let (after, ok) = adjust_audio_with_standby(&mut mixer, &request, false, &|| true,
+            |m, to| m.standby.as_ref().filter(|a| &a.current.target == to).map(|a| (a.volume, a.muted)));
+        assert!(ok);
+        let after = after.unwrap();
+        assert_eq!((after.volume, after.muted), (level.min(72), muted));
+        assert_eq!(mixer.writes.len(), (level > 72) as usize);
+    }
+    for removed in [&bt, &dock] {
+        for muted in [true, false] {
+            let mut state = State::default();
+            state.audio_prefs_override = Some(AudioUiPrefs { auto_mute_on_unplug: true, max_safe_volume_pct: 72,
+                ..Default::default() });
+            let available = [speaker.clone()];
+            assert_eq!(select_fallback_audio_output(&removed.target, &available), Some(&speaker));
+            for a in [sample(removed, 145, false), sample(&speaker, 140, muted)] {
+                state.queued.read_audio = true; state.next();
+                state.complete(Report { audio: Some(a), ..Default::default() });
+            }
+            let req = state.queued.audio.take().expect("guarded fallback write");
+            let mut mixer = Mixer { live: Some(sample(&speaker, 140, muted)), ..Default::default() };
+            let (after, ok) = adjust_audio(&mut mixer, &req, false, &|| true);
+            let after = after.unwrap(); assert!(ok); assert_eq!(after.volume, 72);
+            assert_eq!(after.muted, muted || removed == &bt);
+            if removed == &bt && !muted { assert_eq!(mixer.writes[0], (None, true)); }
+            mixer.live = Some(sample(&speaker, 0, true)); mixer.writes.clear();
+            let (after, ok) = adjust_audio(&mut mixer, &req, false, &|| true);
+            assert!(ok && mixer.writes.is_empty());
+            assert!(after.is_some_and(|a| a.volume == 0 && a.muted));
+            mixer.live = None;
+            assert_eq!(adjust_audio(&mut mixer, &req, false, &|| true), (None, false));
+        }
+    }
+}
+
+#[test]
+fn s06_net_diag_invalidates_stale_online_snapshot_on_disconnect_and_recovers() {
+    use super::telemetry::Wifi;
+    let mut state = State::default();
+    state.report.health.wifi = Wifi::Connected;
+    let details = |gateway: &str| WifiConnectionDetail { device: "wlan0".into(), ssid: "same".into(),
+        gateway: gateway.into(), dns: vec![gateway.into()], ..Default::default() };
+    state.report.wifi = Some(WifiSnapshot { detail: Some(details("192.0.2.1")),
+        saved: vec![SavedWifiNetwork { name: "same".into(), uuid: "saved-id".into(), active: true }], ..Default::default() });
+    for link in [Wifi::Disconnected, Wifi::Connecting, Wifi::Connected] {
+        state.queued.read_sysfs = true; state.next_slow();
+        state.complete(Report { health: Health { wifi: link, ..Default::default() }, ..Default::default() });
+        let snap = state.report.wifi.as_ref().unwrap();
+        assert!(snap.detail.is_none() && !snap.saved[0].active);
+        assert_eq!(state.queued.read_wifi, link == Wifi::Connected);
+        assert!(state.queued.wifi.is_none(), "never issue a scan/connect/disconnect");
+    }
+    let (refresh, _, _) = state.next_slow();
+    assert!(refresh.read_wifi && !refresh.read_sysfs && refresh.wifi.is_none());
+    let fresh = details("198.51.100.1");
+    state.complete(Report { wifi: Some(WifiSnapshot { detail: Some(fresh.clone()), ..Default::default() }),
+        ..Default::default() });
+    assert_eq!(state.cached().controls.wifi_detail, Some(fresh));
+    let replaced = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\nGENERAL.CON-PATH:/old\nGENERAL.IP4-CONNECTIVITY:4 (full)\nIP4.DNS[1]:192.0.2.1\nGENERAL.CON-PATH:/new\n";
+    assert!(matches!(super::net_diag::parse_nmcli_wifi_readback(replaced),
+        super::net_diag::WifiLinkReadback::NoDnsReported(d) if d.dns.is_empty()));
 }
 
 #[test]

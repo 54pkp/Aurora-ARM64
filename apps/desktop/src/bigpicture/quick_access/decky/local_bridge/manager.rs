@@ -204,10 +204,12 @@ impl ManagerConfig {
         }
     }
 
-    /// Declared Wine Cellar read-only bridges keep page services read-only;
-    /// generalized loopback WS proxy does not force normal plugins read-only.
+    /// Local bridge read-only policy (`WritePolicy::ReadOnly` + `localBridge.readOnly`)
+    /// is enforced on the WS `Task` channel independently and does not lock down
+    /// the plugin page's host services (`standard.rs` per-call confirmation and
+    /// isolated `decky-storage/`). NPU plugins remain governed by their own lock.
     pub(in super::super) fn forces_read_only(&self) -> bool {
-        matches!(self.mode, BridgeMode::Declared(_))
+        false
     }
 }
 

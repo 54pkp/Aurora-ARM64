@@ -371,14 +371,26 @@ pub(super) enum SendGuard {
 pub(super) fn evaluate_send_guard(connected: bool, draft: &str) -> SendGuard {
     if !connected {
         SendGuard::Offline
-    } else if !draft.chars().any(|ch| !is_stripped_control(ch) && !ch.is_whitespace()) {
+    } else if !super::super::chat_drafts::has_visible_content(draft) {
         SendGuard::EmptyDraft
     } else {
         SendGuard::Ready
     }
 }
 
-#[allow(dead_code)]
+fn preserve_blocked_composer(bp: &mut super::BigPicture, target: super::ChatTarget, guard: SendGuard) {
+    if guard == SendGuard::Ready { return; }
+    bp.drafts.cancel_confirmation();
+    if bp.focus.current == Some(super::Id::unique(("bp-chat-send", target))) {
+        let input = super::chat_input_id();
+        bp.focus.current = Some(input);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.preferred = Some(input);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn send_guard_feedback(guard: SendGuard) -> Option<&'static str> {
     match guard {
         SendGuard::Ready => None,
@@ -745,9 +757,8 @@ pub(super) fn header(
     }
     let signed_in = is_signed_in(state);
     let online = state.online() && signed_in;
-    if evaluate_send_guard(online, &bp.drafts.text) != SendGuard::Ready {
-        bp.drafts.cancel_confirmation();
-    }
+    let send_guard = evaluate_send_guard(online, &bp.drafts.text);
+    preserve_blocked_composer(bp, target, send_guard);
     let (cached, cursor) = match target {
         ChatTarget::Friend(id) => (state.chats.contains_key(&id), None),
         ChatTarget::Group(group, room) => {
@@ -769,7 +780,13 @@ pub(super) fn header(
         .ctx()
         .data(|d| d.get_temp::<History>(key))
         .unwrap_or_default();
-    let fresh_view = history.bind_scope(scope) || opened;
+    let changed_scope = history.bind_scope(scope);
+    if changed_scope {
+        // The URL-confirmation overlay is keyed by target outside this module.
+        // A stale account/room must never supply the next reader's URL prompt.
+        ui.ctx().data_mut(|d| d.remove::<Option<String>>(Id::unique(("bp-chat-pending-url", target))));
+    }
+    let fresh_view = changed_scope || opened;
     let mut step = history.step(now, fresh_view, online, false);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
@@ -906,7 +923,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave9b_suspended_and_pending_drafts_do_not_cross_account_or_logout() {
+    fn c02_08_chat_drafts_and_history_isolate_strictly_across_account_switch() {
         use super::super::{BigPicture, ChatTarget};
         let target = ChatTarget::Friend(9);
         let mut bp = BigPicture::default();
@@ -915,11 +932,24 @@ mod tests {
         state.phase = client::state::Phase::LoggedIn;
         bind_draft_view(&mut bp, &state);
         bp.drafts.select(Some(target));
+        let mut history = History::default();
+        let now = Instant::now();
+        history.bind_scope(super::super::Id::unique((state.steam_id, target)));
+        history.older = Some(((10, 1), now));
         bp.drafts.text = "owner seven draft".into();
+        let guard = evaluate_send_guard(false, &bp.drafts.text);
+        assert_eq!(guard, SendGuard::Offline);
+        bp.focus.current = Some(super::super::Id::unique(("bp-chat-send", target)));
+        preserve_blocked_composer(&mut bp, target, guard);
+        assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+        assert_eq!(bp.drafts.text, "owner seven draft");
+        assert!(!preview_text(&bp.drafts.text, true).contains("owner seven"));
         bp.drafts.rendered(target);
         bp.drafts.request(target);
         bp.drafts.suspend(3);
         state.steam_id = 8;
+        assert!(history.bind_scope(super::super::Id::unique((state.steam_id, target))));
+        assert!(history.older.is_none() && history.requested.is_none());
         bind_draft_view(&mut bp, &state);
         bp.drafts.select(Some(target));
         assert!(bp.drafts.resume().is_none());

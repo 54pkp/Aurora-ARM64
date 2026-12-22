@@ -5561,3 +5561,5 @@
 "FFmpeg could not export the clip" = "FFmpeg no pudo exportar el clip"
 "Trim end exceeds source duration" = "El final del recorte supera la duración del archivo fuente"
 "Trim produced an empty clip" = "El recorte generó un clip vacío"
+"Market region unavailable or restricted. Selling is disabled." = "La región del mercado no está disponible o está restringida. La venta está deshabilitada."
+"Wallet currency unavailable. Selling is disabled." = "La divisa de la cartera no está disponible. La venta está deshabilitada."

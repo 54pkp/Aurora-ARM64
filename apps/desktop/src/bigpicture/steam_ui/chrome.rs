@@ -592,19 +592,24 @@ fn paint_top_bar_chrome(
 
     // 9. Tabular-nums clock.
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
-        paint::line(
-            p,
-            layout.clock_rect.center(),
-            Align2::CENTER_CENTER,
-            state.clock_text,
-            if odin_home {
-                w::font_bold(SpTypography::HEADER_STATUS * s)
-            } else {
-                tabular_status_font(s)
-            },
-            SpPalette::HIGH_EMPHASIS,
-            layout.clock_rect.width(),
-        );
+        let cell = layout.clock_rect;
+        let mut font = if odin_home {
+            w::font_bold(SpTypography::HEADER_STATUS * s)
+        } else {
+            tabular_status_font(s)
+        };
+        // Keep the complete localized clock (including AM/PM) in its own
+        // cell at fractional scale; do not elide digits or steal avatar space.
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let measured = p.layout_no_wrap(state.clock_text.to_owned(), font.clone(), ink);
+        let fit = (cell.width() / measured.size().x.max(1.0))
+            .min(cell.height() / measured.size().y.max(1.0)).min(1.0);
+        font.size *= fit;
+        let galley = if fit < 1.0 {
+            p.layout_no_wrap(state.clock_text.to_owned(), font, ink)
+        } else { measured };
+        let origin = Align2::CENTER_CENTER.anchor_size(cell.center(), galley.size()).min;
+        p.with_clip_rect(cell).galley(origin, galley, ink);
     }
 
     // 10. Square 32×32px user avatar with 2px micro-radius & focused cell inversion.

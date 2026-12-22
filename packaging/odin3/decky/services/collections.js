@@ -62,7 +62,7 @@ function snapshot(data, scope) {
 }
 
 export function createCollections(bridge, apps, scope, hasLogin = () => false) {
-  let active = true, records, visible;
+  let active = true, records, visible, nextProvisional = 0;
   const operations = new Map(), deleted = new Map();
   const allowedId = value => {
     const id = extractAppId(value);
@@ -110,11 +110,12 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     return active && bridge.live !== false && bridge.readOnly !== true;
   }
 
-  function open({id, name, members}, readOnlyRow = false) {
+  function open({id, name, members}, readOnlyRow = false, provisionalId = undefined) {
     const source = records;
     const staged = new Set();
     const removed = new Set();
-    let currentId = id;
+    let persisted = id !== undefined;
+    let currentId = id ?? provisionalId;
     let currentMembers = members, edits = 0;
     function current() {
       if (source !== records) throw bridge.failure("collectionStore");
@@ -179,29 +180,33 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (appids.length > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.Save");
         }
-        if (currentId !== undefined && !source.has(currentId)) throw bridge.failure("collectionStore.Save");
+        if (persisted && !source.has(currentId)) throw bridge.failure("collectionStore.Save");
         const key = keyFor(cleanName);
-        const known = currentId === undefined ? [...source.values()].find(row => keyFor(row.name) === key) : source.get(currentId);
+        const known = !persisted ? [...source.values()].find(row => keyFor(row.name) === key) : source.get(currentId);
         // A complete host snapshot can prove this is already the desired
         // shelf. A prior staged/local optimistic projection cannot.
         if (!operations.has(key) && known?.disclosed && known.members.size === appids.length &&
             appids.every(value => known.members.has(value))) {
-          currentId = known.id; currentMembers = known.members; staged.clear(); removed.clear();
+          currentId = known.id; persisted = true; currentMembers = known.members; staged.clear(); removed.clear();
           return true;
         }
         const revision = edits;
+        const expectedId = persisted ? currentId : undefined;
         const res = await submit(source, cleanName, "collection_sync_local", appids, result => {
-          if (!receipt(result, cleanName, currentId, appids.length)) return false;
-          const target = source.get(result?.id ?? currentId);
+          if (!receipt(result, cleanName, expectedId, appids.length)) return false;
+          const target = source.get(result?.id ?? expectedId);
           return !target || keyFor(target.name) === key;
         });
         current();
-        if (res && typeof res === "object" && typeof res.id === "string") currentId = res.id;
+        if (res && typeof res === "object" && typeof res.id === "string") {
+          currentId = res.id;
+          persisted = true;
+        }
         currentMembers = new Set(appids);
         // Do not drop edits made while confirmation was open.
         if (edits === revision) { staged.clear(); removed.clear(); }
         deleted.delete(keyFor(cleanName));
-        if (currentId !== undefined && records) {
+        if (persisted && currentId !== undefined && records) {
           records.set(currentId, {id: currentId, name: cleanName, members: currentMembers});
         }
         return true;
@@ -212,7 +217,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (readOnlyRow || !canWrite() || !cleanName) {
           throw bridge.failure("collectionStore.Delete");
         }
-        if (currentId === undefined) throw bridge.failure("collectionStore.Delete");
+        if (!persisted || currentId === undefined) throw bridge.failure("collectionStore.Delete");
         const key = keyFor(cleanName);
         if (!source.has(currentId)) {
           if (deleted.get(key)?.id === currentId) return true;
@@ -295,7 +300,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
           }
         }
       }
-      return open({id: undefined, name: cleanName, members}, false);
+      return open({id: undefined, name: cleanName, members}, false, `aurora-local-pending-${++nextProvisional}`);
     },
     async RemoveAppsFromCollection(name, removals) {
       ready();

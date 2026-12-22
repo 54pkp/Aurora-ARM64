@@ -43,9 +43,18 @@ impl AccountScope {
     /// True if `state` still matches both the same viewer and the same verified
     /// live family identity.
     pub fn matches_live(self, state: &State) -> bool {
-        Self::current(state) == Some(self)
+        state.online() && Self::current(state) == Some(self)
     }
 }
+
+// Reuse the worker-issued connection identity without extending the lifetime
+// of the authority that owns it. Account ID alone cannot distinguish relogin.
+#[derive(Debug, Clone)]
+struct Generation(std::sync::Weak<()>);
+impl PartialEq for Generation {
+    fn eq(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
+}
+impl Eq for Generation {}
 
 /// Binds a cached projection or UI notice to a single [`AccountScope`].
 /// Reading the value after an account switch, logout, offline transition, or
@@ -53,12 +62,30 @@ impl AccountScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedValue<T> {
     scope: AccountScope,
+    generation: Option<Generation>,
+    role: Option<FamilyRole>,
     value: T,
 }
 
 impl<T> ScopedValue<T> {
     pub fn new(state: &State, value: T) -> Option<Self> {
-        Some(Self { scope: AccountScope::current(state)?, value })
+        state.online().then_some(())?;
+        Some(Self {
+            scope: AccountScope::current(state)?,
+            generation: state.inventory_access.as_ref().map(|key| Generation(std::sync::Arc::downgrade(key))),
+            role: verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role)),
+            value,
+        })
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        self.scope.matches_live(state)
+            && self.role == verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role))
+            && match (&self.generation, &state.inventory_access) {
+                (Some(old), Some(now)) => old.0.ptr_eq(&std::sync::Arc::downgrade(now)),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     pub fn scope(&self) -> AccountScope {
@@ -67,18 +94,18 @@ impl<T> ScopedValue<T> {
 
     /// Borrow the value only while `state` matches the exact scope it was bound to.
     pub fn get(&self, state: &State) -> Option<&T> {
-        self.scope.matches_live(state).then_some(&self.value)
+        self.matches(state).then_some(&self.value)
     }
 
     /// Consume the value only if `state` still matches its bound scope.
     pub fn into_if_current(self, state: &State) -> Option<T> {
-        self.scope.matches_live(state).then_some(self.value)
+        self.matches(state).then_some(self.value)
     }
 
     /// Clear `slot` if its bound scope is no longer current, otherwise return a
     /// reference to its inner value.
     pub fn retain_current<'a>(slot: &'a mut Option<Self>, state: &State) -> Option<&'a T> {
-        if slot.as_ref().is_some_and(|entry| !entry.scope.matches_live(state)) {
+        if slot.as_ref().is_some_and(|entry| !entry.matches(state)) {
             *slot = None;
         }
         slot.as_ref().map(|entry| &entry.value)
@@ -223,6 +250,25 @@ impl AppFamilyStatus {
     }
 }
 
+/// Apply a session event, retiring *all* family-derived state across boundaries.
+/// Call at the reducer entry, including when the next login has the same SteamID.
+pub fn apply_scoped_event(state: &mut State, event: &crate::Event) {
+    use crate::Event;
+    let reset = matches!(event, Event::Connecting | Event::LoggedIn { .. } |
+        Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) |
+        Event::ConnectionError { .. }) || matches!(event, Event::Link(link) if *link != crate::Link::Online);
+    if reset {
+        state.family = None;
+        state.family_running = None;
+        state.family_action = None;
+    }
+    if matches!(event, Event::Family { .. } | Event::FamilyRunningApps { .. } | Event::FamilyAction(_))
+        && (!state.online() || viewer(state).is_none()) {
+        return;
+    }
+    state.apply(event);
+}
+
 /// Active non-demo logged-in SteamID, or `None`.
 pub fn viewer(state: &State) -> Option<SteamId> {
     (state.phase == Phase::LoggedIn && state.steam_id != 0 && state.account != "demo").then_some(state.steam_id)
@@ -262,7 +308,7 @@ pub fn verified_family(state: &State) -> Option<(SteamId, &Family)> {
         return None;
     }
     let status = state.family.as_ref()?.as_ref().ok()?;
-    if status.invites.iter().any(|i| i.family_id == 0 || i.inviter == me) {
+    if !status_matches_viewer(me, status) {
         return None;
     }
     let group = status.family.as_ref()?;
@@ -319,7 +365,7 @@ pub fn copy_source(state: &State, app_id: AppId) -> CopySource {
     let Some(Ok(status)) = &state.family else {
         return CopySource::Unknown;
     };
-    if status.invites.iter().any(|i| i.family_id == 0 || i.inviter == me) {
+    if !status_matches_viewer(me, status) {
         return CopySource::Unknown;
     }
     let Some(group) = &status.family else {
@@ -542,6 +588,10 @@ pub fn state_fingerprint(state: &State) -> u64 {
     if let Some((me, group)) = verified_family(state) {
         group.id.hash(&mut h);
         group.members.len().hash(&mut h);
+        for member in &group.members {
+            member.steam_id.hash(&mut h);
+            std::mem::discriminant(&member.role).hash(&mut h);
+        }
         for app in &group.shared {
             app.app_id.hash(&mut h);
             app.excluded.hash(&mut h);
@@ -606,6 +656,38 @@ mod tests {
         s.apply(&Event::LoggedIn { steam_id: me, account: "alice".into() });
         s.apply(&Event::Family { steam_id: me, result: Ok(status) });
         s
+    }
+
+    #[test]
+    fn n08_05_family_restrictions_clear_across_logout_and_account_switch() {
+        let family = make_family(10, &[7, 8],
+            vec![SharedApp { app_id: 400, owners: vec![8], ..Default::default() }], vec![]);
+        let mut s = logged_in_state(7, family.clone());
+        s.inventory_access = Some(std::sync::Arc::new(()));
+        let mut cached = ScopedValue::new(&s, FamilyRole::Adult);
+        s.inventory_access = Some(std::sync::Arc::new(()));
+        assert!(ScopedValue::retain_current(&mut cached, &s).is_none() && cached.is_none());
+        let mut cached = ScopedValue::new(&s, FamilyRole::Adult);
+        let mut child = family.clone();
+        child.role = FamilyRole::Child;
+        child.family.as_mut().unwrap().members[0].role = FamilyRole::Child;
+        apply_scoped_event(&mut s, &Event::Family { steam_id: 7, result: Ok(child) });
+        assert!(ScopedValue::retain_current(&mut cached, &s).is_none() && cached.is_none());
+        for boundary in [Event::Link(Link::Offline), Event::LoggedOut { reason: String::new() },
+            Event::LoggedIn { steam_id: 8, account: "child".into() },
+            Event::LoggedIn { steam_id: 7, account: "alice".into() }] {
+            let mut s = logged_in_state(7, family.clone());
+            assert!(verified_family(&s).is_some());
+            apply_scoped_event(&mut s, &boundary);
+            assert!(s.family.is_none() && s.family_running.is_none() && s.family_action.is_none());
+            assert!(verified_family(&s).is_none());
+            assert!(!inspect(&s, 400).is_borrowed());
+            if !s.online() {
+                apply_scoped_event(&mut s, &Event::Family { steam_id: 7, result: Ok(family.clone()) });
+                apply_scoped_event(&mut s, &Event::Link(Link::Online));
+                assert!(s.family.is_none());
+            }
+        }
     }
 
     #[test]

@@ -9,8 +9,60 @@ const TAP: Duration = Duration::from_millis(650);
 // checks remain authoritative and can revoke an offer much earlier.
 const MAX_HANDOFF_REVIEW: Duration = Duration::from_secs(5 * 60);
 
+// Per-login UI witness, revoked by the existing account-change hook even
+// when logout and login are delivered between two paints. Inputs hold Weak
+// references and cannot keep a retired login alive.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct LoginWatch {
+    observed: bool,
+    owner_steam_id: model::SteamId,
+    login_generation: u64,
+    witness: Option<std::sync::Arc<()>>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LoginWatch {
+    pub(super) fn retire(&mut self) {
+        self.observed = true;
+        self.witness = None;
+        self.owner_steam_id = 0;
+        self.login_generation = self.login_generation.wrapping_add(1);
+    }
+
+    pub(super) fn observe(&mut self, state: &client::State) -> bool {
+        let owner = if state.phase == client::state::Phase::LoggedIn { state.steam_id } else { 0 };
+        if self.observed && owner == self.owner_steam_id { return false; }
+        self.retire();
+        self.owner_steam_id = owner;
+        self.witness = (owner != 0).then(|| std::sync::Arc::new(()));
+        true
+    }
+
+    fn stamp(&self) -> LoginStamp {
+        LoginStamp { owner_steam_id: self.owner_steam_id, login_generation: self.login_generation,
+            witness: self.witness.as_ref().map(std::sync::Arc::downgrade) }
+    }
+}
+
+#[derive(Clone)]
+struct LoginStamp {
+    owner_steam_id: model::SteamId,
+    login_generation: u64,
+    witness: Option<std::sync::Weak<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RequestKey {
+    // Older desktop callers without the ARM session observer still have
+    // the engine's globally unique request and its per-notice owner check.
+    login: Option<(model::SteamId, u64)>,
+    request_id: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Input {
+    login: Option<LoginStamp>,
     back: bool,
     next: Option<bool>,
     down: Option<Button>,
@@ -39,6 +91,8 @@ impl Input {
 
     pub(crate) fn take(bp: &mut BigPicture) -> Self {
         let mut input = Self::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if bp.odin.handoff_login.observed { input.login = Some(bp.odin.handoff_login.stamp()); }
         let tap = bp.handoff_tap.take();
         if bp.active {
             bp.modal_keys.clear();
@@ -103,19 +157,19 @@ impl Input {
 #[derive(Clone, Copy)]
 struct ReviewWindow {
     layer: egui::LayerId,
-    id: u64,
+    key: RequestKey,
     created: Instant,
     resolved: bool,
 }
 
 pub(crate) struct Consent {
     created: Instant,
-    bound_request: Option<u64>,
+    bound_request: Option<RequestKey>,
     shown: Option<u64>,
     last_frame: Option<u64>,
     selected: Option<Instant>,
     held: Option<(Button, f64)>,
-    resolved_request: Option<u64>,
+    resolved_request: Option<RequestKey>,
 }
 
 impl Default for Consent {
@@ -163,25 +217,35 @@ impl Consent {
     ) -> Option<bool> {
         let cancel = &modal.inner.0;
         let ctx = &cancel.ctx;
-        // A Consent belongs to the notice constructed by the current login.
-        // Never pair its pending press with another notice's release.
-        if self.bound_request.is_some_and(|id| id != request_id) {
+        let login = input.login.as_ref().map(|s| (s.owner_steam_id, s.login_generation));
+        let key = RequestKey { login, request_id };
+        let revoked = input.login.as_ref().is_some_and(|s| s.owner_steam_id == 0
+            || s.witness.as_ref().is_some_and(|w| w.strong_count() == 0));
+        if revoked || self.bound_request.is_some_and(|old| old.login != login) {
+            // Fail closed before looking at an A release, key, pointer or Back.
+            let first = self.resolved_request.is_none();
+            self.resolved_request = Some(self.bound_request.unwrap_or(key));
+            self.reset_interaction();
+            cancel.request_focus();
+            return first.then_some(false);
+        }
+        if self.bound_request.is_some_and(|old| old != key) {
             self.reset_interaction();
             cancel.request_focus();
             return None;
         }
-        self.bound_request = Some(request_id);
+        self.bound_request = Some(key);
         let slot = egui::Id::unique("aurora-steam-handoff-review-window");
         let mut window = ctx.data_mut(|d| {
             let old = d.get_temp::<ReviewWindow>(slot);
-            let current = old.filter(|w| w.layer == cancel.layer_id && w.id == request_id)
+            let current = old.filter(|w| w.layer == cancel.layer_id && w.key == key)
                 .unwrap_or(ReviewWindow {
-                    layer: cancel.layer_id, id: request_id, created: self.created, resolved: false,
+                    layer: cancel.layer_id, key, created: self.created, resolved: false,
                 });
             d.insert_temp(slot, current);
             current
         });
-        if self.resolved_request == Some(request_id) || window.resolved {
+        if self.resolved_request == Some(key) || window.resolved {
             self.reset_interaction();
             return None;
         }
@@ -197,7 +261,7 @@ impl Consent {
             Some(false)
         };
         if decision.is_some() {
-            self.resolved_request = Some(request_id);
+            self.resolved_request = Some(key);
             self.reset_interaction();
             window.resolved = true;
             ctx.data_mut(|d| d.insert_temp(slot, window));
@@ -437,6 +501,40 @@ mod tests {
             ));
         });
         decision
+    }
+
+    #[test]
+    fn g03_06_handoff_consent_invalidates_immediately_on_account_or_generation_change() {
+        for (next_owner, logout) in [(12, false), (11, false), (0, true)] {
+            let ctx = Context::default();
+            let mut gate = Consent::default();
+            let now = gate.created;
+            let mut state = client::State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.steam_id = 11;
+            let mut watch = LoginWatch::default();
+            assert!(watch.observe(&state));
+            for _ in 0..3 {
+                assert_eq!(request_frame(&ctx, &mut gate, 8, Input { login: Some(watch.stamp()), ..Default::default() }, now), None);
+            }
+            gate.selected = Some(now); gate.held = Some((Button::Key(Key::Enter), 0.0));
+            let prior = watch.stamp();
+            if next_owner == 11 { watch.retire(); } // same account, new login before the next paint
+            state.steam_id = next_owner;
+            if logout { state.phase = client::state::Phase::LoggedOut; }
+            assert!(watch.observe(&state));
+            assert!(prior.witness.unwrap().upgrade().is_none());
+            let input = || Input { login: Some(watch.stamp()), up: Some(Button::Key(Key::Enter)), ..Default::default() };
+            assert_eq!(request_frame(&ctx, &mut gate, 8, input(), now), Some(false));
+            assert!(gate.selected.is_none() && gate.held.is_none());
+            assert_eq!(request_frame(&ctx, &mut gate, 8, input(), now), None);
+            if !logout {
+                // A newly issued notice must not inherit a prior owner's cached window.
+                let mut fresh = Consent::default();
+                assert_eq!(request_frame(&ctx, &mut fresh, 8, input(), now), None);
+                assert_ne!(fresh.bound_request.unwrap().login, gate.bound_request.unwrap().login);
+            }
+        }
     }
 
     #[test]

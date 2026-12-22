@@ -852,13 +852,14 @@ fn paint_uninstall_button(
         );
     }
     let p = p.with_clip_rect(rect.intersect(clip));
-    let mut job = LayoutJob::simple(
-        label.to_owned(), w::font_medium(SpTypography::FIELD_LABEL * s), ink,
-        (rect.width() - 12.0 * s).max(1.0),
-    );
-    job.wrap.max_rows = 1;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
+    // Measure the entire action label before drawing. A narrow localized
+    // confirmation must not hide the part that distinguishes it from Cancel.
+    let mut font = w::font_medium(SpTypography::FIELD_LABEL * s);
+    let measured = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
+    let fit = ((rect.width() - 12.0 * s).max(1.0) / measured.size().x.max(1.0))
+        .min(rect.height() / measured.size().y.max(1.0)).min(1.0);
+    font.size *= fit;
+    let galley = if fit < 1.0 { p.layout_no_wrap(label.to_owned(), font, ink) } else { measured };
     p.galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, ink);
     hit
 }
@@ -1958,6 +1959,29 @@ mod tests {
         assert!(laid_out.1, "focused Cancel must be wholly reachable in the scrolled viewport");
         assert_eq!(frame(None, true, false).0, (None, false));
         assert_eq!(frame(None, true, true).0, (None, true));
+    }
+
+    #[test]
+    fn steam_ui_chrome_and_modals_keep_40px_bars_and_cancel_first_focus_at_150pct() {
+        use super::super::chrome::{header_height, footer_height};
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(560.0, 480.0));
+        let scale = 1.5;
+        assert_eq!(header_height(viewport, scale), 40.0 * scale);
+        assert_eq!(footer_height(viewport, scale), 40.0 * scale);
+        assert_eq!(pin_error_shake_offset_px(0.05, true), 0.0);
+        let ctx = egui::Context::default();
+        let spec = uninstall_confirm_spec(42, "Fixture", "1 MB", String::new(), false);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        for _ in 0..2 {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, viewport, scale, 1.0, 0.0, true, &spec);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!intent.confirm_focused && !intent.confirm_activated && !intent.cancel_activated);
+            });
+            assert_finite(&flat_shapes(&out));
+        }
     }
 
     #[test]

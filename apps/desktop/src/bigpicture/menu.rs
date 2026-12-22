@@ -8,7 +8,7 @@ use super::steam_ui;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
     effective_availability, ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, DownloadConsent,
-    managed_desktop_switch_target, request_managed_desktop_switch,
+    managed_desktop_switch_target,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
@@ -289,7 +289,7 @@ impl DesktopSwitchReview {
 
     fn permits(&mut self, target: Option<&DesktopTarget>, state: &client::State) -> bool {
         target == Some(&self.target) && state.playing.is_none() && self.game_revision == state.playing_revision
-            && self.download_consent.recheck(state, &mut self.modal)
+            && self.download_consent.recheck_modal(state, &mut self.modal)
     }
 
     fn context(state: &client::State) -> ConfirmContext {
@@ -600,7 +600,14 @@ impl Menu {
             return false;
         }
         if let Some(old) = &self.reviewed {
-            if old.download_consent == state.download_consent { return true; }
+            let unchanged = match (&old.download_consent, &state.download_consent) {
+                (Some(before), Some(live)) => before.recheck(live, || {
+                    if let Some(g) = &mut self.desktop_switch { g.modal.cancel(); }
+                }),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged { return true; }
             // The account, game and power capability still match. Reopen just this
             // question on Cancel; clear all old controller/keyboard activation.
             let view = self.view;
@@ -1144,9 +1151,22 @@ pub(super) fn show_with_picture_scale(
             }
             let target = menu.desktop_switch.take()
                 .and_then(|guard| guard.confirm(desktop_target.as_ref(), &f.app.state));
-            if let Some((launcher, handoff)) = target
-                && request_managed_desktop_switch(&launcher, &handoff).is_ok()
-            {
+            let switched = target.is_some_and(|(launcher, handoff)| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { bp.odin.switch_managed_desktop(&f.app._rt, &launcher, &handoff) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    // No process-local Odin guard; still require a real passthrough readback.
+                    super::system::power::request_managed_desktop_switch(&launcher, &handoff,
+                        || super::system::power::desktop_mode_receipt(&f.app._rt)).is_ok()
+                }
+            });
+            if switched {
+                bp.handoff_tap = None;
+                bp.queued.clear();
+                bp.modal_keys.clear();
+                bp.pointer_hint = None;
+                let _ = bp.focus_arbitrator.close_all_overlays();
                 // Use the ordinary viewport-close path only AFTER the existing
                 // wrapper acknowledged and we verified the published intent.
                 f.app.exiting = true;

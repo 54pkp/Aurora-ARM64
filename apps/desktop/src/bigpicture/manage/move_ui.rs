@@ -707,6 +707,10 @@ pub(super) fn show(
     };
     let source_lib = local::odin_storage::scanned_library(&g.library).ok();
     let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
+    // Preserve only a path hint, not a review or permission to move.
+    // Scope it to this owner, game and page visit.
+    let remembered = Id::unique(("move-picked-destination", visit.account, id, bp.page_since.to_bits()));
+    let picked = ui.ctx().data(|d| d.get_temp::<PathBuf>(remembered));
     let had_review = bp.manage.review.is_some();
     let next = bp.manage.next_focus.take();
     let mut review = bp.manage.review.take().filter(|r| {
@@ -938,7 +942,11 @@ pub(super) fn show(
     }
     let mut seen = std::collections::HashSet::new();
     let mut focused_note: Option<String> = None;
-    for (dest, _) in bp.manage.move_targets.clone() {
+    let mut targets = bp.manage.move_targets.clone();
+    if let Some(path) = &picked && !targets.iter().any(|(dest, _)| dest == path) {
+        targets.push((path.clone(), None));
+    }
+    for (dest, _) in targets {
         let dest_present = f.app.local.libraries.contains(&dest);
         let dest_lib = dest_present
             .then(|| local::odin_storage::scanned_library(&dest).ok())
@@ -971,7 +979,11 @@ pub(super) fn show(
             busy,
             choice.as_ref().map(|_| ()).map_err(|e| *e),
         );
-        let status = move_target_status(state);
+        let status = if picked.as_ref() == Some(&dest)
+            && matches!(state, MoveTargetState::Storage(StorageError::Unavailable | StorageError::LibraryChanged))
+        {
+            t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
+        } else { move_target_status(state) };
         if next == Some(Id::unique(("bp-manage-move", id, &dest))) {
             bp.preferred = next;
             bp.focus.current = None;
@@ -998,6 +1010,7 @@ pub(super) fn show(
                 continue;
             }
             if let Ok(selection) = choice {
+                ui.ctx().data_mut(|d| d.insert_temp(remembered, dest.clone()));
                 // Use the full copy budget unless both reviewed steamapps directories
                 // share a kernel mount and device (not merely equal mountpoint strings).
                 let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
