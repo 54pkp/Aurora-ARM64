@@ -824,3 +824,10 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`W06.02` 转通过**：`TUNIC (553420)` 真机实测 `status-553420.json` 实时输出 `fg_active=true, multiplier=2, actual_gen_frames=184, native_fps=60.06, output_fps=120.13` 且 MangoHud 叠层显示 `119 FPS`（备注：`aurora.wave39b` 待复验 Wine 标题栏无边框）。
 - **`P02a.03` 转通过**：QAM 性能面板帧率限制 `off -> 30 -> off` 独立回读 `perf_profiles.json` 闭环。
 - **P0 性能硬红线**：`Balanced` 5 条 P0 性能硬红线全通关（`Home` 静置 `2.87% CPU` & `0.91–0.99 Hz`、`blank-frame=0`）。
+
+## Wave 39B 实机回填（QA-v16）
+
+- 范围：Odin 3 实机基于 `aurora.wave39b` 及新版私有 `libwlroots-0.20.so` 执行定向验收，严守零虚报原则（`P06a.01–.05`、`P06d.04/.05`、`P06e.02` SGSR 超分编辑与 `P06e.03` 修改后取消等未覆盖子项均维持原状态）。
+- **`N02.08` 转通过（`N02` 7/10 维持开发中）**：`aurora.wave39b` 实机 `StoreApp -> 作为礼物购买...` 弹出安全预确认，默认焦点 `取消`，实测 `B` 与默认焦点 `A` 均干净取消回 `StoreApp`，0 跳转/0 扣款/0 购物车残留。
+- **`P06e.01` / `P06e.04` / `P06e.05` 转通过（`P06e` 3/5 维持开发中）**：QAM 第 7 个 Decky 图标解锁、Decky Loader v3.3.1 8/8 加载；`LSFG-VK + SGSR` 原生 `Access::Confirm` 弹窗拒绝/仅允许这一次双向闭环；完整中文面板加载，按 `A` 切补帧为 `关闭` 触发 `update_settings` 确认并写回配置，`LSFG 3× -> LSFG 关` 徽章更新；Wave 37A `ToggleField`/`focus.js` 焦点丝滑下移不再卡死；测后 100% 恢复原值。
+- **Wave 37B/38B 私有 `libwlroots-0.20.so` 实机闭环**：私有 `libwlroots-0.20.so`（`194497cd...`）已在 `agy-qa-sway.service`（PID `61791`）实机加载（`/proc/61791/maps` 实证），静置零 141k/s 自旋（`0.9% -> 0.2% CPU`，`Page-flip failed=0`），并完成真实 Gamescope 优雅 `SIGTERM`→新版 Sway 热切闭环（`DPU_ERR=0`）。

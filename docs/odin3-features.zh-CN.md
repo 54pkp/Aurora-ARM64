@@ -692,7 +692,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N02.05 | 钱包外部跳转并返回 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.06 | 购买历史 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.07 | 购买确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控订单 |
-| N02.08 | 送礼取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控收件人 |
+| N02.08 | 送礼取消 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · `aurora.wave39b` 实机 `StoreApp -> 作为礼物购买...` 弹出安全预确认，默认焦点 `取消`，`B` 与默认焦点 `A` 均干净取消回 `StoreApp`，0 跳转/0 扣款/0 购物车残留 |
 | N02.09 | 退款确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试订单 |
 | N02.10 | 地区限制提示 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · 只读商店按当前区域过滤受限条目，红线禁切区触发 |
 | N03.01 | 好友在线状态 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -894,11 +894,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 当前等待画面，未取得运行中游戏原生帧与补帧后输出的成对读数。 |
 | P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 面板可浏览，未在原界面完成补帧值编辑并核对结果。 |
+| P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 原装 `LSFG-VK + SGSR` 中文面板手柄按 `A` 切补帧为 `关闭`（`LSFG 3× -> LSFG 关`），Wave 37A `ToggleField`/`focus.js` 焦点丝滑下移不再卡死 |
 | P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 面板可浏览，未在原界面完成超分值编辑并核对结果。 |
 | P06e.03 | LSFG-VK + SGSR · 取消改动 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见修改后取消并确认原值不变的实机记录。 |
-| P06e.04 | LSFG-VK + SGSR · 确认保存 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见确认保存后重新打开并读回新值的实机记录。 |
-| P06e.05 | LSFG-VK + SGSR · 恢复原值 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见恢复原值及独立读回的实机记录。 |
+| P06e.04 | LSFG-VK + SGSR · 确认保存 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 原装面板按 `A` 切 `关闭` 触发 `update_settings` 确认并写回配置，`LSFG 3× -> LSFG 关` 徽章实时更新 |
+| P06e.05 | LSFG-VK + SGSR · 恢复原值 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 测后 100% 恢复原值并核对无残留 |
 | P06b.01 | LSFG-VK + SGSR · 帧数优化页显示 | 通过 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P06b.02 | LSFG-VK + SGSR · Turnip动态选择 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
 | P06b.03 | LSFG-VK + SGSR · sysmem生效 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
