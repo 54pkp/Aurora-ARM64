@@ -5570,3 +5570,6 @@
 "Rotation" = "Rotation"
 "Could not save display settings." = "Impossible d’enregistrer les paramètres d’affichage."
 "Could not save accessibility settings." = "Impossible d’enregistrer les paramètres d’accessibilité."
+"This session did not supply an X11 display. Aurora will not request a switch to Xwayland." = "Cette session n’a pas fourni d’affichage X11. Aurora ne demandera pas de basculer vers Xwayland."
+"A local X11 address was supplied. Xwayland operation and the game's display driver are not verified." = "Une adresse X11 locale a été fournie. Le fonctionnement de Xwayland et le pilote d’affichage du jeu ne sont pas vérifiés."
+"No local X11 address from the managed session could be confirmed. A switch to Xwayland is not guaranteed." = "Aucune adresse X11 locale de la session gérée n’a pu être confirmée. Le basculement vers Xwayland n’est pas garanti."

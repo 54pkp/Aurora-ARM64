@@ -5541,3 +5541,6 @@
 "Rotation" = "旋转方向"
 "Could not save display settings." = "无法保存显示设置。"
 "Could not save accessibility settings." = "无法保存辅助功能设置。"
+"This session did not supply an X11 display. Aurora will not request a switch to Xwayland." = "本次会话未提供 X11 显示。Aurora 不会请求切换到 Xwayland。"
+"A local X11 address was supplied. Xwayland operation and the game's display driver are not verified." = "已提供本地 X11 地址。Xwayland 的运行情况及游戏的显示驱动尚未验证。"
+"No local X11 address from the managed session could be confirmed. A switch to Xwayland is not guaranteed." = "无法确认受管会话提供的本地 X11 地址。不能保证会切换到 Xwayland。"
