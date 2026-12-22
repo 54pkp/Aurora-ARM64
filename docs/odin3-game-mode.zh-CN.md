@@ -844,3 +844,13 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`P02c.02` / `P02c.03` / `P02c.04` / `P02c.08` 转通过（`P02c` 8/8 升为实机已验证）**：常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`（0 碰 sshd/Wi-Fi）；风扇配置 `激进/适中/舒缓` + 充电最低风扇 `0%` + 性能配置二级页完整读回；`启用休眠日志` UI 改写 → 独立回读 `/etc/armada/sleep-debug-hook` 创建与 drop-in 写入 → UI 关闭 → 独立回读 `systemd-suspend.service.d/` 清空 100% 还原。
 - **`P02b.03` / `P02b.04` 转通过（`P02b` 4/6 维持开发中）**：`控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回；陀螺仪 UI 关闭 → 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` → UI 开启 → 恢复 `ARMADA_GYRO=1` 100% 还原。
 - **`G02a.05` 转通过（`G02a` 7/7 升为实机已验证）**：缺失/失效兼容工具或启动偏好触发清晰 `modal=launch_failure` 报错弹窗，默认焦点「关闭」，干净退回详情页/主页，原设置零篡改、不回退官方 Steam、零崩溃。
+
+## Wave 41A 实机回填（QA-v19）
+
+- 范围：Odin 3 实机基于 `aurora.wave41a` 执行收官实测，严守零虚报原则（未完整通过的 `N07.08`、`P02a.02`、`W40B-01/02` 均维持原状态，不标为通过）。
+- **Wave 41A `slot-01`（`Inventory::as_any`）100% 实机 PASS**：纯手柄进入库存不再锁死顶栏 3 图标，0 触控直达 TF2 钥匙与 `重试`。
+- **`N07.08` 仍 FAIL（维持原状态）**：掌机侧 `curl` 请求 `priceoverview` 0.66s 返回 HTTP 200，但社区市场出售界面仍报 `无法确认市场手续费，暂时无法出售`。
+- **`launch_failure` 根因 100% 实机复现**：确认启动选项被写入 `/usr/libexec/armada/armada-game-launch %command%`，清除后 `TUNIC` 6s 秒启；Wave 41B `a0fccea8` 已白名单接入并编绿上机 `aurora.wave41b`。
+- **Wave 40B `W40B-02` 未闭环（维持原状态）**：虽已注入 `PROTON_NO_WM_DECORATION=1`，但在 Proton 11 CachyOS 下 `Tunic.exe`（`app_id=steam_app_553420`）顶部蓝色 Wine CSD 标题栏仍存在。
+- **Wave 40B `W40B-01` 视觉层 PASS / 输入层待续修（维持原状态）**：退游后右侧 QAM 抽屉彻底消失、无双底栏重叠、`org.armada.Power` 自动回退 `Balanced`；但退游后主窗手柄输入响应仍待续修（`PAD_RESPONSIVE_AFTER_EXIT=False`）。
+- **三红线与稳定性记录**：704 `.vdf` 0 改动、正式包 0 改动、活 Sway PID `61791` 与双保活锁全程在线；01:13:58 Home 导航期出现 6 条 `no encoder found for crtc 0`（无黑屏、无 LUT 锁死，已如实记录）。
