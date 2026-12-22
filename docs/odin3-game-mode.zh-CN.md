@@ -891,3 +891,11 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`D04.12` 复核通过**：`agy-test-crash` 1.0.0 崩溃只影响自身 `_main` 任务；Loader MainPID 1892 active、9 个真实插件进程 PID 集合不变，隔离生效。
 - **QA 事件（已解决，非产品缺陷）**：① hot-switch 时 QA `os.replace` 使 `run-aurora.sh` 变为 mode 644 → systemd 203/EXEC；已 `chmod 755` 并仅重启 `agy-qa-aurora.service`，Sway PID 61791 全程未动；② QA WS harness 用低数字 request id 撞上 Decky Loader WSRouter 全局回复缓存，拿到陈旧 `get_plugins` 列表；改用微秒 epoch id + RECEIVED_RESPONSE ack 后正常（11/12 为被取代尝试，有效回执从 21 起）。
 - **红线与清理**：DPU/LUT/enc35=0；VDF 704、userdata 4085、remote saves 421、正式包 84、boot 10 均 0 差异；Sway 61791 未变；`agy-test-*` 测试插件/日志/设置数据/进程与 18081 端口清零，恢复 9 个真实插件与 Loader PID 1892。
+
+## Wave 42D 实机回填（DSH QA）
+
+- 范围：qa-dsh5 基于 `aurora.wave42d`（SHA-256 `1b3e7419306d610edd7a3de219fce9aa9467582c78dd1abbbdaad7a795ecdadc`，84,535,248 B，04:09–04:18）只测 `W40B-02`、`N07.08` 两个小单；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh5\`（`00-session-summary.json` + `manifest/W40B-02.json`、`manifest/N07.08.json`）。该制品由成功 CI [51155942968](https://github.com/54pkp/Aurora-ARM64/actions/runs/51155942968) 的代码提交 `60dd01de` 构建；其后 `f419c1b4` 为 docs-only，不是本次代码 SHA。本轮 0 新 PASS，计数不变。
+- **`W40B-02` 整体仍 FAIL（Xwayland/CSD 未修，不升 PASS）；仅「可用性提示」子项 PASS**：原生 UI 显示“已保存 · 使用 Xwayland（X11）”“当前会话: 不可用”“本次会话未提供 X11 显示。Aurora 不会请求切换到 Xwayland。”，无“下次生效”承诺。经原生 Compatibility → Game display 切到 Use Xwayland（X11）后持久化 `553420.json`（SHA-256 `3613e149…`），测后已删除并回到基线 ABSENT（app-config 目录 hash `581f33e7…`）；未启动 TUNIC，未改 `DISPLAY`/env，未声称标题栏消失。旧 `app.ron` 的 `odin_display_per_app:{553420:xwayland,658780:xwayland}` 为 qa-dsh3 遗留，baseline 与 final 均在、未改；仅备注，不修。
+- **`N07.08` 场景仍 FAIL（手续费仍不可用，parsed fee rules=0，无出售/写账户）；仅「诊断」子项 PASS**：临时脱敏 `RUST_LOG=client::market=debug` 在只读库存出售预览同一笔报价路径 4 次取得相同固定 `reason_code=wallet.assignment_unavailable`（19 个候选之一）；`market full quote authenticated=true` 后即被拒，无 `market parsed fee rules` 行（count 0）。只按「重试」，未上架/未确认/未出售、0 账户写入。不写 N07.08 已修复或 SSoT 通过，场景状态仍失败、计数不变。
+- **QA 事件（已解决，非产品失败）**：两次 W40B-02 导航探针 exit 1 为测试脚本焦点断言（焦点在 Play、随后 DOWN 直接到属性行，未写配置），恢复原生路径后成功。
+- **红线与末态**：DPU/LUT/enc35 增量 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；Sway PID 61791 全程未变（未重启），仅重启 `agy-qa-aurora.service` 热换；最终进程 215730 运行 `aurora.wave42d`（SHA-256 同上），末态 Home、`running_game=null`、`modal=null`、TUNIC 进程 0；临时 RUST_LOG 已逐字节还原（runner `baf9dc2b…`，mode 755，RUST_LOG 0），`553420.json` 已删回 ABSENT，正式包与默认开机项 0 改动。

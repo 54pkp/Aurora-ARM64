@@ -218,6 +218,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W23.03 | 虚拟输出状态标注 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 HEADLESS-1 / Virtual-0 显式标注 scope:virtual |
 | W23.04 | 缺失反馈防误判 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 0 呈现帧下 direct_scanout_active:false，不误判直出 |
 
+- **Wave 42D DSH QA 备注（`W40B-02` 工作项，非小功能编号，不改变 845 项计数）**：`aurora.wave42d` 上仅「可用性提示」子项 PASS——原生 UI 显示「已保存 · 使用 Xwayland（X11）」「当前会话: 不可用」「本次会话未提供 X11 显示。Aurora 不会请求切换到 Xwayland。」，无「下次生效」承诺；`W40B-02` 整体仍 FAIL（Xwayland/CSD 未修，未启动 TUNIC，`553420.json` 已还原 ABSENT）。详见 [Wave 42D DSH QA](odin3-game-mode.zh-CN.md#wave-42d-实机回填dsh-qa)。
+
 ## 账号、离线与中文
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
@@ -741,7 +743,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.06 | 我的挂单加载 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「在售」加载正常，零 404 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.08 | 费用确认预览 | 失败 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 已进入 TF2「曼恩公司供应箱钥匙」库存出售预览，只有「重试」无「上架出售」；重试后界面与截图逐字节相同（A83865C1…）；debug 显示钱包字段类型 string、HTTP 200/authenticated=true 但无 parsed fee rules（count 0），手续费仍解析失败；未提交出售、0 写入 |
+| N07.08 | 费用确认预览 | 失败 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 已进入 TF2「曼恩公司供应箱钥匙」库存出售预览，只有「重试」无「上架出售」；重试后界面与截图逐字节相同（A83865C1…）；debug 显示钱包字段类型 string、HTTP 200/authenticated=true 但无 parsed fee rules（count 0），手续费仍解析失败；未提交出售、0 写入；[Wave 42D DSH QA](odin3-game-mode.zh-CN.md#wave-42d-实机回填dsh-qa) 复核仍 FAIL：手续费仍不可用、parsed fee rules=0、无出售/写账户；仅「诊断」子项 PASS，4 次相同固定 reason_code=wallet.assignment_unavailable（19 个候选之一） |
 | N07.09 | 求购管理 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「求购订单」加载正常，零 404 |
 | N07.10 | 交易历史 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「市场历史记录」真实成交加载正常，零 404 |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
