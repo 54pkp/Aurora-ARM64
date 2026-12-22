@@ -318,6 +318,12 @@ mod local_bridge {
     }
 }
 
+mod context {
+    use serde_json::Value;
+
+    pub(crate) fn publish_power_review(_data: &mut Value, _name: &str, _available: bool) {}
+}
+
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 
@@ -376,6 +382,10 @@ mod grants {
         false
     }
 
+    pub(crate) fn audited_npu_write(_name: &str, _method: &str, _args: &[Value]) -> bool {
+        false
+    }
+
     #[derive(Default)]
     pub(crate) struct SessionGrants;
 
@@ -408,11 +418,32 @@ mod grants {
         pub(crate) fn revoke_method(&mut self, _scope: &Scope, _method: &str, _args: &[Value]) -> bool {
             false
         }
+        pub(crate) fn is_plugin_session_trusted(
+            &self,
+            _scope: &Scope,
+            _plugin: &Plugin,
+            _fingerprint: &str,
+            _api: u32,
+        ) -> bool {
+            false
+        }
+        pub(crate) fn approve_plugin_session(
+            &mut self,
+            _scope: &Scope,
+            _plugin: &Plugin,
+            _fingerprint: &str,
+            _api: u32,
+        ) -> bool {
+            false
+        }
         pub(crate) fn clear(&mut self) {}
     }
 
     impl Scope {
         pub(crate) fn allowed(&self, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+        pub(crate) fn session_eligible(&self, _method: &str, _args: &[Value]) -> bool {
             false
         }
         pub(crate) fn matches_binding(&self, _owner: u64, _plugin: &Plugin, _code: &str) -> bool {

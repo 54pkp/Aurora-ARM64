@@ -10,6 +10,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::{OsStr, OsString};
 
 const ODIN_SESSION_ENV: &str = "AURORA_ODIN_SESSION";
+const WAYLAND_PROBE_ENV: &str = "AURORA_WAYLAND_PROBE";
 const WAYLAND_DISPLAY_ENV: &str = "WAYLAND_DISPLAY";
 const COMPOSITOR_ENV: &str = "AURORA_COMPOSITOR";
 const WAYLAND_SESSION_ENV: &str = "AURORA_WAYLAND_SESSION";
@@ -17,6 +18,25 @@ const SWAY_RENDERER_ENV: &str = "AURORA_SWAY_RENDERER";
 const WLR_RENDERER_ENV: &str = "WLR_RENDERER";
 
 const NATIVE_WAYLAND_REQUIRED_ERR: &str = "Aurora requires a native Wayland window in this session";
+
+/// launch-aurora consumes the compositor role before exec. Infer the panel
+/// session from its remaining markers; never export a role into game children.
+fn drm_session_from(
+    mode: Option<&OsStr>, odin: Option<&OsStr>, probe: Option<&OsStr>, display: Option<&OsStr>,
+) -> bool {
+    mode == Some(OsStr::new("drm"))
+        || (odin == Some(OsStr::new("1")) && probe != Some(OsStr::new("1"))
+            && display.is_some_and(|name| !name.is_empty()))
+}
+
+pub(crate) fn is_drm_session() -> bool {
+    drm_session_from(
+        std::env::var_os(WAYLAND_SESSION_ENV).as_deref(),
+        std::env::var_os(ODIN_SESSION_ENV).as_deref(),
+        std::env::var_os(WAYLAND_PROBE_ENV).as_deref(),
+        std::env::var_os(WAYLAND_DISPLAY_ENV).as_deref(),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WindowBackend {
@@ -108,6 +128,7 @@ struct SessionEnv {
     wayland_display: Option<OsString>,
     compositor: Option<String>,
     wayland_session_mode: Option<String>,
+    wayland_probe: Option<OsString>,
     sway_renderer: Option<String>,
     wlr_renderer: Option<String>,
 }
@@ -125,6 +146,7 @@ impl SessionEnv {
             wayland_display: std::env::var_os(WAYLAND_DISPLAY_ENV),
             compositor: std::env::var(COMPOSITOR_ENV).ok(),
             wayland_session_mode: std::env::var(WAYLAND_SESSION_ENV).ok(),
+            wayland_probe: std::env::var_os(WAYLAND_PROBE_ENV),
             sway_renderer: std::env::var(SWAY_RENDERER_ENV).ok(),
             wlr_renderer: std::env::var(WLR_RENDERER_ENV).ok(),
         }
@@ -135,10 +157,9 @@ impl SessionEnv {
     }
 
     fn is_probe_mode(&self) -> bool {
-        self.wayland_session_mode
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|m| m.eq_ignore_ascii_case("probe"))
+        self.wayland_session_mode.as_deref().map(str::trim).is_some_and(|m| m.eq_ignore_ascii_case("probe"))
+            || (self.wayland_session_mode.as_deref() != Some("drm")
+                && self.wayland_probe.as_deref() == Some(OsStr::new("1")))
     }
 
     fn wayland_display_label(&self) -> Option<&str> {
@@ -246,7 +267,15 @@ fn evaluate_session(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
+        .unwrap_or_else(|| {
+            if env.is_probe_mode() {
+                "probe"
+            } else if drm_session_from(None, env.odin_session.as_deref(), env.wayland_probe.as_deref(), env.wayland_display.as_deref()) {
+                "drm"
+            } else {
+                "unknown"
+            }
+        })
         .to_owned();
     let renderer = classify_gl_renderer(gl_renderer);
 
@@ -341,9 +370,39 @@ mod tests {
             wayland_display: Some(OsString::from("wayland-0")),
             compositor: Some("sway-vk".to_owned()),
             wayland_session_mode: Some("drm".to_owned()),
+            wayland_probe: None,
             sway_renderer: Some("vulkan".to_owned()),
             wlr_renderer: Some("vulkan".to_owned()),
         }
+    }
+
+    #[test]
+    fn drm_session_matrix_includes_unset_empty_probe_and_legacy_roles() {
+        // No process environment mutation: safe with parallel desktop tests.
+        for mode in [None, Some(""), Some("probe"), Some("drm")] {
+            for odin in [None, Some(""), Some("0"), Some("1")] {
+                for probe in [None, Some(""), Some("0"), Some("1")] {
+                    for display in [None, Some(""), Some("wayland-0")] {
+                        let actual = drm_session_from(mode.map(OsStr::new), odin.map(OsStr::new),
+                            probe.map(OsStr::new), display.map(OsStr::new));
+                        let expected = mode == Some("drm") || (odin == Some("1")
+                            && probe != Some("1") && display == Some("wayland-0"));
+                        assert_eq!(actual, expected, "{mode:?} {odin:?} {probe:?} {display:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_consumed_role_still_reports_real_panel_and_probe_distinctly() {
+        let mut env = active_env();
+        env.wayland_session_mode = None;
+        let panel = evaluate_session(&env, WindowBackend::Wayland, Some("Adreno")).unwrap();
+        assert_eq!(panel.session_mode, "drm");
+        env.wayland_probe = Some("1".into());
+        let probe = evaluate_session(&env, WindowBackend::Wayland, Some("Adreno")).unwrap();
+        assert_eq!(probe.session_mode, "probe");
     }
 
     #[test]
@@ -418,6 +477,7 @@ mod tests {
             wayland_display: Some(OsString::from("aurora-kwin-0")),
             compositor: Some("kwin".to_owned()),
             wayland_session_mode: Some("drm".to_owned()),
+            wayland_probe: None,
             sway_renderer: None,
             wlr_renderer: None,
         };
@@ -443,6 +503,7 @@ mod tests {
             wayland_display: Some(OsString::from("wayland-1")),
             compositor: Some("sway".to_owned()),
             wayland_session_mode: Some("probe".to_owned()),
+            wayland_probe: None,
             sway_renderer: Some("gles2".to_owned()),
             wlr_renderer: None,
         };
@@ -458,6 +519,7 @@ mod tests {
             wayland_display: None,
             compositor: Some("sway".to_owned()),
             wayland_session_mode: Some("drm".to_owned()),
+            wayland_probe: None,
             sway_renderer: Some("gles2".to_owned()),
             wlr_renderer: None,
         };

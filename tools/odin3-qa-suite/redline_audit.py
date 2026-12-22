@@ -19,6 +19,13 @@ import inhibit_guard
 from qa_common import device_only, output_path, read_json, save_json
 
 NPU = Path("/run/vela-npu/power")
+VERIFIED_NPU = {
+    "vela": Path("/run/vela-npu/diag/power_mode"),
+    "governor": Path("/run/odin3-npu-governor/config.bin"),
+}
+CFG_MAGIC = 0x4F4E5055
+ROUNDTRIP_SCHEMA = "verified-endpoint-bytes-v1"
+ODIN3_VDF_COUNT = 289
 DPU = re.compile(r"\b(?:dpu[\w-]*|msm[_-]dpu[\w-]*|drm[\w-]*|dsi[\w-]*|panel[\w-]*)\b", re.I)
 BAD = re.compile(r"\berror\b|\bfail(?:ed|ure)?\b|\b(?:under|over)run\b|tim(?:e[d -]?out|eout)|\bfault\b", re.I)
 
@@ -58,9 +65,10 @@ def parse_kernel(lines, prefix_len=0):
     return {"n": n, "errors": errors, "chain": h.hexdigest(), "prefix": prefix}
 
 
-def vdfs(roots):
+def vdfs(roots, exact_count=None):
     hashes = {}
     root_ids = []
+    physical = set()
     def fail(e):
         raise e
     for i, source in enumerate(roots):
@@ -91,10 +99,16 @@ def vdfs(roots):
                 return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
             if fingerprint(a) != fingerprint(b) or fingerprint(b) != fingerprint(f.stat()):
                 raise ValueError("VDF changed while hashing")
+            ident = _file_id(a)
+            if ident in physical:
+                raise ValueError("overlapping/aliased VDF inventory")
+            physical.add(ident)
             label = f.name if root.is_file() else f.relative_to(root).as_posix()
             hashes[f"{i}:{label}"] = h.hexdigest()
     if not hashes:
         raise ValueError("no readable .vdf in declared scope")
+    if exact_count is not None and len(hashes) != exact_count:
+        raise ValueError(f"VDF coverage: expected {exact_count} physical files, got {len(hashes)}")
     return {"scope": root_ids, "hashes": hashes}
 
 
@@ -112,14 +126,15 @@ NPU_READ_LIMIT = 256
 
 
 @contextmanager
-def npu_dir(before_open=None):
+def npu_dir(before_open=None, directory=None):
     """Pin every directory component; neither a symlink nor a rename redirects I/O."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    if not NPU.is_absolute() or ".." in NPU.parts:
+    directory = NPU if directory is None else directory
+    if not directory.is_absolute() or ".." in directory.parts:
         raise ValueError("invalid fixed NPU directory")
-    fd = os.open(NPU.anchor, flags)
+    fd = os.open(directory.anchor, flags)
     try:
-        for part in NPU.parts[1:]:
+        for part in directory.parts[1:]:
             if before_open is not None:
                 before_open(fd, part)
             child = os.open(part, flags, dir_fd=fd)
@@ -170,19 +185,73 @@ def npu_snapshot():
             finally:
                 os.close(entry)
         if not hashes:
-            raise ValueError("no known NPU setting to compare")
+            # A physically empty legacy directory is expected on current hardware. An
+            # unknown populated layout still fails closed; its files are never opened.
+            with os.scandir(root) as entries:
+                if next(entries, None) is not None:
+                    raise ValueError("no known NPU setting to compare")
         with npu_dir() as end:
             if _file_id(directory) != _file_id(os.fstat(end)) or _stamp(os.fstat(root)) != _stamp(directory):
                 raise ValueError("NPU directory changed while reading")
-    return {"root": list(_file_id(directory)), "hashes": hashes}
+    return {"root": list(_file_id(directory)), "hashes": hashes, "empty": not hashes}
 
 
-def snapshot(roots, prior=None, strict_npu_readonly=False):
+def _endpoint_digest(kind, data):
+    if kind == "governor":
+        if len(data) != 128 or struct.unpack_from("<I", data)[0] != CFG_MAGIC:
+            raise ValueError("governor config must be 128B with the little-endian UPNO magic")
+    elif kind == "vela":
+        token = data[:-1] if data.endswith(b"\n") else data
+        if token not in (b"auto", b"eco", b"perf"):
+            raise ValueError("unrecognized Vela readback")
+    else:
+        raise ValueError("unknown verified endpoint")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_endpoint_digest(kind):
+    """Read only a pinned bounded regular file; reject aliases, special nodes and races."""
+    path = VERIFIED_NPU[kind]
+    with npu_dir(directory=path.parent) as parent:
+        parent_id = _file_id(os.fstat(parent))
+        entry = os.open(path.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            st = os.fstat(entry)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                    not 0 < st.st_size <= 128 or st.st_dev != parent_id[0]):
+                raise ValueError("not a bounded physical endpoint")
+            # Trusted Linux procfd reopens this inode, not the configurable pathname.
+            with open(f"/proc/self/fd/{entry}", "rb", buffering=0) as stream:
+                if _stamp(os.fstat(stream.fileno())) != _stamp(st):
+                    raise ValueError("endpoint changed before read")
+                data = stream.read(129)
+                if len(data) != st.st_size or _stamp(os.fstat(stream.fileno())) != _stamp(st):
+                    raise ValueError("endpoint changed during read")
+            with npu_dir(directory=path.parent) as current:
+                if (parent_id != _file_id(os.fstat(current)) or
+                        _stamp(os.stat(path.name, dir_fd=current, follow_symlinks=False)) != _stamp(st)):
+                    raise ValueError("endpoint replaced during snapshot")
+            return _endpoint_digest(kind, data)
+        finally:
+            os.close(entry)
+
+
+def roundtrip_snapshot():
+    # This endpoint pair is fixed, not populated from arguments, env, or a receipt.
+    with npu_dir() as root:
+        return {"schema": ROUNDTRIP_SCHEMA, "forbidden_root": list(_file_id(os.fstat(root))),
+                "hashes": {key: _read_endpoint_digest(key) for key in VERIFIED_NPU}}
+
+
+def snapshot(roots, prior=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False):
     pref = (prior or {}).get("kernel", {}).get("data", {}).get("n", 0)
     begin = time.monotonic()
+    if strict_npu_readonly and allow_verified_npu_roundtrip:
+        raise ValueError("incompatible NPU capture modes")
     return {"version": 2, "boot": inhibit_guard.boot(), "begin": begin,
-            "npu_snapshot": None if strict_npu_readonly else attempt(npu_snapshot),
-            "kernel": attempt(read_kernel, pref), "vdf": attempt(vdfs, roots),
+            "npu_snapshot": None if strict_npu_readonly or allow_verified_npu_roundtrip else attempt(npu_snapshot),
+            "roundtrip": attempt(roundtrip_snapshot) if allow_verified_npu_roundtrip else None,
+            "kernel": attempt(read_kernel, pref), "vdf": attempt(vdfs, roots, ODIN3_VDF_COUNT),
             "guards": attempt(inhibit_guard.status), "end": time.monotonic()}
 
 
@@ -285,7 +354,8 @@ def _setting_evidence(snap):
     root = evidence.get("root")
     if (not isinstance(root, list) or len(root) != 2 or
             not all(type(v) is int and v >= 0 for v in root) or
-            not isinstance(hashes, dict) or not hashes or not hashes.keys() <= set(NPU_SETTINGS) or
+            not isinstance(hashes, dict) or (not hashes and evidence.get("empty") is not True) or
+            not hashes.keys() <= set(NPU_SETTINGS) or
             not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in hashes.values())):
         return None
     return evidence
@@ -327,7 +397,44 @@ def npu_verdict(a, b, watch, same, strict=False):
     return "PASS", "unchanged setting hashes and zero observed mutation events"
 
 
-def compare(a, b, watch=None, strict_npu_readonly=False):
+def _roundtrip_evidence(snap):
+    receipt = snap.get("roundtrip")
+    data = receipt.get("data") if isinstance(receipt, dict) and receipt.get("ok") is True else None
+    if not isinstance(data, dict) or data.get("schema") != ROUNDTRIP_SCHEMA:
+        return None
+    ident, hashes = data.get("forbidden_root"), data.get("hashes")
+    if (not isinstance(ident, list) or len(ident) != 2 or
+            not all(type(n) is int and n >= 0 for n in ident) or
+            not isinstance(hashes, dict) or set(hashes) != set(VERIFIED_NPU) or
+            not all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes.values())):
+        return None
+    return data
+
+
+def roundtrip_verdict(a, b, watch, same):
+    # A complete observation of the *forbidden* subtree is independent of the endpoint hashes.
+    state, reason = npu_verdict(a, b, watch, same, strict=True)
+    if state == "FAIL":
+        return state, reason
+    if not same or (a.get("version"), b.get("version")) != (2, 2):
+        return "UNKNOWN", "unsupported or unpaired endpoint captures"
+    lhs, rhs = _roundtrip_evidence(a), _roundtrip_evidence(b)
+    if not lhs or not rhs:
+        return "UNKNOWN", "both valid fixed endpoint captures are required"
+    if lhs["forbidden_root"] != rhs["forbidden_root"]:
+        return "FAIL", "forbidden directory was replaced"
+    changed = [key for key in VERIFIED_NPU if lhs["hashes"][key] != rhs["hashes"][key]]
+    if changed:
+        return "FAIL", "endpoint bytes not restored: " + ", ".join(changed)
+    if state != "PASS":
+        return state, reason
+    if watch.get("root") != lhs["forbidden_root"]:
+        return "UNKNOWN", "observer did not cover the captured forbidden directory"
+    return ("PASS", "both endpoint SHA-256 values restored; zero forbidden-path mutation events. "
+            "Not proof of intermediate operations or user authorization.")
+
+
+def compare(a, b, watch=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False, require_full_vdf=False):
     rows = {}
     def add(name, status, detail):
         rows[name] = {"status": status, "detail": detail}
@@ -348,10 +455,19 @@ def compare(a, b, watch=None, strict_npu_readonly=False):
     if v1 and v2 and v1["scope"] == v2["scope"] and same:
         left, right = v1["hashes"], v2["hashes"]
         changed = sum(left.get(k) != right.get(k) for k in left.keys() | right.keys())
-        add("vdf", "FAIL" if changed else "PASS", f"SHA-256 起止比对：{len(left)} → {len(right)} 个文件，增删改 {changed}")
+        expected = require_full_vdf or (a.get("version"), b.get("version")) == (2, 2)
+        coverage = (not expected or (len(left) == ODIN3_VDF_COUNT and len(right) == ODIN3_VDF_COUNT
+                    and all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d)
+                            for hashes in (left, right) for d in hashes.values())))
+        add("vdf", "FAIL" if changed else "PASS" if coverage else "UNKNOWN", f"SHA-256 起止比对：{len(left)} → {len(right)} 个文件，增删改 {changed}")
     else:
         add("vdf", "UNKNOWN", "VDF 范围、读权限、稳定性或启动信息不足")
-    add("npu", *npu_verdict(a, b, watch, same, strict_npu_readonly))
+    if allow_verified_npu_roundtrip and not strict_npu_readonly:
+        add("npu", *roundtrip_verdict(a, b, watch, same))
+    elif allow_verified_npu_roundtrip or any(s.get("roundtrip") is not None for s in (a, b)):
+        add("npu", "UNKNOWN", "NPU capture/check modes differ; no fallback to a weaker verdict")
+    else:
+        add("npu", *npu_verdict(a, b, watch, same, strict_npu_readonly))
     for guard in ("systemd", "kde"):
         vals = [s.get("guards", {}).get("data", {}).get("wrappers_with_sleep", {}).get(guard) for s in (a, b)]
         state = "FAIL" if False in vals else "PASS" if same and all(v is True for v in vals) else "UNKNOWN"
@@ -374,7 +490,10 @@ def main():
         sp = sub.add_parser(name)
         sp.add_argument("--vdf-root", action="append", required=True)
         sp.add_argument("--out", required=True)
-        sp.add_argument("--strict-npu-readonly", action="store_true",
+        mode = sp.add_mutually_exclusive_group()
+        mode.add_argument("--allow-verified-npu-roundtrip", action="store_true",
+                          help="read only the two fixed verified endpoints and later require exact byte restoration")
+        mode.add_argument("--strict-npu-readonly", action="store_true",
                         help="strict observer-only capture; do not open any NPU control file")
         if name == "end":
             sp.add_argument("--baseline", required=True)
@@ -386,7 +505,10 @@ def main():
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--end", required=True)
     sp.add_argument("--npu-report")
-    sp.add_argument("--strict-npu-readonly", action="store_true",
+    mode = sp.add_mutually_exclusive_group()
+    mode.add_argument("--allow-verified-npu-roundtrip", action="store_true",
+                      help="check exact endpoint restoration and a separate full-window zero-event forbidden watch")
+    mode.add_argument("--strict-npu-readonly", action="store_true",
                     help="require complete zero-write observation; no restoration credit")
     sp.add_argument("--out")
     a = p.parse_args()
@@ -394,7 +516,8 @@ def main():
         device_only()
     if a.action == "check":
         w = read_json(output_path(a.npu_report)).get("data") if a.npu_report else None
-        report = compare(read_json(output_path(a.baseline)), read_json(output_path(a.end)), w, a.strict_npu_readonly)
+        report = compare(read_json(output_path(a.baseline)), read_json(output_path(a.end)), w,
+                         a.strict_npu_readonly, a.allow_verified_npu_roundtrip, require_full_vdf=True)
         print_report(report)
         if a.out:
             save_json(a.out, report)
@@ -409,9 +532,15 @@ def main():
         print(json.dumps(data, ensure_ascii=False))
         return 0 if data["ok"] and data["data"]["complete"] else 2
     prior = read_json(output_path(a.baseline)) if a.action == "end" else None
-    snap = snapshot(a.vdf_root, prior, a.strict_npu_readonly)
+    if prior is not None and (prior.get("roundtrip") is not None) != a.allow_verified_npu_roundtrip:
+        p.error("end capture mode must match the baseline")
+    snap = snapshot(a.vdf_root, prior, a.strict_npu_readonly, a.allow_verified_npu_roundtrip)
     save_json(a.out, snap)
-    required = ("kernel", "vdf", "guards") if a.strict_npu_readonly else ("kernel", "vdf", "guards", "npu_snapshot")
+    required = ("kernel", "vdf", "guards")
+    if a.allow_verified_npu_roundtrip:
+        required += ("roundtrip",)
+    elif not a.strict_npu_readonly:
+        required += ("npu_snapshot",)
     return 0 if all(snap[k]["ok"] for k in required) else 2
 
 
@@ -432,6 +561,112 @@ def load_tests(loader, tests, pattern):
 
         def status(self, strict=False):
             return compare(self.before, self.after, self.watch, strict)["checks"]["npu"]["status"]
+
+        def roundtrip(self):
+            for snap in (self.before, self.after):
+                snap.update(npu_snapshot=None, roundtrip={"ok": True, "data": {
+                    "schema": ROUNDTRIP_SCHEMA, "forbidden_root": [4, 9],
+                    "hashes": {"vela": "a" * 64, "governor": "b" * 64}}})
+            return lambda: compare(self.before, self.after, self.watch,
+                                   allow_verified_npu_roundtrip=True)["checks"]["npu"]["status"]
+
+        def test_roundtrip_requires_restore_and_zero_forbidden_events(self):
+            status = self.roundtrip()
+            self.assertEqual(status(), "PASS")
+            self.watch["events"] = 1
+            self.assertEqual(status(), "FAIL")
+            self.watch["events"] = 0
+            self.after["roundtrip"]["data"]["hashes"]["governor"] = "1" * 64
+            self.assertEqual(status(), "FAIL")
+
+        def test_no_credit_for_partial_or_downgraded_evidence(self):
+            status = self.roundtrip()
+            self.assertEqual(self.status(strict=True), "UNKNOWN")
+            self.watch["complete"] = False
+            self.assertEqual(status(), "UNKNOWN")
+            self.watch.update(complete=True, root=[4, 10])
+            self.assertEqual(status(), "UNKNOWN")
+            self.after["roundtrip"]["data"]["hashes"].pop("vela")
+            self.assertEqual(status(), "UNKNOWN")
+
+        def test_device_vdf_evidence_requires_the_full_289_files(self):
+            hashes = {str(i): "a" * 64 for i in range(ODIN3_VDF_COUNT)}
+            for snap in (self.before, self.after):
+                snap["vdf"] = {"data": {"scope": ["fixture"], "hashes": hashes.copy()}}
+            status = lambda: compare(self.before, self.after, self.watch)["checks"]["vdf"]["status"]
+            self.assertEqual(status(), "PASS")
+            for snap in (self.before, self.after):
+                snap["vdf"]["data"]["hashes"].pop("1")
+            self.assertEqual(status(), "UNKNOWN")
+
+        def test_static_gate_rejects_bare_path_writes_and_missing_fresh_approval(self):
+            # Reuse only the gate's pure rule definitions; never execute its
+            # Git/build plan, even in this offline test.
+            import ast
+            gate = (Path(__file__).resolve().parents[1] / "odin3-prepush-check.ps1").read_text(encoding="utf-8-sig")
+            payload = gate.split("$staticCheck = @'\n", 1)[1].split("\n'@", 1)[0]
+            keep = {"pathpat", "sink", "power_ref", "verified_ref", "forbidden", "balanced",
+                    "function", "reserved_body", "dispatch_gates", "owned_fd_gate"}
+            tree = ast.parse(payload)
+            tree.body = [node for node in tree.body
+                         if (isinstance(node, ast.FunctionDef) and node.name in keep)
+                         or (isinstance(node, ast.Assign) and len(node.targets) == 1
+                             and getattr(node.targets[0], "id", None) in keep)]
+            rules = {"re": re}
+            exec(compile(tree, "<prepush-npu-rules>", "exec"), rules)
+            fd = rules["owned_fd_gate"]
+            good = "libc::openat(dirfd, name.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW);"
+            self.assertFalse(list(fd(good)))
+            for unsafe in (good.replace(" | libc::O_NOFOLLOW", ""), good.replace("dirfd", "AT_FDCWD"),
+                           good.replace("O_RDWR", "O_TRUNC"), "std::fs::write(path, data);",
+                           "fn prior(){ let flags = O_NOFOLLOW; } fn next(flags: i32) { openat(fd, n, flags); }"):
+                with self.subTest(unsafe=unsafe):
+                    self.assertTrue(list(fd(unsafe)))
+            legacy = f'const P: &str = "{NPU.as_posix()}/preset";\nfs::write(P, data);'
+            self.assertTrue(list(rules["forbidden"](legacy)))
+            target = 'fs::write("' + VERIFIED_NPU["vela"].as_posix() + '", data);'
+            self.assertTrue(list(rules["forbidden"](target, rules["verified_ref"])))
+            own_source = Path(__file__).read_text(encoding="utf-8")
+            for ref in (rules["power_ref"], rules["verified_ref"]):
+                self.assertEqual([m.group() for m in rules["forbidden"](own_source, ref)], [])
+            branch = "if Self::reserved_npu_method(method) { return if ok { Access::Confirm } else { Access::Denied }; }"
+            call = ("fn base_access(){ " + branch + " } fn access_with_writer() { " + branch +
+                    " } fn call_with_timeout(){ if HostSafetyPolicy::reserved_npu_method(method) { "
+                    "return self.call_npu(method); } } fn call_npu() { "
+                    "let Approval::ExplicitConfirm(seq) = approval else { return Err(x) }; "
+                    "let change = NpuChange::parse(id, method, args)?; "
+                    "if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq { return Err(x); } "
+                    "self.dispatch(id, req) }")
+            self.assertFalse(list(rules["dispatch_gates"](call)))
+            for bad in (call.replace("ExplicitConfirm", "Confirmed"), call.replace("Access::Confirm", "Access::ReadOnly"),
+                        call.replace("fetch_max", "store"), call.replace("return self.call_npu", "return self.dispatch")):
+                self.assertTrue(list(rules["dispatch_gates"](bad)))
+
+        def test_exact_format_and_all_raw_bytes_hashed(self):
+            cfg = struct.pack("<32I", CFG_MAGIC, *([0] * 31))
+            self.assertEqual(_endpoint_digest("governor", cfg), hashlib.sha256(cfg).hexdigest())
+            for invalid in (cfg[:-1], cfg + b"x", b"ONPU" + cfg[4:], b"\0" * 128):
+                with self.assertRaises(ValueError):
+                    _endpoint_digest("governor", invalid)
+            self.assertNotEqual(_endpoint_digest("vela", b"auto"), _endpoint_digest("vela", b"auto\n"))
+            with self.assertRaises(ValueError):
+                _endpoint_digest("vela", b"../../perf")
+
+        @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor and procfd semantics")
+        def test_roundtrip_reader_pins_physical_nodes(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                forbidden = root / "power"
+                forbidden.mkdir()
+                paths = {"vela": root / "power_mode", "governor": root / "config.bin"}
+                paths["vela"].write_bytes(b"eco\n")
+                paths["governor"].write_bytes(struct.pack("<32I", CFG_MAGIC, *([0] * 31)))
+                with patch.dict(globals(), {"NPU": forbidden, "VERIFIED_NPU": paths}):
+                    self.assertEqual(roundtrip_snapshot()["hashes"]["vela"], hashlib.sha256(b"eco\n").hexdigest())
+                    paths["vela"].rename(root / "real")
+                    paths["vela"].symlink_to(root / "real")
+                    with self.assertRaises(ValueError):
+                        roundtrip_snapshot()
 
         def test_unchanged_needs_complete_matching_observation(self):
             self.assertEqual(self.status(), "PASS")

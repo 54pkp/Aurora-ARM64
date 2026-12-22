@@ -113,8 +113,13 @@ pub(super) struct Gate {
     pending_guide: Option<Instant>,
     direct_keyboard_pending: bool,
     direct_keyboard_until: Option<Instant>,
-    target_x_held: bool,
-    last_target_x_down: Option<Instant>,
+    target_held: u32,
+    target_down_at: [Option<Instant>; 3],
+    awaiting_capture: bool,
+    pending_shadow: Option<Key>,
+    // Suppress the delayed D-Bus twin of the same consumed virtual press.
+    shadow_echo: Option<(Key, Instant)>,
+    shadow_rb_drain: bool,
 }
 
 impl Gate {
@@ -173,68 +178,139 @@ impl Gate {
         self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
     }
 
-    /// Drop edges from an old fd/generation without interpreting a
-    /// baseline held state as a new chord partner.
-    pub fn reset_target_x(&mut self, held: bool) {
-        self.target_x_held = held;
-        self.last_target_x_down = None;
+    /// Replace levels after rebind/drop. A level is not an edge; it must not
+    /// become either a pre-press or an action waiting for capture confirmation.
+    pub fn reset_target_chords(&mut self, (x, south, tr): (bool, bool, bool)) {
+        self.target_held = u32::from(x) * Key::West.mask()
+            | u32::from(south) * Key::South.mask()
+            | u32::from(tr) * Key::R1.mask();
+        self.target_down_at = [None; 3];
+        self.pending_shadow = None;
+        self.shadow_rb_drain &= tr;
     }
 
-    /// An X edge on the virtual pass-through pad does not own capture. Only
-    /// a verified Guide request may join a shadow X to an overlay chord.
     pub fn target_x_shadow(&mut self, down: bool, now: Instant) -> Step {
-        if self.target_x_held == down {
+        self.target_shadow(0, Key::West, down, now)
+    }
+
+    pub fn target_south_shadow(&mut self, down: bool, now: Instant) -> Step {
+        self.target_shadow(1, Key::South, down, now)
+    }
+
+    pub fn target_tr_shadow(&mut self, down: bool, now: Instant) -> Step {
+        self.target_shadow(2, Key::R1, down, now)
+    }
+
+    fn target_shadow(&mut self, slot: usize, partner: Key, down: bool, now: Instant) -> Step {
+        let mask = partner.mask();
+        if (self.target_held & mask != 0) == down {
             return Step::Ignore;
         }
-        self.target_x_held = down;
         if !down {
+            self.target_held &= !mask;
+            if partner == Key::R1 && std::mem::take(&mut self.shadow_rb_drain)
+                && self.draining && self.held == 0
+            {
+                return self.release();
+            }
             return Step::Ignore;
         }
-        self.last_target_x_down = Some(now);
+        self.target_held |= mask;
+        self.target_down_at[slot] = Some(now);
         let guide_pending = self.held & Key::Guide.mask() != 0
             || self.pending_guide.is_some_and(|deadline| now < deadline);
         if !self.captured || self.draining || self.guide_chord || !guide_pending {
             return Step::Ignore;
         }
-        self.guide_chord = true;
-        self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
-        self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+        if self.awaiting_capture {
+            self.pending_shadow.get_or_insert(partner); // one winner per Guide
+            Step::Ignore
+        } else {
+            self.emit_shadow(partner, now)
+        }
     }
 
-    /// Let a fresh pre-press or an as-yet unread held edge win over the
-    /// plain menu, but defer the keyboard to the InterceptMode=3 ACK.
-    pub fn profile_event_with_target_x(
-        &mut self,
-        action: &str,
-        value: f64,
-        now: Instant,
-        snapshot: Option<bool>,
-    ) -> Step {
-        let step = self.profile_event(action, value, now);
-        if action != "ui_guide" || step != Step::Acquire {
-            return step;
-        }
-        let recent = self.last_target_x_down.is_some_and(|at| {
-            now.checked_duration_since(at).is_some_and(|age| age <= GUIDE_CHORD_WINDOW)
-        });
-        // A known long-running X hold is not a fresh pre-press. EVIOCGKEY
-        // only fills the ordering gap where its edge has not arrived yet.
-        if recent || (snapshot == Some(true) && !self.target_x_held) {
-            self.guide_chord = true;
-            self.direct_keyboard_pending = true;
+    fn emit_shadow(&mut self, partner: Key, now: Instant) -> Step {
+        self.pending_guide = None;
+        self.guide_chord = true;
+        self.shadow_echo = Some((partner, now + GUIDE_CHORD_WINDOW));
+        if partner == Key::West {
             self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+        }
+        let step = self.guide_partner(partner, now);
+        if partner == Key::R1 && self.draining && self.target_held & partner.mask() != 0 {
+            self.shadow_rb_drain = true;
         }
         step
     }
 
-    /// Called only after the worker confirms that the gamepad is captured.
-    pub fn captured_keyboard(&mut self, now: Instant) -> Option<Key> {
-        if std::mem::take(&mut self.direct_keyboard_pending)
-            && let Step::Key(key) = self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
-        {
-            return Some(key);
+    /// A newly sampled level may precede its unread evdev edge. Known steady
+    /// holds are not new presses, and a finished ordinary A/RB tap is never
+    /// borrowed for a later Guide. Preserve the existing X pre-press window.
+    pub fn profile_event_with_target_chords(
+        &mut self, action: &str, value: f64, now: Instant, snapshot: Option<(bool, bool, bool)>,
+    ) -> Step {
+        let step = self.profile_event(action, value, now);
+        if step != Step::Acquire {
+            return step;
         }
-        None
+        self.awaiting_capture = true;
+        if action != "ui_guide" {
+            return step;
+        }
+        let levels = snapshot.map(|(x, south, tr)| [x, south, tr]);
+        for (i, key) in [Key::West, Key::South, Key::R1].into_iter().enumerate() {
+            let level = levels.map(|v| v[i]);
+            let known = self.target_held & key.mask() != 0;
+            let recent = self.target_down_at[i].is_some_and(|at| {
+                now.checked_duration_since(at).is_some_and(|age| age <= GUIDE_CHORD_WINDOW)
+            });
+            if level == Some(false) {
+                self.target_held &= !key.mask();
+            }
+            if (level == Some(true) && !known)
+                || (recent && (key == Key::West || (known && level != Some(false))))
+            {
+                if level == Some(true) {
+                    self.target_held |= key.mask();
+                }
+                self.pending_shadow.get_or_insert(key);
+            }
+        }
+        step
+    }
+
+    /// Only called after verified InterceptMode=3. Until then a shadow can
+    /// remember an edge but cannot open a drawer or issue a screenshot.
+    pub fn captured_chord(&mut self, now: Instant) -> Step {
+        self.awaiting_capture = false;
+        let pending = self.pending_shadow.take();
+        if std::mem::take(&mut self.direct_keyboard_pending) {
+            return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
+        }
+        match pending {
+            Some(key) => self.emit_shadow(key, now),
+            None => Step::Ignore,
+        }
+    }
+
+    // Existing X-only fixtures exercise the same generalized production path.
+    #[cfg(test)]
+    pub fn reset_target_x(&mut self, held: bool) {
+        self.reset_target_chords((held, false, false));
+    }
+    #[cfg(test)]
+    pub fn profile_event_with_target_x(
+        &mut self, action: &str, value: f64, now: Instant, x: Option<bool>,
+    ) -> Step {
+        self.profile_event_with_target_chords(action, value, now, x.map(|x| (x, false, false)))
+    }
+    #[cfg(test)]
+    pub fn captured_keyboard(&mut self, now: Instant) -> Option<Key> {
+        match self.captured_chord(now) {
+            Step::Key(key) => Some(key),
+            _ => None,
+        }
     }
 
     pub fn event(&mut self, action: &str, value: f64, now: Instant) -> Step {
@@ -286,6 +362,13 @@ impl Gate {
             }
             return Step::Ignore;
         }
+        if key == Key::R1 && !down && std::mem::take(&mut self.shadow_rb_drain) {
+            // Mode changes can move the release from evdev to D-Bus.
+            self.target_held &= !Key::R1.mask();
+            if self.draining && self.held == 0 {
+                return self.release();
+            }
+        }
         if (self.held & mask != 0) == down {
             return Step::Ignore;
         }
@@ -321,10 +404,17 @@ impl Gate {
             }
         }
         if self.draining {
-            if self.held == 0 {
+            if self.held == 0 && !self.shadow_rb_drain {
                 return self.release();
             }
             return Step::Ignore;
+        }
+        if let Some((partner, until)) = self.shadow_echo {
+            if now >= until || (key == partner && !down) {
+                self.shadow_echo = None;
+            } else if key == partner {
+                return Step::Ignore;
+            }
         }
         if key == Key::Guide {
             if down {
@@ -518,7 +608,11 @@ impl Gate {
         // a queued keyboard ACK or a shadow edge from its predecessor open it.
         self.direct_keyboard_pending = false;
         self.direct_keyboard_until = None;
-        self.last_target_x_down = None;
+        self.pending_shadow = None;
+        self.awaiting_capture = false;
+        self.shadow_echo = None;
+        self.shadow_rb_drain = false;
+        self.target_down_at = [None; 3];
         self.pending_guide = None;
         self.guide_down_at = None;
         self.awaiting = None;
@@ -612,9 +706,8 @@ impl Gate {
         *self = Self {
             blocked: self.blocked | self.held,
             debouncer: self.debouncer,
-            // The same fd survives drawer close. A continuously held X is
-            // not an unread new edge when the next Guide snapshots it.
-            target_x_held: self.target_x_held,
+            // The same fd survives drawer close: retain levels, not edges.
+            target_held: self.target_held,
             ..Self::default()
         };
         Step::Release
@@ -924,6 +1017,119 @@ mod tests {
                 }
                 assert_eq!(g.event(alias, 0.0, at), Step::Release);
                 assert_eq!(g.due(released + GUIDE_CHORD_WINDOW), Step::Ignore);
+            }
+        }
+    }
+
+    #[test]
+    fn w11a_short_south_during_rtt_is_quick_only_after_the_confirm_and_only_once() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        let ms = |n| t + Duration::from_millis(n);
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+        // A complete press and release while mode 3 is outstanding.
+        assert_eq!(g.target_south_shadow(true, ms(5)), Step::Ignore);
+        assert_eq!(g.target_south_shadow(true, ms(6)), Step::Ignore);
+        assert_eq!(g.target_south_shadow(false, ms(8)), Step::Ignore);
+        assert_eq!(g.captured_chord(ms(20)), Step::Key(Key::Quick));
+        assert_eq!(g.captured_chord(ms(21)), Step::Ignore);
+        assert_eq!(g.profile_event("ui_guide", 0.0, ms(23)), Step::Ignore);
+        g.mapped();
+        // A delayed D-Bus echo cannot accept a menu item after the map.
+        assert_eq!(g.profile_event("ui_accept", 1.0, ms(24)), Step::Ignore);
+        assert_eq!(g.profile_event("ui_accept", 0.0, ms(25)), Step::Ignore);
+        assert_eq!(g.due(ms(24) + GUIDE_CHORD_WINDOW), Step::Ignore);
+        assert_eq!(g.profile_event("ui_accept", 1.0, ms(200)), Step::Key(Key::South));
+    }
+
+    #[test]
+    fn w11a_plain_a_and_rb_taps_do_not_acquire_or_poison_a_later_guide() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        for down in [true, true, false] {
+            assert_eq!(g.target_south_shadow(down, t), Step::Ignore);
+            assert_eq!(g.target_tr_shadow(down, t), Step::Ignore);
+            assert!(!g.is_captured());
+            assert_eq!(g.deadline(), None);
+        }
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, Some((false, false, false))), Step::Acquire);
+        assert_eq!(g.captured_chord(t), Step::Ignore);
+        assert_eq!(g.profile_event("ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(g.due(t + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+    }
+
+    #[test]
+    fn w11a_only_one_shadow_partner_per_guide_and_db_first_suppresses_evdev() {
+        let t = Instant::now();
+        for db_first in [false, true] {
+            let mut g = Gate::default();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+            if db_first {
+                assert_eq!(g.captured_chord(t), Step::Ignore);
+                assert_eq!(g.profile_event("ui_accept", 1.0, t), Step::Key(Key::Quick));
+                assert_eq!(g.target_south_shadow(true, t), Step::Ignore);
+            } else {
+                assert_eq!(g.target_south_shadow(true, t), Step::Ignore);
+                assert_eq!(g.target_tr_shadow(true, t), Step::Ignore);
+                assert_eq!(g.captured_chord(t), Step::Key(Key::Quick));
+                assert_eq!(g.profile_event("ui_r1", 1.0, t), Step::Ignore);
+            }
+            assert_eq!(g.target_south_shadow(false, t), Step::Ignore);
+            assert_eq!(g.target_south_shadow(true, t + Duration::from_millis(250)), Step::Ignore);
+        }
+    }
+
+    #[test]
+    fn w11a_rb_waits_for_ack_and_drains_regardless_of_release_source() {
+        let t = Instant::now();
+        for db_release in [false, true] {
+            let mut g = Gate::default();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, Some((false, false, true))), Step::Acquire);
+            assert_eq!(g.target_tr_shadow(true, t), Step::Ignore);
+            assert_eq!(g.captured_chord(t), Step::Key(Key::Screenshot));
+            assert!(g.draining());
+            assert_eq!(g.profile_event("ui_guide", 0.0, t), Step::Ignore);
+            let release = if db_release { g.profile_event("ui_r1", 0.0, t) } else { g.target_tr_shadow(false, t) };
+            assert_eq!(release, Step::Release);
+            assert_eq!(g.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn w11a_baseline_drop_cancels_latched_tap_without_synthesizing_action() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+        assert_eq!(g.target_south_shadow(true, t), Step::Ignore);
+        g.reset_target_chords((false, false, false));
+        g.reset_target_chords((false, true, true));
+        assert_eq!(g.captured_chord(t), Step::Ignore);
+        assert_eq!(g.target_south_shadow(true, t), Step::Ignore);
+        assert_eq!(g.target_tr_shadow(true, t), Step::Ignore);
+        assert_eq!(g.target_south_shadow(false, t), Step::Ignore);
+        assert_eq!(g.target_south_shadow(true, t), Step::Key(Key::Quick));
+    }
+
+    #[test]
+    fn w11a_post_guide_release_edges_respect_strict_existing_window() {
+        let t = Instant::now();
+        for rb in [false, true] {
+            for on_time in [false, true] {
+                let mut g = Gate::default();
+                assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+                assert_eq!(g.captured_chord(t), Step::Ignore);
+                assert_eq!(g.profile_event("ui_guide", 0.0, t), Step::Ignore);
+                let deadline = t + GUIDE_CHORD_WINDOW;
+                let edge = if on_time { deadline - Duration::from_millis(1) } else { deadline };
+                let step = if rb { g.target_tr_shadow(true, edge) } else { g.target_south_shadow(true, edge) };
+                if on_time {
+                    assert_eq!(step, Step::Key(if rb { Key::Screenshot } else { Key::Quick }));
+                    assert_eq!(g.due(deadline), Step::Ignore);
+                    if rb { assert_eq!(g.target_tr_shadow(false, deadline), Step::Release); }
+                } else {
+                    assert_eq!(step, Step::Ignore);
+                    assert_eq!(g.due(deadline), Step::Key(Key::Guide));
+                }
             }
         }
     }

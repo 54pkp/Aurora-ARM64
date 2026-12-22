@@ -23,6 +23,7 @@ const SYN_DROPPED: u16 = 3;
 const BTN_NORTH: u16 = 0x133;
 pub(super) const BTN_X: u16 = BTN_NORTH;
 const BTN_SOUTH: u16 = 0x130;
+const BTN_TR: u16 = 0x137;
 const IOC_EVDEV: u32 = b'E' as u32;
 const WORD_BITS: usize = libc::c_ulong::BITS as usize;
 type KeyMap = [libc::c_ulong; 0x300 / WORD_BITS];
@@ -175,19 +176,24 @@ impl Candidate {
         let fd = unsafe { AsyncFd::register_with_interest(file, Interest::READABLE) }.ok()?;
         Some(TargetEvdev {
             fd,
+            supports_tr: key_bit(&keys, BTN_TR),
             pending: VecDeque::new(),
             dropping: false,
         })
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sample {
     X(bool),
-    Baseline(bool),
+    South(bool),
+    Tr(bool),
+    Baseline((bool, bool, bool)),
 }
 
 pub(super) struct TargetEvdev {
     fd: AsyncFd<File>,
+    supports_tr: bool,
     pending: VecDeque<Sample>,
     dropping: bool,
 }
@@ -228,14 +234,19 @@ impl TargetEvdev {
         None
     }
 
-    pub(super) fn is_btn_x_held(&self) -> io::Result<bool> {
-        Ok(key_bit(&read_bitmap(self.fd.get_ref(), 0x18)?, BTN_X))
+    pub(super) fn chord_snapshot(&self) -> io::Result<(bool, bool, bool)> {
+        let bits = read_bitmap(self.fd.get_ref(), 0x18)?;
+        Ok(chord_state(&bits, self.supports_tr))
     }
 
-    // Until the SYN_REPORT following a drop there is no trustworthy edge.
-    // A Guide event in this interval must not promote a held baseline to a tap.
-    pub(super) fn synced_x_snapshot(&self) -> io::Result<Option<bool>> {
-        if self.dropping { Ok(None) } else { self.is_btn_x_held().map(Some) }
+    // No snapshot can synthesize an edge until the post-drop baseline has
+    // actually been delivered to the gate (not just queued in this reader).
+    pub(super) fn synced_chord_snapshot(&self) -> io::Result<Option<(bool, bool, bool)>> {
+        if self.dropping || self.pending.iter().any(|s| matches!(s, Sample::Baseline(_))) {
+            Ok(None)
+        } else {
+            self.chord_snapshot().map(Some)
+        }
     }
 
     pub(super) async fn next(&mut self) -> io::Result<Sample> {
@@ -245,7 +256,7 @@ impl TargetEvdev {
             }
             let result = {
                 let mut guard = self.fd.readable().await?;
-                guard.try_io(|fd| read_batch(fd.get_ref(), &mut self.dropping, &mut self.pending))
+                guard.try_io(|fd| read_batch(fd.get_ref(), self.supports_tr, &mut self.dropping, &mut self.pending))
             };
             match result {
                 Ok(Err(e)) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
@@ -282,15 +293,55 @@ fn read_bitmap(file: &File, request: u32) -> io::Result<KeyMap> {
     }
 }
 
-pub(super) fn x_edge(kind: u16, code: u16, value: i32) -> Option<bool> {
-    match (kind, code, value) {
-        (EV_KEY, BTN_X, 0) => Some(false),
-        (EV_KEY, BTN_X, 1) => Some(true),
+fn chord_state(bits: &KeyMap, supports_tr: bool) -> (bool, bool, bool) {
+    (key_bit(bits, BTN_X), key_bit(bits, BTN_SOUTH), supports_tr && key_bit(bits, BTN_TR))
+}
+
+fn chord_edge(kind: u16, code: u16, value: i32, supports_tr: bool) -> Option<Sample> {
+    if kind != EV_KEY || !matches!(value, 0 | 1) {
+        return None; // ignore EV_KEY repeat and unrelated records
+    }
+    let down = value == 1;
+    match code {
+        BTN_X => Some(Sample::X(down)),
+        BTN_SOUTH => Some(Sample::South(down)),
+        BTN_TR if supports_tr => Some(Sample::Tr(down)),
         _ => None,
     }
 }
 
-fn read_batch(file: &File, dropping: &mut bool, pending: &mut VecDeque<Sample>) -> io::Result<()> {
+#[cfg(test)]
+pub(super) fn x_edge(kind: u16, code: u16, value: i32) -> Option<bool> {
+    match chord_edge(kind, code, value, false) {
+        Some(Sample::X(down)) => Some(down),
+        _ => None,
+    }
+}
+
+// Return false after a new kernel snapshot: the rest of this read is
+// already represented in it and must not be replayed as fresh presses.
+fn enqueue(
+    kind: u16, code: u16, value: i32, supports_tr: bool,
+    dropping: &mut bool, pending: &mut VecDeque<Sample>,
+    snapshot: impl FnOnce() -> io::Result<(bool, bool, bool)>,
+) -> io::Result<bool> {
+    if (kind, code) == (EV_SYN, SYN_DROPPED) {
+        *dropping = true;
+        pending.clear();
+        pending.push_back(Sample::Baseline((false, false, false)));
+    } else if *dropping {
+        if (kind, code) == (EV_SYN, SYN_REPORT) {
+            pending.push_back(Sample::Baseline(snapshot()?));
+            *dropping = false;
+            return Ok(false);
+        }
+    } else if let Some(sample) = chord_edge(kind, code, value, supports_tr) {
+        pending.push_back(sample);
+    }
+    Ok(true)
+}
+
+fn read_batch(file: &File, supports_tr: bool, dropping: &mut bool, pending: &mut VecDeque<Sample>) -> io::Result<()> {
     let mut batch = [const { MaybeUninit::<libc::input_event>::uninit() }; 32];
     // SAFETY: batch is writable aligned storage for exactly 32 input_event records.
     let bytes = unsafe {
@@ -314,21 +365,10 @@ fn read_batch(file: &File, dropping: &mut bool, pending: &mut VecDeque<Sample>) 
     for record in &batch[..bytes / record_size] {
         // SAFETY: the nonblocking read returned a complete kernel event here.
         let event = unsafe { record.assume_init_ref() };
-        if (event.type_, event.code) == (EV_SYN, SYN_DROPPED) {
-            *dropping = true;
-            pending.clear();
-            pending.push_back(Sample::Baseline(false));
-        } else if *dropping {
-            if (event.type_, event.code) == (EV_SYN, SYN_REPORT) {
-                *dropping = false;
-                let held = key_bit(&read_bitmap(file, 0x18)?, BTN_X);
-                pending.push_back(Sample::Baseline(held));
-                // The snapshot includes later events already in the kernel
-                // buffer. Do not replay their potentially stale transitions.
-                break;
-            }
-        } else if let Some(pressed) = x_edge(event.type_, event.code, event.value) {
-            pending.push_back(Sample::X(pressed));
+        if !enqueue(event.type_, event.code, event.value, supports_tr, dropping, pending, || {
+            Ok(chord_state(&read_bitmap(file, 0x18)?, supports_tr))
+        })? {
+            break;
         }
     }
     Ok(())
@@ -337,6 +377,40 @@ fn read_batch(file: &File, dropping: &mut bool, pending: &mut VecDeque<Sample>) 
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn w11a_shadow_codes_and_optional_rb_capability() {
+        for (code, pressed, released) in [
+            (BTN_X, Sample::X(true), Sample::X(false)),
+            (BTN_SOUTH, Sample::South(true), Sample::South(false)),
+            (BTN_TR, Sample::Tr(true), Sample::Tr(false)),
+        ] {
+            assert_eq!(chord_edge(EV_KEY, code, 1, true), Some(pressed));
+            assert_eq!(chord_edge(EV_KEY, code, 0, true), Some(released));
+            assert_eq!(chord_edge(EV_KEY, code, 2, true), None);
+            assert_eq!(chord_edge(EV_SYN, code, 1, true), None);
+        }
+        assert_eq!(chord_edge(EV_KEY, BTN_TR, 1, false), None);
+        assert_eq!(chord_edge(EV_KEY, BTN_SOUTH, 1, false), Some(Sample::South(true)));
+        let mut bits: KeyMap = [0; 0x300 / WORD_BITS];
+        for code in [BTN_X, BTN_SOUTH, BTN_TR].map(usize::from) {
+            bits[code / WORD_BITS] |= 1 << (code % WORD_BITS);
+        }
+        assert_eq!(chord_state(&bits, false), (true, true, false));
+        assert_eq!(chord_state(&bits, true), (true, true, true));
+    }
+
+    #[test]
+    fn w11a_dropped_stream_replaces_all_edges_with_one_full_baseline() {
+        let mut q = VecDeque::from([Sample::Tr(true)]);
+        let mut dropping = false;
+        let mut feed = |ty, code, value| enqueue(ty, code, value, true, &mut dropping, &mut q, || Ok((true, true, true))).unwrap();
+        assert!(feed(EV_SYN, SYN_DROPPED, 0));
+        assert!(feed(EV_KEY, BTN_SOUTH, 1));
+        assert!(!feed(EV_SYN, SYN_REPORT, 0));
+        assert!(!dropping);
+        assert_eq!(q, VecDeque::from([Sample::Baseline((false, false, false)), Sample::Baseline((true, true, true))]));
+    }
 
     #[test]
     fn w9a_xbox_x_and_nintendo_north_share_one_non_repeating_edge() {

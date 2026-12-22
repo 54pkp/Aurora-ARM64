@@ -5,6 +5,29 @@ const NAME: &str = "Aurora API2 Test";
 const VERSION: &str = "0.0.1";
 const SERVICE: &str = "replayed_service";
 type Result<T> = std::result::Result<T, &'static str>;
+mod bigpicture {
+    pub mod system {
+        pub mod process_guard {
+            use serde_json::Value;
+
+            pub struct ProcessContext;
+
+            impl ProcessContext {
+                pub fn current(_game_pid: Option<u32>) -> Self {
+                    Self
+                }
+            }
+
+            pub fn is_protected_termination_rpc(
+                _method: &str,
+                _args: &[Value],
+                _ctx: &ProcessContext,
+            ) -> Option<&'static str> {
+                None
+            }
+        }
+    }
+}
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
     #[derive(Default)]

@@ -482,6 +482,67 @@ mod parked_ipc {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn tiled_game_promotes_on_map_and_restores_home_but_floating_setup_only_reveals() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+        use std::time::Instant;
+
+        for (app, kind, floating, (width, height), (gw, gh), main) in [
+            (70300, "con", "auto_off", (640, 480), (640, 480), true),
+            (70300, "con", "user_off", (960, 1080), (640, 480), true),
+            (70300, "con", "auto_off", (960, 1080), (960, 1080), true),
+            (210970, "floating_con", "user_on", (344, 372), (344, 372), false),
+            (210970, "con", "auto_on", (344, 372), (344, 372), false),
+        ] {
+            let identify = |pid| (pid == GAME.pid).then(|| Process {
+                scope: format!("app.slice/app-aurora-game{app}-{LAUNCHER}.scope"),
+                started: 44, console: false,
+            });
+            let home = view(7, LAUNCHER, "SteamInRust", true, true, 0, 1);
+            let mut game = view(GAME.id, GAME.pid, &format!("steam_app_{app}"), false, false, 0, 0);
+            game["type"] = json!(kind);
+            game["floating"] = json!(floating);
+            game["rect"] = json!({"width":width,"height":height});
+            game["geometry"] = json!({"width":gw,"height":gh});
+            let mapped = json!({"change":"new","container":game});
+            let role = if main { SurfaceRole::Main } else { SurfaceRole::Launcher };
+            let why = if main { Reason::PromoteGameFullscreen { game: GAME } }
+                      else { Reason::RevealGameWindow { game: GAME } };
+            assert_eq!(surface_role(&game), Some(role));
+            assert_eq!(Watch::new(LAUNCHER, identify).event(&mapped, Instant::now()), Some(why));
+
+            let scene = |home: &Value| if main {
+                workspace(3, "1", "DSI-1", false, vec![home.clone(), game.clone()], vec![])
+            } else {
+                workspace(3, "1", "DSI-1", false, vec![home.clone()], vec![game.clone()])
+            };
+            let mut lowered = home.clone();
+            lowered["fullscreen_mode"] = json!(0);
+            let (mut compositor, stream) = duplex(64 * 1024);
+            let (mut control, commands) = duplex(64 * 1024);
+            let mut events = Events::mock_connection(stream, commands);
+            let scenario = async {
+                send(&mut compositor, WINDOW, &mapped).await;
+                tree(&mut control, &scene(&home)).await;
+                tree(&mut control, &scene(&home)).await;
+                command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
+                tree(&mut control, &scene(&lowered)).await;
+                command(&mut control, if main { "[con_id=8 pid=313] border none, focus, fullscreen enable" }
+                                      else { "[con_id=8 pid=313] border none, focus" }).await;
+
+                send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
+                let sole = workspace(3, "1", "DSI-1", false, vec![lowered], vec![]);
+                tree(&mut control, &sole).await;
+                command(&mut control, FULL_CMD).await;
+            };
+            tokio::select! {
+                state = events.run_with(LAUNCHER, Watch::new(LAUNCHER, identify), false) =>
+                    panic!("observer ended early: {state:?}"),
+                done = timeout(Duration::from_secs(4), scenario) => done.expect("map/close IPC timed out"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn parked_launcher_survives_focus_dialog_output_changes_and_restores() {
         let (mut rig, mut events, watch) = rig();
         let scenario = async {

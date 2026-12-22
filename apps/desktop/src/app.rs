@@ -4427,7 +4427,7 @@ impl SteamApp {
             || (!i.raw.focused && i.viewport().focused != Some(true)
                 && focus.active_game_for_focus_restore().is_some()));
         crate::bigpicture::frame_pacer::background_root_plan(
-            is_odin_session() && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"),
+            is_odin_session() && crate::odin_session::is_drm_session(),
             self.bigpicture.is_game_running(),
             obscured, focus.active_layer().is_overlay(),
         ).is_some()

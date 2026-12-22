@@ -662,10 +662,12 @@ impl Drawer {
             };
             match msg {
                 Ok(Message::Hidden) => {
+                    eprintln!("aurora-layer: drawer closed reason=hidden");
                     self.parked = self.warm;
                     return false;
                 }
                 Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    eprintln!("aurora-layer: drawer closed reason=closed_or_disconnected");
                     self.parked = false;
                     return false;
                 }
@@ -683,7 +685,10 @@ impl Drawer {
                 Ok(Message::Ready) => {
                     if self.trace { eprintln!("aurora-layer-step: ready"); }
                     self.slot = true;
-                    self.mapped |= self.submitted;
+                    if self.submitted && !self.mapped {
+                        self.mapped = true;
+                        eprintln!("aurora-layer: drawer mapped");
+                    }
                 }
                 Ok(Message::NotInserted) => {
                     app.toast(
@@ -1266,7 +1271,7 @@ fn format_overlay_panel_status_with_recording(
 /// dedicated Odin DRM direct-scanout sessions so transient toasts never force
 /// GPU composition over a fullscreen game unless explicitly opted in.
 fn direct_scanout_toast_suppressed() -> bool {
-    std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm")
+    crate::odin_session::is_drm_session()
         && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
 }
 
@@ -1735,7 +1740,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         odin_session,
         toast_suppressed_for_scanout,
     );
-    let state = &mut app.bigpicture.odin;
+    let mut state = &mut app.bigpicture.odin;
     let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
     let mut start_bridge = false;
@@ -1887,7 +1892,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     if failed {
-        if let Some(mut drawer) = state.drawer.take()
+        // Drop input from the failed bridge. Sway ticks have their own
+        // authenticated source and must still be drained on this wake.
+        buttons.retain(|(_, from_bridge, _)| !*from_bridge);
+        bridge_pressed = false;
+        if state.drawer.as_ref().is_some_and(|drawer| drawer.bridge_owned)
+            && let Some(mut drawer) = state.drawer.take()
             && let Some(reply) = drawer.close(None)
         {
             send_steamworks_text_reply(&app.client, reply);
@@ -1895,21 +1905,28 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state.toast_layer = None;
         state.warm = None;
         state.controller = None;
-        if target != Playback::Idle {
+        let warn = if target != Playback::Idle {
             let now = Instant::now();
             let warn = state.retry.on_failure(now);
             if let Some(delay) = state.retry.remaining(now) {
                 main.request_repaint_after_for(delay, ViewportId::ROOT);
             }
-            if warn {
-                app.toast(
-                    main.input(|i| i.time),
-                    i18n::t!("Controller"),
-                    i18n::t!("The in-game controller menu is unavailable. Check InputPlumber and its active profile."),
-                );
-            }
+            warn
+        } else {
+            false
+        };
+        let should_return = !has_sway && state.drawer.is_none();
+        if warn {
+            app.toast(
+                main.input(|i| i.time),
+                i18n::t!("Controller"),
+                i18n::t!("The in-game controller menu is unavailable. Check InputPlumber and its active profile."),
+            );
         }
-        return;
+        if should_return {
+            return;
+        }
+        state = &mut app.bigpicture.odin;
     }
     for press in app.overlay.drain_sway_odin_presses() {
         buttons.push((press, false, None));
@@ -2012,6 +2029,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             };
             match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
+                    eprintln!("aurora-layer: drawer opened kind={key:?} bridge={from_bridge}");
                     drawer.bridge_capture = capture;
                     if let Some(tl) = &mut layer.toast_layer
                         && !tl.closing
@@ -2034,7 +2052,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     }
                 }
                 Err(e) => {
-                    eprintln!("aurora-layer: failed to start: {e}");
+                    eprintln!("aurora-layer: drawer open failed kind={key:?} bridge={from_bridge} error={e}");
                 }
             }
         }

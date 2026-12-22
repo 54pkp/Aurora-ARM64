@@ -1096,6 +1096,14 @@ impl Queue {
         }
         out
     }
+    fn session_candidates(&self, eligible: impl Fn(&Request) -> bool) -> Vec<u64> {
+        self.pending.iter().filter_map(|(&id, w)| {
+            (matches!(w.req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
+                && w.context_gen == self.context_gen && !self.is_denied(&w.req.method, &w.req.args)
+                && eligible(&w.req)).then_some(id)
+        }).collect()
+    }
+
     fn take_remember(
         &mut self,
         id: u64,
@@ -1428,6 +1436,44 @@ struct GrantState {
     scope: grants::Scope,
 }
 
+impl GrantState {
+    fn session_candidate(&self, req: &Request) -> bool {
+        matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
+            && self.scope.session_eligible(&req.method, &req.args)
+    }
+    fn trusted_now(&self, req: &Request, trusted: &grants::SessionGrants) -> bool {
+        self.session_candidate(req) && self.plugin.api_version.is_some_and(|api| {
+            self.bundle.grant_fingerprint().is_some_and(|live| live == self.fingerprint
+                && trusted.is_plugin_session_trusted(&self.scope, &self.plugin, &live, api))
+        })
+    }
+}
+
+// Power confirmation is intentionally distinct from can_dispatch_confirm,
+// which is used for reusable grants. Only the typed native route may write.
+fn per_request_power(name: &str, req: &Request, session: &Session) -> bool {
+    power_confirm_route(req, standard::HostSafetyPolicy::npu_writer_available(),
+        || grants::audited_npu_write(name, &req.method, &req.args),
+        || session.access(&req.method, &req.args))
+}
+
+fn power_confirm_route(req: &Request, writer: bool, audited: impl FnOnce() -> bool,
+    access: impl FnOnce() -> Access) -> bool {
+    matches!(req.target, RequestTarget::Loader) && writer && audited() && access() == Access::Confirm
+}
+
+fn power_view_attested(name: &str, session: &Session) -> bool {
+    let example = match name {
+        "Odin3 NPU Power" => ("set_npu_profile", json!("balanced")),
+        "Vela" => ("set_npu_power_mode", json!("auto")),
+        _ => return false,
+    };
+    // Check permission on a typed example; never dispatch it. The real request
+    // still receives a separate type, bundle, version and writer check.
+    per_request_power(name, &Request { id: 0, method: example.0.into(),
+        args: vec![example.1], target: RequestTarget::Loader }, session)
+}
+
 struct ViewGen {
     current: Arc<AtomicU64>,
 }
@@ -1544,7 +1590,6 @@ fn check_grant(
     req: Request,
     pretty: String,
     expected_gen: u64,
-    session_allowed: bool,
     cancelled: Arc<AtomicBool>,
     events: mpsc::Sender<Notice>,
     generation: Arc<AtomicU64>,
@@ -1562,9 +1607,7 @@ fn check_grant(
             }
             let outcome = match grant.bundle.grant_fingerprint() {
                 Some(live_fp) if live_fp == grant.fingerprint => {
-                    if (session_allowed && grant.scope.matches_binding(grant.owner, &grant.plugin, &live_fp))
-                        || grant
-                            .scope
+                    if grant.scope
                             .allowed_verified(grant.owner, &grant.plugin, &live_fp, &method, &args)
                     {
                         CheckOutcome::Allowed
@@ -1579,7 +1622,7 @@ fn check_grant(
             // appearing and the click then makes this save Stale instead of
             // being bypassed by a newly-read epoch.
             let basis = if matches!(outcome, CheckOutcome::Ask) {
-                grant.scope.epoch()
+                grant.scope.bindable(&method, &args).then(|| grant.scope.epoch()).flatten()
             } else {
                 None
             };
@@ -2061,11 +2104,16 @@ async fn run_inner(
     // The page's services become read-only when a declared read-only bridge
     // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
     // normal plugins read-only. Publish exactly this resolved state to the native badge.
-    let read_only = npu_locked || matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
+    let bridge_read_only = matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
+    let power_view = !fixture && owner.is_some() && !has_preview && !bridge_read_only
+        && session.as_ref().is_some_and(|s| power_view_attested(&plugin.name, s));
+    super::super::context::publish_power_review(&mut info, &plugin.name, power_view);
+    // This badge describes the page, not host services or persistent permissions.
+    let read_only = (npu_locked && !power_view) || bridge_read_only;
     // Independent of the action/event queues. Rendering this badge cannot alter a dispatch.
     client.view_read_only.store(read_only, Ordering::Relaxed);
     info["readOnly"] = Value::Bool(read_only);
-    let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
+    let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, npu_locked || read_only);
     let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
     if !info.get("themeCss").is_some_and(Value::is_string) {
         info["themeCss"] = Value::String(boot_theme_css);
@@ -2107,6 +2155,7 @@ async fn run_inner(
             owner,
             fixture,
             npu_locked,
+            power_view,
             session.as_ref(),
             info,
             client,
@@ -2183,6 +2232,7 @@ async fn serve<'a>(
     owner: Option<u64>,
     fixture: bool,
     npu_locked: bool,
+    mut power_view: bool,
     session: Option<&'a Session>,
     mut info: Value,
     client: &Client,
@@ -2224,6 +2274,7 @@ async fn serve<'a>(
     let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
     let mut grant_meta: BTreeMap<u64, (String, Vec<Value>, Arc<AtomicBool>)> = BTreeMap::new();
     let mut session_grants = grants::SessionGrants::new();
+    let mut session_tickets = BTreeSet::<u64>::new();
     let mut requests = Queue::default();
     let mut start = Instant::now() + renderer::mount_timeout();
     let mut entry_waited = false;
@@ -2269,10 +2320,19 @@ async fn serve<'a>(
         }
         // Dispatch confirmed approvals strictly in decision order. A later
         // approval waits while an earlier one is still saving, never overtakes it.
+        session_tickets.retain(|id| approvals.by_id.contains_key(id));
         while calls.len() < PENDING {
             let Some((req, approval)) = approvals.take_ready() else {
                 break;
             };
+            if session_tickets.remove(&req.id)
+                && (requests.is_denied(&req.method, &req.args)
+                    || !grants.as_ref().is_some_and(|g| g.trusted_now(&req, &session_grants))
+                    || !can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked))
+            {
+                reply(write, req.id, Err(t!("Not approved"))).await?;
+                continue;
+            }
             match req.target {
                 RequestTarget::Loader
                 | RequestTarget::LoaderLegacy
@@ -2398,6 +2458,13 @@ async fn serve<'a>(
                             view_gen.advance();
                             session_grants.clear();
                             if transition.account_changed {
+                                power_view = false;
+                                super::super::context::publish_power_review(&mut info, plugin_name, false);
+                                if let Some(data) = value.get_mut("data").filter(|v| v.is_object()) {
+                                    super::super::context::publish_power_review(data, plugin_name, false);
+                                    if npu_locked { data["readOnly"] = Value::Bool(true); }
+                                }
+                                if npu_locked { client.view_read_only.store(true, Ordering::Relaxed); }
                                 http_streams.close_all();
                                 if let Some(hub) = lookup_modal_hub(&client.ctx) {
                                     hub.cancel_for_view(view_token);
@@ -2519,8 +2586,13 @@ async fn serve<'a>(
                                 }
                             }
                         } else if let Some((req,_))=requests.decide(id,false,Instant::now()){
-                            if let Some(grant) = grants.as_ref() {
-                                session_grants.revoke_method(&grant.scope, &req.method, &req.args);
+                            session_grants.clear();
+                            // Do not revive tickets from an older grant, even on re-approval.
+                            for ticket in std::mem::take(&mut session_tickets) {
+                                if approvals.by_id.contains_key(&ticket) {
+                                    approvals.cancel_id(ticket);
+                                    reply(write, ticket, Err(t!("Not approved"))).await?;
+                                }
                             }
                             // Explicit denial suppresses identical requests in this
                             // view and cancels anything identical still waiting to
@@ -2665,40 +2737,42 @@ async fn serve<'a>(
                                 if matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
                                     && session.is_some()
                                 {
-                                    // Only this explicit native action may seed an exact
-                                    // session grant. Never promote an entire plugin view.
-                                    let poll = grants.as_ref().and_then(|grant| {
-                                        let bound = grant.bundle.grant_fingerprint()
-                                            .is_some_and(|fp| fp == grant.fingerprint);
-                                        (bound && session_grants.approve_read_poll(
-                                            &grant.scope, grant.owner, &grant.plugin,
-                                            &grant.fingerprint, &req.method, &req.args,
-                                        )).then(|| (req.method.clone(), req.args.clone()))
-                                    });
-                                    let Some((method, args)) = poll else {
-                                        // Trusting a session is not confirmation for a sensitive write.
+                                    let grant = grants.as_ref().filter(|g| g.session_candidate(&req));
+                                    if calls.len() + approvals.pending_len() >= PENDING {
                                         approvals.skip(seq);
-                                        reply(write,id,Err(t!("Not approved"))).await?;
+                                        reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                         continue;
-                                    };
+                                    }
+                                    let trusted = grant.is_some_and(|g| {
+                                        can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked)
+                                            && !requests.is_denied(&req.method, &req.args)
+                                            && g.plugin.api_version.is_some_and(|api| {
+                                                g.bundle.grant_fingerprint().is_some_and(|live| live == g.fingerprint
+                                                    && session_grants.approve_plugin_session(&g.scope, &g.plugin, &live, api))
+                                            })
+                                    });
+                                    if !trusted {
+                                        approvals.skip(seq);
+                                        reply(write, id, Err(t!("Not approved"))).await?;
+                                        continue;
+                                    }
+                                    session_tickets.insert(req.id);
                                     approvals.start(req.id,seq,req,a);
-                                    {
-                                        for (dup_req, dup_approval) in
-                                            requests.approve_matching(&method, &args, Instant::now())
-                                        {
-                                            client.post(Notice::Expired(dup_req.id))?;
-                                            if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
-                                                if calls.len() + approvals.pending_len() < PENDING {
-                                                    approvals.start(dup_req.id, dseq, dup_req, da);
-                                                } else {
-                                                    approvals.skip(dseq);
-                                                    reply(write, dup_req.id, Err(t!("Too many outstanding calls")))
-                                                        .await?;
-                                                }
-                                            } else {
-                                                reply(write, dup_req.id, Err(t!("Not approved"))).await?;
+                                    let candidates = requests.session_candidates(|r| grant.is_some_and(|g|
+                                        g.session_candidate(r)
+                                            && can_dispatch_confirm(r, session, shortcut_ctx.as_ref(), npu_locked)));
+                                    for candidate in candidates {
+                                        let Some((next, approval)) = requests.decide(candidate, true, Instant::now()) else { continue };
+                                        client.post(Notice::Expired(candidate))?;
+                                        if let Some(ticket @ Approval::Confirmed(n)) = approval {
+                                            if calls.len() + approvals.pending_len() < PENDING {
+                                                session_tickets.insert(candidate);
+                                                approvals.start(candidate, n, next, ticket);
+                                                continue;
                                             }
+                                            approvals.skip(n);
                                         }
+                                        reply(write, candidate, Err(t!("Not approved"))).await?;
                                     }
                                 } else {
                                     approvals.skip(seq);
@@ -3659,7 +3733,6 @@ async fn serve<'a>(
                                 req,
                                 pretty,
                                 view_gen.active(),
-                                false,
                                 cancelled,
                                 client.events.clone(),
                                 view_gen.shared(),
@@ -3711,8 +3784,12 @@ async fn serve<'a>(
                             .and_then(Value::as_u64)
                             .and_then(|pid| u32::try_from(pid).ok());
                         let process_ctx = process_guard::ProcessContext::current(active_game_pid);
-                        let access = if npu_locked {
-                            if req.method == "get_npu_status" && req.args.is_empty() {
+                        let reviewed_power = power_view && per_request_power(plugin_name, &req, s);
+                        let access = if reviewed_power {
+                            Access::Confirm
+                        } else if npu_locked {
+                            if req.method == "get_npu_status" && req.args.is_empty()
+                                && s.access(&req.method, &req.args) == Access::ReadOnly {
                                 Access::ReadOnly
                             } else {
                                 Access::Denied
@@ -3772,16 +3849,10 @@ async fn serve<'a>(
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
                                 }
-                                let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
+                                // No session/persistent grant can submit an NPU write.
+                                let grantable=grants.as_ref().filter(|g| !reviewed_power
+                                    && (g.scope.bindable(&req.method,&req.args) || g.session_candidate(&req))).cloned();
                                 if let Some(grant)=grantable{
-                                    let session_allowed = session_grants.allowed_verified(
-                                        &grant.scope,
-                                        grant.owner,
-                                        &grant.plugin,
-                                        &grant.fingerprint,
-                                        &req.method,
-                                        &req.args,
-                                    );
                                     let cancelled=Arc::new(AtomicBool::new(false));
                                     grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
                                     grant_ops.insert(id,check_grant(
@@ -3789,7 +3860,6 @@ async fn serve<'a>(
                                         req,
                                         pretty,
                                         view_gen.active(),
-                                        session_allowed,
                                         cancelled,
                                         client.events.clone(),
                                         view_gen.shared(),
@@ -4001,20 +4071,10 @@ async fn serve<'a>(
                             session_grants.clear();
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
-                        let allowed_now = matches!(outcome, CheckOutcome::Allowed)
-                            || (matches!(outcome, CheckOutcome::Ask)
-                                && fresh_gen
-                                && matches!(req.target, RequestTarget::Loader)
-                                && grants.as_ref().is_some_and(|grant| {
-                                    session_grants.allowed_verified(
-                                        &grant.scope,
-                                        grant.owner,
-                                        &grant.plugin,
-                                        &grant.fingerprint,
-                                        &req.method,
-                                        &req.args,
-                                    )
-                                }));
+                        // In-flight checks may finish after a denial: re-read current trust.
+                        let session_ok = matches!(outcome, CheckOutcome::Ask) && fresh_gen
+                            && grants.as_ref().is_some_and(|g| g.trusted_now(&req, &session_grants));
+                        let allowed_now = matches!(outcome, CheckOutcome::Allowed) || session_ok;
                         match outcome{
                             CheckOutcome::Allowed | CheckOutcome::Ask if fresh_gen && allowed_now=>{
                                 if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked){
@@ -4022,6 +4082,7 @@ async fn serve<'a>(
                                         reply(write,request_id,Err(t!("Too many outstanding calls"))).await?;
                                     }else{
                                         let (seq,approval)=requests.next_approval();
+                                        if session_ok { session_tickets.insert(request_id); }
                                         approvals.start(request_id,seq,req,approval);
                                     }
                                 }else{
@@ -4030,7 +4091,11 @@ async fn serve<'a>(
                             }
                             CheckOutcome::Allowed|CheckOutcome::Ask|CheckOutcome::Invalidated=>{
                                 let persistent=fresh_gen&&basis.is_some();
-                                if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),persistent,basis){
+                                let session_eligible = fresh_gen && !npu_locked && grants.as_ref()
+                                    .is_some_and(|g| g.session_candidate(&req))
+                                    && can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked);
+                                if let Some(mut review)=requests.ask_checked(req,pretty,Instant::now(),persistent,basis){
+                                    if session_eligible { review.kind = ReviewKind::SessionEligible; }
                                     // An async plugin may await a reviewed call in its entry point.
                                     // Allow a single extension, bounded by the JS RPC deadline.
                                     if !mounted && !entry_waited {
@@ -4182,6 +4247,38 @@ mod tests {
             args: vec![json!(1)],
             target: RequestTarget::Loader,
         }
+    }
+
+    #[test]
+    fn npu_profile_can_only_be_routed_to_per_request_native_review() {
+        let mut r = Request { id: 10, method: "set_npu_profile".into(),
+            args: vec![json!("balanced")], target: RequestTarget::Loader };
+        assert!(power_confirm_route(&r, true, || true, || Access::Confirm));
+        assert!(!power_confirm_route(&r, false, || true, || Access::Confirm));
+        assert!(!power_confirm_route(&r, true, || false, || Access::Confirm));
+        assert!(!power_confirm_route(&r, true, || true, || Access::Denied));
+        assert!(!power_confirm_route(&r, true, || true, || Access::ReadOnly));
+        r.target = RequestTarget::LoaderLegacy;
+        assert!(!power_confirm_route(&r, true, || true, || Access::Confirm));
+    }
+
+    #[test]
+    fn session_sweep_ignores_cross_plugin_special_and_stale_requests() {
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        for (id, method) in [(1, "get_compat_applied"), (2, "get_installed_games"), (3, "stop_ssh"),
+                (4, "get_installed_games"), (5, "get_installed_games")] {
+            let mut req = req(id);
+            req.method = method.into();
+            req.args.clear();
+            if id == 4 { req.target = RequestTarget::CrossPlugin { target_plugin: "Other".into(), legacy: false }; }
+            queue.ask(req, now).unwrap();
+        }
+        queue.pending.get_mut(&5).unwrap().context_gen = 0;
+        let ids = queue.session_candidates(|r| matches!(r.method.as_str(), "get_compat_applied" | "get_installed_games"));
+        assert_eq!(ids, [1, 2]);
+        for id in ids { assert!(queue.decide(id, true, now).unwrap().1.is_some()); }
+        assert_eq!(queue.pending.keys().copied().collect::<Vec<_>>(), [3, 4, 5]);
     }
 
     #[test]

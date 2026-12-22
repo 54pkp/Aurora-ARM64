@@ -725,10 +725,12 @@ pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
     let (rw, rh) = size(&node["rect"])?;
     let (w, h) = size(&node["geometry"]).unwrap_or((rw, rh));
     if w.min(rw) < 44 || h.min(rh) < 44 { return None; }
+    let floating = node["type"] == "floating_con" || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"));
+    // A tiled rect reflects Sway's layout, not whether the game is a launcher.
+    if !floating { return Some(SurfaceRole::Main); }
     // A floating client may grow its live rect before Sway updates geometry.
     let large = |w, h| w >= 960 && h >= 540 && w >= h;
-    let floating = node["type"] == "floating_con" || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"));
-    if large(w, h) || (floating && large(rw, rh)) {
+    if large(w, h) || large(rw, rh) {
         Some(SurfaceRole::Main)
     } else {
         Some(SurfaceRole::Launcher)

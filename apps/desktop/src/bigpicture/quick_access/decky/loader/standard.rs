@@ -215,11 +215,31 @@ impl HostSafetyPolicy {
         plugin_name == Self::NPU_PLUGIN
     }
 
+    /// Shape classification only. Neither this nor session trust grants file access.
+    pub(in super::super) fn is_audited_npu_write(plugin_name: &str, method: &str, args: &serde_json::Value) -> bool {
+        args.as_array().is_some_and(|args| NpuChange::from_rpc(plugin_name, method, args).is_some())
+    }
+
+    pub(in super::super) fn is_session_trust_eligible(plugin_name: &str, method: &str, args: &serde_json::Value) -> bool {
+        use crate::bigpicture::system::process_guard::{ProcessContext, is_protected_termination_rpc};
+        let Some(values) = args.as_array() else { return false };
+        displayable(plugin_name)
+            && !Self::is_npu_plugin(plugin_name) && !super::super::grants::is_npu_plugin(plugin_name)
+            && !Self::is_sensitive_method(method) && !Self::is_non_readonly_getter(plugin_name, method)
+            && !Self::is_forbidden_npu_write(method, values)
+            && !super::super::redaction::is_outbound_report_method(method)
+            && !super::super::redaction::is_update_or_upgrade_method(method)
+            && is_protected_termination_rpc(method, values, &ProcessContext::current(None)).is_none()
+            && !Self::is_audited_npu_write(plugin_name, method, args)
+            && format_reviewable_args(values).is_some()
+    }
+
     /// True if writing to `path` would violate a host safety redline
     /// (`/run/vela-npu/power/` or Steam VDF files).
     #[allow(dead_code)]
     pub(in super::super) fn is_forbidden_write_path(path: &str) -> bool {
         let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        if Self::names_native_endpoint(&normalized) { return true; }
         if Self::FORBIDDEN_WRITE_PATH_PREFIXES
             .iter()
             .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
@@ -230,12 +250,22 @@ impl HostSafetyPolicy {
         Self::FORBIDDEN_STEAM_VDF_NAMES.contains(&file_name)
     }
 
+    // A generic path-bearing RPC must not impersonate a typed native request.
+    // Include both XDG suffixes; legitimate mode/profile payloads contain no paths.
+    fn names_native_endpoint(normalized: &str) -> bool {
+        normalized.contains("/vela-npu/diag/power_mode")
+            || normalized.contains("/vela-npu/power_mode")
+            || normalized.contains("/odin3-npu-governor/config.bin")
+            || (normalized.contains("..") && (normalized.contains("/vela-npu/") || normalized.contains("/odin3-npu-governor/")))
+    }
+
     /// True if any string argument recursively references a forbidden NPU power
     /// control path (`/run/vela-npu/power`).
     pub(in super::super) fn has_forbidden_npu_path_arg(args: &[Value]) -> bool {
         fn protected(text: &str) -> bool {
             let s = text.replace('\\', "/").to_ascii_lowercase();
-            HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES.iter().any(|prefix| s.contains(prefix))
+            HostSafetyPolicy::names_native_endpoint(&s)
+                || HostSafetyPolicy::FORBIDDEN_WRITE_PATH_PREFIXES.iter().any(|prefix| s.contains(prefix))
                 || (s.contains("/run/vela-npu/") && s.split('/').any(|part| part == ".."))
         }
         fn walk(v: &Value, depth: usize) -> bool {
@@ -287,7 +317,7 @@ impl HostSafetyPolicy {
     /// This is hardware-control availability, not permission to use other Vela RPCs.
     /// A writer may only be registered together with its native review/runtime integration.
     pub(in super::super) fn npu_writer_available() -> bool {
-        NPU_WRITER.is_some()
+        registered_npu_writer().is_some()
     }
 
     // Split RPC identifiers, including stopSSHService and switchToDesktop.
@@ -568,6 +598,8 @@ pub(in super::super) enum Access {
 pub(in super::super) enum Approval {
     Automatic,
     Confirmed(u64),
+    /// Only a fresh native decision for this exact immutable request, never a saved grant.
+    ExplicitConfirm(u64),
 }
 
 #[derive(serde::Serialize)]
@@ -654,7 +686,7 @@ impl Identity {
 // descriptor, arbitrary string or unrecognised key can reach a native writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NpuChange {
-    Profile { preset: &'static str, core: Option<u8>, bus: Option<u8>, sleep: Option<bool> },
+    Profile { preset: &'static str, core: Option<u8>, bus: Option<u8>, sleep: Option<bool>, power: Option<u8> },
     Service(bool),
     Mode { mode: &'static str, auto_eco: Option<bool> },
 }
@@ -676,34 +708,42 @@ impl NpuChange {
         }
         match (name, method, args) {
             (NPU, "set_npu_profile", [preset] | [preset, _]) => {
-                let preset = token(preset, &["eco", "saver", "balanced", "auto", "high", "max", "custom", "passthrough"])?;
-                let (mut core, mut bus, mut sleep) = (None, None, None);
+                const PRESETS: [&str;8] = ["eco", "saver", "balanced", "auto", "high", "max", "custom", "passthrough"];
+                let preset = if let Some(id) = preset.as_u64() { *PRESETS.get(usize::try_from(id).ok()?)? }
+                    else { token(preset, &PRESETS)? };
+                let (mut core, mut bus, mut sleep, mut power) = (None, None, None, None);
                 if let Some(opts) = args.get(1).filter(|v| !v.is_null()) {
                     for (key, val) in opts.as_object()? {
                         if !matches!(preset, "custom" | "auto") { return None; }
                         match key.as_str() {
                             "core_max" => {
                                 let n = u8::try_from(val.as_u64()?).ok()?;
-                                if ![64, 96, 128, 144, 160].contains(&n) { return None; }
+                                if !(0x10..=0xA0).contains(&n) || ![16, 64, 96, 128, 144, 160].contains(&n) { return None; }
                                 core = Some(n);
                             }
                             "bus_max" => {
                                 let n = u8::try_from(val.as_u64()?).ok()?;
-                                if ![64, 96, 128, 160].contains(&n) { return None; }
+                                if !(0x10..=0xA0).contains(&n) || ![16, 64, 96, 128, 160].contains(&n) { return None; }
                                 bus = Some(n);
+                            }
+                            "power_mode" => {
+                                const MASK: u8 = 0x01 | 0x04 | 0x08 | 0x10;
+                                let n = u8::try_from(val.as_u64()?).ok()?;
+                                if n == 0 || n & !MASK != 0 { return None; }
+                                power = Some(n);
                             }
                             "sleep_enable" => sleep = Some(val.as_bool()?),
                             _ => return None,
                         }
                     }
                 }
-                Some(Self::Profile { preset, core, bus, sleep })
+                Some(Self::Profile { preset, core, bus, sleep, power })
             }
             (NPU, "set_vela_service_enabled", [flag]) => {
                 Some(Self::Service(flag.as_bool()?))
             }
             ("Vela", "set_npu_power_mode", [mode] | [mode, _]) => {
-                let mode = token(mode, &["auto", "eco", "perf"])?;
+                let mode = if mode.as_str() == Some("performance") { "perf" } else { token(mode, &["auto", "eco", "perf"])? };
                 let auto_eco = match args.get(1) {
                     None | Some(Value::Null) => None,
                     Some(flag) => Some(flag.as_bool()?),
@@ -724,9 +764,58 @@ struct NpuWriter {
     write: fn(&Identity, NpuChange) -> Result<Value, Failure>,
 }
 
-// No audited, no-follow writer for these installed plugins is shipped here.
-// In particular the display-name/version pins and read fixtures are not one.
-const NPU_WRITER: Option<&'static NpuWriter> = None;
+type NativeNpuAdapter = (fn(&str) -> Result<(),std::io::ErrorKind>, fn() -> bool);
+
+/// The standalone memory-only host checker has no board adapter. The full
+/// product provides an inherent board binding in system/armada_power.rs.
+/// This fallback never probes the host, regardless of the checker's architecture.
+#[allow(dead_code)] // Selected when the dedicated offline checker omits the board module.
+trait OfflineNpu {
+    fn native_npu_adapter() -> Option<NativeNpuAdapter> { None }
+}
+impl OfflineNpu for crate::bigpicture::system::process_guard::ProcessContext {}
+
+fn native_npu_adapter() -> Option<NativeNpuAdapter> {
+    crate::bigpicture::system::process_guard::ProcessContext::native_npu_adapter()
+}
+
+static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
+    attest: |id, change| match change {
+        // The daemon's 0.22.0 is not the version of the Vela Decky frontend.
+        NpuChange::Mode { auto_eco: None, .. } =>
+            id.name == "Vela" && !id.root && id.api_version == 1 && id.version == "0.25.1",
+        NpuChange::Mode { .. } => false, // a second preference is not a mode-only transaction
+        NpuChange::Profile { .. } | NpuChange::Service(_) =>
+            id.name == NPU && id.root && id.api_version == 1 && id.version == HostSafetyPolicy::NPU_AUDITED_VERSION,
+    },
+    write: |_, change| {
+        let (set_mode, read_governor) = native_npu_adapter().ok_or(Failure::Unavailable)?;
+        match change {
+            NpuChange::Mode { mode, auto_eco: None } => {
+                set_mode(mode).map_err(|e| match e {
+                    std::io::ErrorKind::NotFound => Failure::Unavailable,
+                    std::io::ErrorKind::WouldBlock => Failure::Rejected,
+                    std::io::ErrorKind::InvalidData => Failure::Invalid,
+                    _ => Failure::Interrupted, // rollback not verified; never auto-retry
+                })?;
+                Ok(json!(true))
+            }
+            NpuChange::Mode { .. } => Err(Failure::Unavailable),
+            NpuChange::Profile { .. } | NpuChange::Service(_) => {
+                // Do not treat a readable UPNO header or advertised name/version
+                // as authorization to execute arbitrary installed Python as root.
+                // There is no identity-pinned root handler or exact field/rollback
+                // contract in this build. No generic PluginLoader fallback.
+                if !read_governor() { return Err(Failure::Invalid); }
+                Err(Failure::Unavailable)
+            }
+        }
+    },
+};
+
+fn registered_npu_writer() -> Option<&'static NpuWriter> {
+    native_npu_adapter().map(|_| &SYSTEM_NPU_WRITER)
+}
 
 struct NpuRequest {
     method: String,
@@ -777,7 +866,7 @@ impl Session {
     }
 
     pub(in super::super) fn access(&self, method: &str, args: &[Value]) -> Access {
-        self.access_with_writer(method, args, NPU_WRITER)
+        self.access_with_writer(method, args, registered_npu_writer())
     }
 
     fn access_with_writer(&self, method: &str, args: &[Value], writer: Option<&'static NpuWriter>) -> Access {
@@ -920,6 +1009,7 @@ impl Session {
         let access = self.access(method, &check_args);
         match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
@@ -956,6 +1046,7 @@ impl Session {
         }
         match approval {
             Approval::Automatic => return Err(Failure::Rejected),
+            Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq {
                     return Err(Failure::Rejected);
@@ -998,11 +1089,12 @@ impl Session {
         limit: Duration,
     ) -> Result<Value, Failure> {
         if HostSafetyPolicy::reserved_npu_method(method) {
-            return self.call_npu(method, args, approval, limit, NPU_WRITER).await;
+            return self.call_npu(method, args, approval, limit, registered_npu_writer()).await;
         }
         let access = self.access(method, &args);
         match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
@@ -1023,8 +1115,20 @@ impl Session {
         &self, method: &str, args: Vec<Value>, approval: Approval, limit: Duration,
         writer: Option<&'static NpuWriter>,
     ) -> Result<Value, Failure> {
-        let Approval::Confirmed(seq) = approval else { return Err(Failure::Rejected) };
         let change = NpuChange::parse(&self.identity, method, &args).ok_or(Failure::Rejected)?;
+        // Historical tests explicitly inject a memory-only adapter and an ordinary
+        // review. Never translate this token for the registered hardware adapter,
+        // including in test builds. All production calls use registered_npu_writer().
+        #[cfg(test)]
+        let approval = match (approval, writer) {
+            (Approval::Confirmed(n), Some(w)) if !std::ptr::eq(w, &SYSTEM_NPU_WRITER) => Approval::ExplicitConfirm(n),
+            (a, _) => a,
+        };
+        if matches!(approval, Approval::Confirmed(_)) && (writer.is_none()
+            || matches!(change, NpuChange::Service(_) | NpuChange::Profile {..})) {
+            return Err(Failure::Unavailable); // no physical operation; old checker contract
+        }
+        let Approval::ExplicitConfirm(seq) = approval else { return Err(Failure::Rejected) };
         if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq { return Err(Failure::Rejected); }
         let writer = writer.ok_or(Failure::Unavailable)?;
         if !(writer.attest)(&self.identity, change) { return Err(Failure::Rejected); }
@@ -1308,6 +1412,38 @@ impl Wire {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave11b_npu_tests {
+    use super::*;
+    #[test]
+    fn reviewed_shapes_do_not_mint_authority() {
+        let accepts = |name, method, args| HostSafetyPolicy::is_audited_npu_write(name, method, &args);
+        let trusted = |name, method, args| HostSafetyPolicy::is_session_trust_eligible(name, method, &args);
+        assert!(accepts("Vela", "set_npu_power_mode", json!(["performance"])));
+        assert!(!trusted("Vela", "set_npu_power_mode", json!(["performance"])));
+        for id in 0..8 { assert!(accepts(NPU, "set_npu_profile", json!([id]))); }
+        for input in [json!([-1]), json!([8]), json!([1.5]), json!(["../eco"])] {
+            assert!(!accepts(NPU, "set_npu_profile", input));
+        }
+        assert!(accepts(NPU, "set_npu_profile", json!(["custom",{"core_max":16,"bus_max":160,"power_mode":29}])));
+        for opts in [json!({"core_max":15}), json!({"bus_max":161}), json!({"power_mode":2}),
+            json!({"power_mode":0}), json!({"power_mode":32}), json!({"power_mode":-1}),
+            json!({"path":"/run/vela-npu/power"}), json!({"power_mode":"1"})] {
+            assert!(!accepts(NPU, "set_npu_profile", json!(["custom",opts])));
+        }
+        assert!(!trusted(NPU,"get_npu_status",json!([])));
+        assert!(!trusted("Vela","kill_process",json!([1])));
+        for path in ["/run/vela-npu/diag/power_mode", "/run/user/1000/vela-npu/power_mode", "/run/odin3-npu-governor/config.bin"] {
+            assert!(!trusted("Vela","write_file",json!([path])));
+            assert_eq!(HostSafetyPolicy::base_access("Vela","write_file",&[json!(path)]), Access::Denied);
+        }
+        assert!(!trusted("Vela","update_external_plugin",json!([])));
+        assert!(!trusted("Vela","set_setting",json!([{"target":"/run/vela-npu/power/limit"}])));
+        assert!(trusted("Wine Cellar","get_installed_tools",json!([])));
+        assert!(!trusted("Wine Cellar","get_installed_tools",json!({})));
+    }
+}
 
 #[cfg(test)]
 mod resilience_tests {

@@ -41,7 +41,7 @@ pub const STEAMOS_MANAGER_OBJECT_PATH: &str = "/com/steampowered/SteamOSManager1
 pub const STEAMOS_MANAGER_INTERFACE: &str = "com.steampowered.SteamOSManager1";
 
 /// Hard read-only NPU power directory prefix. Writing anywhere under this
-/// prefix is strictly forbidden (keep `Odin3 NPU Power 0.1.1` read-only).
+/// prefix is strictly forbidden; verified endpoints are separate fixed files.
 pub const FORBIDDEN_NPU_PREFIX: &str = "/run/vela-npu/power";
 
 /// Transaction boundary for a verified mode-only endpoint. It deliberately has
@@ -51,9 +51,10 @@ pub(crate) mod npu_mode {
     pub(crate) enum Mode { Auto, Eco, Perf }
 
     impl Mode {
+        fn as_str(self) -> &'static str { match self { Self::Auto => "auto", Self::Eco => "eco", Self::Perf => "perf" } }
         /// Exact Vela API values; do not interpret these as an arbitrary file ABI.
         pub(crate) fn parse(token: &str) -> Option<Self> {
-            match token { "auto" => Some(Self::Auto), "eco" => Some(Self::Eco), "perf" => Some(Self::Perf), _ => None }
+            match token { "auto" => Some(Self::Auto), "eco" => Some(Self::Eco), "perf" | "performance" => Some(Self::Perf), _ => None }
         }
     }
 
@@ -73,12 +74,245 @@ pub(crate) mod npu_mode {
         fn compare_replace(&mut self, expected: Snapshot, value: Mode) -> Result<Snapshot, Error>;
     }
 
+    /// On a desktop build this board capability is provided by the native system
+    /// module, not by the renderer, a manifest or a Loader message.
+    #[cfg(all(target_os = "linux", not(test)))]
+    mod system_endpoint {
+        use super::{BoundEndpoint, Error, Mode, Snapshot};
+        use std::{ffi::{CStr, CString}, fs::{File, OpenOptions}, io, os::{
+            fd::{AsRawFd, FromRawFd}, unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+        }, path::{Component, Path, PathBuf}};
+
+        const VELA: &str = "/run/vela-npu/diag/power_mode";
+        const ODIN: &str = "/run/odin3-npu-governor/config.bin";
+        // Linux fcntl UAPI, used only for tmpfs regular files. A cooperative
+        // flock is not sufficient to exclude a writer that ignores our lock.
+        const SETSIG: libc::c_int = 10;
+        const SETLEASE: libc::c_int = 1024;
+        const GETLEASE: libc::c_int = 1025;
+
+        fn denied() -> io::Error { io::Error::from(io::ErrorKind::PermissionDenied) }
+
+        fn child(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+            // Owned parent descriptor; one nonempty name, never a slash or "..".
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY) };
+            if fd == -1 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
+        }
+
+        fn render_gid() -> Option<u32> {
+            let mut buf = [0u8; 8192];
+            let mut group = std::mem::MaybeUninit::<libc::group>::uninit();
+            let mut result = std::ptr::null_mut();
+            let rc = unsafe { libc::getgrnam_r(c"render".as_ptr(), group.as_mut_ptr(),
+                buf.as_mut_ptr().cast(), buf.len(), &mut result) };
+            (rc == 0 && !result.is_null()).then(|| unsafe { (*result).gr_gid })
+        }
+
+        fn same(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+            a.dev() == b.dev() && a.ino() == b.ino()
+        }
+
+        struct Target { file: File, path: PathBuf, user: Option<u32> }
+        impl Target {
+            fn open_pinned(path: &Path, user: Option<u32>, flags: i32) -> io::Result<Self> {
+                use std::os::unix::ffi::OsStrExt;
+                if !path.is_absolute() || path.as_os_str().as_bytes().split(|&b| b == b'/')
+                    .any(|s| s == b"." || s == b"..") || super::super::is_forbidden_npu_path(path) {
+                    return Err(denied());
+                }
+                let mut dir = OpenOptions::new().read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/")?;
+                let mut parts = path.components().skip(1).peekable();
+                let render = render_gid();
+                while let Some(Component::Normal(part)) = parts.next() {
+                    let name = CString::new(part.as_bytes()).map_err(|_| denied())?;
+                    let leaf = parts.peek().is_none();
+                    let pin = child(&dir, &name, libc::O_PATH | if leaf {0} else {libc::O_DIRECTORY})?;
+                    let m = pin.metadata()?;
+                    if m.uid() != 0 && Some(m.uid()) != user || m.mode() & 0o002 != 0
+                        || (m.mode() & 0o020 != 0 && !(m.uid() == 0 && render == Some(m.gid()) && user.is_none()))
+                    { return Err(denied()); }
+                    if !leaf { dir = pin; continue; }
+                    if !m.is_file() || m.nlink() != 1 { return Err(denied()); }
+                    if flags == libc::O_PATH {
+                        return Ok(Self {file: pin, path: path.to_owned(), user});
+                    }
+                    let file = child(&dir, &name, flags)?;
+                    let actual = file.metadata()?;
+                    if !actual.is_file() || actual.nlink() != 1 || !same(&m, &actual)
+                        || actual.mode() != m.mode() || actual.uid() != m.uid() || actual.gid() != m.gid() { return Err(denied()); }
+                    return Ok(Self {file, path: path.to_owned(), user});
+                }
+                Err(denied())
+            }
+            fn named(&self) -> Result<(), Error> {
+                let named = Self::open_pinned(&self.path, self.user, libc::O_PATH).map_err(|_| Error::Stale)?;
+                let m = self.file.metadata().map_err(|_| Error::Stale)?;
+                if !same(&m, &named.file.metadata().map_err(|_| Error::Stale)?) { return Err(Error::Stale); }
+                Ok(())
+            }
+            fn bytes<const N:usize>(&self) -> Result<Vec<u8>, Error> {
+                self.named()?;
+                let mut buf = [0u8; N];
+                let n = self.file.read_at(&mut buf, 0).map_err(|_| Error::Unverified)?;
+                if n == N || self.file.metadata().map_err(|_| Error::Unverified)?.len() != n as u64 {
+                    return Err(Error::Unverified);
+                }
+                Ok(buf[..n].to_vec())
+            }
+        }
+
+        pub(super) fn governor_snapshot() -> Result<[u32;32], Error> {
+            // This binary is root:root; never elevate, open writable or accept
+            // an RPC-supplied path. A valid magic alone is not a mutation receipt.
+            let t = Target::open_pinned(Path::new(ODIN), None, libc::O_RDONLY).map_err(|_| Error::NoVerifiedEndpoint)?;
+            let m = t.file.metadata().map_err(|_| Error::Unverified)?;
+            if m.uid() != 0 || m.gid() != 0 || m.mode() & 0o022 != 0 { return Err(Error::Unverified); }
+            let raw = t.bytes::<129>()?;
+            let words = super::governor_words(&raw).ok_or(Error::Unverified)?;
+            if t.bytes::<129>()? != raw { return Err(Error::Stale); }
+            Ok(words)
+        }
+
+        fn candidates() -> Vec<(PathBuf, Option<u32>)> {
+            let mut paths = vec![(PathBuf::from(VELA), None)];
+            let uid = unsafe { libc::geteuid() };
+            // An arbitrary XDG_RUNTIME_DIR is not a hardware capability.
+            let runtime = PathBuf::from(format!("/run/user/{uid}"));
+            if uid != 0 && std::env::var_os("XDG_RUNTIME_DIR").as_deref() == Some(runtime.as_os_str()) {
+                paths.push((runtime.join("vela-npu/diag/power_mode"), Some(uid)));
+                paths.push((runtime.join("vela-npu/power_mode"), Some(uid)));
+            }
+            paths
+        }
+
+        fn mode(bytes: &[u8]) -> Result<Mode, Error> {
+            // One optional LF, no whitespace trimming, NUL or extra records.
+            match bytes.strip_suffix(b"\n").unwrap_or(bytes) {
+                b"auto" => Ok(Mode::Auto), b"eco" => Ok(Mode::Eco), b"perf" => Ok(Mode::Perf),
+                _ => Err(Error::Unverified),
+            }
+        }
+
+        struct Vela { target: Target, original: Vec<u8>, last: Vec<u8>, revision: u64 }
+        impl Vela {
+            fn lease(&self) -> Result<(),Error> {
+                if unsafe { libc::fcntl(self.target.file.as_raw_fd(), GETLEASE) } != libc::F_WRLCK as libc::c_int {
+                    return Err(Error::Stale);
+                }
+                self.target.named()
+            }
+            fn replace(&self, bytes: &[u8]) -> Result<(),Error> {
+                self.lease()?;
+                if self.target.file.write_at(bytes, 0).map_err(|_| Error::Unverified)? != bytes.len() {
+                    return Err(Error::Unverified);
+                }
+                self.lease()?;
+                self.target.file.set_len(bytes.len() as u64).map_err(|_| Error::Unverified)?;
+                self.lease()?;
+                if self.target.bytes::<16>()? != bytes { return Err(Error::Unverified); }
+                Ok(())
+            }
+        }
+        impl BoundEndpoint for Vela {
+            fn snapshot(&mut self) -> Result<Snapshot,Error> {
+                self.lease()?;
+                if self.target.bytes::<16>()? != self.last { return Err(Error::Stale); }
+                Ok(Snapshot {mode: mode(&self.last)?, revision: self.revision})
+            }
+            fn compare_replace(&mut self, expected: Snapshot, requested: Mode) -> Result<Snapshot,Error> {
+                if self.snapshot()? != expected { return Err(Error::Stale); }
+                let revision = self.revision.checked_add(1).ok_or(Error::Unverified)?;
+                let mut next = if mode(&self.original)? == requested { self.original.clone() } else {
+                    let mut b = requested.as_str().as_bytes().to_vec();
+                    if self.original.ends_with(b"\n") { b.push(b'\n'); }
+                    b
+                };
+                if self.replace(&next).is_err() {
+                    // On a broken lease or swapped path, do not clobber an independent change.
+                    self.lease().map_err(|_| Error::RestoreUnverified)?;
+                    self.replace(&self.last).map_err(|_| Error::RestoreUnverified)?;
+                    return Err(Error::Unverified);
+                }
+                self.revision = revision;
+                std::mem::swap(&mut next, &mut self.last);
+                self.snapshot().map_err(|_| Error::RestoreUnverified)
+            }
+        }
+
+        pub(super) fn bind() -> Result<Box<dyn BoundEndpoint>,Error> {
+            let uid = unsafe { libc::geteuid() };
+            if uid == 0 { return Err(Error::NoVerifiedEndpoint); } // no elevated desktop writer
+            for (path, user) in candidates() {
+                let t = match Target::open_pinned(&path, user, libc::O_RDWR) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(Error::NoVerifiedEndpoint),
+                };
+                // A write lease excludes existing/arriving conflicting opens. Do not
+                // substitute flock, chmod, ownership changes, or an elevated helper.
+                // SIGURG has an ignored default disposition, unlike default SIGIO.
+                let fd = t.file.as_raw_fd();
+                let mut sig = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+                if unsafe { libc::sigaction(libc::SIGURG, std::ptr::null(), sig.as_mut_ptr()) } != 0
+                    || !matches!(unsafe {sig.assume_init()}.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN)
+                    || unsafe {libc::fcntl(fd, SETSIG, libc::SIGURG)} < 0
+                    || unsafe {libc::fcntl(fd, SETLEASE, libc::F_WRLCK as libc::c_int)} < 0 { return Err(Error::NoVerifiedEndpoint); }
+                let original = t.bytes::<16>()?;
+                mode(&original)?;
+                let mut endpoint = Vela {target:t, last:original.clone(), original, revision:0};
+                endpoint.snapshot()?;
+                return Ok(Box::new(endpoint));
+            }
+            Err(Error::NoVerifiedEndpoint)
+        }
+    }
+
     fn verified_system_endpoint() -> Result<Box<dyn BoundEndpoint>, Error> {
-        // Vela's audited power_mode output lives OUTSIDE /run/vela-npu/power.
-        // Nothing establishes that this directory's readable preset/profile
-        // accept writes, contain these tokens, or support atomic restoration.
-        // Keep the production allowlist empty rather than guess or fall back.
-        Err(Error::NoVerifiedEndpoint)
+        #[cfg(all(target_os = "linux", not(test)))]
+        { system_endpoint::bind() }
+        #[cfg(any(not(target_os = "linux"), test))]
+        { Err(Error::NoVerifiedEndpoint) }
+    }
+
+    fn governor_words(bytes: &[u8]) -> Option<[u32;32]> {
+        let data: &[u8;128] = bytes.try_into().ok()?;
+        let words = std::array::from_fn(|i| u32::from_le_bytes(data[i*4..i*4+4].try_into().unwrap()));
+        (words[0] == 0x4F4E5055).then_some(words)
+    }
+
+    /// Called only by the native adapter after explicit per-call approval.
+    /// This production action retains a verified success; diagnostic Review
+    /// retains its original ApplyAndRestore semantics.
+    pub(crate) fn set_confirmed(token: &str) -> Result<(),Error> {
+        let requested = Mode::parse(token).ok_or(Error::Unverified)?;
+        let mut endpoint = verified_system_endpoint()?;
+        let before = endpoint.snapshot()?;
+        if before.mode == requested { return Ok(()); }
+        let installed = endpoint.compare_replace(before, requested)?;
+        if installed.mode != requested || installed.revision <= before.revision { return Err(Error::Unverified); }
+        if endpoint.snapshot() != Ok(installed) {
+            endpoint.compare_replace(installed, before.mode).map_err(|_| Error::RestoreUnverified)?;
+            return Err(Error::Unverified);
+        }
+        Ok(())
+    }
+
+    // The standalone memory-only Decky checker includes the real process guard
+    // but intentionally omits this board module. The native binding exists only
+    // in the product; the Loader's fallback never opens a file or a connection.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    impl crate::bigpicture::system::process_guard::ProcessContext {
+        pub(crate) fn native_npu_adapter() -> Option<(fn(&str) -> Result<(),std::io::ErrorKind>, fn() -> bool)> {
+            use std::io::ErrorKind;
+            Some((|mode| set_confirmed(mode).map_err(|e| match e {
+                Error::NoVerifiedEndpoint => ErrorKind::NotFound,
+                Error::Cancelled | Error::Stale => ErrorKind::WouldBlock,
+                Error::Unverified => ErrorKind::InvalidData,
+                Error::RestoreUnverified => ErrorKind::Other,
+            }), || system_endpoint::governor_snapshot().is_ok()))
+        }
     }
 
     #[must_use]
@@ -199,8 +433,9 @@ pub(crate) mod npu_mode {
 
         #[test]
         fn closed_endpoint_exact_enum_and_default_cancel() {
-            assert!(matches!(prepare(Mode::Eco), Err(Error::NoVerifiedEndpoint)));
-            for bad in ["", "performance", "eco ", "../perf", "0", "AUTO"] {
+            // Test only the fixture; never open a live power endpoint in unit tests.
+            assert_eq!(Mode::parse("performance"), Some(Mode::Perf));
+            for bad in ["", "eco ", "../perf", "0", "AUTO"] {
                 assert_eq!(Mode::parse(bad), None);
             }
             let mut backend = Fixture::new();
@@ -218,6 +453,18 @@ pub(crate) mod npu_mode {
             assert_eq!(backend.snapshot().unwrap(), Snapshot { mode: Mode::Perf, revision: 1 });
             applied.restore().unwrap();
             assert_eq!(backend.snapshot().unwrap(), Snapshot { mode: Mode::Auto, revision: 2 });
+        }
+
+        #[test]
+        fn governor_snapshot_is_exact_little_endian_and_length() {
+            let mut data = [0u8;128];
+            data[..4].copy_from_slice(b"UPNO");
+            data[124..].copy_from_slice(&0x12345678u32.to_le_bytes());
+            assert_eq!(governor_words(&data).unwrap()[31], 0x12345678);
+            assert!(governor_words(&data[..127]).is_none());
+            assert!(governor_words(&[0;129]).is_none());
+            data[..4].reverse();
+            assert!(governor_words(&data).is_none());
         }
 
         #[test]

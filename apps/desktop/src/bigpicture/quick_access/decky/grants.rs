@@ -756,6 +756,45 @@ fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]
         })
 }
 
+// Slot-05 supplies inherent methods with this exact interface. Until it is present,
+// the independently applicable UI patch recognizes only existing audited read polls,
+// and never attests a production NPU operation by itself.
+#[allow(dead_code)]
+trait CompanionPolicy {
+    fn is_session_trust_eligible(name: &str, method: &str, args: &serde_json::Value) -> bool;
+    fn is_audited_npu_write(name: &str, method: &str, args: &serde_json::Value) -> bool;
+}
+impl CompanionPolicy for super::loader::standard::HostSafetyPolicy {
+    fn is_session_trust_eligible(name: &str, method: &str, args: &serde_json::Value) -> bool {
+        args.as_array().is_some_and(Vec::is_empty)
+            && REVIEWED_SESSION_READS.iter().any(|(n, _, reads)| *n == name && reads.contains(&method))
+    }
+
+    fn is_audited_npu_write(_: &str, _: &str, _: &serde_json::Value) -> bool { false }
+}
+
+pub(super) fn audited_npu_write(name: &str, method: &str, args: &[serde_json::Value]) -> bool {
+    use super::loader::standard::HostSafetyPolicy as Policy;
+    matches!((name, method), ("Odin3 NPU Power", "set_npu_profile" | "set_vela_service_enabled")
+        | ("Vela", "set_npu_power_mode"))
+        && !Policy::has_forbidden_npu_path_arg(args)
+        && Policy::is_audited_npu_write(name, method, &serde_json::Value::Array(args.to_vec()))
+}
+
+impl Scope {
+    pub(super) fn session_eligible(&self, method: &str, args: &[serde_json::Value]) -> bool {
+        use super::loader::standard::HostSafetyPolicy as Policy;
+        // The Armada companion setter forwards a PIN/resume-related screen-lock
+        // change to its privileged backend. Never replay it as an ordinary read,
+        // regardless of the value or a more permissive downstream classifier.
+        self.api_version == 1 && !is_npu_plugin(&self.name) && self.name != "Vela"
+            && method != "set_companion_locked" && reviewed_session_read(self, method, args)
+            && !Policy::is_sensitive_method(method) && !Policy::is_forbidden_npu_write(method, args)
+            && !Policy::is_non_readonly_getter(&self.name, method)
+            && Policy::is_session_trust_eligible(&self.name, method, &serde_json::Value::Array(args.to_vec()))
+    }
+}
+
 /// Ephemeral, explicit "Trust for session" approvals for the exact reviewed
 /// method. Never seeded by "Allow once", never persisted, and invalidated by
 /// the owning view on context change/close/denial. The stable key binds owner,
@@ -763,11 +802,32 @@ fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]
 #[derive(Default)]
 pub(super) struct SessionGrants {
     ids: BTreeSet<String>,
+    plugin_session: Option<Scope>,
 }
 
 impl SessionGrants {
     pub(super) fn new() -> Self {
-        Self { ids: BTreeSet::new() }
+        Self::default()
+    }
+
+    fn plugin_session_binding(scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
+        !scope.preview_blocked() && !is_owner_tainted(scope.owner)
+            && scope.api_version == api_version && api_version == 1
+            && scope.name != "Vela"
+            && REVIEWED_SESSION_READS.iter().any(|&(name, version, _)| name == scope.name && version == scope.version)
+            && plugin.status == Status::Loaded && plugin.loaded_version.as_deref() == Some(scope.version.as_str())
+            && scope.matches_binding(scope.owner, plugin, code)
+    }
+
+    pub(super) fn approve_plugin_session(&mut self, scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
+        if !Self::plugin_session_binding(scope, plugin, code, api_version) { return false; }
+        self.plugin_session = Some(scope.clone());
+        true
+    }
+
+    pub(super) fn is_plugin_session_trusted(&self, scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
+        Self::plugin_session_binding(scope, plugin, code, api_version)
+            && self.plugin_session.as_ref().is_some_and(|s| s.matches_binding(scope.owner, plugin, code))
     }
 
     fn verified_id(
@@ -809,6 +869,7 @@ impl SessionGrants {
     }
 
     pub(super) fn clear(&mut self) {
+        self.plugin_session = None;
         self.ids.clear();
     }
 
@@ -2383,6 +2444,37 @@ mod tests {
         assert_eq!(list_in(&root, owner).unwrap().len(), 1);
         // Pre-revoke basis can never resurrect the revoked entry.
         assert_eq!(s.remember("set_tdp", &[json!(10)], basis, || true), Err(RememberError::Stale));
+    }
+
+    #[test]
+    fn plugin_session_is_live_scoped_and_only_reuses_reviewed_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = 76561198000012347;
+        let p = plugin("Armada Control", Some("0.1.0"), true);
+        let s = scope_at(dir.path(), owner, &p, &code_a());
+        let mut grants = SessionGrants::new();
+        assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+        assert!(grants.approve_plugin_session(&s, &p, &code_a(), 1));
+        for m in ["get_compat_applied", "get_installed_games"] {
+            assert!(s.session_eligible(m, &[]) && grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+            assert!(!s.session_eligible(m, &[json!(1)]));
+        }
+        for m in ["stop_ssh", "reboot", "clear_cache", "set_npu_profile", "get_initial_config"] {
+            assert!(!s.session_eligible(m, &[]));
+        }
+        assert!(!s.session_eligible("set_companion_locked", &[json!({"path": "/run/vela-npu/power"})]));
+        for locked in [true, false] {
+            assert!(!s.session_eligible("set_companion_locked", &[json!(locked)]));
+        }
+        assert!(!grants.is_plugin_session_trusted(&s, &p, &code_b(), 1));
+        assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 2));
+        let other = scope_at(dir.path(), owner + 1, &p, &code_a());
+        assert!(!grants.is_plugin_session_trusted(&other, &p, &code_a(), 1));
+        let mut changed = p.clone();
+        changed.root = false;
+        assert!(!grants.is_plugin_session_trusted(&s, &changed, &code_a(), 1));
+        grants.clear();
+        assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
     }
 
     #[test]

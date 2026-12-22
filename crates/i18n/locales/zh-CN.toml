@@ -5072,3 +5072,8 @@
 "Off stops capture. Background records this screen until stopped or Aurora exits. Clips stay on this device." = "关闭将停止录制。后台模式会持续录制此屏幕，直到手动停止或退出 Aurora。片段仅保存在本机。"
 "Only Aurora recordings can be trimmed" = "仅可剪辑由 Aurora 录制的视频"
 "Replay buffer requires ffmpeg for bounded segments" = "循环回放缓冲需要 ffmpeg 以进行分段录制"
+
+# Wave 11A slot-04 i18n keys
+"Trust plugin for session" = "本次会话信任此插件"
+"Only reviewed plugin actions are trusted until this view closes." = "仅信任已审核的插件操作，关闭此视图后失效。"
+"Power changes require confirmation" = "更改功耗设置需要确认"

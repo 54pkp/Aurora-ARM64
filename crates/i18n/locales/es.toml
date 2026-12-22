@@ -5101,3 +5101,8 @@
 "Off stops capture. Background records this screen until stopped or Aurora exits. Clips stay on this device." = "Desactivado detiene la captura. En segundo plano graba esta pantalla hasta detenerla o salir de Aurora. Los clips se guardan solo en este dispositivo."
 "Only Aurora recordings can be trimmed" = "Solo se pueden recortar grabaciones de Aurora"
 "Replay buffer requires ffmpeg for bounded segments" = "El búfer de repetición requiere ffmpeg para segmentos acotados"
+
+# Wave 11A slot-04 i18n keys
+"Trust plugin for session" = "Confiar en el complemento durante esta sesión"
+"Only reviewed plugin actions are trusted until this view closes." = "Solo se confía en las acciones revisadas del complemento hasta que se cierre esta vista."
+"Power changes require confirmation" = "Los cambios de energía requieren confirmación"

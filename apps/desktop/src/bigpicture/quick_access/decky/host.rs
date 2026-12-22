@@ -40,6 +40,8 @@ pub(super) struct Review {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewKind {
     Request,
+    // Only the host sets this from the original, typed RPC and verified scope.
+    SessionEligible,
     // P09b.09 / P09b.10: Outbound diagnostic report/upload preview with
     // mandatory redaction summary and explicit per-action confirmation
     // defaulting to Cancel (never eligible for Always allow).
@@ -596,7 +598,7 @@ impl Host {
         if let Some(r) = self.reviews.pop_front() {
             if !self.read_only
                 && !super::context::is_strictly_read_only_plugin(&self.plugin_name)
-                && matches!(r.kind, ReviewKind::Request)
+                && matches!(r.kind, ReviewKind::SessionEligible)
                 && r.until > Instant::now()
             {
                 self.send(Action::TrustSession(r.id));
@@ -842,7 +844,7 @@ impl Host {
         let heading = match self.reviews.front()?.kind {
             ReviewKind::LocalBridge { .. } => t!("Local read-only connection"),
             ReviewKind::ReportPreview { .. } => t!("Diagnostic report preview"),
-            ReviewKind::Request => t!("Plugin request"),
+            ReviewKind::Request | ReviewKind::SessionEligible => t!("Plugin request"),
         };
         super::with_review_heading(rows, heading, |rows| self.review_body(rows, name, version, root))
     }
@@ -850,7 +852,7 @@ impl Host {
     fn review_body(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
         let (id, until, persistent, kind, text) = {
             let review = self.reviews.front()?;
-            let text = if matches!(review.kind, ReviewKind::Request | ReviewKind::ReportPreview { .. }) {
+            let text = if matches!(review.kind, ReviewKind::Request | ReviewKind::SessionEligible | ReviewKind::ReportPreview { .. }) {
                 format!("{}\n{}", review.method, review.display_args())
             } else {
                 String::new()
@@ -894,7 +896,7 @@ impl Host {
                 );
                 rows.y = msg.bottom() + 16. * rows.s;
             }
-            ReviewKind::Request => {
+            ReviewKind::Request | ReviewKind::SessionEligible => {
                 rows.note(t!("This method may change settings. Check the method and its arguments."));
                 let msg = paint::wrapped(
                     rows.ui.painter(),
@@ -952,17 +954,16 @@ impl Host {
                 !persistent,
             )
             && can_activate;
-        let trust_session = if !local
-            && !report_preview
+        let trust_session = if matches!(kind, ReviewKind::SessionEligible)
             && !self.read_only
             && !super::context::is_strictly_read_only_plugin(name)
             && ready
         {
-            rows.note(t!("Trust this plugin for this session"));
+            rows.note(t!("Only reviewed plugin actions are trusted until this view closes."));
             rows.button(
                 qa_id("decky-trust-session").with(id),
                 icons::CHECK,
-                t!("Trust for session"),
+                t!("Trust plugin for session"),
                 t!("This view"),
                 false,
             ) && can_activate
@@ -1074,7 +1075,8 @@ impl Host {
         if !self.reviews.is_empty() && !self.editing() {
             return self.review(rows, plugin);
         }
-        let status = super::view_access_badge(self.read_only || self.view_read_only.load(Ordering::Relaxed));
+        let view_read_only = self.view_read_only.load(Ordering::Relaxed);
+        let status = super::power_view_badge(self.read_only, view_read_only);
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
         if rows.button(qa_id("decky-back"), icons::BACK, name, status, false) {
             return Some(Navigation::Back);
@@ -1940,17 +1942,17 @@ mod tests {
     #[test]
     fn trust_session_sends_action_for_normal_plugin_and_denies_for_read_only_or_npu() {
         let (mut h, events, mut input) = harness();
-        h.plugin_name = "Vela".into();
+        h.plugin_name = "Armada Control".into();
         let ctx = egui::Context::default();
         assert!(
             events
                 .try_send(Notice::Ask(Review {
                     id: 10,
-                    method: "get_state".into(),
+                    method: "get_installed_games".into(),
                     args: "[]".into(),
                     until: Instant::now() + Duration::from_secs(30),
                     persistent: true,
-                    kind: ReviewKind::Request,
+                    kind: ReviewKind::SessionEligible,
                 }))
                 .is_ok()
         );

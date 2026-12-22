@@ -173,7 +173,7 @@ impl Host {
         })?;
         Ok(Self {
             events, frames, wake,
-            track_pages: warm && !passive && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"),
+            track_pages: warm && !passive && crate::odin_session::is_drm_session(),
             drew_pages: false,
         })
     }
@@ -514,7 +514,7 @@ fn worker(
     if !allow_scanout_bypass
         && passive_toast_suppressed_for_scanout(
             passive,
-            std::env::var("AURORA_WAYLAND_SESSION").ok().as_deref(),
+            crate::odin_session::is_drm_session(),
             std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").ok().as_deref(),
         )
     {
@@ -549,7 +549,7 @@ fn worker(
         state.phase = WorkerPhase::Active;
         state.surface_epoch = state.surface_epoch.wrapping_add(1);
         state.first_menu_callback = namespace == "aurora-game-menu"
-            && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm");
+            && crate::odin_session::is_drm_session();
         state.closed = false;
         state.size = None;
         state.exact_size = None;
@@ -791,7 +791,7 @@ fn worker(
         // after multi-page menu return (W15.03/W15.04).
         state.phase = WorkerPhase::Teardown;
         let close = (has_buffer && !state.closed && namespace == "aurora-game-menu"
-            && std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm"))
+            && crate::odin_session::is_drm_session())
             .then(crate::odin_sway::feedback::DrawerCloseWindow::begin);
         state.seat.clear_cursor();
         // wl_pointer.release invalidates the object. Submit the hide while
@@ -945,10 +945,10 @@ fn worker(
 /// Preserves clean zero-layer idle state for DRM primary-plane promotion.
 fn passive_toast_suppressed_for_scanout(
     passive: bool,
-    wayland_session: Option<&str>,
+    drm_session: bool,
     allow_composition: Option<&str>,
 ) -> bool {
-    passive && wayland_session == Some("drm") && allow_composition != Some("1")
+    passive && drm_session && allow_composition != Some("1")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1223,10 +1223,10 @@ mod tests {
 
     #[test]
     fn passive_toast_surface_is_suppressed_in_drm_direct_scanout_unless_opted_in() {
-        assert!(passive_toast_suppressed_for_scanout(true, Some("drm"), None));
-        assert!(passive_toast_suppressed_for_scanout(true, Some("drm"), Some("0")));
-        assert!(!passive_toast_suppressed_for_scanout(true, Some("drm"), Some("1")));
-        assert!(!passive_toast_suppressed_for_scanout(true, Some("probe"), None));
-        assert!(!passive_toast_suppressed_for_scanout(false, Some("drm"), None));
+        assert!(passive_toast_suppressed_for_scanout(true, true, None));
+        assert!(passive_toast_suppressed_for_scanout(true, true, Some("0")));
+        assert!(!passive_toast_suppressed_for_scanout(true, true, Some("1")));
+        assert!(!passive_toast_suppressed_for_scanout(true, false, None));
+        assert!(!passive_toast_suppressed_for_scanout(false, true, None));
     }
 }

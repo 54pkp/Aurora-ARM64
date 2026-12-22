@@ -233,9 +233,36 @@ class DriverTests(unittest.TestCase):
             os.environ.pop(key, None)
             expected = target / "odin-decky-check-build"
             self.assertEqual(location(self.repo), expected)
-            with patch.object(subprocess, "run") as run:
+            wire_receipts = "\n".join(
+                json.dumps(
+                    {
+                        "case": case,
+                        "wire": {
+                            "connections": 1,
+                            "inventories": 1 + calls,
+                            "disabled_checks": 1 + calls,
+                            "calls": calls,
+                            "acknowledgements": 2 + 3 * calls,
+                            "emitted": 2 * calls,
+                            "closed": True,
+                        },
+                    }
+                )
+                for calls, case in enumerate(
+                    ("wire_only_rejected", "wire_only_approved")
+                )
+            ).encode()
+            with patch.object(
+                subprocess,
+                "run",
+                side_effect=[
+                    SimpleNamespace(stdout=None),
+                    SimpleNamespace(stdout=wire_receipts),
+                ],
+            ) as run:
                 driver["build"](self.repo)
             self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[1].kwargs["stdout"], subprocess.PIPE)
             for step, arg in zip(run.call_args_list, ("test", "run")):
                 argv = step.args[0]
                 self.assertIn(arg, argv)

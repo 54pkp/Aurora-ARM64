@@ -32,15 +32,20 @@ pub(super) fn enforce_plugin_policy(data: &mut Value, plugin_name: &str) {
     if isolated || plugin_name == "Vela" {
         // Never claim that enabling a writer grants access, or that the
         // ability to change another Vela preference grants hardware access.
-        let access = if !isolated && super::loader::standard::HostSafetyPolicy::npu_writer_available() {
-            "requiresNativeReview"
-        } else {
-            "unavailable"
-        };
+        // An unopened view cannot claim that a writer attests this plugin.
+        let access = "unavailable";
         obj.insert("npuPowerWriteAccess".into(), Value::String(access.into()));
         if matches!(plugin_name, ODIN3_NPU_POWER_PLUGIN | "Vela") {
             obj.insert("npuPowerConfirmation".into(), Value::String("perRequest".into()));
         }
+    }
+}
+
+/// Only the native runtime calls this after opening and checking a real session.
+pub(super) fn publish_power_review(data: &mut Value, name: &str, available: bool) {
+    if matches!(name, ODIN3_NPU_POWER_PLUGIN | "Vela") {
+        data["npuPowerWriteAccess"] = json!(if available { "requiresNativeReview" } else { "unavailable" });
+        data["npuPowerConfirmation"] = json!("perRequest");
     }
 }
 
@@ -2342,6 +2347,11 @@ mod tests {
             assert_eq!(vela["readOnly"], current);
             assert_eq!(vela["npuPowerWriteAccess"], "unavailable");
         }
+        publish_power_review(&mut npu, ODIN3_NPU_POWER_PLUGIN, true);
+        assert_eq!(npu["npuPowerWriteAccess"], "requiresNativeReview");
+        assert_eq!(npu["npuPowerConfirmation"], "perRequest");
+        publish_power_review(&mut npu, ODIN3_NPU_POWER_PLUGIN, false);
+        assert_eq!(npu["npuPowerWriteAccess"], "unavailable");
         let mut reserved = json!({"readOnly": false});
         enforce_plugin_policy(&mut reserved, "odin3-npu-power");
         assert_eq!(reserved["readOnly"], true);

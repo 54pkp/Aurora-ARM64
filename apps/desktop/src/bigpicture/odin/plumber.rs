@@ -696,10 +696,63 @@ fn apply_acquire_command(
 
 async fn send_key(channel: &mut UnixStream, key: Key) -> Result<()> {
     timeout(Duration::from_secs(1), channel.write_u8(key as u8)).await??;
-    if matches!(key, Key::Guide | Key::Keyboard) {
+    if matches!(key, Key::Guide | Key::Quick | Key::Keyboard | Key::Screenshot) {
         eprintln!("aurora-menu-input: emitted Key::{key:?}");
     }
     Ok(())
+}
+
+async fn next_shadow(pad: &mut Option<TargetEvdev>) -> std::io::Result<Sample> {
+    match pad {
+        Some(pad) => pad.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn apply_shadow_sample(
+    sample: std::io::Result<Sample>, enabled: bool, gate: &mut Gate,
+    pad: &mut Option<TargetEvdev>, retry: &mut Option<(Instant, u8)>, now: Instant,
+) -> Step {
+    match sample {
+        Ok(Sample::X(down)) if enabled => gate.target_x_shadow(down, now),
+        Ok(Sample::South(down)) if enabled => gate.target_south_shadow(down, now),
+        Ok(Sample::Tr(down)) if enabled => gate.target_tr_shadow(down, now),
+        Ok(Sample::Baseline(levels)) => {
+            gate.reset_target_chords(levels);
+            Step::Ignore
+        }
+        Ok(_) => Step::Ignore,
+        Err(_) => {
+            // The shadow is optional: ENODEV never invalidates the dbus0 lease.
+            *pad = None;
+            gate.reset_target_chords((false, false, false));
+            *retry = Some((now + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT));
+            Step::Ignore
+        }
+    }
+}
+
+async fn confirm_capture(
+    capture: impl std::future::Future<Output = Result<()>>,
+    enabled: bool, gate: &mut Gate, pad: &mut Option<TargetEvdev>,
+    retry: &mut Option<(Instant, u8)>,
+) -> Result<Step> {
+    // Monitor only the verified virtual pad during the D-Bus round trip.
+    // A failed/timed-out acquire returns without emitting a pending chord.
+    let confirm = timeout(Duration::from_secs(1), capture);
+    tokio::pin!(confirm);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut confirm => { result??; break; }
+            sample = next_shadow(pad) => {
+                let pending = apply_shadow_sample(sample, enabled, gate, pad, retry, Instant::now());
+                debug_assert_eq!(pending, Step::Ignore);
+            }
+        }
+    }
+    eprintln!("aurora-menu-input: InterceptMode=3 confirmed");
+    Ok(gate.captured_chord(Instant::now()))
 }
 
 impl Lease {
@@ -986,9 +1039,9 @@ impl Lease {
     }
 
     async fn reopen_target_evdev(&self, gate: &mut Gate) -> Option<TargetEvdev> {
-        gate.reset_target_x(false);
+        gate.reset_target_chords((false, false, false));
         let pad = timeout(Duration::from_millis(250), self.find_target_evdev()).await.ok()??;
-        gate.reset_target_x(pad.is_btn_x_held().ok()?);
+        gate.reset_target_chords(pad.chord_snapshot().ok()?);
         Some(pad)
     }
 
@@ -1154,32 +1207,10 @@ impl Lease {
                     shadow_retry = shadow_retry_after(target_pad.is_some(), remaining, Instant::now());
                     continue;
                 }
-                sample = async {
-                    match target_pad.as_mut() {
-                        Some(pad) => pad.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => match sample {
-                    Ok(Sample::X(pressed)) if !paused && !needs_rebind && !retiring => {
-                        // X during the mode-0→3 RTT is buffered by the kernel.
-                        // This arm cannot emit until the Acquire await below
-                        // completes and the daemon confirms mode 3.
-                        gate.target_x_shadow(pressed, Instant::now())
-                    }
-                    Ok(Sample::Baseline(held)) => {
-                        gate.reset_target_x(held);
-                        Step::Ignore
-                    }
-                    Ok(Sample::X(_)) => Step::Ignore,
-                    Err(_) => {
-                        // ENODEV and unreadable/replaced targets are optional,
-                        // not failures of the verified dbus0 controller lease.
-                        target_pad = None;
-                        gate.reset_target_x(false);
-                        shadow_retry = Some((Instant::now() + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT));
-                        Step::Ignore
-                    }
-                },
+                sample = next_shadow(&mut target_pad) => apply_shadow_sample(
+                    sample, !paused && !needs_rebind && !retiring, &mut gate,
+                    &mut target_pad, &mut shadow_retry, Instant::now(),
+                ),
                 m=events.next()=>{
                     let m=m.ok_or("event stream ended")?;
                     let header = m.header();
@@ -1203,28 +1234,29 @@ impl Lease {
                             eprintln!("aurora-menu-input: ui_guide {}", if down { "down" } else { "up" });
                         }
                         if down && let Some(pad) = target_pad.as_ref() {
-                            match pad.synced_x_snapshot() {
+                            match pad.synced_chord_snapshot() {
                                 Ok(held) => snapshot = held,
                                 Err(_) => {
                                     target_pad = None;
-                                    gate.reset_target_x(false);
+                                    gate.reset_target_chords((false, false, false));
                                     shadow_retry = Some((now + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT));
                                 }
                             }
                         }
                     }
-                    gate.profile_event_with_target_x(action, value, now, snapshot)
+                    gate.profile_event_with_target_chords(action, value, now, snapshot)
                 },
             };
+            let step = if step == Step::Acquire {
+                confirm_capture(
+                    self.capture(true, Some(&mut channel)), !paused && !needs_rebind && !retiring,
+                    &mut gate, &mut target_pad, &mut shadow_retry,
+                ).await?
+            } else {
+                step
+            };
             match step {
-                Step::Ignore => {}
-                Step::Acquire => {
-                    timeout(Duration::from_secs(1), self.capture(true, Some(&mut channel))).await??;
-                    eprintln!("aurora-menu-input: InterceptMode=3 confirmed");
-                    if let Some(key) = gate.captured_keyboard(Instant::now()) {
-                        send_key(&mut channel, key).await?;
-                    }
-                }
+                Step::Ignore | Step::Acquire => {}
                 Step::Release => {
                     timeout(Duration::from_secs(1), self.capture(false, None)).await??;
                     timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;

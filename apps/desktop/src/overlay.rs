@@ -2202,12 +2202,41 @@ fn dispatch_sway_ipc_action(
     }
     if let Some(press) = sway_action_to_press(action) {
         let mut q = odin_presses.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < MAX_QUEUED_SWAY_PRESSES {
-            q.push(press);
+        if q.len() >= MAX_QUEUED_SWAY_PRESSES {
+            return false; // do not report a dropped press as dispatched
         }
+        q.push(press);
         return true;
     }
     false
+}
+
+#[cfg(any(test, target_os = "linux"))]
+const SWAY_BINDING_EVENT: u32 = 0x8000_0005;
+#[cfg(any(test, target_os = "linux"))]
+const SWAY_TICK_EVENT: u32 = 0x8000_0007;
+
+/// Queue before waking logic: an occluded ROOT need not paint for the layer
+/// drawer to see the press in the next logic pass.
+#[cfg(any(test, target_os = "linux"))]
+fn handle_sway_ipc_event(
+    kind: u32, payload: &[u8], shot_flag: &AtomicBool,
+    odin_presses: &std::sync::Mutex<Vec<crate::bigpicture::input::Press>>,
+    wake: impl FnOnce(),
+) {
+    use screenshot_receipts::SwayIpcAction;
+    let parse = match kind {
+        SWAY_BINDING_EVENT => screenshot_receipts::parse_sway_binding_event,
+        SWAY_TICK_EVENT => screenshot_receipts::parse_sway_tick_event,
+        _ => return,
+    };
+    let Some(action) = serde_json::from_slice(payload).ok().and_then(|event| parse(&event)) else { return };
+    if dispatch_sway_ipc_action(action, shot_flag, odin_presses) {
+        wake();
+        if matches!(action, SwayIpcAction::QuickAccess | SwayIpcAction::Guide | SwayIpcAction::Screenshot) {
+            eprintln!("aurora-sway-ipc: dispatched {action:?}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2222,12 +2251,11 @@ async fn run_sway_ipc_listener(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const MAGIC: &[u8; 6] = b"i3-ipc";
     const SUBSCRIBE: u32 = 2;
-    const BINDING_EVENT: u32 = 0x8000_0005;
-    const TICK_EVENT: u32 = 0x8000_0007;
     const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
     const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
     let mut backoff = INITIAL_BACKOFF;
+    let mut logged_ready = false;
     loop {
         let mut stream = match tokio::net::UnixStream::connect(&sock_path).await {
             Ok(s) => s,
@@ -2260,7 +2288,7 @@ async fn run_sway_ipc_listener(
             backoff = (backoff * 2).min(MAX_BACKOFF);
             continue;
         }
-        backoff = INITIAL_BACKOFF;
+        let mut subscribed = false;
         loop {
             let mut hdr = [0u8; 14];
             if stream.read_exact(&mut hdr).await.is_err() {
@@ -2278,19 +2306,17 @@ async fn run_sway_ipc_listener(
             if stream.read_exact(&mut payload).await.is_err() {
                 break;
             }
-            let action = match kind {
-                BINDING_EVENT => serde_json::from_slice::<serde_json::Value>(&payload)
-                    .ok()
-                    .and_then(|val| screenshot_receipts::parse_sway_binding_event(&val)),
-                TICK_EVENT => serde_json::from_slice::<serde_json::Value>(&payload)
-                    .ok()
-                    .and_then(|val| screenshot_receipts::parse_sway_tick_event(&val)),
-                _ => None,
-            };
-            if let Some(action) = action
-                && dispatch_sway_ipc_action(action, &shot_flag, &odin_presses)
-            {
-                wake.request();
+            if kind == SUBSCRIBE {
+                subscribed = serde_json::from_slice::<serde_json::Value>(&payload).ok()
+                    .is_some_and(|reply| reply.get("success").and_then(serde_json::Value::as_bool) == Some(true));
+                if !subscribed { break; }
+                backoff = INITIAL_BACKOFF;
+                if !logged_ready {
+                    logged_ready = true;
+                    eprintln!("aurora-sway-ipc: ready");
+                }
+            } else if subscribed {
+                handle_sway_ipc_event(kind, &payload, &shot_flag, &odin_presses, || wake.request());
             }
         }
         tracing::debug!("sway ipc listener: disconnected from {sock_path}, reconnecting");
@@ -5592,6 +5618,27 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn sway_qam_tick_queues_before_a_single_hidden_root_logic_wake() {
+        use crate::bigpicture::input::Press;
+        let shot = AtomicBool::new(false);
+        let queue = std::sync::Mutex::new(Vec::new());
+        let mut wakes = 0;
+        let mut wake = || {
+            wakes += 1;
+            // Simulate the occluded main loop consuming immediately on wake.
+            assert_eq!(std::mem::take(&mut *queue.lock().unwrap()), vec![Press::QuickAccess]);
+        };
+        for payload in [br#"{"first":true,"payload":"aurora-qam"}"#.as_slice(),
+                        br#"{"first":false,"payload":"not-an-action"}"#, b"invalid"] {
+            handle_sway_ipc_event(SWAY_TICK_EVENT, payload, &shot, &queue, &mut wake);
+        }
+        handle_sway_ipc_event(SWAY_TICK_EVENT, br#"{"first":false,"payload":"aurora-qam"}"#,
+            &shot, &queue, &mut wake);
+        assert_eq!(wakes, 1);
+        assert!(!shot.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn sway_ipc_action_dispatch_routes_screenshot_and_bounds_odin_press_queue() {
         use crate::bigpicture::focus::Dir;
         use crate::bigpicture::input::Press;
@@ -5638,9 +5685,11 @@ mod overlay_page_tests {
             ]
         );
 
-        for _ in 0..(MAX_QUEUED_SWAY_PRESSES + 10) {
+        queue.lock().unwrap().clear();
+        for _ in 0..MAX_QUEUED_SWAY_PRESSES {
             assert!(dispatch_sway_ipc_action(SwayIpcAction::Down, &shot, &queue));
         }
+        assert!(!dispatch_sway_ipc_action(SwayIpcAction::Down, &shot, &queue));
         assert_eq!(queue.lock().unwrap().len(), MAX_QUEUED_SWAY_PRESSES);
     }
 

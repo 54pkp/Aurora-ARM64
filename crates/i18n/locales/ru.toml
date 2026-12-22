@@ -5210,3 +5210,8 @@
 "Off stops capture. Background records this screen until stopped or Aurora exits. Clips stay on this device." = "Выключение останавливает захват. Фоновый режим записывает этот экран до остановки или выхода из Aurora. Клипы остаются на этом устройстве."
 "Only Aurora recordings can be trimmed" = "Обрезать можно только записи Aurora"
 "Replay buffer requires ffmpeg for bounded segments" = "Для ограниченного буфера повтора требуется ffmpeg"
+
+# Wave 11A slot-04 i18n keys
+"Trust plugin for session" = "Доверять плагину в этом сеансе"
+"Only reviewed plugin actions are trusted until this view closes." = "До закрытия этого окна доверие действует только для проверенных действий плагина."
+"Power changes require confirmation" = "Изменения настроек питания требуют подтверждения"

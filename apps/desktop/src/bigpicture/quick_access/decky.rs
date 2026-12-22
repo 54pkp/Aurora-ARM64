@@ -992,6 +992,13 @@ fn view_access_badge(enforced_read_only: bool) -> &'static str {
     if enforced_read_only { t!("Read only") } else { "" }
 }
 
+// The reserved view still forbids generic writes even when its native power
+// adapter accepts individual, audited requests. Badge text is not authority.
+fn power_view_badge(reserved: bool, view_read_only: bool) -> &'static str {
+    if reserved && !view_read_only { t!("Power changes require confirmation") }
+    else { view_access_badge(view_read_only) }
+}
+
 /// Map the outer scroller's content y to a pinned title and the independent body clip.
 fn review_flow(
     flow_y: f32, viewport_top: f32, scale: f32, paint_title: impl FnOnce(f32) -> f32,
