@@ -220,9 +220,18 @@ mod tests {
 # Sandboxed integration: fake both session drivers, the desktop and the vendor
 # executable. No display, D-Bus, device node, service, real logout or cargo.
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK I3SOCK GAMESCOPE_WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AURORA_ISOLATED_PROBE AURORA_DESKTOP_FALLBACK_ACTIVE AURORA_SESSION_HANDOFF
-bundle="$PWD/bundle with spaces"; export bundle
-mkdir -p "$bundle/libexec" "$PWD/runtime"
-chmod 700 "$PWD/runtime"
+bundle="$PWD/bundle with spaces %F"; export bundle
+export HOME="$PWD/home"
+game_entry="$HOME/Desktop/aurora-return-game.desktop"
+vendor_entry="$HOME/Desktop/Return.desktop"
+export game_entry vendor_entry
+mkdir -p "$bundle/libexec" "$PWD/runtime" "$HOME/Desktop"
+chmod 700 "$PWD/runtime" "$HOME/Desktop"
+# A byte-for-byte sentinel, including a NUL and a missing final newline.
+printf 'vendor-owned\n\000keep this' > "$HOME/vendor.original"
+cp -- "$HOME/vendor.original" "$vendor_entry"
+printf 'already owned by user\n\000do not replace' > "$HOME/game.original"
+vendor_identity=$(stat -c '%d:%i:%a' -- "$vendor_entry")
 export XDG_SESSION_ID=fixture XDG_RUNTIME_DIR="$PWD/runtime" log="$PWD/log"
 export AURORA_DESKTOP_FALLBACK="$bundle/plasma" AURORA_OFFICIAL_STEAM_SESSION="$bundle/steam"
 cp "$1/launch-aurora" "$1/start-aurora-sway" "$bundle/"
@@ -232,6 +241,9 @@ cat > "$bundle/aurora" <<'MOCK'
 set -eu
 [ "$1:$2" = --odin-sway:--drm ]
 echo aurora >> "$log"
+if [ "$scenario" = roundtrip ] && [ "$(grep -c '^aurora$' "$log")" -gt 1 ]; then
+  [ ! -e "$game_entry" ] && [ ! -L "$game_entry" ]
+fi
 case "$scenario" in
   guard) exit 75 ;;
   clean) exit 0 ;;
@@ -258,30 +270,74 @@ desk="$AURORA_SESSION_HANDOFF/menu/applications"
 grep -F -- "--return-to-game-mode \"$AURORA_SESSION_HANDOFF\"" "$desk/aurora-return-game.desktop" > /dev/null
 grep -F -- "--return-to-official-steam \"$AURORA_SESSION_HANDOFF\"" "$desk/aurora-return-steam.desktop" > /dev/null
 [ "${XDG_DATA_DIRS%%:*}" = "$AURORA_SESSION_HANDOFF/menu" ]
+cmp -- "$HOME/vendor.original" "$vendor_entry"
+case "$scenario" in
+  preexisting)
+    cmp -- "$HOME/game.original" "$game_entry"
+    [ "$(stat -c '%d:%i:%a' -- "$game_entry")" = "$game_identity" ] ;;
+  *)
+    [ -f "$game_entry" ] && [ ! -L "$game_entry" ]
+    [ "$(stat -c %a -- "$game_entry")" = 700 ]
+    cmp -- "$desk/aurora-return-game.desktop" "$game_entry"
+    grep -Fqx 'Name[zh_CN]=返回游戏模式 (Aurora)' "$game_entry"
+    grep -Fqx 'Name[zh_CN]=返回官方 Steam' "$desk/aurora-return-steam.desktop"
+    grep -Fqx 'Name[zh_CN]=取消待执行的模式切换' "$desk/aurora-cancel-switch.desktop"
+    grep -Fqx 'Icon=applications-games' "$game_entry"
+    grep -Fqx 'Categories=Game;System;' "$game_entry"
+    grep -Fqx 'StartupNotify=false' "$game_entry"
+    # A literal % in the bundle path must never become an Exec field code.
+    grep -Fqx "Exec=\"${bundle% %F} %%F/launch-aurora\" --return-to-game-mode \"$AURORA_SESSION_HANDOFF\"" "$game_entry"
+    ;;
+esac
 echo plasma >> "$log"
 case "$scenario" in
-  roundtrip) "$bundle/launch-aurora" --return-to-game-mode "$AURORA_SESSION_HANDOFF" ;;
+  plasma-crash) exit 43 ;;
+  replaced)
+    cp -- "$HOME/game.original" "$HOME/replacement"
+    mv -f -- "$HOME/replacement" "$game_entry" ;;
+  roundtrip|preexisting) "$bundle/launch-aurora" --return-to-game-mode "$AURORA_SESSION_HANDOFF" ;;
   steam) "$bundle/launch-aurora" --return-to-official-steam ;;
 esac
 MOCK
 printf '%s\n' '#!/bin/sh' 'echo steam >> "$log"' > "$bundle/steam"
 chmod +x "$bundle"/aurora "$bundle"/plasma "$bundle"/steam "$bundle"/launch-aurora "$bundle"/start-aurora-*
 for driver in sway kwin; do
-  for scenario in roundtrip cancelled crash clean steam guard; do
+  for scenario in roundtrip preexisting replaced plasma-crash unavailable cancelled crash clean steam guard; do
     export scenario
     [ "$driver:$scenario" != kwin:guard ] || continue
+    if [ "$scenario" = preexisting ]; then
+      cp -- "$HOME/game.original" "$game_entry"
+      game_identity=$(stat -c '%d:%i:%a' -- "$game_entry"); export game_identity
+    fi
+    export AURORA_DESKTOP_FALLBACK="$bundle/plasma"
+    if [ "$scenario" = unavailable ]; then export AURORA_DESKTOP_FALLBACK="$bundle/no-plasma"; fi
     : > "$log"
     status=0
     if [ "$driver" = sway ]; then "$bundle/start-aurora-sway" --drm || status=$?;
     else "$bundle/launch-aurora" --manage-session kwin --drm || status=$?; fi
     case "$scenario" in
-      roundtrip) expected='aurora plasma aurora '; code=0 ;;
+      roundtrip|preexisting) expected='aurora plasma aurora '; code=0 ;;
+      replaced) expected='aurora plasma '; code=0 ;;
+      plasma-crash) expected='aurora plasma '; code=43 ;;
+      unavailable) expected='aurora '; code=75 ;;
       cancelled|clean) expected='aurora '; code=0 ;;
       crash) expected='aurora '; code=42 ;;
       steam) expected='aurora plasma steam '; code=0 ;;
       guard) expected='aurora plasma '; code=0 ;;
     esac
     test "$status:$(tr '\n' ' ' < "$log")" = "$code:$expected"
+    cmp -- "$HOME/vendor.original" "$vendor_entry"
+    [ "$(stat -c '%d:%i:%a' -- "$vendor_entry")" = "$vendor_identity" ]
+    case "$scenario" in
+      preexisting|replaced)
+        cmp -- "$HOME/game.original" "$game_entry"
+        if [ "$scenario" = preexisting ]; then
+          [ "$(stat -c '%d:%i:%a' -- "$game_entry")" = "$game_identity" ]
+        fi
+        rm -- "$game_entry" ;; # Test setup only; the launcher must have left it.
+      *) [ ! -e "$game_entry" ] && [ ! -L "$game_entry" ] ;;
+    esac
+    set -- "$HOME/Desktop"/.aurora-return.*; [ ! -e "$1" ]
     set -- "$XDG_RUNTIME_DIR"/aurora-return.*; [ ! -e "$1" ]
     printf 'ok %s/%s\n' "$driver" "$scenario"
   done

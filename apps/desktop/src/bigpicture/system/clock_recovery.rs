@@ -709,6 +709,20 @@ pub struct ClockRecoveryPlan {
     pub message_en: &'static str,
 }
 
+impl ClockRecoveryPlan {
+    /// Translate the plan when shown, so a language switch also applies to existing plans.
+    /// The public message fields retain their original English and zh-CN values.
+    pub fn localized_message(&self) -> &'static str {
+        i18n::tr(self.message_en)
+    }
+}
+
+impl std::fmt::Display for ClockRecoveryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.localized_message())
+    }
+}
+
 /// Diagnose cold-boot RTC resets and NTP clock drift.
 pub fn diagnose_clock(
     system_utc_secs: u64,
@@ -788,8 +802,15 @@ impl ClockGuard {
         let value = Self::load_anchor(&anchor_path).or_else(|| {
             let old = Self::load_anchor(legacy?)?;
             // Never remove the old file; fallback also works if migration is read-only.
-            if fs::symlink_metadata(&anchor_path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                let _ = Self::save_anchor_atomic(&anchor_path, old.last_known_good_utc_secs);
+            let migration = match fs::symlink_metadata(&anchor_path) {
+                Ok(_) => Ok(()), // Never replace an existing (even invalid) canonical entry.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    Self::save_anchor_atomic(&anchor_path, old.last_known_good_utc_secs)
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = migration {
+                tracing::warn!(kind = ?err.kind(), "failed to persist clock recovery anchor");
             }
             Some(old)
         });
@@ -1099,6 +1120,26 @@ mod tests {
     }
 
     #[test]
+    fn recovery_plan_localizes_at_display_time_without_changing_legacy_fields() {
+        let healthy = ClockDiagnosis::ClockHealthy.recovery_plan();
+        let recovery = diagnose_clock(0, None, None).recovery_plan();
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                assert_eq!(healthy.localized_message(), i18n::t!("System clock is healthy."));
+                assert_eq!(recovery.localized_message(), i18n::tr(CLOCK_RECOVERY_MSG_EN));
+                assert_eq!(recovery.to_string(), recovery.localized_message());
+                if lang != i18n::Lang::English {
+                    assert_ne!(recovery.localized_message(), recovery.message_en);
+                }
+                assert_eq!(healthy.message_en, "System clock is healthy.");
+                assert_eq!(healthy.message_zh_cn, "系统时间正常。");
+                assert_eq!(recovery.message_en, CLOCK_RECOVERY_MSG_EN);
+                assert_eq!(recovery.message_zh_cn, CLOCK_RECOVERY_MSG_ZH_CN);
+            });
+        }
+    }
+
+    #[test]
     fn clock_guard_diagnose_and_atomic_persistence() {
         let anchor = parse_rfc2822_date_utc("Thu, 17 Dec 2026 04:10:00 GMT").unwrap();
         let reset_rtc_utc = 28_800;
@@ -1165,6 +1206,36 @@ mod tests {
 #[cfg(test)]
 mod anchor_migration_tests {
     use super::*;
+    #[test]
+    fn unwritable_migration_warns_without_paths_and_keeps_the_legacy_anchor() {
+        // A regular file as parent fails on Windows and Unix, even with elevated permissions.
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("fixture-legacy.json");
+        let blocker = dir.path().join("private-fixture-parent");
+        let canonical = blocker.join(CLOCK_ANCHOR_FILENAME);
+        let stamp = BUILD_FLOOR_UTC_SECS + 1;
+        ClockGuard::save_anchor_atomic(&old, stamp).unwrap();
+        fs::write(&blocker, b"keep").unwrap();
+
+        let log = dir.path().join("warnings.log");
+        let file = fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time().with_ansi(false).with_target(false)
+            .with_writer(std::sync::Mutex::new(file)).finish();
+        let guard = tracing::subscriber::with_default(subscriber, || {
+            ClockGuard::with_legacy(canonical, Some(&old))
+        });
+        assert_eq!(guard.anchor_utc_secs(), Some(stamp));
+        assert_eq!(ClockGuard::load_anchor(&old).unwrap().last_known_good_utc_secs, stamp);
+        assert_eq!(fs::read(&blocker).unwrap(), b"keep");
+        let warning = fs::read_to_string(log).unwrap();
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+        assert!(warning.contains("WARN") && warning.contains("failed to persist clock recovery anchor"));
+        assert!(warning.contains("kind="));
+        assert!(!warning.contains("private-fixture-parent") && !warning.contains("fixture-legacy.json"));
+        assert!(!warning.contains(&*dir.path().to_string_lossy()));
+    }
+
     #[test]
     fn default_location_migrates_a_valid_legacy_anchor_without_overriding_canonical() {
         let dir = std::env::temp_dir().join(format!("aurora-slot07-clock-{}", std::process::id()));

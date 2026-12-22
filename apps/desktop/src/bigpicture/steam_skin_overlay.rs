@@ -979,38 +979,34 @@ pub(crate) fn guide_chords_for_family(family: paint::GlyphFamily) -> [ChordEntry
     ]
 }
 
-fn localized_chord_key(key_glyph: &'static str, zh_cn: bool) -> &'static str {
+/// Hardware glyphs are stable; only descriptive keys have catalog entries.
+fn localized_chord_key_for_lang(key_glyph: &'static str, lang: i18n::Lang) -> &'static str {
+    use crate::bigpicture::system::accessibility::label_for;
     match key_glyph {
-        "D-pad" => {
-            if zh_cn {
-                "十字键"
-            } else {
-                i18n::t!("D-pad")
-            }
-        }
-        "Hold B" => {
-            if zh_cn {
-                "长按 B"
-            } else {
-                i18n::t!("Hold B")
-            }
-        }
-        "Hold A" if zh_cn => "长按 A",
-        "Hold ○" if zh_cn => "长按 ○",
-        "Hold Esc" if zh_cn => "长按 Esc",
-        "Select" if zh_cn => "选择键",
-        "View" if zh_cn => "视图键",
-        "Share" if zh_cn => "分享键",
-        "Start" if zh_cn => "开始键",
-        "Menu" if zh_cn => "菜单键",
-        "Options" if zh_cn => "选项键",
+        "D-pad" => label_for!(lang, t!("D-pad")),
+        "Hold B" => label_for!(lang, t!("Hold B")),
+        "Hold A" => label_for!(lang, t!("Hold A")),
+        "Hold ○" => label_for!(lang, t!("Hold ○")),
+        "Hold Esc" => label_for!(lang, t!("Hold Esc")),
+        "Select" => label_for!(lang, t!("Select|chord_key")),
+        "View" => label_for!(lang, t!("View|chord_key")),
+        "Share" => label_for!(lang, t!("Share|chord_key")),
+        "Start" => label_for!(lang, t!("Start")),
+        "Menu" => label_for!(lang, t!("Menu|chord_key")),
+        "Options" => label_for!(lang, t!("Options|chord_key")),
         other => other,
     }
 }
 
+// Keep the original explicit EN/ZH fixture API independent of the process locale.
+#[cfg(test)]
+fn localized_chord_key(key_glyph: &'static str, zh_cn: bool) -> &'static str {
+    let lang = if zh_cn { i18n::Lang::SimplifiedChinese } else { i18n::Lang::English };
+    localized_chord_key_for_lang(key_glyph, lang)
+}
+
 fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
-    let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
-    let key = localized_chord_key(entry.key_glyph, zh_cn);
+    let key = localized_chord_key_for_lang(entry.key_glyph, i18n::language());
     let action = match entry.action_label {
         "Quick Access" => i18n::t!("Quick Access"),
         "On-screen keyboard" => i18n::t!("On-screen keyboard"),
@@ -1884,6 +1880,21 @@ mod tests {
         assert_eq!(ps[3].key_glyph, "Share");
         assert_eq!(ps[3].action_label, "Save 30s clip");
         assert_eq!(ps[7].key_glyph, "Hold ○");
+    }
+
+    #[test]
+    fn chord_keys_use_the_requested_locale_and_leave_glyphs_unchanged() {
+        use i18n::Lang::*;
+        for (lang, dpad, select, hold) in [
+            (Spanish, "Cruceta", "Botón Seleccionar", "Mantener ○"),
+            (French, "Croix directionnelle", "Touche de sélection", "Maintenir ○"),
+            (Russian, "Крестовина", "Кнопка выбора", "Удерживать ○"),
+        ] {
+            assert_eq!(localized_chord_key_for_lang("D-pad", lang), dpad);
+            assert_eq!(localized_chord_key_for_lang("Select", lang), select);
+            assert_eq!(localized_chord_key_for_lang("Hold ○", lang), hold);
+            assert_eq!(localized_chord_key_for_lang("R1", lang), "R1");
+        }
     }
 
     #[test]

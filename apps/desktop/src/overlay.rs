@@ -5004,8 +5004,7 @@ fn toast_remaining_ms(until: f64, main_now: f64) -> u32 {
 }
 
 /// Both skins and both kinds of toast share one anchor and one usable rectangle.
-/// The renderer supports all four Align2 corners even though the current policy
-/// exposes only three of them in Settings.
+/// Settings exposes all four corners; upper anchors clear the open overlay strip.
 #[derive(Clone, Copy)]
 struct ToastPlacement {
     anchor: Align2,
@@ -5015,15 +5014,11 @@ struct ToastPlacement {
 impl ToastPlacement {
     fn from_policy(bounds: Rect, corner: crate::bigpicture::system::notif_rules::ToastCorner, open: bool) -> Self {
         use crate::bigpicture::system::notif_rules::ToastCorner;
-        // The complement of the right and bottom edges is top-left. This
-        // adapter will also position that choice when the policy exposes it.
-        let right = matches!(corner, ToastCorner::BottomRight | ToastCorner::TopRight);
-        let bottom = matches!(corner, ToastCorner::BottomRight | ToastCorner::BottomLeft);
-        let anchor = match (right, bottom) {
-            (true, true) => Align2::RIGHT_BOTTOM,
-            (true, false) => Align2::RIGHT_TOP,
-            (false, true) => Align2::LEFT_BOTTOM,
-            (false, false) => Align2::LEFT_TOP,
+        let anchor = match corner {
+            ToastCorner::BottomRight => Align2::RIGHT_BOTTOM,
+            ToastCorner::TopRight => Align2::RIGHT_TOP,
+            ToastCorner::BottomLeft => Align2::LEFT_BOTTOM,
+            ToastCorner::TopLeft => Align2::LEFT_TOP,
         };
         Self::new(bounds, anchor, open)
     }
@@ -5866,6 +5861,7 @@ mod overlay_page_tests {
             (ToastCorner::BottomRight, Align2::RIGHT_BOTTOM),
             (ToastCorner::TopRight, Align2::RIGHT_TOP),
             (ToastCorner::BottomLeft, Align2::LEFT_BOTTOM),
+            (ToastCorner::TopLeft, Align2::LEFT_TOP),
         ] {
             let closed = ToastPlacement::from_policy(screen, policy, false);
             assert_eq!(closed.anchor, anchor);
@@ -5874,6 +5870,21 @@ mod overlay_page_tests {
             assert_eq!(open.anchor, anchor);
             let inset = if anchor.y() == Align::Min { STRIP } else { 0.0 };
             assert_eq!(open.bounds.top(), screen.top() + inset);
+            assert_eq!(open.bounds.bottom(), screen.bottom());
+            // Both upper corners stack down below the header; both lower ones
+            // stack up. Reserving an achievement must not move the chosen edge.
+            let achievement = crate::bigpicture::steam_skin_overlay::compute_toast_rect_in_corner(
+                open.bounds, anchor, 0.0,
+            );
+            let hud = open.after(Some(achievement));
+            assert_eq!(hud.anchor, anchor);
+            let next = crate::bigpicture::steam_skin_overlay::compute_toast_rect_in_corner(
+                hud.bounds, hud.anchor, 0.0,
+            );
+            assert!(achievement.is_positive() && next.is_positive());
+            assert!(!achievement.intersect(next).is_positive());
+            assert_eq!(next.center().x < screen.center().x, anchor.x() == Align::Min);
+            assert_eq!(achievement.center().y < next.center().y, anchor.y() == Align::Min);
         }
     }
 
@@ -5897,31 +5908,66 @@ mod overlay_page_tests {
     #[test]
     fn toasts_hud_renders_shapes_while_ingame_taken_and_uses_main_clock() {
         use crate::bigpicture::system::notif_rules::ToastCorner;
+        use egui::{FontDefinitions, FontFamily, Shape};
         let theme = Theme::default();
-        let toasts = vec![crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 504.5)];
-        for (steam_skin, corner) in [
-            (false, ToastCorner::BottomRight),
-            (true, ToastCorner::BottomRight),
-            (true, ToastCorner::TopRight),
-            (true, ToastCorner::BottomLeft),
-        ] {
+        let screen = Rect::from_min_size(pos2(31.0, 47.0), vec2(1280.0, 720.0));
+        let toasts = [crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 504.5)];
+        for (steam_skin, corner) in [false, true].into_iter().flat_map(|steam| [
+            ToastCorner::BottomRight, ToastCorner::TopRight, ToastCorner::BottomLeft, ToastCorner::TopLeft,
+        ].map(|corner| (steam, corner))) {
             let ctx = egui::Context::default();
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
-                // Simulate s.ctx starting at 2.0 s while main_ctx is at 500.0 s.
-                time: Some(2.0),
-                ..Default::default()
+            let mut fonts = FontDefinitions::default();
+            let fallback = fonts.families[&FontFamily::Proportional].clone();
+            for family in ["semibold", "bold"] {
+                fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            sync_overlay_active_skin_ctx(&ctx, steam_skin);
+            let mut achievements = achievement_notifications::Notifications::default();
+            achievements.start(7);
+            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), ..Default::default() }]);
+            achievements.update(true, &ctx);
+            let render = || {
+                let mut occupied = None;
+                let out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    // Overlay clock at 2 s, main clock at 500 s.
+                    time: Some(2.0), ..Default::default()
+                }, |ui| {
+                    occupied = achievements.show(ui.ctx(), &theme, corner, true, true);
+                    let hud = ToastPlacement::from_policy(ui.ctx().content_rect(), corner, true).after(occupied);
+                    render_toasts_hud(&toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true);
+                });
+                (occupied.expect("achievement footprint"), out)
             };
-            let out = ctx.run_ui(raw, |ui| {
-                render_toasts_hud(
-                    &toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true,
-                    ToastPlacement::from_policy(ui.ctx().content_rect(), corner, false), false,
-                );
-            });
-            assert!(
-                !out.shapes.is_empty(),
-                "in-game toasts_hud must emit shapes even after overlay.ingame.take() (steam_skin={steam_skin}, corner={corner:?})"
-            );
+            let _ = render(); // Aurora's egui Area measures itself on the first pass.
+            let (achievement, out) = render();
+            let title = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "Screenshot saved" =>
+                    Some(s.shape.visual_bounding_rect().intersect(s.clip_rect)),
+                _ => None,
+            }).expect("HUD must paint after overlay.ingame.take()");
+            let hud = if steam_skin {
+                use crate::bigpicture::steam_skin_overlay::{TOAST_HEIGHT, TOAST_WIDTH};
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if (r.rect.width() - TOAST_WIDTH).abs() < 0.1
+                        && (r.rect.height() - TOAST_HEIGHT).abs() < 0.1
+                        && r.rect.contains(title.center()) => Some(r.rect),
+                    _ => None,
+                }).expect("painted Steam HUD card")
+            } else {
+                ctx.memory(|m| m.area_rect(egui::Id::unique("ov-toasts-hud"))).expect("Aurora HUD area")
+            };
+            let top = matches!(corner, ToastCorner::TopLeft | ToastCorner::TopRight);
+            let left = matches!(corner, ToastCorner::TopLeft | ToastCorner::BottomLeft);
+            for rect in [achievement, hud] {
+                assert!(rect.is_positive() && screen.expand(1.0).contains_rect(rect));
+                assert_eq!(rect.center().x < screen.center().x, left);
+                if top { assert!(rect.top() >= screen.top() + STRIP); }
+            }
+            assert!(title.is_positive());
+            assert!(!achievement.intersect(hud).is_positive(), "{steam_skin:?} {corner:?}");
+            assert_eq!(achievement.center().y < hud.center().y, top);
         }
         // Remaining duration uses main_now (500.0), not s.ctx clock (2.0).
         assert_eq!(toast_remaining_ms(504.5, 500.0), 4500);

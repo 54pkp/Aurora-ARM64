@@ -319,21 +319,43 @@ impl HdrColorGuard {
         self.hdr_active || self.auto_hdr_active
     }
 
-    /// Keep the original language order and const signature.
+    const fn notice_kind(&self) -> Option<HdrNotice> {
+        if self.hdr_active {
+            Some(HdrNotice::Native)
+        } else if self.auto_hdr_active {
+            Some(HdrNotice::Auto)
+        } else {
+            None
+        }
+    }
+
+    /// Legacy tuple, always Chinese first and English second, independent of UI language.
     pub(crate) const fn localized_notice(&self) -> Option<(&'static str, &'static str)> {
-        match (self.notice_for_lang(i18n::Lang::SimplifiedChinese), self.notice_for_lang(i18n::Lang::English)) {
-            (Some(zh), Some(en)) => Some((zh, en)),
-            _ => None,
+        match self.notice_kind() {
+            Some(notice) => Some((notice.label(i18n::Lang::SimplifiedChinese), notice.label(i18n::Lang::English))),
+            None => None,
         }
     }
 
     pub(crate) const fn notice_for_lang(&self, lang: i18n::Lang) -> Option<&'static str> {
-        if self.hdr_active {
-            Some(const_label!(lang, t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")))
-        } else if self.auto_hdr_active {
-            Some(const_label!(lang, t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")))
-        } else {
-            None
+        match self.notice_kind() {
+            Some(notice) => Some(notice.label(lang)),
+            None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HdrNotice {
+    Native,
+    Auto,
+}
+
+impl HdrNotice {
+    const fn label(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::Native => const_label!(lang, t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")),
+            Self::Auto => const_label!(lang, t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).")),
         }
     }
 }
@@ -1233,6 +1255,27 @@ mod tests {
         engine.reset_to_default();
         assert_eq!(engine.settings, DisplayColorSettings::default());
         assert_eq!(compute_ctm_3x3(&engine.to_pass_params(false, 0.0)), IDENTITY_CTM);
+    }
+
+    #[test]
+    fn explicit_color_text_is_independent_of_ui_language_and_native_hdr_takes_priority() {
+        const BOTH: HdrColorGuard = HdrColorGuard { hdr_active: true, auto_hdr_active: true };
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for (lang, native, hdr_start, auto_start) in [
+                (i18n::Lang::Spanish, "Nativo", "HDR está activo.", "Auto-HDR está activo."),
+                (i18n::Lang::French, "Natif", "Le HDR est actif.", "L’Auto-HDR est actif."),
+                (i18n::Lang::Russian, "Исходный", "HDR активен.", "Auto-HDR активен."),
+            ] {
+                assert_eq!(ColorPreset::Native.label_for_lang(lang), native);
+                assert!(BOTH.notice_for_lang(lang).unwrap().starts_with(hdr_start));
+                assert!(HdrColorGuard::AUTO_HDR_ACTIVE.notice_for_lang(lang).unwrap().starts_with(auto_start));
+                assert_eq!(BOTH.notice_for_lang(lang), HdrColorGuard::HDR_ACTIVE.notice_for_lang(lang));
+                assert_eq!(HdrColorGuard::SDR.notice_for_lang(lang), None);
+            }
+            let (zh, en) = BOTH.localized_notice().unwrap();
+            assert!(zh.starts_with("HDR 已启用"));
+            assert!(en.starts_with("HDR is active;"));
+        });
     }
 
     #[test]

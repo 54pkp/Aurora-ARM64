@@ -1177,18 +1177,18 @@ fn humanize_audio_fallback(node_name: &str) -> String {
 }
 
 /// Map raw ALSA/PipeWire sink names and descriptions to concise human-readable
-/// Chinese/English device labels with a clean fallback.
+/// localized device labels with a clean fallback.
 pub(crate) fn friendly_audio_sink_name_for_lang(
     desc: Option<&str>,
     node_name: &str,
     lang: i18n::Lang,
 ) -> String {
+    use crate::bigpicture::system::accessibility::label_for;
     let clean_desc = desc.map(sanitize_audio_label).unwrap_or_default();
     let clean_node = sanitize_audio_label(node_name);
     let desc_is_raw = is_raw_audio_node_name(&clean_desc);
     let desc_low = clean_desc.to_ascii_lowercase();
     let custom_desc = !desc_is_raw && !is_generic_audio_desc(&desc_low);
-    let zh = lang == i18n::Lang::SimplifiedChinese;
 
     // Preserve genuinely descriptive user-facing hardware names (e.g. "Sony WH-1000XM5").
     if custom_desc {
@@ -1203,7 +1203,7 @@ pub(crate) fn friendly_audio_sink_name_for_lang(
         || combined.contains("hfp")
         || combined.contains("hsp")
     {
-        return if zh { "蓝牙音频" } else { "Bluetooth Audio" }.to_owned();
+        return label_for!(lang, t!("Bluetooth Audio")).to_owned();
     }
     if combined.contains("hdmi") || has_dp_token(&combined) {
         return "HDMI / DisplayPort".to_owned();
@@ -1214,16 +1214,16 @@ pub(crate) fn friendly_audio_sink_name_for_lang(
         || combined.contains("jack")
         || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "phones")
     {
-        return if zh { "耳机" } else { "Headphones" }.to_owned();
+        return label_for!(lang, t!("Headphones")).to_owned();
     }
     if combined.contains("usb") {
-        return if zh { "USB 音频" } else { "USB Audio" }.to_owned();
+        return label_for!(lang, t!("USB Audio|audio_sink")).to_owned();
     }
     if combined.contains("auto_null")
         || combined.contains("dummy")
         || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "null")
     {
-        return if zh { "虚拟输出" } else { "Dummy Output" }.to_owned();
+        return label_for!(lang, t!("Dummy Output")).to_owned();
     }
     if combined.contains("speaker")
         || combined.contains("internal")
@@ -1233,7 +1233,7 @@ pub(crate) fn friendly_audio_sink_name_for_lang(
         || combined.contains("analog-stereo")
         || combined.contains("analog-output")
     {
-        return if zh { "内置扬声器" } else { "Built-in Speakers" }.to_owned();
+        return label_for!(lang, t!("Built-in Speakers")).to_owned();
     }
 
     let fallback = if !clean_desc.is_empty() && !desc_is_raw {
@@ -1242,7 +1242,7 @@ pub(crate) fn friendly_audio_sink_name_for_lang(
         humanize_audio_fallback(&clean_node)
     };
     if fallback.is_empty() {
-        if zh { "音频输出" } else { "Audio Output" }.to_owned()
+        label_for!(lang, t!("Audio Output")).to_owned()
     } else {
         fallback
     }
@@ -1395,6 +1395,24 @@ mod tests {
         monitor.set_volume(30, None);
         assert_eq!(monitor.audio.lock().unwrap().volume_percent, Some(30));
         assert!(!monitor.audio.lock().unwrap().volume_muted);
+    }
+
+    #[test]
+    fn audio_sink_classifier_localizes_the_label_not_the_hardware_name() {
+        use i18n::Lang::*;
+        for (lang, bluetooth, usb, phones, dummy, fallback) in [
+            (Spanish, "Audio Bluetooth", "Audio USB", "Auriculares", "Salida virtual", "Salida de audio"),
+            (French, "Audio Bluetooth", "Audio USB", "Casque", "Sortie virtuelle", "Sortie audio"),
+            (Russian, "Аудио по Bluetooth", "USB-аудио", "Наушники", "Виртуальный выход", "Аудиовыход"),
+        ] {
+            let label = |node| friendly_audio_sink_name_for_lang(None, node, lang);
+            assert_eq!(label("bluez_output.test"), bluetooth);
+            assert_eq!(label("alsa_output.usb-DAC"), usb);
+            assert_eq!(label("alsa_output.headphones"), phones);
+            assert_eq!(label("auto_null"), dummy);
+            assert_eq!(label(""), fallback);
+            assert_eq!(friendly_audio_sink_name_for_lang(Some("Studio DAC"), "usb", lang), "Studio DAC");
+        }
     }
 
     #[test]

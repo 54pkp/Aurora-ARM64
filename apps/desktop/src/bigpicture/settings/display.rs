@@ -232,7 +232,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             preset_label.to_string(),
             preset_idx == 0,
             preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
-            menu_step(color_pass::ColorPreset::ALL.map(color_preset_label), Some(preset_idx), |bp, _, ctx, change| {
+            menu_step(color_pass::ColorPreset::ALL.map(color_preset_label), Some(preset_idx), |bp, f, ctx, change| {
                 let cur = bp.settings.color_engine.settings.preset;
                 let idx = color_pass::ColorPreset::ALL
                     .iter()
@@ -241,7 +241,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let next = color_pass::ColorPreset::ALL
                     [change.index(color_pass::ColorPreset::ALL.len(), idx)];
                 bp.settings.color_engine.settings.apply_preset(next);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let eng = bp.settings.color_engine;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
             }),
@@ -253,10 +253,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             format!("{:.2}×", color_settings.vibrancy),
             vib_idx == 0,
             vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
                 bp.settings.color_engine.settings.set_vibrancy(next);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let eng = bp.settings.color_engine;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
             }),
@@ -268,7 +268,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             format!("{temp_k}K"),
             temp_idx == 0,
             temp_idx + 1 >= color_pass::DISPLAY_TEMP_STEPS_K.len(),
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let cur = bp.settings.color_engine.settings.temperature_k;
                 let idx = color_pass::DISPLAY_TEMP_STEPS_K
                     .iter()
@@ -279,7 +279,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let next = color_pass::DISPLAY_TEMP_STEPS_K
                     [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                 bp.settings.color_engine.settings.set_temperature_k(next);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let eng = bp.settings.color_engine;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
             }),
@@ -294,9 +294,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 night_cfg.color_temp_kelvin,
             ),
             night_cfg.enabled,
-            act(|bp, _, ctx| {
+            act(|bp, f, ctx| {
                 bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let cfg = bp.settings.night_mode;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
             }),
@@ -306,9 +306,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("Use schedule"),
             &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
             night_cfg.use_schedule,
-            act(|bp, _, ctx| {
+            act(|bp, f, ctx| {
                 bp.settings.night_mode.use_schedule = !bp.settings.night_mode.use_schedule;
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let cfg = bp.settings.night_mode;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
             }),
@@ -324,13 +324,13 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             hour(start_h),
             start_h == 0,
             start_h == 23,
-            menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, _, ctx, change| {
+            menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, f, ctx, change| {
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
                 let next_start = change.index(24, cur_start) as u8;
                 bp.settings.night_mode.schedule =
                     display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let cfg = bp.settings.night_mode;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
             }),
@@ -342,13 +342,13 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             hour(end_h),
             end_h == 0,
             end_h == 23,
-            menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, _, ctx, change| {
+            menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, f, ctx, change| {
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
                 let next_end = change.index(24, cur_end) as u8;
                 bp.settings.night_mode.schedule =
                     display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let cfg = bp.settings.night_mode;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
             }),
@@ -362,7 +362,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             format!("{}K", night_cfg.color_temp_kelvin),
             night_temp_idx == 0,
             night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let cur = bp.settings.night_mode.color_temp_kelvin;
                 let idx = NIGHT_MODE_TEMP_STEPS_K
                     .iter()
@@ -374,7 +374,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
                 bp.settings.night_mode.color_temp_kelvin =
                     display_ergonomics::clamp_color_temp_kelvin(next);
-                persist_display_color(&bp.settings);
+                persist_display_color(&bp.settings, f.actions);
                 let cfg = bp.settings.night_mode;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
             }),
@@ -427,13 +427,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             checked: false,
             act: act(|bp, f, ctx| {
                 bp.settings.color_engine.reset_to_default();
-                persist_display_color(&bp.settings);
+                let saved = persist_display_color(&bp.settings, f.actions);
                 let eng = bp.settings.color_engine;
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-                f.actions.push(Action::Toast(
-                    t!("Display colors reset to Native (6500K).")
-                        .into(),
-                ));
+                if saved {
+                    f.actions.push(Action::Toast(t!("Display colors reset to Native (6500K).").into()));
+                }
             }),
         },
     ]);
@@ -767,8 +766,8 @@ pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &eg
     });
 }
 
-pub(super) fn persist_display_color(settings: &SettingsState) {
-    persist_display_color_parts(settings.color_engine.settings, settings.night_mode);
+fn persist_display_color(settings: &SettingsState, actions: &mut Vec<Action>) -> bool {
+    report_display_color_save(persist_display_color_parts(settings.color_engine.settings, settings.night_mode), actions)
 }
 
 pub(super) fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {

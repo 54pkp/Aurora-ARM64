@@ -14,6 +14,10 @@ valid_handoff() {
   case "${1##*/}" in aurora-return.??????) ;; *) return 1 ;; esac
   private_dir "$XDG_RUNTIME_DIR" && private_dir "$1"
 }
+prompt_plasma_logout() {
+  "$1" org.kde.LogoutPrompt /LogoutPrompt org.kde.LogoutPrompt.promptLogout \
+    || "$1" org.kde.Shutdown /Shutdown org.kde.Shutdown.logout
+}
 request_handoff() {
   action=$1
   dir=${2:-${AURORA_SESSION_HANDOFF:-}}
@@ -35,12 +39,12 @@ request_handoff() {
   fi
   if [ "$phase" = plasma ]; then
     echo "Log out of Plasma normally to finish (cancel: launch-aurora --cancel-session-switch)." >&2
-    # Ask Plasma to display its normal save/logout dialog. Never force a logout,
-    # stop a system unit or kill the graphical session if it is unavailable.
+    # Prefer the normal prompt; older Plasma versions offer only the standard
+    # session logout API. If neither is available the user can log out manually.
     [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] || return 0
     for dbus in /usr/bin/qdbus6 /usr/bin/qdbus-qt6 /usr/bin/qdbus; do
       if [ -x "$dbus" ]; then
-        "$dbus" org.kde.LogoutPrompt /LogoutPrompt org.kde.LogoutPrompt.promptLogout || :
+        prompt_plasma_logout "$dbus" || :
         break
       fi
     done
@@ -50,12 +54,57 @@ request_handoff() {
     if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -x /usr/bin/notify-send ]; then /usr/bin/notify-send Aurora "$note" || :; fi
   fi
 }
+desktop_exec_arg() {
+  # Desktop Entry has two escaping layers: string escapes, then Exec quoting.
+  # Never emit a control character or let a literal '%' become a field code.
+  case "$1" in *[[:cntrl:]]*) return 1 ;; esac
+  printf '%s' "$1" | LC_ALL=C sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g'
+}
 desktop_entry() {
-  # The path tokens inside double quotes may contain spaces, but never expand
-  # desktop-entry field codes, escapes, quotes or control characters.
-  case "$base$dir" in *[![:alnum:]/._\ -]*) return 1 ;; esac
-  printf '[Desktop Entry]\nType=Application\nTerminal=false\nName=%s\nExec="%s/launch-aurora" %s "%s"\n' \
-    "$1" "$base" "$2" "$dir" > "$dir/menu/applications/$3.desktop"
+  launcher_arg=$(desktop_exec_arg "$base/launch-aurora") && handoff_arg=$(desktop_exec_arg "$dir") || return 1
+  printf '[Desktop Entry]\nType=Application\nTerminal=false\nName=%s\nName[zh_CN]=%s\nIcon=applications-games\nCategories=Game;System;\nStartupNotify=false\nExec="%s" %s "%s"\n' \
+    "$1" "$4" "$launcher_arg" "$2" "$handoff_arg" > "$dir/menu/applications/$3.desktop"
+}
+remove_pinned_file() {
+  # The open file pins its inode even when a user removes and re-creates the name.
+  # Physical traversal (-P) also leaves replacements that are symlinks untouched.
+  [ -n "$1" ] && [ -f "$desktop_pin" ] || return 0
+  [ ! -L "$1" ] && [ "$1" -ef "$desktop_pin" ] || return 0
+  pin_ino=$(stat -Lc %i -- "$desktop_pin") || return 0
+  find -P "$1" -maxdepth 0 -type f -inum "$pin_ino" -delete 2>/dev/null || :
+}
+cleanup_desktop_return() {
+  if [ "$desktop_created" = 1 ]; then remove_pinned_file "$desktop_root/aurora-return-game.desktop"; fi
+  remove_pinned_file "$desktop_seed"
+  desktop_seed=
+  desktop_created=0
+  exec 8<&- 9<&-
+}
+publish_desktop_return() {
+  # Everything optional here; the private menu remains the fallback. Hold both
+  # the original directory and file open so later path/inode reuse is harmless.
+  source_entry="$dir/menu/applications/aurora-return-game.desktop"
+  case "${HOME:-}" in /*) ;; *) return 0 ;; esac
+  home_desktop="$HOME/Desktop"
+  [ -f "$source_entry" ] && [ -d "$home_desktop" ] && [ ! -L "$home_desktop" ] || return 0
+  { exec 8<&7; } 7< "$home_desktop" || return 0
+  [ ! -L "$home_desktop" ] && [ "$home_desktop" -ef "$desktop_root" ] \
+    && [ "$(stat -Lc %u -- "$desktop_root")" = "$(id -u)" ] || return 0
+  # Do not stage executable content in a directory writable by other users.
+  mode=$(stat -Lc %a -- "$desktop_root") || return 0
+  [ "$((0$mode & 022))" -eq 0 ] || return 0
+  entry="$desktop_root/aurora-return-game.desktop"
+  [ ! -e "$entry" ] && [ ! -L "$entry" ] || return 0
+  desktop_seed=$(mktemp -- "$desktop_root/.aurora-return.XXXXXX") || return 0
+  { exec 9<&7; } 7<> "$desktop_seed" || return 0
+  if cat -- "$source_entry" >&9 && chmod 0700 -- "$desktop_pin" \
+    && [ "$(stat -Lc %a -- "$desktop_pin")" = 700 ]; then
+    # Arm cleanup before publication (including an interrupt around ln). ln
+    # neither replaces an existing name nor follows a destination symlink.
+    desktop_created=1
+    ln -LT -- "$desktop_pin" "$entry" 2>/dev/null || desktop_created=0
+  fi
+  remove_pinned_file "$desktop_seed"  # fd 9 pins the inode until Plasma exits.
 }
 manage_session() {
   driver=$1; shift
@@ -67,7 +116,12 @@ manage_session() {
   case "${XDG_RUNTIME_DIR:-}" in /*) ;; *) echo "Missing per-user runtime directory." >&2; return 1 ;; esac
   private_dir "$XDG_RUNTIME_DIR" || { echo "Runtime directory must be private and owned by this user." >&2; return 1; }
   dir=$(mktemp -d -- "$XDG_RUNTIME_DIR/aurora-return.XXXXXX") || return 1
+  desktop_created=0
+  desktop_seed=
+  desktop_root=/proc/$$/fd/8
+  desktop_pin=/proc/$$/fd/9
   cleanup_handoff() {
+    cleanup_desktop_return
     # Remove only files created by this owner, never another session's data.
     rm -f -- "$dir/next" "$dir/phase" "$dir/to-aurora" "$dir/to-plasma" "$dir/to-steam" \
       "$dir/menu/applications/aurora-return-game.desktop" "$dir/menu/applications/aurora-return-steam.desktop" \
@@ -83,7 +137,7 @@ manage_session() {
     exit 1
   }
   run_child() {
-    "$@" <&0 & child=$!
+    "$@" <&0 8<&- 9<&- & child=$!
     result=0; wait "$child" || result=$?
     child=
     return "$result"
@@ -92,14 +146,15 @@ manage_session() {
   trap stop_child HUP INT TERM
   for choice in aurora plasma steam; do printf '%s\n' "$choice" > "$dir/to-$choice"; done
   mkdir -p -- "$dir/menu/applications"
-  if ! desktop_entry 'Return to Game Mode (Aurora)' --return-to-game-mode aurora-return-game \
-    || ! desktop_entry 'Return to Official Steam' --return-to-official-steam aurora-return-steam \
-    || ! desktop_entry 'Cancel Pending Game Mode Switch' --cancel-session-switch aurora-cancel-switch; then
+  if ! desktop_entry 'Return to Game Mode (Aurora)' --return-to-game-mode aurora-return-game '返回游戏模式 (Aurora)' \
+    || ! desktop_entry 'Return to Official Steam' --return-to-official-steam aurora-return-steam '返回官方 Steam' \
+    || ! desktop_entry 'Cancel Pending Game Mode Switch' --cancel-session-switch aurora-cancel-switch '取消待执行的模式切换'; then
     echo "Plasma shortcuts unavailable for this bundle path; use launch-aurora --return-to-game-mode." >&2
   fi
   export AURORA_SESSION_HANDOFF="$dir"
   phase=aurora
   while :; do
+    if [ "$phase" = plasma ]; then publish_desktop_return; fi
     printf '%s\n' "$phase" > "$dir/phase"
     status=0
     case "$phase" in
@@ -121,6 +176,7 @@ manage_session() {
         [ -f "$desktop" ] && [ -x "$desktop" ] || { echo "Plasma session unavailable; returning to login." >&2; return 75; }
         run_child env AURORA_DESKTOP_FALLBACK_ACTIVE=1 XDG_DATA_DIRS="$dir/menu:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
           "$desktop" || status=$?
+        cleanup_desktop_return
         ;;
     esac
     next=

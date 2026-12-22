@@ -75,7 +75,7 @@ def select(root, table, suite, args):
     filters = args[len(expected):]
     if args[:len(expected)] != expected or not filters or any(not f or f.startswith("-") for f in filters):
         raise ValueError("unexpected target or filters")
-    return package_dir(root, name), [table[name], *filters, "--format", "pretty", "--color", "never"]
+    return package_dir(root, name), [table[name], *filters, "--format", "pretty", "--color", "never", "--test-threads", "1"]
 
 
 def main(manifest, suite, *args):

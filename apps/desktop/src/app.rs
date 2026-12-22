@@ -1060,8 +1060,6 @@ pub struct SteamApp {
     discard_resume_input: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     recheck_viewport: bool,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    paused_downloads_for_sleep: Vec<model::AppId>,
     power_sleep_policy_cache: crate::bigpicture::system::display_ergonomics::PowerSleepPolicyCache,
     idle_power_state: crate::bigpicture::system::display_ergonomics::IdlePowerState,
     battery_guard: crate::bigpicture::system::display_ergonomics::BatteryGuard,
@@ -1463,8 +1461,6 @@ impl SteamApp {
             discard_resume_input: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             recheck_viewport: false,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            paused_downloads_for_sleep: Vec::new(),
             power_sleep_policy_cache: crate::bigpicture::system::display_ergonomics::PowerSleepPolicyCache::default(),
             idle_power_state: crate::bigpicture::system::display_ergonomics::IdlePowerState::new(std::time::Instant::now()),
             battery_guard: crate::bigpicture::system::display_ergonomics::BatteryGuard::default(),
@@ -1806,7 +1802,10 @@ impl SteamApp {
 
     fn reset_account_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.state.held.leave();
+        {
+            self.state.held.leave();
+            self.resume_recovery.sleep_downloads = Default::default();
+        }
         // Already queued UI actions may refer to the old account or its dialogs.
         actions.retain(|action| !matches!(action,
             Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
@@ -1956,6 +1955,11 @@ impl SteamApp {
             let prev_steam_id = self.state.steam_id;
             if matches!(&e, Event::GameLaunching { .. }) {
                 self.overlay.forget_ended_screenshot_launch();
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Event::Download(d) = &e {
+                let worker = self.state.held.worker().filter(|(id, _)| *id == d.app_id);
+                self.resume_recovery.sleep_downloads.observe_progress(worker, d.paused);
             }
             self.state.apply(&e);
             self.bigpicture.observe_settings_family(&self.state, &e, family_received);
@@ -3951,6 +3955,19 @@ impl SteamApp {
         self.resume_recovery.should_suppress_network_error(message)
     }
 
+    /// Only the current transfer can accept PauseDownload/ResumeDownload. Its
+    /// job ticket protects a replacement download of the same app after wake.
+    fn sleep_download_candidate(&self) -> Option<((model::AppId, u64), bool)> {
+        use model::DownloadPhase::{Checking, Downloading, Preparing};
+
+        let worker = self.state.held.worker()?;
+        let row = self.state.downloads.get(&worker.0)?;
+        (matches!(row.phase, Preparing | Checking | Downloading)
+            && row.error.is_none()
+            && !self.state.held.paused_for_game(worker.0))
+            .then_some((worker, row.paused))
+    }
+
     fn current_resume_state(&self) -> crate::odin_resume::recovery::CurrentState {
         crate::odin_resume::recovery::CurrentState {
             playing_app: self.state.playing,
@@ -4130,21 +4147,16 @@ impl SteamApp {
                 self.pending_wake_focus_restore = false;
                 if !self.demo {
                     client::pads::flush_neutral_for_sleep();
-                    let active_downloads: Vec<model::AppId> = self
-                        .state
-                        .downloads
-                        .values()
-                        .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-                        .map(|d| d.app_id)
-                        .collect();
-                    self.paused_downloads_for_sleep = active_downloads.clone();
-                    for app_id in active_downloads {
-                        self.client.send(Command::PauseDownload { app_id });
-                    }
                 }
                 let pre_sleep_pads = Self::connected_pad_snapshots();
                 self.resume_recovery.begin_sleep_pads(&pre_sleep_pads);
                 let effects = self.resume_recovery.on_prepare_for_sleep(current.as_snapshot());
+                if !self.demo {
+                    let candidate = self.sleep_download_candidate();
+                    if let Some(app_id) = self.resume_recovery.sleep_downloads.capture(candidate) {
+                        self.client.send(Command::PauseDownload { app_id });
+                    }
+                }
                 let reset = self.resume_recovery.last_controller_reset();
                 debug_assert!(!effects.display.allow_dpms_toggle);
                 tracing::info!(
@@ -4178,11 +4190,6 @@ impl SteamApp {
                     .unwrap_or(0)
                 });
                 let _ = self.power_sleep_policy_cache.get_or_reload(std::time::Instant::now(), ctx_rev, true);
-                if !self.demo {
-                    for app_id in std::mem::take(&mut self.paused_downloads_for_sleep) {
-                        self.client.send(Command::ResumeDownload { app_id });
-                    }
-                }
                 self.bigpicture.apply_focus_event(
                     crate::bigpicture::focus_arbitrator::FocusEvent::SystemWakeFromSleep,
                 );
@@ -4255,6 +4262,21 @@ impl SteamApp {
 
         let now = std::time::Instant::now();
         let current = self.current_resume_state();
+        // The wake boundary can precede drain_events: use the refreshed link
+        // here, not a cached pre-sleep Online or a mere default-route probe.
+        if self.resume_recovery.sleep_downloads.pending() {
+            use crate::odin_resume::recovery::DownloadResumeTick;
+            let candidate = self.sleep_download_candidate();
+            match self.resume_recovery.sleep_downloads.tick(now, current, candidate) {
+                Some(DownloadResumeTick::Resume(app_id)) => {
+                    self.client.send(Command::ResumeDownload { app_id });
+                }
+                Some(DownloadResumeTick::Wait(until_expiry)) => {
+                    ctx.request_repaint_after_for(until_expiry, egui::ViewportId::ROOT);
+                }
+                None => {}
+            }
+        }
         self.resume_recovery.observe_awake(current.as_snapshot());
         let pad_snapshots = Self::connected_pad_snapshots();
         self.resume_recovery.observe_connected_pads(&pad_snapshots);

@@ -45,7 +45,7 @@ class TestTarget(unittest.TestCase):
             args = ["-p", name, *selector, "--", "cases::", "next_case"]
             wd, argv = runner.select(ROOT, table, suite, args)
             self.assertEqual(wd, runner.package_dir(ROOT, name))
-            self.assertEqual(argv, [table[name], "cases::", "next_case", "--format", "pretty", "--color", "never"])
+            self.assertEqual(argv, [table[name], "cases::", "next_case", "--format", "pretty", "--color", "never", "--test-threads", "1"])
         for suite in ("steamclient", "steamclient-standalone", "other", "store"):
             with self.assertRaises(ValueError):
                 runner.select(ROOT, table, suite, ["-p", "steamclient", "--lib", "--", "same"])

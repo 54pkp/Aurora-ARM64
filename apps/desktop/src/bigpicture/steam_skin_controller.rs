@@ -16,58 +16,9 @@ pub(crate) fn legacy_catalog_label(key: &'static str, _: &str) -> &'static str {
     i18n::tr(key)
 }
 
-// Rendering uses t! for the active locale. These existing const APIs also
-// accept a DIFFERENT language, including in const contexts. Read the same
-// catalog data without ever changing the process-wide language. The ten
-// fixed labels use unescaped, single-line TOML strings, checked by fixtures.
-const fn explicit_catalog_label(lang: Lang, key: &'static str) -> &'static str {
-    let src = match lang {
-        Lang::English => return key,
-        Lang::SimplifiedChinese => include_str!("../../../../crates/i18n/locales/zh-CN.toml"),
-        Lang::Spanish => include_str!("../../../../crates/i18n/locales/es.toml"),
-        Lang::French => include_str!("../../../../crates/i18n/locales/fr.toml"),
-        Lang::Russian => include_str!("../../../../crates/i18n/locales/ru.toml"),
-    };
-    plain_catalog_value(src, key)
-}
-
-const fn plain_catalog_value(src: &'static str, key: &'static str) -> &'static str {
-    let bytes = src.as_bytes();
-    let k = key.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') { i += 1; }
-        if i < bytes.len() && bytes[i] == b'"' {
-            let mut j = 0;
-            let start = i + 1;
-            while j < k.len() && start + j < bytes.len() && bytes[start + j] == k[j] { j += 1; }
-            let mut pos = start + j;
-            if j == k.len() && pos < bytes.len() && bytes[pos] == b'"' {
-                pos += 1;
-                while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') { pos += 1; }
-                if pos < bytes.len() && bytes[pos] == b'=' {
-                    pos += 1;
-                    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') { pos += 1; }
-                    if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
-                        let quote = bytes[pos];
-                        let value = pos + 1;
-                        pos = value;
-                        while pos < bytes.len() && bytes[pos] != b'\n' {
-                            if bytes[pos] == quote {
-                                return src.split_at(value).1.split_at(pos - value).0;
-                            }
-                            if quote == b'"' && bytes[pos] == b'\\' { return key; }
-                            pos += 1;
-                        }
-                    }
-                }
-            }
-        }
-        while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-        i += 1;
-    }
-    key
-}
+// Current UI text uses t!; explicit-language const callers share the same
+// catalog resolver as the other Big Picture display and accessibility pages.
+use super::system::accessibility::fixed_label as explicit_catalog_label;
 
 fn gyro_banner_text(lang: Lang, target_device_label: &str) -> String {
     if lang == i18n::language() {
@@ -207,7 +158,7 @@ impl ControllerBindingSection {
     }
 
     pub(crate) const fn title_zh(self) -> &'static str {
-        explicit_catalog_label(Lang::SimplifiedChinese, self.title_en())
+        self.title(Lang::SimplifiedChinese)
     }
 
     pub(crate) const fn title_en(self) -> &'static str {
@@ -223,11 +174,7 @@ impl ControllerBindingSection {
     }
 
     pub(crate) const fn title(self, lang: Lang) -> &'static str {
-        match lang {
-            Lang::English => self.title_en(),
-            Lang::SimplifiedChinese => self.title_zh(),
-            _ => explicit_catalog_label(lang, self.title_en()),
-        }
+        explicit_catalog_label(lang, self.title_en())
     }
 
     fn display_title(self, lang: Lang) -> &'static str {
@@ -1731,6 +1678,25 @@ mod tests {
         assert_eq!(cur.prev(), ControllerBindingSection::ActionSets);
         assert_eq!(ControllerBindingSection::Buttons.step(-2), ControllerBindingSection::Gyro);
         assert_eq!(ControllerBindingSection::Gyro.step(3), ControllerBindingSection::Dpad);
+    }
+
+    #[test]
+    fn explicit_and_active_controller_labels_match_native_catalog_text() {
+        for (lang, buttons, edit, banner) in [
+            (Lang::Spanish, "Botones", "Editar configuración", "Pad {LB} no admite la entrada de giroscopio"),
+            (Lang::French, "Boutons", "Modifier la configuration", "La saisie gyroscopique n’est pas prise en charge par Pad {LB}"),
+            (Lang::Russian, "Кнопки", "Изменить раскладку", "Ввод с гироскопа не поддерживается на Pad {LB}"),
+        ] {
+            // Verify active t! and explicit lookup with a different UI language.
+            for active in [lang, Lang::English] {
+                crate::builtin::with_language(active, || {
+                    assert_eq!(ControllerBindingSection::Buttons.display_title(lang), buttons);
+                    assert_eq!(ControllerHeaderAction::EditLayout.display_label(lang), edit);
+                    assert_eq!(gyro_banner_text(lang, "Pad {LB}"), banner);
+                    assert_eq!(i18n::language(), active);
+                });
+            }
+        }
     }
 
     #[test]

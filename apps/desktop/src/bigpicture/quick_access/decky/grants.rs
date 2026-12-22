@@ -470,6 +470,12 @@ fn scope_in(config_root: PathBuf, owner: u64, p: &Plugin, code: &str, check_prev
     })
 }
 
+// Tests use an isolated config directory; production goes through scope().
+#[cfg(test)]
+pub(super) fn test_view_scope(root: &Path, owner: u64, p: &Plugin, code: &str) -> Scope {
+    scope_in(root.to_path_buf(), owner, p, code, false).expect("valid isolated view")
+}
+
 fn list_in(config_root: &Path, owner: u64) -> Option<Vec<Entry>> {
     if owner == 0 {
         return None;
@@ -752,6 +758,16 @@ const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ("Decky Clash ARM64", "1.3.4", &["get_version","get_core_status","get_config"]),
 ];
 
+/// Native UI may coalesce only already-classified Armada reviews from this
+/// list. Never authorizes execution; typed requests use session_eligible and
+/// the runtime checks owner, code and view again at dispatch.
+pub(super) fn armada_tab_read(name: &str, version: Option<&str>, method: &str) -> bool {
+    matches!(name, "Armada Control" | "Armada Store")
+        && REVIEWED_SESSION_READS.iter().any(|&(n, v, reads)| {
+            n == name && Some(v) == version && reads.contains(&method)
+        })
+}
+
 /// Coarse lookup for the runtime only. This predicate alone never grants.
 pub(super) fn is_read_poll_method(method: &str) -> bool {
     method == "update_state" || REVIEWED_SESSION_READS.iter().any(|(_, _, reads)| reads.contains(&method))
@@ -802,14 +818,15 @@ impl Scope {
     }
 }
 
-/// Ephemeral, explicit "Trust for session" approvals for the exact reviewed
-/// method. Never seeded by "Allow once", never persisted, and invalidated by
-/// the owning view on context change/close/denial. The stable key binds owner,
-/// plugin identity/version/API/root, verified code, method and canonical args.
+/// An explicit view grant and an exact-method grant are separate. Neither
+/// is seeded by Allow once or saved to disk. The runtime intersects the former
+/// with the reviewed method/argument policy both at review and at dispatch.
 #[derive(Default)]
 pub(super) struct SessionGrants {
     ids: BTreeSet<String>,
-    plugin_session: Option<Scope>,
+    // Preserve the public read-only API while invalidating on any failed
+    // recheck. The runtime owns one SessionGrants per open view.
+    plugin_session: Mutex<Option<Scope>>,
 }
 
 impl SessionGrants {
@@ -826,14 +843,26 @@ impl SessionGrants {
     }
 
     pub(super) fn approve_plugin_session(&mut self, scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
+        let Ok(active) = self.plugin_session.get_mut() else { return false; };
+        *active = None;
         if !Self::plugin_session_binding(scope, plugin, code, api_version) { return false; }
-        self.plugin_session = Some(scope.clone());
+        *active = Some(scope.clone());
         true
     }
 
     pub(super) fn is_plugin_session_trusted(&self, scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
-        Self::plugin_session_binding(scope, plugin, code, api_version)
-            && self.plugin_session.as_ref().is_some_and(|s| s.matches_binding(scope.owner, plugin, code))
+        let Ok(mut active) = self.plugin_session.lock() else { return false; };
+        let Some(approved) = active.as_ref() else { return false; };
+        if Self::plugin_session_binding(scope, plugin, code, api_version)
+            && approved.matches_binding(scope.owner, plugin, code)
+        {
+            true
+        } else {
+            // A failed live check is terminal for this approval. Restoring an
+            // old account, version or fingerprint is not a new consent action.
+            *active = None;
+            false
+        }
     }
 
     fn verified_id(
@@ -875,7 +904,7 @@ impl SessionGrants {
     }
 
     pub(super) fn clear(&mut self) {
-        self.plugin_session = None;
+        *self.plugin_session.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.ids.clear();
     }
 
@@ -2481,6 +2510,32 @@ mod tests {
         assert!(!grants.is_plugin_session_trusted(&s, &changed, &code_a(), 1));
         grants.clear();
         assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+    }
+
+    #[test]
+    fn observed_identity_change_cannot_revive_an_old_armada_view_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin("Armada Store", Some("0.2.0"), true);
+        let owner = 76561198000018007;
+        let fp = code_a();
+        let scope = scope_at(tmp.path(), owner, &p, &fp);
+        let other = scope_at(tmp.path(), owner + 1, &p, &fp);
+        let mut session = SessionGrants::new();
+        for change in ["account", "fingerprint", "api", "unloaded", "root"] {
+            assert!(session.approve_plugin_session(&scope, &p, &fp, 1));
+            let mut live = p.clone();
+            if change == "unloaded" { live.loaded_version = None; }
+            if change == "root" { live.root = !live.root; }
+            let live_fp = if change == "fingerprint" { code_b() } else { fp.clone() };
+            let live_scope = if change == "account" { &other } else { &scope };
+            let api = if change == "api" { 2 } else { 1 };
+            assert!(!session.is_plugin_session_trusted(live_scope, &live, &live_fp, api), "{change}");
+            assert!(!session.is_plugin_session_trusted(&scope, &p, &fp, 1), "{change} restored");
+        }
+        assert!(session.approve_plugin_session(&scope, &p, &fp, 1));
+        assert!(!session.approve_plugin_session(&scope, &p, &code_b(), 1));
+        assert!(!session.is_plugin_session_trusted(&scope, &p, &fp, 1));
+        assert!(!tmp.path().join("decky-grants").exists());
     }
 
     #[test]

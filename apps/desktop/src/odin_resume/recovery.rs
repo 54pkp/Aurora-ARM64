@@ -1329,9 +1329,105 @@ async fn check_inputplumber_wake_health_only() -> Option<ControllerDbusHealth> {
     .flatten()
 }
 
+type DownloadWorker = (AppId, u64);
+
+/// A sleep pause belongs to one concrete transfer, not every row sharing its app ID.
+/// The client can pause/resume only its single active worker; queued, held, or
+/// replaced workers must never acquire this ticket.
+#[derive(Default, Debug)]
+pub(crate) struct SleepDownloads {
+    owned: Option<DownloadWorker>,
+    saw_paused: bool,
+    pending_download_resume: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DownloadResumeTick {
+    Wait(Duration),
+    Resume(AppId),
+}
+
+impl SleepDownloads {
+    fn prepare(&mut self, now: Instant) {
+        if self.pending_download_resume.is_some_and(|until| now >= until) {
+            *self = Self::default();
+        }
+        // A bounce invalidates the old wake deadline, not a still-owned pause.
+        self.pending_download_resume = None;
+    }
+
+    /// Capture only a transfer we actually ask the client to pause.
+    pub(crate) fn capture(&mut self, candidate: Option<(DownloadWorker, bool)>) -> Option<AppId> {
+        let previous = self.owned;
+        if let Some((worker, paused)) = candidate {
+            if previous == Some(worker) && !(self.saw_paused && !paused) {
+                self.saw_paused |= paused;
+                return None;
+            }
+            if !paused {
+                self.owned = Some(worker);
+                self.saw_paused = false;
+                return Some(worker.0);
+            }
+        }
+        *self = Self::default();
+        None
+    }
+
+    fn wake(&mut self, now: Instant) {
+        if self.owned.is_some() {
+            // Duplicate wake notifications must not extend the original budget.
+            self.pending_download_resume.get_or_insert(now + RECONNECT_GRACE_BUDGET);
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending_download_resume.is_some()
+    }
+
+    /// If the owner resumes manually, a later manual pause is no longer ours.
+    pub(crate) fn observe_progress(&mut self, worker: Option<DownloadWorker>, paused: bool) {
+        if self.owned.is_some() && self.owned == worker {
+            if self.saw_paused && !paused {
+                *self = Self::default();
+            } else {
+                self.saw_paused |= paused;
+            }
+        }
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        now: Instant,
+        current: CurrentState,
+        candidate: Option<(DownloadWorker, bool)>,
+    ) -> Option<DownloadResumeTick> {
+        let until = self.pending_download_resume?;
+        if let Some((worker, paused)) = candidate
+            && Some(worker) == self.owned
+            && !current.demo
+            && !current.wants_offline
+            && now < until
+        {
+            self.observe_progress(Some(worker), paused);
+            self.owned?;
+            if !current.is_online {
+                // Link events wake the UI. Only schedule the expiry, never a spin.
+                return Some(DownloadResumeTick::Wait(until - now));
+            }
+            *self = Self::default();
+            return Some(DownloadResumeTick::Resume(worker.0));
+        }
+        // Expired, replaced, cancelled or explicitly offline: stay paused.
+        *self = Self::default();
+        None
+    }
+}
+
 /// Stateful suspend/resume recovery coordinator owned by `SteamApp`.
 #[derive(Default, Debug)]
 pub(crate) struct Recovery {
+    pub(crate) sleep_downloads: SleepDownloads,
     phase: Phase,
     last_awake: Option<PreSleepSnapshot>,
     pre_sleep: Option<PreSleepSnapshot>,
@@ -1381,6 +1477,7 @@ impl Recovery {
 
     /// Handle `logind` `PrepareForSleep(true)`.
     pub(crate) fn on_prepare_for_sleep(&mut self, current: PreSleepSnapshot) -> SleepEffects {
+        self.sleep_downloads.prepare(Instant::now());
         self.phase = Phase::Sleeping;
         self.pre_sleep = Some(current);
         self.last_awake = Some(current);
@@ -1414,6 +1511,7 @@ impl Recovery {
         current: CurrentState,
         overtook_prepare: bool,
     ) -> WakeEffects {
+        self.sleep_downloads.wake(now);
         self.finish_wake(now, current, overtook_prepare)
     }
 
@@ -1427,6 +1525,7 @@ impl Recovery {
     pub(crate) fn on_monitor_lost(&mut self) {
         self.controller.clear_for_sleep_entry();
         if self.phase == Phase::Sleeping {
+            self.sleep_downloads = SleepDownloads::default();
             self.phase = Phase::Awake;
         }
     }
@@ -1762,6 +1861,126 @@ mod tests {
             wants_offline: false,
             demo: false,
         }
+    }
+
+    #[test]
+    fn sleep_download_offline_waits_for_the_online_link_then_releases_once() {
+        let now = Instant::now();
+        let online = big_picture_state(None, true);
+        let offline = CurrentState { is_online: false, is_reconnecting: true, ..online };
+        let job = (17, 101);
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(online.as_snapshot());
+        assert_eq!(recovery.sleep_downloads.capture(Some((job, false))), Some(17));
+        recovery.on_wake(now, offline, false);
+        let paused = Some((job, true));
+        assert_eq!(recovery.sleep_downloads.tick(now, offline, paused),
+                   Some(DownloadResumeTick::Wait(RECONNECT_GRACE_BUDGET)));
+        // A settled route or logind reconnection isn't a usable Steam session.
+        recovery.on_reconnected(now, offline);
+        let _ = recovery.tick_reconnect(now, || true, false, true, false);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(recovery.sleep_downloads.tick(later, offline, paused),
+                   Some(DownloadResumeTick::Wait(RECONNECT_GRACE_BUDGET - Duration::from_secs(1))));
+        assert_eq!(recovery.sleep_downloads.tick(later, online, paused),
+                   Some(DownloadResumeTick::Resume(17)));
+        assert_eq!(recovery.sleep_downloads.tick(later, online, paused), None);
+        assert!(!recovery.sleep_downloads.pending());
+    }
+
+    #[test]
+    fn sleep_download_online_releases_in_the_wake_frame_before_async_pause_ack() {
+        let now = Instant::now();
+        let online = big_picture_state(None, true);
+        let job = Some(((17, 101), false));
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(online.as_snapshot());
+        assert_eq!(recovery.sleep_downloads.capture(job), Some(17));
+        recovery.on_wake(now, online, false);
+        assert_eq!(recovery.sleep_downloads.tick(now, online, job),
+                   Some(DownloadResumeTick::Resume(17)));
+        recovery.on_wake(now, online, true);
+        assert_eq!(recovery.sleep_downloads.tick(now, online, job), None);
+    }
+
+    #[test]
+    fn sleep_download_bounce_cancels_stale_deadline_and_carries_only_our_pause() {
+        let t0 = Instant::now();
+        let online = big_picture_state(None, true);
+        let offline = big_picture_state(None, false);
+        let job = (17, 101);
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(online.as_snapshot());
+        assert_eq!(recovery.sleep_downloads.capture(Some((job, false))), Some(17));
+        recovery.on_wake(t0, offline, false);
+        let paused = Some((job, true));
+        assert!(matches!(recovery.sleep_downloads.tick(t0, offline, paused),
+                         Some(DownloadResumeTick::Wait(_))));
+        recovery.on_prepare_for_sleep(offline.as_snapshot());
+        assert!(!recovery.sleep_downloads.pending());
+        assert_eq!(recovery.sleep_downloads.tick(t0, online, paused), None);
+        assert_eq!(recovery.sleep_downloads.capture(paused), None);
+        let t1 = t0 + Duration::from_millis(50);
+        recovery.on_wake(t1, offline, false);
+        recovery.on_wake(t1 + Duration::from_millis(1), offline, true);
+        assert_eq!(recovery.sleep_downloads.pending_download_resume, Some(t1 + RECONNECT_GRACE_BUDGET));
+        assert_eq!(recovery.sleep_downloads.tick(t1, online, paused),
+                   Some(DownloadResumeTick::Resume(17)));
+        assert_eq!(recovery.sleep_downloads.tick(t1, online, paused), None);
+    }
+
+    #[test]
+    fn sleep_download_deadline_discards_even_a_late_online_event_or_late_prepare() {
+        let now = Instant::now();
+        let online = big_picture_state(None, true);
+        let offline = big_picture_state(None, false);
+        for (lag, state) in [(Duration::ZERO, offline), (Duration::from_millis(1), online)] {
+            let mut downloads = SleepDownloads::default();
+            let job = (17, 101);
+            downloads.prepare(now);
+            assert_eq!(downloads.capture(Some((job, false))), Some(17));
+            downloads.wake(now);
+            let end = now + RECONNECT_GRACE_BUDGET + lag;
+            assert_eq!(downloads.tick(end, state, Some((job, true))), None);
+            assert!(!downloads.pending());
+            assert!(downloads.owned.is_none());
+            downloads.wake(end);
+            assert_eq!(downloads.tick(end, online, Some((job, true))), None);
+        }
+        let mut downloads = SleepDownloads::default();
+        downloads.capture(Some(((17, 101), false)));
+        downloads.wake(now);
+        downloads.prepare(now + RECONNECT_GRACE_BUDGET);
+        assert_eq!(downloads.capture(Some(((17, 101), true))), None);
+        assert!(downloads.owned.is_none());
+    }
+
+    #[test]
+    fn sleep_download_respects_manual_pause_replacement_and_offline_preference() {
+        let now = Instant::now();
+        let online = big_picture_state(None, true);
+        let mut downloads = SleepDownloads::default();
+        let job = (17, 101);
+        assert_eq!(downloads.capture(Some((job, true))), None);
+        downloads.wake(now);
+        assert!(!downloads.pending());
+        for (state, candidate) in [
+            (online, Some(((17, 102), true))),
+            (online, None),
+            (CurrentState { wants_offline: true, ..online }, Some((job, true))),
+            (CurrentState { demo: true, ..online }, Some((job, true))),
+        ] {
+            assert_eq!(downloads.capture(Some((job, false))), Some(17));
+            downloads.wake(now);
+            assert_eq!(downloads.tick(now, state, candidate), None);
+            assert!(!downloads.pending());
+        }
+        downloads.capture(Some((job, false)));
+        downloads.wake(now);
+        downloads.observe_progress(Some(job), true);
+        downloads.observe_progress(Some(job), false); // explicitly resumed
+        downloads.observe_progress(Some(job), true); // manually paused again
+        assert_eq!(downloads.tick(now, online, Some((job, true))), None);
     }
 
     #[test]

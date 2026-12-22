@@ -1405,9 +1405,7 @@ fn quarantine_view(
         return Some(Navigation::Back);
     }
     rows.heading(&plugin.name);
-    if let Some(notice) = management::plugin_quarantine_notice(&plugin.name)
-        && i18n::language() == i18n::Lang::SimplifiedChinese
-    {
+    if let Some(notice) = management::plugin_quarantine_notice(&plugin.name) {
         rows.note(notice);
     }
     rows.note(&t!(
@@ -3159,6 +3157,51 @@ mod tests {
             assert!(panel.status_notice().is_some());
             assert_eq!(panel.snapshot.as_ref().unwrap().local.plugins.len(), 2);
         }
+    }
+
+    #[test]
+    fn quarantine_view_shows_manual_retry_and_fault_counts_in_all_five_languages() {
+        use super::super::super::focus::{Focus, Place};
+
+        let plugin = loaded_plugin("W18QuarantineViewFixture");
+        for _ in 0..health_guard::MAX_CRASHES {
+            management::record_runtime_crash(&plugin.name);
+        }
+        let health = management::plugin_health(&plugin.name);
+        assert!(health.quarantined);
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let ctx = wave10_test_context();
+                let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+                let mut focus = Focus::default();
+                let theme = ui::Theme::default();
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: size, span: size.x_range(),
+                        y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                    };
+                    assert!(quarantine_view(&mut rows, &plugin, health, None, false).is_none());
+                });
+                let notice = i18n::tr(health_guard::QUARANTINE_NOTICE_KEY);
+                let retry = t!("Retry (un-quarantine)");
+                let counts = t!(
+                    "This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
+                    crashes = health.crashes_in_window, timeouts = health.rpc_timeouts_in_window
+                );
+                if lang != i18n::Lang::English {
+                    assert_ne!(notice, health_guard::QUARANTINE_NOTICE_KEY);
+                    assert_ne!(retry, "Retry (un-quarantine)");
+                }
+                for label in [notice, counts.as_str(), retry] {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided)),
+                        "{lang:?}: missing or clipped {label}");
+                }
+                assert!(!management::plugin_can_load(&plugin.name), "rendering must not clear quarantine");
+            });
+        }
+        assert!(management::clear_plugin_quarantine(&plugin.name));
     }
 
     #[test]

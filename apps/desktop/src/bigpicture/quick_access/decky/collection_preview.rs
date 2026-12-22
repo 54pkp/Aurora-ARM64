@@ -204,6 +204,63 @@ pub(super) struct ExistingCollection {
 pub(super) enum DuplicateStatus {
     Unique,
     ExistingCollection,
+    Unchanged,
+    ModifyMembers,
+    RemoveMembers,
+    DeleteIssued,
+}
+
+/// The current native caller combines its own candidates and Source::proposals()
+/// in one Vec. An invalid collection name carries only a native registry handle;
+/// it is consumed before sorting and can never turn into a collection or a grant.
+pub(super) const NATIVE_VIEW: &str = "\0aurora:tech-collection-review";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeKind { Replace, Remove, Delete }
+
+#[derive(Clone, Debug)]
+pub(super) struct ReviewChange {
+    pub owner: u64,
+    pub id: u64,
+    pub before: ExistingCollection,
+    pub kind: ChangeKind,
+    pub after: BTreeSet<u32>,
+}
+
+impl ReviewChange {
+    /// A missing, changed or ambiguous live target is not an import candidate.
+    fn candidate(&self, owner: u64, visible: &BTreeSet<u32>, live: &[ExistingCollection]) -> Option<PreviewCandidate> {
+        let norm = normalize_collection_name(&self.before.name);
+        let mut matching = live.iter().filter(|row| normalize_collection_name(&row.name) == norm);
+        if owner != self.owner || owner == 0 || matching.next() != Some(&self.before) || matching.next().is_some()
+            || !self.before.appids.is_subset(visible) || !self.after.is_subset(visible) { return None; }
+        let added: Vec<_> = self.after.difference(&self.before.appids).copied().collect();
+        let removed: Vec<_> = self.before.appids.difference(&self.after).copied().collect();
+        let state = match self.kind {
+            ChangeKind::Delete => DuplicateStatus::DeleteIssued,
+            _ if added.is_empty() && removed.is_empty() => DuplicateStatus::Unchanged,
+            ChangeKind::Remove => DuplicateStatus::RemoveMembers,
+            ChangeKind::Replace => DuplicateStatus::ModifyMembers,
+        };
+        // The existing native renderer shows the name of non-selectable rows.
+        // Keep its actual collection key and the review-only summary separate.
+        fn ids(list: &[u32]) -> String {
+            let mut text = list.iter().take(8).map(u32::to_string).collect::<Vec<_>>().join(", ");
+            if list.len() > 8 { text.push_str(", …"); }
+            format!("{} [{}]", list.len(), text)
+        }
+        let action = match state {
+            DuplicateStatus::DeleteIssued => i18n::t!("Delete local test shelf"),
+            DuplicateStatus::RemoveMembers => i18n::t!("Remove from local shelf"),
+            DuplicateStatus::Unchanged => i18n::t!("Already exists"),
+            _ => i18n::t!("Edit local test shelf"),
+        };
+        Some(PreviewCandidate {
+            id: format!("review-{}", candidate_id(&norm)), name: format!("{}: {} (+{} / −{})", self.before.name, action, ids(&added), ids(&removed)),
+            normalized_name: norm, category: None, appids: self.after.clone(),
+            duplicate: state, same_members_as: None, selected: false,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +345,7 @@ pub(super) enum PreviewError {
 pub(super) struct ManualPreview {
     owner: u64,
     plugin: String,
+    pub(super) native_view: Option<u64>,
     state: PreviewState,
     filter: PreviewFilter,
     existing_names: BTreeSet<String>,
@@ -314,6 +372,17 @@ impl ManualPreview {
             return None;
         }
         let owner_str = owner.to_string();
+        let mut carriers = inputs.iter().filter(|r| r.name == NATIVE_VIEW);
+        let mut native_view = None;
+        let (suggested, changes) = if let Some(marker) = carriers.next() {
+            if carriers.next().is_some() || !marker.appids.is_empty() { return None; }
+            let token = marker.category.as_deref()?.parse::<u64>().ok()?;
+            let source = super::services::tech::review_source(owner, plugin, token)?;
+            native_view = Some(token);
+            source.review_snapshot()?
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         // Build deterministic lookup tables for existing Aurora collections.
         let mut sorted_existing: Vec<(&ExistingCollection, String)> = existing
@@ -329,7 +398,10 @@ impl ManualPreview {
 
         let mut existing_names = BTreeSet::new();
         let mut existing_members: BTreeMap<BTreeSet<u32>, String> = BTreeMap::new();
+        let mut exact_members = BTreeMap::new();
         for (col, norm) in sorted_existing {
+            // Normalized-name aliases are ambiguous, even if one shares members.
+            exact_members.entry(norm.clone()).and_modify(|old| *old = None).or_insert(Some(&col.appids));
             existing_names.insert(norm);
             if !col.appids.is_empty() {
                 existing_members
@@ -341,9 +413,9 @@ impl ManualPreview {
         let mut skipped_empty = 0usize;
         let mut skipped_invalid = 0usize;
         let mut skipped_duplicate_candidates = 0usize;
-        let mut valid_rows: Vec<(String, String, Option<String>, BTreeSet<u32>)> = Vec::new();
+        let mut valid_rows: Vec<(String, String, Option<String>, BTreeSet<u32>, bool)> = Vec::new();
 
-        for input in inputs {
+        for input in inputs.iter().filter(|i| i.name != NATIVE_VIEW).chain(&suggested) {
             let Some(clean_name) = title(&input.name) else {
                 skipped_invalid += 1;
                 continue;
@@ -374,7 +446,9 @@ impl ManualPreview {
                 .copied()
                 .filter(|&id| id != 0 && visible_apps.contains(&id))
                 .collect();
-            if filtered_apps.is_empty() {
+            let existing_empty_replay = input.appids.is_empty()
+                && exact_members.get(&normalized).copied().flatten().is_some_and(BTreeSet::is_empty);
+            if filtered_apps.is_empty() && !existing_empty_replay {
                 skipped_empty += 1;
                 continue;
             }
@@ -384,7 +458,9 @@ impl ManualPreview {
                 .and_then(title)
                 .filter(|c| c.len() <= MAX_CATEGORY_LEN)
                 .map(str::to_owned);
-            valid_rows.push((normalized, clean_name.to_owned(), category, filtered_apps));
+            // A filtered hidden/invalid extra ID must not certify an exact replay.
+            let exact_input = input.appids.iter().all(|id| *id != 0 && visible_apps.contains(id));
+            valid_rows.push((normalized, clean_name.to_owned(), category, filtered_apps, exact_input));
         }
 
         // Canonical sort ensures identical preview output regardless of input order.
@@ -393,11 +469,14 @@ impl ManualPreview {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| b.4.cmp(&a.4))
         });
 
-        let mut seen_normalized = BTreeSet::new();
-        let mut candidates = Vec::new();
-        for (normalized_name, name, category, appids) in valid_rows {
+        // Review notes get precedence over import suggestions of the same name.
+        let mut candidates: Vec<_> = changes.into_iter().filter_map(|change| change.candidate(owner, visible_apps, existing))
+            .take(MAX_PREVIEW_CANDIDATES).collect();
+        let mut seen_normalized: BTreeSet<_> = candidates.iter().map(|c| c.normalized_name.clone()).collect();
+        for (normalized_name, name, category, appids, exact_input) in valid_rows {
             if !seen_normalized.insert(normalized_name.clone()) {
                 skipped_duplicate_candidates += 1;
                 continue;
@@ -405,7 +484,9 @@ impl ManualPreview {
             if candidates.len() >= MAX_PREVIEW_CANDIDATES {
                 break;
             }
-            let duplicate = if existing_names.contains(&normalized_name) {
+            let duplicate = if exact_input && exact_members.get(&normalized_name).copied().flatten() == Some(&appids) {
+                DuplicateStatus::Unchanged
+            } else if existing_names.contains(&normalized_name) {
                 DuplicateStatus::ExistingCollection
             } else {
                 DuplicateStatus::Unique
@@ -426,6 +507,7 @@ impl ManualPreview {
 
         Some(Self {
             owner,
+            native_view,
             plugin: plugin.to_owned(),
             state: PreviewState::Active,
             filter: PreviewFilter::default(),
@@ -522,7 +604,7 @@ impl ManualPreview {
         for c in &self.candidates {
             match c.duplicate {
                 DuplicateStatus::Unique => eligible_candidates += 1,
-                DuplicateStatus::ExistingCollection => duplicate_candidates += 1,
+                _ => duplicate_candidates += 1,
             }
             if c.selected {
                 selected_candidates += 1;
@@ -639,6 +721,36 @@ impl ManualPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_replay_requires_both_a_single_normalized_name_and_the_complete_member_set() {
+        let visible = BTreeSet::from([10,20,30]);
+        let row = ExistingCollection { name: "Agy-Test  Shelf".into(), appids: BTreeSet::from([10,20]) };
+        for (ids, copies, expected) in [
+            (vec![20,10,20], 1, DuplicateStatus::Unchanged),
+            (vec![10], 1, DuplicateStatus::ExistingCollection),
+            (vec![10,20,999], 1, DuplicateStatus::ExistingCollection),
+            (vec![10,20], 2, DuplicateStatus::ExistingCollection),
+        ] {
+            let input = CandidateInput { name: " agy-test shelf ".into(), category: None, appids: ids };
+            let mut preview = ManualPreview::new(718,Some(718),"Tech Collections",&visible,&vec![row.clone();copies],&[input]).unwrap();
+            let candidate = &preview.candidates()[0];
+            assert_eq!(candidate.duplicate,expected);
+            let id = candidate.id.clone();
+            assert!(!preview.toggle(&id));
+            assert_eq!(preview.commit_plan(718,&[]), Err(PreviewError::NothingSelected));
+        }
+    }
+
+    #[test]
+    fn existing_empty_shelf_is_unchanged_but_a_new_empty_suggestion_is_still_skipped() {
+        let empty = ExistingCollection { name: "Empty".into(), appids: BTreeSet::new() };
+        let rows = ["Empty","New"].map(|s| CandidateInput { name:s.into(), category:None, appids:vec![] });
+        let p = ManualPreview::new(718,Some(718),"Tech Collections",&BTreeSet::new(),&[empty],&rows).unwrap();
+        assert_eq!(p.candidates().len(),1);
+        assert_eq!(p.candidates()[0].duplicate,DuplicateStatus::Unchanged);
+        assert_eq!(p.summary().skipped_empty,1);
+    }
 
     fn view() -> Preview {
         Preview::for_view(718, Some(718), "Fixture").unwrap()

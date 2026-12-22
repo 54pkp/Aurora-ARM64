@@ -3105,7 +3105,7 @@ fn system_rows(
             .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
             .map(|e| e.settings)
             .unwrap_or_else(|| bp.settings.color_settings());
-        settings::persist_display_color_parts(color_settings, cfg);
+        settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -3127,7 +3127,7 @@ fn system_rows(
             .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
             .map(|e| e.settings)
             .unwrap_or_else(|| bp.settings.color_settings());
-        settings::persist_display_color_parts(color_settings, cfg);
+        settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -3539,7 +3539,7 @@ fn performance_rows(
                 .ctx()
                 .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
                 .unwrap_or_else(|| bp.settings.night_mode_config());
-            settings::persist_display_color_parts(eng.settings, nm);
+            settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
             play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
@@ -3571,7 +3571,7 @@ fn performance_rows(
             .ctx()
             .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
             .unwrap_or_else(|| bp.settings.night_mode_config());
-        settings::persist_display_color_parts(eng.settings, nm);
+        settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
         play_sound(bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
@@ -3604,7 +3604,7 @@ fn performance_rows(
             .ctx()
             .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
             .unwrap_or_else(|| bp.settings.night_mode_config());
-        settings::persist_display_color_parts(eng.settings, nm);
+        settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
         play_sound(bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }

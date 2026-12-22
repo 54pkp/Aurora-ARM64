@@ -3,7 +3,7 @@
 use super::{Action, ChoiceChange, Row, choice, keyed_menu_step, menu_step, step_act, step_index};
 use super::system::report_settings_save;
 use client::pads::haptics::{
-    ControllerErgonomicsProfile, StickResponseCurve,
+    ControllerErgonomicsProfile, HapticUiStrength, StickResponseCurve, TriggerResponseMode,
 };
 use client::pads::reorder::{
     ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, SlotAssignment,
@@ -17,12 +17,34 @@ use std::sync::{Mutex, OnceLock};
 
 const ERGONOMICS_FILENAME: &str = "controller_ergonomics.json";
 
-fn is_zh() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
+// The client exposes legacy bilingual names. Match its domain enums here so
+// menus, selected values and read-only details all use the UI's active catalog.
+fn curve_label(curve: StickResponseCurve) -> &'static str {
+    match curve {
+        StickResponseCurve::Linear => t!("Linear|stick response curve"),
+        StickResponseCurve::Relaxed => t!("Relaxed|stick response curve"),
+        StickResponseCurve::Aggressive => t!("Aggressive|stick response curve"),
+        StickResponseCurve::Wide => t!("Wide"),
+        StickResponseCurve::ExtraWide => t!("Extra Wide"),
+    }
 }
 
-fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
-    if is_zh() { zh_cn } else { en }
+fn trigger_mode_label(mode: TriggerResponseMode) -> &'static str {
+    match mode {
+        TriggerResponseMode::SimpleThreshold => t!("Simple Threshold"),
+        TriggerResponseMode::HairTrigger => t!("Hair Trigger|trigger response mode"),
+        TriggerResponseMode::HipFireExclusive => t!("Hip Fire (Exclusive)"),
+        TriggerResponseMode::HipFireAggressive => t!("Hip Fire (Aggressive)"),
+    }
+}
+
+fn haptic_strength_label(level: HapticUiStrength) -> &'static str {
+    match level {
+        HapticUiStrength::Off => t!("Off"),
+        HapticUiStrength::Low => t!("Low"),
+        HapticUiStrength::Medium => t!("Medium|UI haptics"),
+        HapticUiStrength::High => t!("High"),
+    }
 }
 
 fn ergonomics_path() -> PathBuf {
@@ -197,22 +219,19 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
         .position(|c| *c == current)
         .unwrap_or(0);
     let label = if left {
-        ControllerErgonomicsProfile::left_stick_label(is_zh())
+        t!("Left Stick Response Curve")
     } else {
-        ControllerErgonomicsProfile::right_stick_label(is_zh())
+        t!("Right Stick Response Curve")
     };
     let key = if left { "ctrl-curve-left" } else { "ctrl-curve-right" };
     choice(
         key,
         label,
-        zh(
-            "Left/Right selects Steam Input stick response curve.",
-            "左右键切换摇杆响应曲线（线性/舒缓/激进/宽域/超宽域）。",
-        ),
-        current.label(is_zh()).to_owned(),
+        t!("Left/Right selects Steam Input stick response curve."),
+        curve_label(current).to_owned(),
         idx == 0,
         idx + 1 >= StickResponseCurve::ALL.len(),
-        menu_step(StickResponseCurve::ALL.iter().map(|curve| curve.label(is_zh())), Some(idx), move |_, f, _, change| {
+        menu_step(StickResponseCurve::ALL.map(curve_label), Some(idx), move |_, f, _, change| {
             persist_ergonomics_change(|p| {
                 let target = if left { &mut p.left_stick.curve } else { &mut p.right_stick.curve };
                 let cur = StickResponseCurve::ALL
@@ -247,15 +266,15 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
         .map(|(i, _)| i)
         .unwrap_or(0);
     let label = if full_pull {
-        zh("Dual-stage trigger full pull", "两段式扳机全按阈值")
+        t!("Dual-stage trigger full pull")
     } else {
-        zh("Dual-stage trigger soft pull", "两段式扳机轻按阈值")
+        t!("Dual-stage trigger soft pull")
     };
     let key = if full_pull { "ctrl-trig-full" } else { "ctrl-trig-soft" };
     choice(
         key,
         label,
-        profile.left_trigger.mode.label(is_zh()),
+        trigger_mode_label(profile.left_trigger.mode),
         format!("{}%", steps[idx]),
         idx == 0,
         idx + 1 >= steps.len(),
@@ -290,13 +309,12 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
 /// Configure UI haptics separately from the game's vibration channel. This changes
 /// the existing ergonomics profile; it does not emit a test pulse.
 pub(super) fn ui_haptics_row() -> Row {
-    use client::pads::haptics::HapticUiStrength;
     let levels = HapticUiStrength::ALL;
     let now = ergonomics_profile().rumble.ui_haptics;
     let index = levels.iter().position(|level| *level == now).unwrap_or(0);
-    choice("ctrl-ui-haptics", zh("Interface haptics", "界面触感"), "",
-        now.label(is_zh()).to_owned(), index == 0, index + 1 == levels.len(),
-        menu_step(levels.map(|level| level.label(is_zh())), Some(index), move |_, f, _, change| {
+    choice("ctrl-ui-haptics", t!("Interface haptics"), "",
+        haptic_strength_label(now).to_owned(), index == 0, index + 1 == levels.len(),
+        menu_step(levels.map(haptic_strength_label), Some(index), move |_, f, _, change| {
             persist_ergonomics_change(|p| {
                 let index = levels.iter().position(|level| *level == p.rumble.ui_haptics).unwrap_or(0);
                 p.rumble.ui_haptics = levels[change.index(levels.len(), index)];
@@ -310,12 +328,12 @@ pub(super) fn rumble_intensity_row() -> Row {
     let step = (profile.rumble.intensity_pct / 10).min(10) as usize;
     let note = format!(
         "{}: {}",
-        ControllerErgonomicsProfile::ui_haptics_label(is_zh()),
-        profile.rumble.ui_haptics.label(is_zh())
+        t!("UI Haptics"),
+        haptic_strength_label(profile.rumble.ui_haptics)
     );
     choice(
         "ctrl-rumble-intensity",
-        ControllerErgonomicsProfile::rumble_label(is_zh()),
+        t!("Game Rumble"),
         &note,
         format!("{}%", step * 10),
         step == 0,
@@ -329,6 +347,14 @@ pub(super) fn rumble_intensity_row() -> Row {
             }, |action| f.actions.push(action));
         }),
     )
+}
+
+fn slot_name(index: usize, name: &str) -> String {
+    t!("P{slot} · {name}", slot = index + 1, name = name)
+}
+
+fn slot_position(index: usize, total: usize) -> String {
+    t!("P{slot} / {total}", slot = index + 1, total = total)
 }
 
 fn reorder_row_key(slot: &SlotAssignment) -> String {
@@ -346,17 +372,17 @@ pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) 
     if slots.len() < 2 { return None; }
     let slot = slots.get(slot_index)?;
     let total = slots.len();
-    let label = format!("P{} · {}", slot.slot + 1, slot.name);
+    let label = slot_name(slot.slot, &slot.name);
     let note = t!("Left/Right reorders controller slot (P1–P4).");
     Some(choice(
         reorder_row_key(slot),
         &label,
         note,
-        format!("P{} / {total}", slot.slot + 1),
+        slot_position(slot.slot, total),
         slot.slot == 0,
         slot.slot + 1 >= total,
         keyed_menu_step(slots.iter().map(|entry| (
-            entry.physical_key.as_str().to_owned(), format!("P{} · {}", entry.slot + 1, entry.name)
+            entry.physical_key.as_str().to_owned(), slot_name(entry.slot, &entry.name)
         )), Some(slot_index), move |_, f, _, change| {
             let target = match change {
                 ChoiceChange::Step(delta) => step_index(total, slot_index, delta, false),
@@ -654,28 +680,28 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
     let slot_text = slots
         .iter()
         .find(|s| s.physical_key == pad_key)
-        .map(|s| format!("P{} / {}", s.slot + 1, slots.len().max(1)))
+        .map(|s| slot_position(s.slot, slots.len().max(1)))
         .unwrap_or_else(|| order_value.clone());
     let ergo = ergonomics_profile();
     let curve_val = format!(
         "{} / {}",
-        ergo.left_stick.curve.label(is_zh()),
-        ergo.right_stick.curve.label(is_zh()),
+        curve_label(ergo.left_stick.curve),
+        curve_label(ergo.right_stick.curve),
     );
-    let curve_note = ControllerErgonomicsProfile::left_stick_label(is_zh());
+    let curve_note = t!("Left Stick Response Curve");
     let trig_val = format!(
         "{}% / {}%",
         (ergo.left_trigger.soft_pull_threshold * 100.0).round() as u32,
         (ergo.left_trigger.full_pull_threshold * 100.0).round() as u32,
     );
-    let trig_note = zh("Dual-stage trigger soft / full pull", "两段式扳机 轻按 / 全按阈值");
+    let trig_note = t!("Dual-stage trigger soft / full pull");
     let rumble_val = format!(
         "{}% · {}",
         ergo.rumble.intensity_pct,
-        ergo.rumble.ui_haptics.label(is_zh()),
+        haptic_strength_label(ergo.rumble.ui_haptics),
     );
-    let rumble_note = ControllerErgonomicsProfile::rumble_label(is_zh());
-    let slot_note = zh("Multi-pad order (P1–P4)", "多手柄槽位顺序（P1–P4）");
+    let rumble_note = t!("Game Rumble");
+    let slot_note = t!("Multi-pad order (P1–P4)");
 
     editable_details(ctx, key, &format!("#{} · {}", index + 1, name), &[
         (connection, &transport),
@@ -692,6 +718,32 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_details_follow_the_selected_catalog_in_all_five_languages() {
+        use i18n::Lang::*;
+        for (lang, linear, hair_trigger, medium, order) in [
+            (English, "Linear", "Hair Trigger", "Medium", "Multi-pad order (P1–P4)"),
+            (SimplifiedChinese, "线性", "一触即发", "中", "多手柄槽位顺序（P1–P4）"),
+            (Spanish, "Lineal", "Gatillo sensible", "Media", "Orden de los mandos (P1–P4)"),
+            (French, "Linéaire", "Gâchette sensible", "Moyenne", "Ordre des manettes (P1–P4)"),
+            (Russian, "Линейная", "Чувствительный триггер", "Средняя", "Порядок контроллеров (P1–P4)"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                assert_eq!(curve_label(StickResponseCurve::Linear), linear);
+                assert_eq!(trigger_mode_label(TriggerResponseMode::HairTrigger), hair_trigger);
+                assert_eq!(haptic_strength_label(HapticUiStrength::Medium), medium);
+                assert_eq!(t!("Multi-pad order (P1–P4)"), order);
+                assert_eq!(slot_name(3, "Pad {slot}"), "P4 · Pad {slot}");
+                assert_eq!(slot_position(0, 4), "P1 / 4");
+                assert_eq!(Paddle::ALL.map(paddle_label), ["P1 (R4)", "P2 (L4)", "P3 (R5)", "P4 (L5)"]);
+                if lang == SimplifiedChinese {
+                    assert_eq!(curve_label(StickResponseCurve::Relaxed), "舒缓");
+                    assert_eq!(curve_label(StickResponseCurve::Aggressive), "激进");
+                }
+            });
+        }
+    }
 
     fn pad(id: &str) -> DetectedController {
         DetectedController {

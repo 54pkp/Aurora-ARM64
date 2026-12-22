@@ -278,13 +278,64 @@ fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
 pub(super) fn persist_display_color_parts(
     color_settings: color_pass::DisplayColorSettings,
     night_mode: display_ergonomics::NightModeConfig,
-) {
+) -> std::io::Result<()> {
     let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
     let data = DisplayColorPersist {
         color_settings,
         night_mode,
     };
-    let _ = save_display_color_to_path(&path, &data);
+    save_display_color_to_path(&path, &data)
+}
+
+/// The live display setting is already applied. Only persistence changes the notice.
+pub(super) fn report_display_color_save(result: std::io::Result<()>, actions: &mut Vec<Action>) -> bool {
+    if let Err(err) = result {
+        tracing::warn!(kind = ?err.kind(), "failed to persist display color and night mode settings");
+        actions.push(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
+        return false;
+    }
+    true
+}
+
+#[test]
+fn display_color_parts_returns_io_failure_and_emits_one_toast() {
+    // The preview root is process-wide. Run only this case in a child so no
+    // other test or real profile can see the fixture, on Windows or Unix.
+    const CHILD: &str = "AURORA_DISPLAY_COLOR_SAVE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::display_color_parts_returns_io_failure_and_emits_one_toast");
+        let name = name.split_once("::").unwrap().1; // libtest omits the crate name
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"),
+            "isolated test did not pass: {stdout} {}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+        .unwrap().expect("isolated preview profile");
+    assert_eq!(client::store::config_dir(), profile.path());
+    let path = profile.path().join(DISPLAY_COLOR_FILENAME);
+    let mut actions = Vec::new();
+    let mut color = color_pass::DisplayColorSettings::default();
+    let mut night = display_ergonomics::NightModeConfig::default();
+    assert!(report_display_color_save(persist_display_color_parts(color, night), &mut actions));
+    assert!(actions.is_empty());
+    let previous = std::fs::read(&path).unwrap();
+
+    // An existing directory at the atomic writer's temporary filename fails
+    // even as root / Administrator and never truncates the prior good config.
+    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    color.set_temperature_k(4200);
+    night.enabled = true;
+    let write = persist_display_color_parts(color, night);
+    assert!(write.is_err());
+    assert!(!report_display_color_save(write, &mut actions));
+    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+        if message == t!("Settings applied for this session, but failed to save to disk.")));
+    assert_eq!(std::fs::read(path).unwrap(), previous);
+    assert_eq!(color.temperature_k, 4200);
+    assert!(night.enabled);
 }
 
 /// What Big Picture's settings remember while open (including cached probes).

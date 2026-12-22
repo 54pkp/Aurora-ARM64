@@ -108,6 +108,9 @@ pub(super) struct Host {
     image: Option<TextureHandle>,
     reviews: VecDeque<Review>,
     focused_review: Option<u64>,
+    // Native review IDs already queued when the owner selected session trust.
+    // Presentation only: no RPC is approved, sent, or removed by this timer.
+    session_sweep: Option<(Instant, Vec<u64>)>,
     failure: Option<Fault>,
     size: [u32; 2],
     socket_warning: bool,
@@ -457,6 +460,7 @@ impl Host {
             image: None,
             reviews: VecDeque::default(),
             focused_review: None,
+            session_sweep: None,
             failure: None,
             size,
             socket_warning: false,
@@ -538,6 +542,7 @@ impl Host {
         self.image = None;
         self.reviews.clear();
         self.focused_review = None;
+        self.session_sweep = None;
         self.save_failed = None;
         self.bridge = None;
         self.always_render = false;
@@ -600,13 +605,39 @@ impl Host {
         }
         self.gesture = None;
     }
+    fn armada_tab_review(&self, r: &Review) -> bool {
+        r.kind == ReviewKind::SessionEligible && r.args == "[]"
+            && super::grants::armada_tab_read(&self.plugin_name, self.plugin_version.as_deref(), &r.method)
+    }
+
+    fn offers_session(&self, r: &Review) -> bool {
+        !self.read_only && !super::context::is_strictly_read_only_plugin(&self.plugin_name)
+            && r.kind == ReviewKind::SessionEligible
+            && (!matches!(self.plugin_name.as_str(), "Armada Control" | "Armada Store") || self.armada_tab_review(r))
+    }
+
+    fn session_sweep_wait(&self, now: Instant) -> Option<Duration> {
+        let (until, ids) = self.session_sweep.as_ref()?;
+        let front = self.reviews.front()?;
+        if !ids.contains(&front.id) { return None; }
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
     fn trust_session(&mut self) {
         if let Some(r) = self.reviews.pop_front() {
-            if !self.read_only
-                && !super::context::is_strictly_read_only_plugin(&self.plugin_name)
-                && matches!(r.kind, ReviewKind::SessionEligible)
-                && r.until > Instant::now()
-            {
+            let now = Instant::now();
+            if self.offers_session(&r) && r.until > now {
+                if self.armada_tab_review(&r) {
+                    // The runtime checks each pending call independently, then
+                    // expires only the matching sheets. Keep queued reviews
+                    // intact. If the runtime does not retire one promptly, show
+                    // that undecided sheet again instead of assuming success.
+                    let ids: Vec<_> = self.reviews.iter()
+                        .filter(|r| self.armada_tab_review(r))
+                        .map(|r| r.id)
+                        .collect();
+                    self.session_sweep = (!ids.is_empty()).then(|| (now + Duration::from_millis(300), ids));
+                }
                 self.send(Action::TrustSession(r.id));
             } else {
                 self.send(Action::Decide(r.id, false));
@@ -640,7 +671,9 @@ impl Host {
         }
         // A second press from the same input batch must not be able to click
         // an approval left selected on the previous sheet.
-        if self.focused_review != self.reviews.front().map(|r| r.id) {
+        if self.session_sweep_wait(Instant::now()).is_some()
+            || self.focused_review != self.reviews.front().map(|r| r.id)
+        {
             return true;
         }
         if !self.reviews.is_empty() {
@@ -778,6 +811,10 @@ impl Host {
         if self.check_startup_timeout(Instant::now()) {
             return None;
         }
+        if self.session_sweep.as_ref().is_some_and(|(until, ids)|
+            *until <= Instant::now() || !self.reviews.iter().any(|r| ids.contains(&r.id))) {
+            self.session_sweep = None;
+        }
         let current = self.reviews.front().map(|r| r.id);
         // A failure belongs to the request that produced it. Once a different
         // request is at the front, clear the old note instead of attaching it
@@ -864,14 +901,14 @@ impl Host {
     }
 
     fn review_body(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
-        let (id, until, persistent, kind, text) = {
+        let (id, until, persistent, kind, text, offers_session) = {
             let review = self.reviews.front()?;
             let text = if matches!(review.kind, ReviewKind::Request | ReviewKind::SessionEligible | ReviewKind::ReportPreview { .. }) {
                 format!("{}\n{}", review.method, review.display_args())
             } else {
                 String::new()
             };
-            (review.id, review.until, review.persistent, review.kind, text)
+            (review.id, review.until, review.persistent, review.kind, text, self.offers_session(review))
         };
         // Never let bidi/zero-width metadata spoof the trusted consent sheet,
         // even if a caller bypassed the inventory/identity label checks.
@@ -968,11 +1005,7 @@ impl Host {
                 !persistent,
             )
             && can_activate;
-        let trust_session = if matches!(kind, ReviewKind::SessionEligible)
-            && !self.read_only
-            && !super::context::is_strictly_read_only_plugin(name)
-            && ready
-        {
+        let trust_session = if offers_session && !super::context::is_strictly_read_only_plugin(name) && ready {
             rows.note(t!("Only reviewed plugin actions are trusted until this view closes."));
             rows.button(
                 qa_id("decky-trust-session").with(id),
@@ -1087,6 +1120,10 @@ impl Host {
             return Some(nav);
         }
         if !self.reviews.is_empty() && !self.editing() {
+            if let Some(wait) = self.session_sweep_wait(Instant::now()) {
+                rows.ui.ctx().request_repaint_after(wait);
+                return None;
+            }
             return self.review(rows, plugin);
         }
         let view_read_only = self.view_read_only.load(Ordering::Relaxed);
@@ -1171,6 +1208,7 @@ mod tests {
             image: None,
             reviews: VecDeque::new(),
             focused_review: None,
+            session_sweep: None,
             failure: None,
             size: [400, 320],
             socket_warning: false,
@@ -2001,6 +2039,7 @@ mod tests {
     fn trust_session_sends_action_for_normal_plugin_and_denies_for_read_only_or_npu() {
         let (mut h, events, mut input) = harness();
         h.plugin_name = "Armada Control".into();
+        h.plugin_version = Some("0.1.0".into());
         let ctx = egui::Context::default();
         assert!(
             events
@@ -2037,6 +2076,97 @@ mod tests {
         let _ = npu.update(&ctx);
         npu.trust_session();
         assert!(matches!(npu_input.try_recv(), Ok(Action::Decide(11, false))));
+    }
+
+    #[test]
+    fn armada_native_session_click_covers_only_reviewed_tabs_in_this_view() {
+        use super::super::{grants, inventory::Status};
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = 76561198000018008;
+        let code = "a".repeat(64);
+        let context = egui::Context::default();
+        for (name, version, reads) in [
+            ("Armada Control", "0.1.0", &[
+                "get_installed_games", "get_compat_applied", "get_device_config",
+                "get_controller_config", "get_profiles_config", "get_experimental_config",
+                "get_about_config", "get_fans_state", "get_sleep_logs_status",
+            ][..]),
+            ("Armada Store", "0.2.0", &["get_catalog", "get_status"][..]),
+        ] {
+            let (mut host, notices, mut actions) = harness();
+            host.plugin_name = name.into();
+            host.plugin_version = Some(version.into());
+            let plugin = Plugin { name: name.into(), version: Some(version.into()), api_version: Some(1),
+                root: true, status: Status::Loaded, loaded_version: Some(version.into()) };
+            let scope = grants::test_view_scope(tmp.path(), owner, &plugin, &code);
+            let mut trust = grants::SessionGrants::new();
+            // These are the actual scope and live-binding predicates that the
+            // runtime checks for each owned Loader request, including queued ones.
+            let replays = |trust: &grants::SessionGrants, m: &str, args: &[Value]| {
+                scope.session_eligible(m, args) && trust.is_plugin_session_trusted(&scope, &plugin, &code, 1)
+            };
+            let ask = |id, method: &str, args: &str, kind| Review {
+                id, method: method.into(), args: args.into(), until: Instant::now() + Duration::from_secs(30),
+                persistent: false, kind,
+            };
+            assert!(reads.iter().all(|m| !replays(&trust, m, &[])));
+            // Allow once does not create a view grant.
+            notices.try_send(Notice::Ask(ask(1, reads[0], "[]", ReviewKind::SessionEligible))).ok().unwrap();
+            let _ = host.update(&context);
+            host.decide(true);
+            assert!(matches!(actions.try_recv(), Ok(Action::Decide(1, true))));
+            assert!(!replays(&trust, reads[1], &[]));
+
+            // A second tab and a sensitive request are already waiting when the
+            // owner makes one explicit native selection on the first read.
+            for (id, method, kind) in [(2, reads[0], ReviewKind::SessionEligible),
+                (3, reads[1], ReviewKind::SessionEligible), (4, "stop_ssh", ReviewKind::Request)] {
+                notices.try_send(Notice::Ask(ask(id, method, "[]", kind))).ok().unwrap();
+            }
+            let _ = host.update(&context);
+            host.trust_session();
+            assert!(matches!(actions.try_recv(), Ok(Action::TrustSession(2))));
+            assert!(trust.approve_plugin_session(&scope, &plugin, &code, 1));
+            let (deadline, pending) = host.session_sweep.as_ref().unwrap();
+            assert_eq!(pending.as_slice(), &[3]); // no sensitive ID in the presentation batch
+            assert!(host.session_sweep_wait(*deadline - Duration::from_millis(1)).is_some());
+            assert!(host.session_sweep_wait(*deadline).is_none()); // unacknowledged request returns
+            assert_eq!(host.reviews.front().map(|r| r.id), Some(3)); // UI never removes it
+            // Visit each page twice. An authorized read generates no new native
+            // choice; neither its method prefix nor an object argument is enough.
+            for _ in 0..2 {
+                for &m in reads {
+                    assert!(replays(&trust, m, &[]), "{name}: {m}");
+                    for arg in [Value::Null, json!({}), json!(false)] {
+                        assert!(!replays(&trust, m, &[arg]), "{name}: {m} with an argument");
+                    }
+                }
+            }
+            let other_plugin_read = if name == "Armada Control" { "get_catalog" } else { "get_fans_state" };
+            for m in [other_plugin_read, "get_initial_config", "get_future_config", "set_companion_locked",
+                "set_tdp", "stop_ssh", "clear_cache", "suspend", "switchToDesktop", "upgrade_core",
+                "submit_report", "check_updates", "set_npu_profile", "set_npu_power_mode", "set_vela_service_enabled"] {
+                assert!(!replays(&trust, m, &[]), "{name}: {m}");
+                // Even a mislabelled UI notice must not offer a session button.
+                assert!(!host.offers_session(&ask(9, m, "[]", ReviewKind::SessionEligible)));
+            }
+            assert!(!replays(&trust, "set_companion_locked", &[json!(true)]));
+            assert!(!host.offers_session(&ask(9, reads[0], "[{}]", ReviewKind::SessionEligible)));
+            assert!(!host.offers_session(&ask(9, reads[0], "[]", ReviewKind::Request)));
+            notices.try_send(Notice::Expired(3)).ok().unwrap();
+            let _ = host.update(&context);
+            assert_eq!(host.reviews.front().map(|r| r.id), Some(4));
+            assert!(host.session_sweep.is_none());
+            host.trust_session(); // sensitive front cannot obtain a session action
+            assert!(matches!(actions.try_recv(), Ok(Action::Decide(4, false))));
+            assert!(actions.try_recv().is_err());
+            host.teardown();
+            trust.clear(); // the runtime tears down with the native view
+            assert!(reads.iter().all(|m| !replays(&trust, m, &[])));
+            let reopened = grants::SessionGrants::new();
+            assert!(reads.iter().all(|m| !replays(&reopened, m, &[])));
+        }
+        assert!(!tmp.path().join("decky-grants").exists());
     }
 
     #[test]

@@ -275,7 +275,7 @@ pub(super) mod tech {
     use super::{MAX_COLLECTION_SYNC_APPS, Value, json};
     use super::super::collection_preview::{
         CandidateInput, ExistingCollection, ImportTarget, ManualPreview, Preview,
-        PreviewState, normalize_collection_name,
+        PreviewState, ChangeKind, ReviewChange, NATIVE_VIEW, normalize_collection_name,
     };
     use super::super::context::title;
     use std::collections::{BTreeMap, BTreeSet};
@@ -290,12 +290,23 @@ pub(super) mod tech {
     const TOKEN: &str = "auroraNativeReview";
     const MAX_ROWS: usize = 64;
 
+    type Proof = Mutex<BTreeMap<u64, ExistingCollection>>;
+    #[derive(Clone)]
+    enum Pending { Import(CandidateInput), Review(ReviewChange) }
+
+    pub(in super::super) fn review_source(owner: u64, plugin: &str, token: u64) -> Option<Arc<Source>> {
+        if owner == 0 || !is_plugin(plugin) { return None; }
+        let weak = SOURCES.get()?.lock().ok()?.get(&token).cloned()?;
+        weak.upgrade().filter(|s| s.owner == owner)
+    }
+
     pub(in super::super) struct Source {
         token: u64,
         pub(in super::super) owner: u64,
         pub(in super::super) version: String,
         scope: String,
-        proposals: Mutex<BTreeMap<String, CandidateInput>>,
+        proposals: Mutex<BTreeMap<String, Pending>>,
+        proof: Mutex<Weak<Proof>>,
     }
     impl Drop for Source {
         fn drop(&mut self) {
@@ -315,7 +326,7 @@ pub(super) mod tech {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let token = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
             let source = Arc::new(Self {
-                token, owner, version: version.to_owned(), scope, proposals: Mutex::default(),
+                token, owner, version: version.to_owned(), scope, proposals: Mutex::default(), proof: Mutex::default(),
             });
             SOURCES.get_or_init(Mutex::default).lock().ok()?.insert(token, Arc::downgrade(&source));
             info.as_object_mut()?.insert(TOKEN.into(), json!(token.to_string()));
@@ -325,8 +336,67 @@ pub(super) mod tech {
             self.proposals.lock().map(|rows| rows.len()).unwrap_or_default()
         }
         pub(in super::super) fn proposals(&self) -> Vec<CandidateInput> {
-            self.proposals.lock().map(|p| p.values().cloned().collect()).unwrap_or_default()
+            // Native-only carrier, never serialized or rendered; the old caller
+            // can keep extending its Vec<CandidateInput> without turning a delete
+            // into a creatable shelf. Actual operations stay typed in this Source.
+            vec![CandidateInput { name: NATIVE_VIEW.into(), category: Some(self.token.to_string()), appids: vec![] }]
         }
+        fn grant(&self, key: &str) -> Result<Option<(u64, ExistingCollection)>, ()> {
+            let Some(proof) = self.proof.lock().map_err(|_| ())?.upgrade() else { return Ok(None); };
+            let issued = proof.lock().map_err(|_| ())?;
+            let mut found = issued.iter().filter(|(_, row)| normalize_collection_name(&row.name) == key);
+            let first = found.next().map(|(&id, row)| (id, row.clone()));
+            if found.next().is_some() { return Err(()); }
+            Ok(first)
+        }
+        pub(in super::super) fn review_snapshot(&self) -> Option<(Vec<CandidateInput>, Vec<ReviewChange>)> {
+            let mut imports = Vec::new();
+            let mut changes = Vec::new();
+            for (key, operation) in self.proposals.lock().ok()?.iter() {
+                match operation {
+                    Pending::Import(input) => imports.push(input.clone()),
+                    Pending::Review(edit) => {
+                        if edit.kind == ChangeKind::Delete &&
+                            self.grant(key).ok().flatten().as_ref() != Some(&(edit.id, edit.before.clone())) { continue; }
+                        changes.push(edit.clone());
+                    }
+                }
+            }
+            Some((imports, changes))
+        }
+    }
+
+    fn members(values: &Value, allow_empty: bool) -> Option<BTreeSet<u32>> {
+        let ids = values.as_array()?;
+        if (!allow_empty && ids.is_empty()) || ids.len() > MAX_COLLECTION_SYNC_APPS { return None; }
+        ids.iter().map(|v| u32::try_from(v.as_u64()?).ok().filter(|id| *id != 0)).collect()
+    }
+
+    /// Projection is native and read-only; never accept a target, its original
+    /// members or its owner from RPC fields. Duplicate names fail closed.
+    fn projected(snapshot: &Value, key: &str) -> Result<Option<(u64, ExistingCollection)>, ()> {
+        let rows = snapshot["collections"].as_array().ok_or(())?;
+        if rows.len() > 256 { return Err(()); }
+        let mut found = None;
+        for row in rows {
+            let Some(name) = row["name"].as_str().and_then(title) else { continue; };
+            if name.chars().count() > 128 || normalize_collection_name(name) != key { continue; }
+            if found.is_some() { return Err(()); }
+            found = Some((row["id"].as_str().ok_or(())?.parse::<u64>().map_err(|_| ())?,
+                ExistingCollection { name: name.into(), appids: members(&row["appids"], true).ok_or(())? }));
+        }
+        Ok(found)
+    }
+
+    fn visible_edit(snapshot: &Value, before: &BTreeSet<u32>, requested: &BTreeSet<u32>) -> bool {
+        let Some(apps) = snapshot["apps"].as_array().filter(|rows| rows.len() <= 32_768) else { return false; };
+        let mut needed: BTreeSet<_> = before.union(requested).copied().collect();
+        for row in apps {
+            if row.get("private").is_some_and(|v| v != false) || row.get("hidden").is_some_and(|v| v != false)
+                || row["display_name"].as_str().and_then(title).is_none() { continue; }
+            if let Some(id) = row["appid"].as_u64().and_then(|n| u32::try_from(n).ok()) { needed.remove(&id); }
+        }
+        needed.is_empty()
     }
 
     /// A read of native intent state, not the implementation of a durable
@@ -335,33 +405,48 @@ pub(super) mod tech {
         if !matches!(method, "collection_sync_local" | "collection_remove_apps" | "collection_delete_local") {
             return None;
         }
-        let token = snapshot[TOKEN].as_str()?.parse::<u64>().ok()?;
-        let deny = || json!({"ok":false,"saved":false,"requiresNativeReview":true});
-        // Hold no registry lock while accessing this source or dropping its Arc.
-        let weak = SOURCES.get().and_then(|r| r.lock().ok()?.get(&token).cloned());
-        let Some(source) = weak.and_then(|s| s.upgrade()) else { return Some(deny()) };
-        if method != "collection_sync_local" || snapshot["syntheticOnly"] == true
-            || snapshot["accountScope"].as_str() != Some(source.scope.as_str())
-            || !snapshot["collections"].is_array()
-        { return Some(deny()); }
-        let Some(name) = args["name"].as_str().and_then(title).filter(|v| v.chars().count() <= 128) else {
-            return Some(deny());
-        };
-        let Some(ids) = args["appids"].as_array().filter(|v| !v.is_empty() && v.len() <= MAX_COLLECTION_SYNC_APPS) else {
-            return Some(deny());
-        };
-        let Some(appids) = ids.iter().map(|v| {
-            v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|id| *id != 0)
-        }).collect::<Option<Vec<_>>>() else { return Some(deny()) };
-        let key = normalize_collection_name(name);
-        if let Ok(mut map) = source.proposals.lock()
-            && (map.len() < MAX_ROWS || map.contains_key(&key))
-        {
-            map.insert(key, CandidateInput {
-                name: name.to_owned(), category: Some("Plugin".into()), appids,
-            });
-        }
-        Some(deny())
+        // No Tech disclosure: leave unrelated plugins on their existing route.
+        let tagged = snapshot.get(TOKEN)?;
+        let denied = json!({"ok":false,"saved":false,"requiresNativeReview":true});
+        let _staged = (|| -> Option<()> {
+            let token = tagged.as_str()?.parse::<u64>().ok()?;
+            let weak = SOURCES.get()?.lock().ok()?.get(&token).cloned()?;
+            let source = weak.upgrade()?;
+            if snapshot["syntheticOnly"] == true || snapshot["accountScope"].as_str() != Some(source.scope.as_str())
+                || !args.is_object() || ["owner","ownerId","accountId","steamId","steamid","accountScope","id"]
+                    .iter().any(|k| args.get(*k).is_some()) { return None; }
+            let name = args["name"].as_str().and_then(title).filter(|s| s.chars().count() <= 128)?;
+            if name.split(|c: char| !c.is_ascii_digit()).any(|part| part == source.owner.to_string()) { return None; }
+            let key = normalize_collection_name(name);
+            let issued = source.grant(&key).ok()?;
+            let disclosed = projected(snapshot, &key).ok()?;
+            if issued.is_some() && disclosed.is_some() && issued != disclosed { return None; }
+            let issued_delete = issued.is_some();
+            let existing = issued.or(disclosed);
+            let proposed = match (method, existing) {
+                ("collection_delete_local", Some((id, before))) if issued_delete && args.get("appids").is_none() => {
+                    if !visible_edit(snapshot, &before.appids, &BTreeSet::new()) { return None; }
+                    Pending::Review(ReviewChange { owner: source.owner, id, before, kind: ChangeKind::Delete, after: BTreeSet::new() })
+                }
+                ("collection_sync_local" | "collection_remove_apps", Some((id, before))) => {
+                    let ids = members(&args["appids"], method == "collection_sync_local" && before.appids.is_empty())?;
+                    if !visible_edit(snapshot, &before.appids, &ids) { return None; }
+                    let (kind, after) = if method == "collection_remove_apps" {
+                        (ChangeKind::Remove, before.appids.difference(&ids).copied().collect())
+                    } else { (ChangeKind::Replace, ids) };
+                    Pending::Review(ReviewChange { owner: source.owner, id, before, kind, after })
+                }
+                ("collection_sync_local", None) => Pending::Import(CandidateInput {
+                    name: name.to_owned(), category: Some("Plugin".into()), appids: members(&args["appids"], false)?.into_iter().collect(),
+                }),
+                _ => return None,
+            };
+            let mut map = source.proposals.lock().ok()?;
+            if map.len() >= MAX_ROWS && !map.contains_key(&key) { return None; }
+            map.insert(key, proposed);
+            Some(())
+        })();
+        Some(denied)
     }
 
     pub(in super::super) enum Change<'a> {
@@ -412,9 +497,13 @@ pub(super) mod tech {
     #[derive(Default)]
     pub(in super::super) struct Receipts {
         owner: Option<u64>,
+        view: Option<u64>,
+        // Source only holds a Weak reference. Dropping the receipt book revokes
+        // every staged delete, even if the renderer still holds its old token.
+        proof: Arc<Proof>,
         pub(in super::super) issued: BTreeMap<u64, ExistingCollection>,
         // Keep exact replay a no-op even after an explicit rename/member edit.
-        origins: BTreeMap<String, u64>,
+        origins: BTreeMap<String, (u64, BTreeSet<u32>)>,
     }
     impl Receipts {
         fn check(&self, owner: u64) -> Result<(), ()> {
@@ -426,28 +515,52 @@ pub(super) mod tech {
             self.check(owner)?;
             if preview.owner() != owner || !is_plugin(preview.plugin()) || preview.is_cancelled() { return Err(()); }
             if preview.state() == PreviewState::Committed { return Ok(0); }
+            // An unchanged-only batch is a successful native no-op, not an
+            // implicit selection. Revalidate membership and uniqueness; never
+            // grant a receipt for an existing collection.
+            if preview.selected_count() == 0 && !preview.candidates().is_empty()
+                && preview.candidates().iter().all(|c| c.duplicate == super::super::collection_preview::DuplicateStatus::Unchanged)
+            {
+                let rows = store.rows();
+                for candidate in preview.candidates() {
+                    let mut matching = rows.iter().filter(|(_,row)| normalize_collection_name(&row.name) == candidate.normalized_name);
+                    if !candidate.appids.is_subset(visible) || matching.next().is_none_or(|(_,row)| row.appids != candidate.appids)
+                        || matching.next().is_some() { return Err(()); }
+                }
+                return Ok(0);
+            }
+            if self.view != preview.native_view && (self.view.is_some() || !self.issued.is_empty()) { return Err(()); }
+            if let Some(token) = preview.native_view {
+                let source = review_source(owner, preview.plugin(), token).ok_or(())?;
+                let mut proof = source.proof.lock().map_err(|_| ())?;
+                if proof.upgrade().is_some_and(|p| !Arc::ptr_eq(&p, &self.proof)) { return Err(()); }
+                *proof = Arc::downgrade(&self.proof);
+                self.view = Some(token);
+            }
             let mut staged = preview.clone();
             let plan = staged.commit_plan(owner, &[]).map_err(|_| ())?;
             if plan.owner != owner || plan.touches_steam_files || plan.target != ImportTarget::AuroraLocalOnly {
                 return Err(());
             }
             let rows: BTreeMap<_, _> = store.rows().into_iter().collect();
-            let existing: BTreeMap<_, _> = rows.values()
-                .map(|row| (normalize_collection_name(&row.name), row)).collect();
+            let mut existing = BTreeMap::new();
+            for row in rows.values() {
+                existing.entry(normalize_collection_name(&row.name)).and_modify(|v| *v = None).or_insert(Some(row));
+            }
             let mut pending = Vec::new();
             let mut ids = BTreeSet::new();
             for item in plan.collections {
                 if !ids.insert(item.id.clone()) || item.appids.is_empty() || !item.appids.is_subset(visible) {
                     return Err(());
                 }
-                if let Some(id) = self.origins.get(&item.id) {
-                    if rows.get(id).is_none() || rows.get(id) != self.issued.get(id) { return Err(()); }
+                if let Some((id, original)) = self.origins.get(&item.id) {
+                    if &item.appids != original || rows.get(id).is_none() || rows.get(id) != self.issued.get(id) { return Err(()); }
                     continue;
                 }
                 let key = normalize_collection_name(&item.name);
                 if let Some(old) = existing.get(&key) {
                     // Exact replay is a no-op; never adopt the existing stable ID.
-                    if old.appids != item.appids { return Err(()); }
+                    if old.as_ref().is_none_or(|row| row.appids != item.appids) { return Err(()); }
                     continue;
                 }
                 pending.push((item.id, ExistingCollection { name: item.name, appids: item.appids }));
@@ -456,8 +569,13 @@ pub(super) mod tech {
             for (origin, row) in pending {
                 let id = store.create(&row)?;
                 self.owner = Some(owner);
+                // Keep the stage-time mirror bounded. Unmirrored entries may
+                // still be managed manually by the native receipt editor.
+                if let Ok(mut proof) = self.proof.lock() && proof.len() < MAX_ROWS {
+                    proof.insert(id, row.clone());
+                }
+                self.origins.insert(origin, (id, row.appids.clone()));
                 self.issued.insert(id, row);
-                self.origins.insert(origin, id);
                 created += 1;
             }
             *preview = staged;
@@ -489,11 +607,14 @@ pub(super) mod tech {
                 Change::Delete => {}
             }
             if !delete && next == *receipt { return Ok(()); }
+            let mut proof = self.proof.lock().map_err(|_| ())?;
             store.change(key, edit)?;
             if delete {
+                proof.remove(&key);
                 self.issued.remove(&key);
-                self.origins.retain(|_, id| *id != key);
+                self.origins.retain(|_, (id, _)| *id != key);
             } else {
+                if let Some(row) = proof.get_mut(&key) { *row = next.clone(); }
                 self.issued.insert(key, next);
             }
             Ok(())
@@ -545,17 +666,109 @@ pub(super) mod tech {
             let source=Source::disclosed(718,718,"Tech Collections","1",&mut data).unwrap();
             data["accountScope"]=json!("unrelated-scope");
             assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["ok"],false);
-            assert!(source.proposals().is_empty());
+            assert_eq!(source.count(),0);
             data["accountScope"]=json!(source.scope);
             assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["saved"],false);
-            assert_eq!(source.proposals(),[input("DX12","Plugin",&[10,20])]);
+            assert_eq!(source.review_snapshot().unwrap().0,[input("DX12","Plugin",&[10,20])]);
             let mut other=json!({"apps":[],"collections":[]});
             let other_source=Source::disclosed(719,719,"Tech Collections","1",&mut other).unwrap();
             other["accountScope"]=json!(source.scope);
             stage(&other,"collection_sync_local",&args);
-            assert!(other_source.proposals().is_empty());
+            assert_eq!(other_source.count(),0);
             drop(source);
             assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["ok"],false);
+        }
+
+        fn disclosed_test(owner: u64) -> (Arc<Source>, Value) {
+            let mut data = json!({"apps":[{"appid":10,"display_name":"Ten"},{"appid":20,"display_name":"Twenty"},
+                {"appid":30,"display_name":"Thirty"},{"appid":40,"display_name":"Forty"}], "collections":[]});
+            let source = Source::disclosed(owner,owner,"Tech Collections","test",&mut data).unwrap();
+            data["accountScope"] = json!(source.scope);
+            (source,data)
+        }
+        fn review_test(source: &Source, store: &Fixture) -> ManualPreview {
+            let rows = store.rows().into_iter().map(|(_,r)|r).collect::<Vec<_>>();
+            ManualPreview::new(source.owner,Some(source.owner),"Tech Collections",&BTreeSet::from([10,20,30,40]),
+                &rows,&source.proposals()).unwrap()
+        }
+
+        #[test]
+        fn p08_stage_then_review_create_replay_modify_remove_delete_never_auto_applies() {
+            use super::super::super::collection_preview::DuplicateStatus::*;
+            let (source, data) = disclosed_test(718);
+            let name = "agy-test-Lab";
+            let visible = BTreeSet::from([10,20,30,40]);
+            let mut store = Fixture::default();
+            let mut receipts = Receipts::default();
+            let deny = json!({"ok":false,"saved":false,"requiresNativeReview":true});
+            assert_eq!(stage(&data,"collection_sync_local",&json!({"name":name,"appids":[20,10,10]})),Some(deny.clone()));
+            let mut first = review_test(&source,&store);
+            assert_eq!(first.candidates()[0].duplicate,Unique);
+            assert_eq!(store.writes,0);
+            let id = first.candidates()[0].id.clone();
+            assert!(first.toggle(&id));
+            // Only this simulated native confirmation creates a row in the in-memory fixture.
+            assert_eq!(receipts.import(718,&visible,&mut first,&mut store),Ok(1));
+            assert_eq!(receipts.import(718,&visible,&mut first,&mut store),Ok(0));
+            let original = store.rows.clone();
+            // Even the same account's other native view cannot borrow a receipt.
+            let (sibling, mut sibling_data) = disclosed_test(718);
+            sibling_data["collections"] = json!([{"id":"1","name":name,"appids":[10,20]}]);
+            assert_eq!(stage(&sibling_data,"collection_delete_local",&json!({"name":name})),Some(deny.clone()));
+            assert_eq!(sibling.count(),0);
+            for (method, args, status, expected, difference) in [
+                ("collection_sync_local",json!({"name":"  AGY-TEST-lab ","appids":[10,20,10]}),Unchanged,vec![10,20],""),
+                ("collection_sync_local",json!({"name":name,"appids":[20,30]}),ModifyMembers,vec![20,30],"[30]"),
+                ("collection_remove_apps",json!({"name":name,"appids":[20,40]}),RemoveMembers,vec![10],"[20]"),
+                ("collection_delete_local",json!({"name":name}),DeleteIssued,vec![],"[10, 20]"),
+            ] {
+                assert_eq!(stage(&data,method,&args),Some(deny.clone()));
+                let mut review = review_test(&source,&store);
+                let row = &review.candidates()[0];
+                assert_eq!(row.duplicate,status);
+                assert_eq!(row.appids,expected.into_iter().collect());
+                assert!(row.name.contains(difference));
+                let id = row.id.clone();
+                assert!(!review.toggle(&id));
+                let result = receipts.import(718,&visible,&mut review,&mut store);
+                if status == Unchanged { assert_eq!(result,Ok(0)); } else { assert!(result.is_err()); }
+                assert_eq!(store.rows,original);
+                assert_eq!(store.writes,1);
+            }
+            // A stale actual shelf snapshot is not described as a valid delete.
+            let mut stale = Fixture::default();
+            stale.rows = original.clone();
+            stale.rows.values_mut().next().unwrap().appids.insert(40);
+            assert!(review_test(&source,&stale).candidates().is_empty());
+            drop(receipts);
+            assert!(review_test(&source,&store).candidates().is_empty());
+        }
+
+        #[test]
+        fn p08_stage_refuses_unissued_delete_foreign_view_spoofed_owner_and_private_members() {
+            use super::super::super::collection_preview::DuplicateStatus;
+            let (source, mut data) = disclosed_test(718);
+            let (other, other_data) = disclosed_test(719);
+            let name = "agy-test-not-a-receipt";
+            data["collections"] = json!([{"id":"90","name":name,"appids":[10,20]}]);
+            let args = json!({"name":name});
+            let denied = json!({"ok":false,"saved":false,"requiresNativeReview":true});
+            assert_eq!(stage(&data,"collection_delete_local",&args),Some(denied.clone()));
+            assert_eq!(source.count(),0);
+            let mut wrong_scope = data.clone();
+            wrong_scope["accountScope"] = other_data["accountScope"].clone();
+            assert_eq!(stage(&wrong_scope,"collection_remove_apps",&json!({"name":name,"appids":[10]})),Some(denied.clone()));
+            assert_eq!(stage(&data,"collection_remove_apps",&json!({"name":name,"appids":[10],"owner":719})),Some(denied.clone()));
+            assert_eq!(stage(&data,"collection_remove_apps",&json!({"name":name,"appids":[999]})),Some(denied.clone()));
+            assert_eq!(source.count(),0);
+            assert!(ManualPreview::new(719,Some(719),"Tech Collections",&BTreeSet::new(),&[],&source.proposals()).is_none());
+            assert_eq!(other.count(),0);
+            let mut store = Fixture::default();
+            store.rows.insert(90,ExistingCollection{name:name.into(),appids:BTreeSet::from([10,20])});
+            assert_eq!(stage(&data,"collection_remove_apps",&json!({"name":name,"appids":[10]})),Some(denied));
+            let review = review_test(&source,&store);
+            assert_eq!(review.candidates()[0].duplicate,DuplicateStatus::RemoveMembers);
+            assert_eq!(store.writes,0);
         }
 
         #[test]

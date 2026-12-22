@@ -43,27 +43,22 @@ impl ActiveSkin {
         matches!(self, Self::AuroraDefault)
     }
 
-    /// Short description in Simplified Chinese (zh-CN).
+    /// Compatibility accessors keep the same const API as the language selector.
     pub const fn description_zh_cn(self) -> &'static str {
-        match self {
-            Self::AuroraDefault => "使用 Aurora 原生大屏幕视觉主题与布局间距。",
-            Self::SteamGameMode => "即时切换为 Steam 游戏模式视觉风格，无需重启客户端。",
-        }
+        self.description_for_lang(i18n::Lang::SimplifiedChinese)
     }
 
-    /// Short description in English (en).
+    /// English source copy.
     pub const fn description_en(self) -> &'static str {
-        match self {
-            Self::AuroraDefault => "Use Aurora's native Big Picture theme and spacing.",
-            Self::SteamGameMode => "Switch live to Steam Game Mode visuals without restarting.",
-        }
+        self.description_for_lang(i18n::Lang::English)
     }
 
-    /// Short description for a given [`i18n::Lang`].
+    /// Resolve a skin description without changing the process-wide UI language.
     pub const fn description_for_lang(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.description_zh_cn(),
-            _ => self.description_en(),
+        use crate::bigpicture::system::accessibility::const_label;
+        match self {
+            Self::AuroraDefault => const_label!(lang, t!("Use Aurora's native Big Picture theme and spacing.")),
+            Self::SteamGameMode => const_label!(lang, t!("Switch live to Steam Game Mode visuals without restarting.")),
         }
     }
 }
@@ -513,6 +508,31 @@ impl SteamSkinSwitcher {
 mod tests {
     use super::*;
     use super::super::steam_skin::{DESKTOP_NAVY_SENTINEL, SpPalette};
+
+    #[test]
+    fn descriptions_are_catalogued_in_each_selectable_language() {
+        use i18n::Lang::*;
+        for (lang, native, steam) in [
+            (
+                Spanish,
+                "Usa el tema y el espaciado propios del modo Big Picture de Aurora.",
+                "Cambia al estilo visual del modo de juego de Steam sin reiniciar el cliente.",
+            ),
+            (
+                French,
+                "Utilise le thème et l’espacement natifs du mode Big Picture d’Aurora.",
+                "Passe au style visuel du mode Jeu de Steam sans redémarrer le client.",
+            ),
+            (
+                Russian,
+                "Использует оформление и интервалы режима Big Picture по умолчанию в Aurora.",
+                "Переключает на оформление игрового режима Steam без перезапуска клиента.",
+            ),
+        ] {
+            assert_eq!(ActiveSkin::AuroraDefault.description_for_lang(lang), native);
+            assert_eq!(ActiveSkin::SteamGameMode.description_for_lang(lang), steam);
+        }
+    }
 
     fn assert_shadow_eq(actual: Shadow, expected: Shadow) {
         assert_eq!(actual.offset, expected.offset);

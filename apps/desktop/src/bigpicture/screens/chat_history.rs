@@ -107,21 +107,21 @@ pub(super) fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     (year as i64, m as u8, d as u8)
 }
 
-fn month_abbr_en(month: u8) -> &'static str {
+fn chat_month_abbr(month: u8, lang: i18n::Lang) -> &'static str {
+    use crate::bigpicture::system::accessibility::label_for;
     match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "Jan",
+        2 => label_for!(lang, t!("Feb")),
+        3 => label_for!(lang, t!("Mar")),
+        4 => label_for!(lang, t!("Apr")),
+        5 => label_for!(lang, t!("May")),
+        6 => label_for!(lang, t!("Jun")),
+        7 => label_for!(lang, t!("Jul")),
+        8 => label_for!(lang, t!("Aug")),
+        9 => label_for!(lang, t!("Sep")),
+        10 => label_for!(lang, t!("Oct")),
+        11 => label_for!(lang, t!("Nov")),
+        12 => label_for!(lang, t!("Dec")),
+        _ => label_for!(lang, t!("Jan")),
     }
 }
 
@@ -140,9 +140,7 @@ pub(super) fn format_message_timestamp(unix_secs: u64, tz_offset_secs: i64) -> S
     format!("{hour:02}:{minute:02}")
 }
 
-/// Format a transcript day-separator label (`Today` / `Yesterday` / `Dec 17` /
-/// `Dec 17, 2025`, or localized Simplified Chinese equivalents).
-/// Returns `None` when `msg_unix_secs == 0`.
+/// Compatibility wrapper: the bool explicitly selects English or Simplified Chinese.
 #[allow(dead_code)]
 pub(super) fn format_day_separator(
     msg_unix_secs: u64,
@@ -150,35 +148,37 @@ pub(super) fn format_day_separator(
     tz_offset_secs: i64,
     zh_cn: bool,
 ) -> Option<String> {
+    let lang = if zh_cn { i18n::Lang::SimplifiedChinese } else { i18n::Lang::English };
+    format_day_separator_for_lang(msg_unix_secs, now_unix_secs, tz_offset_secs, lang)
+}
+
+/// Format a transcript day separator in the requested UI language. An unknown
+/// message day has no separator; an unknown current day calls for the full date.
+pub(super) fn format_day_separator_for_lang(
+    msg_unix_secs: u64,
+    now_unix_secs: u64,
+    tz_offset_secs: i64,
+    lang: i18n::Lang,
+) -> Option<String> {
+    use crate::bigpicture::system::accessibility::label_for;
     let msg_day = unix_day_number(msg_unix_secs, tz_offset_secs)?;
-    if let Some(now_day) = unix_day_number(now_unix_secs, tz_offset_secs) {
-        if msg_day == now_day {
-            return Some(if zh_cn { "今天" } else { "Today" }.to_owned());
-        }
-        if msg_day.checked_add(1) == Some(now_day) {
-            return Some(if zh_cn { "昨天" } else { "Yesterday" }.to_owned());
-        }
-        let (msg_y, msg_m, msg_d) = civil_from_days(msg_day);
-        let (now_y, _, _) = civil_from_days(now_day);
-        if msg_y == now_y {
-            return Some(if zh_cn {
-                format!("{msg_m}月{msg_d}日")
-            } else {
-                format!("{} {msg_d}", month_abbr_en(msg_m))
-            });
-        }
-        return Some(if zh_cn {
-            format!("{msg_y}年{msg_m}月{msg_d}日")
-        } else {
-            format!("{} {msg_d}, {msg_y}", month_abbr_en(msg_m))
-        });
+    let now_day = unix_day_number(now_unix_secs, tz_offset_secs);
+    if now_day == Some(msg_day) {
+        return Some(label_for!(lang, t!("Today")).to_owned());
     }
-    let (msg_y, msg_m, msg_d) = civil_from_days(msg_day);
-    Some(if zh_cn {
-        format!("{msg_y}年{msg_m}月{msg_d}日")
+    if now_day.is_some_and(|day| msg_day.checked_add(1) == Some(day)) {
+        return Some(label_for!(lang, t!("Yesterday")).to_owned());
+    }
+    let (year, month, day) = civil_from_days(msg_day);
+    let template = if now_day.is_some_and(|n| civil_from_days(n).0 == year) {
+        label_for!(lang, t!("{month} {day}|chat_date"))
     } else {
-        format!("{} {msg_d}, {msg_y}", month_abbr_en(msg_m))
-    })
+        label_for!(lang, t!("{month} {day}, {year}|chat_date"))
+    };
+    Some(template
+        .replace("{month}", chat_month_abbr(month, lang))
+        .replace("{day}", &day.to_string())
+        .replace("{year}", &year.to_string()))
 }
 
 /// Whether two consecutive messages belong in the same visual bubble group:
@@ -1293,6 +1293,28 @@ mod tests {
         assert_eq!(bubble_corner_radius(BubblePosition::Middle, false, 12.0), egui::CornerRadius { nw: 4, ne: 12, sw: 4, se: 12 });
         assert_eq!(bubble_corner_radius(BubblePosition::Solo, true, f32::NAN), egui::CornerRadius::same(0));
         assert_eq!(bubble_corner_radius(BubblePosition::Solo, false, -5.0), egui::CornerRadius::same(0));
+    }
+
+    #[test]
+    fn chat_dates_use_the_requested_month_names_and_word_order() {
+        use i18n::Lang::*;
+        let now = 19_783_u64 * 86_400 + 12 * 3600; // 2024-03-01 12:00 UTC
+        let prev = 19_782_u64 * 86_400 + 16 * 3600; // leap day; next day in UTC+8
+        let jan = 19_737_u64 * 86_400; // 2024-01-15
+        let dec = 19_722_u64 * 86_400; // 2023-12-31
+        for (lang, today, yesterday, short, full) in [
+            (Spanish, "Hoy", "Ayer", "15 ene", "31 dic 2023"),
+            (French, "Aujourd'hui", "Hier", "15 janv.", "31 déc. 2023"),
+            (Russian, "Сегодня", "Вчера", "15 янв.", "31 дек. 2023 г."),
+        ] {
+            let label = |ts, offset| format_day_separator_for_lang(ts, now, offset, lang);
+            assert_eq!(label(0, 0), None);
+            assert_eq!(label(prev, 8 * 3600).as_deref(), Some(today));
+            assert_eq!(label(prev, 0).as_deref(), Some(yesterday));
+            assert_eq!(label(jan, 0).as_deref(), Some(short));
+            assert_eq!(label(dec, 0).as_deref(), Some(full));
+            assert_eq!(format_day_separator_for_lang(dec, 0, 0, lang).as_deref(), Some(full));
+        }
     }
 
     #[test]
