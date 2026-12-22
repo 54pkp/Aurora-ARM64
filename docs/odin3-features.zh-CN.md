@@ -96,7 +96,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | A06.03 | 异常退出清理临时预览 | 通过 | [第十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第十八轮实体屏补测) |
 | A06.04 | 无网页库时浏览离线演示库 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | A06.05 | 网页请求失败后进入本地库 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
-| A06.06 | 更新中断恢复 | 受阻 | [A06](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺可丢弃更新副本 |
+| A06.06 | 更新中断恢复 | 通过 | [Wave 34A QA-v10](odin3-game-mode.zh-CN.md#wave-34a-实机回填qa-v10) · `aurora.wave34a`（SHA-256 `338fe1dd`）开启 `AURORA_QA_UPDATE_REHEARSAL=1`，`设置 → 系统 → 软件更新 → 在临时文件夹中测试更新中断恢复`，Toast 与状态栏均回报 `临时目录回滚验证通过`，正式包 stat 零变动 |
 | A06.07 | 失败原因提示 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | A07.01 | 客户端更新入口 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A07.02 | 系统更新入口 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
@@ -782,7 +782,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D04.05 | 禁用取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | D04.06 | 重载取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | D04.07 | 排序持久化 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
-| D04.08 | 真实启停 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
+| D04.08 | 真实启停 | 通过 | [Wave 34A QA-v10](odin3-game-mode.zh-CN.md#wave-34a-实机回填qa-v10) · `aurora.wave34a` 实机 `QAM → Decky → 管理插件 → Tech Collections (v0.1.3) → 禁用插件 → 确认`，回执 `Decky Loader 已确认更改。`，`PluginLoader` 0.0s 停止，`/var/home/armada/homebrew/settings/loader.json` 落盘 `"disabled_plugins": ["Tech Collections"]` 且重启 `aurora.wave34a` 回读保持禁用，测完通过 WS RPC 100% 恢复启用 |
 | D04.09 | 真实重载 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `QAM → Decky → 管理插件 → Tech Collections → 重新加载插件` 弹出确认框（默认焦 `< 取消`），确认后返回回执 `Decky Loader 已确认更改。` |
 | D04.10 | 升级 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
 | D04.11 | 失败回滚 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |

@@ -564,7 +564,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | A03 | 实机已验证 | 12 月 16 日在 Odin 3 备用目录 `/var/home/armada/Applications/.aurora-a03-stage` 解包 `7316d08` 产物 `Aurora-Linux-aarch64.tar.gz`：`sha256sum -c Aurora-Linux-aarch64.tar.gz.sha256` 通过，解包 `aurora` 与实机运行二进制摘要完全一致（`f738df9e...`）；模拟损坏压缩包 `corrupt-update.tar.gz` 时校验直接拒绝、未覆盖现网目录；旧包备份 `aurora.prev`（267,781,288 B）与一次性会话回退机制完整保留，用户账号 `Kian` 与本地设置未受影响；核查归档全部 22 个条目不含任何个人数据、Steam 凭据或本机配置。 | 失败时不覆盖可用版本，旧包仍能打开，账号和本地设置保留。包中不包含个人数据 |
 | A04 | 开发中 | 已记录官方 Steam 的 Gamescope 前台窗口、进程及 InputPlumber 映射，另记录 Aurora 独立 Sway 窗口。尚缺独立桌面和控制器持有者的完整证据。 | 各自记录窗口、进程、控制器持有者和菜单来源。官方会话中的成功不能替代独立会话验证 |
 | A05 | 实机已验证 | 获准后完成冷启动、注销重进、一次性入口移除与首次/连续失败自动回退验收（`A05.01–A05.05` 5/5 全通过）：[Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6) 连续两次注销重登面板均正常亮起；[第二十一轮](#2026-12-17-第二十一轮实体屏稳态补测) `df03993` 隔离沙箱首次失败切 stock Sway，连续 3 次失败触发 anti-boot-loop 并干净交回桌面回退。 | 按用户选择进入预期界面，手柄可达。会话失败可返回原环境，不黑屏、不循环重启 |
-| A06 | 开发中 | 模拟异常退出、更新中断及无法加载网页组件 | 能解释错误并恢复桌面或已知可用会话，未占用手柄，原配置可回退。网页故障不阻止进入本地库 |
+| A06 | 实机已验证 | 模拟异常退出、更新中断及无法加载网页组件（`A06.01–A06.07` 7/7 全通过）：异常退出恢复原窗口/释放手柄/清理临时预览、断网隔离与离线库降级已完成实体屏验收；[Wave 34A QA-v10](#wave-34a-实机回填qa-v10) `aurora.wave34a`（SHA-256 `338fe1dd`）实机开启 `AURORA_QA_UPDATE_REHEARSAL=1`，进 `设置 → 系统 → 软件更新 → 在临时文件夹中测试更新中断恢复`，Toast 与状态栏均回报 `临时目录回滚验证通过`，正式包 stat 零变动。 | 能解释错误并恢复桌面或已知可用会话，未占用手柄，原配置可回退。网页故障不阻止进入本地库 |
 | A07 | 实机已验证 | 查看系统、客户端、驱动更新入口，分别取消更新和重启。12 月 16 日 120 Hz Sway Vulkan 实体屏在「设置 → 系统」核对全部更新行：`Aurora 版本 · Linux ARM64 · 1.0.0-rc7`、`构建来源 · 本地构建`、`更新 · 仅手动更新`、`GitHub Actions · 54pkp/Aurora-ARM64`、`Linux ARM64 · codex/linux-arm64`、`基础客户端压缩包 · Aurora-Linux-aarch64.tar.gz`、`待生效客户端更新 · 无（仅支持手动替换）`、`系统与驱动更新 · 由操作系统单独管理；Aurora 不会安装更新或重启设备`；确认只读边界无后台下载、安装、重启或切会话（`sys3`–`sys7.png`）。 | [ARM64 更新页](../apps/desktop/src/odin_updater.rs)已测版本来源和手动操作边界，实机已确认系统/驱动/客户端更新边界与当前/待生效状态。 |
 
 ## 原生 Wayland 和显示
@@ -790,3 +790,9 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - 范围：Odin 3 实机基于 `aurora.wave30 + host.js.wave30` 执行定向验收（业务期 DPU 增量 = 0、VDF 0 新变动），严守零虚报原则（`P08.04–.06` 受系统 `PluginLoader` Python 3.14.8/3.14.10 C API 不匹配阻塞，`W21.04`、`N07.08`、`C10.07` 均维持原状态）。
 - **`P05a.04` 转通过（`P05a` 6/6 升为实机已验证）**：Wine Cellar 经 `wine-cellar-0.1.7-local-read` 校验彻底突破 `Preparing...`，完整渲染 Dashboard 5 个已装兼容工具与 `Runner Actions`，持久化授权落盘重启回读无重复弹窗。
 - **`G15.07` 转通过（`G15` 9/9 升为实机已验证）**：移走本地 `levelstats.vvv` 启动 `VVVVVV (70300)` 精准拦截弹出 `Steam 云冲突`（默认焦 `× 取消`）→ 创建回滚备份 → 从 Steam Cloud 逐字节拉回 `levelstats.vvv`（SHA-1 一致）并进游。
+
+## Wave 34A 实机回填（QA-v10）
+
+- 范围：Odin 3 实机基于 `aurora.wave34a`（SHA-256 `338fe1dd`）执行定向验收，严守零虚报原则（`D04.10–.12` 维持原受阻状态，`D04` 整场景维持开发中）。
+- **`A06.06` 转通过（`A06` 7/7 升为实机已验证）**：实机开启 `AURORA_QA_UPDATE_REHEARSAL=1`，进 `设置 → 系统 → 软件更新 → 在临时文件夹中测试更新中断恢复`，Toast 与状态栏均回报 `临时目录回滚验证通过`，正式包 stat 零变动。
+- **`D04.08` 转通过（`D04` 维持开发中，9/12）**：实机 `QAM → Decky → 管理插件 → Tech Collections (v0.1.3) → 禁用插件 → 确认`，UI 回读 `Decky Loader 已确认更改。`，`PluginLoader` 0.0s 停止，`/var/home/armada/homebrew/settings/loader.json` 落盘 `"disabled_plugins": ["Tech Collections"]` 且重启 `aurora.wave34a` 后回读保持禁用，测完已通过 WS RPC 100% 恢复启用。
