@@ -1166,6 +1166,87 @@ impl Panel {
         }
     }
 
+    // Keep profile edits on the real store while leaving hardware I/O to the host.
+    fn profile_header(
+        &mut self, rows: &mut DrawerRows<'_>, step: Step, active_app: Option<AppId>,
+        state: &client::State, steam_skin: bool, demo: bool,
+    ) -> ProfileHeaderEdit {
+        let overlay_first = steam_home_overlay_first(steam_skin, demo, active_app);
+        let scope = self.store.active_scope(active_app);
+        let game_first = steam_running_power_first(steam_skin, demo, active_app, state.playing);
+        if !overlay_first && !game_first {
+            profile_heading(rows, scope, active_app.is_none(), state);
+        }
+
+        let mut changed = false;
+        let mut scope_changed = false;
+        let mut live_edit = false;
+        let mut apply = None;
+
+        if let Some(app_id) = active_app {
+            if pre_launch_target(active_app, state.playing).is_some() {
+                let game = game_name(state, app_id);
+                rows.note(&t!("Editing pre-launch profile for {game}", game = game));
+            }
+            let per_game_on = self.store.is_per_game_enabled(Some(app_id));
+            if let Some(next) = qa_toggle(
+                rows,
+                step,
+                qa_id("perf-profile-per-game"),
+                icons::TAG,
+                t!("Use per-game profile"),
+                per_game_on,
+            ) {
+                let (edited, request) = edit_scope(&mut self.store, Some(app_id), state.playing, ScopeEdit::PerGame(next));
+                changed |= edited;
+                scope_changed |= edited;
+                live_edit |= edited && state.playing == active_app;
+                if edited {
+                    trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
+                                self.loaded && self.pending_load.is_none(), request);
+                }
+                if !live_edit && let Some(next_armada) = request {
+                    apply = Some(next_armada);
+                }
+            }
+        }
+
+        if steam_skin && !game_first {
+            changed |= steam_overlay_choice(rows, step, &mut self.store, active_app);
+        }
+        let profile = self.store.active_profile(active_app);
+        // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
+        let scope = self.store.active_scope(active_app);
+        let displayed_armada = self.displayed_armada(profile.armada_power_profile, scope, state.playing);
+
+        let armada_label = displayed_armada.label(i18n::language());
+        let armada_delta = if overlay_first {
+            steam_global_armada_choice(rows, step, armada_label, |rows, shifted| {
+                profile_scope_context(rows, scope, true, state, shifted);
+            })
+        } else {
+            armada_power_choice(rows, step, armada_label)
+        };
+        if armada_delta != 0 {
+            let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
+            if next != displayed_armada {
+                changed |= store_armada_choice(&mut self.store, active_app, next);
+                scope_changed = true;
+                live_edit |= active_app.is_some() && active_app == state.playing && self.store.is_per_game_enabled(active_app);
+                if !live_edit && (active_app.is_none() || state.playing == active_app) {
+                    apply = Some(next);
+                }
+                rows.ui.ctx().request_repaint();
+            }
+        }
+        if game_first {
+            changed |= steam_overlay_choice(rows, step, &mut self.store, active_app);
+            profile_heading(rows, self.store.active_scope(active_app), false, state);
+        }
+
+        ProfileHeaderEdit { changed, scope_changed, live_edit, apply, displayed_armada }
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -1200,82 +1281,12 @@ impl Panel {
         }
 
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
-        let overlay_first = steam_home_overlay_first(steam_skin, f.app.demo, active_app);
-        let scope = self.store.active_scope(active_app);
-        if !overlay_first {
-            profile_heading(rows, scope, active_app.is_none(), &f.app.state);
-        }
-
-        let mut changed = false;
-        let mut scope_changed = false;
-        let mut live_edit = false;
-
-        if let Some(app_id) = active_app {
-            if pre_launch_target(active_app, f.app.state.playing).is_some() {
-                let game = game_name(&f.app.state, app_id);
-                rows.note(&t!("Editing pre-launch profile for {game}", game = game));
-            }
-            let per_game_on = self.store.is_per_game_enabled(Some(app_id));
-            if let Some(next) = qa_toggle(
-                rows,
-                step,
-                qa_id("perf-profile-per-game"),
-                icons::TAG,
-                t!("Use per-game profile"),
-                per_game_on,
-            ) {
-                let (edited, request) = edit_scope(&mut self.store, Some(app_id), f.app.state.playing, ScopeEdit::PerGame(next));
-                changed |= edited;
-                scope_changed |= edited;
-                live_edit |= edited && f.app.state.playing == active_app;
-                if edited {
-                    trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
-                                self.loaded && self.pending_load.is_none(), request);
-                }
-                if !live_edit && let Some(next_armada) = request {
-                    self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
-                }
-            }
-        }
-
-        // Steam's five visual stops are the same live profile values.
-        // Resolve the scope after the per-game toggle, just like the other rows.
-        if steam_skin {
-            let overlay = self.store.active_profile(active_app).overlay_level;
-            let labels = [t!("Off"), "1", "2", "3", "4"];
-            if let Some(index) = qa_notch_slider(
-                rows, step, "perf-profile-overlay", icons::EYE, t!("Performance overlay level"),
-                overlay_level_label(overlay), OverlayLevel::ALL.len(), usize::from(overlay.as_u8()), Some(&labels),
-            ) && let Some(&next) = OverlayLevel::ALL.get(index)
-            {
-                changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
-            }
+        let ProfileHeaderEdit { mut changed, mut scope_changed, mut live_edit, apply, displayed_armada } =
+            self.profile_header(rows, step, active_app, &f.app.state, steam_skin, f.app.demo);
+        if let Some(next) = apply {
+            self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
         }
         let profile = self.store.active_profile(active_app);
-        // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
-        let scope = self.store.active_scope(active_app);
-        let displayed_armada = self.displayed_armada(profile.armada_power_profile, scope, f.app.state.playing);
-
-        let armada_label = displayed_armada.label(i18n::language());
-        let armada_delta = if overlay_first {
-            steam_global_armada_choice(rows, step, armada_label, |rows, shifted| {
-                profile_scope_context(rows, scope, true, &f.app.state, shifted);
-            })
-        } else {
-            armada_power_choice(rows, step, armada_label)
-        };
-        if armada_delta != 0 {
-            let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
-            if next != displayed_armada {
-                changed |= store_armada_choice(&mut self.store, active_app, next);
-                scope_changed = true;
-                live_edit |= active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
-                if !live_edit && (active_app.is_none() || f.app.state.playing == active_app) {
-                    self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
-                }
-                rows.ui.ctx().request_repaint();
-            }
-        }
         #[cfg(target_os = "linux")]
         if !isolated && active_app == f.app.state.playing.filter(|id| *id != 0)
             && let Some(r) = armada_power::game_power_readout(active_app)
@@ -1584,6 +1595,30 @@ impl Panel {
     }
 }
 
+struct ProfileHeaderEdit {
+    changed: bool,
+    scope_changed: bool,
+    live_edit: bool,
+    apply: Option<ArmadaPowerProfile>,
+    displayed_armada: ArmadaPowerProfile,
+}
+
+fn steam_running_power_first(steam_skin: bool, demo: bool, active_app: Option<AppId>, running: Option<AppId>) -> bool {
+    steam_skin && !demo && active_app.is_some() && active_app == running
+}
+
+fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
+    let overlay = store.active_profile(active_app).overlay_level;
+    let labels = [t!("Off"), "1", "2", "3", "4"];
+    if let Some(index) = qa_notch_slider(
+        rows, step, "perf-profile-overlay", icons::EYE, t!("Performance overlay level"),
+        overlay_level_label(overlay), OverlayLevel::ALL.len(), usize::from(overlay.as_u8()), Some(&labels),
+    ) && let Some(&next) = OverlayLevel::ALL.get(index) {
+        return store.update_active(active_app, |p| p.overlay_level = next);
+    }
+    false
+}
+
 fn steam_home_overlay_first(steam_skin: bool, demo: bool, active_app: Option<AppId>) -> bool {
     steam_skin && !demo && active_app.is_none()
 }
@@ -1802,6 +1837,88 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w41a_running_1080p_first_screen_and_actual_controller_edit_share_the_profile_header() {
+        use crate::bigpicture::{focus::{Dir, Focus, Place}, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Id, Rangef, Rect};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let game = Some(553420);
+        let mut state = client::State::default();
+        state.playing = game;
+        let mut drawer = qa::QuickAccess::new(0.0, qa::Section::Performance);
+        let mut panel = Panel::default();
+        let global = panel.store.global.clone();
+        let mut focus = Focus::default();
+        let tab = qa::SteamRailTab::Performance.tab_id();
+        let toggle = qa_id("perf-profile-per-game");
+        let power = qa_id("perf-armada-profile");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let s = 1.495;
+        let layout = qa::rail::compute_qam_layout(screen, s, 1.0, true);
+        let banner = qa::qam_banner_top(layout.viewport.top(), layout.viewport.bottom(), s, true);
+        let body = banner + 208.0 * s; // pinned running-game banner, scroll offset zero
+        assert!(layout.viewport.bottom() - body >= 140.0 * s);
+        let viewport = Rect::from_min_max(pos2(layout.content_pane.left(), body),
+            pos2(layout.content_pane.right(), qa::qam_viewport_bottom(true, layout.viewport.bottom(), banner, body, s)));
+        let pad = qa::steam_qam_content_pad(layout.content_pane.width(), s);
+        let span = Rangef::new(viewport.left() + pad, viewport.right() - pad);
+        let theme = ui::Theme::daylight();
+        let preferred = qa::initial_focus_candidates(qa::Section::Performance, false, game);
+        focus.current = Some(tab);
+        for (i, (press, expected)) in [(None, tab), (Some(qa::Press::Move(Dir::Right)), toggle),
+            (Some(qa::Press::A), toggle), (Some(qa::Press::Move(Dir::Down)), power), (Some(qa::Press::A), power)]
+            .into_iter().enumerate() {
+            let time = i as f64 + 1.0;
+            if let Some(press) = press { drawer.input(&[(press, false)], time); }
+            let pending = std::mem::take(&mut drawer.pending);
+            let mut passes = 0;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                // An optional font/layout discard must not replay one physical press.
+                let first = passes == 0;
+                passes += 1;
+                let (_, step, empty) = qa::begin_quick_access_focus(ui, &mut focus, true, qa::rail::RailInput {
+                    visible_tabs: &[tab], preferred_entry: &preferred, active_tab: tab, decky_subpage: false,
+                    dir: pending.dir.filter(|_| first), pressed: pending.press && first, active: true,
+                });
+                focus.item(ui, tab, layout.rail_rect, layout.bounds, Place::Bar);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: layout.bounds, span,
+                    y: banner + 4.0 * s, s, active: true, place: Place::Bar, open_style: true };
+                assert_eq!(qa::running_banner_rows(&mut rows, &state, 553420, false), (false, false));
+                rows.place = Place::Page;
+                rows.clip = viewport;
+                rows.y = body + 6.0 * s;
+                let battery = rows.next_rect(66.0);
+                rows.focus.item(ui, qa_id("perf-battery"), battery, viewport, Place::Page);
+                rows.note("Battery time remaining");
+                let edit = panel.profile_header(&mut rows, step, game, &state, true, false);
+                assert!(edit.apply.is_none(), "this controller flow must not request an unscoped preset");
+                if empty { focus.end_drawer_entry(&preferred, tab); } else { focus.end(&preferred, tab); }
+                assert_eq!(focus.current, Some(expected));
+                let saved = focus.current;
+                let mut previous_bottom = battery.bottom();
+                for id in [toggle, power, qa_id("perf-profile-overlay")] {
+                    focus.current = Some(id);
+                    let (r, place) = focus.focused().expect("real registered row, not its clipped response");
+                    assert_eq!(place, Place::Page);
+                    assert!(r.top() >= previous_bottom - 0.01);
+                    if id != qa_id("perf-profile-overlay") { assert!(viewport.contains_rect(r), "{r:?} outside {viewport:?}"); }
+                    previous_bottom = r.bottom();
+                }
+                focus.current = saved;
+            });
+            assert_eq!(panel.store.global, global);
+        }
+        assert!(panel.store.per_game[&553420].enabled);
+        assert!(panel.store.per_game[&553420].profile.armada_power_profile.is_some());
+        assert_ne!(panel.store.per_game[&553420].profile.armada_power_profile, global.armada_power_profile);
+        for (steam, demo, edit, running) in [(true,false,None,None), (true,true,game,game),
+            (true,false,game,None), (false,false,game,game), (true,false,game,Some(42))] {
+            assert!(!steam_running_power_first(steam, demo, edit, running));
+        }
+    }
 
     #[test]
     fn w40a_scrolling_game_power_confirm_steps_and_save_are_scoped() {

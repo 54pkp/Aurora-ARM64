@@ -369,6 +369,29 @@ impl Focus {
         previous.iter().find(|item| item.place == Place::Page).map(|item| item.id)
     }
 
+    /// Query before begin_drawer: Page owners only, never fixed banner controls.
+    pub(super) fn preferred_drawer_page_item(&self, preferred: &[Id]) -> Option<Id> {
+        let previous = if self.paused { &self.last } else { &self.items };
+        preferred.iter().copied()
+            .find(|id| previous.iter().any(|item| item.id == *id && item.place == Place::Page))
+            .or_else(|| self.first_drawer_page_item())
+    }
+
+    /// A Right press can precede the first page registration by one frame.
+    /// Resolve against the current Page rows, never the pinned game's View button.
+    pub(super) fn end_drawer_entry(&mut self, preferred: &[Id], rail: Id) -> bool {
+        let target = preferred.iter().copied()
+            .find(|id| self.items.iter().any(|item| item.id == *id && item.place == Place::Page))
+            .or_else(|| self.items.iter().find(|item| item.place == Place::Page).map(|item| item.id));
+        if let Some(target) = target {
+            self.current = None;
+            self.moved = true;
+            self.end(&[target], rail)
+        } else {
+            self.end(&[rail], rail)
+        }
+    }
+
     pub(super) fn direction_source_id(&self) -> Option<Id> {
         self.direction_source_id
     }

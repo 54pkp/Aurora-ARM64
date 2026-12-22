@@ -879,10 +879,10 @@ fn begin_quick_access_focus(
     focus: &mut Focus,
     steam_skin: bool,
     input: rail::RailInput<'_>,
-) -> (Option<Id>, Step) {
+) -> (Option<Id>, Step, bool) {
     if steam_skin {
         let frame = rail::begin_focus(ui, focus, input);
-        return (frame.previous_focus, Step { item: frame.step.0, delta: frame.step.1 });
+        return (frame.previous_focus, Step { item: frame.step.0, delta: frame.step.1 }, frame.entered_empty);
     }
     let previous = focus.current;
     let available = previous.filter(|id| is_qa_tab(*id)).unwrap_or(input.active_tab);
@@ -902,7 +902,7 @@ fn begin_quick_access_focus(
             is_qa_tab(id) && id != available
         }
     }, false);
-    (previous, step)
+    (previous, step, false)
 }
 
 fn initial_host_focus_candidates(
@@ -1151,11 +1151,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.current = Some(target);
         section.focus.by_pointer = false;
     }
-    let (prev_focus, step) = begin_quick_access_focus(
+    let playing = f.app.state.playing;
+    let preferred_entry = if steam_skin && active && !decky_subpage && input.dir == Some(Dir::Right)
+        && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
+    {
+        initial_focus_candidates(active_section, help_active, playing)
+    } else {
+        Vec::new()
+    };
+    let (prev_focus, step, entered_empty) = begin_quick_access_focus(
         ui,
         &mut section.focus,
         steam_skin,
         rail::RailInput {
+            preferred_entry: &preferred_entry,
             visible_tabs: active_rail_ids,
             active_tab: if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) },
             decky_subpage,
@@ -1203,7 +1212,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !active || drawer.help_active || drawer.section != Section::System {
         drawer.controls.reset_app_volume();
     }
-    let playing = f.app.state.playing;
     #[cfg(target_os = "linux")]
     super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
     let wake_epoch = current_wake_epoch();
@@ -1335,9 +1343,25 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 let perf_app = perf_profile_app(playing, &bp.page());
                 let early_profile = steam_skin && !f.app.demo;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let defer_color_note = early_profile && playing.is_some();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible {
                     drawer.color.enter(f.app.demo);
-                    drawer.color.before(&mut rows, f);
+                    if !defer_color_note {
+                        drawer.color.before(&mut rows, f);
+                    } else if drawer.color.summary().is_none() {
+                        // before() owns both the once-per-menu receiver and its read-only note.
+                        // Drain the same receiver before taking LiveContext, without advancing
+                        // interactive rows. Its requested guard prevents a second device query.
+                        let sample_ui = clipped_child(ui, viewport, Rect::NOTHING);
+                        let mut sample_focus = Focus::default();
+                        let mut sample_rows = DrawerRows {
+                            ui: &sample_ui, theme: &theme, focus: &mut sample_focus,
+                            clip: Rect::NOTHING, span, y: top, s, active: false,
+                            place: Place::Page, open_style: true,
+                        };
+                        drawer.color.before(&mut sample_rows, f);
+                    }
                 }
                 if !f.app.demo {
                     let live = perf_status::LiveContext {
@@ -1355,6 +1379,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                             profile.show(rows, f, perf_app, step);
                         }
                     });
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if color_visible && defer_color_note && drawer.color.summary().is_some() {
+                    drawer.color.before(&mut rows, f);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible && !f.app.demo {
@@ -1462,11 +1490,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let initial_assigned = if let Some(target) = fallback_focus {
         section.focus.end(&[target], target)
     } else {
-        let candidates = initial_host_focus_candidates(
-            active_section, help_active, playing, steam_skin.then_some(active_steam_tab),
-        );
         let fallback_tab = if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) };
-        section.focus.end(&candidates, fallback_tab)
+        if entered_empty && !preferred_entry.is_empty() {
+            section.focus.end_drawer_entry(&preferred_entry, fallback_tab)
+        } else {
+            let candidates = initial_host_focus_candidates(
+                active_section, help_active, playing, steam_skin.then_some(active_steam_tab),
+            );
+            section.focus.end(&candidates, fallback_tab)
+        }
     };
     if initial_assigned {
         ui.ctx().request_repaint();
@@ -1850,6 +1882,14 @@ fn w200_gap12_selected_rail_changes_only_native_focused_ink() {
     }
 }
 
+fn running_banner_rows(rows: &mut DrawerRows<'_>, state: &client::State, id: AppId, armed: bool) -> (bool, bool) {
+    running_game(rows, state, id);
+    let view = qa_button(rows, Id::unique(("bp-qa-view", id)), icons::PLAY, t!("View game"), "", false);
+    let label = if armed { t!("Select again to stop") } else { t!("Stop game") };
+    let stop = qa_button(rows, Id::unique(("bp-qa-stop", id)), icons::STOP, label, "", true);
+    (view, stop)
+}
+
 fn live_banner(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -1859,11 +1899,7 @@ fn live_banner(
     download: Option<&DownloadStatus>,
 ) -> bool {
     if let Some(id) = playing {
-        running_game(rows, &f.app.state, id);
-        let view = qa_button(rows, Id::unique(("bp-qa-view", id)), icons::PLAY, t!("View game"), "", false);
-        let armed = stop.armed(id, f.now);
-        let label = if armed { t!("Select again to stop") } else { t!("Stop game") };
-        let pressed = qa_button(rows, Id::unique(("bp-qa-stop", id)), icons::STOP, label, "", true);
+        let (view, pressed) = running_banner_rows(rows, &f.app.state, id, stop.armed(id, f.now));
         if view {
             bp.open(Page::Game(id), f.now);
             return true;
@@ -4977,6 +5013,40 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
 
 #[cfg(test)]
 #[test]
+fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
+    let ctx = egui::Context::default();
+    let tab = SteamRailTab::Performance.tab_id();
+    let game = Some(553420);
+    let preferred = initial_focus_candidates(Section::Performance, false, game);
+    let view = Id::unique(("bp-qa-view", 553420_u32));
+    let toggle = qa_id("perf-profile-per-game");
+    for got_rows in [false, true] {
+        let mut focus = Focus::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let r = ui.max_rect();
+            focus.begin(ui, None, false);
+            focus.item(ui, tab, r, r, Place::Bar);
+            focus.current = Some(tab);
+            let (_, _, empty) = begin_quick_access_focus(ui, &mut focus, true, rail::RailInput {
+                visible_tabs: &[tab], preferred_entry: &preferred, active_tab: tab,
+                decky_subpage: false, dir: Some(Dir::Right), pressed: false, active: true,
+            });
+            assert!(empty);
+            focus.item(ui, tab, r, r, Place::Bar);
+            focus.item(ui, view, r, r, Place::Bar);
+            if got_rows {
+                focus.item(ui, qa_id("perf-battery"), r, r, Place::Page);
+                focus.item(ui, toggle, r, r, Place::Page);
+            }
+            assert_eq!(focus.end_drawer_entry(&preferred, tab), got_rows);
+            assert_eq!(focus.current, Some(if got_rows { toggle } else { tab }));
+            assert_eq!(focus.moved, got_rows);
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation() {
     use super::steam_skin_switch::ActiveSkin;
     let ctx = egui::Context::default();
@@ -4997,6 +5067,7 @@ fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation(
         }, |ui| {
             let mut head = clipped_child(ui, layout.panel_rect, layout.bounds);
             begin_quick_access_focus(&head, &mut focus, true, rail::RailInput {
+                preferred_entry: &[],
                 visible_tabs: &ids, active_tab: tab.tab_id(), decky_subpage: false, dir,
                 pressed: false, active: true,
             });
@@ -5104,7 +5175,7 @@ fn m4_second_slice_host_right_enters_first_real_row_and_scrolls_then_left_return
                 let mut clip = clipped_child(ui, layout.panel_rect, layout.bounds);
                 begin_quick_access_focus(
                     &clip, &mut section.focus, true,
-                    rail::RailInput { visible_tabs: &ids, active_tab: active_id, decky_subpage: false, dir: pending.dir, pressed: pending.press, active: true },
+                    rail::RailInput { preferred_entry: &[], visible_tabs: &ids, active_tab: active_id, decky_subpage: false, dir: pending.dir, pressed: pending.press, active: true },
                 );
                 let tab = draw_steam_header_and_rail(
                     tabs, active, &mut section.focus, &mut clip, 1.0,
@@ -5162,6 +5233,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
             |ui| {
                 let mut clip = clipped_child(ui, layout.panel_rect, layout.bounds);
                 begin_quick_access_focus(&clip, focus, true, rail::RailInput {
+                    preferred_entry: &[],
                     visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false, dir: None, pressed: false, active: true,
                 });
                 chosen = draw_steam_header_and_rail(
@@ -5223,6 +5295,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
                     let focus = drawer.active_focus_mut();
                     let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
                     begin_quick_access_focus(&clip, focus, true, rail::RailInput {
+                        preferred_entry: &[],
                         visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false,
                         dir: None, pressed: false, active,
                     });
@@ -5289,6 +5362,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
+                preferred_entry: &[],
                 visible_tabs: &ids, active_tab: current.tab_id(), decky_subpage: false,
                 dir: None, pressed: false, active: true,
             });
@@ -5406,6 +5480,7 @@ fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
             let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
+                preferred_entry: &[],
                 visible_tabs: &ids, active_tab: active, decky_subpage: false, dir,
                 pressed: false, active: true,
             });
@@ -5456,6 +5531,7 @@ fn w18_qam_title_galley_scales_locally_and_right_reaches_the_visible_first_row()
         }, |ui| {
             let mut header = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&header, &mut focus, rail::RailInput {
+                preferred_entry: &[],
                 visible_tabs: &ids, active_tab: gear.tab_id(), decky_subpage: false, dir,
                 pressed: false, active: true,
             });

@@ -282,6 +282,7 @@ fn resolve_qam_horizontal_nav(
 /// Values from the caller's actual visible tab set and pending input.
 /// The caller still selects the active tab and establishes Decky subpage focus.
 pub(crate) struct RailInput<'a> {
+    pub preferred_entry: &'a [Id],
     pub visible_tabs: &'a [Id],
     pub active_tab: Id,
     pub decky_subpage: bool,
@@ -291,6 +292,7 @@ pub(crate) struct RailInput<'a> {
 }
 
 pub(crate) struct RailFrame {
+    pub entered_empty: bool,
     pub previous_focus: Option<Id>,
     pub step: (Option<Id>, i32),
 }
@@ -305,7 +307,7 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
     let steppable = previous_focus.is_some_and(|id| focus.was_steppable(id));
     let dir = input.dir.filter(|_| input.active);
     let entering = !input.decky_subpage && was_rail && dir == Some(Dir::Right);
-    let first_page = entering.then(|| focus.first_drawer_page_item()).flatten();
+    let first_page = entering.then(|| focus.preferred_drawer_page_item(input.preferred_entry)).flatten();
     let (nav, horizontal, direct) = if input.decky_subpage {
         // Keep the special Decky values route; never jump back to an outer tab.
         match dir {
@@ -348,6 +350,7 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
         focus.moved = true;
     }
     RailFrame {
+        entered_empty: entering && first_page.is_none(),
         previous_focus,
         step,
     }
@@ -458,6 +461,7 @@ mod tests {
                             ui,
                             &mut self.focus,
                             RailInput {
+                                preferred_entry: &[],
                                 visible_tabs: tabs,
                                 active_tab,
                                 decky_subpage: mode == Content::DeckySubpage,
@@ -491,6 +495,34 @@ mod tests {
                 .textures_delta
                 .clear();
             observed.expect("headless QAM rendered")
+        }
+    }
+
+    #[test]
+    fn w41a_rail_right_prefers_registered_page_not_the_fixed_banner_or_first_battery() {
+        let ctx = egui::Context::default();
+        let tab = keys()[1];
+        let view = Id::unique(("bp-qa-view", 553420_u32));
+        let battery = Id::unique(("bp-qa", "perf-battery"));
+        let game = Id::unique(("bp-qa", "perf-profile-per-game"));
+        for paused in [false, true] {
+            let mut focus = Focus::default();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let rect = ui.max_rect();
+                focus.begin(ui, None, false);
+                for (id, place) in [(tab, Place::Bar), (view, Place::Bar), (battery, Place::Page), (game, Place::Page)] {
+                    focus.item(ui, id, rect, rect, place);
+                }
+                focus.current = Some(tab);
+                if paused { focus.pause_frame(); }
+                let frame = begin_focus(ui, &mut focus, RailInput {
+                    visible_tabs: &[tab], preferred_entry: &[view, game], active_tab: tab,
+                    decky_subpage: false, dir: Some(Dir::Right), pressed: false, active: true,
+                });
+                assert!(!frame.entered_empty);
+                assert_eq!(focus.current, Some(game));
+                assert!(focus.moved);
+            });
         }
     }
 
