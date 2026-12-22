@@ -823,6 +823,73 @@ pub fn read_armada_tweaks_active(app_id: Option<AppId>) -> bool {
     }
 }
 
+/// Scope receipts describe Armada's file only, not unobserved hardware or DBus
+/// settings. In particular, no file / no reader is never reported as restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmadaScopeReceipt {
+    OverrideFor(AppId),
+    GlobalObserved,
+    GlobalRestored,
+    BaselineChanged,
+    OtherOverride(AppId),
+    AwaitingOverride,
+    NoStateFile,
+    Unconfirmed,
+}
+
+#[derive(Default)]
+pub struct ArmadaScopeReadback {
+    baseline: Option<crate::launch::armada_session::ArmadaPerfState>,
+    saw_override: bool,
+}
+
+impl ArmadaScopeReadback {
+    /// Inspect only a completed sample for the current process generation. The
+    /// daemon owns the file, its game PID, and its eventual removal on exit.
+    pub fn observe(&mut self, expected: ProfileScope,
+        sample: Option<&crate::launch::armada_session::ArmadaPerfState>) -> ArmadaScopeReceipt {
+        use ArmadaScopeReceipt as R;
+        let Some(state) = sample else { return R::NoStateFile; };
+        let global = state.global.as_deref().filter(|g| {
+            **g != crate::launch::armada_session::ArmadaPerfState::default()
+                && g.appid.is_none() && g.pid.is_none() && g.override_state.is_none() && g.global.is_none()
+        });
+        if let Some(active) = state.effective_override() {
+            // Do not fall back to a top-level app ID for an unidentified nested override.
+            let id = active.appid.as_deref().and_then(|s| s.parse::<AppId>().ok()).filter(|id| *id != 0);
+            let Some(id) = id else { return R::Unconfirmed; };
+            if state.active == Some(false) || active.active == Some(false)
+                || state.appid.as_deref().is_some_and(|top| top.parse::<AppId>().ok() != Some(id)) {
+                return R::Unconfirmed;
+            }
+            // Learn the global anchor only from a matching live game (or a
+            // genuinely global record below), never from a delayed A sample in B.
+            if expected == ProfileScope::PerGame(id) {
+                if active.pid == Some(0) || (active.pid.is_none() && active.active != Some(true)) {
+                    return R::Unconfirmed;
+                }
+                if self.baseline.is_none() { self.baseline = global.cloned(); }
+                self.saw_override = true;
+                return R::OverrideFor(id);
+            }
+            return R::OtherOverride(id);
+        }
+        if state.active == Some(true) { return R::Unconfirmed; }
+        if matches!(expected, ProfileScope::PerGame(_)) { return R::AwaitingOverride; }
+        let Some(global) = global else { return R::Unconfirmed; };
+        let receipt = if self.saw_override {
+            match self.baseline.as_ref() {
+                Some(before) if before == global => R::GlobalRestored,
+                Some(_) => return R::BaselineChanged,
+                None => R::GlobalObserved,
+            }
+        } else { R::GlobalObserved };
+        self.baseline = Some(global.clone());
+        self.saw_override = false;
+        receipt
+    }
+}
+
 /// Pure, strictly read-only cross-platform evaluator for Decky plugin & Aurora
 /// performance profile overlaps (`P10.08` / `A5`). Performs zero disk, sysfs,
 /// or `/run/vela-npu/power/` I/O.
@@ -1147,7 +1214,12 @@ pub fn transition_runtime_env(
     next_app: Option<AppId>,
     baseline: &RuntimeEnvBaseline,
 ) -> BTreeMap<String, String> {
-    merge_runtime_env(&store.active_profile(next_app), &baseline.0)
+    match next_app.filter(|&id| id != 0) {
+        Some(id) => merge_runtime_env(&store.active_profile(Some(id)), &baseline.0),
+        // The global game profile is a default for the *next child*, not an
+        // environment for the launcher itself after that child exits.
+        None => baseline.0.clone(),
+    }
 }
 
 // ---- Launch Command application & Linux MangoHud discovery ----
@@ -1393,6 +1465,49 @@ mod tests {
         assert_ne!(game["MANGOHUD_CONFIG"], original["MANGOHUD_CONFIG"]);
         for next in [Some(88), None] {
             assert_eq!(transition_runtime_env(&store, next, &baseline), original);
+        }
+    }
+
+    #[test]
+    fn a_override_to_b_global_or_override_to_home_keeps_the_original_environment_and_daemon_scope() {
+        use crate::launch::armada_session::parse_perf_state_str as parse;
+        use ArmadaScopeReceipt as R;
+        let inherited = BTreeMap::from([
+            ("DXVK_HDR".to_owned(), "1".to_owned()), ("TU_DEBUG".to_owned(), "noubwc,global".to_owned()),
+            ("USER_PATH".to_owned(), "/home/player/My Games".to_owned()),
+        ]);
+        let baseline = RuntimeEnvBaseline::from(inherited.clone());
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps60;
+        assert!(store.set_per_game_enabled(11, true));
+        store.update_active(Some(11), |p| p.fps_limit = FpsLimit::Fps30);
+        let da = parse(r#"{"override":{"appid":"11","pid":101,"active":true},"global":{"nice":0}}"#).unwrap();
+        let db = parse(r#"{"override":{"appid":"22","pid":202,"active":true},"global":{"nice":0}}"#).unwrap();
+        let home = parse(r#"{"override":null,"global":{"nice":0}}"#).unwrap();
+        let mut observed = ArmadaScopeReadback::default();
+        let env = |store: &ProfileStore, app| transition_runtime_env(store, app, &baseline);
+        assert_eq!(env(&store, Some(11))["AURORA_PERF_FPS_LIMIT"], "30");
+        assert_eq!(observed.observe(store.active_scope(Some(11)), Some(&da)), R::OverrideFor(11));
+        assert_eq!(env(&store, Some(22))["AURORA_PERF_FPS_LIMIT"], "60");
+        assert_eq!(observed.observe(store.active_scope(Some(22)), Some(&da)), R::OtherOverride(11));
+        assert_eq!(observed.observe(store.active_scope(Some(22)), Some(&home)), R::GlobalRestored);
+        assert!(store.set_per_game_enabled(22, true));
+        store.update_active(Some(22), |p| p.fps_limit = FpsLimit::Fps45);
+        let b = env(&store, Some(22));
+        assert_eq!(b["AURORA_PERF_FPS_LIMIT"], "45");
+        assert_eq!(b["DXVK_HDR"], "1");
+        assert_eq!(b["TU_DEBUG"], "noubwc,global");
+        assert_eq!(observed.observe(store.active_scope(Some(22)), Some(&db)), R::OverrideFor(22));
+        assert_eq!(env(&store, None), inherited);
+        assert_eq!(env(&store, Some(0)), inherited);
+        for (sample, receipt) in [
+            (Some(db), R::OtherOverride(22)), (None, R::NoStateFile),
+            (Some(parse(r#"{"global":{"nice":5}}"#).unwrap()), R::BaselineChanged),
+            (Some(parse(r#"{}"#).unwrap()), R::Unconfirmed),
+            (Some(parse(r#"{"override":{"pid":303},"appid":"22"}"#).unwrap()), R::Unconfirmed),
+            (Some(home), R::GlobalRestored),
+        ] {
+            assert_eq!(observed.observe(ProfileScope::Global, sample.as_ref()), receipt);
         }
     }
 

@@ -35,6 +35,12 @@ pub(crate) mod manage {
 }
 
 type Socket = WebSocketStream<tokio::io::DuplexStream>;
+
+// Memory transport has no kernel peer or authenticated plugin-handler binding.
+// Do not touch host TCP, /proc or device files even when compiled for ARM64.
+async fn verify_loader_peer_procfs(_: &mut Socket) -> Result<(), Failure> {
+    Err(Failure::Unavailable)
+}
 static GATES: AtomicU64 = AtomicU64::new(0);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static SERVER: std::sync::Mutex<Option<JoinHandle<crate::Result<Report>>>> =

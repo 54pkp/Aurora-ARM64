@@ -632,6 +632,9 @@ fn extract_or_load_clip_thumbnail(
     clip_path: &Path,
     clip_stamp: FileStamp,
 ) -> Option<egui::ColorImage> {
+    let still_current = || std::fs::symlink_metadata(clip_path).ok()
+        .and_then(|m| entry_stamp(clip_path.file_name()?, &m)) == Some(clip_stamp);
+    if !still_current() { return None; }
     let cache_dir = default_clip_thumb_cache_dir()?;
     let thumb_path = clip_thumbnail_cache_path(&cache_dir, clip_stamp)?;
     if !std::fs::symlink_metadata(&thumb_path)
@@ -653,7 +656,7 @@ fn extract_or_load_clip_thumbnail(
             "0",
             std::time::Duration::from_secs(2),
         );
-        if ok {
+        if ok && still_current() {
             if std::fs::rename(&tmp_path, &thumb_path).is_err() {
                 let _ = std::fs::remove_file(&tmp_path);
                 return None;
@@ -924,14 +927,17 @@ fn resolve_validated_clip_path(
     Some(validated)
 }
 
+type DecodedEntry = (Option<egui::ColorImage>, FileStamp, Option<u32>);
+
 fn decode_entry(
     dir: &File,
     dir_path: &Path,
     name: &std::ffi::OsStr,
-) -> (Option<FileIdentity>, Result<(Option<egui::ColorImage>, FileStamp), ShotError>) {
+    thumbnail: &mut impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+) -> (Option<FileIdentity>, Result<DecodedEntry, ShotError>) {
     let path = fd(dir).join(name);
     let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
-    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+    let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Err(ShotError::Missing)),
         Err(_) => return (id, Err(ShotError::Corrupt)),
@@ -946,15 +952,25 @@ fn decode_entry(
             return (id, Err(ShotError::Corrupt));
         }
         let clip_stamp = FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
-        let thumb = resolve_validated_clip_path(dir_path, name, &meta)
-            .and_then(|validated| extract_or_load_clip_thumbnail(&validated, clip_stamp));
-        return (id, Ok((thumb, clip_stamp)));
+        let Some(validated) = resolve_validated_clip_path(dir_path, name, &meta) else {
+            return (id, Err(ShotError::Missing));
+        };
+        // Keep preview, measured duration and size tied to the one selected inode.
+        // The directory scan might have run before a trim was published or replaced.
+        let duration = local::media_manager::clip_duration_secs(&mut file);
+        let thumb = thumbnail(&validated, clip_stamp);
+        if std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
+            || resolve_validated_clip_path(dir_path, name, &meta).is_none()
+        {
+            return (id, Err(ShotError::Missing));
+        }
+        return (id, Ok((thumb, clip_stamp, duration)));
     }
     let Some(file_stamp) = stamp(&meta) else {
         return (id, Err(ShotError::Corrupt));
     };
     match Screenshots::decode_file(file, Some((1920, 1200))) {
-        Ok(image) => (id, Ok((Some(image), file_stamp))),
+        Ok(image) => (id, Ok((Some(image), file_stamp, None))),
         Err(_) => (id, Err(ShotError::Corrupt)),
     }
 }
@@ -1073,6 +1089,12 @@ impl Album {
     }
 
     fn load_current(&mut self) -> Option<Result<Option<egui::ColorImage>, ShotError>> {
+        self.load_current_with(extract_or_load_clip_thumbnail)
+    }
+
+    fn load_current_with(&mut self, mut thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>)
+        -> Option<Result<Option<egui::ColorImage>, ShotError>>
+    {
         self.inspected = None;
         self.selected_id = None;
         let mut last_id = None;
@@ -1087,7 +1109,7 @@ impl Album {
             self.at = self.at.min(self.names.len() - 1);
             let res = match self.entry_dir(self.at) {
                 Some((dir_fd, dir_path)) => {
-                    let (id, result) = decode_entry(dir_fd, dir_path, self.names[self.at].as_os_str());
+                    let (id, result) = decode_entry(dir_fd, dir_path, self.names[self.at].as_os_str(), &mut thumbnail);
                     last_id = id;
                     result
                 }
@@ -1117,7 +1139,9 @@ impl Album {
         self.selected_id = last_id;
         self.label = display_name(&self.names, self.at);
         match outcome {
-            Some(Ok((image, file_stamp))) => {
+            Some(Ok((image, file_stamp, duration))) => {
+                self.sizes[self.at] = file_stamp.2;
+                self.durations[self.at] = duration;
                 self.inspected = Some(file_stamp);
                 Some(Ok(image))
             }
@@ -1410,11 +1434,14 @@ struct TrimCompletion {
     source: PathBuf,
     before: recording::TrimSourceStamp,
     output: PathBuf,
+    published: recording::TrimSourceStamp,
 }
 
 impl TrimCompletion {
     fn verified_path(&self) -> Result<PathBuf, &'static str> {
-        if self.output.parent() != self.source.parent() {
+        if self.output.parent() != self.source.parent()
+            || recording::TrimSourceStamp::read(&self.output)? != self.published
+        {
             return Err(t!("Could not publish clip without overwriting media"));
         }
         self.before.checked_output(&self.source, &self.output)
@@ -1454,6 +1481,7 @@ pub(in crate::bigpicture) struct Gallery {
     trim: Option<TrimModalState>,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
+    pending_trim_stamp: Option<recording::TrimSourceStamp>,
     pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
     pub(in crate::bigpicture) step: i8,
@@ -1754,6 +1782,7 @@ impl Gallery {
         }
         // Ignore a scan started before the save and scan the new file's scope.
         self.pending = None;
+        self.pending_trim_stamp = None;
         self.pending_focus_clip = Some(path);
     }
 
@@ -1820,6 +1849,7 @@ impl Gallery {
         self.confirm = None;
         self.trim = None;
         self.pending_focus_clip = None;
+        self.pending_trim_stamp = None;
         self.pending_clip_op = None;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
         self.pending_playback = None;
@@ -1990,6 +2020,7 @@ impl Gallery {
                 (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
             })
         };
+        let trim_stamp = self.pending_trim_stamp.take();
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
         });
@@ -2009,7 +2040,10 @@ impl Gallery {
             let result = album.map(|a| {
                 a.map(|mut a| {
                     let base = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
-                    let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)));
+                    let verified_trim = |path: &Path| trim_stamp.is_none_or(|expected|
+                        recording::TrimSourceStamp::read(path).ok() == Some(expected));
+                    let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)))
+                        .filter(|&i| a.entry_path(i).is_some_and(|p| verified_trim(&p)));
                     a.at = if let Some(i) = wanted {
                         i
                     } else if let Some(target_idx) = select_index {
@@ -2022,7 +2056,7 @@ impl Gallery {
                     let target_path = wanted.and_then(|i| a.entry_path(i));
                     let image = a.load_current();
                     // load_current can remove a disappearing file and pick its neighbour.
-                    let focus_new_clip = target_path.is_some() && a.inspected.is_some()
+                    let focus_new_clip = a.inspected.is_some() && target_path.as_deref().is_some_and(verified_trim)
                         && a.entry_path(a.at) == target_path;
                     (a, image, focus_new_clip)
                 })
@@ -2054,7 +2088,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 // A stale/aliased result must not claim success or move focus.
                 match done.verified_path() {
                     Ok(path) => {
-                        bp.media.clip_saved(path, id);
+                        bp.media.clip_saved(path.clone(), id);
+                        if bp.media.pending_focus_clip.as_ref() == Some(&path) {
+                            bp.media.pending_trim_stamp = Some(done.published);
+                        }
                         f.app.toast(f.now, t!("Clip saved locally"), "");
                     }
                     Err(message) => f.app.toast(f.now, message, ""),
@@ -2430,7 +2467,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     f.app._rt.spawn_blocking(move || {
                         let res = recording::TrimSourceStamp::read(&source).and_then(|before| {
                             let output = RecordingManager::trim_clip_local(&source, trim_range)?;
-                            Ok(TrimCompletion { source, before, output })
+                            let published = recording::TrimSourceStamp::read(&output)?;
+                            Ok(TrimCompletion { source, before, output, published })
                         });
                         let _ = tx.send(res);
                         ctx_bg.request_repaint();
@@ -4296,6 +4334,78 @@ mod tests {
     }
 
     #[test]
+    fn published_trim_refreshes_selected_index_thumbnail_duration_and_source_digest_together() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        let source = rec.join("aurora_clip_42_100.mp4");
+        let output = rec.join("aurora_clip_42_100_trim_1_3.mp4");
+        let movie = |secs: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&36u32.to_be_bytes()); b.extend_from_slice(b"moov");
+            b.extend_from_slice(&28u32.to_be_bytes()); b.extend_from_slice(b"mvhd");
+            for x in [0u32, 0, 0, 1000, secs * 1000] { b.extend_from_slice(&x.to_be_bytes()); }
+            b
+        };
+        std::fs::write(&source, movie(4)).unwrap();
+        let hash = Sha256::digest(std::fs::read(&source).unwrap());
+        let before = recording::TrimSourceStamp::read(&source).unwrap();
+        std::fs::write(&output, movie(2)).unwrap();
+        let done = TrimCompletion { source: source.clone(), before, output: output.clone(),
+            published: recording::TrimSourceStamp::read(&output).unwrap() };
+        let mut want = Some(done.verified_path().unwrap());
+        let mut album = scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
+            SortOrder::Name, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        album.at = take_clip_focus_index(&mut want, (0..album.names.len()).map(|i| album.entry_path(i))).unwrap();
+        assert_ne!(album.entry_path(0).unwrap(), output);
+        assert_eq!(album.entry_path(album.at).as_ref(), Some(&output));
+        album.durations[album.at] = Some(99); // stale scan must not win at preview delivery
+        let mut keyed = None;
+        let image = album.load_current_with(|path, stamp| {
+            assert_eq!(path, output);
+            keyed = Some(clip_thumbnail_cache_key(stamp));
+            Some(egui::ColorImage::filled([2, 1], Color32::RED))
+        }).unwrap().unwrap().unwrap();
+        assert_eq!(image.pixels, vec![Color32::RED; 2]);
+        assert_eq!(album.durations[album.at], Some(2));
+        assert_eq!(album.durations[0], Some(4));
+        assert_eq!(album.current_local_path(), Some(output));
+        assert_eq!(keyed, album.inspected.map(clip_thumbnail_cache_key));
+        assert_ne!(keyed, entry_stamp(source.file_name().unwrap(), &source.metadata().unwrap()).map(clip_thumbnail_cache_key));
+        assert_eq!(Sha256::digest(std::fs::read(source).unwrap()), hash);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gallery_back_stops_the_owned_player_and_its_stderr_holding_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_path = tmp.path().join("synthetic-helper");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 15 & echo $! > \"$1\"; wait", "synthetic-player"]).arg(&pid_path);
+        let (tx, rx) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut gallery = Gallery { pending_playback: Some(PendingPlayback { origin: clip_play_action_id(),
+            tile_source: None, result: rx, cancel: Arc::clone(&cancel) }), ..Gallery::default() };
+        let stop = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || { let _ = tx.send(run_clip_player(cmd, true, &stop)); });
+        let start = std::time::Instant::now();
+        let helper: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_path).ok().and_then(|p| p.trim().parse().ok()) { break pid; }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.pending_playback.is_some()); // cannot overlap another player until it is reaped
+        worker.join().unwrap();
+        assert_eq!(gallery.finish_playback(), Some((clip_play_action_id(), None)));
+        // Only a reaped or already-dead child may remain; init may not have collected its zombie yet.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{helper}/stat")) {
+            assert!(stat.rsplit_once(") ").is_some_and(|(_, tail)| tail.starts_with("Z ") || tail.starts_with("X ")));
+        }
+    }
+
+    #[test]
     fn original_tile_is_resolved_after_reordering_on_end_cancel_or_decode_error() {
         let tmp = tempfile::tempdir().unwrap();
         let rec = tmp.path().join("recordings");
@@ -4336,10 +4446,14 @@ mod tests {
         std::fs::write(&source, b"original synthetic recording").unwrap();
         let before = recording::TrimSourceStamp::read(&source).unwrap();
         std::fs::write(&out, b"new synthetic trim").unwrap();
-        let result = |output: &Path| TrimCompletion { source: source.clone(), before, output: output.to_owned() };
+        let published = recording::TrimSourceStamp::read(&out).unwrap();
+        let result = |output: &Path| TrimCompletion { source: source.clone(), before, output: output.to_owned(), published };
         assert_eq!(result(&out).verified_path(), Ok(out.clone()));
         assert!(result(&source).verified_path().is_err());
         assert!(result(&root.path().join("other/foreign.mp4")).verified_path().is_err());
+        std::fs::write(&out, b"replacement output at the same name").unwrap();
+        assert_eq!(recording::TrimSourceStamp::read(&source).unwrap(), before);
+        assert!(result(&out).verified_path().is_err());
         let alias = root.path().join("alias.mp4");
         std::fs::hard_link(&source, &alias).unwrap();
         let fresh = recording::TrimSourceStamp::read(&source).unwrap();

@@ -406,14 +406,22 @@ mod tests {
         assert!(stage.is_dir() && !game.join("data.bin").exists());
         let part = stage.join("0");
         fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"abcdBAD!", 0).unwrap();
-        let partial = Arc::new(depot::Progress::default());
-        assert!(attempt(parts(), partial.clone()).await.is_err());
-        assert_eq!(partial.bytes_reused.load(Ordering::Relaxed), 4);
-        assert_eq!(partial.downloaded.load(Ordering::Relaxed), 0);
-        assert!(!game.join("data.bin").exists());
+        // Reopen while still offline a second time: no growth from a prior
+        // session, no synthetic wire bytes, no publication of the bad prefix.
+        for _ in 0..2 {
+            let partial = Arc::new(depot::Progress::default());
+            assert!(attempt(parts(), partial.clone()).await.is_err());
+            assert_eq!(partial.bytes_reused.load(Ordering::Relaxed), 4);
+            assert_eq!(partial.disk_done.load(Ordering::Relaxed), 4);
+            assert_eq!(partial.downloaded.load(Ordering::Relaxed), 0);
+            assert!(part.is_file() && !game.join("data.bin").exists());
+        }
         fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"wxyz", 4).unwrap();
-        let report = attempt(parts(), Arc::new(depot::Progress::default())).await.unwrap();
+        let resumed = Arc::new(depot::Progress::default());
+        let report = attempt(parts(), resumed.clone()).await.unwrap();
         assert_eq!((report.reused_bytes, report.downloaded_bytes), (8, 0));
+        assert_eq!(resumed.disk_done.load(Ordering::Relaxed), 8);
+        assert_eq!(resumed.downloaded.load(Ordering::Relaxed), 0);
         assert_eq!(fs::read(game.join("data.bin")).unwrap(), payload);
     }
 

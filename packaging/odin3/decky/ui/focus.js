@@ -408,6 +408,36 @@ function horizontalFlow(from) {
   return display === "flex" && (flexDirection === "row" || flexDirection === "row-reverse") ? parent : null;
 }
 
+// Scope two-dimensional navigation to the nearest declared/CSS grid. A
+// slightly enlarged focused card can overlap its neighbor's facing edge.
+function gridOf(node, root) {
+  if (node.matches("[role=tab]")) return; // a tablist inside a grid still owns its horizontal sequence
+  for (let el = node.parentElement; el && root?.contains(el); el = el.parentElement) {
+    if (el.matches("[role=tablist]")) return;
+    if (el.matches("[role=grid],[data-decky-flow=grid]") ||
+        ["grid", "inline-grid"].includes(getComputedStyle(el).display)) return el;
+    if (el === root) break;
+  }
+}
+
+function gridPeer(items, root, grid, from, axis, positive) {
+  const [start, end, low, high] = axis, a = from.getBoundingClientRect();
+  let best, bestGap = Infinity, bestCenter = Infinity;
+  for (const node of items) {
+    if (node === from || node.contains(from) || from.contains(node) || gridOf(node, root) !== grid) continue;
+    const b = node.getBoundingClientRect();
+    const advance = (b[start] + b[end] - a[start] - a[end]) * (positive ? 0.5 : -0.5);
+    const overlap = Math.min(a[high], b[high]) - Math.max(a[low], b[low]);
+    if (!(advance > 1 && overlap > 0)) continue; // no diagonal wrap into another row/column
+    const gap = Math.max(0, positive ? b[start] - a[end] : a[start] - b[end]);
+    const center = Math.abs(b[low] + b[high] - a[low] - a[high]) / 2;
+    if (gap < bestGap || (gap === bestGap && center < bestCenter)) {
+      best = node; bestGap = gap; bestCenter = center;
+    }
+  }
+  return best;
+}
+
 // Compare facing edges first. Rows can contain controls of very different widths.
 function neighbor(root, from, key) {
   const horizontal = key === "left" || key === "right";
@@ -415,11 +445,19 @@ function neighbor(root, from, key) {
   const axis = horizontal ? ["left", "right", "top", "bottom"] : ["top", "bottom", "left", "right"];
   const [start, end, low, high] = axis;
   const a = from.getBoundingClientRect();
+  const items = candidates(root), grid = gridOf(from, root);
+  if (grid) {
+    const peer = gridPeer(items, root, grid, from, axis, positive);
+    if (peer || horizontal) return peer;
+    // Up/down may leave the grid for the settings list, never jump to a
+    // diagonal card just because its column has no next row.
+  }
   const field = !horizontal && from.closest(".dfl-field");
   const flow = horizontal && horizontalFlow(from);
   const fallback = [];
   let best, distance = Infinity;
-  for (const node of candidates(root)) {
+  for (const node of items) {
+    if (grid && grid.contains(node)) continue;
     if (node === from || node.contains(from) || from.contains(node)) continue;
     const b = node.getBoundingClientRect();
     const gap = positive ? b[start] - a[end] : a[start] - b[end];
@@ -448,14 +486,17 @@ function neighbor(root, from, key) {
   return best ?? fallback.sort((x, y) => x.step - y.step)[0]?.node;
 }
 
-function scroll(node, delta) {
+function scroll(node, delta, horizontal = false) {
   const root = scope();
   if (node === root) node = root.querySelector(".dfl-card") ?? root;
   for (let parent = node; parent && root?.contains(parent); parent = parent.parentElement) {
-    if (parent.scrollHeight <= parent.clientHeight || !/auto|scroll/.test(getComputedStyle(parent).overflowY)) continue;
-    const before = parent.scrollTop;
-    parent.scrollTop += delta;
-    if (parent.scrollTop !== before) {
+    const extent = horizontal ? parent.scrollWidth - parent.clientWidth : parent.scrollHeight - parent.clientHeight;
+    const pos = horizontal ? "scrollLeft" : "scrollTop";
+    const style = getComputedStyle(parent);
+    if (!(extent > 0) || !/auto|scroll/.test(horizontal ? style.overflowX : style.overflowY)) continue;
+    const before = parent[pos];
+    parent[pos] += delta; // browser clamps, including RTL scrollLeft
+    if (parent[pos] !== before) {
       dirty();
       return;
     }
@@ -501,12 +542,12 @@ export function move(key) {
       if (current.step?.toLowerCase() === "any") {
         // Native stepUp/stepDown throw on continuous sliders.
         const span = Number(current.max || 100) - Number(current.min || 0);
-        writeValue(current, current.valueAsNumber + (key === "left" ? -span : span) / 100);
+        flushSync(() => writeValue(current, current.valueAsNumber + (key === "left" ? -span : span) / 100));
         return;
       }
       const before = current.value;
       if (key === "left") current.stepDown(); else current.stepUp();
-      if (before !== current.value) current.dispatchEvent(new Event("input", {bubbles: true}));
+      if (before !== current.value) flushSync(() => current.dispatchEvent(new Event("input", {bubbles: true})));
     }
     return;
   }
@@ -520,8 +561,9 @@ export function move(key) {
   if (key === "down" && !current.matches("button,input,textarea,select") && candidates(current).length) {
     return takeFocus(current);
   }
-  if (!focus(neighbor(root, current, key)) && (key === "down" || key === "up")) {
-    scroll(current, key === "down" ? 140 : -140);
+  if (!focus(neighbor(root, current, key))) {
+    if (key === "down" || key === "up") scroll(current, key === "down" ? 140 : -140);
+    else if (gridOf(current, root)) scroll(current, key === "right" ? 140 : -140, true);
   }
 }
 

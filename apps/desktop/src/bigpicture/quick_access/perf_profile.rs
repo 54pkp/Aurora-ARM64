@@ -26,8 +26,10 @@ use super::{
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
-    default_profiles_path, load_from_path, RuntimeEnvBaseline, transition_runtime_env, save_to_path,
+    default_profiles_path, load_from_path, save_to_path,
 };
+#[cfg(test)]
+use client::perf_profile::{RuntimeEnvBaseline, transition_runtime_env};
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
@@ -629,6 +631,79 @@ struct PendingConflictProbe {
     rx: oneshot::Receiver<ConflictProbeReply>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReceiptTag {
+    running: Option<AppId>,
+    revision: u64,
+    expected: ProfileScope,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ScopeReceiptProbe {
+    tag: Option<ReceiptTag>,
+    pending: Option<oneshot::Receiver<(ReceiptTag, Result<Option<client::armada_session::ArmadaPerfState>, String>)>>,
+    tracker: client::perf_profile::ArmadaScopeReadback,
+    last: Option<client::perf_profile::ArmadaScopeReceipt>,
+    attempts: u8,
+    next: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopeReceiptProbe {
+    fn bind(&mut self, tag: ReceiptTag) {
+        if self.tag != Some(tag) {
+            self.pending = None;
+            self.last = None;
+            self.attempts = 0;
+            self.next = None;
+            self.tag = Some(tag);
+        }
+    }
+
+    fn accept(&mut self, tag: ReceiptTag,
+        sample: Result<Option<client::armada_session::ArmadaPerfState>, String>) {
+        if self.tag != Some(tag) { return; }
+        use client::perf_profile::ArmadaScopeReceipt as R;
+        let receipt = match sample {
+            Ok(state) => self.tracker.observe(tag.expected, state.as_ref()),
+            Err(_) => R::Unconfirmed,
+        };
+        if self.last != Some(receipt) {
+            tracing::info!(target: "aurora-perf", running = ?tag.running, revision = tag.revision,
+                expected = ?tag.expected, ?receipt, "Armada scope readback");
+            self.last = Some(receipt);
+        }
+    }
+
+    fn poll(&mut self, tag: ReceiptTag, frame: &Frame<'_>, ctx: &egui::Context) {
+        use client::perf_profile::ArmadaScopeReceipt as R;
+        self.bind(tag);
+        if let Some(mut rx) = self.pending.take() {
+            match rx.try_recv() {
+                Ok((issued, sample)) => self.accept(issued, sample),
+                Err(oneshot::error::TryRecvError::Closed) => self.accept(tag, Err(String::new())),
+                Err(oneshot::error::TryRecvError::Empty) => { self.pending = Some(rx); return; }
+            }
+        }
+        // Bounded retries accommodate pidfd cleanup lag without turning missing
+        // or malformed service data into success. Never send a privileged request.
+        if self.attempts >= 5 || matches!(self.last, Some(R::OverrideFor(_) | R::GlobalObserved | R::GlobalRestored)) { return; }
+        let now = Instant::now();
+        if let Some(next) = self.next && next > now { ctx.request_repaint_after(next - now); return; }
+        self.attempts += 1;
+        self.next = Some(now + Duration::from_millis(500));
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        frame.app._rt.spawn_blocking(move || {
+            let sample = client::armada_session::read_default_perf_state();
+            if tx.send((tag, sample)).is_ok() { ctx.request_repaint(); }
+        });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
@@ -663,6 +738,8 @@ pub(super) struct Panel {
     cached_plugins: Vec<String>,
     #[cfg(target_os = "linux")]
     armada_tweaks_active: bool,
+    #[cfg(target_os = "linux")]
+    scope_receipt: ScopeReceiptProbe,
 }
 
 impl Panel {
@@ -719,6 +796,7 @@ impl Panel {
             self.conflict_probe_pending = None;
             self.cached_plugins.clear();
             self.armada_tweaks_active = false;
+            self.scope_receipt = ScopeReceiptProbe::default();
         }
     }
 
@@ -740,6 +818,7 @@ impl Panel {
             self.last_app = normalized;
             trace_scope(&self.store, normalized, "observe_app", self.loaded && self.pending_load.is_none(), None);
             self.armada_pending = None;
+            self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
             self.armada_apply_pending = None;
             self.armada_unconfirmed = None;
             self.armada_requested = false;
@@ -1066,6 +1145,13 @@ impl Panel {
         {
             let _ = self.poll_conflict_probe(active_app, &f.app.state);
             self.ensure_conflict_probe(isolated, f, rows.ui.ctx().clone());
+            if !isolated && self.loaded {
+                // A detail-page edit is not a launch. Only the real running
+                // game/revision is evidence for validating the daemon receipt.
+                let running = f.app.state.playing.filter(|id| *id != 0);
+                let tag = ReceiptTag { running, revision: f.app.state.playing_revision, expected: self.store.active_scope(running) };
+                self.scope_receipt.poll(tag, f, rows.ui.ctx());
+            }
         }
 
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
@@ -1173,7 +1259,9 @@ impl Panel {
         }
 
         #[cfg(target_os = "linux")]
-        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed())) {
+        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed())
+            || (self.scope_receipt.attempts >= 2 && matches!(self.scope_receipt.last, Some(
+                client::perf_profile::ArmadaScopeReceipt::OtherOverride(_) | client::perf_profile::ArmadaScopeReceipt::BaselineChanged)))) {
             rows.note(t!("Hardware did not confirm the requested performance settings."));
         }
 
@@ -1398,7 +1486,8 @@ impl Panel {
                 }
             }
         }
-        let env_overrides = transition_runtime_env(&self.store, active_app, &RuntimeEnvBaseline::default());
+        // This is a next-launch preview, not a write to the Home environment.
+        let env_overrides = client::perf_profile::export_env(&self.store.active_profile(active_app), &Default::default());
         if self.save_error {
             rows.note(t!("Could not save performance profile. Changes remain active for this session."));
         } else if self.corrupt_fallback {
@@ -1649,6 +1738,41 @@ mod tests {
         GameProfileEntry, PROFILES_FILENAME, build_runtime_env, clear_runtime_overrides, is_protected_env_key,
         merge_runtime_env,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_a_and_relaunch_receipts_cannot_replace_b_or_home_readback() {
+        use client::armada_session::parse_perf_state_str as parse;
+        use client::perf_profile::ArmadaScopeReceipt as R;
+        let a = ReceiptTag { running: Some(11), revision: 10, expected: ProfileScope::PerGame(11) };
+        let b = ReceiptTag { running: Some(22), revision: 11, expected: ProfileScope::Global };
+        let home = ReceiptTag { running: None, revision: 12, expected: ProfileScope::Global };
+        let new_a = ReceiptTag { revision: 13, ..a };
+        let a_file = parse(r#"{"override":{"appid":"11","pid":110},"global":{"nice":0}}"#).unwrap();
+        let clean = parse(r#"{"override":null,"global":{"nice":0}}"#).unwrap();
+        let mut probe = ScopeReceiptProbe::default();
+        probe.bind(a);
+        probe.accept(a, Ok(Some(a_file.clone())));
+        assert_eq!(probe.last, Some(R::OverrideFor(11)));
+        probe.bind(b);
+        probe.accept(a, Ok(Some(a_file.clone())));
+        assert!(probe.last.is_none());
+        probe.accept(b, Ok(Some(a_file.clone())));
+        assert_eq!(probe.last, Some(R::OtherOverride(11)));
+        probe.accept(b, Ok(Some(clean.clone())));
+        assert_eq!(probe.last, Some(R::GlobalRestored));
+        probe.bind(home);
+        probe.accept(b, Ok(Some(clean.clone())));
+        assert!(probe.last.is_none());
+        probe.accept(home, Err("unavailable".into()));
+        assert_eq!(probe.last, Some(R::Unconfirmed));
+        probe.accept(home, Ok(Some(clean)));
+        // The actual A -> global restoration was already observed while B ran.
+        assert_eq!(probe.last, Some(R::GlobalObserved));
+        probe.bind(new_a);
+        probe.accept(a, Ok(Some(a_file)));
+        assert!(probe.last.is_none());
+    }
 
     #[test]
     fn per_game_profiles_are_strictly_isolated_by_app_id() {

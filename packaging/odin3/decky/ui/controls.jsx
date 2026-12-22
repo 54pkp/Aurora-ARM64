@@ -83,7 +83,8 @@ function Pad({element: Tag, base, props, children}) {
       target.removeEventListener("aurora-blur", lost);
     };
   });
-  const flow = props["flow-children"];
+  const flow = props["flow-children"] ?? props.flowChildren;
+  const grid = flow === "grid" || props.role === "grid" || ["grid", "inline-grid"].includes(props.style?.display);
   return <Tag {...domProps(props)} ref={node} tabIndex={tabIndex}
     type={button ? "button" : undefined} disabled={button && disabled || undefined}
     aria-disabled={disabled || props["aria-disabled"]}
@@ -92,7 +93,7 @@ function Pad({element: Tag, base, props, children}) {
     data-decky-ok={props.onOKButton && !click && tabIndex >= 0 ? true : undefined}
     data-decky-group={!button && !click && !props.onOKButton && tabIndex >= 0 || undefined}
     data-decky-fallback={props.focusableIfEmpty || undefined}
-    data-decky-flow={flow} data-decky-preferred={props.preferredFocus || undefined}
+    data-decky-flow={grid ? "grid" : flow} data-decky-preferred={props.preferredFocus || undefined}
     data-decky-no-ring={props.noFocusRing || undefined}
     className={classes(base, props.className, focused && "gpfocus", focused && props.focusClassName)}
     onFocus={event => { props.onFocus?.(event); gained(event); }}
@@ -229,10 +230,8 @@ export function TextField({value, defaultValue, label, description, type, bIsPas
 
 export function SliderField({value, min = 0, max = 100, step = 1, disabled, onChange, label, description,
   showValue, valueSuffix, renderValue, notchLabels, notchCount, notchTicksVisible, validValues, ...props}) {
-  React.useLayoutEffect(() => {
-    scheduleFocus();
-    return scheduleFocus;
-  }, [disabled]);
+  const locked = disabled || readOnly || props.readOnly || props["aria-disabled"] === true || props["aria-disabled"] === "true";
+  useFocusRecovery(props, locked);
   const choices = Array.isArray(validValues) && validValues.length ? validValues : null;
   const position = choices ? Math.max(0, choices.indexOf(value)) : value;
   const formatted = renderValue ? renderValue(value) : <>{value}{valueSuffix}</>;
@@ -241,7 +240,7 @@ export function SliderField({value, min = 0, max = 100, step = 1, disabled, onCh
     <div className="dfl-split"><span>{label}</span><output>{formatted}</output></div> : label}
     description={description} disabled={disabled}>
     <input className="dfl-slider" type="range" min={choices ? 0 : min} max={choices ? choices.length - 1 : max}
-      step={choices ? 1 : step} value={position ?? min} disabled={disabled || readOnly}
+      step={choices ? 1 : step} value={position ?? min} disabled={locked}
       aria-label={typeof label === "string" ? label : props["aria-label"]}
       aria-valuetext={String(value ?? "")}
       onChange={event => onChange?.(choices ? choices[event.target.valueAsNumber] : event.target.valueAsNumber)}/>

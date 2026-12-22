@@ -26,13 +26,14 @@ function snapshot(data, scope) {
       !Object.hasOwn(data, "accountScope") || data.accountScope !== scope ||
       !Object.hasOwn(data, "apps") || !Object.hasOwn(data, "collections") || !Array.isArray(data.apps) ||
       !Array.isArray(data.collections) || data.collections.length > MAX_COLLECTIONS) return;
-  const visible = new Set(), names = new Set(), records = new Map();
+  const seenApps = new Set(), visible = new Set(), names = new Set(), records = new Map();
   for (const app of data.apps) {
     if (!app || !Object.hasOwn(app, "appid") || !Object.hasOwn(app, "display_name")) return;
     const id = app.appid;
-    if (!Number.isInteger(id) || !appId(id) || visible.has(id) || app.hidden || app.private ||
+    if (!Number.isInteger(id) || !appId(id) || seenApps.has(id) || app.hidden || app.private ||
         (app.app_type !== undefined && !Number.isInteger(app.app_type)) ||
         typeof app.display_name !== "string") return;
+    seenApps.add(id);
     if (!app.display_name.trim()) continue;
     visible.add(id);
   }
@@ -55,13 +56,51 @@ function snapshot(data, scope) {
     }
     if (!validMembers) continue;
     names.add(name.toLowerCase());
-    records.set(id, {id, name, members});
+    records.set(id, {id, name, members, disclosed: true});
   }
-  return records;
+  return {records, visible};
 }
 
 export function createCollections(bridge, apps, scope, hasLogin = () => false) {
-  let active = true, records;
+  let active = true, records, visible;
+  const operations = new Map(), deleted = new Map();
+  const allowedId = value => {
+    const id = extractAppId(value);
+    return id && visible?.has(id) ? id : undefined;
+  };
+  const keyFor = name => name.toLowerCase();
+  // Share only an identical, still-pending request for this projection. Never
+  // convert a staged proposal/denial into a successful durable receipt.
+  function submit(source, name, method, appids, validate) {
+    if (source !== records || !canWrite()) throw bridge.failure("collectionStore");
+    const key = keyFor(name);
+    const signature = JSON.stringify([method, appids && [...appids].sort((a, b) => a - b)]);
+    const other = operations.get(key);
+    if (other) {
+      if (other.source === source && other.signature === signature) return other.promise;
+      throw bridge.failure("collectionStore");
+    }
+    const args = appids ? {name, appids} : {name};
+    const promise = bridge.write(method, args, validate).then(result => {
+      if (source !== records || !canWrite()) throw bridge.failure("collectionStore");
+      return result;
+    });
+    const entry = {source, signature, promise};
+    operations.set(key, entry);
+    const finish = () => { if (operations.get(key) === entry) operations.delete(key); };
+    promise.then(finish, finish);
+    return promise;
+  }
+  function receipt(result, name, id, count, removal = false) {
+    if (result === true) return id !== undefined || removal; // legacy explicit acknowledgement
+    if (!result || typeof result !== "object" || result.ok !== true || result.saved === false ||
+        result.requiresNativeReview === true || (result.name !== undefined && result.name !== name)) return false;
+    if (result.id !== undefined && (typeof result.id !== "string" || !result.id.trim() ||
+        result.id.trim() !== result.id || /\p{Cc}/u.test(result.id) || (id !== undefined && result.id !== id))) return false;
+    if (count !== undefined && result.count !== undefined && result.count !== count) return false;
+    if (removal) return result.deleted !== false || result.alreadyAbsent === true;
+    return id !== undefined || typeof result.id === "string";
+  }
   function ready() {
     if (!records) throw bridge.failure("collectionStore");
     return records;
@@ -76,7 +115,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     const staged = new Set();
     const removed = new Set();
     let currentId = id;
-    let currentMembers = members;
+    let currentMembers = members, edits = 0;
     function current() {
       if (source !== records) throw bridge.failure("collectionStore");
     }
@@ -92,12 +131,12 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       }),
       AddApps(additions) {
         current();
-        if (readOnlyRow || !canWrite() || !Array.isArray(additions)) {
+        if (readOnlyRow || !canWrite() || !Array.isArray(additions) || additions.length > MAX_SYNC_APPIDS * 2) {
           throw bridge.failure("collectionStore.AddApps");
         }
         const validated = [];
         for (const item of additions) {
-          const parsed = extractAppId(item);
+          const parsed = allowedId(item);
           if (!parsed) throw bridge.failure("collectionStore.AddApps");
           validated.push(parsed);
         }
@@ -107,6 +146,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (combined.size > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.AddApps");
         }
+        edits++;
         for (const parsed of validated) {
           removed.delete(parsed);
           staged.add(parsed);
@@ -114,15 +154,16 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       },
       RemoveApps(removals) {
         current();
-        if (readOnlyRow || !canWrite() || !Array.isArray(removals)) {
+        if (readOnlyRow || !canWrite() || !Array.isArray(removals) || removals.length > MAX_SYNC_APPIDS * 2) {
           throw bridge.failure("collectionStore.RemoveApps");
         }
         const validated = [];
         for (const item of removals) {
-          const parsed = extractAppId(item);
+          const parsed = allowedId(item);
           if (!parsed) throw bridge.failure("collectionStore.RemoveApps");
           validated.push(parsed);
         }
+        edits++;
         for (const parsed of validated) {
           staged.delete(parsed);
           removed.add(parsed);
@@ -138,24 +179,28 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (appids.length > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.Save");
         }
-        const res = await bridge.write(
-          "collection_sync_local",
-          {name: cleanName, appids},
-          result =>
-            result === true ||
-            (!!result &&
-              typeof result === "object" &&
-              result.ok === true &&
-              typeof result.id === "string" &&
-              result.id.trim().length > 0),
-        );
-        current();
-        if (res && typeof res === "object" && typeof res.id === "string") {
-          currentId = res.id.trim();
+        if (currentId !== undefined && !source.has(currentId)) throw bridge.failure("collectionStore.Save");
+        const key = keyFor(cleanName);
+        const known = currentId === undefined ? [...source.values()].find(row => keyFor(row.name) === key) : source.get(currentId);
+        // A complete host snapshot can prove this is already the desired
+        // shelf. A prior staged/local optimistic projection cannot.
+        if (!operations.has(key) && known?.disclosed && known.members.size === appids.length &&
+            appids.every(value => known.members.has(value))) {
+          currentId = known.id; currentMembers = known.members; staged.clear(); removed.clear();
+          return true;
         }
+        const revision = edits;
+        const res = await submit(source, cleanName, "collection_sync_local", appids, result => {
+          if (!receipt(result, cleanName, currentId, appids.length)) return false;
+          const target = source.get(result?.id ?? currentId);
+          return !target || keyFor(target.name) === key;
+        });
+        current();
+        if (res && typeof res === "object" && typeof res.id === "string") currentId = res.id;
         currentMembers = new Set(appids);
-        staged.clear();
-        removed.clear();
+        // Do not drop edits made while confirmation was open.
+        if (edits === revision) { staged.clear(); removed.clear(); }
+        deleted.delete(keyFor(cleanName));
         if (currentId !== undefined && records) {
           records.set(currentId, {id: currentId, name: cleanName, members: currentMembers});
         }
@@ -167,15 +212,17 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (readOnlyRow || !canWrite() || !cleanName) {
           throw bridge.failure("collectionStore.Delete");
         }
-        await bridge.write(
-          "collection_delete_local",
-          {name: cleanName},
-          result => result === true || (!!result && typeof result === "object" && result.ok === true),
-        );
-        current();
-        if (currentId !== undefined && records) {
-          records.delete(currentId);
+        if (currentId === undefined) throw bridge.failure("collectionStore.Delete");
+        const key = keyFor(cleanName);
+        if (!source.has(currentId)) {
+          if (deleted.get(key)?.id === currentId) return true;
+          throw bridge.failure("collectionStore.Delete");
         }
+        await submit(source, cleanName, "collection_delete_local", undefined,
+          result => receipt(result, cleanName, currentId, undefined, true));
+        current();
+        records.delete(currentId);
+        deleted.set(key, {id: currentId, name: cleanName});
         staged.clear();
         removed.clear();
         currentMembers = new Set();
@@ -186,7 +233,11 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
 
   const store = bridge.api("collectionStore", {
     get allGamesCollection() {
-      return (records || (scope === undefined && hasLogin())) && apps.loaded ? {allApps: apps.all()} : undefined;
+      if (!(records || (scope === undefined && hasLogin())) || !apps.loaded) return undefined;
+      const rows = apps.publicForCollections ? apps.publicForCollections() : apps.all();
+      const allApps = Object.freeze(rows.filter(row => (!visible || visible.has(row.appid))
+        && typeof row.display_name === "string" && row.display_name.trim()));
+      return Object.freeze({allApps});
     },
     get userCollections() {
       return records ? Object.freeze([...records.values()].map(row => open(row))) : Object.freeze([]);
@@ -199,22 +250,45 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       return row && open(row);
     },
     GetUserCollectionsByName(name) {
-      return [...ready().values()].filter(row => row.name === name).map(row => open(row));
+      const map = ready(), clean = validateCollectionName(name);
+      return clean ? [...map.values()].filter(row => keyFor(row.name) === keyFor(clean)).map(row => open(row)) : [];
     },
-    NewUnsavedCollection(name, _filter, initialApps = []) {
+    NewUnsavedCollection(name, filter, initialApps) {
       ready();
       const cleanName = validateCollectionName(name);
       if (!canWrite() || !cleanName) {
         throw bridge.failure("collectionStore.NewUnsavedCollection");
       }
-      if (initialApps !== undefined && initialApps !== null && !Array.isArray(initialApps)) {
+      if (initialApps != null && (!Array.isArray(initialApps) || initialApps.length > MAX_SYNC_APPIDS * 2)) {
         throw bridge.failure("collectionStore.NewUnsavedCollection");
       }
+      // Materialize only the bounded, static public predicates we can evaluate.
+      // Unknown dynamic Steam filters never become an unfiltered writable shelf.
+      let selected;
+      if (filter != null) {
+        if (typeof filter !== "object" || Array.isArray(filter) ||
+            ![null, Object.prototype].includes(Object.getPrototypeOf(filter)) ||
+            Object.keys(filter).some(k => !["appids", "app_type", "installed"].includes(k)) ||
+            (Object.hasOwn(filter,"app_type") && !Number.isInteger(filter.app_type)) ||
+            (Object.hasOwn(filter,"installed") && typeof filter.installed !== "boolean") ||
+            (Object.hasOwn(filter,"appids") && (!Array.isArray(filter.appids) || filter.appids.length > MAX_SYNC_APPIDS ||
+              !filter.appids.every(allowedId)))) throw bridge.failure("collectionStore.NewUnsavedCollection");
+        if (Object.keys(filter).length) {
+          const wanted = filter.appids && new Set(filter.appids.map(allowedId));
+          const publicRows = apps.publicForCollections ? apps.publicForCollections() : apps.all();
+          selected = new Set(publicRows.filter(row => visible.has(row.appid) && (!wanted || wanted.has(row.appid)) &&
+            (filter.app_type === undefined || row.app_type === filter.app_type) &&
+            (filter.installed === undefined || row.GetPerClientData?.("local")?.installed === filter.installed))
+            .map(row => row.appid));
+        }
+      }
       const members = new Set();
-      if (Array.isArray(initialApps)) {
-        for (const item of initialApps) {
-          const parsed = extractAppId(item);
+      const inputs = initialApps ?? (selected ? [...selected] : []);
+      if (Array.isArray(inputs)) {
+        for (const item of inputs) {
+          const parsed = allowedId(item);
           if (!parsed) throw bridge.failure("collectionStore.NewUnsavedCollection");
+          if (selected && !selected.has(parsed)) continue;
           members.add(parsed);
           if (members.size > MAX_SYNC_APPIDS) {
             throw bridge.failure("collectionStore.NewUnsavedCollection");
@@ -226,24 +300,27 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     async RemoveAppsFromCollection(name, removals) {
       ready();
       const cleanName = validateCollectionName(name);
-      if (!canWrite() || !cleanName || !Array.isArray(removals) || removals.length === 0) {
+      if (!canWrite() || !cleanName || !Array.isArray(removals) || !removals.length || removals.length > MAX_SYNC_APPIDS * 2) {
         throw bridge.failure("collectionStore.RemoveAppsFromCollection");
       }
       const appids = [];
       for (const item of removals) {
-        const parsed = extractAppId(item);
+        const parsed = allowedId(item);
         if (!parsed) throw bridge.failure("collectionStore.RemoveAppsFromCollection");
         appids.push(parsed);
       }
-      const res = await bridge.write(
-        "collection_remove_apps",
-        {name: cleanName, appids},
-        result => result === true || (!!result && typeof result === "object" && result.ok === true),
-      );
+      const source = records;
+      const matches = [...source.values()].find(row => keyFor(row.name) === keyFor(cleanName));
+      if (!matches) throw bridge.failure("collectionStore.RemoveAppsFromCollection");
+      const distinct = [...new Set(appids)];
+      const res = await submit(source, matches.name, "collection_remove_apps", distinct,
+        result => receipt(result, matches.name, matches.id));
       if (records) {
         for (const row of records.values()) {
           if (row.name.toLowerCase() === cleanName.toLowerCase()) {
-            for (const id of appids) row.members.delete(id);
+            const members = new Set(row.members);
+            for (const id of distinct) members.delete(id);
+            records.set(row.id, {...row, members, disclosed: false});
           }
         }
       }
@@ -254,8 +331,12 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       if (!canWrite() || typeof idOrName !== "string" || !idOrName.trim()) {
         throw bridge.failure("collectionStore.DeleteCollection");
       }
-      const row = map.get(idOrName) ?? [...map.values()].find(r => r.name === idOrName);
-      if (!row) throw bridge.failure("collectionStore.DeleteCollection");
+      const key = keyFor(idOrName.trim());
+      const row = map.get(idOrName) ?? [...map.values()].find(r => keyFor(r.name) === key);
+      if (!row) {
+        if (deleted.has(key) || [...deleted.values()].some(r => r.id === idOrName)) return true;
+        throw bridge.failure("collectionStore.DeleteCollection");
+      }
       return open(row, false).Delete();
     },
   });
@@ -268,10 +349,11 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     update(data) {
       if (!active) return;
       if ("apps" in data || "collections" in data || "accountScope" in data) {
-        records = undefined;
-        records = snapshot(data, scope);
+        operations.clear(); deleted.clear();
+        const result = snapshot(data, scope);
+        records = result?.records; visible = result?.visible;
       }
     },
-    dispose() { active = false; records = undefined; },
+    dispose() { active = false; records = visible = undefined; operations.clear(); deleted.clear(); },
   };
 }

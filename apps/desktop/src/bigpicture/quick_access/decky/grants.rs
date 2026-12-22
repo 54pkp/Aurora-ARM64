@@ -744,7 +744,7 @@ pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
 // Never infer read access from a name prefix, a page claim, or the word "get".
 const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ("Armada Control", "0.1.0", &[
-        "get_installed_games", "get_compat_applied", "get_device_config",
+        "get_initial_config", "get_installed_games", "get_compat_applied", "get_device_config",
         "get_controller_config", "get_profiles_config", "get_experimental_config",
         "get_about_config", "get_fans_state", "get_sleep_logs_status",
     ]),
@@ -811,14 +811,23 @@ pub(super) fn audited_npu_write(name: &str, method: &str, args: &[serde_json::Va
 impl Scope {
     pub(super) fn session_eligible(&self, method: &str, args: &[serde_json::Value]) -> bool {
         use super::loader::standard::HostSafetyPolicy as Policy;
+        // Armada Control 0.1.0 get_initial_config keeps is_non_readonly_getter=true
+        // (so reusable/bindable remain false and no disk grant or silent read exists),
+        // while allowing view-scoped session trust with strict response redaction.
+        let armada_initial = self.name == "Armada Control"
+            && self.version == "0.1.0"
+            && self.api_version == 1
+            && method == "get_initial_config"
+            && args.is_empty();
         // The Armada companion setter forwards a PIN/resume-related screen-lock
         // change to its privileged backend. Never replay it as an ordinary read,
         // regardless of the value or a more permissive downstream classifier.
         self.api_version == 1 && !is_npu_plugin(&self.name)
             && method != "set_companion_locked" && reviewed_session_read(self, method, args)
             && !Policy::is_sensitive_method(method) && !Policy::is_forbidden_npu_write(method, args)
-            && !Policy::is_non_readonly_getter(&self.name, method)
-            && Policy::is_session_trust_eligible(&self.name, method, &serde_json::Value::Array(args.to_vec()))
+            && (armada_initial || !Policy::is_non_readonly_getter(&self.name, method))
+            && (armada_initial
+                || Policy::is_session_trust_eligible(&self.name, method, &serde_json::Value::Array(args.to_vec())))
     }
 }
 
@@ -2495,11 +2504,11 @@ mod tests {
         let mut grants = SessionGrants::new();
         assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
         assert!(grants.approve_plugin_session(&s, &p, &code_a(), 1));
-        for m in ["get_compat_applied", "get_installed_games"] {
+        for m in ["get_initial_config", "get_compat_applied", "get_installed_games"] {
             assert!(s.session_eligible(m, &[]) && grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
             assert!(!s.session_eligible(m, &[json!(1)]));
         }
-        for m in ["stop_ssh", "reboot", "clear_cache", "set_npu_profile", "get_initial_config"] {
+        for m in ["stop_ssh", "reboot", "clear_cache", "set_npu_profile"] {
             assert!(!s.session_eligible(m, &[]));
         }
         assert!(!s.session_eligible("set_companion_locked", &[json!({"path": "/run/vela-npu/power"})]));
@@ -2553,7 +2562,11 @@ mod tests {
         assert!(session.approve_plugin_session(&scope, &p, &code_a(), 1));
         assert!(session.is_plugin_session_trusted(&scope, &p, &code_a(), 1));
         assert!(scope.session_eligible("get_compat_applied", &[]));
-        for args in [vec![], vec![json!(null)], vec![json!({"profile": 1})]] {
+        // Zero-arg get_initial_config is session-eligible for Armada Control 0.1.0,
+        // while staying non-bindable (never persisted to disk) and rejecting any args.
+        assert!(scope.session_eligible("get_initial_config", &[]));
+        assert!(!scope.bindable("get_initial_config", &[]));
+        for args in [vec![json!(null)], vec![json!({"profile": 1})]] {
             let m = "get_initial_config";
             assert!(!scope.session_eligible(m, &args));
             assert!(!scope.bindable(m, &args));
@@ -2797,7 +2810,7 @@ mod tests {
         for method in ["get_fans_state", "get_catalog", "get_settings", "get_status"] {
             assert!(is_read_poll_method(method), "{method}");
         }
-        for method in ["load_config", "getPanelState", "fetch_profiles", "get_initial_config",
+        for method in ["load_config", "getPanelState", "fetch_profiles",
                        "get_delete_all", "check_update", "set_npu_power_mode"] {
             assert!(!is_read_poll_method(method), "{method}");
         }

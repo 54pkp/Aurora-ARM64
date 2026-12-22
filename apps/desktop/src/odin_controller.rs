@@ -27,6 +27,8 @@ const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const LOGIN_MANAGER: &str = "org.freedesktop.login1.Manager";
 const ORIGINAL: [&str; 3] = ["deck-uhid", "keyboard", "mouse"];
 const AUGMENTED: [&str; 4] = ["deck-uhid", "keyboard", "mouse", "xb360"];
+const DS5_BASE: [&str; 3] = ["ds5", "keyboard", "mouse"];
+const DS5_WITH_COMPANION: [&str; 4] = ["ds5", "keyboard", "mouse", "xb360"];
 /// Short bounded backoff when waiting for the parent shell to finish `exec`ing Aurora.
 const PARENT_READY_BACKOFF_MS: &[i32] = &[25, 50, 50, 100, 150, 200, 200, 200];
 /// Short bounded backoff when InputPlumber is still registering on D-Bus at boot.
@@ -73,7 +75,7 @@ fn guard() -> Result<()> {
     else {
         return Ok(());
     };
-    if !original.matches(&ORIGINAL) || !same_parent(pid, &parent)? || has_pad(&parent)? || watch.stopped(0)? {
+    if original.companion_targets().is_none() || !same_parent(pid, &parent)? || has_pad(&parent)? || watch.stopped(0)? {
         return Ok(());
     }
     // Arm cleanup before sending the request. A timeout may still mean the
@@ -85,7 +87,7 @@ fn guard() -> Result<()> {
         session.activation = rt.block_on(async { timeout(Duration::from_secs(3), session.original.confirm(&watch)).await })
             .map_err(|_| "temporary controller confirmation timed out")??;
         match &session.activation {
-            Activation::Pending => return Ok(()),
+            Activation::Pending | Activation::Observed(_) => return Ok(()),
             Activation::Superseded => return Err("controller changed during setup; leaving targets untouched".into()),
             Activation::Confirmed(_) => {}
         }
@@ -106,12 +108,16 @@ enum ReconcilePlan {
 }
 
 fn plan_wake_or_restart_reconcile(
-    previous_owner: &str,
+    original: &Controller,
+    confirmed: &Controller,
     current: &Controller,
 ) -> ReconcilePlan {
-    if current.matches(&ORIGINAL) {
+    let Some((base, augmented)) = original.companion_targets() else { return ReconcilePlan::NoOp; };
+    if current.owner == confirmed.owner {
+        if dropped_owned_companion(confirmed, current) { ReconcilePlan::ReapplyXb360 } else { ReconcilePlan::NoOp }
+    } else if current.matches(base) {
         ReconcilePlan::ReapplyXb360
-    } else if current.matches(&AUGMENTED) && current.owner != previous_owner {
+    } else if current.matches(augmented) {
         ReconcilePlan::RefreshOwner
     } else {
         ReconcilePlan::NoOp
@@ -121,7 +127,7 @@ fn plan_wake_or_restart_reconcile(
 // A periodic check is allowed to repair only the original three *confirmed* object/type
 // bindings under the same daemon. Explicit switches or replacements remain untouched.
 fn dropped_owned_companion(confirmed: &Controller, current: &Controller) -> bool {
-    confirmed.owner == current.owner && confirmed.matches(&AUGMENTED) && current.matches(&ORIGINAL)
+    current.owner == confirmed.owner && current.owns(confirmed)
         && current.paths.iter().zip(&current.targets).all(|p| confirmed.paths.iter().zip(&confirmed.targets).any(|c| c == p))
 }
 
@@ -140,9 +146,13 @@ async fn reconcile_after_event(
         return;
     };
     if watch.stopped(0).unwrap_or(true) { return; }
-    if reason == "companion check" && !matches!(&session.activation,
-        Activation::Confirmed(active) if dropped_owned_companion(active, &current)) { return; }
-    match plan_wake_or_restart_reconcile(&session.original.owner, &current) {
+    let confirmed = match &session.activation {
+        Activation::Confirmed(active) | Activation::Observed(active) => active,
+        _ => return,
+    };
+    // A background poll is not permission to adopt a different daemon.
+    if reason == "companion check" && current.owner != confirmed.owner { return; }
+    match plan_wake_or_restart_reconcile(&session.original, confirmed, &current) {
         ReconcilePlan::ReapplyXb360 => {
             if let Ok(Ok(())) = timeout(Duration::from_secs(5), current.add_xbox()).await {
                 if let Ok(Ok(Activation::Confirmed(confirmed))) =
@@ -151,7 +161,7 @@ async fn reconcile_after_event(
                     eprintln!("aurora-pad: re-applied xb360 target after {reason}");
                     session.original = current;
                     session.activation = Activation::Confirmed(confirmed);
-                    if reason != "companion check" {
+                    if clear_intercept {
                         let _ = timeout(Duration::from_secs(2), session.original.ensure_intercept_clear()).await;
                     }
                 }
@@ -160,17 +170,13 @@ async fn reconcile_after_event(
         ReconcilePlan::RefreshOwner => {
             eprintln!("aurora-pad: refreshed InputPlumber owner after {reason}");
             session.original.owner = current.owner.clone();
-            session.activation = Activation::Confirmed(current);
-            if clear_intercept {
-                let _ = timeout(
-                    Duration::from_secs(2),
-                    session.original.ensure_intercept_clear(),
-                )
-                .await;
-            }
+            // This daemon already had a healthy companion. Observe it for future
+            // drops but never claim ownership of it or undo it when Aurora exits.
+            session.activation = Activation::Observed(current);
         }
         ReconcilePlan::NoOp => {
-            if clear_intercept && current.matches(&AUGMENTED) {
+            if clear_intercept && matches!(&session.activation, Activation::Confirmed(active)
+                if active.owner == current.owner && active.same_bindings(&current)) {
                 let _ = timeout(Duration::from_secs(2), current.ensure_intercept_clear()).await;
             }
         }
@@ -417,8 +423,16 @@ impl Controller {
         self.name == "AYN Odin 3" && types.as_slice() == expected
     }
 
+    // Pin the primary face selected at entry. Never rewrite a deliberate
+    // Deck <-> DS5 switch, an Xbox-only profile, or a mixed/foreign profile.
+    fn companion_targets(&self) -> Option<(&'static [&'static str], &'static [&'static str])> {
+        if self.matches(&ORIGINAL) { Some((&ORIGINAL, &AUGMENTED)) }
+        else if self.matches(&DS5_BASE) { Some((&DS5_BASE, &DS5_WITH_COMPANION)) }
+        else { None }
+    }
+
     fn owns(&self, current: &Self) -> bool {
-        self.matches(&ORIGINAL) && self.owner == current.owner && current.matches(&AUGMENTED)
+        self.owner == current.owner && self.companion_targets().is_some_and(|(_, augmented)| current.matches(augmented))
     }
 
     // A new target can have the same type under the same daemon. Match
@@ -430,12 +444,13 @@ impl Controller {
     }
 
     fn settling(&self, current: &Self) -> bool {
+        let Some((_, augmented)) = self.companion_targets() else { return false; };
         self.owner == current.owner
             && self.name == current.name
-            && current.targets.len() < AUGMENTED.len()
+            && current.targets.len() < augmented.len()
             && current.valid_paths()
             && current.targets.iter().enumerate().all(|(i, target)| {
-                AUGMENTED.contains(&target.as_str()) && !current.targets[..i].contains(target)
+                augmented.contains(&target.as_str()) && !current.targets[..i].contains(target)
             })
     }
 
@@ -540,6 +555,7 @@ impl Controller {
 enum Activation {
     Pending,
     Confirmed(Controller),
+    Observed(Controller),
     // Never reclaim a target after an unrelated configuration appeared.
     Superseded,
 }
@@ -558,7 +574,7 @@ impl Session<'_> {
         let confirmed = match &self.activation {
             Activation::Pending => None,
             Activation::Confirmed(active) => Some(active),
-            Activation::Superseded => return Ok(()),
+            Activation::Superseded | Activation::Observed(_) => return Ok(()),
         };
         let mut observed = None;
         let mut requested = false;
@@ -578,7 +594,7 @@ impl Session<'_> {
             if self.original.owner != current.owner || current.name != self.original.name {
                 return Ok(());
             }
-            if current.matches(&ORIGINAL) && (requested || confirmed.is_some() || observed.is_some()) {
+            if self.original.companion_targets().is_some_and(|(base, _)| current.matches(base)) && (requested || confirmed.is_some() || observed.is_some()) {
                 eprintln!("aurora-pad: original controller targets restored");
                 return Ok(());
             }
@@ -974,29 +990,48 @@ mod tests {
     }
 
     #[test]
+    fn ds5_resume_repairs_only_its_pinned_companion_and_leaves_an_explicit_switch_alone() {
+        let base = odin(&DS5_BASE);
+        let confirmed = odin(&DS5_WITH_COMPANION);
+        assert!(base.owns(&confirmed));
+        assert!(base.settling(&odin(&["ds5", "xb360"])));
+        assert!(!base.settling(&odin(&["deck-uhid"])));
+        assert_eq!(plan_wake_or_restart_reconcile(&base, &confirmed, &base), ReconcilePlan::ReapplyXb360);
+        for changed in [odin(&ORIGINAL), odin(&AUGMENTED), odin(&["xb360", "keyboard", "mouse", "touchpad"])] {
+            assert_eq!(plan_wake_or_restart_reconcile(&base, &confirmed, &changed), ReconcilePlan::NoOp);
+        }
+        let mut foreign = odin(&DS5_BASE);
+        foreign.paths[0] = "/mock/replacement".into();
+        assert_eq!(plan_wake_or_restart_reconcile(&base, &confirmed, &foreign), ReconcilePlan::NoOp);
+        let mut restarted = odin(&DS5_WITH_COMPANION);
+        restarted.owner = ":1.99".into();
+        assert_eq!(plan_wake_or_restart_reconcile(&base, &confirmed, &restarted), ReconcilePlan::RefreshOwner);
+    }
+
+    #[test]
     fn wake_and_restart_reconcile_plan_reapplies_dropped_xb360_and_refreshes_owner() {
         let dropped = odin(&ORIGINAL);
         assert_eq!(
-            plan_wake_or_restart_reconcile(":1.10", &dropped),
+            plan_wake_or_restart_reconcile(&odin(&ORIGINAL), &odin(&AUGMENTED), &dropped),
             ReconcilePlan::ReapplyXb360
         );
 
         let healthy_same_owner = odin(&AUGMENTED);
         assert_eq!(
-            plan_wake_or_restart_reconcile(":1.10", &healthy_same_owner),
+            plan_wake_or_restart_reconcile(&odin(&ORIGINAL), &odin(&AUGMENTED), &healthy_same_owner),
             ReconcilePlan::NoOp
         );
 
         let mut healthy_new_owner = odin(&AUGMENTED);
         healthy_new_owner.owner = ":1.99".into();
         assert_eq!(
-            plan_wake_or_restart_reconcile(":1.10", &healthy_new_owner),
+            plan_wake_or_restart_reconcile(&odin(&ORIGINAL), &odin(&AUGMENTED), &healthy_new_owner),
             ReconcilePlan::RefreshOwner
         );
 
         let custom = odin(&["ds5", "keyboard", "mouse"]);
         assert_eq!(
-            plan_wake_or_restart_reconcile(":1.10", &custom),
+            plan_wake_or_restart_reconcile(&odin(&ORIGINAL), &odin(&AUGMENTED), &custom),
             ReconcilePlan::NoOp
         );
     }

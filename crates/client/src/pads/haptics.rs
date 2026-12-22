@@ -134,8 +134,10 @@ impl RumbleConfig {
 
     /// Scale a 16-bit low/high-frequency motor value according to this config.
     pub fn scale_motor(self, raw_motor: u16) -> u16 {
-        let scaled = (f32::from(raw_motor) * self.effective_rumble_scale()).round();
-        scaled.clamp(0.0, f32::from(u16::MAX)) as u16
+        if !self.enabled { return 0; }
+        // SDL, evdev and a verified companion receive the same half-up gain,
+        // including exact 0.5 boundaries. The saved profile remains unchanged.
+        ((u32::from(raw_motor) * u32::from(clamp_pct(self.intensity_pct)) + 50) / 100) as u16
     }
 
     /// User-requested diagnostics are short, amplitude-limited probes, not game rumble.
@@ -1404,6 +1406,57 @@ mod tests {
         assert_eq!(RumbleConfig { enabled: false, ..cfg }.test_motors(true), (0, 0));
         assert_eq!(RumbleConfig { intensity_pct: 255, ..cfg }.test_motors(true), (0x4000, 0x4000));
         assert!(RumbleConfig::TEST_PULSE_MS <= 150);
+    }
+
+    #[test]
+    fn target_replacement_preserves_all_paddles_and_rumble_gain_without_binding_external_twins() {
+        use crate::pads::{LauncherPadFrame, LauncherPadSample};
+        use crate::pads::reorder::{
+            ControllerSlotManager, DiscoveredDevice, InputSourceKind, Paddle, PaddleAction,
+            PaddleConfig, PaddleMapping, PhysicalDeviceKey, TransportKind, neutral_sample,
+        };
+        let mut bindings = PaddleConfig::default();
+        let per_game = PaddleMapping::new(PaddleAction::L3, PaddleAction::Rb, PaddleAction::X, PaddleAction::B);
+        bindings.set_app_override(42, per_game).unwrap();
+        let mut profile = ControllerErgonomicsProfile::default();
+        profile.rumble = RumbleConfig { enabled: true, intensity_pct: 37, ui_haptics: HapticUiStrength::Low };
+        let saved = (bindings.to_json().unwrap(), profile.to_json().unwrap());
+        let faces = [
+            (0x28de, 0x1205, "sdl-1-1#ip=odin-0", "deck-uhid", InputSourceKind::Sdl3),
+            (0x054c, 0x0ce6, "linux-event3-7#ip=odin-0", "ds5", InputSourceKind::Evdev),
+            // Standalone Xbox without a verified composite is not the same physical key.
+            (0x045e, 0x028e, "sdl-3-8#hw=6162", "xb360", InputSourceKind::Sdl3),
+        ];
+        let mut manager = ControllerSlotManager::default();
+        for (i, (vendor_id, product_id, id, name, source)) in faces.into_iter().enumerate() {
+            let stream_id = i as u32 + 1;
+            let physical_key = PhysicalDeviceKey::from_hardware(vendor_id, product_id, Some(id), name);
+            let device = DiscoveredDevice {
+                stream_id, physical_key, name: name.into(), vendor_id, product_id,
+                transport: TransportKind::Unknown, source, device_path: Some(id.into()),
+            };
+            let change = manager.reconcile(&[device]);
+            assert_eq!(change.slots[0].stream_id, stream_id);
+            assert_eq!(change.connected_keys.len(), usize::from(i != 1));
+            if i != 0 { assert_eq!(change.disconnect_releases, [neutral_sample(stream_id - 1)]); }
+            let mut frame = LauncherPadFrame { connected: 1, pads: vec![neutral_sample(stream_id)] };
+            manager.filter_frame(&mut frame);
+            let restored = PaddleConfig::from_json(&saved.0).unwrap();
+            let rumble = ControllerErgonomicsProfile::from_json(&saved.1).unwrap().rumble;
+            let map = restored.effective_mapping(42).unwrap();
+            for (i, paddle) in Paddle::ALL.into_iter().enumerate() {
+                let pressed = std::array::from_fn(|j| j == i);
+                frame.pads[0] = LauncherPadSample { id: stream_id, ..Default::default() };
+                map.apply_to_sample(&mut frame.pads[0], pressed);
+                manager.filter_frame(&mut frame);
+                assert_eq!(frame.pads[0].buttons, per_game.get(paddle).xinput_bit());
+            }
+            assert!(restored.effective_mapping(0).is_none());
+            assert_eq!(rumble, profile.rumble);
+            assert_eq!(rumble.test_motors(true), (6062, 6062));
+            assert_eq!(rumble.test_motors(false), (0, 0));
+            assert_eq!(rumble.scale_motor(150), 56);
+        }
     }
 
     #[test]

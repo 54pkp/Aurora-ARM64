@@ -201,6 +201,7 @@ fn resolve_tool_path(tool: &str) -> &str {
 pub(super) trait Executor {
     fn begin(&mut self, _deadline: Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
+    fn track_output_policy(&self) -> bool { false } // fast read-only and test executors opt out
     fn invalidate_radio_cache(&mut self) {}
     fn sleep_settle(&mut self, duration: Duration) {
         std::thread::sleep(duration);
@@ -275,6 +276,7 @@ impl Timed {
 }
 
 impl Executor for Timed {
+    fn track_output_policy(&self) -> bool { true }
     fn begin(&mut self, deadline: Instant) {
         self.deadline = deadline;
     }
@@ -344,6 +346,221 @@ pub(super) struct Host<E> {
     pub(super) exec: E,
 }
 pub(super) type Live = Host<Timed>;
+
+use super::super::audio_mixer::{AudioOutputDevice, AudioUiPrefs, ReplugPlan, clamp_volume_to_ceiling};
+#[cfg(not(test))]
+use super::super::audio_mixer::{HeadphoneUnplugGuard, HotplugWork};
+
+// All output mutations, including the exceptional shared-port recovery, pass the
+// same gate. A user write either invalidates the recovery or runs after it and wins.
+#[derive(Default)]
+struct OutputWrites { last_mute: Option<(Target, std::sync::Weak<()>)> }
+static OUTPUT_WRITES: std::sync::Mutex<OutputWrites> = std::sync::Mutex::new(OutputWrites { last_mute: None });
+static OUTPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static OUTPUT_SAMPLE: std::cell::RefCell<Option<(AudioOutputDevice, String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn same_physical_analog_sink(a: &Target, b: &Target) -> bool {
+    matches!((a, b), (Target::PulsePort { name: an, index: ai, port: ap },
+        Target::PulsePort { name: bn, index: bi, port: bp }) if an == bn && ai == bi && ap != bp)
+}
+
+// Device identity includes the Pulse index and port, or the Wire serial. Never
+// restore to a numeric node that was recycled under the same display label.
+fn route_key(target: &Target) -> String { format!("{target:?}") }
+
+#[cfg(not(test))]
+impl HeadphoneUnplugGuard {
+    pub(in crate::bigpicture::system) fn host_witness(output: &AudioOutputDevice) -> (String, u64) {
+        let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
+        OUTPUT_SAMPLE.with(|sample| sample.borrow().as_ref()
+            .filter(|(dev, _, e)| dev == output && *e == epoch)
+            .map(|(_, key, e)| (key.clone(), *e)).unwrap_or_else(|| (String::new(), epoch)))
+    }
+
+    pub(in crate::bigpicture::system) fn queue_hotplug(work: HotplugWork, lifetime: std::sync::Weak<()>) -> bool {
+        type Work = (HotplugWork, std::sync::Weak<()>, Instant);
+        static QUEUE: OnceLock<Option<std::sync::mpsc::SyncSender<Work>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(1);
+            std::thread::Builder::new().name("bp-audio-replug".into()).spawn(move || {
+                while let Ok((work, alive, until)) = rx.recv() {
+                    if alive.strong_count() == 0 || Instant::now() >= until { continue; }
+                    let Some(mut host) = Live::new() else { continue; };
+                    host.begin(until);
+                    // Never hold State's mutex during probing or mixer I/O.
+                    let mut writes = OUTPUT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+                    let current = OUTPUT_EPOCH.load(Ordering::Acquire);
+                    let valid = || alive.strong_count() != 0 && Instant::now() < until;
+                    match work {
+                        HotplugWork::Speakers { key, observed, epoch, mute } if current == epoch => {
+                            let (changed, receipt) = host.protect_speakers(&key, &observed, mute, valid, AudioUiPrefs::load_from_disk);
+                            if changed {
+                                OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+                                writes.last_mute = receipt.map(|target| (target, alive.clone()));
+                            }
+                        }
+                        HotplugWork::Personal(plan) if current == plan.write_epoch => {
+                            // ANY external/manual write removed this receipt, even a mute on the same sink.
+                            let receipt = writes.last_mute.as_ref().filter(|(_, owner)| owner.ptr_eq(&alive)).map(|(t, _)| t);
+                            if host.restore_replug(&plan, receipt, valid, AudioUiPrefs::load_from_disk) {
+                                OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+                                writes.last_mute = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }).ok()?;
+            Some(tx)
+        });
+        queue.as_ref().is_some_and(|tx|
+            tx.try_send((work, lifetime, Instant::now() + Duration::from_millis(1500))).is_ok())
+    }
+}
+
+impl<E: Executor> Host<E> {
+    fn protect_speakers(&mut self, key: &str, observed: &AudioOutputDevice, want_mute: bool,
+        fresh: impl Fn() -> bool, mut preferences: impl FnMut() -> AudioUiPrefs) -> (bool, Option<Target>)
+    {
+        if !fresh() { return (false, None); }
+        let Some(before) = self.pulse().or_else(|| self.wire()) else { return (false, None); };
+        let target = &before.current.target;
+        let dev = super::output_to_mixer_device(&before.current, before.volume, before.muted);
+        if route_key(target) != key || dev != *observed
+            || dev.device_kind != super::super::audio_mixer::AudioDeviceKind::BuiltInSpeakers
+        { return (false, None); }
+        let mut changed = false;
+        let mut receipt = None;
+        if want_mute && !before.muted && preferences().auto_mute_on_unplug && fresh() {
+            if !self.write(target, "set-sink-mute", "1") { return (false, None); }
+            changed = true;
+            let after = self.pulse().or_else(|| self.wire());
+            if !after.is_some_and(|a| a.current.target == *target && a.muted && a.volume == before.volume) {
+                return (true, None);
+            }
+            receipt = Some(target.clone());
+        }
+        let safe = clamp_volume_to_ceiling(before.volume, preferences().max_safe_volume_pct);
+        if u16::from(safe) < before.volume && fresh() {
+            changed |= self.write(target, "set-sink-volume", &format!("{safe}%"));
+        }
+        (changed, receipt)
+    }
+
+    // Only called for a one-shot guard intent, never from an audio/levels read.
+    fn restore_replug(&mut self, plan: &ReplugPlan, last_mute: Option<&Target>,
+        fresh: impl Fn() -> bool, mut preferences: impl FnMut() -> AudioUiPrefs) -> bool
+    {
+        if !fresh() { return false; }
+        let Some(actual) = self.pulse().or_else(|| self.wire()) else { return false; };
+        let dev = super::output_to_mixer_device(&actual.current, actual.volume, actual.muted);
+        let target = &actual.current.target;
+        if route_key(target) != plan.personal_key || dev != plan.observed || !dev.device_kind.is_personal_headphone() {
+            return false;
+        }
+        let owned_port_mute = last_mute.is_some_and(|old|
+            route_key(old) == plan.speaker_key && same_physical_analog_sink(old, target));
+        let prefs = preferences();
+        let (volume, unmute) = plan.levels(prefs.max_safe_volume_pct, owned_port_mute, prefs.auto_mute_on_unplug);
+        let ceiling = clamp_volume_to_ceiling(actual.volume, prefs.max_safe_volume_pct);
+        let volume = volume.or_else(|| (u16::from(ceiling) < actual.volume).then_some(ceiling));
+        let mut changed = false;
+        if owned_port_mute && plan.protected && prefs.auto_mute_on_unplug && plan.previous.muted && !dev.muted && fresh() {
+            if !self.write(target, "set-sink-mute", "1") { return false; }
+            changed = true;
+            let after = self.pulse().or_else(|| self.wire());
+            if !after.is_some_and(|a| a.current.target == *target && a.muted && a.volume == actual.volume) { return true; }
+        }
+        if let Some(level) = volume {
+            if !fresh() || !self.write(target, "set-sink-volume", &format!("{level}%")) { return false; }
+            changed = true;
+        }
+        if unmute && fresh() {
+            // Re-read even when no level write was needed; a moved route, lower live ceiling
+            // or disabled preference must never cause a stale unmute.
+            let Some(now) = self.pulse().or_else(|| self.wire()) else { return changed; };
+            let prefs = preferences();
+            if prefs.auto_mute_on_unplug && now.current.target == *target && now.muted
+                && now.volume == volume.map(u16::from).unwrap_or(actual.volume)
+                && now.volume <= u16::from(super::super::audio_mixer::clamp_safe_volume_ceiling(prefs.max_safe_volume_pct))
+                && fresh()
+            {
+                changed |= self.write(target, "set-sink-mute", "0");
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod hotplug_tests {
+    use super::*;
+
+    struct Synthetic { port: &'static str, volume: u16, mute: bool, writes: Vec<String> }
+    impl Executor for Synthetic {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            if tool != "pactl" { return None; }
+            match args {
+                ["get-default-sink"] => Some("alsa_output.synthetic".into()),
+                ["--format=json", "list", "sinks"] => Some(serde_json::json!([{
+                    "index": 7, "name": "alsa_output.synthetic", "active_port": self.port,
+                    "description": self.port, "mute": self.mute,
+                    "volume": {"mono": {"value_percent": format!("{}%", self.volume)}}
+                }]).to_string()),
+                ["set-sink-mute", "alsa_output.synthetic", level] => {
+                    self.mute = *level == "1"; self.writes.push(format!("mute:{level}")); Some(String::new())
+                }
+                ["set-sink-volume", "alsa_output.synthetic", level] => {
+                    self.volume = level.strip_suffix('%')?.parse().ok()?;
+                    self.writes.push(format!("volume:{level}")); Some(String::new())
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_host_fallback_and_replug_order_requires_owned_receipt_and_live_preference() {
+        let prefs = |enabled| AudioUiPrefs { auto_mute_on_unplug: enabled, max_safe_volume_pct: 75, ..Default::default() };
+        for enabled in [false, true] {
+            let mut h = Host { exec: Synthetic { port: "analog-output-speaker", volume: 140, mute: false, writes: Vec::new() } };
+            let audio = h.audio().unwrap();
+            let speaker = super::super::output_to_mixer_device(&audio.current, audio.volume, audio.muted);
+            let speaker_key = route_key(&audio.current.target);
+            let (changed, receipt) = h.protect_speakers(&speaker_key, &speaker, enabled, || true, || prefs(enabled));
+            assert!(changed);
+            assert_eq!(receipt.is_some(), enabled);
+            assert_eq!(h.exec.mute, enabled);
+            assert_eq!(h.exec.volume, 75);
+            if enabled { assert_eq!(h.exec.writes, ["mute:1", "volume:75%"]); }
+            else { assert_eq!(h.exec.writes, ["volume:75%"]); }
+            h.exec.port = "analog-output-headphones";
+            h.exec.volume = 125; h.exec.mute = true; h.exec.writes.clear();
+            let audio = h.audio().unwrap();
+            let current = super::super::output_to_mixer_device(&audio.current, audio.volume, audio.muted);
+            let mut previous = current.clone(); previous.volume_pct = 90; previous.muted = false;
+            let plan = ReplugPlan { personal_key: route_key(&audio.current.target), speaker_key, previous,
+                observed: current, write_epoch: 1, protected: enabled };
+            assert!(!h.restore_replug(&plan, receipt.as_ref(), || false, || prefs(enabled)));
+            assert!(h.exec.writes.is_empty());
+            assert!(h.restore_replug(&plan, receipt.as_ref(), || true, || prefs(enabled)));
+            if enabled { assert_eq!(h.exec.writes, ["volume:75%", "mute:0"]); }
+            else { assert_eq!(h.exec.writes, ["volume:75%"]); }
+            h.exec.volume = 125; h.exec.mute = true; h.exec.writes.clear();
+            assert!(h.restore_replug(&plan, None, || true, || prefs(true)));
+            assert_eq!(h.exec.writes, ["volume:75%"], "an explicit/user mute has no guard receipt");
+            h.exec.volume = 125; h.exec.mute = true; h.exec.writes.clear();
+            let mut checks = 0;
+            h.restore_replug(&plan, receipt.as_ref(), || true, || { checks += 1; prefs(checks == 1) });
+            assert_eq!(h.exec.writes, ["volume:75%"], "no unmute after switch turns off");
+            h.exec.port = "analog-output-speaker"; h.exec.writes.clear();
+            assert!(!h.restore_replug(&plan, receipt.as_ref(), || true, || prefs(true)));
+            assert!(h.exec.writes.is_empty(), "no action on a different route");
+        }
+    }
+}
 
 impl Live {
     pub(super) fn new() -> Option<Self> {
@@ -1163,15 +1380,39 @@ impl<E: Executor> Backend for Host<E> {
         self.exec.begin(deadline);
     }
     fn audio(&mut self) -> Option<Audio> {
-        self.pulse().or_else(|| self.wire())
+        let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
+        let audio = self.pulse().or_else(|| self.wire());
+        if self.exec.track_output_policy() {
+            OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = audio.as_ref()
+                .filter(|_| epoch == OUTPUT_EPOCH.load(Ordering::Acquire))
+                .map(|a| (super::output_to_mixer_device(&a.current, a.volume, a.muted), route_key(&a.current.target), epoch)));
+        }
+        audio
     }
     fn set_volume(&mut self, target: &Target, value: u8) -> bool {
+        if !self.exec.track_output_policy() { return self.write(target, "set-sink-volume", &format!("{value}%")); }
+        let mut writes = OUTPUT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        writes.last_mute = None;
+        let limit = AudioUiPrefs::load_from_disk().max_safe_volume_pct;
+        let value = clamp_volume_to_ceiling(u16::from(value), limit);
         self.write(target, "set-sink-volume", &format!("{value}%"))
     }
     fn set_mute(&mut self, target: &Target, value: bool) -> bool {
-        self.write(target, "set-sink-mute", if value { "1" } else { "0" })
+        if !self.exec.track_output_policy() { return self.write(target, "set-sink-mute", if value { "1" } else { "0" }); }
+        let mut writes = OUTPUT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        let ok = self.write(target, "set-sink-mute", if value { "1" } else { "0" });
+        writes.last_mute = None; // Ordinary/explicit mute is never a guard-owned receipt.
+        ok
     }
     fn select(&mut self, target: &Target) -> bool {
+        let _gate = self.exec.track_output_policy().then(|| {
+            let mut writes = OUTPUT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+            writes.last_mute = None;
+            writes
+        });
         match target {
             Target::Pulse { name, .. } => {
                 self.exec.command("pactl", &["set-default-sink", name]).is_some()

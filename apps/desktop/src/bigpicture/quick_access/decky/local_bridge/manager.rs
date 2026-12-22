@@ -1411,22 +1411,23 @@ async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentit
     let result = verify_backend_inner(config, expected).await;
     if let BridgeMode::Declared(d) = &config.mode {
         match &result {
-            Err(kind) => tracing::warn!(target: "aurora-decky-bridge", stage = "verify_backend",
-                declaration = d.id, reason = ?kind, "declared local backend verification failed"),
+            Err(failure) => tracing::warn!(target: "aurora-decky-bridge", stage = "verify_backend",
+                declaration = d.id, step = failure.step, reason = ?failure.reason,
+                "declared local backend verification failed"),
             Ok(_) if expected.is_none() => tracing::info!(target: "aurora-decky-bridge", stage = "verify_backend",
                 declaration = d.id, outcome = "verified", "declared local backend verified"),
             Ok(_) => {}, // Do not print a success record on every state poll.
         }
     }
-    result
+    result.map_err(|failure| failure.reason)
 }
 
-async fn verify_backend_inner(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
+async fn verify_backend_inner(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, procfs::VerifyFailure> {
     let BridgeMode::Declared(declaration) = config.mode else {
-        return Err(VerifyError::Unreadable);
+        return Err(VerifyError::Unreadable.at("declaration"));
     };
     let Some(bundle) = config.bundle.as_ref().map(Arc::clone) else {
-        return Err(VerifyError::Unreadable);
+        return Err(VerifyError::Unreadable.at("declaration"));
     };
     let plugin_dir = config.plugin_dir.clone();
     let backend_path = config.backend_path.clone();
@@ -1434,23 +1435,23 @@ async fn verify_backend_inner(config: &ManagerConfig, expected: Option<&BackendI
     let expected = expected.cloned();
     tokio::task::spawn_blocking(move || {
         let Some(expected_sha) = backend_sha256 else {
-            return Err(VerifyError::Unreadable);
+            return Err(VerifyError::Unreadable.at("bundle_hashes"));
         };
-        let frontend = bundle.file_sha256(&["dist", "index.js"]).ok_or(VerifyError::Unreadable)?;
-        let launcher = bundle.file_sha256(&["main.py"]).ok_or(VerifyError::Unreadable)?;
-        let backend = bundle.file_sha256(declaration.backend_path).ok_or(VerifyError::Unreadable)?;
+        let frontend = bundle.file_sha256(&["dist", "index.js"]).ok_or(VerifyError::Unreadable.at("bundle_hashes"))?;
+        let launcher = bundle.file_sha256(&["main.py"]).ok_or(VerifyError::Unreadable.at("bundle_hashes"))?;
+        let backend = bundle.file_sha256(declaration.backend_path).ok_or(VerifyError::Unreadable.at("bundle_hashes"))?;
         if frontend != declaration.frontend_sha256 || launcher != declaration.launcher_sha256 || backend != expected_sha {
-            return Err(VerifyError::Changed);
+            return Err(VerifyError::Changed.at("bundle_hashes"));
         }
         if let Some(declared) = declaration.backend_sha256
             && declared != backend
         {
-            return Err(VerifyError::Changed);
+            return Err(VerifyError::Changed.at("bundle_hashes"));
         }
         procfs::verify(&ProcView::real(), declaration, &plugin_dir, &backend_path, expected.as_ref())
     })
     .await
-    .map_err(|_| VerifyError::Unreadable)?
+    .map_err(|_| VerifyError::Unreadable.at("verify_worker"))?
 }
 
 // One real WebSocket to the fixed loopback backend. Only text frames cross the

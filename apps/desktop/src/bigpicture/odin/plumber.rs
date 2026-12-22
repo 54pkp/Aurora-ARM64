@@ -575,6 +575,15 @@ fn evaluate_original_map_convergence(
 type TargetJob = Box<dyn FnOnce() + Send>;
 static TARGET_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<TargetJob>>> = std::sync::OnceLock::new();
 
+// Only a successful apply/restore invalidates the reader's target inventory.
+fn finish_target_change(result: std::io::Result<std::process::ExitStatus>, reprobe: impl FnOnce()) {
+    match result {
+        Ok(status) if status.success() => reprobe(),
+        Ok(status) => eprintln!("aurora-menu-input: SetTargetDevices exited with {status}"),
+        Err(err) => eprintln!("aurora-menu-input: SetTargetDevices failed: {err}"),
+    }
+}
+
 fn spawn_busctl_argv(argv: Vec<String>) {
     let Some((program, args)) = argv.split_first() else { return; };
     if program != "busctl" || args.is_empty() { return; }
@@ -591,17 +600,15 @@ fn spawn_busctl_argv(argv: Vec<String>) {
     let args = args.to_vec();
     // One ordered worker for apply AND RAII restore across rapid game switches.
     if worker.send(Box::new(move || {
-        match std::process::Command::new("busctl")
-            .arg("--timeout=2s").args(args)
+        let result = std::process::Command::new("busctl")
+            .arg("--timeout=2s").arg("--auto-start=no").args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            Ok(status) => eprintln!("aurora-menu-input: SetTargetDevices exited with {status}"),
-            Err(err) => eprintln!("aurora-menu-input: SetTargetDevices failed: {err}"),
-        }
+            .status();
+        // Re-enumerate only after the target operation returned (also on restore).
+        // Do not reset live gamepads, replay any motor pulse or touch saved settings.
+        finish_target_change(result, client::pads::soft_reprobe_controllers);
     })).is_err() {
         eprintln!("aurora-menu-input: target worker stopped");
     }
@@ -1474,6 +1481,20 @@ fn restore_round_zero_converged_intercept_mode_performs_zero_sleeps() {
         evaluate_original_map_convergence(ON, 0, RESTORE_MAX_ROUNDS - 1, RESTORE_MAX_ROUNDS),
         RestorePollDecision::ModeUnconfirmed
     );
+}
+
+#[test]
+fn target_apply_or_restore_reprobes_only_after_a_successful_reply() {
+    use std::cell::Cell;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    let scans = Cell::new(0);
+    let rescan = || scans.set(scans.get() + 1);
+    finish_target_change(Ok(ExitStatus::from_raw(256)), rescan);
+    finish_target_change(Err(std::io::Error::other("owner unavailable")), rescan);
+    assert_eq!(scans.get(), 0);
+    finish_target_change(Ok(ExitStatus::from_raw(0)), rescan);
+    assert_eq!(scans.get(), 1);
 }
 
 #[test]

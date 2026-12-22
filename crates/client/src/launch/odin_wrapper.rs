@@ -446,6 +446,28 @@ fn signals_from_env<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
     sig
 }
 
+impl FrameGenSignals {
+    fn from_plugins(p: &PluginLaunchSpec) -> Self {
+        let mut signals = signals_from_env(p.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        signals.armada_on |= p.armada_control;
+        signals.npu_on |= p.npu_wrapper;
+        signals.mangohud_on |= p.mangohud;
+        signals.lsfg_on |= p.framegen == FrameGenPlugin::LsfgVk;
+        signals.vela_on |= p.framegen == FrameGenPlugin::Vela;
+        signals
+    }
+
+    fn combined(self, b: Self) -> Self {
+        Self {
+            armada_on: self.armada_on || b.armada_on, armada_off: self.armada_off || b.armada_off,
+            npu_on: self.npu_on || b.npu_on, npu_off: self.npu_off || b.npu_off,
+            lsfg_on: self.lsfg_on || b.lsfg_on, lsfg_off: self.lsfg_off || b.lsfg_off,
+            vela_on: self.vela_on || b.vela_on, vela_off: self.vela_off || b.vela_off,
+            mangohud_on: self.mangohud_on || b.mangohud_on, mangohud_off: self.mangohud_off || b.mangohud_off,
+        }
+    }
+}
+
 fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
     if sig.lsfg_on && sig.vela_on {
         return Err(WrapperConflict::ConflictingFrameGen);
@@ -497,14 +519,13 @@ fn quote_word(word: &str) -> String {
     if word.is_empty() {
         return "\"\"".into();
     }
-    if !word.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+    // Quote literal shell-special characters as well as whitespace. A saved
+    // argument must survive both the launcher's parser and a quoted round trip.
+    if word.bytes().all(|c| c.is_ascii_alphanumeric() || b"_./-+:,@%=".contains(&c)) {
         return word.to_string();
     }
     if !word.contains('\'') {
         return format!("'{word}'");
-    }
-    if !word.contains('"') {
-        return format!("\"{word}\"");
     }
     let mut out = String::with_capacity(word.len() + 8);
     for (idx, part) in word.split('\'').enumerate() {
@@ -704,38 +725,11 @@ fn compose_launch_inner(
     }
     check_internal_signals(user_sig).map_err(WrapperComposeError::Conflict)?;
 
-    let mut plugin_sig = signals_from_env(plugins.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    if plugins.armada_control {
-        plugin_sig.armada_on = true;
-    }
-    if plugins.npu_wrapper {
-        plugin_sig.npu_on = true;
-    }
-    match plugins.framegen {
-        FrameGenPlugin::None => {}
-        FrameGenPlugin::LsfgVk => plugin_sig.lsfg_on = true,
-        FrameGenPlugin::Vela => plugin_sig.vela_on = true,
-    }
-    if plugins.mangohud {
-        plugin_sig.mangohud_on = true;
-    }
+    // Include plugin-supplied environment selections as well as typed wrapper
+    // choices; the same union is checked before availability probes below.
+    let plugin_sig = FrameGenSignals::from_plugins(plugins);
     check_internal_signals(plugin_sig).map_err(WrapperComposeError::Conflict)?;
-
-    // Check the union symmetrically: a user's enabled wrapper vs. a plugin
-    // request to disable it is just as much a conflict as the reverse.
-    let combined = FrameGenSignals {
-        armada_on: user_sig.armada_on || plugin_sig.armada_on,
-        armada_off: user_sig.armada_off || plugin_sig.armada_off,
-        npu_on: user_sig.npu_on || plugin_sig.npu_on,
-        npu_off: user_sig.npu_off || plugin_sig.npu_off,
-        lsfg_on: user_sig.lsfg_on || plugin_sig.lsfg_on,
-        lsfg_off: user_sig.lsfg_off || plugin_sig.lsfg_off,
-        vela_on: user_sig.vela_on || plugin_sig.vela_on,
-        vela_off: user_sig.vela_off || plugin_sig.vela_off,
-        mangohud_on: user_sig.mangohud_on || plugin_sig.mangohud_on,
-        mangohud_off: user_sig.mangohud_off || plugin_sig.mangohud_off,
-    };
-    check_internal_signals(combined).map_err(WrapperComposeError::Conflict)?;
+    check_internal_signals(user_sig.combined(plugin_sig)).map_err(WrapperComposeError::Conflict)?;
 
     let user_keys: BTreeSet<&str> = parsed
         .env
@@ -837,13 +831,10 @@ pub(super) fn checked_composition(
     let n = known_prefix(&parsed.wrapper);
     // Report a concrete conflict before checking local wrapper availability.
     // Never consider game argv or an opaque player's program as plugin policy.
-    let mut signals = user_prefix_signals(&parsed.env, &parsed.wrapper[..n]);
-    match plugins.framegen {
-        FrameGenPlugin::LsfgVk => signals.lsfg_on = true,
-        FrameGenPlugin::Vela => signals.vela_on = true,
-        FrameGenPlugin::None => {}
-    }
-    check_internal_signals(signals).map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
+    let user_signals = user_prefix_signals(&parsed.env, &parsed.wrapper[..n]);
+    let plugin_signals = FrameGenSignals::from_plugins(plugins);
+    check_internal_signals(user_signals.combined(plugin_signals))
+        .map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
     if player_shortcut && n < parsed.wrapper.len() {
         // Player-saved opaque targets are not plugin requests. Never append
         // new requests to them, and never treat their arguments as wrappers.
@@ -1356,6 +1347,37 @@ mod tests {
                 r#"arg with "quotes""#,
             ]
         );
+    }
+
+    #[test]
+    fn steam_and_shortcut_matrix_is_lossless_and_conflicts_precede_any_program_probe() {
+        let user = r#"DXVK_HDR=1 TU_DEBUG='noubwc,gmem' armada-run %command% '/data/Games/My Game' 'shader $cache' "player's save""#;
+        for shortcut in [false, true] {
+            let compose = |raw: &str, spec: &PluginLaunchSpec| if shortcut {
+                compose_shortcut_launch(raw, spec, true)
+            } else { compose_steam_launch(raw, spec, true) };
+            for (plugin, name) in [(FrameGenPlugin::LsfgVk, "/usr/bin/lsfg-vk"),
+                (FrameGenPlugin::Vela, "/usr/bin/vela")] {
+                let spec = PluginLaunchSpec { armada_control: true, framegen: plugin,
+                    env: vec![("DXVK_HDR".into(), "0".into()), ("TU_DEBUG".into(), "sysmem".into())],
+                    ..Default::default() };
+                let first = compose(user, &spec).unwrap();
+                assert_eq!(first.wrapper, ["/usr/bin/armada-run", name]);
+                assert_eq!(first.args, ["/data/Games/My Game", "shader $cache", "player's save"]);
+                assert!(first.env.contains(&("DXVK_HDR".into(), "1".into())));
+                assert!(first.env.contains(&("TU_DEBUG".into(), "noubwc,gmem".into())));
+                assert_eq!(compose(&first.to_launch_options(), &spec).unwrap(), first);
+            }
+            for (word, key) in [("lsfg-vk", "ENABLE_VELA"), ("vela-run", "ENABLE_LSFG_VK")] {
+                let spec = PluginLaunchSpec { env: vec![(key.into(), "1".into())], ..Default::default() };
+                let user = format!("armada-run {word} %command%");
+                let conflict = WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen);
+                assert_eq!(compose(&user, &spec), Err(conflict));
+                let result = checked_composition(&user, &spec, shortcut, true,
+                    |_| panic!("conflict must precede validation probes"), || false);
+                assert_eq!(result.err().unwrap(), conflict.to_string());
+            }
+        }
     }
 
     #[test]

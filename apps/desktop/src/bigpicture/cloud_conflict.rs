@@ -271,12 +271,39 @@ pub(crate) fn file_display_name(name: &str, max_chars: usize) -> String {
     out
 }
 
+// A review may contain Steam root tokens, but never metadata or traversal targets.
+// Normalizing separators and case here is conservative on case-sensitive volumes:
+// ambiguous rollback destinations require a fresh scan, not a partial overwrite.
+fn review_path_key(name: &str) -> Option<String> {
+    let key = name.replace('\\', "/").to_ascii_lowercase();
+    let tail = if let Some(rooted) = key.strip_prefix('%') {
+        let (token, tail) = rooted.split_once('%')?;
+        if token.is_empty() || token.contains('/') { return None; }
+        tail.strip_prefix('/').unwrap_or(tail)
+    } else { key.as_str() };
+    if key.chars().any(char::is_control) || key.contains(':')
+        || tail.split('/').any(|p| p.trim().is_empty() || p == "." || p == ".."
+            || p.ends_with(['.', ' ']) || p == "remotecache.vdf" || p.ends_with(".sircloud")) {
+        return None;
+    }
+    Some(key)
+}
+
+fn same_review_rows(a: &CloudReport, b: &CloudReport) -> bool {
+    a.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size))
+        .eq(b.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size)))
+        && a.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size))
+            .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size)))
+}
+
 fn report_ready(report: &CloudReport) -> bool {
     if report.app_id == 0 || report.conflicts.is_empty() || !report.errors.is_empty() || report.review.is_none() {
         return false;
     }
     let mut conflicts = BTreeMap::new();
-    if !report.conflicts.iter().all(|c| !c.name.trim().is_empty() && conflicts.insert(c.name.as_str(), c).is_none()) {
+    let mut targets = BTreeSet::new();
+    if !report.conflicts.iter().all(|c| review_path_key(&c.name).is_some_and(|k| targets.insert(k))
+        && conflicts.insert(c.name.as_str(), c).is_none()) {
         return false;
     }
     // Remote display names and backend object names must both be unambiguous
@@ -284,7 +311,7 @@ fn report_ready(report: &CloudReport) -> bool {
     let mut names = BTreeSet::new();
     let mut objects = BTreeSet::new();
     report.files.iter().all(|f| conflicts.get(f.name.as_str()).is_none_or(|c| {
-        !f.raw.trim().is_empty() && names.insert(f.name.as_str()) && objects.insert(f.raw.as_str())
+        review_path_key(&f.raw).is_some_and(|k| objects.insert(k)) && names.insert(f.name.as_str())
             && f.size == c.cloud_size && f.time == c.cloud_time
     }))
 }
@@ -383,6 +410,7 @@ impl ReviewSession {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
+            && same_review_rows(&self.report, report)
     }
 
     pub(crate) fn summary(&self) -> ConflictSummary {
@@ -2351,6 +2379,35 @@ mod tests {
             assert_eq!(cloud_restore_choice(&bad), client::cloud::ConflictChoice::Cancel);
             assert!(!action_allowed(ConflictAction::KeepLocalUpload, &bad, false));
         }
+    }
+
+    #[test]
+    fn reconnect_requires_the_reviewed_rows_and_never_offers_steam_metadata() {
+        let report = sample_report(true);
+        let mut modal = ReviewModal::default();
+        modal.open_manual(17, 440, "synthetic/game".into(), report.clone(), DriveLocation::SdCard, 5);
+        let s = modal.session.as_ref().unwrap();
+        assert_eq!(s.focused, ConflictAction::Cancel);
+        let mut changed = report.clone(); // same Arc, different on-disk observation
+        changed.conflicts[0].local_size += 1;
+        assert!(!s.admits_dispatch(ConflictAction::UseCloudWithBackup, 17, true, Some(&changed)));
+        for name in ["remotecache.vdf", r"saves\RemoteCache.VDF", "%WinAppDataLocal%remotecache.vdf",
+                     "save/../slot", "save/file.sircloud", "saves/slot."] {
+            let mut bad = report.clone();
+            bad.files[0].raw = name.into();
+            assert_eq!(cloud_restore_choice(&bad), client::cloud::ConflictChoice::Cancel);
+            bad.conflicts[0].name = name.into();
+            bad.files.clear();
+            assert!(!action_allowed(ConflictAction::KeepLocalUpload, &bad, false));
+        }
+        let mut aliased = report.clone();
+        aliased.conflicts[1].name = r"SAVES\slot1.sav".into();
+        assert!(!report_ready(&aliased));
+        modal.revalidate(6, 17, false, |_| false, None, None, |_| Some(&report));
+        assert!(!modal.is_open());
+        modal.open_manual(17, 440, "synthetic/game".into(), changed, DriveLocation::SdCard, 7);
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        assert_eq!(modal.handle_press(Press::A, 7), None);
     }
 
     #[test]

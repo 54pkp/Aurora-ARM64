@@ -79,6 +79,7 @@ pub(crate) enum TransitionKind {
     GameExit,
     DisplayModeChange,
     OverlayDrawerClose,
+    WorkspaceReturn,
 }
 
 /// Coarse presentation health classification derived from watchdog telemetry.
@@ -156,6 +157,7 @@ pub(crate) struct ScanoutWatchdog {
     last_observed_ms: Option<u64>,
     active_transition: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,
+    repaint_attempts: u8,
     rolling_present_ms: VecDeque<f32>,
 }
 
@@ -198,6 +200,7 @@ impl ScanoutWatchdog {
             last_observed_ms: None,
             active_transition: None,
             transition_deadline_tripped: false,
+            repaint_attempts: 0,
             rolling_present_ms: VecDeque::with_capacity(capacity),
         }
     }
@@ -225,6 +228,12 @@ impl ScanoutWatchdog {
         self.begin_transition(TransitionKind::OverlayDrawerClose, now_ms);
     }
 
+    /// A return to the launcher workspace can occur without any subsequent IPC
+    /// traffic. A bounded timer is armed; this signal never recreates a swapchain.
+    pub(super) fn begin_workspace_return(&mut self, now_ms: u64) {
+        self.begin_transition(TransitionKind::WorkspaceReturn, now_ms);
+    }
+
     /// A compositor roundtrip is NOT a presentation. Only clear a close
     /// transition on a non-empty, wholly confirmed physical output window.
     pub(super) fn confirm_drawer_window(&mut self, frames: u8, confirmed: u8) -> bool {
@@ -234,6 +243,7 @@ impl ScanoutWatchdog {
         }
         self.active_transition = None;
         self.transition_deadline_tripped = false;
+        self.repaint_attempts = 0;
         true
     }
 
@@ -256,8 +266,35 @@ impl ScanoutWatchdog {
 
     fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
         let now_ms = self.monotonic_now(now_ms);
+        if let Some((previous, armed)) = self.active_transition {
+            // Repeated focus/output notifications must neither extend the first
+            // deadline indefinitely nor buy a fresh burst for every event.
+            if self.repaint_attempts < 3 || now_ms.saturating_sub(armed) < 4 * self.config.blank_frame_deadline_ms {
+                // Drawer confirmation is meaningful only about the drawer itself.
+                if previous != kind { self.active_transition = Some((kind, armed)); }
+                return;
+            }
+        }
         self.active_transition = Some((kind, now_ms));
         self.transition_deadline_tripped = false;
+        self.repaint_attempts = 0;
+    }
+
+    /// None means no timer: after three unconfirmed repaints an idle session
+    /// sleeps until a real lifecycle event/present. No perpetual keepalive.
+    pub(super) fn repaint_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        let (_, start) = self.active_transition?;
+        if self.repaint_attempts >= 3 { return None; }
+        let delay = self.config.blank_frame_deadline_ms * (1_u64 << self.repaint_attempts);
+        Some(start.saturating_add(delay).saturating_sub(now_ms.max(self.last_observed_ms.unwrap_or(0))))
+    }
+
+    fn issue_repaint(&mut self, kind: TransitionKind, now_ms: u64) -> SwapchainRecoveryAction {
+        self.repaint_attempts += 1;
+        self.blank_frame_recoveries = self.blank_frame_recoveries.saturating_add(1);
+        self.transition_deadline_tripped = true;
+        self.active_transition = Some((kind, now_ms));
+        SwapchainRecoveryAction::RequestCompositorRepaint
     }
 
     /// Checks whether an armed game-launch / game-exit / display / drawer-close
@@ -265,16 +302,10 @@ impl ScanoutWatchdog {
     /// healthy present.
     pub(crate) fn poll_deadline(&mut self, now_ms: u64) -> SwapchainRecoveryAction {
         let now_ms = self.monotonic_now(now_ms);
-        let Some((kind, started_ms)) = self.active_transition else {
-            return SwapchainRecoveryAction::None;
-        };
-        let elapsed = now_ms.saturating_sub(started_ms);
-        if elapsed >= self.config.blank_frame_deadline_ms {
-            self.blank_frame_recoveries = self.blank_frame_recoveries.saturating_add(1);
-            self.transition_deadline_tripped = true;
-            // Re-arm from `now_ms` so repeated polls do not spam repaints every tick.
-            self.active_transition = Some((kind, now_ms));
-            return SwapchainRecoveryAction::RequestCompositorRepaint;
+        if let Some((kind, _)) = self.active_transition
+            && self.repaint_wait_ms(now_ms) == Some(0)
+        {
+            return self.issue_repaint(kind, now_ms);
         }
         SwapchainRecoveryAction::None
     }
@@ -297,6 +328,7 @@ impl ScanoutWatchdog {
                 self.last_healthy_present_ms = Some(now_ms);
                 self.active_transition = None;
                 self.transition_deadline_tripped = false;
+                self.repaint_attempts = 0;
 
                 if present_ms.is_finite() && present_ms >= 0.0 {
                     if self.rolling_present_ms.len() == self.config.rolling_window {
@@ -360,8 +392,12 @@ impl ScanoutWatchdog {
             }
             PresentOutcome::BlankFrameDetected => {
                 self.record_drop();
-                self.blank_frame_recoveries = self.blank_frame_recoveries.saturating_add(1);
-                SwapchainRecoveryAction::RequestCompositorRepaint
+                let kind = self.active_transition_kind().unwrap_or(TransitionKind::DisplayModeChange);
+                if self.repaint_attempts == 0 {
+                    self.issue_repaint(kind, now_ms)
+                } else {
+                    self.poll_deadline(now_ms)
+                }
             }
         }
     }
@@ -926,6 +962,40 @@ mod tests {
         assert_eq!(summary.blank_frame_recoveries, 1);
         assert_eq!(summary.dropped_frames, 1);
         assert_eq!(summary.current_drop_streak, 1);
+    }
+
+    #[test]
+    fn w20_present_timeout_backoff_restarts_only_after_a_real_present() {
+        let mut w = ScanoutWatchdog::default();
+        assert_eq!(w.record_present(PresentOutcome::Timeout, 0), SwapchainRecoveryAction::BackoffMs(50));
+        assert_eq!(w.record_present(PresentOutcome::Timeout, 50), SwapchainRecoveryAction::BackoffMs(150));
+        w.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 240);
+        assert_eq!(w.health_summary().consecutive_timeouts, 0);
+        assert_eq!(w.record_present(PresentOutcome::Timeout, 250), SwapchainRecoveryAction::BackoffMs(50));
+        assert_eq!(w.health_summary().total_recreate_events, 0);
+    }
+
+    #[test]
+    fn w20_idle_repaint_budget_survives_page_churn_and_resets_on_confirmed_present() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        w.begin_workspace_return(0);
+        w.begin_display_transition(9);
+        assert_eq!(w.repaint_wait_ms(9), Some(1));
+        for (deadline, wait) in [(10, Some(20)), (30, Some(40)), (70, None)] {
+            assert_eq!(w.poll_deadline(deadline - 1), SwapchainRecoveryAction::None);
+            assert_eq!(w.poll_deadline(deadline), SwapchainRecoveryAction::RequestCompositorRepaint);
+            assert_eq!(w.repaint_wait_ms(deadline), wait);
+            assert_eq!(w.record_present(PresentOutcome::BlankFrameDetected, deadline), SwapchainRecoveryAction::None);
+        }
+        w.begin_workspace_return(71);
+        assert_eq!(w.poll_deadline(3_000), SwapchainRecoveryAction::None);
+        assert_eq!(w.health_summary().blank_frame_recoveries, 3);
+        assert_eq!(w.health_summary().total_recreate_events, 0);
+        w.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 3_001);
+        assert_eq!(w.repaint_wait_ms(3_001), None);
+        w.begin_game_exit(3_005);
+        assert_eq!(w.repaint_wait_ms(3_006), Some(9));
+        assert_eq!(w.poll_deadline(3_015), SwapchainRecoveryAction::RequestCompositorRepaint);
     }
 
     #[test]

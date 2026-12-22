@@ -11,6 +11,10 @@ pub(crate) const GUIDE_CHORD_WINDOW: std::time::Duration = std::time::Duration::
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::time::{Duration, Instant};
 
+/// Maximum accepted latency of the verified InterceptMode=3 round trip.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const CAPTURE_ACK_LIMIT: Duration = Duration::from_secs(1);
+
 /// Environment variable that enables the in-game InputPlumber menu controller
 /// guard (`--odin-menu-guard`) in dedicated DRM sessions.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

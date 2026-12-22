@@ -130,6 +130,12 @@ pub(crate) mod npu_mode {
                     let leaf = parts.peek().is_none();
                     let pin = child(&dir, &name, libc::O_PATH | if leaf {0} else {libc::O_DIRECTORY})?;
                     let m = pin.metadata()?;
+                    // Unlike Vela's dedicated render-group capability, every
+                    // ancestor of the read-only root governor file must itself
+                    // be root-owned and not group/world writable.
+                    if path == Path::new(ODIN) && (m.uid() != 0 || m.gid() != 0 || m.mode() & 0o022 != 0) {
+                        return Err(denied());
+                    }
                     if m.uid() != 0 && Some(m.uid()) != user || m.mode() & 0o002 != 0
                         || (m.mode() & 0o020 != 0 && !(m.uid() == 0 && render == Some(m.gid()) && user.is_none()))
                     { return Err(denied()); }
@@ -179,13 +185,20 @@ pub(crate) mod npu_mode {
                 t.bytes::<129>()?.try_into().map_err(|_| Error::Unverified)
             };
             let identity = verify_owner()?;
-            let first = read()?;
-            let before = super::UpnoConfig::decode(&first)?; // odd seqlock: retry from the start
-            let second = read()?;
-            let after = super::UpnoConfig::decode(&second)?;
-            if verify_owner()? != identity || before.seq != after.seq
-                || super::verify_governor_readback(&first, &second)? { return Err(Error::Stale); }
-            Ok(second)
+            super::bounded_governor_observation(|| {
+                // All attempts retain the original file descriptor. Loss of
+                // pathname/owner/inode is terminal, never retried or reopened.
+                if verify_owner().map_err(|_| Error::Unverified)? != identity { return Err(Error::Unverified); }
+                let first = read().map_err(|_| Error::Unverified)?;
+                let before = super::UpnoConfig::decode(&first)?;
+                let second = read().map_err(|_| Error::Unverified)?;
+                let after = super::UpnoConfig::decode(&second)?;
+                if verify_owner().map_err(|_| Error::Unverified)? != identity { return Err(Error::Unverified); }
+                if before.seq != after.seq || super::verify_governor_readback(&first, &second)? {
+                    return Err(Error::Stale);
+                }
+                Ok(second)
+            }, std::thread::sleep)
         }
 
         fn candidates() -> Vec<(PathBuf, Option<u32>)> {
@@ -295,6 +308,20 @@ pub(crate) mod npu_mode {
         (words[0] == 0x4F4E5055).then_some(words)
     }
 
+    /// Retry only a moving seqlock. Authority, metadata and semantic failures
+    /// are terminal. This takes only a reader and never replays an operation.
+    #[cfg(any(test, target_os = "linux"))]
+    fn bounded_governor_observation<T>(mut observe: impl FnMut() -> Result<T, Error>,
+                                       mut wait: impl FnMut(std::time::Duration)) -> Result<T, Error> {
+        for attempt in 0..3 {
+            match observe() {
+                Err(Error::Stale) if attempt < 2 => wait(std::time::Duration::from_millis(50)),
+                result => return result,
+            }
+        }
+        Err(Error::Stale)
+    }
+
     /// Little-endian v1 fields plus every reserved word. No unaligned native casts.
     #[cfg(any(test, target_os = "linux"))]
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,9 +366,7 @@ pub(crate) mod npu_mode {
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn verify_profile_readback(before: &UpnoConfig, after: &UpnoConfig,
                                           expected: &ExpectedUpnoFields) -> Result<(), Error> {
-        if after.seq < before.seq || (after != before && after.seq == before.seq) {
-            return Err(Error::Stale);
-        }
+        if after.seq <= before.seq { return Err(Error::Stale); }
         if expected.preset_id > 7 || after.preset_id != u32::from(expected.preset_id)
             || expected.power_mode.is_some_and(|n| n == 0 || n & !0x1d != 0 || after.power_mode != u32::from(n))
             || expected.core_max.is_some_and(|n| !(0x10..=0xa0).contains(&n) || after.core_max != u32::from(n))
@@ -350,12 +375,37 @@ pub(crate) mod npu_mode {
         { Err(Error::Unverified) } else { Ok(()) }
     }
 
+    /// Strict observation of pinned 0.1.1's deterministic, low-power/default
+    /// presets only. Never infer unspecified fields from mutable user settings.
+    /// None means a read-only preflight; Some requires an advancing sequence
+    /// and all five fields. Neither is authority to request a privileged RPC.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn check_fixed_profile_observation(before: &[u8; 128], after: Option<&[u8; 128]>,
+                                       fields: [u32; 5]) -> Result<(), Error> {
+        let first = UpnoConfig::decode(before)?;
+        let next = first.seq.checked_add(2).ok_or(Error::Stale)?;
+        if !matches!(fields, [0, 0x50, 0x40, 8, 0] | [1, 0x70, 0x60, 4, 0] | [2, 0x80, 0x70, 1, 0]) {
+            return Err(Error::Unverified);
+        }
+        let Some(last) = after else { return Ok(()) };
+        let [preset_id, core_max, bus_max, power_mode, sleep_disable] = fields;
+        let last = UpnoConfig::decode(last)?;
+        if last.seq != next { return Err(Error::Stale); } // skipped update cannot be attributed
+        verify_profile_readback(&first, &last, &ExpectedUpnoFields {
+            preset_id: preset_id as u8, power_mode: Some(power_mode as u8), core_max: Some(core_max as u8),
+            bus_max: Some(bus_max as u8), sleep_disable: Some(sleep_disable != 0),
+        })
+    }
+
     /// For a single snapshot the expected preset is the first read, never a
     /// caller-supplied write acknowledgement. A changed preset is not stable.
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn verify_governor_readback(before: &[u8; 128], after: &[u8; 128]) -> Result<bool, Error> {
         let first = UpnoConfig::decode(before)?;
         let last = UpnoConfig::decode(after)?;
+        if first.seq == last.seq {
+            return if before == after { Ok(false) } else { Err(Error::Stale) };
+        }
         let expected = ExpectedUpnoFields { preset_id: first.preset_id as u8, power_mode: None,
             core_max: None, bus_max: None, sleep_disable: None };
         verify_profile_readback(&first, &last, &expected)?;
@@ -388,6 +438,7 @@ pub(crate) mod npu_mode {
         pub(crate) fn native_npu_adapter() -> Option<(
             fn(&str) -> Result<(), std::io::ErrorKind>,
             fn() -> Result<[u8; 128], std::io::ErrorKind>,
+            fn(&[u8; 128], Option<&[u8; 128]>, [u32; 5]) -> Result<(), std::io::ErrorKind>,
         )> {
             use std::io::ErrorKind;
             fn error_kind(error: Error) -> ErrorKind {
@@ -399,7 +450,8 @@ pub(crate) mod npu_mode {
                 }
             }
             Some((|mode| set_confirmed(mode).map_err(error_kind),
-                  || system_endpoint::governor_snapshot().map_err(error_kind)))
+                  || system_endpoint::governor_snapshot().map_err(error_kind),
+                  |before, after, fields| check_fixed_profile_observation(before, after, fields).map_err(error_kind)))
         }
     }
 
@@ -598,6 +650,57 @@ pub(crate) mod npu_mode {
             }
             bytes[4] = 2;
             assert_eq!(UpnoConfig::decode(&bytes), Err(Error::Unverified));
+        }
+
+        #[test]
+        fn seqlock_observation_retries_reads_only_and_has_a_hard_bound() {
+            let mut reads = 0;
+            let mut waits = Vec::new();
+            let mut observe = || { reads += 1; if reads < 3 { Err(Error::Stale) } else { Ok(42) } };
+            assert_eq!(bounded_governor_observation(&mut observe, |t| waits.push(t.as_millis())), Ok(42));
+            assert_eq!((reads, &waits[..]), (3, &[50, 50][..]));
+
+            let mut reads = 0;
+            let mut waits = 0;
+            assert_eq!(bounded_governor_observation(|| { reads += 1; Err::<(),_>(Error::Stale) },
+                |_| waits += 1), Err(Error::Stale));
+            assert_eq!((reads, waits), (3, 2));
+            let res = bounded_governor_observation(|| Err::<(),_>(Error::Unverified), |_| panic!("must not retry"));
+            assert_eq!(res, Err(Error::Unverified));
+        }
+
+        #[test]
+        fn fixed_profile_observation_requires_every_field_and_one_complete_update() {
+            fn snapshot(seq: u32, f: [u32;5]) -> [u8;128] {
+                let mut out = [0;128];
+                out[..4].copy_from_slice(b"UPNO");
+                for (i, v) in [(1,1), (2,seq), (3,1), (4,f[0]), (13,f[1]), (16,f[2]), (6,f[3]), (7,f[4])] {
+                    out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+                }
+                out
+            }
+            let eco = [0,0x50,0x40,8,0];
+            let saver = [1,0x70,0x60,4,0];
+            let balanced = [2,0x80,0x70,1,0];
+            let before = snapshot(8, balanced);
+            for f in [eco, saver, balanced] {
+                assert_eq!(check_fixed_profile_observation(&before, None, f), Ok(()));
+                assert_eq!(check_fixed_profile_observation(&before, Some(&snapshot(10,f)), f), Ok(()));
+                for changed in 0..5 {
+                    let mut wrong = f; wrong[changed] ^= 1;
+                    assert!(check_fixed_profile_observation(&before, Some(&snapshot(10,wrong)), f).is_err());
+                }
+                for s in [0,6,8,9,11,12] {
+                    assert!(check_fixed_profile_observation(&before, Some(&snapshot(s,f)), f).is_err());
+                }
+            }
+            for mut invalid in [snapshot(9,eco), snapshot(u32::MAX-1,eco)] {
+                assert!(check_fixed_profile_observation(&invalid, None, eco).is_err());
+                invalid[0] ^= 0xff;
+                assert!(check_fixed_profile_observation(&invalid, None, eco).is_err());
+            }
+            assert!(check_fixed_profile_observation(&before, None, [2,0x80,0x70,8,0]).is_err());
+            assert!(check_fixed_profile_observation(&before, None, [7,0x80,0x70,1,0]).is_err());
         }
 
         #[test]

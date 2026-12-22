@@ -1100,13 +1100,59 @@ pub fn set_stream_volume_clamped(
 // Headphone-unplug auto-mute state machine
 // ---------------------------------------------------------------------------
 
-/// Tracks the previously active output device kind and emits a speaker mute
-/// command when transitioning from wired headphones or Bluetooth A2DP to
-/// built-in speakers while `auto_mute_on_unplug` is enabled.
+/// Replug restoration is one-shot and bound to the personal endpoint observed
+/// before the fallback. Never infer a user's mute preference from the speakers.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture::system) struct ReplugPlan {
+    pub personal_key: String,
+    pub speaker_key: String,
+    pub previous: AudioOutputDevice,
+    pub observed: AudioOutputDevice,
+    pub write_epoch: u64,
+    pub protected: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplugPlan {
+    /// A protected, still-muted port may recover its original safe level before
+    /// unmuting. An already audible or independent device is only ever lowered.
+    pub fn levels(&self, ceiling: u8, same_sink: bool, auto_mute: bool) -> (Option<u8>, bool) {
+        let unmute = auto_mute && self.protected && same_sink && !self.previous.muted && self.observed.muted;
+        let requested = if unmute { self.previous.volume_pct } else { self.observed.volume_pct };
+        let safe = clamp_volume_to_ceiling(u16::from(requested), ceiling);
+        ((safe != self.observed.volume_pct).then_some(safe), unmute)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fallback {
+    personal: AudioOutputDevice,
+    personal_key: String,
+    speaker_key: String,
+    epoch: u64,
+    requested_mute: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+pub(in crate::bigpicture::system) enum HotplugWork {
+    Speakers { key: String, observed: AudioOutputDevice, epoch: u64, mute: bool },
+    Personal(ReplugPlan),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug)]
+enum HotplugAction { Mute(ArgvCommand), Restore(ReplugPlan) }
+
+/// A witnessed replug may restore volume and undo only that guard's own
+/// shared-port mute. The legacy caller is a fallback if the worker is busy.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeadphoneUnplugGuard {
-    last_active_kind: Option<AudioDeviceKind>,
+    personal: Option<(AudioOutputDevice, String)>,
+    fallback: Option<Fallback>,
+    lifetime: std::sync::Arc<()>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1125,35 +1171,82 @@ impl HeadphoneUnplugGuard {
         current: Option<&AudioOutputDevice>,
         auto_mute_on_unplug: bool,
     ) -> Option<ArgvCommand> {
-        let prev_kind = self.last_active_kind;
-
-        let Some(output) = current else {
-            // Keep `last_active_kind` intact across brief PipeWire device-switch
-            // gaps so a transient `None` between unplug and speaker fallback
-            // still triggers protection once speakers become active.
-            return None;
-        };
-
-        self.last_active_kind = Some(output.device_kind);
-
-        if !auto_mute_on_unplug {
+        let output = current?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        let (key, epoch) = Self::host_witness(output);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+        let (key, epoch) = (output.id.clone(), 0);
+        let was_personal = self.personal.is_some();
+        let action = self.transition(output, &key, epoch, auto_mute_on_unplug);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        if action.is_none() && was_personal && self.fallback.is_some() {
+            // Turning off auto-mute does not disable the separate ceiling.
+            Self::queue_hotplug(HotplugWork::Speakers { key, observed: output.clone(), epoch, mute: false },
+                std::sync::Arc::downgrade(&self.lifetime));
             return None;
         }
-
-        let unplugged_personal_audio = prev_kind.is_some_and(AudioDeviceKind::is_personal_headphone);
-        if unplugged_personal_audio
-            && output.device_kind == AudioDeviceKind::BuiltInSpeakers
-            && !output.muted
-        {
-            return set_sink_mute(&output.id, true).ok();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+        let _ = was_personal;
+        match action? {
+            HotplugAction::Mute(command) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+                if Self::queue_hotplug(HotplugWork::Speakers { key, observed: output.clone(), epoch, mute: true },
+                    std::sync::Arc::downgrade(&self.lifetime))
+                { return None; } // Typed job owns this mute; never send it a second time.
+                Some(command) // Existing speaker-mute queue remains the fail-safe.
+            }
+            HotplugAction::Restore(plan) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+                Self::queue_hotplug(HotplugWork::Personal(plan), std::sync::Arc::downgrade(&self.lifetime));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+                let _ = plan;
+                None // The legacy caller treats Some as "queue speaker mute", never as unmute.
+            }
         }
+    }
 
+    fn transition(&mut self, output: &AudioOutputDevice, key: &str, epoch: u64, enabled: bool) -> Option<HotplugAction> {
+        if !output.is_default || key.is_empty() {
+            self.reset();
+            return None;
+        }
+        if output.device_kind.is_personal_headphone() {
+            let fallback = self.fallback.take();
+            if self.personal.as_ref().is_none_or(|(_, old)| old != key)
+                && fallback.as_ref().is_none_or(|old| old.personal_key != key) {
+                self.lifetime = std::sync::Arc::new(());
+            }
+            self.personal = Some((output.clone(), key.to_owned()));
+            let old = fallback?;
+            // Unrelated devices or intervening host/user writes invalidate recovery.
+            let one_policy_write = epoch == old.epoch.wrapping_add(1);
+            let protected = old.requested_mute && one_policy_write;
+            if old.personal_key != key || old.personal.device_kind != output.device_kind
+                || old.personal.id != output.id || (old.epoch != epoch && !one_policy_write)
+            { return None; }
+            return Some(HotplugAction::Restore(ReplugPlan {
+                personal_key: key.to_owned(), speaker_key: old.speaker_key, previous: old.personal,
+                observed: output.clone(), write_epoch: epoch, protected: protected && enabled,
+            }));
+        }
+        if output.device_kind != AudioDeviceKind::BuiltInSpeakers {
+            self.reset();
+            return None;
+        }
+        if let Some((personal, personal_key)) = self.personal.take() {
+            self.lifetime = std::sync::Arc::new(());
+            let mute = (enabled && !output.muted).then(|| set_sink_mute(&output.id, true).ok()).flatten();
+            self.fallback = Some(Fallback { personal, personal_key, speaker_key: key.to_owned(),
+                epoch, requested_mute: mute.is_some() });
+            return mute.map(HotplugAction::Mute);
+        }
+        if self.fallback.as_ref().is_some_and(|old| old.speaker_key != key) { self.reset(); }
         None
     }
 
     /// Reset tracked output history (e.g. after system resume or session reset).
     pub fn reset(&mut self) {
-        self.last_active_kind = None;
+        *self = Self::default();
     }
 }
 
@@ -1307,6 +1400,46 @@ Clients
 
         guard.reset();
         assert_eq!(guard.observe_active_output(Some(&speakers), true), None);
+    }
+
+    #[test]
+    fn unplug_pref_replug_identity_mute_and_safe_volume_matrix() {
+        let dev = |kind, id: &str, volume, muted| AudioOutputDevice { id: id.into(), friendly_name: id.into(),
+            device_kind: kind, volume_pct: volume, muted, is_default: true, bluetooth_codec: None };
+        for kind in [AudioDeviceKind::WiredHeadphones, AudioDeviceKind::BluetoothA2dp, AudioDeviceKind::BluetoothHandsfree] {
+            for enabled in [false, true] {
+                for already_muted in [false, true] {
+                    for limit in [0u8, 75, 255] {
+                        let mut g = HeadphoneUnplugGuard::default();
+                        let hp = dev(kind, "headphones", 110, already_muted);
+                        let sp = dev(AudioDeviceKind::BuiltInSpeakers, "speakers", 140, false);
+                        assert!(g.transition(&hp, "hp:stable", 10, true).is_none());
+                        assert!(g.observe_active_output(None, enabled).is_none());
+                        let action = g.transition(&sp, "sp:stable", 10, enabled);
+                        assert_eq!(matches!(action, Some(HotplugAction::Mute(_))), enabled);
+                        assert!(g.transition(&sp, "sp:stable", 10, enabled).is_none());
+                        let back = dev(kind, "headphones", 130, true);
+                        let Some(HotplugAction::Restore(p)) = g.transition(&back, "hp:stable", if enabled { 11 } else { 10 }, enabled)
+                            else { panic!("matching replug lost"); };
+                        let (level, unmute) = p.levels(limit, true, enabled);
+                        assert_eq!(unmute, enabled && !already_muted);
+                        let want = clamp_volume_to_ceiling(if unmute { 110 } else { 130 }, limit);
+                        assert_eq!(level.unwrap_or(130), want);
+                        assert!(!p.levels(limit, false, enabled).1, "independent port must not unmute");
+                        assert!(!p.levels(limit, true, false).1, "switch disabled before restore");
+                        assert!(g.transition(&back, "hp:stable", 11, enabled).is_none(), "one shot only");
+                    }
+                }
+            }
+        }
+        let hp = dev(AudioDeviceKind::WiredHeadphones, "same.name", 60, false);
+        let sp = dev(AudioDeviceKind::BuiltInSpeakers, "same.name", 80, false);
+        for (key, epoch) in [("other:serial", 1), ("original:serial", 3)] {
+            let mut g = HeadphoneUnplugGuard::default();
+            g.transition(&hp, "original:serial", 0, true);
+            g.transition(&sp, "speaker:serial", 0, true);
+            assert!(g.transition(&hp, key, epoch, true).is_none(), "wrong endpoint or intervening writes");
+        }
     }
 
     #[test]

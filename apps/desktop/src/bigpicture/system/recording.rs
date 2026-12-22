@@ -1798,13 +1798,17 @@ impl RecordingManager {
             .ok_or_else(|| i18n::t!("Failed to trim clip locally"))?;
         let out_path = trimmed_output_path(&root, &validated, range)?;
         export_trim_in(&root, &validated, before, &out_path, |tmp| {
-            media_command(&ffmpeg)
+            let encoded = media_command(&ffmpeg)
                 .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file",
                        "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
                 .arg(&validated)
                 .args(["-t", &range.duration_secs().to_string(), "-c", "copy", "-movflags", "+faststart"])
                 .arg(tmp).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()).status().is_ok_and(|status| status.success())
+                .stderr(std::process::Stdio::null()).status().is_ok_and(|status| status.success());
+            // A zero encoder exit is not a publishable clip without a measurable
+            // movie header. This is the same reader that supplies the gallery row.
+            encoded && fs::File::open(tmp).ok().and_then(|mut f| local::media_manager::clip_duration_secs(&mut f))
+                .is_some_and(|secs| secs > 0)
         })
     }
 }
@@ -2333,11 +2337,21 @@ mod tests {
         assert_eq!(ClipTrimRange::checked(2, 3, total).unwrap().duration_secs(), 1);
         let stamp = TrimSourceStamp::read(&source).unwrap();
         let target = root.join("aurora_clip_42_100_trim_1_2.mp4");
-        let pending = || fs::read_dir(root).unwrap().filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().starts_with(".trim-"));
-        let partial = |p: &Path| { fs::write(p, b"partial").unwrap(); false };
+        use sha2::{Digest, Sha256};
+        let original_hash = Sha256::digest(fs::read(&source).unwrap());
+        let pending = || fs::read_dir(root).unwrap().filter_map(Result::ok).any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".trim-") || name.ends_with(".tmp")
+        });
+        let partial = |p: &Path| {
+            fs::write(p, b"partial").unwrap();
+            fs::write(p.with_extension("tmp"), b"synthetic encoder sidecar").unwrap();
+            false
+        };
         assert!(export_trim_in(root, &source, stamp, &target, partial).is_err());
         assert!(!pending() && !target.exists());
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), original_hash);
         let render = |p: &Path| { fs::write(p, b"exported clip").unwrap(); true };
         assert!(export_trim_in(root, &source, stamp, &source, render).is_err());
         fs::write(&target, b"existing sibling").unwrap();
@@ -2350,6 +2364,7 @@ mod tests {
         assert!(!pending());
         assert_eq!(fs::read(&source).unwrap(), movie);
         assert_eq!(TrimSourceStamp::read(&source).unwrap(), stamp);
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), original_hash);
         #[cfg(unix)]
         {
             let link = root.join("link.mp4");

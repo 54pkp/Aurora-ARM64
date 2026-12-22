@@ -48,8 +48,23 @@ pub(super) enum VerifyError {
     Changed,
 }
 
+// Only static, source-selected stages may leave this verifier. Never carry
+// command lines, paths or environment values into the bridge warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VerifyFailure {
+    pub(super) reason: VerifyError,
+    pub(super) step: &'static str,
+}
+
+impl VerifyError {
+    pub(super) fn at(self, step: &'static str) -> VerifyFailure {
+        VerifyFailure { reason: self, step }
+    }
+}
+
 pub(super) struct ProcView {
     root: PathBuf,
+    systemd_unit_paths: Vec<PathBuf>,
     #[cfg(test)]
     denied_exe_pids: Vec<u32>,
     // A non-root test runner owns its synthetic installed files. Real procfs
@@ -62,6 +77,10 @@ impl ProcView {
     pub(super) fn real() -> Self {
         Self {
             root: PathBuf::from("/proc"),
+            systemd_unit_paths: vec![
+                PathBuf::from("/etc/systemd/system/plugin_loader.service"),
+                PathBuf::from("/usr/lib/systemd/system/plugin_loader.service"),
+            ],
             #[cfg(test)]
             denied_exe_pids: Vec::new(),
             #[cfg(test)]
@@ -71,7 +90,12 @@ impl ProcView {
 
     #[cfg(test)]
     fn at(root: PathBuf) -> Self {
-        Self { root, denied_exe_pids: Vec::new(), fixture_root_uid: Some(euid()) }
+        Self {
+            root,
+            systemd_unit_paths: Vec::new(),
+            denied_exe_pids: Vec::new(),
+            fixture_root_uid: Some(euid()),
+        }
     }
 
     fn service_owner(&self) -> u32 {
@@ -249,7 +273,12 @@ fn process(view: &ProcView, pid: u32) -> Result<Proc, VerifyError> {
 }
 
 // Bounded parent chain: [P (backend), ..., Q (plugin), ..., Loader, ...].
-fn chain(view: &ProcView, start: u32, service: Option<&LoaderService>) -> Result<Vec<Proc>, VerifyError> {
+fn chain(
+    view: &ProcView,
+    start: u32,
+    service: Option<&LoaderService>,
+    unit: Option<&SystemdLoaderUnit>,
+) -> Result<Vec<Proc>, VerifyError> {
     let mut out = Vec::new();
     let mut pid = start;
     for _ in 0..64 {
@@ -258,7 +287,7 @@ fn chain(view: &ProcView, start: u32, service: Option<&LoaderService>) -> Result
             return Err(VerifyError::NotLoaderOwned);
         }
         let next = current.ppid;
-        let at_loader = loader_anchor(view, &current, service);
+        let at_loader = loader_anchor(view, &current, service, unit);
         out.push(current);
         if at_loader || next == 0 || next == pid || next == 1 {
             break;
@@ -340,7 +369,12 @@ const ROOT_HELPERS: [(&str, &str); 3] = [
     ("multiprocessing.spawn", "spawn_main"),
 ];
 
-fn loader_anchor(view: &ProcView, proc: &Proc, service: Option<&LoaderService>) -> bool {
+fn loader_anchor(
+    view: &ProcView,
+    proc: &Proc,
+    service: Option<&LoaderService>,
+    unit: Option<&SystemdLoaderUnit>,
+) -> bool {
     let Some(service) = service else { return false };
     if proc.uid != Some(0) {
         return false;
@@ -357,7 +391,14 @@ fn loader_anchor(view: &ProcView, proc: &Proc, service: Option<&LoaderService>) 
     let by_path = Path::new(argv0).is_absolute() && same_path(Path::new(argv0), &service.path);
     let by_title = argv0.starts_with("Decky Loader ")
         || (argv0 == "Decky Loader" && loader_name(&proc.comm));
-    (by_path || by_title) && service.matches_pid(view, proc.pid)
+    if !(by_path || by_title) {
+        return false;
+    }
+    match service.check_pid_exe(view, proc.pid) {
+        ExeCheck::Verified => true,
+        ExeCheck::PermissionDenied => unit.is_some_and(|u| u.matches_cgroup(view, proc.pid)),
+        ExeCheck::Failed => false,
+    }
 }
 
 // Helpers are traversed only after a verified launcher and before a separately
@@ -368,9 +409,21 @@ fn root_forkserver(view: &ProcView, p: &Proc) -> bool {
         return false;
     }
     let Ok(raw) = view.read_string(&format!("{}/cmdline", p.pid)) else { return false };
-    let mut args = raw.trim_end_matches('\0').split('\0');
+    root_helper_command(&raw)
+}
+
+fn root_helper_command(raw: &str) -> bool {
+    let mut args = raw.strip_suffix('\0').unwrap_or(raw).split('\0').peekable();
     if args.next().is_none_or(str::is_empty) {
         return false;
+    }
+    // These Python flags take no argument. Skip at most seven exact tokens;
+    // never search the rest of argv for -c/-m, split bundles or skip operands.
+    for _ in 0..7 {
+        if !matches!(args.peek().copied(), Some("-B" | "-E" | "-I" | "-O" | "-s" | "-S" | "-u")) {
+            break;
+        }
+        args.next();
     }
     match (args.next(), args.next()) {
         (Some("-m"), Some(module)) => args.next().is_none()
@@ -392,15 +445,93 @@ fn root_forkserver(view: &ProcView, p: &Proc) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExeCheck {
+    Verified,
+    PermissionDenied,
+    Failed,
+}
+
+// Root-owned systemd unit for Decky PluginLoader. Used strictly as a fallback
+// when /proc/<pid>/exe returns EACCES (never on NotFound or path mismatch).
+struct SystemdLoaderUnit;
+
+impl SystemdLoaderUnit {
+    const CGROUP_LINE: &'static str = "0::/system.slice/plugin_loader.service";
+
+    fn open(view: &ProcView, expected_loader: &Path) -> Option<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        for unit_path in &view.systemd_unit_paths {
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(unit_path)
+            else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else { continue };
+            if !meta.is_file() || meta.uid() != view.service_owner() || meta.mode() & 0o022 != 0 {
+                continue;
+            }
+            let mut content = String::new();
+            if file.take(64 * 1024 + 1).read_to_string(&mut content).is_err()
+                || content.len() > 64 * 1024
+            {
+                continue;
+            }
+            for line in content.lines() {
+                let line = line.trim();
+                let Some(raw_exec) = line.strip_prefix("ExecStart=") else { continue };
+                let exec = raw_exec.trim().trim_start_matches(['-', '@', '+', '!']).trim();
+                let exec = exec.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(exec);
+                if exec.is_empty() || exec.chars().any(char::is_whitespace) {
+                    continue;
+                }
+                let exec_path = Path::new(exec);
+                if exec_path.is_absolute() && same_path_with_home_alias(exec_path, expected_loader) {
+                    return Some(Self);
+                }
+            }
+        }
+        None
+    }
+
+    fn matches_cgroup(&self, view: &ProcView, pid: u32) -> bool {
+        view.read_string(&format!("{pid}/cgroup"))
+            .is_ok_and(|cg| cg.lines().any(|line| line.trim() == Self::CGROUP_LINE))
+    }
+}
+
+fn same_path_with_home_alias(candidate: &Path, expected: &Path) -> bool {
+    if same_path(candidate, expected) {
+        return true;
+    }
+    if let Ok(tail) = expected.strip_prefix("/var/home") {
+        let alt = Path::new("/home").join(tail);
+        if candidate == alt || same_path(candidate, &alt) {
+            return true;
+        }
+    }
+    if let Ok(tail) = candidate.strip_prefix("/home") {
+        let alt = Path::new("/var/home").join(tail);
+        if alt == expected || same_path(&alt, expected) {
+            return true;
+        }
+    }
+    false
+}
+
 // Pin the exact installed regular file for this verification. A lookup alone
 // could otherwise refer to a replacement by the time the second PID is read.
 struct LoaderService {
     path: PathBuf,
     image: fs::File,
+    expected_uid: u32,
 }
 
 impl LoaderService {
-    fn open(view: &ProcView, plugin: &Path) -> Option<Self> {
+    fn open(view: &ProcView, plugin: &Path, unit: Option<&SystemdLoaderUnit>) -> Option<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let plugins = plugin.parent()?;
         if plugins.file_name()?.to_str()? != "plugins" {
@@ -410,28 +541,44 @@ impl LoaderService {
         let image = fs::OpenOptions::new().read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path).ok()?;
         let m = image.metadata().ok()?;
-        if !m.is_file() || m.uid() != view.service_owner()
-            || m.mode() & 0o022 != 0 || m.mode() & 0o111 == 0 {
+        if !m.is_file() || m.mode() & 0o022 != 0 || m.mode() & 0o111 == 0 {
             return None;
         }
-        Some(Self { path, image })
+        let expected_uid = if m.uid() == view.service_owner() {
+            view.service_owner()
+        } else if m.uid() == euid() && unit.is_some() {
+            euid()
+        } else {
+            return None;
+        };
+        Some(Self { path, image, expected_uid })
     }
 
-    fn matches_pid(&self, view: &ProcView, pid: u32) -> bool {
+    fn check_pid_exe(&self, view: &ProcView, pid: u32) -> ExeCheck {
         use std::os::unix::fs::MetadataExt;
         let rel = format!("{pid}/exe");
-        // EACCES is not evidence of identity. Never try another path into
-        // protected procfs, or turn a comm/argv/parent title into an image.
-        let Ok(target) = view.read_link(&rel) else { return false };
+        let target = match view.read_link(&rel) {
+            Ok(target) => target,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return ExeCheck::PermissionDenied;
+            }
+            Err(_) => return ExeCheck::Failed,
+        };
         if !target.is_absolute() || !same_path(&target, &self.path) {
-            return false;
+            return ExeCheck::Failed;
         }
         let (Ok(image), Ok(installed), Ok(live)) = (
             self.image.metadata(), fs::symlink_metadata(&self.path), fs::metadata(view.root.join(rel)),
-        ) else { return false };
-        installed.is_file() && image.uid() == view.service_owner() && image.mode() & 0o022 == 0
+        ) else { return ExeCheck::Failed };
+        let ok = installed.is_file() && image.uid() == self.expected_uid && image.mode() & 0o022 == 0
             && image.mode() & 0o111 != 0 && [installed, live].iter().all(|m| m.is_file()
-                && m.dev() == image.dev() && m.ino() == image.ino())
+                && m.dev() == image.dev() && m.ino() == image.ino());
+        if ok { ExeCheck::Verified } else { ExeCheck::Failed }
+    }
+
+    #[cfg(test)]
+    fn matches_pid(&self, view: &ProcView, pid: u32) -> bool {
+        self.check_pid_exe(view, pid) == ExeCheck::Verified
     }
 }
 
@@ -573,9 +720,9 @@ fn verify_with(
     declaration: &Declaration,
     plugin_dir: &Path,
     backend_path: &Path,
-) -> Result<BackendIdentity, VerifyError> {
-    let (inode, ipv6_inode) = listener_matches(view, declaration)?;
-    let plugin_canonical = fs::canonicalize(plugin_dir).map_err(|_| VerifyError::Unreadable)?;
+) -> Result<BackendIdentity, VerifyFailure> {
+    let (inode, ipv6_inode) = listener_matches(view, declaration).map_err(|e| e.at("listener"))?;
+    let plugin_canonical = fs::canonicalize(plugin_dir).map_err(|_| VerifyError::Unreadable.at("plugin_directory"))?;
 
     // Identify the unique holder of every listener independently. A matching
     // UID is insufficient: two different same-user processes are ambiguous.
@@ -584,7 +731,7 @@ fn verify_with(
     let mut holder = None;
     let mut holder6 = None;
     let mut fd_unreadable = false;
-    let pids = view.read_dir("").map_err(|_| VerifyError::Unreadable)?;
+    let pids = view.read_dir("").map_err(|_| VerifyError::Unreadable.at("socket_holder"))?;
     for name in pids {
         let Some(pid) = name.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u32>().ok()) else {
             continue;
@@ -614,37 +761,45 @@ fn verify_with(
             };
             // A readable foreign (or unidentified) process sharing either
             // listener cannot be ignored just because the table UID matched.
-            if uid.ok_or(VerifyError::Unreadable)? != euid() {
-                return Err(VerifyError::WrongOwner);
+            if uid.ok_or(VerifyError::Unreadable.at("socket_holder"))? != euid() {
+                return Err(VerifyError::WrongOwner.at("socket_holder"));
             }
             if owner.replace(pid).is_some_and(|other| other != pid) {
-                return Err(VerifyError::Ambiguous);
+                return Err(VerifyError::Ambiguous.at("socket_holder"));
             }
         }
     }
     let missing = if fd_unreadable { VerifyError::Unreadable } else { VerifyError::NotRunning };
-    let pid = holder.ok_or(missing)?;
-    if ipv6_inode.is_some() && holder6.ok_or(missing)? != pid {
-        return Err(VerifyError::Ambiguous);
+    let pid = holder.ok_or_else(|| missing.at("socket_holder"))?;
+    if ipv6_inode.is_some() && holder6.ok_or_else(|| missing.at("socket_holder"))? != pid {
+        return Err(VerifyError::Ambiguous.at("socket_holder"));
     }
 
-    let service = LoaderService::open(view, &plugin_canonical);
-    let trace = chain(view, pid, service.as_ref())?;
+    let expected_loader = plugin_canonical
+        .parent()
+        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("plugins"))
+        .and_then(|p| p.parent())
+        .map(|hb| hb.join("services/PluginLoader"));
+    let unit = expected_loader
+        .as_deref()
+        .and_then(|loader| SystemdLoaderUnit::open(view, loader));
+    let service = LoaderService::open(view, &plugin_canonical, unit.as_ref());
+    let trace = chain(view, pid, service.as_ref(), unit.as_ref()).map_err(|e| e.at("lineage"))?;
     let Some(first) = trace.first() else {
-        return Err(VerifyError::NotRunning);
+        return Err(VerifyError::NotRunning.at("lineage"));
     };
     if first.uid != Some(euid()) {
-        return Err(VerifyError::WrongOwner);
+        return Err(VerifyError::WrongOwner.at("backend_uid"));
     }
 
     if !process_runs(view, pid, backend_path) {
-        return Err(VerifyError::ContentUnverified);
+        return Err(VerifyError::ContentUnverified.at("backend_image"));
     }
 
     let name = declaration.plugin_name;
-    let (p_name, p_dir) = environ_plugin(view, pid)?;
+    let (p_name, p_dir) = environ_plugin(view, pid).map_err(|e| e.at("backend_environment"))?;
     if p_name.as_deref() != Some(name) || !dir_matches(p_dir.as_deref(), &plugin_canonical) {
-        return Err(VerifyError::WrongOwner);
+        return Err(VerifyError::WrongOwner.at("backend_environment"));
     }
 
     let main = plugin_canonical.join("main.py");
@@ -652,17 +807,17 @@ fn verify_with(
     let mut wrappers = 0usize;
     let mut root_helpers = 0usize;
     for (index, node) in trace.iter().enumerate().skip(1) {
-        if loader_anchor(view, node, service.as_ref()) {
+        if loader_anchor(view, node, service.as_ref(), unit.as_ref()) {
             if !launcher_seen {
-                return Err(VerifyError::WrongOwner);
+                return Err(VerifyError::WrongOwner.at("launcher_missing"));
             }
             // Do not combine observations across reparenting or PID reuse.
             for prior in &trace[..=index] {
-                let now = process(view, prior.pid).map_err(|_| VerifyError::Changed)?;
+                let now = process(view, prior.pid).map_err(|_| VerifyError::Changed.at("lineage_recheck"))?;
                 if (prior.ppid, prior.start_ticks, prior.dir_id, prior.uid, &prior.comm)
                     != (now.ppid, now.start_ticks, now.dir_id, now.uid, &now.comm)
                 {
-                    return Err(VerifyError::Changed);
+                    return Err(VerifyError::Changed.at("lineage_recheck"));
                 }
             }
             let lineage = trace[..=index].iter().map(|p| (p.pid, p.start_ticks, p.dir_id)).collect();
@@ -674,7 +829,7 @@ fn verify_with(
         if root_helpers == 0 && fex_wrapper(view, node, name, &plugin_canonical, guest) {
             wrappers += 1;
             if wrappers > 4 {
-                return Err(VerifyError::NotLoaderOwned);
+                return Err(VerifyError::NotLoaderOwned.at("wrapper_limit"));
             }
             continue;
         }
@@ -683,31 +838,43 @@ fn verify_with(
                 root_helpers += 1;
                 continue;
             }
-            return Err(VerifyError::NotLoaderOwned);
+            return Err(VerifyError::NotLoaderOwned.at("loader_ancestry"));
         }
-        let command = view.read_string(&format!("{}/cmdline", node.pid)).map_err(|_| VerifyError::Unreadable)?;
+        let command = view.read_string(&format!("{}/cmdline", node.pid))
+            .map_err(|_| VerifyError::Unreadable.at("launcher_command"))?;
+        let launcher_uid_ok = node.uid == Some(euid()) || node.uid == Some(0);
         // FEX is never itself evidence of the approved plugin launcher.
-        if node.uid != Some(euid()) || fex_image(view, node.pid)
+        if !launcher_uid_ok || fex_image(view, node.pid)
             || !launcher_cmdline(&command, plugin_dir, &plugin_canonical)
         {
-            return Err(VerifyError::WrongOwner);
+            return Err(VerifyError::WrongOwner.at("launcher_role"));
         }
         let titled = node.comm.trim() == name || command.starts_with(&format!("{name} ("));
         let env_ok = match environ_plugin(view, node.pid) {
             Ok((None, None)) | Err(VerifyError::Unreadable) if titled => false,
             Ok((plugin, directory)) if plugin.as_deref() == Some(name)
                 && dir_matches(directory.as_deref(), &plugin_canonical) => true,
-            _ => return Err(VerifyError::WrongOwner),
+            _ => return Err(VerifyError::WrongOwner.at("launcher_environment")),
         };
-        // A title may explain an unreadable environment, never an unknown
-        // image. The launcher and the root anchor above it need separate proof.
-        let loader_image = service.as_ref().is_some_and(|s| s.matches_pid(view, node.pid));
-        if (!titled && !env_ok) || !(loader_image || python_script_image(view, node, &command, &main)) {
-            return Err(VerifyError::WrongOwner);
+        if !titled && !env_ok {
+            return Err(VerifyError::WrongOwner.at("launcher_environment"));
+        }
+        let loader_check = service
+            .as_ref()
+            .map_or(ExeCheck::Failed, |s| s.check_pid_exe(view, node.pid));
+        let image_ok = match loader_check {
+            ExeCheck::Verified => node.uid == Some(euid()),
+            ExeCheck::PermissionDenied => unit
+                .as_ref()
+                .is_some_and(|u| u.matches_cgroup(view, node.pid) && u.matches_cgroup(view, pid)),
+            ExeCheck::Failed => node.uid == Some(euid()) && python_script_image(view, node, &command, &main),
+        };
+        if !image_ok {
+            return Err(VerifyError::WrongOwner.at("launcher_image"));
         }
         launcher_seen = true;
     }
-    Err(VerifyError::NotLoaderOwned)
+    Err(VerifyError::NotLoaderOwned.at("loader_ancestry"))
 }
 
 struct Established {
@@ -758,12 +925,12 @@ pub(super) fn verify(
     plugin_dir: &Path,
     backend_path: &Path,
     expected: Option<&BackendIdentity>,
-) -> Result<BackendIdentity, VerifyError> {
+) -> Result<BackendIdentity, VerifyFailure> {
     let identity = verify_with(view, declaration, plugin_dir, backend_path)?;
     if let Some(expected) = expected
         && (*expected != identity)
     {
-        return Err(VerifyError::Changed);
+        return Err(VerifyError::Changed.at("identity_recheck"));
     }
     Ok(identity)
 }
@@ -915,6 +1082,14 @@ pub(super) fn find_allowlisted_root_daemon_pid(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    // Older fixtures assert the public bridge reason, not the diagnostic step.
+    fn verify(
+        view: &ProcView, declaration: &Declaration, plugin_dir: &Path,
+        backend: &Path, expected: Option<&BackendIdentity>,
+    ) -> Result<BackendIdentity, VerifyError> {
+        super::verify(view, declaration, plugin_dir, backend, expected).map_err(|f| f.reason)
+    }
 
     struct Fixture {
         _tmp: tempfile::TempDir,
@@ -1308,6 +1483,102 @@ mod tests {
     }
 
     #[test]
+    fn root_helper_flags_are_bounded_and_do_not_change_the_command() {
+        let module = "multiprocessing.forkserver";
+        for flag in ["-B", "-E", "-I", "-O", "-s", "-S", "-u"] {
+            assert!(root_helper_command(&format!("python3\0{flag}\0-m\0{module}\0")));
+            assert!(root_helper_command(&format!(
+                "python3\0{flag}\0-c\0from {module} import main; main(3, 4, [])\0")));
+        }
+        assert!(root_helper_command("p\0-u\0-B\0-E\0-I\0-O\0-s\0-S\0-m\0multiprocessing.spawn\0"));
+        for raw in [
+            "p\0-u\0-u\0-u\0-u\0-u\0-u\0-u\0-u\0-m\0multiprocessing.spawn\0",
+            "p\0-uB\0-m\0multiprocessing.spawn\0",
+            "p\0-W\0ignore\0-m\0multiprocessing.spawn\0",
+            "p\0--\0-m\0multiprocessing.spawn\0",
+            "p\0-u\0-m\0multiprocessing.spawn\0\0",
+            "p\0-u\0-c\0from multiprocessing.forkserver import main; main(); other()\0",
+        ] {
+            assert!(!root_helper_command(raw));
+        }
+    }
+
+    #[test]
+    fn odin_service_labels_cannot_replace_live_image_proof() {
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        f.cmdline(2106, "/usr/bin/python3\0-u\0-c\0from multiprocessing.forkserver import main; main(3, 4, [])\0");
+        let check = |view: &ProcView| super::verify(view, &declaration(), &alias, &f.backend_path, None);
+        let mut view = ProcView::at(f.proc_root.clone());
+        assert!(check(&view).is_ok()); // both images independently proven
+        for group in ["0::/system.slice/plugin_loader.service\n", "0::/user.slice/plugin_loader.service\n"] {
+            for pid in [2192, 2144, 2106, 2065, 2014] {
+                f.write(&format!("{pid}/cgroup"), group);
+            }
+            view.denied_exe_pids = vec![2144, 2065, 2014];
+            assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+            view.denied_exe_pids = vec![2065, 2014];
+            assert_eq!(check(&view), Err(VerifyError::NotLoaderOwned.at("loader_ancestry")));
+        }
+        view.denied_exe_pids.clear();
+        assert!(check(&view).is_ok());
+        // The root-owned service-file requirement is not the launcher's uid.
+        // Simulate an installed file with the wrong owner without chown.
+        view.fixture_root_uid = Some(euid().wrapping_add(1));
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+        view.fixture_root_uid = Some(euid());
+        fs::remove_file(f.proc_root.join("2144/exe")).unwrap();
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+    }
+
+    #[test]
+    fn w20_odin3_eacces_with_root_systemd_unit_and_cgroup_succeeds_and_rejects_forgeries() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        f.cmdline(2106, "/usr/bin/python3\0-u\0-c\0from multiprocessing.forkserver import main; main(3, 4, [])\0");
+        let loader_bin = fs::canonicalize(f.plugin_dir.parent().unwrap().parent().unwrap().join("services/PluginLoader")).unwrap();
+        let unit_file = f._tmp.path().join("plugin_loader.service");
+        fs::write(&unit_file, format!("[Service]\nExecStart={}\n", loader_bin.display())).unwrap();
+        fs::set_permissions(&unit_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        for pid in [2192, 2144, 2106, 2065, 2014] {
+            f.write(&format!("{pid}/cgroup"), "0::/system.slice/plugin_loader.service\n");
+        }
+        let check = |view: &ProcView| super::verify(view, &declaration(), &alias, &f.backend_path, None);
+
+        let mut view = ProcView::at(f.proc_root.clone());
+        view.systemd_unit_paths = vec![unit_file.clone()];
+        view.denied_exe_pids = vec![2144, 2065, 2014];
+        assert!(check(&view).is_ok(), "Odin3 EACCES chain with valid root unit + cgroup must pass");
+
+        // Negative 1: user.slice cgroup is rejected.
+        f.write("2144/cgroup", "0::/user.slice/plugin_loader.service\n");
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+        f.write("2144/cgroup", "0::/system.slice/plugin_loader.service\n");
+        f.write("2065/cgroup", "0::/user.slice/plugin_loader.service\n");
+        f.write("2014/cgroup", "0::/user.slice/plugin_loader.service\n");
+        assert_eq!(check(&view), Err(VerifyError::NotLoaderOwned.at("loader_ancestry")));
+        f.write("2065/cgroup", "0::/system.slice/plugin_loader.service\n");
+        f.write("2014/cgroup", "0::/system.slice/plugin_loader.service\n");
+
+        // Negative 2: world/group-writable unit file is rejected.
+        fs::set_permissions(&unit_file, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+        fs::set_permissions(&unit_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Negative 3: non-root unit file owner is rejected.
+        view.fixture_root_uid = Some(euid().wrapping_add(1));
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+        view.fixture_root_uid = Some(euid());
+
+        // Negative 4: NotFound (missing /exe, not EACCES) never falls back to cgroup.
+        view.denied_exe_pids = vec![2065, 2014];
+        fs::remove_file(f.proc_root.join("2144/exe")).unwrap();
+        assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+    }
+
+    #[test]
     fn root_eacces_needs_independent_image_proof() {
         let f = Fixture::new();
         let alias = odin_forkserver_tree(&f);
@@ -1370,13 +1641,13 @@ mod tests {
         let f = Fixture::new();
         let alias = odin_forkserver_tree(&f);
         let view = ProcView::at(f.proc_root.clone());
-        let service = LoaderService::open(&view, &f.plugin_dir).unwrap();
+        let service = LoaderService::open(&view, &f.plugin_dir, None).unwrap();
         assert!(service.matches_pid(&view, 2065));
         fs::rename(&service.path, service.path.with_extension("old")).unwrap();
         fs::write(&service.path, b"replacement").unwrap();
         assert!(!service.matches_pid(&view, 2065));
         fs::set_permissions(&service.path, fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(LoaderService::open(&view, &f.plugin_dir).is_none());
+        assert!(LoaderService::open(&view, &f.plugin_dir, None).is_none());
         assert!(verify_odin(&f, &alias).is_err());
     }
 

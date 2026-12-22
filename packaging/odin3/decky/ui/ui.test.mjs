@@ -7,7 +7,11 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
 import {Script} from "node:vm";
-import {buildSync} from "esbuild";
+import {createRequire} from "node:module";
+import {delimiter} from "node:path";
+// Isolated worktrees may share an existing locked node_modules via NODE_PATH.
+const esbuild = createRequire(import.meta.url)("esbuild");
+const buildSync = options => esbuild.buildSync({...options, nodePaths: process.env.NODE_PATH?.split(delimiter).filter(Boolean)});
 
 const decky = fileURLToPath(new URL("..", import.meta.url));
 const bundle = buildSync({
@@ -2576,4 +2580,63 @@ test("B2 synthetic webpack module finder, findSP, ModalResult.Update and new @de
   assert.ok(!document.body.textContent.includes("Step 1"));
   modal.Close();
   await new Promise(resolve => setTimeout(resolve, 25));
+});
+
+
+test("Vela grid moves on the same row/column then reaches precision, pause and reset", t => {
+  const {api, h, mount, move, active, document, buttons, useState} = setup(t);
+  const changes = [], actions = [];
+  function Page() {
+    const [value, setValue] = useState(0.5);
+    return h("section", null,
+      h(api.Focusable, {flowChildren: "grid"}, ["m0", "m1", "m2", "m3"].map(id =>
+        h(api.DialogButton, {id, key: id, onClick: () => actions.push(id)}, id))),
+      h(api.SliderField, {label: "Precision", min: 0.25, max: 0.75, step: 0.125, value,
+        onChange: n => { changes.push(n); setValue(n); }}),
+      h(api.Focusable, {"flow-children": "row"}, ["Pause", "Reset"].map(id =>
+        h(api.DialogButton, {id, key: id, onClick: () => actions.push(id)}, id))));
+  }
+  mount(h(Page));
+  const [a,b,c,d,pause,reset] = buttons();
+  [a,b,c,d,pause,reset].forEach((node,i) => { node.position = [[0,0],[96,0],[0,44],[96,44],[0,142],[110,142]][i]; });
+  const range = document.querySelector("input");
+  range.getBoundingClientRect = () => ({left: 0, right: 196, top: 90, bottom: 122, width: 196, height: 32});
+  assert.equal(a.closest("[data-decky-flow=grid]")?.getAttribute("data-decky-flow"), "grid");
+  for (const [key,next] of [["left",a],["up",a],["right",b],["right",b],["down",d],["left",c],
+    ["up",a],["right",b],["down",d],["down",range]]) {
+    move(key); assert.equal(active(), next, key);
+  }
+  for (const key of ["right","right","right","left","left","left","left","left"]) move(key);
+  assert.deepEqual(changes, [0.625,0.75,0.625,0.5,0.375,0.25]);
+  assert.equal(active(), range);
+  move("down"); assert.equal(active(), pause);
+  move("right"); assert.equal(active(), reset);
+  assert.deepEqual(actions, []);
+  move("accept"); assert.deepEqual(actions, ["Reset"]);
+});
+
+test("an uneven CSS grid does not wrap, skip a hidden card, or activate an offscreen action", t => {
+  const {api,h,mount,move,active,buttons,document} = setup(t);
+  const actions = [];
+  mount(h("div", {id: "grid", style: {display: "grid", overflowX: "auto"}},
+    ...["first","hidden","last","lower"].map(id => h(api.DialogButton, {
+      key:id, id, hidden:id==="hidden", onClick:()=>actions.push(id),
+    }, id))));
+  const [first,hidden,last,lower] = buttons();
+  first.position=[0,0]; hidden.position=[108,0]; last.position=[216,0]; lower.position=[0,44];
+  const grid=document.querySelector("[id=grid]");
+  Object.assign(grid,{clientWidth:100,scrollWidth:316});
+  grid.getBoundingClientRect=()=>({left:0,right:100,top:0,bottom:88,width:100,height:88});
+  let offset=0;
+  Object.defineProperty(grid,"scrollLeft",{get:()=>offset,set:x=>{offset=Math.max(0,Math.min(216,x));}});
+  last.getBoundingClientRect=()=>({left:216-offset,right:316-offset,top:0,bottom:32,width:100,height:32});
+  last.scrollIntoView=()=>{grid.scrollLeft=216;};
+  move("down"); assert.equal(active(),lower);
+  move("right"); assert.equal(active(),lower); assert.equal(offset,140);
+  move("right"); assert.equal(active(),lower); assert.equal(offset,216);
+  grid.scrollLeft=0;
+  move("up"); assert.equal(active(),first);
+  move("right"); assert.equal(active(),last); assert.equal(offset,216);
+  grid.scrollLeft=0; move("accept"); assert.equal(offset,216); assert.deepEqual(actions,[]);
+  move("accept"); assert.deepEqual(actions,["last"]);
 });

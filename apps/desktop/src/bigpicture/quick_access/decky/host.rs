@@ -2143,7 +2143,13 @@ mod tests {
                 }
             }
             let other_plugin_read = if name == "Armada Control" { "get_catalog" } else { "get_fans_state" };
-            for m in [other_plugin_read, "get_initial_config", "get_future_config", "set_companion_locked",
+            if name == "Armada Control" {
+                assert!(replays(&trust, "get_initial_config", &[]));
+                assert!(!replays(&trust, "get_initial_config", &[json!({})]));
+            } else {
+                assert!(!replays(&trust, "get_initial_config", &[]));
+            }
+            for m in [other_plugin_read, "get_future_config", "set_companion_locked",
                 "set_tdp", "stop_ssh", "clear_cache", "suspend", "switchToDesktop", "upgrade_core",
                 "submit_report", "check_updates", "set_npu_profile", "set_npu_power_mode", "set_vela_service_enabled"] {
                 assert!(!replays(&trust, m, &[]), "{name}: {m}");

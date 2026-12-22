@@ -802,3 +802,126 @@ test("W26 SteamGridDB artwork, ProtonDB/HLTB metadata, TabMaster local removal/d
 
   services.dispose();
 });
+
+
+test("per-game launch options use current public facts, preserve empty, and reject late/unsafe replies", async t => {
+  let answer, finish;
+  const {Apps,services,calls,appDetailsStore} = setup(t, {}, () =>
+    answer === "defer" ? new Promise(resolve => {finish=resolve;}) : answer);
+  const read = () => Apps.GetLaunchOptionsForApp(game.appid);
+  answer = "MANGOHUD=1 %command%"; assert.equal(await read(), answer);
+  assert.deepEqual(calls.at(-1), ["get_launch_options",{appid:game.appid}]);
+  services.update({game:{...game,launch_options:""}});
+  let n=calls.length; assert.equal(await Apps.GetAppLaunchOptions(11),""); assert.equal(calls.length,n);
+  for (const value of ["token=synthetic", "a\nb", "x".repeat(2049), "界".repeat(683), null]) {
+    services.update({game:{...game,launch_options:value}});
+    await assert.rejects(read()); assert.equal(calls.length,n);
+    assert.equal(appDetailsStore.GetAppDetails(11).strLaunchOptions,undefined);
+  }
+  services.update({apps:[{...game,private:true}],game:{...game,launch_options:"private"}});
+  await assert.rejects(read()); assert.equal(calls.length,n);
+  services.update({apps:[game,shortcut],game});
+  answer="defer"; const stale=read(); services.update({game:shortcut}); finish("old");
+  await assert.rejects(stale);
+  answer=""; assert.equal(await read(),"");
+  answer="defer";const staleAfterWrite=read();
+  answer={ok:true,appid:11,launch_options:"fresh"};
+  await Apps.SetAppLaunchOptions(11,"fresh");
+  finish("old");await assert.rejects(staleAfterWrite);assert.equal(await read(),"fresh");
+});
+
+test("boolean acknowledgements trigger readback, wrong-app or late setters cannot seed another game", async t => {
+  let receipt=true, finish;
+  const {Apps,services,calls,appDetailsStore}=setup(t,{game:{...game,resolution:"Native",launch_options:"before"}},
+    (method)=>method==="get_resolution" ? "1280x720" : method==="get_launch_options" ? "confirmed"
+      : receipt==="defer" ? new Promise(resolve=>{finish=resolve;}) : receipt);
+  await Apps.SetAppResolutionOverride(11,"Default");
+  assert.equal(await Apps.GetResolutionOverrideForApp(11),"1280x720");
+  assert.equal(calls.at(-1)[0],"get_resolution");
+  await Apps.SetAppLaunchOptions(11,"requested");
+  assert.equal(appDetailsStore.GetAppDetails(11).strLaunchOptions,undefined);
+  assert.equal(await Apps.GetLaunchOptionsForApp(11),"confirmed");
+  receipt={ok:true,appid:11,launch_options:"as saved"};
+  await Apps.SetAppLaunchOptions(11,"requested");const n=calls.length;
+  assert.equal(await Apps.GetLaunchOptionsForApp(11),"as saved");
+  assert.equal(appDetailsStore.GetAppDetails(11).strLaunchOptions,"as saved");
+  assert.equal(calls.length,n);
+  receipt={ok:true,appid:12,resolution:"Native"};await assert.rejects(Apps.SetAppResolutionOverride(11,"Default"));
+  receipt="defer";const old=Apps.SetAppLaunchOptions(11,"old write");services.update({game:shortcut});
+  finish({ok:true,appid:11,launch_options:"old write"});await assert.rejects(old);
+  assert.equal(await Apps.GetLaunchOptionsForApp(shortcut.appid),"");
+});
+
+test("shortcut reload is a scoped read; only verified running switches emit end then start, once", async t => {
+  const item={appid:shortcut.appid,name:"Fixture",exe:"/test/game",start_dir:"",launch_options:"",icon:"",plugin:"Fixture"};
+  let answer=[item],finish;
+  const {Apps,services,calls}=setup(t,{},()=>answer==="defer" ? new Promise(resolve=>{finish=resolve;}):answer);
+  const events=[];
+  const a=Apps.RegisterForGameActionStart(id=>events.push(["start",id]));
+  const b=Apps.RegisterForGameActionEnd(id=>events.push(["end",id]));
+  const p=Apps.ReloadPluginShortcuts();const same=Apps.ReloadPluginShortcuts();
+  assert.equal(p,same);
+  const list=await p;assert.ok(Object.isFrozen(list)&&Object.isFrozen(list[0]));
+  assert.deepEqual(calls,[["reload_plugin_shortcuts",{}]]);
+  services.update({viewedAppId:shortcut.appid});
+  services.update({game});assert.deepEqual(events,[]);
+  services.update({game:shortcut});services.update({game:shortcut});services.update({game:null});
+  assert.deepEqual(events,[["end",game.appid],["start",shortcut.appid],["end",shortcut.appid]]);
+  a.unregister();b.unregister();services.update({game});
+  answer=[item,item];await assert.rejects(Apps.ReloadPluginShortcuts());
+  answer="defer"; const late=Apps.ReloadPluginShortcuts();services.update({game:shortcut});
+  finish([item]);await assert.rejects(late);
+  assert.deepEqual(calls.map(([name])=>name),Array(3).fill("reload_plugin_shortcuts"));
+});
+
+test("Tech filters only disclosed games; an exact snapshot match syncs locally with no RPC", async t => {
+  const {collectionStore:store,calls}=setup(t,{...snapshot,apps:[game,{appid:22,display_name:"  "},shortcut]});
+  assert.deepEqual(store.allGamesCollection.allApps.map(row=>row.appid),[game.appid,shortcut.appid]);
+  assert.equal(store.GetUserCollectionsByName("  LIBRARY ")[0].id,group.id);
+  const draft=store.NewUnsavedCollection(group.name,undefined,[game]);
+  assert.throws(()=>draft.AddApps([22]));assert.throws(()=>draft.AddApps([999]));
+  assert.throws(()=>store.NewUnsavedCollection("other",undefined,[999]));
+  assert.equal(await draft.Save(),true);assert.equal(draft.id,group.id);
+  assert.equal(await draft.Save(),true);assert.equal(calls.length,0);
+  const subset=store.NewUnsavedCollection("Installed games",{installed:true,app_type:1});
+  assert.equal(subset.apps.has(game.appid),true);assert.equal(subset.apps.has(shortcut.appid),false);
+  const picked=store.NewUnsavedCollection("Subset",{appids:[shortcut.appid]},[game,shortcut]);
+  assert.equal(picked.apps.has(game.appid),false);assert.equal(picked.apps.has(shortcut.appid),true);
+  for (const invalid of [{appids:[22]},{installed:"yes"},{dynamic:true},()=>true]) {
+    assert.throws(()=>store.NewUnsavedCollection("Unsupported",invalid));
+  }
+  assert.equal(calls.length,0);
+});
+
+test("Tech coalesces identical pending proposals, keeps concurrent edits, and checks confirmation receipts", async t => {
+  let finish;
+  const {collectionStore:store,calls}=setup(t,snapshot,()=>new Promise(resolve=>{finish=resolve;}));
+  const draft=store.NewUnsavedCollection("Tech test",undefined,[game,shortcut]);
+  const first=draft.Save(), same=draft.Save(); assert.equal(calls.length,1);
+  draft.RemoveApps([game]); finish({ok:true,id:"t",name:"Tech test",count:2}); await Promise.all([first,same]);
+  assert.equal(draft.apps.has(game.appid),false);
+  let seq=draft.Save();assert.deepEqual(calls.at(-1),["collection_sync_local",{name:"Tech test",appids:[shortcut.appid]}]);
+  finish({ok:true,id:"t",saved:false,requiresNativeReview:true}); await assert.rejects(seq);
+  for (const receipt of [{ok:true,id:"wrong"},{ok:true,id:"t",count:2},{ok:true,id:"t",name:"foreign"}]) {
+    seq=draft.Save();finish(receipt);await assert.rejects(seq);
+  }
+  seq=draft.Save();finish({ok:true,id:"t",count:1});await seq;
+  assert.equal(store.GetCollection("t").apps.has(game.appid),false);
+  const rejected=draft.Delete();finish({ok:true,deleted:false});await assert.rejects(rejected);
+  assert.equal(store.GetCollection("t").displayName,"Tech test");
+  const one=draft.Delete(),two=store.DeleteCollection("t"); const n=calls.length;
+  finish({ok:true,deleted:true,id:"t",name:"Tech test"});await Promise.all([one,two]);
+  assert.equal(await draft.Delete(),true);assert.equal(await store.DeleteCollection("t"),true);
+  assert.equal(calls.length,n);assert.equal(store.GetCollection("t"),undefined);
+  assert.ok(calls.every(([name])=>["collection_sync_local","collection_delete_local"].includes(name)));
+});
+
+test("a late collection receipt cannot edit its replacement or create an idempotence tombstone", async t => {
+  let finish;
+  const {services,collectionStore:store,calls}=setup(t,snapshot,()=>new Promise(resolve=>{finish=resolve;}));
+  const late=store.DeleteCollection(group.id);
+  services.update({...snapshot,collections:[{...group,appids:[shortcut.appid]}]});
+  finish({ok:true,id:group.id,deleted:true});await assert.rejects(late);
+  assert.equal(store.GetCollection(group.id).apps.has(shortcut.appid),true);
+  assert.equal(calls.length,1);
+});

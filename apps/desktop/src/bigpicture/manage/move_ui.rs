@@ -436,6 +436,14 @@ fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &Path, canonica
         .any(|row| row.app_id == id && !local::is_soundtrack(row) && (row.library == root || row.library == canonical))
 }
 
+// Some titles install into identically named folders; a different app's row
+// is a collision too. Never offer to merge its in-install saves on either drive.
+fn folder_claimed(rows: &[model::InstalledGame], game: &model::InstalledGame, root: &Path, canonical: &Path) -> bool {
+    let Some(folder) = game.install_dir.file_name() else { return true };
+    rows.iter().any(|row| (row.library == root || row.library == canonical)
+        && !local::is_soundtrack(row) && row.install_dir.file_name().is_some_and(|other| other.eq_ignore_ascii_case(folder)))
+}
+
 fn fresh_confirmation(activated: bool, moved: bool, frame: u64, previous: u64) -> bool {
     activated && !moved && frame > previous
 }
@@ -541,6 +549,77 @@ fn missing_source_row(
     }
 }
 
+#[derive(Clone)]
+struct UninstallWatch {
+    owner: model::SteamId,
+    app: AppId,
+    page: u64,
+    library: LibraryId,
+    game: PathBuf,
+    saw_job: bool,
+    result: Option<std::sync::Arc<std::sync::OnceLock<Result<local::odin_storage::UninstallResidue, StorageError>>>>,
+}
+
+// Observe the existing worker; never start an uninstall or remove remnants. A
+// disappearance from the scanner alone does not establish that removal succeeded.
+fn observe_uninstall(bp: &BigPicture, ctx: &egui::Context, f: &mut Frame, id: AppId) {
+    let key = Id::unique(("manage-uninstall-postcondition", ctx.viewport_id()));
+    let scope = (f.app.state.steam_id, id, bp.page_since.to_bits());
+    let old = ctx.data(|d| d.get_temp::<UninstallWatch>(key));
+    let old = old.filter(|w| (w.owner, w.app, w.page) == scope);
+    if old.is_none() {
+        if !bp.manage.confirm_uninstall { return; }
+        let Some(g) = bp.installation(f.app, id) else { return };
+        let Ok(library) = local::odin_storage::scanned_library(&g.library) else { return };
+        let watch = UninstallWatch { owner: scope.0, app: id, page: scope.2, library,
+            game: g.install_dir.clone(), saw_job: false, result: None };
+        ctx.data_mut(|d| d.insert_temp(key, watch));
+        return;
+    }
+    let mut watch = old.unwrap();
+    if let Some(slot) = &watch.result {
+        let Some(outcome) = slot.get() else { return };
+        ctx.data_mut(|d| d.remove::<UninstallWatch>(key));
+        let message = match outcome {
+            Ok(residue) if !residue.manifest && !residue.install_dir => return,
+            Ok(residue) => {
+                let mut paths = Vec::new();
+                if residue.manifest { paths.push(watch.library.root().join(format!("steamapps/appmanifest_{id}.acf"))); }
+                if residue.install_dir { paths.push(watch.game); }
+                format!("{}: {}", t!("Rescan libraries"), paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))
+            }
+            Err(_) => t!("Some library files could not be read. Check the drive and rescan.").into(),
+        };
+        f.actions.push(extensions::Action::Toast(message));
+        return;
+    }
+    if bp.manage.confirm_uninstall { return; }
+    let Some(active) = with_library(f.app, f.actions, |lib, _| lib.game_manage_snapshot(id).uninstalling) else { return };
+    if active {
+        if !watch.saw_job { watch.saw_job = true; ctx.data_mut(|d| d.insert_temp(key, watch)); }
+        return;
+    }
+    if !watch.saw_job && bp.installation(f.app, id).is_some() {
+        ctx.data_mut(|d| d.remove::<UninstallWatch>(key)); // Cancel; do not inspect anything.
+        return;
+    }
+    let library = watch.library.clone();
+    let game = watch.game.clone();
+    let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (out, repaint) = (slot.clone(), ctx.clone());
+    if std::thread::Builder::new().spawn(move || {
+        let check = || local::odin_storage::recheck(library.root(), Some(&library));
+        let result = check().and_then(|_pinned| {
+            let residue = local::odin_storage::uninstall_residue(library.root(), id, &game)?;
+            check().map(|_| residue)
+        });
+        let _ = out.set(result);
+        repaint.request_repaint();
+    }).is_err() { let _ = slot.set(Err(StorageError::Unavailable)); }
+    watch.result = Some(slot);
+    ctx.data_mut(|d| d.insert_temp(key, watch));
+}
+
 // Called before install/retry actions in both skins, including when a new scan
 // removed the row so the normal move section cannot be entered.
 pub(super) fn missing_source_before_actions(
@@ -549,6 +628,7 @@ pub(super) fn missing_source_before_actions(
 ) -> bool {
     if f.app.demo || f.app.exiting || f.app.state.steam_id == 0
         || f.app.state.phase != client::state::Phase::LoggedIn { return false; }
+    observe_uninstall(bp, ui.ctx(), f, id);
     let key = source_key(ui.ctx());
     let old = ui.ctx().data(|d| d.get_temp::<MoveSourceVisit>(key));
     let live = bp.installation(f.app, id);
@@ -649,6 +729,7 @@ pub(super) fn show(
             && r.state == g.state
             && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
+            && !folder_claimed(&f.app.local.installations, g, &r.destination, r.selection.destination())
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
     if let Some(mut r) = review.take() {
@@ -877,7 +958,8 @@ pub(super) fn show(
         if !seen.insert(root.to_owned()) {
             continue;
         }
-        let occupied = contains_copy(&f.app.local.installations, id, &dest, root);
+        let occupied = contains_copy(&f.app.local.installations, id, &dest, root)
+            || folder_claimed(&f.app.local.installations, g, &dest, root);
         let scanned = complete(&dest, root);
         let state = evaluate_move_target(
             is_same,
@@ -1104,6 +1186,62 @@ fn cancelling_after_copy_staging_keeps_source_and_cleans_only_unpublished_output
     assert_eq!(fs::read(other).unwrap(), b"other-app");
     assert!(fs::read_dir(target_common).unwrap().next().is_none());
     assert!(!to.join(manifest).exists());
+}
+
+#[cfg(test)]
+#[test]
+fn partial_copy_io_failure_keeps_in_install_saves_and_retires_only_our_staging_in_both_directions() {
+    use local::manage::{move_game_checked, MoveStep, Progress};
+    use std::{cell::Cell, fs};
+    for (source, dest) in [("internal", "card"), ("card", "internal")] {
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let from = tmp.path().join(source);
+        let to = tmp.path().join(dest);
+        let common = to.join("steamapps/common");
+        let save_rel = "profiles/first/slot.save";
+        let save = from.join("steamapps/common/Fixture").join(save_rel);
+        let workshop = from.join("steamapps/workshop/content/91007/mod.bin");
+        let neighbour = common.join("Neighbour/slot.save");
+        let outside = from.join("steamapps/compatdata/91008/pfx/slot.save");
+        for (path, bytes) in [(&save, &b"user-only-save"[..]), (&workshop, b"mod"),
+                              (&neighbour, b"neighbour"), (&outside, b"other-prefix")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let acf = br#""AppState" { "appid" "91007" "name" "Fixture" "installdir" "Fixture" "StateFlags" "4" }"#;
+        let manifest = "steamapps/appmanifest_91007.acf";
+        fs::write(from.join(manifest), acf).unwrap();
+        let game = local::scan_library(&from).pop().unwrap();
+        let changed = Cell::new(false);
+        let saw_partial = Cell::new(false);
+        let result = move_game_checked(&game, &to, &Progress::default(), false, |step| {
+            match step {
+                MoveStep::Copy(_) => {
+                    fs::write(&workshop, b"changed after initial walk").unwrap();
+                    changed.set(true);
+                }
+                MoveStep::Prepare if changed.get() => {
+                    // Real install contents copied first; the subsequent Workshop
+                    // size check failed. No public installation has been exposed.
+                    assert!(!common.join("Fixture").exists());
+                    saw_partial.set(fs::read_dir(&common).unwrap().flatten().map(|e| e.path())
+                        .any(|p| p != common.join("Neighbour") && fs::read(p.join(save_rel)).ok().as_deref() == Some(b"user-only-save")));
+                }
+                MoveStep::Copied | MoveStep::Renamed => panic!("partial copy published"),
+                _ => {}
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("size changed"));
+        assert!(saw_partial.get());
+        assert_eq!(fs::read(save).unwrap(), b"user-only-save");
+        assert_eq!(fs::read(from.join(manifest)).unwrap(), acf);
+        assert!(!to.join(manifest).exists());
+        assert_eq!(fs::read_dir(common).unwrap().count(), 1);
+        assert_eq!(fs::read(neighbour).unwrap(), b"neighbour");
+        assert_eq!(fs::read(outside).unwrap(), b"other-prefix");
+        assert!(!to.join("steamapps/workshop/content/91007").exists());
+    }
 }
 
 #[cfg(test)]
@@ -1346,6 +1484,11 @@ fn move_soundtrack_and_active_title_guards_distinguish_media_storage() {
     assert!(is_soundtrack_target(&state, &local_state, &ost));
     // Soundtrack copy in steamapps/music never collides with game copy occupancy check.
     assert!(!contains_copy(std::slice::from_ref(&ost), 20, sd, sd));
+    let mut foreign = game.clone();
+    foreign.app_id = 77;
+    foreign.install_dir = sd.join("steamapps/common/gAmE");
+    assert!(folder_claimed(std::slice::from_ref(&foreign), &game, sd, sd));
+    assert!(!folder_claimed(std::slice::from_ref(&ost), &game, sd, sd));
     assert!(contains_copy(std::slice::from_ref(&game), 10, sd, sd));
 
     // Active title covers both running and launching states.

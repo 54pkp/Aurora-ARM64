@@ -2,7 +2,7 @@
 //! D-Bus-only mappings. The rest of the pad is diverted for the shortest
 //! possible time, from the first down edge until the last release.
 use crate::bigpicture::quick_access::chord_bridge::{
-    ChordDebouncer, ChordTrigger, GUIDE_CHORD_WINDOW, RELEASE_DRAIN_LIMIT,
+    CAPTURE_ACK_LIMIT, ChordDebouncer, ChordTrigger, GUIDE_CHORD_WINDOW, RELEASE_DRAIN_LIMIT,
 };
 use std::time::{Duration, Instant};
 
@@ -111,11 +111,12 @@ pub(super) struct Gate {
     last_back: Option<Instant>,
     guide_down_at: Option<Instant>,
     pending_guide: Option<Instant>,
-    direct_keyboard_pending: bool,
+    // A verified profile action, distinct from a shadow edge (which a rebind cancels).
+    pending_action: Option<Key>,
     direct_keyboard_until: Option<Instant>,
     target_held: u32,
     target_down_at: [Option<Instant>; 3],
-    awaiting_capture: bool,
+    capture_by: Option<Instant>,
     pending_shadow: Option<Key>,
     // Suppress the delayed D-Bus twin of the same consumed virtual press.
     shadow_echo: Option<(Key, Instant)>,
@@ -165,7 +166,8 @@ impl Gate {
             self.held = bit;
             self.captured = true;
             self.guide_chord = true;
-            self.direct_keyboard_pending = true;
+            self.pending_action = Some(Key::Keyboard);
+            self.capture_by = Some(now + CAPTURE_ACK_LIMIT);
             self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
             self.opening = Some(now + Duration::from_secs(4));
             return Step::Acquire;
@@ -222,8 +224,10 @@ impl Gate {
         if !self.captured || self.draining || self.guide_chord || !guide_pending {
             return Step::Ignore;
         }
-        if self.awaiting_capture {
-            self.pending_shadow.get_or_insert(partner); // one winner per Guide
+        if self.capture_by.is_some() {
+            if self.pending_action.is_none() {
+                self.pending_shadow.get_or_insert(partner); // one winner per Guide
+            }
             Step::Ignore
         } else {
             self.emit_shadow(partner, now)
@@ -254,7 +258,7 @@ impl Gate {
         if step != Step::Acquire {
             return step;
         }
-        self.awaiting_capture = true;
+        self.capture_by = Some(now + CAPTURE_ACK_LIMIT);
         if action != "ui_guide" {
             return step;
         }
@@ -283,14 +287,23 @@ impl Gate {
     /// Only called after verified InterceptMode=3. Until then a shadow can
     /// remember an edge but cannot open a drawer or issue a screenshot.
     pub fn captured_chord(&mut self, now: Instant) -> Step {
-        self.awaiting_capture = false;
-        let pending = self.pending_shadow.take();
-        if std::mem::take(&mut self.direct_keyboard_pending) {
-            return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
+        let Some(by) = self.capture_by.take() else { return Step::Ignore };
+        if now >= by {
+            return self.release();
         }
-        match pending {
-            Some(key) => self.emit_shadow(key, now),
-            None => Step::Ignore,
+        let shadow = self.pending_shadow.take();
+        match self.pending_action.take() {
+            Some(Key::Keyboard) => {
+                self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
+                self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
+            }
+            Some(Key::Quick) => self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now),
+            Some(Key::Screenshot) => self.send_screenshot_chord(now),
+            Some(Key::SaveClip) => self.send_save_clip_chord(now),
+            _ => match shadow {
+                Some(key) => self.emit_shadow(key, now),
+                None => self.due(now), // an already released Guide still gets exactly one turn
+            },
         }
     }
 
@@ -440,6 +453,10 @@ impl Gate {
                 self.pending_guide = Some(now + GUIDE_CHORD_WINDOW);
                 return Step::Ignore;
             }
+            if self.capture_by.is_some() {
+                self.pending_guide = Some(now);
+                return Step::Ignore;
+            }
             return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
         }
         if key == Key::Quick {
@@ -503,7 +520,18 @@ impl Gate {
         }
     }
 
+    // Only the capture ACK can dispatch a latched action. The first actual
+    // partner wins, whether the profile or the virtual target reported it.
+    fn defer_until_capture(&mut self, key: Key) -> bool {
+        if self.capture_by.is_none() { return false; }
+        if self.pending_shadow.is_none() {
+            self.pending_action.get_or_insert(key);
+        }
+        true
+    }
+
     fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
+        if self.defer_until_capture(key) { return Step::Ignore; }
         if trigger != ChordTrigger::Guide {
             self.pending_guide = None;
         }
@@ -529,6 +557,7 @@ impl Gate {
     }
 
     fn send_screenshot_chord(&mut self, now: Instant) -> Step {
+        if self.defer_until_capture(Key::Screenshot) { return Step::Ignore; }
         if !self.debouncer.try_accept(ChordTrigger::Screenshot, now) {
             if !self.visible && !self.open_sent {
                 return self.closed(now);
@@ -551,6 +580,7 @@ impl Gate {
     }
 
     fn send_save_clip_chord(&mut self, now: Instant) -> Step {
+        if self.defer_until_capture(Key::SaveClip) { return Step::Ignore; }
         if !self.debouncer.try_accept(ChordTrigger::SaveClip, now) {
             if !self.visible && !self.open_sent {
                 return self.closed(now);
@@ -578,7 +608,7 @@ impl Gate {
     }
 
     pub fn mapped(&mut self) {
-        if self.captured && !self.draining {
+        if self.captured && !self.draining && self.capture_by.is_none() {
             self.opening = None;
             self.open_sent = false;
             self.visible = true;
@@ -606,10 +636,10 @@ impl Gate {
         self.escape = None;
         // A host-opened overlay starts a new input generation. Do not let
         // a queued keyboard ACK or a shadow edge from its predecessor open it.
-        self.direct_keyboard_pending = false;
+        self.pending_action = None;
         self.direct_keyboard_until = None;
         self.pending_shadow = None;
-        self.awaiting_capture = false;
+        self.capture_by = None;
         self.shadow_echo = None;
         self.shadow_rb_drain = false;
         self.target_down_at = [None; 3];
@@ -644,6 +674,9 @@ impl Gate {
         self.escape = None;
         self.pending_guide = None;
         self.guide_down_at = None;
+        self.capture_by = None;
+        self.pending_shadow = None;
+        self.pending_action = None;
         self.open_sent = false;
         self.visible = false;
         self.draining = true;
@@ -718,7 +751,8 @@ impl Gate {
             self.opening,
             self.escape,
             self.awaiting,
-            self.pending_guide,
+            self.capture_by,
+            self.pending_guide.filter(|_| self.capture_by.is_none()),
             self.repeat.map(|(_, t)| t),
         ]
             .into_iter()
@@ -727,14 +761,8 @@ impl Gate {
     }
 
     pub fn due(&mut self, now: Instant) -> Step {
-        if self.pending_guide.is_some_and(|t| t <= now) {
-            self.pending_guide = None;
-            if self.captured && !self.draining && !self.guide_chord {
-                return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
-            }
-            return Step::Ignore;
-        }
-        if self.escape.is_some_and(|t| t <= now)
+        if self.capture_by.is_some_and(|t| t <= now)
+            || self.escape.is_some_and(|t| t <= now)
             || self.opening.is_some_and(|t| t <= now)
             || self.awaiting.is_some_and(|t| t <= now)
         {
@@ -743,6 +771,13 @@ impl Gate {
             // their release never triggers a stale tap. Keeping the guard alive
             // lets the next Guide/QAM press reopen cleanly.
             return self.release();
+        }
+        if self.capture_by.is_none() && self.pending_guide.is_some_and(|t| t <= now) {
+            self.pending_guide = None;
+            if self.captured && !self.draining && !self.guide_chord {
+                return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
+            }
+            return Step::Ignore;
         }
         if let Some((key, at)) = self.repeat
             && at <= now
@@ -997,6 +1032,80 @@ impl MultiPadRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w20a_keyboard_edge_on_either_side_of_ack_owns_the_short_tap() {
+        for before_ack in [true, false] {
+            for source in ["shadow", "ui_action", "ui_context", "ui_osk"] {
+                let t = Instant::now();
+                let at = |ms| t + Duration::from_millis(ms);
+                let mut g = Gate::default();
+                assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+                assert_eq!(g.profile_event("ui_guide", 0.0, at(10)), Step::Ignore);
+                let edge = |g: &mut Gate, pressed, when| if source == "shadow" {
+                    g.target_x_shadow(pressed, when)
+                } else {
+                    g.profile_event(source, if pressed { 1.0 } else { 0.0 }, when)
+                };
+                if before_ack {
+                    assert_eq!(edge(&mut g, true, at(50)), Step::Ignore);
+                    assert_eq!(edge(&mut g, false, at(53)), Step::Ignore);
+                    // The timer runs first; the valid in-window tap survives a long RTT.
+                    assert_eq!(g.due(at(150)), Step::Ignore);
+                    assert_eq!(g.deadline(), Some(t + CAPTURE_ACK_LIMIT));
+                    assert_eq!(g.captured_chord(at(200)), Step::Key(Key::Keyboard));
+                } else {
+                    assert_eq!(g.captured_chord(at(20)), Step::Ignore);
+                    assert_eq!(edge(&mut g, true, at(50)), Step::Key(Key::Keyboard));
+                    assert_eq!(edge(&mut g, false, at(53)), Step::Ignore);
+                }
+                assert_eq!(g.captured_chord(at(201)), Step::Ignore);
+                assert_eq!(g.due(at(202)), Step::Ignore);
+                g.mapped();
+                assert_eq!(g.closed(at(203)), Step::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn w20a_missing_and_boundary_ack_drop_latches_and_rearm_plain_guide() {
+        for ack_at_expiry in [false, true] {
+            let mut g = Gate::default();
+            let t = Instant::now();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, None), Step::Acquire);
+            assert_eq!(g.target_x_shadow(true, t), Step::Ignore);
+            assert_eq!(g.profile_event("ui_guide", 0.0, t), Step::Ignore);
+            g.ack();    // UI traffic is not an InterceptMode=3 acknowledgement.
+            g.mapped();
+            assert_eq!(g.due(t + GUIDE_CHORD_WINDOW), Step::Ignore);
+            let by = t + CAPTURE_ACK_LIMIT;
+            let release = if ack_at_expiry { g.captured_chord(by) } else { g.due(by) };
+            assert_eq!(release, Step::Release);
+            assert!(!g.is_captured() && !g.draining() && g.deadline().is_none());
+            assert_eq!(g.captured_chord(by), Step::Ignore);
+            assert_eq!(g.target_x_shadow(false, by), Step::Ignore);
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, by, None), Step::Acquire);
+            assert_eq!(g.profile_event("ui_guide", 0.0, by), Step::Ignore);
+            assert_eq!(g.due(by + GUIDE_CHORD_WINDOW), Step::Ignore);
+            assert_eq!(g.captured_chord(by + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+            assert_eq!(g.due(by + GUIDE_CHORD_WINDOW), Step::Ignore);
+        }
+    }
+
+    #[test]
+    fn w20a_closing_pending_capture_does_not_resurrect_action_or_extend_drain() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t, Some((true, false, false))), Step::Acquire);
+        assert_eq!(g.closed(t), Step::Ignore);
+        assert_eq!(g.captured_chord(t), Step::Ignore);
+        g.ack();
+        g.mapped();
+        assert_eq!(g.deadline(), Some(t + RELEASE_DRAIN_LIMIT));
+        assert_eq!(g.due(t + RELEASE_DRAIN_LIMIT), Step::Release);
+        assert_eq!(g.profile_event("ui_guide", 0.0, t + RELEASE_DRAIN_LIMIT), Step::Ignore);
+        assert!(!g.is_captured());
+    }
 
     #[test]
     fn w9a_late_guide_partners_only_fire_once_and_drain() {

@@ -1448,7 +1448,32 @@ fn clash_http_path(req: &LoopbackHttpRequest) -> Option<String> {
         .then_some(t.path)
 }
 
-fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str, info: &Value, report_since_ms: u64) -> CallFuture<'a> {
+// The installed backend imports helpers outside the fingerprinted plugin bundle.
+// A native Allow-once may invoke it; a generic Confirmed ticket (including
+// a session/saved grant) must not. Response filtering is not authorization.
+fn reviewed_armada_initial(plugin: &Plugin, req: &Request) -> bool {
+    plugin.name == ARMADA_PLUGIN
+        && plugin.version.as_deref() == Some("0.1.0")
+        && plugin.loaded_version == plugin.version
+        && plugin.api_version == Some(1)
+        && plugin.status == super::super::inventory::Status::Loaded
+        && matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
+        && req.method == "get_initial_config" && req.args.is_empty()
+}
+
+fn armada_initial_sequence(plugin: &Plugin, req: &Request, approval: &Approval) -> Option<u64> {
+    match approval {
+        Approval::ExplicitConfirm(seq) | Approval::Confirmed(seq)
+            if reviewed_armada_initial(plugin, req) =>
+        {
+            Some(*seq)
+        }
+        _ => None,
+    }
+}
+
+fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plugin, info: &Value, report_since_ms: u64) -> CallFuture<'a> {
+    let source = plugin.name.as_str();
     let id = req.id;
     let current = scoped_game(info);
     if guarded_rpc(&req.method, &req.args, info) {
@@ -1500,6 +1525,17 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
         || (!own && source == redaction::CLASH_PLUGIN)) {
         return Box::pin(async move { (id,Err(CallError::Service(t!("Permission denied")))) });
     }
+    let armada = own && source == ARMADA_PLUGIN && req.method == "get_initial_config";
+    let approval = if armada {
+        let Some(seq) = armada_initial_sequence(plugin, &req, &approval)
+            .filter(|_| session.access(&req.method, &req.args) == Access::Confirm)
+        else {
+            return Box::pin(async move { (id, Err(CallError::Service(t!("Permission denied")))) });
+        };
+        // Convert only this fresh decision at this exact endpoint. The generic
+        // Loader still verifies sequence, arguments, current access and binding.
+        Approval::Confirmed(seq)
+    } else { approval };
     let cached_vela = own && source == "Vela" && req.method == "update_state"
         && matches!(req.args.as_slice(),[Value::Bool(false)]);
     let method = req.method;
@@ -1523,7 +1559,13 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
                 .await
                 .map_err(CallError::Loader),
         };
-        let res = if clash {
+        let res = if armada {
+            res.and_then(|raw| {
+                let value = redaction::sanitize_armada_initial_config(&raw);
+                if value.is_null() { Err(CallError::Service(t!("Aurora service unavailable"))) }
+                else { Ok(value) }
+            })
+        } else if clash {
             res.and_then(|v| {
                 let projected = redaction::project_clash_response(&method,&v);
                 let expected_null = matches!(method.as_str(),"restart_core"|"cancel_upgrade"|"set_external_status") && v.is_null();
@@ -2555,7 +2597,7 @@ async fn serve<'a>(
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
                         call_gens.insert(next_call, fence.generation());
-                        calls.insert(next_call, rpc(s, req, approval, plugin_name, &info, report_since_ms));
+                        calls.insert(next_call, rpc(s, req, approval, plugin, &info, report_since_ms));
                     } else {
                         reply(write, req.id, Err(t!("Not approved"))).await?;
                     }
@@ -2790,7 +2832,8 @@ async fn serve<'a>(
                                     if ready {
                                         // Allow once means exactly this request, never a
                                         // session grant and never a batch of similar requests.
-                                        let a = if explicit_power_decision(&native, &req, power_view,
+                                        let a = if reviewed_armada_initial(plugin, &req)
+                                            || explicit_power_decision(&native, &req, power_view,
                                             || session.is_some_and(|s| per_request_power(plugin_name, &req, s))) {
                                             Approval::ExplicitConfirm(seq)
                                         } else { a };
@@ -4090,7 +4133,7 @@ async fn serve<'a>(
                                     next_call+=1;
                                     call_ids.insert(id,next_call);
                                     call_gens.insert(next_call,fence.generation());
-                                    calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin_name,&info,report_since_ms));
+                                    calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin,&info,report_since_ms));
                                 } else if calls.len()+approvals.pending_len()>=PENDING {
                                     reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 } else {
@@ -4525,6 +4568,46 @@ async fn serve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armada_initial_dispatch_requires_fresh_native_ticket_and_exact_identity() {
+        let mut p = Plugin {
+            name: ARMADA_PLUGIN.into(), version: Some("0.1.0".into()), api_version: Some(1),
+            root: true, status: super::super::super::inventory::Status::Loaded,
+            loaded_version: Some("0.1.0".into()),
+        };
+        let mut r = Request { id: 1, method: "get_initial_config".into(), args: vec![], target: RequestTarget::Loader };
+        let native = Approval::ExplicitConfirm(9);
+        assert_eq!(armada_initial_sequence(&p, &r, &native), Some(9));
+        assert_eq!(armada_initial_sequence(&p, &r, &Approval::Confirmed(9)), Some(9));
+        assert!(armada_initial_sequence(&p, &r, &Approval::Automatic).is_none());
+        r.target = RequestTarget::LoaderLegacy;
+        assert_eq!(armada_initial_sequence(&p, &r, &native), Some(9));
+        r.args.push(json!({}));
+        assert!(!reviewed_armada_initial(&p, &r));
+        r.args.clear();
+        r.target = RequestTarget::CrossPlugin { target_plugin: ARMADA_PLUGIN.into(), legacy: false, turnip_game: None };
+        assert!(!reviewed_armada_initial(&p, &r));
+        r.target = RequestTarget::Loader;
+        for method in ["stop_ssh", "set_companion_locked", "set_tdp", "reboot", "suspend",
+                       "clear_cache", "check_updates", "set_npu_profile", "get_panel_state"] {
+            r.method = method.into();
+            assert!(!reviewed_armada_initial(&p, &r), "{method}");
+        }
+        r.method = "get_initial_config".into();
+        p.loaded_version = None;
+        assert!(!reviewed_armada_initial(&p, &r));
+        p.loaded_version = Some("0.2.0".into());
+        p.version = p.loaded_version.clone();
+        assert!(!reviewed_armada_initial(&p, &r));
+        p.version = Some("0.1.0".into());
+        p.loaded_version = p.version.clone();
+        p.api_version = Some(2);
+        assert!(!reviewed_armada_initial(&p, &r));
+        p.api_version = Some(1);
+        p.name = LSFG_PLUGIN.into();
+        assert!(!reviewed_armada_initial(&p, &r));
+    }
 
     fn req(id: u64) -> Request {
         Request {

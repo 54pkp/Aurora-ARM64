@@ -13,6 +13,21 @@ function validResolution(value) {
   return value.split("x").every(n => Number(n) <= 65535);
 }
 
+// Same disclosure limits for native replies and already-projected details.
+function validOptions(value) {
+  if (typeof value !== "string" || value.length > 2048 ||
+      /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ud800-\udfff]/u.test(value) ||
+      /--login=|password=|passwd=|secret=|token=|api_key=|apikey=|authorization:|bearer |\/run\/vela-npu\/power/i.test(value)) return false;
+  let bytes = 0;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+  }
+  return bytes <= 2048;
+}
+const restricted = row => row && ((Object.hasOwn(row, "hidden") && row.hidden !== false) ||
+  (Object.hasOwn(row, "private") && row.private !== false));
+
 function overview(row) {
   const local = typeof row.installed === "boolean" ? Object.freeze({installed: row.installed}) : undefined;
   const name = typeof row.display_name === "string" ? row.display_name : undefined;
@@ -38,11 +53,11 @@ function overview(row) {
 }
 
 function details(row) {
-  if (!row) return undefined;
+  if (!row || restricted(row)) return undefined;
   const value = {appid: appId(row.appid), strDisplayName: row.display_name};
   // Missing launch options are not an empty command. A consumer may use the
   // returned value as the base for a write, so never guess it.
-  if (typeof row.launch_options === "string") {
+  if (validOptions(row.launch_options)) {
     value.strLaunchOptions = row.launch_options;
     if (row.app_type === SHORTCUT) value.strShortcutLaunchOptions = row.launch_options;
   }
@@ -88,9 +103,9 @@ function gameAppId(gameid) {
 export function createApps(bridge) {
   const library = new Map(), rows = new Map(), listeners = new Map(), loading = new Map();
   const gameActionStart = channel(bridge), gameActionEnd = channel(bridge);
-  const summaries = new WeakMap();
+  const summaries = new WeakMap(), fieldEpochs = new Map();
   let game, allApps, appMap, loaded = false;
-  let beforeGame, activeSource, displayRevision = 0;
+  let beforeGame, activeSource, displayRevision = 0, reload;
   function summary(row) {
     if (!row) return undefined;
     if (!summaries.has(row)) summaries.set(row, overview(row));
@@ -170,14 +185,70 @@ export function createApps(bridge) {
   const writeOk = result =>
     result === true || (!!result && typeof result === "object" && result.ok === true);
 
+  function fieldRead(id, key, method, validate) {
+    const appid = requireId(id), revision = displayRevision, epochKey = appid + ":" + key;
+    const epoch = fieldEpochs.get(epochKey);
+    const original = library.get(appid);
+    const row = appId(activeSource?.appid) === appid ? activeSource : original;
+    if (!bridge.live || restricted(original) || restricted(row)) {
+      return Promise.reject(new Error("SteamUI unavailable: " + method));
+    }
+    const cached = row && Object.hasOwn(row, key);
+    const result = cached ? Promise.resolve(row[key]) : bridge.read(method, {appid}, validate);
+    return result.then(value => {
+      if (!bridge.live || revision !== displayRevision || epoch !== fieldEpochs.get(epochKey) || !validate(value)) {
+        throw new Error("SteamUI unavailable: " + method);
+      }
+      return value;
+    });
+  }
+
+  // Only a native receipt carrying this field may publish a value. A bare
+  // acknowledgement invalidates the old value, so the next read asks the host.
+  function acknowledged(appid, revision, key, res, validate) {
+    if (!bridge.live || revision !== displayRevision || (res?.appid !== undefined && appId(res.appid) !== appid)) {
+      throw new Error("SteamUI readback expired");
+    }
+    fieldEpochs.set(appid + ":" + key, Symbol());
+    const has = res && typeof res === "object" && Object.hasOwn(res, key);
+    if (has && !validate(res[key])) throw new Error("SteamUI readback unavailable");
+    function replace(row) {
+      if (!row) return row;
+      const next = {...row};
+      if (has) next[key] = res[key]; else delete next[key];
+      return next;
+    }
+    const old = rows.get(appid);
+    if (old) rows.set(appid, replace(old));
+    if (library.has(appid)) library.set(appid, replace(library.get(appid)));
+    if (appId(activeSource?.appid) === appid) {
+      activeSource = replace(activeSource);
+      beforeGame = replace(beforeGame);
+    }
+    loading.delete(appid);
+    publish(appid, old);
+    return res;
+  }
+  const readOptions = id => fieldRead(id, "launch_options", "get_launch_options", validOptions);
+
+  function readShortcuts(method) {
+    const revision = displayRevision;
+    return bridge.read(method, {}, result => Array.isArray(result) && result.length <= 4096 &&
+      result.every(validPluginShortcut) && new Set(result.map(row => row.appid)).size === result.length).then(list => {
+      if (!bridge.live || revision !== displayRevision) throw new Error("SteamUI shortcut reload expired");
+      return Object.freeze(list.map(freezePluginShortcut));
+    });
+  }
+
   function launchOptions(id, options, shortcut) {
     const appid = shortcut ? shortcutId(id) : requireId(id);
     const isShortcut = shortcut || lookup(id)?.app_type === SHORTCUT;
+    const revision = displayRevision;
     return bridge.write("set_launch_options", {
       appid,
       launch_options: isShortcut ? shortcutArgs(options) : string(options, true),
       shortcut: isShortcut,
-    }, writeOk);
+    }, writeOk).then(res => acknowledged(appid, revision, "launch_options", res, validOptions));
   }
 
   function runGame(gameid, args = "", client = -1, flags = 100) {
@@ -193,35 +264,14 @@ export function createApps(bridge) {
     SpecifyCompatTool: (id, tool) => bridge.write("set_compat_tool", {
       appid: requireId(id), tool: string(tool, true),
     }, writeOk),
-    GetResolutionOverrideForApp(id) {
-      const appid = requireId(id);
-      const revision = displayRevision;
-      const row = appId(activeSource?.appid) === appid ? activeSource : library.get(appid);
-      if (row?.hidden === true || row?.private === true) {
-        return Promise.reject(new Error("SteamUI unavailable: get_resolution"));
-      }
-      const cached = row && Object.hasOwn(row, "resolution");
-      const result = cached ? Promise.resolve(row.resolution)
-        : bridge.read("get_resolution", {appid}, validResolution);
-      return result.then(value => {
-        if (revision !== displayRevision || !validResolution(value)) {
-          throw new Error("SteamUI unavailable: get_resolution");
-        }
-        return value;
-      });
-    },
+    GetResolutionOverrideForApp: id => fieldRead(id, "resolution", "get_resolution", validResolution),
+    GetLaunchOptionsForApp: readOptions,
+    GetAppLaunchOptions: readOptions,
     SetAppResolutionOverride: (id, value) => {
-      const appid = requireId(id);
-      const resolution = string(value);
+      const appid = requireId(id), resolution = string(value), revision = displayRevision;
+      if (!validResolution(resolution)) throw new TypeError("Invalid resolution");
       return bridge.write("set_resolution", {appid, resolution}, writeOk).then(res => {
-        const next = res && typeof res === "object" && Object.hasOwn(res, "resolution")
-          ? res.resolution
-          : resolution;
-        if (validResolution(next)) {
-          const libRow = library.get(appid);
-          if (libRow) library.set(appid, {...libRow, resolution: next});
-          if (appId(activeSource?.appid) === appid) activeSource = {...activeSource, resolution: next};
-        }
+        acknowledged(appid, revision, "resolution", res, validResolution);
         return true;
       });
     },
@@ -269,12 +319,14 @@ export function createApps(bridge) {
       appid: shortcutId(id), icon: shortcutIcon(icon),
     }),
     RemoveShortcut: id => bridge.write("remove_shortcut", {appid: shortcutId(id)}),
-    ListPluginShortcuts() {
-      return bridge.read(
-        "list_plugin_shortcuts",
-        {},
-        result => Array.isArray(result) && result.every(validPluginShortcut),
-      ).then(list => Object.freeze(list.map(freezePluginShortcut)));
+    ListPluginShortcuts: () => readShortcuts("list_plugin_shortcuts"),
+    ReloadPluginShortcuts() {
+      if (reload) return reload;
+      const task = readShortcuts("reload_plugin_shortcuts");
+      reload = task;
+      const done = () => { if (reload === task) reload = undefined; };
+      task.then(done, done);
+      return task;
     },
     RunGame: runGame,
     SetCustomArtworkForApp(id, base64Data, ext = "png", assetType = 0) {
@@ -318,14 +370,19 @@ export function createApps(bridge) {
     }),
     GetGlobalCompatTools: () => tools({}),
     all: getAllApps,
+    publicForCollections: () => Object.freeze([...library.values()].filter(row => !restricted(row)
+      && typeof row.display_name === "string" && row.display_name.trim()).map(summary)),
     has: id => library.has(id),
     get loaded() { return loaded; },
     running: () => game && appStore.GetAppOverviewByAppID(game.appid),
     update(data) {
       if (!("apps" in data || "game" in data)) return;
       displayRevision++;
+      fieldEpochs.clear();
+      reload = undefined;
       const old = new Map([...listeners.keys()].map(id => [id, rows.get(id)]));
       const previous = appId(game?.appid);
+      const ended = !restricted(game) && !restricted(library.get(previous)) ? previous : 0;
       if ("game" in data) game = appId(data.game?.appid) ? data.game : undefined;
       const current = appId(game?.appid);
       if ("apps" in data) {
@@ -365,6 +422,16 @@ export function createApps(bridge) {
         if ("launch_options" in game || "compat_tool" in game) loading.delete(current);
       }
       for (const [id, previousRow] of old) publish(id, previousRow);
+      if ("game" in data) {
+        const started = !restricted(game) && !restricted(library.get(current)) ? appId(game?.appid) : 0;
+        // Only a real running-game projection supplies a lifecycle edge.
+        // Refocusing a shelf, reloading shortcuts or repeating a snapshot does not.
+        if (ended !== started) {
+          const revision = displayRevision;
+          if (ended) gameActionEnd.emit(ended);
+          if (started && bridge.live && revision === displayRevision) gameActionStart.emit(started);
+        }
+      }
     },
     reset() {
       for (const group of listeners.values()) group.clear();
@@ -375,7 +442,8 @@ export function createApps(bridge) {
       rows.clear();
       loading.clear();
       displayRevision++;
-      game = activeSource = beforeGame = undefined;
+      fieldEpochs.clear();
+      game = activeSource = beforeGame = reload = undefined;
       allApps = undefined;
       appMap = undefined;
       loaded = false;

@@ -432,6 +432,67 @@ mod tests {
     }
 
     #[test]
+    fn offline_exit_reconnect_verifies_the_whole_backup_before_touching_either_save() {
+        use crate::cloud::{BackupEntry, BackupReceipt, restore_from_backup};
+        use sha1::{Digest, Sha1};
+        use std::{fs, path::Path};
+
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        let old = q.issue(Some(17), true, &[]);
+        assert!(p.apply(old, true, vec![]));
+        let before = p.manual_at(old).unwrap();
+        p.disconnect();
+        p.started(7, true);
+        assert!(p.finished(7) && !p.can_retry(7));
+        p.reconnect();
+        let fresh = q.issue(Some(17), true, &[]);
+        assert!(p.apply(fresh, true, vec![]));
+        assert!(!before.valid() && p.manual_at(old).is_none() && p.permit(7).is_none());
+        assert!(p.manual_at(fresh).unwrap().valid());
+
+        // A persisted two-file receipt in a private synthetic root. No Steam
+        // APIs, real cloud directories, or actual account data are involved.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("rollback-101");
+        fs::create_dir_all(dir.join("files")).unwrap();
+        let sentinel = root.join("remotecache.vdf");
+        fs::write(&sentinel, b"opaque synthetic metadata").unwrap();
+        let mut receipt = BackupReceipt { account: 17, app_id: 7, timestamp: 101, backup_dir: dir.clone(),
+            entries: vec![] };
+        for (name, original) in [("a.save", b"offline A"), ("b.save", b"offline B")] {
+            let target = root.join(name);
+            let rel = Path::new("files").join(name);
+            fs::write(&target, b"new cloud value").unwrap();
+            fs::write(dir.join(&rel), original).unwrap();
+            receipt.entries.push(BackupEntry { cloud_name: name.into(), original_path: target,
+                backup_rel_path: rel, sha1: format!("{:x}", Sha1::digest(original)), size_bytes: original.len() as u64 });
+        }
+        let persist = |r: &BackupReceipt| fs::write(dir.join("manifest.json"), serde_json::to_vec(r).unwrap()).unwrap();
+        persist(&receipt);
+        let selected = BackupReceipt::load(&dir).unwrap();
+        fs::write(dir.join("files/b.save"), b"damaged!!").unwrap();
+        assert!(restore_from_backup(&selected).is_err());
+        assert_eq!(fs::read(root.join("a.save")).unwrap(), b"new cloud value");
+        assert_eq!(fs::read(root.join("b.save")).unwrap(), b"new cloud value");
+        fs::write(dir.join("files/b.save"), b"offline B").unwrap();
+        let mut unsafe_target = selected.clone();
+        unsafe_target.entries[1].original_path = sentinel.clone();
+        persist(&unsafe_target);
+        assert!(restore_from_backup(&selected).is_err()); // receipt changed
+        assert!(restore_from_backup(&unsafe_target).is_err()); // forbidden target, even in a valid backup
+        assert_eq!(fs::read(root.join("a.save")).unwrap(), b"new cloud value");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"opaque synthetic metadata");
+        persist(&receipt);
+        assert_eq!(restore_from_backup(&selected).unwrap().restored_files, 2);
+        assert_eq!(fs::read(root.join("a.save")).unwrap(), b"offline A");
+        assert_eq!(fs::read(root.join("b.save")).unwrap(), b"offline B");
+        assert_eq!(BackupReceipt::load(&dir).unwrap(), selected);
+        assert_eq!(fs::read(sentinel).unwrap(), b"opaque synthetic metadata");
+    }
+
+    #[test]
     fn a_card_swap_during_play_or_after_exit_never_rebinds_the_old_stage() {
         use std::path::Path;
         let q = Inbox::default();

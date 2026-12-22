@@ -57,7 +57,39 @@ impl Change {
     pub fn confirmed(&self, s: &Settings) -> bool {
         self.id == s.id && !s.disabled && s.own == self.next && !s.mask
             && s.inherited == self.before.inherited && s.mode() == Some(self.mode)
-            && !flags(s.effective()).any(|f| f.eq_ignore_ascii_case("noubwc"))
+            && flags(s.effective()).filter(|f| !matches!(*f, "sysmem" | "gmem"))
+                .eq(flags(self.before.effective()).filter(|f| !matches!(*f, "sysmem" | "gmem")))
+    }
+
+    /// Restore the *original* selected key after a staged transition. Confirm
+    /// the current value first, and preserve unrelated changes in both scopes.
+    /// Does not write configuration or hardware.
+    pub fn restore_in_memory(&self, current: &Value, original: &Value) -> Result<Value> {
+        if Settings::from_tweaks(self.id, original)? != self.before
+            || !self.confirmed(&Settings::from_tweaks(self.id, current)?) {
+            return Err(Error::Invalid);
+        }
+        let id = self.id.to_string();
+        let was_game = original.get("games").and_then(|g| g.get(&id));
+        let was_env = was_game.and_then(|g| g.get("env"));
+        let old_value = was_env.and_then(|env| env.get(TU));
+        let mut restored = current.clone();
+        let games = restored.get_mut("games").and_then(Value::as_object_mut).ok_or(Error::Invalid)?;
+        if let Some(v) = old_value {
+            let game = games.entry(id.clone()).or_insert_with(|| json!({}));
+            let env = game.as_object_mut().ok_or(Error::Invalid)?.entry("env".to_owned()).or_insert_with(|| json!({}));
+            env.as_object_mut().ok_or(Error::Invalid)?.insert(TU.into(), v.clone());
+        } else if let Some(game) = games.get_mut(&id) {
+            let game = game.as_object_mut().ok_or(Error::Invalid)?;
+            if let Some(env) = game.get_mut("env") {
+                let env = env.as_object_mut().ok_or(Error::Invalid)?;
+                env.remove(TU);
+                if was_env.is_none() && env.is_empty() { game.remove("env"); }
+            }
+            if was_game.is_none() && game.is_empty() { games.remove(&id); }
+        }
+        if Settings::from_tweaks(self.id, &restored)? != self.before { return Err(Error::Invalid); }
+        Ok(restored)
     }
 
     /// Build and read back a candidate entirely in memory before publication.
@@ -192,7 +224,10 @@ impl Settings {
             return None;
         }
         let mut value = flags(self.effective())
-            .filter(|f| !matches!(*f, "sysmem" | "gmem") && !f.eq_ignore_ascii_case("noubwc"))
+            // The selector owns only these two tokens; keep NOUBWC, its
+            // spelling, and all unrelated flags. Scanout sanitization belongs
+            // solely at the inherited child-command boundary in apply().
+            .filter(|f| !matches!(*f, "sysmem" | "gmem"))
             .collect::<Vec<_>>();
         let next = match mode {
             Mode::Auto if value.iter().copied().eq(flags(self.inherited.as_deref())) => None,
@@ -377,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_strips_noubwc_preserves_other_fields_and_never_changes_a_stale_document() {
+    fn stage_preserves_noubwc_and_other_fields_without_changing_a_stale_document() {
         let original = json!({"global":{"env":{"TU_DEBUG":"noubwc,gmem"}},"games":{
             "7":{"env":{"TU_DEBUG":"NOUBWC,gmem","KEEP":"unchanged"}},
             "8":{"env":{"OTHER":true}}
@@ -385,7 +420,7 @@ mod tests {
         let base = Settings::from_tweaks(7, &original).unwrap();
         let change = base.change(Mode::Sysmem).unwrap();
         let next = change.stage(&original).unwrap();
-        assert_eq!(next["games"]["7"]["env"],json!({"TU_DEBUG":"sysmem","KEEP":"unchanged"}));
+        assert_eq!(next["games"]["7"]["env"],json!({"TU_DEBUG":"NOUBWC,sysmem","KEEP":"unchanged"}));
         assert_eq!(original["games"]["7"]["env"]["TU_DEBUG"], "NOUBWC,gmem");
         assert_eq!(next["games"]["8"], original["games"]["8"]);
         let mut concurrent = original.clone();
@@ -394,7 +429,40 @@ mod tests {
         assert!(change.stage(&concurrent).is_err());
         assert_eq!(concurrent, before_failure);
         let auto = base.change(Mode::Auto).unwrap().stage(&original).unwrap();
-        assert_eq!(auto["games"]["7"]["env"]["TU_DEBUG"], "");
+        assert_eq!(auto["games"]["7"]["env"]["TU_DEBUG"], "NOUBWC");
+    }
+
+    #[test]
+    fn three_modes_keep_noubwc_and_restore_the_exact_original_key_without_touching_other_games() {
+        let original = json!({"global":{"env":{"TU_DEBUG":"global,noubwc"}},"games":{
+            "7":{"env":{"TU_DEBUG":"NOubwc  keep,gmem","OTHER":"old"}},
+            "8":{"env":{"TU_DEBUG":"noubwc,sysmem"}}
+        }});
+        let mut cur = original.clone();
+        for (mode, expected) in [(Mode::Sysmem,"NOubwc,keep,sysmem"), (Mode::Gmem,"NOubwc,keep,gmem"),
+                (Mode::Auto,"NOubwc,keep")] {
+            let settings = Settings::from_tweaks(7, &cur).unwrap();
+            let step = settings.change(mode).unwrap();
+            let next = step.stage(&cur).unwrap();
+            assert_eq!(next["games"]["7"]["env"][TU], expected);
+            assert_eq!(next["games"]["8"], original["games"]["8"]);
+            assert_eq!(step.restore_in_memory(&next, &cur).unwrap(), cur);
+            let mut stale = next.clone();
+            stale["games"]["7"]["env"][TU] = json!("newer-selection");
+            assert!(step.restore_in_memory(&stale, &cur).is_err());
+            cur = next;
+        }
+        for (game, raw) in [(json!({}), false), (json!({"7":{"env":{"TU_DEBUG":null}}}), true)] {
+            let orig = json!({"global":{"env":{"TU_DEBUG":"noubwc"}},"games":game});
+            let step = Settings::from_tweaks(7, &orig).unwrap().change(Mode::Sysmem).unwrap();
+            let staged = step.stage(&orig).unwrap();
+            let mut changed = staged.clone();
+            changed["games"]["8"] = json!({"other":"keep"});
+            let restored = step.restore_in_memory(&changed, &orig).unwrap();
+            assert_eq!(restored["games"].get("7").is_some(), raw);
+            assert_eq!(restored["games"].get("7"), orig["games"].get("7"));
+            assert_eq!(restored["games"]["8"], json!({"other":"keep"}));
+        }
     }
 
     #[test]

@@ -405,6 +405,8 @@ pub struct ControllerSlotManager {
     slots: Vec<SlotAssignment>,
     suppressed_stream_ids: BTreeSet<u32>,
     active_samples: HashMap<u32, LauncherPadSample>,
+    // A polled frame may detect loss before inventory does. Release each generation once.
+    released_before_inventory: BTreeSet<u32>,
     /// Stream IDs that recently disconnected or reconnected and must arm a neutral-release
     /// guard if their first post-reconnect sample arrives with held controls.
     awaiting_clean_reconnect: BTreeSet<u32>,
@@ -428,6 +430,7 @@ impl ControllerSlotManager {
             slots: Vec::new(),
             suppressed_stream_ids: BTreeSet::new(),
             active_samples: HashMap::new(),
+            released_before_inventory: BTreeSet::new(),
             awaiting_clean_reconnect: BTreeSet::new(),
             reconnect_suppression: HashMap::new(),
             ownership: OwnershipTracker::new(),
@@ -465,13 +468,21 @@ impl ControllerSlotManager {
     ///   or axes can remain stuck, and arms the reconnect guard for its stream ID.
     pub fn reconcile(&mut self, discovered: &[DiscoveredDevice]) -> ReconcileResult {
         // Prefer the same backend's current owner over a transient lower SDL instance ID.
-        let mut by_key: BTreeMap<PhysicalDeviceKey, Vec<&DiscoveredDevice>> = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let mut suppressed = BTreeSet::new();
         for dev in discovered {
+            // A frame has only a stream ID. A recycled ID claimed simultaneously by
+            // two different physical devices cannot be assigned to either player.
+            if owners.insert(dev.stream_id, &dev.physical_key).is_some_and(|old| old != &dev.physical_key) {
+                suppressed.insert(dev.stream_id);
+            }
+        }
+        let mut by_key: BTreeMap<PhysicalDeviceKey, Vec<&DiscoveredDevice>> = BTreeMap::new();
+        for dev in discovered.iter().filter(|dev| !suppressed.contains(&dev.stream_id)) {
             by_key.entry(dev.physical_key.clone()).or_default().push(dev);
         }
 
         let mut winners: Vec<&DiscoveredDevice> = Vec::with_capacity(by_key.len());
-        let mut suppressed: BTreeSet<u32> = BTreeSet::new();
         for (key, mut group) in by_key {
             let previous = self.slots.iter().find(|s| s.physical_key == key).map(|s| s.stream_id);
             group.sort_by_key(|d| (d.source, Some(d.stream_id) != previous, d.stream_id));
@@ -538,10 +549,10 @@ impl ControllerSlotManager {
             .collect();
 
         // 3. Diff previous vs new active physical keys & streams.
-        let prev_by_key: HashMap<PhysicalDeviceKey, u32> = self
+        let prev_by_key: HashMap<PhysicalDeviceKey, (u32, InputSourceKind)> = self
             .slots
             .iter()
-            .map(|s| (s.physical_key.clone(), s.stream_id))
+            .map(|s| (s.physical_key.clone(), (s.stream_id, s.source)))
             .collect();
         let next_keys: BTreeSet<PhysicalDeviceKey> =
             new_slots.iter().map(|s| s.physical_key.clone()).collect();
@@ -559,11 +570,13 @@ impl ControllerSlotManager {
             if !next_keys.contains(&old.physical_key) {
                 disconnected_keys.push(old.physical_key.clone());
             }
-            if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id) {
+            if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id && s.source == old.source) {
                 self.active_samples.remove(&old.stream_id);
                 self.reconnect_suppression.remove(&old.stream_id);
                 self.awaiting_clean_reconnect.remove(&old.stream_id);
-                disconnect_releases.push(neutral_sample(old.stream_id));
+                if !self.released_before_inventory.remove(&old.stream_id) {
+                    disconnect_releases.push(neutral_sample(old.stream_id));
+                }
             }
         }
 
@@ -584,9 +597,10 @@ impl ControllerSlotManager {
             }
         }
 
+        self.released_before_inventory.retain(|id| next_stream_ids.contains(id));
         self.awaiting_clean_reconnect.retain(|id| next_stream_ids.contains(id));
         for s in &new_slots {
-            if prev_by_key.get(&s.physical_key) != Some(&s.stream_id) {
+            if prev_by_key.get(&s.physical_key) != Some(&(s.stream_id, s.source)) {
                 self.awaiting_clean_reconnect.insert(s.stream_id);
             }
         }
@@ -695,11 +709,13 @@ impl ControllerSlotManager {
             self.active_samples.remove(&id);
             self.reconnect_suppression.remove(&id);
             self.awaiting_clean_reconnect.insert(id);
+            if self.has_inventory { self.released_before_inventory.insert(id); }
             disconnect_releases.push(neutral_sample(id));
         }
 
         // Apply zero-stuck-button guard for newly reconnected streams.
         for sample in &mut unique {
+            self.released_before_inventory.remove(&sample.id);
             if self.awaiting_clean_reconnect.remove(&sample.id) {
                 if !is_neutral_sample(sample) {
                     let mut guard = *sample;
@@ -731,10 +747,12 @@ impl ControllerSlotManager {
         for slot in &self.slots {
             ids.insert(slot.stream_id);
         }
-        let released_samples: Vec<LauncherPadSample> =
-            ids.into_iter().map(neutral_sample).collect();
+        let released_samples: Vec<LauncherPadSample> = ids.into_iter()
+            .filter(|id| !self.released_before_inventory.contains(id))
+            .map(neutral_sample).collect();
 
         self.active_samples.clear();
+        self.released_before_inventory.clear();
         self.reconnect_suppression.clear();
         self.awaiting_clean_reconnect.clear();
         self.slots.clear();
@@ -1311,6 +1329,59 @@ mod tests {
         mgr.reconcile(&[]);
         frame.pads = vec![pad(9, 0xffff)]; mgr.filter_frame(&mut frame);
         assert!(frame.pads.is_empty()); assert_eq!(frame.connected, 0);
+    }
+
+    #[test]
+    fn frame_then_inventory_disconnect_releases_once_and_a_reused_id_rearms() {
+        let first = dev(7, 1, 2, Some("bt-controller-a"), "Twin", TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let second = dev(7, 1, 2, Some("usb-controller-b"), "Twin", TransportKind::Usb, InputSourceKind::Evdev);
+        let mut mgr = ControllerSlotManager::default();
+        mgr.reconcile(std::slice::from_ref(&first));
+        let mut frame = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0)] };
+        mgr.filter_frame(&mut frame);
+        frame.pads[0].buttons = 0xffff;
+        mgr.filter_frame(&mut frame);
+        frame.pads.clear();
+        assert_eq!(mgr.filter_frame(&mut frame), [neutral_sample(7)]);
+        let ambiguous = mgr.reconcile(&[first, second.clone()]);
+        assert!(ambiguous.slots.is_empty());
+        assert_eq!(ambiguous.suppressed_stream_ids, [7]);
+        assert!(ambiguous.disconnect_releases.is_empty());
+        frame.pads = vec![pad(7, 0xffff)];
+        mgr.filter_frame(&mut frame);
+        assert!(frame.pads.is_empty());
+        let unambiguous = mgr.reconcile(&[second]);
+        assert_eq!(unambiguous.slots.len(), 1);
+        frame.pads = vec![pad(7, 0xffff)];
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [neutral_sample(7)]);
+    }
+
+    #[test]
+    fn backend_takeover_with_same_number_releases_all_controls_and_rearms() {
+        let mut dev = dev(9, 2, 3, Some("usb-device-a"), "Pad", TransportKind::Usb, InputSourceKind::Evdev);
+        let mut mgr = ControllerSlotManager::default();
+        mgr.reconcile(std::slice::from_ref(&dev));
+        let mut frame = LauncherPadFrame { connected: 1, pads: vec![pad(9, 0)] };
+        mgr.filter_frame(&mut frame);
+        let held = LauncherPadSample {
+            buttons: u16::MAX, misc: true, lx: -1.0, ly: 1.0, rx: 1.0, ry: -1.0, lt: 1.0, rt: 1.0,
+            touchpads: [TouchpadFinger { down: true, click: true, x: 1.0, y: 1.0 }; 2], ..pad(9, 0)
+        };
+        frame.pads[0] = held;
+        mgr.filter_frame(&mut frame);
+        dev.source = InputSourceKind::Sdl3;
+        assert_eq!(mgr.reconcile(&[dev]).disconnect_releases, [neutral_sample(9)]);
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [neutral_sample(9)]);
+        frame.pads[0] = neutral_sample(9);
+        mgr.filter_frame(&mut frame);
+        frame.pads[0] = held;
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [held]);
+        frame.pads.clear();
+        assert_eq!(mgr.filter_frame(&mut frame), [neutral_sample(9)]);
+        assert!(mgr.shutdown().released_samples.is_empty());
     }
 
     #[test]

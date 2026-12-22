@@ -7,7 +7,7 @@ use super::{
         Process, Reason, View, Watch,
         split::{Lease, Plan, RESTORE_WAIT},
     },
-    scanout_guard::{PresentOutcome, PresentationHealth, ScanoutWatchdog, SwapchainRecoveryAction},
+    scanout_guard::{PresentationHealth, ScanoutWatchdog, SwapchainRecoveryAction},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -328,27 +328,22 @@ async fn run_bounded_action<T, Fut>(
     fut: Fut,
     context: &str,
     consecutive_timeouts: &mut u32,
-    watchdog: &mut ScanoutWatchdog,
-    started: Instant,
 ) -> Result<BoundedAction<T>>
 where
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let call_started = Instant::now();
+    // Control-socket timing is not display timing. Reconnect on real IPC
+    // timeouts without escalating an unrelated swapchain or claiming a frame.
     let timed = tokio::time::timeout(ACTION_TIMEOUT, fut).await;
-    let now_ms = started.elapsed().as_millis() as u64;
     match timed {
         Ok(Ok(val)) => {
             *consecutive_timeouts = 0;
-            let present_ms = call_started.elapsed().as_secs_f32() * 1000.0_f32;
-            let recovery = watchdog.record_present(PresentOutcome::Ok { present_ms }, now_ms);
-            log_watchdog_action(context, recovery, watchdog);
+            // A successful IPC roundtrip confirms a command, not a physical
+            // present. It must not cancel a pending blank-frame deadline.
             Ok(BoundedAction::Ok(val))
         }
         Ok(Err(err)) if is_transient_timeout_error(err.as_ref()) => {
             *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-            let recovery = watchdog.record_present(PresentOutcome::Timeout, now_ms);
-            log_watchdog_action(context, recovery, watchdog);
             if *consecutive_timeouts <= MAX_CONSECUTIVE_TIMEOUTS {
                 eprintln!(
                     "aurora-sway: transient IPC timeout during {context} ({}/{MAX_CONSECUTIVE_TIMEOUTS}): {err}",
@@ -362,8 +357,6 @@ where
         Ok(Err(err)) => Err(err),
         Err(_) => {
             *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-            let recovery = watchdog.record_present(PresentOutcome::Timeout, now_ms);
-            log_watchdog_action(context, recovery, watchdog);
             if *consecutive_timeouts <= MAX_CONSECUTIVE_TIMEOUTS {
                 eprintln!(
                     "aurora-sway: transient ACTION_TIMEOUT during {context} ({}/{MAX_CONSECUTIVE_TIMEOUTS})",
@@ -598,19 +591,25 @@ impl<S: CommandSocket> Events<S> {
         let mut consecutive_timeouts: u32 = 0;
         let started = Instant::now();
         let mut watchdog = ScanoutWatchdog::default();
+        watchdog.begin_workspace_return(0);
         loop {
-            let deadline_action = watchdog.poll_deadline(started.elapsed().as_millis() as u64);
-            log_watchdog_action("transition-deadline", deadline_action, &watchdog);
             // recv_event() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
             let packet = recv_event(&mut self.stream);
             tokio::pin!(packet);
             let (kind, event) = loop {
-                let Some((deadline, reason)) = pending else {
-                    break packet.await?;
-                };
+                let now_ms = started.elapsed().as_millis() as u64;
+                let due = watchdog.poll_deadline(now_ms);
+                if due != SwapchainRecoveryAction::None {
+                    log_watchdog_action("transition-deadline", due, &watchdog);
+                }
+                let repaint_in = watchdog.repaint_wait_ms(now_ms);
+                // The placeholder action is disabled below; never run a restore
+                // unless a real focus/restore deadline has been scheduled.
+                let (deadline, reason) = pending.unwrap_or((tokio::time::Instant::now(), Action::Restore));
                 tokio::select! {
                     biased;
+                    _ = tokio::time::sleep(Duration::from_millis(repaint_in.unwrap_or(0))), if repaint_in.is_some() => continue,
                     frame = &mut packet => break frame?,
                     _ready = async {
                         tokio::time::sleep_until(deadline).await;
@@ -622,7 +621,7 @@ impl<S: CommandSocket> Events<S> {
                             return lease.settled(state.since, RESTORE_WAIT).await;
                         }
                         true
-                    } => {
+                    }, if pending.is_some() => {
                         pending = None;
                         let action = async {
                             match reason {
@@ -658,8 +657,6 @@ impl<S: CommandSocket> Events<S> {
                             action,
                             "scheduled-action",
                             &mut consecutive_timeouts,
-                            &mut watchdog,
-                            started,
                         )
                         .await?
                         {
@@ -708,6 +705,9 @@ impl<S: CommandSocket> Events<S> {
                 }
             };
             if kind != WINDOW {
+                if kind == WORKSPACE && event["change"] == "focus" {
+                    watchdog.begin_workspace_return(started.elapsed().as_millis() as u64);
+                }
                 if kind == OUTPUT {
                     watchdog.begin_display_transition(started.elapsed().as_millis() as u64);
                 }
@@ -766,8 +766,6 @@ impl<S: CommandSocket> Events<S> {
                         ),
                         "output-wake-restore",
                         &mut consecutive_timeouts,
-                        &mut watchdog,
-                        started,
                     )
                     .await?
                     {
@@ -816,10 +814,11 @@ impl<S: CommandSocket> Events<S> {
                     // The user may have returned to the launcher's workspace,
                     // or another window may have appeared or closed. Re-read
                     // the tree instead of interpreting each event.
-                    if matches!(
+                    if (matches!(
                         event["change"].as_str(),
                         Some("close" | "new" | "focus" | "fullscreen_mode" | "floating" | "move")
-                    ) && !matches!(pending, Some((_, Action::Restore)))
+                    ) || (view == Some(pair.launcher()) && urgent_native_home(&event, pid, watch.launcher_app_id())))
+                        && !matches!(pending, Some((_, Action::Restore)))
                     {
                         restore_wait_retries = 0;
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
@@ -869,7 +868,9 @@ impl<S: CommandSocket> Events<S> {
                 if event["change"] == "fullscreen_mode" {
                     if event["container"]["fullscreen_mode"] == 0 {
                         launcher_dedupe.clear();
-                    } else if event["container"]["fullscreen_mode"] == 1 {
+                    } else if event["container"]["fullscreen_mode"] == 1 && event["container"]["focused"] == true {
+                        // An urgent but still-unfocused fullscreen view is not
+                        // evidence that the launcher actually regained focus.
                         launcher_restore_pending = false;
                     }
                 } else if event["change"] == "focus" && matches!(pending, Some((_, Action::Focus(Reason::Console { .. } | Reason::Return { .. } | Reason::RefocusGame { .. })))) {
@@ -929,8 +930,6 @@ impl<S: CommandSocket> Events<S> {
                     ),
                     "close-launcher-restore",
                     &mut consecutive_timeouts,
-                    &mut watchdog,
-                    started,
                 )
                 .await?
                 {
@@ -958,8 +957,8 @@ impl<S: CommandSocket> Events<S> {
                 }
             } else if launcher_restore_pending
                 && view.is_some_and(|v| v.pid == pid)
-                && event["change"] == "focus"
-                && event["container"]["fullscreen_mode"] == 0
+                && ((event["change"] == "focus" && event["container"]["fullscreen_mode"] == 0)
+                    || urgent_native_home(&event, pid, watch.launcher_app_id()))
             {
                 match run_bounded_action(
                     restore_launcher_if_needed(
@@ -973,8 +972,6 @@ impl<S: CommandSocket> Events<S> {
                     ),
                     "focus-return-restore",
                     &mut consecutive_timeouts,
-                    &mut watchdog,
-                    started,
                 )
                 .await?
                 {
@@ -996,6 +993,15 @@ impl<S: CommandSocket> Events<S> {
             }
         }
     }
+}
+
+// An urgency hint only wakes a pending post-close review. It never authorizes
+// a focus change by itself: restore_launcher_if_needed re-reads the live tree.
+fn urgent_native_home(event: &Value, launcher_pid: u32, launcher: &str) -> bool {
+    let v = &event["container"];
+    event["change"] == "urgent" && v["urgent"] == true
+        && v["pid"] == launcher_pid && v["app_id"] == launcher
+        && v["type"] == "con" && v["shell"] == "xdg_shell" && View::from(v).is_some()
 }
 
 fn should_cancel_pending_on_new_or_close(
@@ -1420,6 +1426,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn w20_urgent_post_exit_only_rechecks_our_native_launcher_on_the_visible_workspace() {
+        let mut home = json!({"id":7,"pid":57,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "urgent":true,"visible":true,"focused":false,"fullscreen_mode":0,"nodes":[],"floating_nodes":[]});
+        let wake = |v: &Value| urgent_native_home(&json!({"change":"urgent","container":v}), 57, "SteamInRust");
+        assert!(wake(&home));
+        let ws = |v: Vec<Value>| json!({"type":"workspace","focused":true,"nodes":v,"floating_nodes":[]});
+        let selected = restore_target(&ws(vec![home.clone()]), 57, "SteamInRust").unwrap();
+        assert_eq!((selected.id, selected.needs_focus), (7, true));
+        assert!(restore_target(&ws(vec![home.clone(), json!({"type":"con","id":8,"pid":201})]), 57, "SteamInRust").is_none());
+        home["pid"] = json!(58); assert!(!wake(&home));
+        home["pid"] = json!(57); home["urgent"] = json!(false); assert!(!wake(&home));
+    }
+
+    #[test]
     fn only_restore_a_sole_focused_native_launcher() {
         let view =
             json!({"pid":42,"id":301,"type":"con","shell":"xdg_shell","app_id":"SteamInRust","focused":true,"fullscreen_mode":0});
@@ -1682,6 +1702,33 @@ mod tests {
             );
         };
 
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w20_empty_workspace_then_urgent_home_refocuses_without_switching_workspaces() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+        let (mut control, commands) = tokio::io::duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(APP, |_| None);
+        let home = json!({"type":"con","id":7,"pid":APP,"app_id":"SteamInRust","shell":"xdg_shell",
+            "urgent":true,"visible":true,"focused":false,"fullscreen_mode":1,"nodes":[],"floating_nodes":[]});
+        let scenario = async {
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"close","container":{"id":216,"pid":201}}))).await.unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &json!({"type":"workspace","focused":true,"nodes":[],"floating_nodes":[]})).await;
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"fullscreen_mode","container":&home}))).await.unwrap();
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"urgent","container":&home}))).await.unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &json!({"type":"workspace","focused":true,"nodes":[&home],"floating_nodes":[]})).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=7 pid=57 tiling] focus, fullscreen enable",
+                &json!([{"success":true},{"success":true}])).await;
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"urgent","container":&home}))).await.unwrap();
+            let mut byte = [0; 1];
+            assert!(tokio::time::timeout(Duration::from_millis(60), control.read(&mut byte)).await.is_err());
+        };
         tokio::select! {
             state = events.run_with(APP, watch, false) => panic!("observer ended early: {state:?}"),
             done = tokio::time::timeout(Duration::from_secs(2), scenario) => done.unwrap(),

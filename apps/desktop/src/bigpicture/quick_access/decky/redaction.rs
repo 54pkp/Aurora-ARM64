@@ -112,6 +112,113 @@ pub(super) fn project_clash_response(route: &str, value: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Reviewed view of a native-confirmed Armada 0.1.0 startup reply. Build a
+/// bounded tree of typed UI data. In particular, do not descend into arbitrary
+/// maps/lists or forward environment variables, labels, device paths or errors.
+/// The frontend runs a compatibility migration on startup: if a selector can't
+/// be represented faithfully, reject the reply instead of inventing a default.
+pub(super) fn sanitize_armada_initial_config(value: &Value) -> Value {
+    use serde_json::{Map, json};
+
+    fn token(value: &Value, options: &[&'static str]) -> Option<Value> {
+        let input = value.as_str()?;
+        options.iter().find(|&&s| s == input).map(|&s| Value::from(s))
+    }
+    const COMPAT: &[&str] = &[
+        "", "__steam_default__", "__armada_default__", "proton-cachyos-11.0-arm64",
+        "proton_11", "proton_11-arm64", "proton_experimental_arm64", "proton-experimental-arm64",
+        "GE-Proton10-34", "GE-Proton11-7-aarch64", "WC-Proton-GE-10",
+    ];
+    fn settings(value: &Value) -> Option<Value> {
+        let raw = value.as_object()?;
+        let mut out = Map::new();
+        for k in ["enabled", "autoApplyCompat"] {
+            if let Some(v) = raw.get(k) {
+                out.insert(k.into(), Value::Bool(v.as_bool()?));
+            }
+        }
+        for k in ["steamCompatTool", "windowsCompatTool"] {
+            if let Some(v) = raw.get(k) {
+                out.insert(k.into(), token(v, COMPAT)?);
+            }
+        }
+        Some(Value::Object(out))
+    }
+    fn tweaks(value: &Value) -> Option<Value> {
+        let global = settings(value.get("global")?)?;
+        let games = value.get("games")?.as_object()?;
+        if games.len() > 512 { return None; }
+        let mut out = Map::new();
+        for (key, game) in games {
+            // The page uses this map to decide which games to migrate.
+            // Neither echo arbitrary keys nor silently drop a real override.
+            let id = key.parse::<u32>().ok()?;
+            if id == 0 || id.to_string() != *key { return None; }
+            out.insert(id.to_string(), settings(game)?);
+        }
+        Some(json!({"global":global, "games":out}))
+    }
+    fn project(v: &Value) -> Option<Value> {
+        let defaults = v.get("protonDefaults")?.as_array()?;
+        if defaults.len() > 16 { return None; }
+        let defaults = defaults.iter().map(|x| token(x, COMPAT)).collect::<Option<Vec<_>>>()?;
+        let mut out = json!({
+            "tweaks": tweaks(v.get("tweaks")?)?,
+            "tweaksDefaults": tweaks(v.get("tweaksDefaults")?)?,
+            "protonDefaults": defaults,
+        });
+        for k in ["rgbSupported", "hdrSupported", "autoHdrSupported"] {
+            if let Some(b) = v[k].as_bool() { out[k] = b.into(); }
+        }
+        if let Some(soc) = token(&v["cpuDeviceClass"], &["", "sm8750", "sm8650", "sm8550", "synthetic"]) {
+            out["cpuDeviceClass"] = soc;
+        }
+        if v["perf"].is_object() {
+            let mut perf = json!({});
+            if let Some(n) = v["perf"]["cpuCount"].as_u64().filter(|n| (1..=256).contains(n)) {
+                perf["cpuCount"] = n.into();
+            }
+            for (key, known) in [
+                ("schedulers", &["eevdf", "cosmos", "lavd"][..]),
+                ("governors", &["performance", "powersave", "schedutil", "ondemand", "conservative"][..]),
+            ] {
+                if let Some(items) = v["perf"][key].as_array().filter(|a| a.len() <= 16) {
+                    perf[key] = Value::Array(items.iter().filter_map(|i| token(i, known)).collect());
+                }
+            }
+            out["perf"] = perf;
+        }
+        // The front-end picker dereferences envPresets.length. Return only
+        // selectable public entries, with an explicit indication if any are
+        // hidden; this is not a claim about the device's installed inventory.
+        let mut withheld = Vec::new();
+        if let Some(presets) = v["envPresets"].as_array() {
+            out["envPresets"] = json!([]);
+            if !presets.is_empty() { withheld.push("envPresets"); }
+        } else { return None; }
+        if let Some(drivers) = v["turnipDrivers"].as_array() {
+            let mut public = Vec::new();
+            if drivers.len() <= 128 && drivers.iter().any(|d| d["id"].as_str() == Some("stable")) {
+                public.push(json!({"id":"stable"}));
+            }
+            if public.len() != drivers.len() { withheld.push("turnipDrivers"); }
+            out["turnipDrivers"] = Value::Array(public);
+        }
+        if let Some(profiles) = v["fexProfiles"].as_object() {
+            // Preset labels and raw FEX settings are administrator-controlled.
+            out["fexProfiles"] = json!({});
+            if !profiles.is_empty() { withheld.push("fexProfiles"); }
+        }
+        if let Some(games) = v["installedGames"].as_array() {
+            if games.is_empty() { out["installedGames"] = json!([]); }
+            else { withheld.push("installedGames"); }
+        }
+        if !withheld.is_empty() { out["_auroraWithheld"] = json!(withheld); }
+        Some(out)
+    }
+    project(value).unwrap_or(Value::Null)
+}
+
 const REDACTED: &str = "[REDACTED]";
 const REDACTED_URL: &str = "[REDACTED_URL]";
 const REDACTED_USER: &str = "[REDACTED_USER]";
@@ -1253,6 +1360,84 @@ pub(super) fn redact_report_args(args: &[Value]) -> Option<(Vec<Value>, Redacted
 
 #[cfg(test)]
 mod tests {
+    fn armada_sample() -> serde_json::Value {
+        serde_json::json!({
+            "tweaks":{"global":{"autoApplyCompat":false},"games":{"42":{"enabled":true,
+                "steamCompatTool":"__steam_default__"}}},
+            "tweaksDefaults":{"global":{},"games":{}},
+            "protonDefaults":["proton-cachyos-11.0-arm64"],
+            "hdrSupported":true, "rgbSupported":false, "cpuDeviceClass":"sm8650",
+            "perf":{"cpuCount":8,"governors":["schedutil"],"schedulers":["eevdf"]},
+            "installedGames":[], "envPresets":[], "turnipDrivers":[], "fexProfiles":{}
+        })
+    }
+
+    #[test]
+    fn armada_projection_keeps_typed_state_and_no_arbitrary_text_at_any_depth() {
+        use serde_json::json;
+        let clean = armada_sample();
+        assert_eq!(super::sanitize_armada_initial_config(&clean), clean);
+        let mut raw = clean.clone();
+        let injected = json!({
+            "authorization":"Bearer synthetic-only", "ssh_private_key":"fixture private key",
+            "pAsSwOrD":"fixture password", "opaque":["/run/vela-npu/power",{"token":"do-not-copy"}],
+            "/run/vela-npu/power/status":"private-path"
+        });
+        raw["tweaks"]["global"]["env"] = injected.clone();
+        raw["tweaks"]["games"]["42"]["nested"] = json!([[injected.clone()]]);
+        raw["tweaksDefaults"]["global"]["credentials"] = injected.clone();
+        raw["perf"]["schedulers"] = json!(["eevdf", injected.clone(), ["secret"], "Bearer synthetic-only"]);
+        raw["/run/vela-npu/power"] = json!(true);
+        raw["secret"] = injected;
+        assert_eq!(super::sanitize_armada_initial_config(&raw), clean);
+    }
+
+    #[test]
+    fn armada_redacted_inventories_are_not_fabricated_empty_or_false() {
+        use serde_json::json;
+        let mut raw = armada_sample();
+        for key in ["envPresets", "turnipDrivers", "installedGames"] {
+            raw[key] = json!([{"label":"private label", "nested":["/run/vela-npu/power"]}]);
+        }
+        raw["fexProfiles"] = json!({"secret-profile":{"config":{"password":"fixture"}}});
+        raw["cpuDeviceClass"] = json!("opaque-token");
+        raw["rgbSupported"] = json!(["secret"]);
+        let safe = super::sanitize_armada_initial_config(&raw);
+        for k in ["installedGames","cpuDeviceClass","rgbSupported"] {
+            assert!(safe.get(k).is_none(), "{k}");
+        }
+        assert_eq!(safe["envPresets"], json!([]));
+        assert_eq!(safe["turnipDrivers"], json!([]));
+        assert_eq!(safe["fexProfiles"], json!({}));
+        assert_eq!(safe["_auroraWithheld"], json!(["envPresets","turnipDrivers","fexProfiles","installedGames"]));
+        assert_eq!(safe["hdrSupported"], true);
+        raw["turnipDrivers"] = json!([{"id":"stable","label":"private"},{"id":"other-sensitive-id"}]);
+        assert_eq!(super::sanitize_armada_initial_config(&raw)["turnipDrivers"], json!([{"id":"stable"}]));
+    }
+
+    #[test]
+    fn armada_bad_migration_inputs_fail_closed_never_synthesize_defaults() {
+        use serde_json::{Value, json};
+        let src = armada_sample();
+        for (path, bad) in [
+            ("/tweaks/global/autoApplyCompat", json!("private")),
+            ("/tweaks/games/42/steamCompatTool", json!("/run/vela-npu/power")),
+            ("/tweaks/games", json!({"private-name": {"enabled":true}})),
+            ("/tweaks/games", json!({"00042": {"enabled":true}})),
+            ("/tweaksDefaults", json!([])),
+            ("/protonDefaults", json!([{"password":"fixture"}])),
+            ("/protonDefaults", json!(vec![""; 17])),
+        ] {
+            let mut raw = src.clone();
+            *raw.pointer_mut(path).unwrap() = bad;
+            assert_eq!(super::sanitize_armada_initial_config(&raw), Value::Null, "{path}");
+        }
+        let mut oversized = src.clone();
+        oversized["tweaks"]["games"] = Value::Object((1..=513).map(|id| (id.to_string(),json!({}))).collect());
+        assert!(super::sanitize_armada_initial_config(&oversized).is_null());
+        assert!(super::sanitize_armada_initial_config(&json!({"error":"private backend error"})).is_null());
+    }
+
     #[test]
     fn clash_projection_never_copies_untrusted_keys_values_or_headers() {
         use serde_json::{json, Value};

@@ -417,6 +417,133 @@ fn reply(text: &str, id: u64) -> Option<Result<Value, Failure>> {
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
+// An observation, not a credential. A listening socket, a reversed (client)
+// row, duplicate row or a PID with a matching name cannot authorize an RPC.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn root_loader_socket(table: &str, own_port: u16) -> Option<u64> {
+    if own_port == 0 || own_port == 1337 { return None; }
+    let server = "0100007F:0539";
+    let client = format!("0100007F:{own_port:04X}");
+    let mut matched = None;
+    for row in table.lines().skip(1) {
+        let mut fields = row.split_ascii_whitespace();
+        let _slot = fields.next()?;
+        let local = fields.next()?;
+        let remote = fields.next()?;
+        if local != server || remote != client { continue; }
+        if fields.next()? != "01" || fields.nth(3)? != "0" { return None; }
+        let inode = fields.nth(1)?.parse::<u64>().ok()?;
+        if inode == 0 || matched.replace(inode).is_some() { return None; }
+    }
+    matched
+}
+
+/// Verify the live loopback peer belongs to root's `plugin_loader.service`
+/// cgroup and hosts an active `Odin3 NPU Power/main.py` process.
+async fn verify_loader_peer_procfs(socket: &mut Socket) -> Result<(), Failure> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let (Ok(SocketAddr::V4(local)), Ok(SocketAddr::V4(remote))) =
+            (socket.get_ref().local_addr(), socket.get_ref().peer_addr())
+        else { return Err(Failure::NotDeckyService); };
+        if *local.ip() != Ipv4Addr::LOCALHOST || *remote.ip() != Ipv4Addr::LOCALHOST || remote.port() != 1337 {
+            return Err(Failure::NotDeckyService);
+        }
+        // Keep the borrowed WebSocket alive during inspection.
+        let port = local.port();
+        tokio::task::spawn_blocking(move || {
+            use std::{fs, io::Read, os::fd::AsRawFd, path::Path};
+            fn bounded(path: &Path, limit: u64) -> Option<String> {
+                let mut data = String::new();
+                fs::File::open(path).ok()?.take(limit + 1).read_to_string(&mut data).ok()?;
+                ((data.len() as u64) <= limit).then_some(data)
+            }
+            let socket_inode = || root_loader_socket(
+                &bounded(Path::new("/proc/thread-self/net/tcp"), 1024 * 1024)?, port);
+            let Some(inode) = socket_inode() else { return Err(Failure::NotDeckyService) };
+            let members = bounded(Path::new("/sys/fs/cgroup/system.slice/plugin_loader.service/cgroup.procs"), 8192)
+                .ok_or(Failure::Unavailable)?;
+            let sockname = format!("socket:[{inode}]");
+            let mut loader_ok = false;
+            let mut plugin_ok = false;
+            for (i, number) in members.lines().enumerate() {
+                if i >= 64 { break; }
+                let Ok(pid) = number.parse::<u32>() else { continue };
+                let Ok(dir) = fs::File::open(format!("/proc/{pid}")) else { continue };
+                let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+                let group_matches = || bounded(&base.join("cgroup"), 4096).is_some_and(|v|
+                    v.lines().any(|l| l == "0::/system.slice/plugin_loader.service"));
+                if !group_matches() { continue; }
+                let argv = bounded(&base.join("cmdline"), 8192);
+                if let Some(cmd) = argv.as_deref()
+                    && cmd.contains("Odin3 NPU Power")
+                    && cmd.contains("main.py")
+                {
+                    plugin_ok = true;
+                }
+                let root = bounded(&base.join("status"), 32 * 1024).is_some_and(|s|
+                    s.lines().find_map(|l| l.strip_prefix("Uid:")).is_some_and(|ids|
+                        ids.split_ascii_whitespace().eq(["0", "0", "0", "0"])));
+                if !root { continue; }
+                let argv0_name = argv
+                    .as_deref()
+                    .and_then(|s| s.split('\0').next())
+                    .and_then(|s| Path::new(s).file_name())
+                    .and_then(|s| s.to_str());
+                let exe_ok = match fs::read_link(base.join("exe")) {
+                    Ok(exe) => {
+                        exe.is_absolute()
+                            && matches!(exe.file_name().and_then(|s| s.to_str()), Some("PluginLoader" | "Decky Loader"))
+                            && argv0_name == exe.file_name().and_then(|s| s.to_str())
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        matches!(argv0_name, Some("PluginLoader" | "Decky Loader"))
+                            || argv.as_deref().is_some_and(|s| s.starts_with("Decky Loader"))
+                    }
+                    Err(_) => false,
+                };
+                if !exe_ok { continue; }
+                let fd_ok = match fs::read_dir(base.join("fd")) {
+                    Ok(fds) => fds.take(512).flatten().any(|e|
+                        fs::read_link(e.path()).is_ok_and(|t| t == Path::new(&sockname))),
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+                    Err(_) => false,
+                };
+                if fd_ok && group_matches() {
+                    loader_ok = true;
+                }
+            }
+            if loader_ok && plugin_ok && socket_inode() == Some(inode) {
+                Ok(())
+            } else {
+                Err(Failure::NotDeckyService)
+            }
+        }).await.map_err(|_| Failure::Unavailable)?
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    { let _ = socket; Err(Failure::Unavailable) }
+}
+
+#[cfg(test)]
+mod governor_socket_observation_tests {
+    use super::root_loader_socket;
+
+    #[test]
+    fn only_unique_root_established_reverse_loopback_socket_counts_as_observed() {
+        let row = "0: 0100007F:0539 0100007F:C123 01 0:0 00:0 0 0 0 4321";
+        let table = |row: &str| format!("header\n{row}\n");
+        assert_eq!(root_loader_socket(&table(row), 0xc123), Some(4321));
+        for rejected in [row.replace(" 01 ", " 0A "), row.replace(" 0 0 0 4321", " 0 1000 0 4321"),
+            row.replace("0100007F:C123", "0200007F:C123"), row.replace("4321", "0"),
+            row.replace("0539 0100007F:C123", "C123 0100007F:0539"), format!("{row}\n{row}")] {
+            assert_eq!(root_loader_socket(&table(&rejected), 0xc123), None);
+        }
+        assert_eq!(root_loader_socket(&table(row), 0xc124), None);
+    }
+}
+
+
 // v3.3.1 unconditionally disconnects an existing frontend AFTER upgrading.
 // Inspect the server side of established connections before the upgrade,
 // allowing only our own loopback TCP pair. This is a snapshot, not an atomic

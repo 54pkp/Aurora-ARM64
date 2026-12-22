@@ -540,6 +540,36 @@ pub(crate) fn active_download_id(state: &client::State) -> Option<model::AppId> 
         .or_else(|| state.download_queue.first().copied())
 }
 
+/// Bind destructive consent to transfer identity/liveness, not progress bytes,
+/// collection iteration order, or just the lowest app ID and item count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DownloadConsent {
+    worker: Option<(model::AppId, u64)>,
+    rows: Vec<(model::AppId, bool, bool)>,
+    queued: Vec<model::AppId>,
+}
+
+impl DownloadConsent {
+    pub(crate) fn capture(state: &client::State) -> Self {
+        use model::DownloadPhase::{Done, Failed, Queued};
+        let mut rows: Vec<_> = state.downloads.values()
+            .filter(|d| !matches!(d.phase, Done | Failed))
+            .map(|d| (d.app_id, d.paused, d.phase == Queued)).collect();
+        rows.sort_unstable();
+        let mut queued = state.download_queue.clone();
+        queued.sort_unstable();
+        queued.dedup();
+        Self { worker: state.held.worker(), rows, queued }
+    }
+
+    /// Recheck at frame review AND at activation; the latter closes the gap
+    /// if a paused job resumes between those two observations.
+    pub(crate) fn recheck(&self, state: &client::State, modal: &mut ConfirmModal) -> bool {
+        if *self != Self::capture(state) { modal.cancel(); }
+        !modal.is_invalidated()
+    }
+}
+
 /// Every destructive system or session action that requires an explicit
 /// confirmation modal defaulting focus to Cancel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2489,6 +2519,34 @@ mod tests {
             },
         );
         assert_eq!(active_download_id(&state), Some(900));
+    }
+
+    #[test]
+    fn w20_active_job_start_or_same_id_resume_revokes_exit_shutdown_restart() {
+        use model::{DownloadPhase, DownloadStatus};
+        for action in [DestructiveAction::ExitAurora, DestructiveAction::PowerOff, DestructiveAction::Restart] {
+            for start_new in [false, true] {
+                let mut state = client::State::default();
+                state.downloads.insert(1, DownloadStatus { app_id: 1, phase: DownloadPhase::Downloading, ..Default::default() });
+                state.downloads.insert(2, DownloadStatus { app_id: 2, paused: true, phase: DownloadPhase::Downloading, ..Default::default() });
+                let before = DownloadConsent::capture(&state);
+                let mut modal = ConfirmModal::open(action);
+                let ctx = ConfirmContext { active_download: active_download_id(&state),
+                    power_availability: action.power_action().map(|_| Availability::Ready), ..Default::default() };
+                assert!(!modal.review(ctx)); assert!(modal.review(ctx));
+                modal.set_focus(ConfirmFocus::Confirm);
+                state.downloads.get_mut(&1).unwrap().downloaded += 32;
+                assert!(before.recheck(&state, &mut modal)); // byte progress alone is not a new transfer
+                if start_new {
+                    state.downloads.insert(3, DownloadStatus { app_id: 3, phase: DownloadPhase::Preparing, ..Default::default() });
+                } else { state.downloads.get_mut(&2).unwrap().paused = false; }
+                assert_eq!(active_download_id(&state), ctx.active_download);
+                assert!(!before.recheck(&state, &mut modal));
+                assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+                modal.set_focus(ConfirmFocus::Confirm);
+                assert_eq!(modal.try_confirm(ctx), None);
+            }
+        }
     }
 
     #[test]

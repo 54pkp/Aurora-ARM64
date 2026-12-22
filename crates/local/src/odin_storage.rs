@@ -183,6 +183,75 @@ impl GameTarget {
     }
 }
 
+/// Read-only uninstall postcondition for the exact reviewed game. Never walk the game
+/// tree, remove a leftover, or infer success from an absent/remounted library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UninstallResidue {
+    pub manifest: bool,
+    pub install_dir: bool,
+}
+
+pub fn uninstall_residue(library: &Path, app_id: u32, game: &Path) -> Result<UninstallResidue, StorageError> {
+    use std::fs;
+    let apps = library.join("steamapps");
+    let common = apps.join("common");
+    let folder = game.file_name().ok_or(StorageError::UnsafeDirectory)?;
+    if app_id == 0 || !valid_root(library) || !valid_root(game)
+        || game != common.join(folder) || game.parent() != Some(common.as_path()) {
+        return Err(StorageError::UnsafeDirectory);
+    }
+    for dir in common.ancestors() {
+        let m = fs::symlink_metadata(dir).map_err(|_| StorageError::Unavailable)?;
+        if !m.is_dir() || crate::is_symlink_or_reparse(&m) {
+            return Err(StorageError::UnsafeDirectory);
+        }
+    }
+    let present = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true), // A dangling link or replacement is residue. Do not follow it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StorageError::Unavailable),
+    };
+    Ok(UninstallResidue {
+        manifest: present(&apps.join(format!("appmanifest_{app_id}.acf")))?,
+        install_dir: present(game)?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn uninstall_residue_is_read_only_and_never_scans_a_neighbour_or_an_absent_card() {
+    let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let temp = std::env::temp_dir().join(format!("aurora-residue-{}-{suffix}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let lib = temp.canonicalize().unwrap();
+    let common = lib.join("steamapps/common");
+    let game = common.join("Selected");
+    let neighbour = common.join("Other/slots/01.save");
+    let external = lib.join("steamapps/compatdata/91/save");
+    for path in [&neighbour, &external] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"untouched").unwrap();
+    }
+    let manifest = lib.join("steamapps/appmanifest_91.acf");
+    std::fs::write(&manifest, b"residual fixture").unwrap();
+    let check = || uninstall_residue(&lib, 91, &game).unwrap();
+    assert_eq!(check(), UninstallResidue { manifest: true, install_dir: false });
+    std::fs::create_dir(&game).unwrap();
+    let save = game.join("leftover.save");
+    std::fs::write(&save, b"do not delete").unwrap();
+    assert_eq!(check(), UninstallResidue { manifest: true, install_dir: true });
+    std::fs::remove_file(&manifest).unwrap();
+    assert_eq!(check(), UninstallResidue { manifest: false, install_dir: true });
+    assert_eq!(std::fs::read(&save).unwrap(), b"do not delete");
+    assert!(uninstall_residue(&lib, 0, &game).is_err());
+    assert!(uninstall_residue(&lib, 91, &external).is_err());
+    assert!(uninstall_residue(&lib.join("missing"), 91, &lib.join("missing/steamapps/common/Selected")).is_err());
+    std::fs::rename(&game, common.join("user-kept")).unwrap(); // simulate a completed removal
+    assert_eq!(check(), UninstallResidue { manifest: false, install_dir: false });
+    for path in [&neighbour, &external] { assert_eq!(std::fs::read(path).unwrap(), b"untouched"); }
+    std::fs::remove_dir_all(temp).unwrap(); // only the exclusively-created synthetic library
+}
+
 /// Keep failures structured so the caller can localize the reason and retry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum StorageError {

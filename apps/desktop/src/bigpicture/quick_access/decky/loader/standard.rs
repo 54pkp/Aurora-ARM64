@@ -711,6 +711,23 @@ impl NpuChange {
         Self::from_rpc(&identity.name, method, args)
     }
 
+    /// Only these fixed profiles have a complete deterministic readback in
+    /// pinned 0.1.1 without consulting injectable/persisted custom settings.
+    /// Its Python ignores power_mode from the payload. Never present that as
+    /// an applied setting; do not pass through the renderer object.
+    fn observable_fixed_profile(&self) -> Option<[u32; 5]> {
+        let Self::Profile {preset, core: None, bus: None, sleep: None, power: None} = *self else {
+            return None;
+        };
+        // [preset_id, core_max, bus_max, power_mode, sleep_disable], from build_fields.
+        match preset {
+            "eco" => Some([0, 0x50, 0x40, 0x08, 0]),
+            "saver" => Some([1, 0x70, 0x60, 0x04, 0]),
+            "balanced" => Some([2, 0x80, 0x70, 0x01, 0]),
+            _ => None,
+        }
+    }
+
     /// Rebuild Odin arguments only from the typed value; never forward renderer JSON.
     /// This describes the requested operation, not a capability to execute it.
     fn canonical_loader_args(&self) -> Option<(&'static str, Vec<Value>)> {
@@ -796,6 +813,7 @@ struct NpuWriter {
 type NativeNpuAdapter = (
     fn(&str) -> Result<(), std::io::ErrorKind>,
     fn() -> Result<[u8; 128], std::io::ErrorKind>,
+    fn(&[u8; 128], Option<&[u8; 128]>, [u32; 5]) -> Result<(), std::io::ErrorKind>,
 );
 
 /// The standalone memory-only host checker has no board adapter. The full
@@ -847,8 +865,8 @@ static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
         NpuChange::Profile { .. } | NpuChange::Service(_) =>
             id.name == NPU && id.root && id.api_version == 1 && id.version == HostSafetyPolicy::NPU_AUDITED_VERSION,
     },
-    write: |identity, change| {
-        let (set_mode, read_governor) = native_npu_adapter().ok_or(Failure::Unavailable)?;
+    write: |_, change| {
+        let (set_mode, _, _) = native_npu_adapter().ok_or(Failure::Unavailable)?;
         match change {
             NpuChange::Mode { mode, auto_eco: None } => {
                 set_mode(mode).map_err(|e| match e {
@@ -860,20 +878,7 @@ static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
                 Ok(json!(true))
             }
             NpuChange::Mode { .. } => Err(Failure::Unavailable),
-            NpuChange::Profile { .. } | NpuChange::Service(_) => {
-                // Do not treat a readable UPNO header or advertised name/version
-                // as authorization to execute arbitrary installed Python as root.
-                // The pinned Python updates user settings and two config files, or
-                // operates a system service. Neither a single config readback nor
-                // on-disk pins attest a live handler/rollback for those effects.
-                check_governor_installation(identity)?;
-                let _observed = read_governor().map_err(|e| match e {
-                    std::io::ErrorKind::NotFound => Failure::Unavailable,
-                    std::io::ErrorKind::InvalidData => Failure::Invalid,
-                    _ => Failure::Interrupted,
-                })?;
-                Err(Failure::Unavailable)
-            }
+            NpuChange::Profile { .. } | NpuChange::Service(_) => Err(Failure::Unavailable),
         }
     },
 };
@@ -891,12 +896,73 @@ struct NpuRequest {
 
 impl NpuRequest {
     fn commit(self, identity: &Identity) -> Result<Value, Failure> {
+        self.validate(identity)?;
+        if !matches!(self.change, NpuChange::Mode { .. }) { return Err(Failure::Unavailable); }
+        (self.writer.write)(identity, self.change)
+    }
+
+    fn validate(&self, identity: &Identity) -> Result<(), Failure> {
         if NpuChange::parse(identity, &self.method, &self.args) != Some(self.change)
             || !(self.writer.attest)(identity, self.change)
-        {
+            || HostSafetyPolicy::has_forbidden_npu_path_arg(&self.args)
+        { Err(Failure::Rejected) } else { Ok(()) }
+    }
+
+    async fn commit_on_wire(self, wire: &mut Wire) -> Result<Value, Failure> {
+        if matches!(self.change, NpuChange::Mode { .. }) { return self.commit(&wire.identity); }
+        self.validate(&wire.identity)?;
+        if matches!(self.change, NpuChange::Service(_)) { return Err(Failure::Unavailable); }
+        let expected = self.change.observable_fixed_profile().ok_or(Failure::Unavailable)?;
+        let (method, canonical) = self.change.canonical_loader_args().ok_or(Failure::Rejected)?;
+        if method != self.method || method != "set_npu_profile" || canonical != self.args {
             return Err(Failure::Rejected);
         }
-        (self.writer.write)(identity, self.change)
+        let (_, snapshot, observe) = native_npu_adapter().ok_or(Failure::Unavailable)?;
+        let identity = Arc::clone(&wire.identity);
+        // The blocking worker only hashes and reads the read-only UPNO config.
+        let before = tokio::task::spawn_blocking(move || {
+            check_governor_installation(&identity)?;
+            let before = snapshot().map_err(|e| match e {
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::WouldBlock => Failure::Invalid,
+                _ => Failure::Unavailable,
+            })?;
+            observe(&before, None, expected).map_err(|_| Failure::Invalid)?;
+            Ok::<[u8; 128], Failure>(before)
+        }).await.map_err(|_| Failure::Unavailable)??;
+        super::verify_loader_peer_procfs(&mut wire.socket).await?;
+        let call_id = request_id();
+        let req = json!({
+            "type": 0,
+            "id": call_id,
+            "route": "loader/call_plugin_method",
+            "args": [wire.identity.name, method, canonical],
+        });
+        let text = req.to_string();
+        if text.len() > LIMIT {
+            return Err(Failure::Invalid);
+        }
+        let reply = wire.request(call_id, Message::Text(text.into())).await?;
+        // Read back the UPNO config (up to 3 attempts x 50ms to clear odd seqlock)
+        // and verify all 5 semantic fields against the expected profile contract.
+        tokio::task::spawn_blocking(move || {
+            let mut last_err = Failure::Invalid;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                match snapshot() {
+                    Ok(after) => match observe(&before, Some(&after), expected) {
+                        Ok(()) => return Ok(()),
+                        Err(std::io::ErrorKind::WouldBlock) => last_err = Failure::Invalid,
+                        Err(_) => last_err = Failure::Invalid,
+                    },
+                    Err(std::io::ErrorKind::WouldBlock) => last_err = Failure::Invalid,
+                    Err(_) => return Err(Failure::Unavailable),
+                }
+            }
+            Err(last_err)
+        }).await.map_err(|_| Failure::Unavailable)??;
+        Ok(reply)
     }
 }
 
@@ -1217,7 +1283,8 @@ impl Session {
         // including in test builds. All production calls use registered_npu_writer().
         #[cfg(test)]
         let approval = match (approval, writer) {
-            (Approval::Confirmed(n), Some(w)) if !std::ptr::eq(w, &SYSTEM_NPU_WRITER) => Approval::ExplicitConfirm(n),
+            (Approval::Confirmed(n), Some(w)) if matches!(change, NpuChange::Mode { .. })
+                && !std::ptr::eq(w, &SYSTEM_NPU_WRITER) => Approval::ExplicitConfirm(n),
             (a, _) => a,
         };
         if matches!(approval, Approval::Confirmed(_)) && (writer.is_none()
@@ -1226,6 +1293,7 @@ impl Session {
         }
         let Approval::ExplicitConfirm(seq) = approval else { return Err(Failure::Rejected) };
         if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq { return Err(Failure::Rejected); }
+        if matches!(change, NpuChange::Service(_)) { return Err(Failure::Unavailable); }
         let writer = writer.ok_or(Failure::Unavailable)?;
         if !(writer.attest)(&self.identity, change) { return Err(Failure::Rejected); }
         let (method, args) = if let Some((target, canonical)) = change.canonical_loader_args() {
@@ -1375,7 +1443,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     let run_call = async {
                         match call.dispatch {
                             Dispatch::Loader(msg) => wire.request(call.id, msg).await,
-                            Dispatch::Npu(req) => req.commit(&wire.identity),
+                            Dispatch::Npu(req) => req.commit_on_wire(&mut wire).await,
                         }
                     };
                     let result = tokio::select! {
@@ -1591,6 +1659,25 @@ mod wave11b_npu_tests {
         // No mutation message can appear between inventory and the close frame.
         assert!(matches!(timeout(CALL_TIME, peer.next()).await, Ok(Some(Ok(Message::Close(_)))) | Ok(None)));
         session.close().await;
+    }
+
+    #[test]
+    fn governor_contract_is_typed_and_never_admits_services_or_ignored_options() {
+        let id = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
+        for (input, name, fields) in [(0, "eco", [0,0x50,0x40,8,0]), (1,"saver",[1,0x70,0x60,4,0]),
+            (2,"balanced",[2,0x80,0x70,1,0])] {
+            let request = NpuChange::parse(&id, "set_npu_profile", &[json!(input),Value::Null]).unwrap();
+            assert_eq!(request.observable_fixed_profile(), Some(fields));
+            assert_eq!(request.canonical_loader_args(), Some(("set_npu_profile",vec![json!(name)])));
+        }
+        for args in [vec![json!("custom"),json!({"power_mode":8})],vec![json!("max")],vec![json!("auto")],
+            vec![json!("passthrough")],vec![json!("high")]] {
+            let change = NpuChange::parse(&id, "set_npu_profile", &args).unwrap();
+            assert_eq!(change.observable_fixed_profile(), None);
+        }
+        assert!(NpuChange::parse(&id,"set_npu_profile",&[json!("/run/vela-npu/power")]).is_none());
+        assert_eq!(NpuChange::Service(true).observable_fixed_profile(), None);
+        assert_eq!(NpuChange::Service(false).observable_fixed_profile(), None);
     }
 
     #[test]

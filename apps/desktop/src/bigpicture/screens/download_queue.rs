@@ -247,6 +247,18 @@ fn transfer_state(target: Target, status: Option<&DownloadStatus>, online: bool,
     }
 }
 
+fn transfer_rates(status: &DownloadStatus, online: bool, display: QueueVisualState) -> (u64, u64) {
+    use model::DownloadPhase::*;
+    if display != QueueVisualState::Active || status.paused || status.error.is_some() {
+        return (0, 0);
+    }
+    match status.phase {
+        Downloading => (if online { status.speed } else { 0 }, status.disk_speed),
+        Checking | Verifying | Finishing => (0, status.disk_speed),
+        Queued | Preparing | Done | Failed => (0, 0),
+    }
+}
+
 fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualState) -> TransferMetrics {
     let (mut done, mut total) = status.shown();
     if done == 0 {
@@ -258,6 +270,7 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
             (done, total) = (status.downloaded, status.download_total);
         }
     }
+    if total > 0 { done = done.min(total); }
     let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
     let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
     let bytes_line = if total > 0 {
@@ -267,10 +280,12 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     } else {
         String::new()
     };
-    let net = if online { status.speed } else { 0 };
+    // Reconciliation may still publish the previous worker's network sample
+    // while a local stage is checked or finished. It is never a wire rate/ETA.
+    let (net, disk) = transfer_rates(status, online, state);
     let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
-    } else if state != QueueVisualState::Active || (net == 0 && status.disk_speed == 0) {
+    } else if state != QueueVisualState::Active || (net == 0 && disk == 0) {
         // A pre-pause or pre-failure throughput sample is not current evidence.
         String::new()
     } else {
@@ -278,8 +293,8 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
         if net > 0 {
             fields.push(t!("network {rate}", rate = format!("{}/s", ui::bytes(net))).to_owned());
         }
-        if status.disk_speed > 0 {
-            fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(status.disk_speed))).to_owned());
+        if disk > 0 {
+            fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))).to_owned());
         }
         if net > 0 && status.download_total > status.downloaded {
             let eta_mins = (status.download_total - status.downloaded).div_ceil(net).div_ceil(60);
@@ -767,6 +782,26 @@ mod tests {
         assert_eq!(local.fraction, 0.5);
         assert!(local.bytes_line.starts_with("50%"));
         assert!(failed_detail(&d).ends_with(&local.bytes_line));
+    }
+
+    #[test]
+    fn w20_offline_part_check_has_no_wire_eta_and_resume_keeps_distinct_rates() {
+        let mut d = DownloadStatus { app_id: 42, phase: Phase::Checking, downloaded: 0, download_total: 12,
+            disk_done: 8, disk_total: 16, speed: 300, disk_speed: 700, ..Default::default() };
+        for online in [false, true] {
+            assert_eq!(transfer_rates(&d, online, QueueVisualState::Active), (0, 700));
+            let m = transfer_metrics(&d, online, QueueVisualState::Active);
+            assert_eq!(m.fraction, 0.5);
+            assert_eq!(m.rate_eta_line, t!("disk {rate}", rate = format!("{}/s", ui::bytes(700))));
+        }
+        d.phase = Phase::Downloading;
+        assert_eq!(transfer_rates(&d, true, QueueVisualState::Active), (300, 700));
+        assert_eq!(transfer_rates(&d, false, QueueVisualState::Active), (0, 700));
+        assert_eq!(transfer_rates(&d, true, QueueVisualState::OfflineRetry), (0, 0));
+        d.phase = Phase::Finishing;
+        assert_eq!(transfer_rates(&d, true, QueueVisualState::Active), (0, 700));
+        d.paused = true;
+        assert_eq!(transfer_rates(&d, true, QueueVisualState::Active), (0, 0));
     }
 
     #[test]

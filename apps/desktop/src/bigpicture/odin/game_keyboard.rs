@@ -525,7 +525,7 @@ impl Editor {
     }
 
     fn try_enable_fallback(&mut self, elapsed: f64, allowed: bool) -> bool {
-        if self.closed || self.fallback || self.is_password() || !allowed {
+        if self.closed || self.fallback || self.is_steamworks_modal() || self.is_password() || !allowed {
             return false;
         }
         let ready = match self.status {
@@ -534,6 +534,7 @@ impl Editor {
             Status::Active | Status::Busy | Status::Protected | Status::Lost => false,
         };
         if ready {
+            self.release_input();
             self.fallback = true;
         }
         ready
@@ -555,6 +556,16 @@ impl Editor {
             self.cancel();
         }
         false
+    }
+
+    // A close can precede dispatch of a Steamworks reply. Freeze text but
+    // retire all physical/pointer state immediately, not when it is consumed.
+    fn release_input(&mut self) {
+        self.osk.cancel_confirm();
+        self.osk.discard_presses();
+        self.osk.shift = false;
+        self.osk.ctrl = false;
+        self.osk.alt = false;
     }
 
     fn discard_draft(&mut self) {
@@ -599,6 +610,13 @@ impl Editor {
             self.status = status;
             return;
         }
+        // Waiting can time out into fallback before the worker reports the
+        // missing input-method global. Unsupported confirms that SAME route;
+        // it is not a field change. Keep even a just-confirmed draft intact.
+        if self.fallback && self.status == Status::Waiting && status == Status::Unsupported {
+            self.status = status;
+            return;
+        }
         self.wait_started = Instant::now();
         if !self.is_steamworks_modal() {
             if self.can_edit() && status != Status::Active {
@@ -636,16 +654,12 @@ impl Editor {
 
     fn take_confirmed_draft(&mut self) -> Option<(String, bool)> {
         let max_chars = self.effective_max_chars();
-        if self.submit && self.closed && self.can_edit() && !self.too_long
-            && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= max_chars
-        {
-            let text = std::mem::take(&mut self.draft);
-            let via_fallback = self.fallback;
-            self.discard_draft();
-            Some((text, via_fallback))
-        } else {
-            None
-        }
+        if !self.closed { return None; }
+        let valid = self.submit && self.can_edit() && !self.too_long
+            && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= max_chars;
+        let confirmed = valid.then(|| (std::mem::take(&mut self.draft), self.fallback));
+        self.discard_draft();
+        confirmed
     }
 
     pub(super) fn take_submission(&mut self) -> Option<Submission> {
@@ -783,6 +797,7 @@ impl Editor {
                 repaint = true;
             }
             if result.submitted && !self.too_long && !self.osk.composing() && (modal || !self.draft.is_empty()) {
+                self.release_input();
                 self.submit = true;
                 self.closed = true;
                 return true;
@@ -1749,6 +1764,68 @@ mod tests {
             assert!(!reply.submitted);
             assert_eq!(reply.text, if floating { "" } else { "Original" });
             assert!(e.take_submission().is_none() && e.cancel_steamworks_reply().is_none());
+        }
+    }
+
+    #[test]
+    fn w20a_fallback_confirmation_preserves_only_same_route_drafts() {
+        use osk::OverlayAction::{Char, Submit};
+        for blocked in [Status::Active, Status::Protected, Status::Busy, Status::Lost] {
+            let mut e = Editor::new();
+            assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+            assert!(e.apply_actions(&[Char('字'), Submit]));
+            e.change(blocked);
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
+        for already_submitted in [false, true] {
+            let mut e = Editor::new();
+            assert!(!e.try_enable_fallback(FALLBACK_WAIT_SECS, false));
+            assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+            assert!(e.apply_actions(&[Char('A'), Char('字')]));
+            if already_submitted { assert!(e.apply_actions(&[Submit])); }
+            e.change(Status::Unsupported);
+            assert_eq!(e.draft, "A字");
+            if !already_submitted { assert!(e.apply_actions(&[Submit])); }
+            let s = e.take_submission().unwrap();
+            assert_eq!(s.virtual_keyboard_commit.as_deref(), Some("A字"));
+            assert!(s.wayland_commit.is_none() && s.steamworks_reply.is_none());
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w20a_modal_and_floating_close_retire_input_before_dispatch() {
+        use osk::OverlayAction::{Char, Escape, Submit};
+        for floating in [false, true] {
+            for confirmed in [false, true] {
+                let req = SteamworksTextInputRequest {
+                    app_id: 9, token: "fixture".into(), pid: 7, request_id: 31,
+                    floating, password: false, multiline: false, description: String::new(),
+                    char_max: 12, existing_text: "Old".into(), rect: None,
+                };
+                let key = req.key();
+                let mut e = Editor::for_steamworks(req);
+                assert_eq!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true), floating);
+                assert!(e.apply_actions(&[Char('字')]));
+                e.osk.set_confirm_down(true);
+                e.osk.shift = true;
+                e.osk.alt = true;
+                assert!(e.apply_actions(&[if confirmed { Submit } else { Escape }]));
+                assert!(!e.osk.shift && !e.osk.ctrl && !e.osk.alt);
+                assert!(!e.apply_actions(&[Char('x'), Submit]));
+                assert!(e.matches_steamworks_request(&key));
+                let expected = if floating { "字" } else { "Old字" };
+                assert_eq!(e.draft, if confirmed { expected } else { "" });
+                e.change(Status::Unsupported);
+                let s = e.take_submission().unwrap();
+                let r = s.steamworks_reply.unwrap();
+                assert_eq!(r.key, key);
+                assert_eq!((r.floating, r.submitted), (floating, confirmed && !floating));
+                assert_eq!(r.text, if floating { "" } else if confirmed { expected } else { "Old" });
+                assert_eq!(s.virtual_keyboard_commit.as_deref(), (floating && confirmed).then_some(expected));
+                assert!(s.wayland_commit.is_none() && e.draft.is_empty());
+                assert!(e.take_submission().is_none() && e.cancel_steamworks_reply().is_none());
+            }
         }
     }
 
