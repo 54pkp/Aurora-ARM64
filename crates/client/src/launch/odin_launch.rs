@@ -1874,7 +1874,7 @@ mod tests {
         assert_eq!(envs_b.get(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)), Some(&Some(OsString::from("0"))));
         assert_eq!(envs_b.get(OsStr::new("PROTON_USE_WAYLAND")), Some(&Some(OsString::from("0"))));
         assert_eq!(envs_b.get(OsStr::new("WINE_GRAPHICS_DRIVER")), Some(&Some(OsString::from("x11"))));
-        assert!(!envs_b.contains_key(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)));
+        assert_eq!(envs_b.get(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)), Some(&None));
         assert_eq!(envs_b.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
         assert!(!envs_b.contains_key(OsStr::new("FEX_TSOENABLED")));
         assert_eq!(cmd_b.get_args().collect::<Vec<_>>(), vec![OsStr::new("-novid")]);
