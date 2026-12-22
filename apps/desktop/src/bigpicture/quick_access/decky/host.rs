@@ -692,6 +692,22 @@ impl Host {
         }
         self.keys.clear();
     }
+    /// The native collection entry sits alongside, not above, host input owners.
+    pub(super) fn allows_collection_entry(&self) -> bool {
+        self.image.is_some()
+            && self.failure.is_none()
+            && !self.paused
+            && !self.events.is_closed()
+            && !self.preempts_collection_input()
+    }
+
+    pub(super) fn preempts_collection_input(&self) -> bool {
+        !self.events.is_empty()
+            || self.editing()
+            || !self.reviews.is_empty()
+            || self.focused_review.is_some()
+    }
+
     pub(super) fn input(&mut self, p: Press) -> bool {
         if p == Press::QuickAccess || self.failure.is_some() {
             return false;
@@ -875,7 +891,7 @@ impl Host {
         None
     }
 
-    fn cancel_touch(&mut self) {
+    pub(super) fn cancel_touch(&mut self) {
         self.gesture = None;
         if let Some(contact) = self.pointer.take() {
             let [x, y] = contact.last;
@@ -1173,16 +1189,22 @@ impl Host {
         self.last_playback_appid = current_playing;
     }
 
-    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+    pub(super) fn prepare_show(&mut self, ctx: &egui::Context, plugin: &Plugin) -> Option<Navigation> {
         if !self.plugin_name.is_empty()
             && (plugin.name != self.plugin_name || plugin.version != self.plugin_version)
         {
             self.teardown();
             return Some(Navigation::Back);
         }
-        if let Some(nav) = self.update(rows.ui.ctx()) {
-            return Some(nav);
-        }
+        self.update(ctx)
+    }
+
+    #[cfg(test)]
+    fn show(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+        self.prepare_show(rows.ui.ctx(), plugin).or_else(|| self.show_prepared(rows, plugin))
+    }
+
+    pub(super) fn show_prepared(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
         if !self.reviews.is_empty() && !self.editing() {
             if let Some(wait) = self.session_sweep_wait(Instant::now()) {
                 rows.ui.ctx().request_repaint_after(wait);
@@ -1310,6 +1332,172 @@ mod tests {
             pointer: None,
         };
         (host, sender, input)
+    }
+
+    fn p08_test_panel(ctx: &egui::Context) -> (super::super::Panel, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
+        use super::super::{Panel, TechPanel, services::tech::Source};
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(23.), w::font_medium(18.), w::font_semibold(20.5)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        let (mut host, events, actions) = harness();
+        host.image = Some(ctx.load_texture("fixture-p08", ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]), TextureOptions::LINEAR));
+        let mut info = json!({"apps":[]});
+        let source = Source::disclosed(7, 7, "Tech Collections", "1.0", &mut info).unwrap();
+        let token = info["auroraNativeReview"].as_str().unwrap().parse().unwrap();
+        let mut panel = Panel::default();
+        panel.tech_review = Some(TechPanel::new(source, token));
+        panel.host = Some(host);
+        (panel, events, actions)
+    }
+
+    fn p08_draw_entry(
+        ctx: &egui::Context,
+        panel: &mut super::super::Panel,
+        focus: &mut crate::bigpicture::focus::Focus,
+        raw_confirm: bool,
+        active: bool,
+        top: f32,
+        events: Vec<egui::Event>,
+    ) -> bool {
+        use crate::bigpicture::focus::Place;
+        let clip = Rect::from_min_size(pos2(0., 0.), vec2(500., 300.));
+        let mut open = false;
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, raw_confirm, |_| false, false);
+            let mut rows = DrawerRows {
+                ui, theme: &Theme::default(), focus, clip, span: clip.x_range().shrink(16.),
+                y: top, s: 1., active, place: Place::Page, open_style: true,
+            };
+            open = panel.tech_review.as_mut().unwrap().paint_entry(&mut rows);
+        });
+        open
+    }
+
+    #[test]
+    fn w42g_p08_first_focus_is_native_a_enter_only_open_and_back_restores() {
+        use crate::bigpicture::{focus::Focus, input::key_map};
+        let ctx = egui::Context::default();
+        let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
+        let mut focus = Focus::default();
+        let id = qa_id("p08-open");
+        // A used for Allow this view cannot activate its newly rendered successor.
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, true, true, 20., vec![]));
+        assert_eq!(focus.current, Some(id));
+        assert!(panel.collection_entry_focused());
+        let enter = key_map(false).into_iter().find(|(key, _)| *key == egui::Key::Enter).unwrap().1;
+        for p in [Press::A, enter] {
+            assert!(panel.input_with_collection_surface(p, focus.current, || true));
+            assert!(p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert!(panel.tech_review.as_ref().unwrap().open);
+            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            // B closes the just-opened native review; a following A before
+            // the return is painted cannot re-open it or click the page.
+            focus.current = Some(qa_id("decky-back"));
+            assert!(panel.input_with_collection_surface(Press::B, focus.current, || true));
+            assert!(panel.input_with_collection_surface(Press::A, focus.current, || true));
+            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert_eq!(focus.current, Some(id));
+        }
+        // The entry changes only native review visibility; neither a Web
+        // accept nor a native write/confirmation is routed by the opening key.
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn w42g_p08_down_does_not_pass_through_and_up_is_reserved_only_at_web_edge() {
+        let ctx = egui::Context::default();
+        let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let down = Press::Move(Dir::Down);
+        let up = Press::Move(Dir::Up);
+        let dir = |panel: &mut super::super::Panel, focus: &crate::bigpicture::focus::Focus, p| {
+            panel.input_with_collection_surface(p, focus.current, || true)
+        };
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(dir(&mut panel, &focus, down));
+        assert!(dir(&mut panel, &focus, Press::A)); // even from a separate input call
+        assert!(actions.try_recv().is_err());
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert_eq!(focus.current, None);
+        assert!(dir(&mut panel, &focus, up));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert_eq!(focus.current, Some(qa_id("p08-open")));
+        assert!(dir(&mut panel, &focus, down));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(dir(&mut panel, &focus, down));
+        assert!(dir(&mut panel, &focus, up));
+        for expected in ["down", "up"] {
+            let Ok(Action::Page(message)) = actions.try_recv() else { panic!("expected an unchanged Web key") };
+            assert_eq!(message["action"], "key");
+            assert_eq!(message["data"], expected);
+        }
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn w42g_p08_hidden_locked_revoked_or_modal_does_not_activate_the_entry() {
+        use super::super::native_modal::{NativeModalKind, NativeModalOutcome};
+        let ctx = egui::Context::default();
+        let (mut panel, events, mut actions) = p08_test_panel(&ctx);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let id = Some(qa_id("p08-open"));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(panel.input_with_collection_surface(Press::A, id, || true));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 500., vec![]));
+        assert!(!panel.collection_entry_focused());
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        let mut modal = panel.native_modals.request(1, NativeModalKind::CollectionSync {
+            plugin_name: "fixture".into(), name: "example".into(), appid_count: 0,
+        }).unwrap();
+        assert!(!panel.input_with_collection_surface(Press::A, id, || true));
+        assert!(panel.input_with_collection_surface(Press::B, id, || true));
+        assert_eq!(modal.try_recv().unwrap(), NativeModalOutcome::Cancelled);
+        assert!(panel.input_with_collection_surface(Press::A, id, || true));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+
+        assert!(events.try_send(Notice::Ask(Review {
+            id: 2, method: "fixture".into(), args: "[]".into(), until: Instant::now() + Duration::from_secs(30),
+            persistent: false, kind: ReviewKind::Request,
+        })).is_ok());
+        assert!(panel.input_with_collection_surface(Press::A, id, || true));
+        assert!(matches!(panel.host.as_mut().unwrap().update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(!panel.input_with_collection_surface(Press::A, id, || true)); // native consent owns it
+        assert!(panel.input_with_collection_surface(Press::B, id, || true));
+        assert!(matches!(actions.try_recv(), Ok(Action::Decide(2, false))));
+        let host = panel.host.as_mut().unwrap();
+        let _ = host.update(&ctx);
+        let _ = host.editor.message(&json!({"type":"keyboard","id":1,"secret":false,"value":"fixture","selectionStart":0,"selectionEnd":0}));
+        assert!(host.editing());
+        assert!(panel.input_with_collection_surface(Press::A, id, || true));
+        assert!(panel.host.as_ref().unwrap().keys.as_slice() == [Press::A]);
+        assert!(actions.try_recv().is_err());
+
+        for withdraw in [false, true] {
+            let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
+            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            if withdraw { panel.tech_review.as_ref().unwrap().source.revoke(); }
+            else { panel.set_lock_screen_active(true); }
+            assert!(panel.input_with_collection_surface(Press::A, id, || true));
+            assert!(panel.tech_review.is_none() && actions.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn w42g_p08_egui_pointer_release_activates_only_the_native_row() {
+        let ctx = egui::Context::default();
+        let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let pos = pos2(180., 44.);
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![egui::Event::PointerMoved(pos), mouse(true)]));
+        assert!(p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![mouse(false)]));
+        assert!(actions.try_recv().is_err());
     }
 
     #[cfg(target_arch = "aarch64")]

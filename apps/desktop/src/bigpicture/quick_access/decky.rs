@@ -16,7 +16,7 @@ mod renderer;
 mod services;
 pub(crate) mod theme_bridge;
 
-use super::{DrawerRows, Frame, SectionState, paint, qa_id};
+use super::{Dir, DrawerRows, Frame, Press, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
 use health_guard::{DisconnectRecovery, RecoveryDecision};
 use i18n::t;
@@ -282,6 +282,9 @@ impl Panel {
 
     pub(super) fn set_lock_screen_active(&mut self, active: bool) {
         self.lock_screen_active = active;
+        if active {
+            self.tech_review = None;
+        }
     }
 
     pub(super) fn has_always_render_host(&self) -> bool {
@@ -292,6 +295,7 @@ impl Panel {
 
     pub(super) fn pause_or_cancel(&mut self) {
         if self.has_always_render_host() {
+            self.reset_collection_entry();
             if let Some(host) = self.host.as_mut() {
                 host.pause();
             }
@@ -522,11 +526,15 @@ impl Panel {
                 return Some(Navigation::Back);
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
+                if self.bound != Some(current) {
+                    if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
+                }
                 if reconcile_bound_scope(&mut self.bound, current) {
                     return Some(Navigation::Back);
                 }
                 if !self.fixture && !management::plugin_can_load(&plugin.name) {
                     if self.host.take().is_some() {
+                        self.tech_review = None;
                         return Some(Navigation::Focus("decky-back"));
                     }
                     let health = management::plugin_health(&plugin.name);
@@ -577,8 +585,11 @@ impl Panel {
                             || !needs_collection_disclosure(plugin, owner, logged_in, isolated)
                             || name != plugin.name || plugin.version.as_deref() != Some(version)
                         { return None; }
-                        services::tech::Source::disclosed(owner, approved, name, version, &mut info)
-                            .map(TechPanel::new)
+                        let source = services::tech::Source::disclosed(owner, approved, name, version, &mut info)?;
+                        // Source::disclosed just minted this marker in native-owned
+                        // info. No web message or candidate supplies the view identity.
+                        let token = info.get("auroraNativeReview")?.as_str()?.parse().ok()?;
+                        Some(TechPanel::new(source, token))
                     });
                     self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
                 }
@@ -587,26 +598,42 @@ impl Panel {
                         h.resume();
                     }
                     h.drain_ui_actions(f);
-                    if self.native_modals.has_active() {
-                        return self.native_modals.show(rows);
-                    }
                     if self.tech_review.as_ref().is_some_and(|t| {
                         live_lock_screen || !context::p08_local_surface()
                             || !needs_collection_disclosure(plugin, current.2, current.3, self.fixture || f.app.demo)
                             || !services::tech::is_plugin(&plugin.name) || t.source.owner != current.2
                             || plugin.version.as_deref() != Some(t.source.version.as_str())
+                            || !t.live()
                     }) { self.tech_review = None; }
-                    if let Some(t) = self.tech_review.as_mut()
-                        && t.show(rows, f, plugin)
-                    { return None; }
+                    if self.native_modals.has_active() {
+                        if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
+                        return self.native_modals.show(rows);
+                    }
+                    // Drain notices even if the native collection review is
+                    // already open. A newly arrived consent/editor owns input.
+                    if let Some(nav) = h.prepare_show(rows.ui.ctx(), plugin) {
+                        if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
+                        return Some(nav);
+                    }
+                    if let Some(t) = self.tech_review.as_mut() {
+                        if rows.active && h.allows_collection_entry() {
+                            if t.show(rows, f, plugin) {
+                                h.cancel_touch();
+                                return None;
+                            }
+                        } else {
+                            t.entry = P08Entry::default();
+                        }
+                    }
                     if let Some((toast, _)) = self.status_toast {
                         rows.note(toast);
                     }
                     // The scope is native inventory identity, never plugin-supplied UI
                     // text. It changes only the guide shown in the native review.
-                    let nav = with_vela_review_scope(vela_0251_review_identity(plugin), || h.show(rows, plugin));
+                    let nav = with_vela_review_scope(vela_0251_review_identity(plugin), || h.show_prepared(rows, plugin));
                     if matches!(nav, Some(Navigation::Reconnect)) {
                         self.native_modals.cancel_all();
+                        self.tech_review = None;
                         self.host = None;
                         self.manual_reconnect(f, rows.ui.ctx().clone());
                         return Some(Navigation::Back);
@@ -616,6 +643,7 @@ impl Panel {
                 return None;
             }
             if self.host.take().is_some() {
+                self.tech_review = None;
                 let target = plugin_subpage_focus(false, None, snapshot.runtime.err());
                 return Some(Navigation::Focus(target));
             }
@@ -795,22 +823,73 @@ impl Panel {
     pub(super) fn preview(&mut self) -> bool {
         self.fixture && self.host.as_mut().is_some_and(host::Host::preview)
     }
-    pub(super) fn input(&mut self, p: super::Press) -> bool {
+    fn reset_collection_entry(&mut self) {
+        if let Some(t) = self.tech_review.as_mut() {
+            t.entry = P08Entry::default();
+        }
+    }
+
+    fn active_collection_input(&self) -> Option<&TechPanel> {
+        self.tech_review.as_ref().filter(|t| {
+            !self.lock_screen_active && !self.native_modals.has_active() && t.live()
+                && self.host.as_ref().is_some_and(host::Host::allows_collection_entry)
+        })
+    }
+
+    pub(super) fn collection_entry_focused(&self) -> bool {
+        self.active_collection_input().is_some_and(|t| !t.open && t.entry.rendered)
+    }
+
+    pub(super) fn collection_review_open(&self) -> bool {
+        self.active_collection_input().is_some_and(|t| t.open)
+    }
+
+    pub(super) fn input(&mut self, p: Press, focused: Option<Id>) -> bool {
+        self.input_with_collection_surface(p, focused, context::p08_local_surface)
+    }
+
+    fn input_with_collection_surface(&mut self, p: Press, focused: Option<Id>, local_surface: impl FnOnce() -> bool) -> bool {
         if self.native_modals.has_active() {
-            if p == super::Press::B {
+            self.reset_collection_entry();
+            if p == Press::B {
                 self.native_modals.cancel_active();
                 return true;
             }
             return false;
         }
-        if let Some(t) = self.tech_review.as_mut().filter(|t| t.open) {
-            if p == super::Press::B { t.close(); return true; }
-            return false;
+        if self.tech_review.as_ref().is_some_and(|t| {
+            self.lock_screen_active || !local_surface() || !t.live()
+        }) {
+            self.tech_review = None;
+        }
+        if self.host.as_ref().is_some_and(host::Host::preempts_collection_input) {
+            self.reset_collection_entry();
+            return self.host.as_mut().is_some_and(|h| h.input(p));
+        }
+        let on_entry = focused == Some(qa_id("p08-open"));
+        if self.host.as_ref().is_some_and(host::Host::allows_collection_entry) {
+            if let Some(t) = self.tech_review.as_mut() {
+                if t.open {
+                    if p == Press::B { t.close(); return true; }
+                    return false;
+                }
+                if t.entry.input(p, on_entry) {
+                    return true;
+                }
+            }
+        } else {
+            self.reset_collection_entry();
+        }
+        // A press aimed at a clipped or disappeared row is not a web
+        // click, nor an activation of whichever native row replaces it.
+        if on_entry && matches!(p, Press::Move(_) | Press::A) {
+            return true;
         }
         self.host.as_mut().is_some_and(|h| h.input(p))
     }
+
     pub(super) fn editing(&self) -> bool {
-        !self.tech_review.as_ref().is_some_and(|t| t.open) && self.host.as_ref().is_some_and(host::Host::editing)
+        self.host.as_ref().is_some_and(host::Host::editing)
     }
     pub(super) fn keyboard(&mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64) {
         if let Some(h) = self.host.as_mut().filter(|h| h.editing()) {
@@ -1242,8 +1321,95 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, it
 }
 
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum P08Owner {
+    #[default]
+    First,
+    Native,
+    ToWeb,
+    WebEdge,
+    Web,
+    ToNative,
+}
+
+#[derive(Default)]
+struct P08Entry {
+    owner: P08Owner,
+    rendered: bool,
+    open_next: bool,
+}
+
+impl P08Entry {
+    // Up is reserved only at the landing edge, before a second press goes
+    // into the plugin. Once inside, even Up retains its original Web meaning.
+    fn input(&mut self, p: Press, focused: bool) -> bool {
+        if p == Press::QuickAccess { return false; }
+        if self.open_next || matches!(self.owner, P08Owner::ToWeb | P08Owner::ToNative) {
+            return true;
+        }
+        if !self.rendered { return false; }
+        match self.owner {
+            P08Owner::Native if focused => match p {
+                Press::A => { self.open_next = true; true }
+                Press::Move(Dir::Down) => { self.owner = P08Owner::ToWeb; true }
+                Press::Move(_) => true,
+                _ => false,
+            },
+            P08Owner::WebEdge if p == Press::Move(Dir::Up) => {
+                self.owner = P08Owner::ToNative;
+                true
+            }
+            P08Owner::WebEdge => {
+                self.owner = P08Owner::Web;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn paint(&mut self, rows: &mut DrawerRows<'_>, count: &str) -> bool {
+        let id = qa_id("p08-open");
+        let rect = rows.next_rect(if rows.open_style { 56.0 } else { 50.0 });
+        let visible = rows.active && rect.intersect(rows.clip).is_positive();
+        if !rows.active {
+            *self = Self::default();
+            return false;
+        }
+        match self.owner {
+            P08Owner::First | P08Owner::ToNative => {
+                rows.focus.redirect_direction(id);
+                self.owner = P08Owner::Native;
+            }
+            P08Owner::ToWeb => {
+                if rows.focus.current == Some(id) { rows.focus.current = None; }
+                self.owner = P08Owner::WebEdge;
+            }
+            _ => {}
+        }
+        if rows.focus.current == Some(id) {
+            // The only pad activation accepted here is the typed open:
+            // A/Enter used on Allow or a previous owner cannot open it.
+            rows.focus.take_press();
+        }
+        let hit = rows.tile(id, rect);
+        let clicked = hit.response.is_some_and(|r| r.clicked());
+        if hit.focused {
+            self.owner = P08Owner::Native;
+            // Existing explicit, allowlisted QA action; never a plugin title,
+            // candidate name, or a word supplied by the embedded page.
+            paint::qa_record_control(rows.ui.painter(), rect.intersect(rows.clip), t!("Review"));
+        }
+        rows.button_text(rect, icons::FOLDER, t!("Review local collections"), count, rows.theme.text);
+        self.rendered = visible;
+        let requested = std::mem::take(&mut self.open_next);
+        visible && (clicked || (requested && hit.focused))
+    }
+}
+
 struct TechPanel {
     source: std::sync::Arc<services::tech::Source>,
+    view_token: u64,
+    entry: P08Entry,
     open: bool,
     preview: Option<collection_preview::ManualPreview>,
     receipts: services::tech::Receipts,
@@ -1263,8 +1429,8 @@ impl Drop for TechPanel {
 }
 
 impl TechPanel {
-    fn new(source: std::sync::Arc<services::tech::Source>) -> Self {
-        Self { source, open: false, preview: None, receipts: Default::default(),
+    fn new(source: std::sync::Arc<services::tech::Source>, view_token: u64) -> Self {
+        Self { source, view_token, entry: P08Entry::default(), open: false, preview: None, receipts: Default::default(),
             editing: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             native: None,
@@ -1272,7 +1438,13 @@ impl TechPanel {
             native_page: 0,
         }
     }
+    fn live(&self) -> bool {
+        services::tech::review_source(self.source.owner, "Tech Collections", self.view_token)
+            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.source))
+    }
+
     fn close(&mut self) {
+        self.entry = P08Entry { owner: P08Owner::ToNative, ..Default::default() };
         self.source.cancel_native(None);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.native = None; self.native_page = 0; }
@@ -1423,18 +1595,30 @@ impl TechPanel {
         true
     }
 
+    fn paint_entry(&mut self, rows: &mut DrawerRows<'_>) -> bool {
+        if self.open || !self.live() {
+            return false;
+        }
+        let count = self.source.count();
+        let count = if count == 0 { String::new() } else { count.to_string() };
+        if !self.entry.paint(rows, &count) { return false; }
+        self.entry = P08Entry::default();
+        self.open = true;
+        rows.ui.ctx().request_repaint();
+        true
+    }
+
     fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
         if !self.open {
-            let count = self.source.count();
-            let count = if count == 0 { String::new() } else { count.to_string() };
-            if !rows.button(qa_id("p08-open"), icons::FOLDER, t!("Review local collections"), &count, false) {
-                return false;
-            }
-            self.open = true;
-            self.refresh(f,plugin);
+            if !self.paint_entry(rows) { return false; }
+            self.refresh(f, plugin);
+            // Do not draw any mutation/confirmation widgets on the opening
+            // frame: the same touch or controller key stops at the entry.
+            return true;
         }
         if rows.button(qa_id("decky-back"), icons::BACK, t!("Close collection review"), "", false) {
             self.close();
+            rows.ui.ctx().request_repaint();
             return true;
         }
         if let Some(msg) = self.notice { rows.note(msg); }
