@@ -95,7 +95,13 @@ pub(super) fn scan_local_plugin_count() -> super::perf_status::DeckyPluginsStatu
 }
 
 pub(super) fn dedicated_session() -> bool {
-    cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1"))
+}
+
+fn isolated_probe() -> bool {
+    static ISOLATED: OnceLock<bool> = OnceLock::new();
+    *ISOLATED.get_or_init(|| std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +125,10 @@ struct PanelAux {
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     aux: PanelAux,
+    snapshot_rev: u64,
+    overlap_key: Option<(Option<u32>, u64, client::perf_profile::PerformanceProfile, model::SteamId, bool)>,
+    overlap_notices: Vec<client::perf_profile::PluginConflictNotice>,
+    row_cache: std::collections::HashMap<Id, RowMetrics>,
     management: management::Management,
     recovery: DisconnectRecovery,
     pending: Option<(Receiver<(Snapshot, PanelAux)>, JoinHandle<()>)>,
@@ -195,6 +205,12 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    fn picker_changed(&mut self) {
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
+        self.overlap_key = None;
+        self.row_cache.clear();
+    }
+
     fn steam_reserved(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -249,6 +265,7 @@ impl Panel {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.picker_changed();
         self.management.close();
         self.native_modals.cancel_all();
         self.status_toast = None;
@@ -323,7 +340,7 @@ impl Panel {
         }
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
-        let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
+        let isolated = isolated_probe();
         let task = f.app._rt.spawn(async move {
             let (mut local, aux) = tokio::task::spawn_blocking(|| {
                 let inv = Inventory::scan();
@@ -411,6 +428,7 @@ impl Panel {
             }
         }
         update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
+        self.picker_changed();
         self.aux = aux;
         self.snapshot = Some(snapshot);
         self.pending = None;
@@ -446,13 +464,12 @@ impl Panel {
         } else {
             100
         };
-        let live_theme_css = theme_bridge::DeckyVisualPrefs::from_active_skin(
+        let visual_prefs = theme_bridge::DeckyVisualPrefs::from_active_skin(
             active_skin,
             f.app.prefs.bigpicture_instant_menus,
             f.app.prefs.fps_high_contrast,
             ui_scale_pct,
-        )
-        .render_css_variables();
+        );
         let live_lock_screen = rows
             .ui
             .ctx()
@@ -460,7 +477,11 @@ impl Panel {
             .unwrap_or(self.lock_screen_active);
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
-            d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), live_theme_css.clone());
+            let key = Id::unique("decky-visual-pref-key");
+            if d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs) {
+                d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), visual_prefs.render_css_variables());
+                d.insert_temp(key, visual_prefs);
+            }
             d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
         });
         if let Some(msg) = self.native_modals.take_status_toast() {
@@ -480,6 +501,7 @@ impl Panel {
         }
         let returning = self.management.sync_picker(&mut self.snapshot, &f.app.prefs.decky_plugin_order);
         if returning {
+            self.picker_changed();
             if let Some(snapshot) = &self.snapshot {
                 update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
             }
@@ -516,7 +538,7 @@ impl Panel {
                         rollback_ver,
                         dedicated_session()
                             && !self.steam_reserved()
-                            && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1"),
+                            && !isolated_probe(),
                     );
                 }
                 if self.host.is_none() && rows.active {
@@ -536,7 +558,9 @@ impl Panel {
                         context::snapshot(f, target, detail_game)
                     };
                     if let Some(obj) = info.as_object_mut() {
-                        obj.insert("themeCss".to_owned(), serde_json::Value::String(live_theme_css.clone()));
+                        let css = rows.ui.ctx().data(|d| d.get_temp::<String>(Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
+                            .unwrap_or_else(|| visual_prefs.render_css_variables());
+                        obj.insert("themeCss".to_owned(), serde_json::Value::String(css));
                         obj.insert("lockScreenActive".to_owned(), serde_json::Value::Bool(live_lock_screen));
                     }
                     // Consume the one-view native collection disclosure decision
@@ -626,7 +650,7 @@ impl Panel {
                 && !snapshot.local.unavailable
             {
                 for (i, plugin) in snapshot.local.plugins.iter().enumerate() {
-                    if plugin_row(rows, plugin, steam_picker) && !returning {
+                    if plugin_row(rows, plugin, steam_picker, self.row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
                         self.bound = Some(current);
                         return Some(Navigation::Open(i));
                     }
@@ -639,13 +663,26 @@ impl Panel {
             crate::bigpicture::Playback::Shortcut { profile: Some(id), .. } if id != 0 => Some(id),
             _ => detail_game.filter(|&id| id != 0),
         };
-        let launch_options = context::read_launch_options(f, active_app);
-        rows.ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY),
-                (active_app, launch_options.clone()),
-            );
-        });
+        let active_profile = rows.ui.ctx().data(|d| d.get_temp::<client::perf_profile::PerformanceProfile>(
+            Id::unique(super::perf_profile::ACTIVE_PERF_PROFILE_CTX_KEY),
+        )).unwrap_or_else(|| self.aux.perf_store.active_profile(active_app));
+        // Profile equality is its content revision: unrelated repaint ticks are not.
+        let key = (active_app, self.snapshot_rev, active_profile, current.2, current.3);
+        if self.overlap_key != Some(key) {
+            let options = context::read_launch_options(f, active_app);
+            let snap = self.snapshot.as_ref()?;
+            self.overlap_notices = if !snap.local.unavailable && !self.fixture {
+                let plugins = collect_active_plugin_names(&snap.local, snap.runtime.is_ok());
+                client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+                    active_plugins: &plugins, launch_options: options.as_deref(), env: None, profile: active_profile,
+                    armada_tweaks_active: self.aux.armada_tweaks_active,
+                })
+            } else { Vec::new() };
+            rows.ui.ctx().data_mut(|d| d.insert_temp(
+                Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY), (active_app, options),
+            ));
+            self.overlap_key = Some(key);
+        }
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
@@ -658,24 +695,7 @@ impl Panel {
             rows.note(notice);
         }
         if !installed.unavailable && !self.fixture {
-            let active_plugins = collect_active_plugin_names(installed, snapshot.runtime.is_ok());
-            let active_profile = rows
-                .ui
-                .ctx()
-                .data(|d| {
-                    d.get_temp::<client::perf_profile::PerformanceProfile>(Id::unique(
-                        super::perf_profile::ACTIVE_PERF_PROFILE_CTX_KEY,
-                    ))
-                })
-                .unwrap_or_else(|| self.aux.perf_store.active_profile(active_app));
-            let notices = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
-                active_plugins: &active_plugins,
-                launch_options: launch_options.as_deref(),
-                env: None,
-                profile: active_profile,
-                armada_tweaks_active: self.aux.armada_tweaks_active,
-            });
-            super::perf_profile::render_conflict_banners(rows, &notices);
+            super::perf_profile::render_conflict_banners(rows, &self.overlap_notices);
         }
         if recoverable_failure.is_some()
             && !self.steam_reserved()
@@ -730,7 +750,7 @@ impl Panel {
         if dedicated_session()
             && !self.fixture
             && !self.steam_reserved()
-            && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+            && !isolated_probe()
             && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), &manage_badge, false)
             && !returning
         {
@@ -742,7 +762,7 @@ impl Panel {
             return None;
         }
         for (i, plugin) in installed.plugins.iter().enumerate() {
-            if plugin_row(rows, plugin, steam_picker) && !returning {
+            if plugin_row(rows, plugin, steam_picker, self.row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
                 self.bound = Some(current);
                 return Some(Navigation::Open(i));
             }
@@ -832,7 +852,7 @@ impl Panel {
                     && !self.fixture
                     && !self.steam_reserved()
                     && dedicated_session()
-                    && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+                    && !isolated_probe()
                 {
                     if let Some((_, _, list)) = self.detail.take() {
                         *section = list;
@@ -866,6 +886,8 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
+        // A plugin may have changed launch options or quarantine state while open.
+        self.picker_changed();
         if self.management.back(section) {
             if !self.management.is_open() {
                 self.bound = None;
@@ -1094,9 +1116,23 @@ fn with_review_heading<T>(
     output
 }
 
-fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
+#[derive(Default)]
+struct RowMetrics {
+    // Picker-only badge. Never substitute this for the fresh plugin_can_load
+    // check that protects host creation, recovery and permission decisions.
+    quarantined: Option<bool>,
+    height: Option<((u32, u32, &'static str), f32)>,
+}
+
+fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMetrics) -> bool {
     let s = rows.s;
-    let quarantined = management::plugin_is_quarantined(&plugin.name);
+    let shape = (rows.span.span().to_bits(), s.to_bits(), i18n::language().steam_name());
+    let known = item.height.filter(|(k, _)| *k == shape).map(|(_, h)| h);
+    if rows.y > rows.clip.bottom() || known.is_some_and(|h| rows.y + h * s < rows.clip.top()) {
+        let r = rows.next_rect(known.unwrap_or(70.0));
+        return rows.tile(plugin_id(plugin), r).activated;
+    }
+    let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
     let status = if quarantined { t!("Quarantined") } else { status_label(plugin.status) };
     let status_color = if quarantined { rows.theme.danger } else if plugin.status == Status::Loaded {
         rows.theme.accent
@@ -1117,6 +1153,7 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     let footer_height = if inline { version.size().y.max(badge.size().y) }
         else { version.size().y + 3.0 * s + badge.size().y };
     let height = (title.size().y + footer_height + 22.0 * s).max(70.0 * s);
+    item.height = Some((shape, height / s));
     let r = rows.next_rect(height / s);
     let hit = rows.tile(plugin_id(plugin), r);
     if r.intersects(rows.clip) {
@@ -1137,14 +1174,14 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     hit.activated
 }
 
-fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool) -> bool {
-    if steam_picker { return steam_plugin_row(rows, plugin); }
+fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, item: &mut RowMetrics) -> bool {
+    if steam_picker { return steam_plugin_row(rows, plugin, item); }
     let r = rows.next_rect(70.0);
     let hit = rows.tile(plugin_id(plugin), r);
     if r.intersects(rows.clip) {
         let s = rows.s;
         let p = rows.ui.painter();
-        let quarantined = management::plugin_is_quarantined(&plugin.name);
+        let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
         let label = if quarantined {
             t!("Quarantined")
         } else {
@@ -2765,7 +2802,7 @@ mod tests {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: size,
                     span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
-                assert!(!plugin_row(&mut rows, &plugin, true));
+                assert!(!plugin_row(&mut rows, &plugin, true, &mut RowMetrics::default()));
             });
             for label in [name, version] {
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,

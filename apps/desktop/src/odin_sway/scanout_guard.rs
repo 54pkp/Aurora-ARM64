@@ -42,6 +42,8 @@ const RECREATE_STORM_FALLBACK_THRESHOLD: u32 = 8;
 pub(crate) enum PresentOutcome {
     /// Frame presented successfully with the measured presentation time in ms.
     Ok { present_ms: f32 },
+    /// Compositor confirmed an owned foreground surface; no hardware timing sample.
+    OkForeground,
     /// Swapchain is usable but no longer matches the surface properties exactly.
     #[allow(dead_code)]
     Suboptimal,
@@ -159,6 +161,7 @@ pub(crate) struct ScanoutWatchdog {
     active_transition: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,
     repaint_attempts: u8,
+    explicit_blank: bool,
     rolling_present_ms: VecDeque<f32>,
 }
 
@@ -203,6 +206,7 @@ impl ScanoutWatchdog {
             active_transition: None,
             transition_deadline_tripped: false,
             repaint_attempts: 0,
+            explicit_blank: false,
             rolling_present_ms: VecDeque::with_capacity(capacity),
         }
     }
@@ -340,14 +344,28 @@ impl ScanoutWatchdog {
         let obsolete = self.active_transition.is_some()
             && self.last_observed_ms.is_some_and(|observed| now_ms < observed);
         let now_ms = self.monotonic_now(now_ms);
-        self.total_presents = self.total_presents.saturating_add(1);
+        if outcome != PresentOutcome::OkForeground {
+            self.total_presents = self.total_presents.saturating_add(1);
+        }
 
         match outcome {
+            PresentOutcome::OkForeground => {
+                // This is compositor liveness, NOT a sampled GPU present. No FPS,
+                // timing, healthy-frame, or recovery counters are manufactured.
+                if !obsolete && !self.explicit_blank
+                    && self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
+                    self.active_transition = None;
+                    self.transition_deadline_tripped = false;
+                    self.repaint_attempts = 0;
+                }
+                SwapchainRecoveryAction::None
+            }
             PresentOutcome::Ok { present_ms } => {
                 if obsolete || !(present_ms > 0.0 && present_ms <= 10_000.0) {
                     self.record_drop();
                     return self.poll_deadline(now_ms);
                 }
+                self.explicit_blank = false;
                 self.healthy_presents = self.healthy_presents.saturating_add(1);
                 self.consecutive_recreate_events = 0;
                 self.consecutive_timeouts = 0;
@@ -416,6 +434,7 @@ impl ScanoutWatchdog {
                 }
             }
             PresentOutcome::BlankFrameDetected => {
+                self.explicit_blank = true;
                 self.record_drop();
                 let kind = self.active_transition_kind().unwrap_or(TransitionKind::DisplayModeChange);
                 if self.repaint_attempts == 0 {
@@ -842,6 +861,25 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_foreground_quiets_only_compositor_transitions() {
+        let mut wd = ScanoutWatchdog::default();
+        wd.begin_game_launch(0);
+        wd.record_present(PresentOutcome::OkForeground, 240);
+        assert_eq!(wd.repaint_wait_ms(2000), None);
+        assert_eq!(wd.health_summary().total_presents, 0);
+        wd.begin_game_exit(3000);
+        wd.record_present(PresentOutcome::OkForeground, 2990);
+        assert!(wd.repaint_wait_ms(3001).is_some());
+        wd.record_present(PresentOutcome::BlankFrameDetected, 3010);
+        wd.record_present(PresentOutcome::OkForeground, 3020);
+        assert!(wd.repaint_wait_ms(3020).is_some());
+        let mut wd = ScanoutWatchdog::default();
+        wd.begin_overlay_drawer_close(0);
+        wd.record_present(PresentOutcome::OkForeground, 1);
+        assert!(wd.repaint_wait_ms(2).is_some());
+    }
 
     #[test]
     fn swapchain_storm_backoff_schedule_and_healthy_reset() {

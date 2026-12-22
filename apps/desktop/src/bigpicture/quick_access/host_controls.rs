@@ -479,9 +479,10 @@ impl Panel {
         let same_output = !lost && self.last_output == controls.current;
         let same_mute = same_output && self.last_mute == Some(current_mute);
         let same_light = self.last_light == controls.light;
-        self.last_output = controls.current.clone();
+        // Avoid cloning host strings/device descriptors every settled frame.
+        if self.last_output != controls.current { self.last_output.clone_from(&controls.current); }
         self.last_mute = Some(current_mute);
-        self.last_light = controls.light.clone();
+        if !same_light { self.last_light.clone_from(&controls.light); }
         (same_output, same_mute, same_light)
     }
 

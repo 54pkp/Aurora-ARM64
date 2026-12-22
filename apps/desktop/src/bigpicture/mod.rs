@@ -331,6 +331,16 @@ struct DeckyPending {
     game: bool,
 }
 
+// Aborting the async supervisor also drops its sleep. At most the one already-running
+// blocking kernel probe can finish; it never owns the UI wake callback.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct DockWatch(tokio::task::JoinHandle<()>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for DockWatch {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     surface: PictureSurface,
@@ -384,9 +394,7 @@ pub struct BigPicture {
     clock_anchor_started: bool,
     clock_anchor_refresh: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    dock_worker: Option<mpsc::Receiver<()>>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    dock_last_probe: Option<std::time::Instant>,
+    dock_worker: Option<DockWatch>,
     /// Current cold-boot / TLS clock skew recovery state for the top banner.
     clock_recovery_status: system::clock_recovery::ClockRecoveryStatus,
     clock_sync_rx: Option<mpsc::Receiver<Result<i64, String>>>,
@@ -2084,35 +2092,36 @@ impl BigPicture {
         });
     }
 
-    // Background polling is independent of the render pass, so it also runs with the game in
-    // front. Use one worker at a time and reread user preferences, rather than caching a
-    // competing persistent copy of the display page's machine. Nothing changes on a stable probe.
+    // Keep hotplug detection alive even with a game in front or an entirely idle UI.
+    // A stable probe schedules no UI frame. The Display settings rail has its own visible clock.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn poll_dock_background(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
-        use system::dock_profile::refresh_dock_linux;
-        use std::time::{Duration, Instant};
-        const INTERVAL: Duration = Duration::from_secs(5);
-        if let Some(rx) = &self.dock_worker {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                _ => self.dock_worker = None,
-            }
-        }
-        let now = Instant::now();
-        if let Some(left) = self.dock_last_probe.and_then(|t| INTERVAL.checked_sub(now.saturating_duration_since(t)))
-            && !left.is_zero() {
-            ctx.request_repaint_after_for(left, egui::ViewportId::ROOT);
-            return;
-        }
-        self.dock_last_probe = Some(now);
-        let (tx, rx) = mpsc::channel();
-        self.dock_worker = Some(rx);
+        use system::dock_profile::{dock_receipt, refresh_dock_linux};
+        if self.dock_worker.as_ref().is_some_and(|watch| !watch.0.is_finished()) { return; }
         let wake = ctx.clone();
-        rt.spawn_blocking(move || {
-            let _ = refresh_dock_linux();
-            let _ = tx.send(());
-            wake.request_repaint_of(egui::ViewportId::ROOT);
-        });
+        self.dock_worker = Some(DockWatch(rt.spawn(async move {
+            loop {
+                let changed = tokio::task::spawn_blocking(|| {
+                    let before = dock_receipt();
+                    let _ = refresh_dock_linux();
+                    let after = dock_receipt();
+                    before.requested != after.requested || before.modes != after.modes || before.detail != after.detail
+                }).await;
+                match changed {
+                    Ok(true) => wake.request_repaint_of(egui::ViewportId::ROOT),
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        })));
+    }
+
+    /// Settings publishes its selected rail as its preferred focus target after layout, for both skins.
+    /// Use that stable destination rather than keyboard focus, which may be in the settings body.
+    fn settings_rail_visible(&self, sections: &[usize]) -> bool {
+        self.page() == Page::Settings && sections.iter().any(|&section|
+            self.preferred == Some(Id::unique(("bp-set-nav", section))))
     }
 
     /// Lightweight periodic wall-clock vs monotonic jump check (at most once
@@ -2233,6 +2242,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if signed_in && !app.demo && !app.exiting && (bp.active || playing) {
         bp.poll_dock_background(&app._rt, ctx);
+    } else {
+        bp.dock_worker = None;
     }
     if !app.demo && (!focused || playing || !signed_in) {
         bp.settings.stop_input_test();
@@ -2972,8 +2983,6 @@ impl BigPicture {
         let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
-        // Poll only at the worker's bounded read cadence when an external key is not ours.
-        if !self.in_game() { ctx.request_repaint_after(std::time::Duration::from_secs(4)); }
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
             self.leave(&ctx);
             return;
@@ -3927,6 +3936,18 @@ impl BigPicture {
         if !self.in_game() {
             self.level_hud.paint(&ctx, &t, self.level_hud.presentation_time(now), paint::is_reduced_motion_ctx(&ctx),
                 self.quick_access.is_some(), self.is_steam_skin());
+        }
+
+        // Idle Home must not wake ROOT to poll audio/hardware telemetry. Observe real worker
+        // results and user input normally; request the bounded telemetry clock only for a live consumer.
+        if self.quick_access.is_some() || (!self.in_game() && self.level_hud.alive(now))
+            || self.settings_rail_visible(&[settings::AUDIO, settings::SYSTEM, settings::CONTROLLER,
+                settings::BLUETOOTH, settings::POWER]) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(4));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.settings_rail_visible(&[settings::DISPLAY]) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
 
         // Event-driven repaint scheduling via `FramePacerState` (zero unconditional 33ms idle loop):

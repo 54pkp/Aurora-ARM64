@@ -409,7 +409,7 @@ fn draw_shadow(p: &Painter, rect: Rect, r: f32, s: f32, strength: f32, color: Co
 
 /// A light sheen that sweeps across `rect` once, `e` going 0→1.
 pub fn sheen(p: &Painter, rect: Rect, e: f32) {
-    if is_reduced_motion_ctx(p.ctx()) || !(0.0..1.0).contains(&e) || !rect.is_positive() {
+    if is_reduced_motion_ctx(p.ctx()) || !(0.0..1.0).contains(&e) || !rect.intersect(p.clip_rect()).is_positive() {
         return;
     }
     let alpha = ((std::f32::consts::PI * e).sin() * 0.16 * 255.0) as u8;
@@ -611,8 +611,8 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
         let prog_fill = if steam { SpPalette::BLUE_8 } else { w::mix(t.accent, Color32::WHITE, 0.1) };
         p.with_clip_rect(done).rect_filled(shown, r_corner, prog_fill);
     }
-    // A sheen on the main buttons now and then, so they read as "press me".
-    if !steam && !reduced && matches!(kind, Kind::Play | Kind::Primary) {
+    // Only the active, visible primary action gets the decorative sheen.
+    if !steam && !reduced && hit.focused && ui.is_rect_visible(shown) && matches!(kind, Kind::Play | Kind::Primary) {
         let time = ui.input(|i| i.time) as f32;
         sheen(p, shown, (time * 0.25).fract() * 2.5);
     }
@@ -668,6 +668,7 @@ pub fn pill_width(ui: &Ui, icon: bool, label: &str, s: f32) -> f32 {
 
 /// Thin progress bar with a subtle moving shine when `animate` is true.
 pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
+    if !ui.is_rect_visible(rect) { return; }
     let p = ui.painter();
     let steam = is_steam_skin_ctx(ui.ctx());
     let reduced = is_reduced_motion_ctx(ui.ctx());
@@ -683,7 +684,7 @@ pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
         } else {
             w::gradient(&c, rect, t.accent, t.accent_2, true);
         }
-        if animate && !reduced {
+        if animate && safe_value < 1.0 && !reduced && ui.is_rect_visible(done) {
             let time = ui.input(|i| i.time) as f32;
             sheen(&c, Rect::from_min_size(done.min, vec2(done.width().max(rect.height() * 4.0), rect.height())), (time * 0.6).fract());
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));

@@ -686,20 +686,6 @@ fn paint_capsule_card(
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let p = ui.painter();
 
-    // 1. Ambient `.CarouselCapsuleBackgroundGlow` bloom strictly behind card.
-    if style.glow_alpha.is_finite() && style.glow_alpha > 0.01 {
-        let glow_a = style.glow_alpha.clamp(0.0, 1.0);
-        let bloom_alpha = (glow_a * 160.0).round().clamp(1.0, 255.0) as u8;
-        let bloom = Shadow {
-            offset: [0, (4.0 * s).clamp(0.0, 127.0) as i8],
-            blur: (44.0 * s).clamp(1.0, 255.0) as u8,
-            spread: (6.0 * s).clamp(0.0, 255.0) as u8,
-            color: Color32::from_rgba_unmultiplied(180, 210, 240, bloom_alpha),
-        };
-        p.add(bloom.as_shape(shown, cr));
-    }
-
-    // 2. Elevation drop shadow (`rgba(0, 0, 0, 0.60)` focused, subtle idle).
     let elev_t = if reduced_motion {
         if hit.focused { 1.0 } else { 0.0 }
     } else if hit.glow.is_finite() {
@@ -707,14 +693,33 @@ fn paint_capsule_card(
     } else {
         0.0
     };
-    let shadow_alpha = (72.0 + 81.0 * elev_t).round().clamp(0.0, 255.0) as u8;
-    let drop = Shadow {
-        offset: [0, ((4.0 + 6.0 * elev_t) * s).clamp(0.0, 127.0) as i8],
-        blur: ((14.0 + 18.0 * elev_t) * s).clamp(1.0, 255.0) as u8,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
-    };
-    p.add(drop.as_shape(shown, cr));
+    if hit.focused || elev_t > 0.01 {
+        // 1. Ambient `.CarouselCapsuleBackgroundGlow` bloom strictly behind card.
+        if style.glow_alpha.is_finite() && style.glow_alpha > 0.01 {
+            let glow_a = style.glow_alpha.clamp(0.0, 1.0);
+            let bloom_alpha = (glow_a * 160.0).round().clamp(1.0, 255.0) as u8;
+            let bloom = Shadow {
+                offset: [0, (4.0 * s).clamp(0.0, 127.0) as i8],
+                blur: (44.0 * s).clamp(1.0, 255.0) as u8,
+                spread: (6.0 * s).clamp(0.0, 255.0) as u8,
+                color: Color32::from_rgba_unmultiplied(180, 210, 240, bloom_alpha),
+            };
+            p.add(bloom.as_shape(shown, cr));
+        }
+
+        let shadow_alpha = (72.0 + 81.0 * elev_t).round().clamp(0.0, 255.0) as u8;
+        let drop = Shadow {
+            offset: [0, ((4.0 + 6.0 * elev_t) * s).clamp(0.0, 127.0) as i8],
+            blur: ((14.0 + 18.0 * elev_t) * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
+        };
+        p.add(drop.as_shape(shown, cr));
+    } else {
+        // Settled neighbours need a soft silhouette, not a tessellated blur perimeter.
+        p.rect_filled(shown.translate(vec2(0.0, 5.0 * s)).expand(3.0 * s), cr, Color32::from_black_alpha(26));
+        p.rect_filled(shown.translate(vec2(0.0, 3.0 * s)).expand(s), cr, Color32::from_black_alpha(52));
+    }
 
     // 3. Capsule artwork or its gradient placeholder, never both.
     let loaded = !urls.is_empty() && match treatment {
@@ -2834,6 +2839,26 @@ mod tests {
         });
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty(), "non-finite inputs must emit zero shapes");
+    }
+
+    #[test]
+    fn settled_capsule_has_fewer_tessellated_vertices_than_focused() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let card = Rect::from_min_size(pos2(100.0, 80.0), vec2(172.0, 258.0));
+        let vertices = |focused| {
+            let hit = Hit { focused, activated: false, glow: if focused { 1.0 } else { 0.0 }, response: None };
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                sp_capsule_card(ui, card, &[], &hit, SpCapsuleStyle { glow_alpha: 0.5, ..Default::default() }, 1.0);
+            });
+            ctx.tessellate(out.shapes, out.pixels_per_point).iter().map(|prim| match &prim.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                _ => 0,
+            }).sum::<usize>()
+        };
+        let idle = vertices(false);
+        let raised = vertices(true);
+        assert!(idle > 0 && idle < raised, "vertices: idle={idle}, raised={raised}");
     }
 
     #[test]

@@ -36,6 +36,67 @@ def require(value):
         raise RuntimeError("Invalid renderer context")
 
 
+def _raw_frame(texture, gdk, width, height):
+    # GTK 4.10+: request straight RGBA explicitly; stride may exceed width*4.
+    try:
+        downloader = gdk.TextureDownloader.new(texture)
+        downloader.set_format(gdk.MemoryFormat.R8G8B8A8)
+        block, stride = downloader.download_bytes()
+        data = bytes(block.get_data())
+        if stride >= width * 4 and len(data) == stride * height:
+            return "rgba", stride, data
+    except (AttributeError, TypeError, ValueError, NotImplementedError):
+        pass
+    # Older GTK: gdk_texture_download uses native-endian premultiplied ARGB32.
+    # Some introspection bindings marshal the output buffer by value; do not
+    # transmit the sentinel in that case. Use GTK's validated PNG path instead.
+    stride = width * 4
+    sentinel = b"\x97" * (stride * height)
+    buf = bytearray(sentinel)
+    try:
+        result = texture.download(buf, stride)
+        if isinstance(result, (bytes, bytearray)) and len(result) == len(buf):
+            buf = result
+        elif buf == sentinel:
+            return None
+        return "argb-native", stride, bytes(buf)
+    except (AttributeError, TypeError, ValueError, NotImplementedError):
+        return None
+
+
+def _png_rgba(frame, width, height):
+    import struct
+    import zlib
+
+    fmt, stride, data = frame
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xffffffff))
+
+    size = width * 4
+    stream = bytearray((size + 1) * height)
+    for y in range(height):
+        row = data[y * stride:y * stride + size]
+        if fmt != "rgba":
+            if sys.byteorder == "little":
+                b, g, r, a = row[0::4], row[1::4], row[2::4], row[3::4]
+            else:
+                a, r, g, b = row[0::4], row[1::4], row[2::4], row[3::4]
+            rgba = bytearray(size)
+            if a.count(255) == width:
+                rgba[0::4], rgba[1::4], rgba[2::4] = r, g, b
+            else:
+                for c, plane in enumerate((r, g, b)):
+                    rgba[c::4] = bytes(min(255, (v * 255 + alpha // 2) // alpha)
+                                       if alpha else 0 for v, alpha in zip(plane, a))
+            rgba[3::4] = a
+            row = rgba
+        offset = y * (size + 1) + 1  # PNG row filter 0.
+        stream[offset:offset + size] = row
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(stream, 1)) + chunk(b"IEND", b""))
+
+
 def main():
     require(os.environ.get("AURORA_DECKY_PRIVATE") == "1")
     require(
@@ -53,7 +114,7 @@ def main():
 
     gi.require_version("WebKit", "6.0")
     gi.require_version("Gtk", "4.0")
-    from gi.repository import GLib, Gtk, WebKit
+    from gi.repository import Gdk, GLib, Gtk, WebKit
 
     loop = GLib.MainLoop()
     buf = bytearray()
@@ -110,10 +171,12 @@ def main():
     changed = False
     drawing = False
     scheduled = False
-    last = 0.0
+    prev_frame = None
+    draw_start = 0.0
+    interval_ms = 33
 
     def snapshot_done(view, result):
-        nonlocal changed, drawing, last
+        nonlocal changed, drawing, prev_frame, interval_ms
         try:
             # Finish the async operation, even when the WebView terminated
             # earlier in the same GLib dispatch. No new frame after settlement.
@@ -127,10 +190,20 @@ def main():
                 send({"type": "error", "message": "Invalid frame size"})
                 settle(75)
                 return
-            png = texture.save_to_png_bytes().get_data()
-            require(0 < len(png) <= MAX_PNG)
-            send({"type": "frame", "bytes": len(png)}, png)
-            last = time.monotonic()
+            try:
+                frame = _raw_frame(texture, Gdk, width, height)
+            except GLib.Error:
+                frame = None
+            if frame is None:
+                png = bytes(texture.save_to_png_bytes().get_data())
+                require(0 < len(png) <= MAX_PNG)
+                frame = ("png", 0, png)
+            if frame != prev_frame:
+                if frame[0] != "png":
+                    png = _png_rgba(frame, width, height)
+                require(0 < len(png) <= MAX_PNG)
+                send({"type": "frame", "bytes": len(png)}, png)
+                prev_frame = frame
         except OSError:
             # quit() alone does not fence other already-dispatched callbacks.
             # A partial frame cannot be followed by another wire message.
@@ -146,16 +219,18 @@ def main():
             return
         finally:
             drawing = False
+            interval_ms = max(33, int((time.monotonic() - draw_start) * 1000))
         if changed and visible:
             schedule()
 
     def capture():
-        nonlocal changed, drawing, scheduled
+        nonlocal changed, drawing, scheduled, draw_start
         scheduled = False
         if drawing or stopping or terminal is not None or not changed or not visible:
             return False
         changed = False
         drawing = True
+        draw_start = time.monotonic()
         web.get_snapshot(
             WebKit.SnapshotRegion.VISIBLE,
             WebKit.SnapshotOptions.NONE,
@@ -170,8 +245,7 @@ def main():
         if visible and not scheduled and not drawing and not stopping and terminal is None:
             scheduled = True
             # Coalesce only dirty pages. No periodic screenshot or JS timer.
-            delay = max(12, round(33 - (time.monotonic() - last) * 1000))
-            GLib.timeout_add(delay, capture)
+            GLib.timeout_add(interval_ms, capture)
 
     allowed = {
         "reply",

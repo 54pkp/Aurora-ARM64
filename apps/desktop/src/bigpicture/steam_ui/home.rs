@@ -15,6 +15,8 @@
 //! - Centered lower 3-tab strip (`What's New` / `Friends` / `Recommended`) flanked by
 //!   vector `[LB]` / `[RB]` badges switching natively via `Frame::{lb, rb}` or activation.
 
+use std::collections::VecDeque;
+
 use egui::{
     Align2, Color32, CornerRadius, Id, Mesh, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -30,6 +32,56 @@ use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::primitives::{self, SpCapsuleStyle, SpTabItem};
 #[path = "gap16_home.rs"]
 pub(super) mod gap16;
+
+const MAX_BACKDROP_LRU: usize = 6;
+
+/// URI order only: the image loader still owns textures and can trim all of them on launch.
+#[derive(Clone, Default)]
+struct HomeBackdropLru(VecDeque<String>);
+
+impl HomeBackdropLru {
+    fn touch(&mut self, uri: &str) -> Option<String> {
+        if self.0.back().is_some_and(|last| last == uri) {
+            return None;
+        }
+        if let Some(index) = self.0.iter().position(|entry| entry == uri) {
+            let entry = self.0.remove(index)?;
+            self.0.push_back(entry);
+            return None;
+        }
+        let evicted = if self.0.len() == MAX_BACKDROP_LRU { self.0.pop_front() } else { None };
+        self.0.push_back(uri.to_owned());
+        evicted
+    }
+}
+
+fn sync_home_backdrop(ctx: &egui::Context, active: &mut Option<String>, next: Option<String>) {
+    let id = Id::unique("steam-home-backdrop-lru");
+    if next.is_some() && active.as_deref() == next.as_deref() {
+        return;
+    }
+    if active.is_none() || next.is_none() {
+        // Leaving Home can clear the active URI outside this module. Drop that session's
+        // bookkeeping on return; never forget a URI which was just drawn in this frame.
+        let old = ctx.data_mut(|d| d.remove_temp::<HomeBackdropLru>(id));
+        if let Some(old) = old {
+            for uri in old.0 {
+                if Some(uri.as_str()) != next.as_deref() {
+                    ctx.forget_image(&uri);
+                }
+            }
+        } else if let Some(old) = active.as_deref() {
+            ctx.forget_image(old);
+        }
+    }
+    if let Some(uri) = next.as_deref() {
+        let evicted = ctx.data_mut(|d| d.get_temp_mut_or_default::<HomeBackdropLru>(id).touch(uri));
+        if let Some(uri) = evicted {
+            ctx.forget_image(&uri);
+        }
+    }
+    *active = next;
+}
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // Home shows ambient color, not a second legible copy of the hero art.
@@ -619,9 +671,7 @@ fn draw_inner_with_art(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
-        if let Some(old) = bp.home_backdrop.take() {
-            ui.ctx().forget_image(&old);
-        }
+        sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, None);
         if let Some(empty_action) = paint_empty_state(bp, ui, view, top, s, model.installed_ready)
             && action.is_none()
         {
@@ -663,12 +713,7 @@ fn draw_inner_with_art(
         && let Some(unit) = super::gap5_picker::unit(bp,ui,view,s) {
         paint_gap5_featured_hero(ui,hero_rect,&hero_url,unit);
     }
-    if bp.home_backdrop != backdrop_uri {
-        if let Some(old) = bp.home_backdrop.take() {
-            ui.ctx().forget_image(&old);
-        }
-        bp.home_backdrop = backdrop_uri;
-    }
+    sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, backdrop_uri);
     // 4. Recent Games Carousel: wide first, portraits, then GoToLibrary.
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
@@ -2977,6 +3022,33 @@ fn advance_horizontal_scroller(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn home_backdrop_lru_hits_promote_and_seventh_evicts_only_lru() {
+        let mut lru = HomeBackdropLru::default();
+        for uri in ["a", "b", "c", "d", "e", "f"] {
+            assert_eq!(lru.touch(uri), None);
+        }
+        assert_eq!(lru.touch("a"), None);
+        assert_eq!(lru.touch("a"), None);
+        assert_eq!(lru.touch("g").as_deref(), Some("b"));
+        assert_eq!(lru.0.iter().map(String::as_str).collect::<Vec<_>>(), ["c", "d", "e", "f", "a", "g"]);
+    }
+
+    #[test]
+    fn home_backdrop_none_clears_current_and_ctx_lru() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("steam-home-backdrop-lru");
+        let mut current = None;
+        for uri in ["a", "b", "a"] {
+            sync_home_backdrop(&ctx, &mut current, Some(uri.to_owned()));
+        }
+        assert_eq!(current.as_deref(), Some("a"));
+        assert_eq!(ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).unwrap().0.len(), 2);
+        sync_home_backdrop(&ctx, &mut current, None);
+        assert!(current.is_none());
+        assert!(ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).is_none());
+    }
 
     #[test]
     fn w32_news_focus_fits_first_and_last_visible_card_without_faking_a_scrolled_edge() {

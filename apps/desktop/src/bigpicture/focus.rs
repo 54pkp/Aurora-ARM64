@@ -523,14 +523,20 @@ impl Focus {
             if reduced_motion {
                 self.bump = None;
             }
-            if self.steam_ring_id != self.current {
+            let dt = if self.steam_ring_id != self.current {
                 self.steam_ring_id = self.current;
                 self.steam_ring_anim.trigger(reduced_motion);
-            }
-            let dt = ui.input(|i| i.stable_dt);
+                0.0 // The interval before this focus change belongs to the previous target.
+            } else {
+                // egui substitutes predicted_dt after delayed (non-immediate) redraws.
+                // Count the actual pulse interval; advance() still bounds sleep/wake gaps at 50 ms.
+                ui.input(|i| i.unstable_dt)
+            };
             let sample = self.steam_ring_anim.advance(dt, reduced_motion);
-            if !reduced_motion && sample.animating && self.steam_ring_anim.is_animating() {
-                ui.ctx().request_repaint();
+            match self.steam_ring_anim.next_repaint_delay() {
+                Some(delay) if delay.is_zero() => ui.ctx().request_repaint(),
+                Some(delay) => ui.ctx().request_repaint_after(delay),
+                None => {}
             }
             super::paint::steam_focus_ring_animated(&p, rect, radius, s, sample);
             return;

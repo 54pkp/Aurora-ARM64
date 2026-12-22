@@ -4675,6 +4675,10 @@ impl eframe::App for SteamApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // The guard ends timing on normal exit and on early returns.
+        let _perf_frame = crate::perf_trace::begin_frame(ui.ctx(), || {
+            if self.bigpicture.active { "bigpicture" } else if self.hidden { "hidden" } else { "desktop" }
+        });
         if self.exiting && self.hidden {
             return;
         }

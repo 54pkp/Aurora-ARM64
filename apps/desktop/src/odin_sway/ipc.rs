@@ -7,7 +7,7 @@ use super::{
         Process, Reason, View, Watch,
         split::{Lease, Plan, RESTORE_WAIT},
     },
-    scanout_guard::{PresentationHealth, ScanoutWatchdog, SwapchainRecoveryAction},
+    scanout_guard::{PresentOutcome, PresentationHealth, ScanoutWatchdog, SwapchainRecoveryAction},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -109,7 +109,7 @@ enum Outcome {
 enum RestoreFlow {
     /// The leased launcher is back on its workspace or no longer ours to
     /// manage. Stop holding the lease.
-    Release,
+    Release { foreground: bool },
     /// The user is using the home workspace, another window is in the way, the
     /// output is not ready, or the tree changed while we looked. Keep the
     /// lease and retry from the next relevant event.
@@ -609,6 +609,16 @@ impl<S: CommandSocket> Events<S> {
         let started = Instant::now();
         let mut watchdog = ScanoutWatchdog::default();
         watchdog.begin_workspace_return(0);
+        #[cfg(target_os = "linux")]
+        if self.reconnect.is_some() {
+            // One bounded GET_TREE on a real, credential-checked IPC pair; never
+            // reuse a partially read reply after a timeout.
+            let tree = tokio::time::timeout(ACTION_TIMEOUT, window_tree(&mut self.commands)).await
+                .map_err(|_| "startup GET_TREE timed out")??;
+            if tree_launcher_foreground(&tree, pid, watch.launcher_app_id(), None) {
+                watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64);
+            }
+        }
         loop {
             // recv_event() uses read_exact. Keep the partially read frame across
             // timer firings instead of losing bytes to select cancellation.
@@ -694,7 +704,7 @@ impl<S: CommandSocket> Events<S> {
                                             && restore.as_ref().is_some_and(|r| r.since.elapsed() < RESTORE_WINDOW)
                                             => RestoreFlow::Wait,
                                         Some(lease) => restore_now(&mut self.commands, watch, lease).await?,
-                                        None => RestoreFlow::Release,
+                                        None => RestoreFlow::Release { foreground: false },
                                     };
                                     Ok(Some(Outcome::Restore(flow)))
                                 }
@@ -717,7 +727,8 @@ impl<S: CommandSocket> Events<S> {
                                 restore_wait_retries = 0;
                                 watchdog.begin_game_launch(started.elapsed().as_millis() as u64);
                             }
-                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release))) => {
+                            BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release { foreground }))) => {
+                                if foreground { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
                                 parked = None;
                                 parked_home_focused = false;
                                 restore = None;
@@ -805,24 +816,31 @@ impl<S: CommandSocket> Events<S> {
                 }
                 if kind == OUTPUT && pending.is_none() {
                     match run_bounded_action(
-                        restore_launcher_if_needed(
-                            &mut self.commands,
-                            pid,
-                            watch.launcher_app_id(),
-                            |node| watch.ignorable_companion(node),
-                            &mut launcher_dedupe,
-                            Instant::now(),
-                            "aurora-sway: launcher no longer eligible after output wake",
-                        ),
+                        async {
+                            let launcher = watch.launcher_app_id();
+                            let tree = window_tree(&mut self.commands).await?;
+                            let shown = tree_launcher_foreground(&tree, pid, launcher, None);
+                            let restored = restore_launcher_from_tree(
+                                &mut self.commands, &tree, pid, launcher,
+                                |node| watch.ignorable_companion(node), &mut launcher_dedupe,
+                                Instant::now(), "aurora-sway: launcher no longer eligible after output wake",
+                            ).await?;
+                            // The ACK (or a dedupe hit) by itself is not a frame.
+                            // A real window focus/fullscreen event can also settle this later.
+                            let verified = if !shown && restored {
+                                tree_launcher_foreground(&window_tree(&mut self.commands).await?, pid, launcher, None)
+                            } else { shown };
+                            Ok((restored, verified))
+                        },
                         "output-wake-restore",
                         &mut consecutive_timeouts,
                     )
                     .await?
                     {
-                        BoundedAction::Ok(true) => {
-                            launcher_restore_pending = false;
+                        BoundedAction::Ok((restored, foreground)) => {
+                            if restored { launcher_restore_pending = false; }
+                            if foreground { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
                         }
-                        BoundedAction::Ok(false) => {}
                         BoundedAction::TransientTimeout => {
                             reconnect_commands_after_timeout(
                                 &mut self.commands,
@@ -840,6 +858,20 @@ impl<S: CommandSocket> Events<S> {
             let now = Instant::now();
             let close = event["change"] == "close";
             let view = View::from(&event["container"]);
+            let node = &event["container"];
+            let foreground_event = match event["change"].as_str() {
+                Some("focus") => true,
+                Some("fullscreen_mode") => matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2)),
+                _ => false,
+            };
+            if restore.is_none() && foreground_event && foreground_node(node) {
+                let home = launcher_foreground(node, pid, watch.launcher_app_id())
+                    && parked.as_ref().is_none_or(|l| Some(l.pair.launcher()) == view);
+                let game = parked.as_ref().is_some_and(|l| Some(l.pair.game()) == view
+                    && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+                    && watch.parked_game_is_live(l));
+                if home || game { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
+            }
             if let Some(lease) = parked.as_ref() {
                 let pair = lease.pair.clone();
                 let reason = watch.event(&event, now);
@@ -1045,6 +1077,27 @@ impl<S: CommandSocket> Events<S> {
     }
 }
 
+// Sway can prove ownership/foreground, but cannot supply GPU frame timing.
+fn foreground_node(node: &Value) -> bool {
+    node["type"] == "con" && node["visible"] == true && node["focused"] == true
+        && View::from(node).is_some()
+}
+
+fn launcher_foreground(node: &Value, pid: u32, launcher: &str) -> bool {
+    foreground_node(node) && node["pid"] == pid && node["shell"] == "xdg_shell"
+        && node["app_id"] == launcher
+}
+
+fn tree_launcher_foreground(tree: &Value, pid: u32, launcher: &str, exact: Option<View>) -> bool {
+    if launcher_foreground(tree, pid, launcher)
+        && exact.is_none_or(|v| View::from(tree) == Some(v)) {
+        return true;
+    }
+    ["nodes", "floating_nodes"].into_iter().any(|key|
+        tree[key].as_array().into_iter().flatten()
+            .any(|n| tree_launcher_foreground(n, pid, launcher, exact)))
+}
+
 // An urgency hint only wakes a pending post-close review. It never authorizes
 // a focus change by itself: restore_launcher_if_needed re-reads the live tree.
 fn urgent_native_home(event: &Value, launcher_pid: u32, launcher: &str) -> bool {
@@ -1131,9 +1184,12 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
         return Ok(RestoreFlow::Wait);
     }
     for _ in 0..3 {
-        let plan = pair.plan(&window_tree(s).await?);
+        let tree = window_tree(s).await?;
+        let plan = pair.plan(&tree);
         match &plan {
-            Plan::Done => return Ok(RestoreFlow::Release),
+            Plan::Done => return Ok(RestoreFlow::Release {
+                foreground: tree_launcher_foreground(&tree, pair.launcher().pid, watch.launcher_app_id(), Some(pair.launcher())),
+            }),
             Plan::Wait => return Ok(RestoreFlow::Wait),
             Plan::Move { from, to } => {
                 if pair.plan(&window_tree(s).await?) != plan {
@@ -1273,7 +1329,14 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
     ineligible_msg: &str,
 ) -> Result<bool> {
     let tree = window_tree(commands).await?;
-    let Some(found) = restore_target_ignoring(&tree, pid, launcher, &ignore) else {
+    restore_launcher_from_tree(commands, &tree, pid, launcher, ignore, dedupe, now, ineligible_msg).await
+}
+
+async fn restore_launcher_from_tree<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, tree: &Value, pid: u32, launcher: &str, ignore: impl Fn(&Value) -> bool,
+    dedupe: &mut RefocusDedupe, now: Instant, ineligible_msg: &str,
+) -> Result<bool> {
+    let Some(found) = restore_target_ignoring(tree, pid, launcher, &ignore) else {
         return Ok(false);
     };
     let target = View { id: found.id, pid };
@@ -1486,6 +1549,20 @@ fn restore_target_ignoring(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn w34_tree_requires_owned_visible_focused_launcher() {
+        let v = json!({"id":7,"pid":57,"type":"con","shell":"xdg_shell","app_id":"Home",
+            "urgent":true,"visible":true,"focused":true,"fullscreen_mode":1});
+        let tree = |v: Value| json!({"nodes":[],"floating_nodes":[v]});
+        assert!(tree_launcher_foreground(&tree(v.clone()), 57, "Home", Some(View{id:7,pid:57})));
+        assert!(!tree_launcher_foreground(&tree(v.clone()), 57, "Home", Some(View{id:8,pid:57})));
+        for (key, val) in [("visible", json!(false)), ("focused", json!(false)),
+                            ("pid", json!(58)), ("shell", json!("xwayland")), ("app_id", json!("Other"))] {
+            let mut other = v.clone(); other[key] = val;
+            assert!(!tree_launcher_foreground(&tree(other), 57, "Home", None));
+        }
+    }
+
     #[test]
     fn w20_urgent_post_exit_only_rechecks_our_native_launcher_on_the_visible_workspace() {
         let mut home = json!({"id":7,"pid":57,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",

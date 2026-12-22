@@ -837,6 +837,8 @@ fn recent_games_fingerprint(app: &SteamApp, hidden: &std::collections::BTreeSet<
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.state.steam_id.hash(&mut h);
+    // Replacements of an equally long catalog/history can change displayed names.
+    (app.local_rev, app.apps_rev, app.player_games_rev).hash(&mut h);
     crate::offline_ui::owns_local_history(&app.state, &app.local.accounts).hash(&mut h);
     for row in &app.state.offline_playtime {
         row.hash(&mut h);
@@ -1021,10 +1023,133 @@ fn home_row(
         .map(|(id, row)| (*id, *row))
 }
 
+// Store one immutable projection per screen and context. Cloning the cache handle
+// retains the allocation; unlike get_temp::<Model> it never clones a model.
+struct SteamModelCache<M> {
+    fingerprint: u64,
+    model: std::sync::Arc<M>,
+}
+
+impl<M> Clone for SteamModelCache<M> {
+    fn clone(&self) -> Self {
+        Self { fingerprint: self.fingerprint, model: std::sync::Arc::clone(&self.model) }
+    }
+}
+
+impl<M> SteamModelCache<M> {
+    fn matching(self, fingerprint: u64) -> Option<std::sync::Arc<M>> {
+        (self.fingerprint == fingerprint).then_some(self.model)
+    }
+}
+
+type HomeModelCache = SteamModelCache<super::steam_ui::home::HomeModel>;
+type LibraryModelCache = SteamModelCache<super::steam_ui::library::LibraryModel>;
+
+#[cfg(test)]
+#[test]
+fn steam_model_cache_reuses_only_a_matching_snapshot() {
+    use std::sync::Arc;
+    // The model does not implement Clone, so a hit cannot deep-copy it.
+    struct Probe;
+    let model = Arc::new(Probe);
+    let cache = SteamModelCache { fingerprint: 7, model: Arc::clone(&model) };
+    assert!(Arc::ptr_eq(&model, &cache.clone().matching(7).unwrap()));
+    assert!(cache.matching(8).is_none());
+}
+
+// News has an asynchronous loading-to-ready transition and no public revision.
+// Observe exactly the source that the model will consume, including equal-length
+// replacement posts. Never freeze an empty loading frame behind the model cache.
+struct HomeNewsInputs {
+    enabled: bool,
+    loading: bool,
+    posts: Vec<(AppId, usize, store::events::GameEvent)>,
+}
+
+fn home_news_inputs(
+    f: &mut Frame, installed: Option<&InstalledRows>, recent: &[(AppId, String, u64)],
+    hidden: &std::collections::BTreeSet<AppId>,
+) -> HomeNewsInputs {
+    let enabled = f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new;
+    if !enabled { return HomeNewsInputs { enabled, loading: false, posts: Vec::new() }; }
+    let first = f.app.state.playing
+        .filter(|&id| !is_soundtrack_app(&f.app.state, &f.app.local, id))
+        .or_else(|| {
+            let (_, i) = home_row(installed?, recent, hidden, &f.app.state, &f.app.local)?;
+            Some(folder_rows(f.app).get(i)?.app_id)
+        });
+    let ids: Vec<_> = first.into_iter().chain(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first)).collect();
+    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
+    HomeNewsInputs { enabled, loading, posts }
+}
+
+// Catalog/local/player revisions are produced when snapshots are replaced. Mutable
+// unversioned inputs (presence, history and progress) must not be keyed by len alone.
+fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let state = &app.state;
+    (state.steam_id, state.account.as_str(), app.demo, std::mem::discriminant(&state.phase),
+        state.online(), state.playing, state.playing_revision, i18n::language().steam_name()).hash(&mut h);
+    (app.local_rev, app.apps_rev, app.player_games_rev, state.apps.as_ref().map(|r| r.len()),
+        app.local.games.len(), app.local.steam_root.as_path()).hash(&mut h);
+    folders.fingerprint.hash(&mut h);
+    folders.ready.get().hash(&mut h);
+    for g in folder_rows(app) {
+        (g.app_id, &g.name, g.last_updated, g.last_update_bytes, g.last_played, g.playtime_minutes,
+            g.size_on_disk, std::mem::discriminant(&g.state)).hash(&mut h);
+    }
+    crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
+    for row in &state.offline_playtime { row.hash(&mut h); }
+    let history = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok());
+    history.map(Vec::len).hash(&mut h);
+    if let Some(history) = history {
+        for g in history { (g.app_id, &g.name, g.playtime_minutes, g.last_played).hash(&mut h); }
+    }
+    for (id, rel) in &state.friends {
+        if *rel != model::Relationship::Friend { continue; }
+        id.hash(&mut h);
+        state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
+            p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
+    }
+    state.download_queue.hash(&mut h);
+    for (app, d) in &state.downloads {
+        let (done, total) = d.shown();
+        let percent = (u128::from(done) * 100).checked_div(u128::from(total));
+        (app, std::mem::discriminant(&d.phase), d.paused, &d.error, percent).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_home_news(news: &HomeNewsInputs, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    (news.enabled, news.loading, news.posts.len()).hash(h);
+    for (id, ix, e) in &news.posts {
+        (id, ix, &e.gid, e.time, std::mem::discriminant(&e.kind), &e.title,
+            &e.summary, &e.capsule, &e.header).hash(h);
+    }
+}
+
+fn home_model_fingerprint(
+    bp: &BigPicture, app: &SteamApp, folders: &FolderCheck, recent: &[(AppId, String, u64)],
+    hidden: &std::collections::BTreeSet<AppId>, news: &HomeNewsInputs, minute: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (steam_source_fingerprint(app, folders), bp.steam_home_tab, bp.in_game(),
+        app.prefs.bp_home_updates_only, app.prefs.bp_home_store_recommendations, minute).hash(&mut h);
+    recent.hash(&mut h);
+    hidden.hash(&mut h);
+    app.state.store_recs.as_ref().map(|r| (&r.queues, &r.friends)).hash(&mut h);
+    hash_home_news(news, &mut h);
+    h.finish()
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
     updates_only: bool,
+    news_inputs: HomeNewsInputs,
     installed: Option<&InstalledRows>,
     recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>,
@@ -1073,7 +1198,6 @@ fn build_home_model(
             Some((g.app_id, g.name.clone(), history.last.unwrap_or(0), false))
         });
 
-    let first = hero_first.as_ref().map(|h| h.0);
     if let Some(entry) = hero_first {
         raw_carousel.push(entry);
     }
@@ -1120,17 +1244,8 @@ fn build_home_model(
         .collect();
 
     // Tab 1: What's New posts via existing library aggregator.
-    let show_whats_new = f
-        .app
-        .shared_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .show_whats_new;
+    let HomeNewsInputs { enabled: show_whats_new, loading, posts } = news_inputs;
     let (news_loading, news) = if show_whats_new {
-        let mut ids: Vec<AppId> = first.into_iter().collect();
-        ids.extend(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first));
-        let (posts, loading) =
-            with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
         let now_ts = now_unix();
         let cards = super::settings::gap7::visible_news(posts, updates_only, |(_, _, e)| e.kind.is_update())
             .take(12)
@@ -1404,8 +1519,16 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
-        let model = build_home_model(bp, f, updates_only, installed, &recent, &hidden);
-        let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, &model);
+        let news = home_news_inputs(f, installed, &recent, &hidden);
+        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60);
+        let key = Id::unique(("steam-home-model", bp.in_game()));
+        let model = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key)).and_then(|c| c.matching(fp))
+            .unwrap_or_else(|| {
+                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed, &recent, &hidden));
+                ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
+                model
+            });
+        let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
             apply_home_action(bp, f, act);
         }
@@ -2342,15 +2465,169 @@ impl LibrarySortRow {
     }
 }
 
-pub(crate) fn build_library_model(
-    bp: &mut BigPicture,
-    ui: &Ui,
-    f: &mut Frame,
-) -> super::steam_ui::library::LibraryModel {
-    build_library_model_impl(bp, ui, f, false)
+// Keep mutable source probes outside the cached projection. In particular a
+// same-sized replacement shortcut or collection must not keep an old owner's
+// title, cover, provenance or membership visible.
+struct SteamLibrarySources {
+    favorites: std::collections::BTreeSet<AppId>,
+    hidden: std::collections::BTreeSet<AppId>,
+    collections: Vec<(String, String, std::collections::BTreeSet<AppId>, bool)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    dynamic: Vec<(bool, crate::builtin::library::archive::DynamicCollection)>,
+    collection_rev: u64,
+    imported: Option<usize>,
+    discovered: std::sync::Arc<Vec<(u32, String)>>,
+    shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
 }
 
+fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrarySources {
+    let owner = f.app.state.steam_id;
+    let visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
+    let (favorites, hidden, collections, collection_rev, imported) =
+        with_library(f.app, f.actions, |lib, ctx| (lib.favorites_set(), lib.hidden_set(),
+            lib.bp_account_collection_rows(ctx.state), lib.collections_rev(),
+            if visible { lib.bp_shortcut_count_for(owner) } else { None })).unwrap_or_default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let dynamic = if !f.app.demo && owner != 0 {
+        with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default()
+    } else { Vec::new() };
+
+    // Preserve the original ten-second discovery TTL. get_temp now clones only
+    // the Arc, never the nested shortcut names.
+    type Discovered = (model::SteamId, std::path::PathBuf, usize, std::time::Instant, std::sync::Arc<Vec<(u32,String)>>);
+    let cache_id = Id::unique("steam-library-discovered-shortcuts");
+    let discovered = if let Some(count) = imported {
+        let cached = ui.ctx().data(|d| d.get_temp::<Discovered>(cache_id))
+            .filter(|(who, path, n, when, _)| *who == owner && path == &f.app.local.steam_root
+                && *n == count && when.elapsed() < std::time::Duration::from_secs(10));
+        if let Some((_, _, _, _, rows)) = cached { rows } else {
+            let rows = std::sync::Arc::new(with_library(f.app, f.actions, |lib, ctx| {
+                crate::builtin::library::bp_discovered_shortcuts(lib.steam_shortcuts(ctx))
+            }).unwrap_or_default());
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (owner, f.app.local.steam_root.clone(),
+                count, std::time::Instant::now(), rows.clone())));
+            rows
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Discovered>(cache_id));
+        // No VDF probe for an unavailable account.
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<(u32,String)>>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(Default::default).clone()
+    };
+    let shortcut_rows = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
+        super::shortcuts::matching_rows(bp, f).0
+    } else { Vec::new() };
+    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic }
+}
+
+fn hash_steam_filter(filter: &library_search::LibraryFilterState, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    // Exhaustive destructuring makes new facets a compile error, not a stale hit.
+    let library_search::LibraryFilterState { extra, deck_verified_only, deck_playable_or_verified,
+        controller_full, install_scope, genre_tag, sort_mode } = filter;
+    let library_search::Gap16Facets { categories, language, played } = extra;
+    (categories, language, played, deck_verified_only, deck_playable_or_verified, controller_full,
+        std::mem::discriminant(install_scope), genre_tag, std::mem::discriminant(sort_mode)).hash(h);
+}
+
+#[cfg(test)]
+#[test]
+fn steam_projection_rejects_equal_size_news_and_filter_changes() {
+    use std::hash::Hasher;
+    fn news_key(inputs: &HomeNewsInputs) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_home_news(inputs, &mut h);
+        h.finish()
+    }
+    fn filter_key(filter: &library_search::LibraryFilterState) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_steam_filter(filter, &mut h);
+        h.finish()
+    }
+    let mut news = HomeNewsInputs { enabled: true, loading: true, posts: vec![] };
+    let pending = news_key(&news);
+    news.loading = false;
+    assert_ne!(pending, news_key(&news));
+    news.posts.push((1, 0, store::events::GameEvent {
+        gid: "1".into(), title: "A".into(), kind: store::events::EventKind::News, time: 1,
+        capsule: None, header: None, body: vec![], summary: String::new(), votes_up: 0, comments: 0,
+    }));
+    let before = news_key(&news);
+    news.posts[0].2.title = "B".into();
+    assert_ne!(before, news_key(&news));
+
+    let mut filter = library_search::LibraryFilterState::default();
+    let base = filter_key(&filter);
+    filter.extra.language = Some("en".into());
+    let english = filter_key(&filter);
+    assert_ne!(base, english);
+    filter.extra.language = Some("zh".into());
+    assert_ne!(english, filter_key(&filter));
+    let chinese = filter_key(&filter);
+    filter.sort_mode = library_search::LibrarySortMode::Playtime;
+    assert_ne!(chinese, filter_key(&filter));
+}
+
+struct SteamLibraryInputs {
+    folders: FolderCheck,
+    sources: SteamLibrarySources,
+    draw_deck_badges: bool,
+    steam_filter: library_search::LibraryFilterState,
+}
+
+fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibraryInputs {
+    let (view_key, view) = load_library_view(bp, ui, f.app.state.steam_id);
+    let steam_filter = view.steam_filter.clone();
+    ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
+    let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
+    SteamLibraryInputs { folders: check_folders(ui, f.app), sources: steam_library_sources(bp, ui, f),
+        draw_deck_badges, steam_filter }
+}
+
+fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (steam_source_fingerprint(f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
+        bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
+        inputs.draw_deck_badges, collect_languages).hash(&mut h);
+    hash_steam_filter(&inputs.steam_filter, &mut h);
+    let sources = &inputs.sources;
+    (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
+        sources.imported, sources.discovered.as_ref()).hash(&mut h);
+    for row in &sources.shortcut_rows { (row.key, &row.name, &row.custom_cover).hash(&mut h); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
+        (client::collections::local::revision(), bp.local_groups.revision(),
+            f.app.local.installations.len()).hash(&mut h);
+        for (account, dc) in &sources.dynamic { (account, &dc.id, &dc.name, &dc.games).hash(&mut h); }
+    }
+    for row in &f.app.state.achievements { row.hash(&mut h); }
+    client::family::state_fingerprint(&f.app.state).hash(&mut h);
+    h.finish()
+}
+
+fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+    -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
+    let inputs = steam_library_inputs(bp, ui, f);
+    let fp = steam_library_fingerprint(bp, f, &inputs, collect_languages);
+    let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
+    if let Some(model) = ui.ctx().data(|d| d.get_temp::<LibraryModelCache>(key)).and_then(|c| c.matching(fp)) {
+        return model;
+    }
+    let model = std::sync::Arc::new(build_steam_library_projection(bp, f, collect_languages, inputs));
+    ui.ctx().data_mut(|d| d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() }));
+    model
+}
+
+// The Filter/Sort overlay owns its return type; do not deep-clone a cached grid
+// to satisfy that API. The normal (per-frame) Steam draw uses the Arc above.
 pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+    -> super::steam_ui::library::LibraryModel {
+    let inputs = steam_library_inputs(bp, ui, f);
+    build_steam_library_projection(bp, f, collect_languages, inputs)
+}
+
+fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
@@ -2359,17 +2636,11 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
-    let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
-    let (view_key, view) = load_library_view(bp, ui, owner);
-    let steam_filter = view.steam_filter.clone();
-    ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
-
-    let folders = check_folders(ui, f.app);
+    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, sources } = inputs;
     let installed_map = folders.ready.get();
-    let (favorites, hidden, steam_collections) = with_library(f.app, f.actions, |lib, ctx| {
-        (lib.favorites_set(), lib.hidden_set(), lib.bp_account_collection_rows(ctx.state))
-    }).unwrap_or_default();
-
+    let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
+        discovered, shortcut_rows, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
+        collection_rev: _ } = sources;
     let mut collection_index = CollectionIndex::default();
     for (id, name, members, confirmed) in steam_collections {
         if members.is_empty() { continue; }
@@ -2393,8 +2664,7 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
             collection_index.insert(CollectionKey::LocalGroup { owner, id }, name, set, true);
         }
 
-        let dyn_cols = with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default();
-        for (account, dc) in dyn_cols {
+        for (account, dc) in dynamic {
             // ID-less legacy records still appear as inert gear memberships and in the archive;
             // never route two such records to a single detail by display name.
             if dc.id.trim().is_empty() { continue; }
@@ -2411,40 +2681,15 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
     // Shortcuts & non-Steam count (run before borrowing `f.app.state` for `entries`).
     let active_tab = bp.steam_library_tab;
     let mut shortcuts = Vec::new();
-    let imported = if !f.app.demo && super::identity::viewer(&f.app.state).is_some() {
-        with_library(f.app, f.actions, |lib, _| lib.bp_shortcut_count_for(owner)).flatten()
-    } else { None };
-    let owner_visible = imported.is_some();
-    let imported = imported.unwrap_or(0);
-    // Own-account, visible VDF entries, metadata only. Do not poll the filesystem
-    // every frame; invalidate on account, root, imported count or a short TTL.
-    type Discovered = (model::SteamId, std::path::PathBuf, usize, std::time::Instant, Vec<(u32,String)>);
-    let cache_id = Id::unique("steam-library-discovered-shortcuts");
-    let root = f.app.local.steam_root.clone();
-    let discovered = if owner_visible {
-        let cached = ui.ctx().data(|d| d.get_temp::<Discovered>(cache_id))
-            .filter(|(who,path,n,when,_)| *who == owner && path == &root && *n == imported
-                && when.elapsed() < std::time::Duration::from_secs(10));
-        if let Some((_,_,_,_,rows)) = cached { rows } else {
-            let rows: Vec<_> = with_library(f.app, f.actions, |lib, ctx| {
-                crate::builtin::library::bp_discovered_shortcuts(lib.steam_shortcuts(ctx))
-            }).unwrap_or_default();
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id,(owner,root,imported,std::time::Instant::now(),rows.clone())));
-            rows
-        }
-    } else {
-        ui.ctx().data_mut(|d| d.remove::<Discovered>(cache_id));
-        Vec::new()
-    };
-    let non_steam_count = imported + discovered.len();
-    if owner_visible && active_tab == LibraryTab::NonSteam {
-        let (rows, _) = super::shortcuts::matching_rows(bp, f);
+    let non_steam_count = imported.unwrap_or(0) + discovered.len();
+    if imported.is_some() && active_tab == LibraryTab::NonSteam {
+        let rows = shortcut_rows;
         shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
             index, needs_import: false, focus_id: row.key, name: row.name,
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover,
         }).collect();
         let query = library_search::Query::new(&bp.library_query);
-        shortcuts.extend(discovered.into_iter().enumerate()
+        shortcuts.extend(discovered.iter().cloned().enumerate()
             .filter(|(_,(_,name))| query.matches(name))
             .map(|(index,(id,name))| LibraryShortcutItem {
                 index, needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
@@ -2836,8 +3081,8 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         return super::shortcuts::picker(bp, ui, f, top);
     }
     if bp.is_steam_skin() {
-        let model = build_library_model(bp, ui, f);
-        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, &model);
+        let model = cached_library_model(bp, ui, f, false);
+        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
             apply_library_action(bp, ui, f, act);
         }

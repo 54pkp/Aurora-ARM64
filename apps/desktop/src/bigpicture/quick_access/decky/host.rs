@@ -130,6 +130,8 @@ pub(super) struct Host {
     last_telemetry: Value,
     last_telemetry_at: Instant,
     last_playback_appid: Option<u32>,
+    catalog_key: Option<(crate::bigpicture::Playback, u64, usize, usize)>,
+    last_catalog_at: Instant,
     probe_changed: Option<bool>,
     editor: WebInput,
     keys: Vec<Press>,
@@ -141,6 +143,22 @@ pub(super) struct Host {
 // stalled bundle load or loader handshake never leaves the view stuck forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const TELEMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+// Refresh unversioned hardware/catalog facts occasionally without building the
+// library on every telemetry tick; launch and install changes bypass the wait.
+const CATALOG_RECHECK: Duration = Duration::from_secs(15);
+
+fn telemetry_catalog_due<T: PartialEq>(prev: Option<&T>, current: &T, age: Duration) -> bool {
+    prev != Some(current) || age >= CATALOG_RECHECK
+}
+
+#[test]
+fn catalog_refresh_requires_changed_identity_or_expired_unversioned_data() {
+    let previous = (3_u64, 7_usize);
+    assert!(!telemetry_catalog_due(Some(&previous), &previous, Duration::from_secs(1)));
+    assert!(telemetry_catalog_due(Some(&previous), &(3, 8), Duration::ZERO));
+    assert!(telemetry_catalog_due(None, &previous, Duration::ZERO));
+    assert!(telemetry_catalog_due(Some(&previous), &previous, CATALOG_RECHECK));
+}
 // Bounded recent user-interaction window permitting modal auto-focused inputs
 // without allowing unsolicited background keyboard popups.
 const KEYBOARD_GESTURE_WINDOW: Duration = Duration::from_millis(2500);
@@ -480,6 +498,8 @@ impl Host {
             last_telemetry: initial_telemetry,
             last_telemetry_at: now,
             last_playback_appid: initial_playback_appid,
+            catalog_key: None,
+            last_catalog_at: now,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -1102,18 +1122,43 @@ impl Host {
         if self.fixture || self.failure.is_some() || self.image.is_none() || self.actions.is_none() {
             return;
         }
+        let now = Instant::now();
         let current_playing = f.app.state.playing.filter(|&id| id != 0);
-        let target_changed = current_playing != self.last_playback_appid;
-        if !target_changed && self.last_telemetry_at.elapsed() < TELEMETRY_REFRESH_INTERVAL {
+        let changed = current_playing != self.last_playback_appid || self.catalog_key.is_some_and(|(_, rev, n, _)|
+            rev != f.app.state.playing_revision || n != f.app.local.installations.len());
+        if !changed && now.duration_since(self.last_telemetry_at) < TELEMETRY_REFRESH_INTERVAL {
             return;
         }
+        self.last_telemetry_at = now;
         let playback = super::context::live_playback(f);
+        let key = (playback, f.app.state.playing_revision, f.app.local.installations.len(),
+            f.app.state.apps.as_ref().map_or(0, |apps| apps.len()));
+        if !telemetry_catalog_due(self.catalog_key.as_ref(), &key, now.duration_since(self.last_catalog_at)) {
+            // These are the same allowlisted projections used by the full
+            // snapshot. Downloads and network remain live without visible_catalog.
+            let (downloads, paused) = super::context::downloads_snapshot(&f.app.state);
+            let mut diff = serde_json::Map::new();
+            for (k, value) in [
+                ("downloads", downloads), ("downloadsPaused", Value::Bool(paused)),
+                ("networkState", super::context::network_state_snapshot(&f.app.state.link)),
+                ("audioState", super::context::audio_state_snapshot(&f.app.prefs)),
+                ("settings", super::context::settings_snapshot(&f.app.prefs)),
+            ] {
+                if self.last_telemetry.get(k) != Some(&value) {
+                    self.last_telemetry[k] = value.clone();
+                    diff.insert(k.to_owned(), value);
+                }
+            }
+            if !diff.is_empty() { self.page_best_effort("update", Value::Object(diff)); }
+            return;
+        }
+        self.catalog_key = Some(key);
+        self.last_catalog_at = now;
         let next = super::context::live_telemetry_snapshot(f, playback);
         if let Some(diff) = super::context::telemetry_diff(&self.last_telemetry, &next) {
             self.page_best_effort("update", Value::Object(diff));
         }
         self.last_telemetry = next;
-        self.last_telemetry_at = Instant::now();
         self.last_playback_appid = current_playing;
     }
 
@@ -1245,6 +1290,8 @@ mod tests {
             last_telemetry: Value::Null,
             last_telemetry_at: Instant::now(),
             last_playback_appid: None,
+            catalog_key: None,
+            last_catalog_at: Instant::now(),
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),

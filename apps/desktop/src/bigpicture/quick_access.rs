@@ -978,7 +978,18 @@ fn draw_steam_qam_panel(
     // The in-game backdrop is a different surface, so keep its existing veil.
     let [r, g, b] = if is_ingame { [6, 10, 14] } else { [3, 3, 3] };
     p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(r, g, b, (184.0 * extent) as u8));
-    paint::shadow(&p, layout.panel_rect, 0.0, s, extent, Color32::from_black_alpha(200));
+    // A narrow linear edge fades into the existing veil without painting the whole panel.
+    let edge = layout.panel_rect;
+    let mut shadow = egui::Mesh::default();
+    let dark = Color32::from_black_alpha((150.0 * extent.clamp(0.0, 1.0)) as u8);
+    let x0 = edge.left() - 16.0 * s;
+    shadow.colored_vertex(pos2(x0, edge.top()), Color32::TRANSPARENT);
+    shadow.colored_vertex(edge.left_top(), dark);
+    shadow.colored_vertex(edge.left_bottom(), dark);
+    shadow.colored_vertex(pos2(x0, edge.bottom()), Color32::TRANSPARENT);
+    shadow.add_triangle(0, 1, 2);
+    shadow.add_triangle(0, 2, 3);
+    p.add(shadow);
     p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
     p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
     p.line_segment(
@@ -1463,23 +1474,27 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         ui.ctx().request_repaint();
     } else if let Some(tab) = steam_tab_clicked {
+        let changed = drawer.active_steam_tab() != tab || drawer.active_focus().current != Some(tab.tab_id());
         drawer.select_steam_tab(tab);
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
         let focus = drawer.active_focus_mut();
+        let pointer_changed = focus.by_pointer;
         focus.current = Some(tab.tab_id());
         focus.by_pointer = false;
-        ui.ctx().request_repaint();
+        if changed || pointer_changed { ui.ctx().request_repaint(); }
     } else if let Some(tab) = tab_clicked {
+        let changed = drawer.help_active || drawer.section != tab || drawer.sections[tab.index()].focus.current != Some(qa_tab_id(tab));
         drawer.select(tab);
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
         let focus = &mut drawer.sections[tab.index()].focus;
+        let pointer_changed = focus.by_pointer;
         focus.current = Some(qa_tab_id(tab));
         focus.by_pointer = false;
-        ui.ctx().request_repaint();
+        if changed || pointer_changed { ui.ctx().request_repaint(); }
     }
     #[cfg(target_os="linux")]
     if drawer.closing.is_none(){drawer.decky.keyboard(ui,screen,s,&theme,now);}

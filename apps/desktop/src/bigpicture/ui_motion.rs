@@ -5,7 +5,7 @@
 //!   (`0.0..=0.05` s) so waking from sleep or a frame stall never overshoots or produces `NaN`.
 //! - Strict `reduced_motion` support that snaps immediately in 0 ms with
 //!   `is_animating() == false` (zero wasted frames).
-//! - Verbatim `sp.css` 4-stage `.FocusRing` animation (`SteamFocusRingAnim`).
+//! - Steam-style four-stage `.FocusRing` animation (`SteamFocusRingAnim`).
 
 use egui::{Rect, pos2};
 
@@ -400,7 +400,7 @@ const FOCUS_RING_FLASH_SECS: f32 = 0.5;
 const FOCUS_RING_PULSE_DELAY_SECS: f32 = 0.4;
 const FOCUS_RING_PULSE_PERIOD_SECS: f32 = 1.2;
 const FOCUS_RING_PULSE_MIN_OPACITY: f32 = 0.4;
-const FOCUS_RING_PULSE_CYCLES: u32 = 20;
+const FOCUS_RING_PULSE_CYCLES: u32 = 2;
 const FOCUS_RING_TOTAL_SECS: f32 =
     FOCUS_RING_PULSE_DELAY_SECS + FOCUS_RING_PULSE_PERIOD_SECS * (FOCUS_RING_PULSE_CYCLES as f32);
 
@@ -417,11 +417,11 @@ pub struct SteamFocusRingSample {
     pub animating: bool,
 }
 
-/// Verbatim `sp.css` 4-stage `.FocusRing` state machine:
+/// Steam four-stage `.FocusRing` state machine (capped at two pulses for idle power):
 /// - `collapse`: `12px -> 2px` over `0.4s ease`
 /// - `flash`: `0.08 -> 0.0` white background wash over `0.5s ease`
 /// - `fadeIn`: `0.0 -> 0.6` outline alpha over `0.4s ease`
-/// - `pulse`: `1.2s ease-in-out` starting at `0.4s` for `20` cycles (`1.0 -> 0.4 -> 1.0`),
+/// - `pulse`: `1.2s ease-in-out` starting at `0.4s` for `2` cycles (`1.0 -> 0.4 -> 1.0`),
 ///   then resting cleanly at `2.0px` @ `0.6` alpha with `is_animating() == false`.
 ///
 /// Under `reduced_motion == true`, snaps immediately to steady `2.0px` @ `0.6` alpha
@@ -546,6 +546,18 @@ impl SteamFocusRingAnim {
             outline_alpha,
             flash_alpha,
             animating: true,
+        }
+    }
+
+    /// Only the entrance/flash needs full-rate presentation. Once the ring
+    /// settles no timer is armed; focus/input starts the next animation.
+    pub fn next_repaint_delay(&self) -> Option<std::time::Duration> {
+        if self.reduced_motion || !self.is_animating() {
+            None
+        } else if self.elapsed_secs < FOCUS_RING_FLASH_SECS {
+            Some(std::time::Duration::ZERO)
+        } else {
+            Some(std::time::Duration::from_millis(33))
         }
     }
 
@@ -747,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_focus_ring_4_stage_timeline_and_20_cycle_completion() {
+    fn steam_focus_ring_4_stage_timeline_and_two_cycle_completion() {
         let mut ring = SteamFocusRingAnim::new();
         assert!(!ring.is_animating());
         let idle = ring.sample();
@@ -817,16 +829,35 @@ mod tests {
             s_10.outline_alpha
         );
 
-        // Advance to t = 25.0s (+480 * 0.05s): all 20 pulse cycles complete (24.4s), clean rest
-        let mut s_25 = s_10;
-        for _ in 0..480 {
-            s_25 = ring.advance(0.05, false);
+        // Advance just past 2.8s: two pulses complete and the ring rests.
+        let mut settled = s_10;
+        for _ in 0..37 {
+            settled = ring.advance(0.05, false);
         }
-        assert!(!ring.is_animating(), "must settle after 20 pulse cycles (24.4s)");
-        assert!(!s_25.animating);
-        assert_eq!(s_25.outline_width_px, 2.0);
-        assert_eq!(s_25.outline_alpha, 0.6);
-        assert_eq!(s_25.flash_alpha, 0.0);
+        assert!(!ring.is_animating(), "must settle after two pulse cycles (2.8s)");
+        assert!(!settled.animating);
+        assert_eq!(settled.outline_width_px, 2.0);
+        assert_eq!(settled.outline_alpha, 0.6);
+        assert_eq!(settled.flash_alpha, 0.0);
+    }
+
+    #[test]
+    fn steam_ring_repaint_budget_tracks_flash_pulse_and_idle() {
+        use std::time::Duration;
+        let mut ring = SteamFocusRingAnim::new();
+        assert_eq!(ring.next_repaint_delay(), None);
+        ring.trigger(false);
+        assert_eq!(ring.next_repaint_delay(), Some(Duration::ZERO));
+        for _ in 0..9 { ring.advance(0.05, false); }
+        assert_eq!(ring.next_repaint_delay(), Some(Duration::ZERO));
+        ring.advance(0.05, false);
+        assert_eq!(ring.next_repaint_delay(), Some(Duration::from_millis(33)));
+        for _ in 0..45 { ring.advance(0.05, false); }
+        assert_eq!(ring.next_repaint_delay(), Some(Duration::from_millis(33)));
+        for _ in 0..2 { ring.advance(0.05, false); }
+        assert_eq!(ring.next_repaint_delay(), None);
+        ring.trigger(true);
+        assert_eq!(ring.next_repaint_delay(), None);
     }
 
     #[test]
