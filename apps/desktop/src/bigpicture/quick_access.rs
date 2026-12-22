@@ -620,8 +620,17 @@ impl QuickAccess {
         if self.section==Section::Decky && self.decky.editing(){return (self.section,None,None,None);}
         let f=self.active_focus();
         #[cfg(target_os="linux")]
-        let plugin=if self.section==Section::Decky && !self.help_active && !self.decky.editing() &&
-            self.decky.subpage_default_focus()==Some(qa_id("decky-back")) {
+        if self.section == Section::Decky && !self.help_active && f.current == Some(qa_id("p08-open")) {
+            return if self.decky.collection_entry_focused() {
+                (self.section, f.current, f.focused().map(|f| f.0), None)
+            } else {
+                (self.section, None, None, None)
+            };
+        }
+        #[cfg(target_os="linux")]
+        let plugin=if self.section==Section::Decky && !self.help_active && !self.decky.editing()
+            && !self.decky.collection_review_open()
+            && self.decky.subpage_default_focus()==Some(qa_id("decky-back")) {
             super::qa_state::qa_decky_plugin()
         }else{None};
         #[cfg(not(target_os="linux"))]
@@ -781,8 +790,10 @@ impl QuickAccess {
         }
         for (p, _) in presses {
             #[cfg(target_os="linux")]
-            if self.section==Section::Decky && self.decky.input(*p){
-                self.pending=PendingInput::default();
+            if self.section == Section::Decky && !self.help_active
+                && self.decky.input(*p, self.sections[Section::Decky.index()].focus.current)
+            {
+                self.pending = PendingInput::default();
                 continue;
             }
             match p {
