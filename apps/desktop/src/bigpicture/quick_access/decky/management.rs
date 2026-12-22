@@ -108,7 +108,8 @@ enum Notice {
         grants: staging::GrantInvalidation,
     },
     StageFailed(StageFailure),
-    UpgradeRecovery { restored: bool },
+    ReloadWrittenHealthUnknown,
+    UpgradeRecovery { disk: staging::DiskRecovery },
     QuarantineCleared,
     QuarantineReviewChanged,
 }
@@ -338,8 +339,13 @@ fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String
 
 enum StageReply {
     Prepared(Result<staging::StagedPlan, staging::StageError>),
+    ReloadWritten {
+        receipt: manage::ReloadWriteReceipt,
+        catalog: Option<Catalog>,
+        armada_tweaks_active: bool,
+    },
     UpgradeRecovery {
-        restored: bool,
+        disk: staging::DiskRecovery,
         failure: Failure,
         catalog: Option<Catalog>,
         armada_tweaks_active: bool,
@@ -1705,9 +1711,14 @@ impl Management {
                 let lifecycle = plan.lifecycle();
                 // Never detach a blocking rename on timeout: retain its receipt so
                 // failed activation can be compensated without replaying any RPC.
-                let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
+                let commit = tokio::task::spawn_blocking(move || plan.commit_witnessed(owner));
                 match commit.await {
-                    Ok(result) => {
+                    Ok(committed) => {
+                        let (result, generation) = match committed {
+                            Ok((outcome, witness)) => (Ok(outcome), Some(witness)),
+                            Err(err) => (Err(err), None),
+                        };
+                        let mut reload_receipt = None;
                         let sync_error = if let Ok(outcome) = &result {
                             if !available() || !stage_view.load(Ordering::Acquire) {
                                 Some(Failure::Session)
@@ -1722,7 +1733,10 @@ impl Management {
                             } else {
                                 let sync = match operation {
                                     staging::Operation::Upgrade | staging::Operation::Rollback =>
-                                        manage::verified_staged_reload(&outcome.plugin_name, &outcome.dir_name, &outcome.active.version).await,
+                                        manage::staged_reload_write(
+                                            &outcome.plugin_name, &outcome.dir_name, &outcome.active.version,
+                                            || available() && stage_view.load(Ordering::Acquire),
+                                        ).await.map(|receipt| reload_receipt = Some(receipt)),
                                     staging::Operation::Install | staging::Operation::Uninstall => {
                                         let op = if operation == staging::Operation::Install {
                                             manage::PostCommitSync::Import
@@ -1735,15 +1749,16 @@ impl Management {
                                 sync.err()
                             }
                         } else { None };
-                        let recovery = if let (staging::Operation::Upgrade, Ok(outcome), Some(failure)) =
-                            (operation, &result, sync_error)
+                        let recovery = if let (staging::Operation::Upgrade, Ok(outcome), Some(witness), Some(failure)) =
+                            (operation, &result, generation, sync_error)
                         {
                             let receipt = outcome.clone();
-                            let restored = tokio::task::spawn_blocking(move || {
-                                let rollback = lifecycle.preview_failed_upgrade(&receipt)?.commit(owner)?;
-                                Ok::<bool, staging::StageError>(rollback.confirms_failed_upgrade(&receipt))
-                            }).await.is_ok_and(|result| matches!(result, Ok(true)));
-                            Some((restored, failure))
+                            // Preserve disk-only compensation on errors. A timeout or an
+                            // ambiguous readback is not evidence of a dead backend.
+                            let disk = tokio::task::spawn_blocking(move ||
+                                lifecycle.restore_failed_disk(&receipt, witness, owner)
+                            ).await.ok().and_then(Result::ok).unwrap_or(staging::DiskRecovery::Unconfirmed);
+                            Some((disk, failure))
                         } else { None };
                         let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !available() {
                             (None, false)
@@ -1756,11 +1771,14 @@ impl Management {
                                 _ => (None, false),
                             }
                         };
-                        match recovery {
-                            Some((restored, failure)) => StageReply::UpgradeRecovery {
-                                restored, failure, catalog, armada_tweaks_active,
+                        match (recovery, reload_receipt) {
+                            (Some((disk, failure)), _) => StageReply::UpgradeRecovery {
+                                disk, failure, catalog, armada_tweaks_active,
                             },
-                            None => StageReply::Committed {
+                            (None, Some(receipt)) => StageReply::ReloadWritten {
+                                receipt, catalog, armada_tweaks_active,
+                            },
+                            (None, None) => StageReply::Committed {
                                 operation, result, sync_error, catalog, armada_tweaks_active,
                             },
                         }
@@ -1797,13 +1815,28 @@ impl Management {
         self.stage_pending = None;
         self.stage_view = None;
         match reply {
-            StageReply::UpgradeRecovery { restored, failure, catalog, armada_tweaks_active } => {
+            // A successful import/version readback can precede main.py exiting.
+            // It is not a health proof, a reason to roll back a normal upgrade, or
+            // a ticket to clear crash quarantine/backoff or issue a second write.
+            StageReply::ReloadWritten {
+                receipt: manage::ReloadWriteReceipt::ConfirmedBackendUnknown, catalog, armada_tweaks_active,
+            } => {
+                self.catalog = catalog;
+                self.armada_tweaks_active = armada_tweaks_active;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = None;
+                self.stage_receipt = StageReceipt::default();
+                self.notice = Notice::ReloadWrittenHealthUnknown;
+                Some(BACK)
+            }
+            StageReply::UpgradeRecovery { disk, failure, catalog, armada_tweaks_active } => {
                 self.catalog = catalog;
                 self.armada_tweaks_active = armada_tweaks_active;
                 self.selected = None;
                 self.list = None;
                 self.refresh_error = Some(failure);
-                self.notice = Notice::UpgradeRecovery { restored };
+                self.notice = Notice::UpgradeRecovery { disk };
                 Some(BACK)
             }
             StageReply::Prepared(Ok(plan)) => Some(self.accept_staged_plan(plan, frame_nr)),
@@ -2607,6 +2640,27 @@ mod stage_receipt_tests {
         assert!(Arc::ptr_eq(&current, &token));
         assert!(guard.on_user_retry("A"));
         assert!(!guard.is_quarantined("A"));
+    }
+
+    #[tokio::test]
+    async fn w42b_reload_write_readback_does_not_clear_quarantine_or_claim_readiness() {
+        let plugin = "Wave42B receipt-only fixture";
+        for _ in 0..super::super::health_guard::MAX_CRASHES { record_runtime_crash(plugin); }
+        assert!(plugin_is_quarantined(plugin));
+        let mut page = Management::default();
+        let (tx, rx) = mpsc::channel();
+        page.stage_pending = Some(StagePending {
+            task: tokio::spawn(async {}), rx, writing: true, downloading: false,
+        });
+        assert!(tx.send(StageReply::ReloadWritten {
+            receipt: manage::ReloadWriteReceipt::ConfirmedBackendUnknown,
+            catalog: None, armada_tweaks_active: false,
+        }).is_ok());
+        assert_eq!(page.collect_stage(1), Some(BACK));
+        assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
+        assert!(!page.stage_receipt.synced);
+        assert!(plugin_is_quarantined(plugin));
+        assert!(clear_plugin_quarantine(plugin));
     }
 
     #[test]

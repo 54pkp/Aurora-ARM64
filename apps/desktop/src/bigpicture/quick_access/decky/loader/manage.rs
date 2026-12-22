@@ -595,11 +595,14 @@ fn verify_stage_membership(state: &Snapshot, plugin_name: &str, expected_present
     Ok(())
 }
 
-// Only clear crash isolation for a staged replacement after the matching import
-// and an active version readback. A timeout after sending is never replayed.
-async fn verified_staged_reload_on(
+// The write acknowledgement, matching import and inventory readback corroborate
+// a Loader write, not successful plugin initialization. Never replay on timeout.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(in super::super) enum ReloadWriteReceipt { ConfirmedBackendUnknown }
+async fn staged_reload_write_on(
     socket: &mut Socket, name: &str, dir: &str, version: &str, limit: Duration,
-) -> Result<(), Failure> {
+    view_active: impl FnOnce() -> bool,
+) -> Result<ReloadWriteReceipt, Failure> {
     // Use exactly the same validation as the other staged operations.
     post_commit_sync_message(PostCommitSync::Reload, name, dir, 0)?;
     if !valid_label(version) { return Err(Failure::Version); }
@@ -610,6 +613,7 @@ async fn verified_staged_reload_on(
     let frame = post_commit_sync_message(PostCommitSync::Reload, name, dir, id)?;
     timeout(limit, async {
         target.check_policy()?;
+        if !view_active() { return Err(Failure::Session); }
         socket.send(Message::Text(frame.to_string().into())).await.map_err(|_| Failure::Interrupted)?;
         let mut wire = Wire { socket, expected: Some(&target), observed: false, ignore_unsolicited_lifecycle_events: false };
         loop {
@@ -625,15 +629,17 @@ async fn verified_staged_reload_on(
             || state.memory_disabled.get(name) != Some(&false)
             || !state.plugins().iter().any(|p| p.name == name && !p.disabled && p.version.as_deref() == Some(version))
         { return Err(Failure::Unavailable); }
-        Ok(())
+        Ok(ReloadWriteReceipt::ConfirmedBackendUnknown)
     }).await.map_err(|_| Failure::Timeout)?
 }
 
-pub(in super::super) async fn verified_staged_reload(name: &str, dir: &str, version: &str) -> Result<(), Failure> {
+pub(in super::super) async fn staged_reload_write(
+    name: &str, dir: &str, version: &str, view_active: impl FnOnce() -> bool,
+) -> Result<ReloadWriteReceipt, Failure> {
     protected(async {
         check_session().await?;
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
-        let result = verified_staged_reload_on(&mut ws, name, dir, version, WRITE_TIMEOUT).await;
+        let result = staged_reload_write_on(&mut ws, name, dir, version, WRITE_TIMEOUT, view_active).await;
         close(&mut ws).await;
         result
     }).await
