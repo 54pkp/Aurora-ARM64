@@ -918,6 +918,9 @@ fn initial_host_focus_candidates(
 
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
     let mut ids = Vec::with_capacity(7);
+    if playing.is_some() && !help_active && matches!(section, Section::Performance) {
+        ids.push(qa_id("perf-profile-per-game"));
+    }
     if let Some(id) = playing {
         ids.push(Id::unique(("bp-qa-view", id)));
     }
@@ -2119,7 +2122,7 @@ fn qa_choice(
         rows.button_text(rect, icon, label, &formatted, rows.theme.text);
         (rect, hit.activated)
     };
-    if rows.active && rect.intersect(rows.clip).is_positive() {
+    if rows.active && (activated || rect.intersect(rows.clip).is_positive()) {
         step.for_item(item, activated)
     } else {
         0
@@ -2134,6 +2137,7 @@ fn qa_toggle(
     label: &str,
     on: bool,
 ) -> Option<bool> {
+    rows.focus.mark_steppable(item);
     let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
         let rect = steam_qam_field_rect(rows, 48.0);
@@ -2147,7 +2151,7 @@ fn qa_toggle(
         rows.button_text(rect, icon, label, toggle_value(on), rows.theme.text);
         (rect, hit.activated)
     };
-    if !(rows.active && rect.intersect(rows.clip).is_positive()) {
+    if !(rows.active && (activated || rect.intersect(rows.clip).is_positive())) {
         return None;
     }
     let delta = step.for_item(item, activated);
@@ -4849,6 +4853,10 @@ fn initial_focus_candidates_prioritize_running_game_and_cover_all_sections() {
     assert_eq!(help.first().copied(), Some(qa_id("help-chord-0")));
 
     let perf = initial_focus_candidates(Section::Performance, false, None);
+    assert_eq!(perf.first(), Some(&qa_id("perf-profile-scope")));
+    assert!(!perf.contains(&qa_id("perf-profile-per-game")));
+    let playing_perf = initial_focus_candidates(Section::Performance, false, Some(553420));
+    assert_eq!(playing_perf.first(), Some(&qa_id("perf-profile-per-game")));
     assert!(perf.contains(&qa_id("overlay-enabled")));
     assert!(perf.contains(&qa_id("display-color-preset")));
 }

@@ -1267,9 +1267,7 @@ impl Panel {
         if armada_delta != 0 {
             let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
             if next != displayed_armada {
-                changed |= self.store.update_active(active_app, |p| {
-                    p.armada_power_profile = Some(preset_from_armada(next));
-                });
+                changed |= store_armada_choice(&mut self.store, active_app, next);
                 scope_changed = true;
                 live_edit |= active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
                 if !live_edit && (active_app.is_none() || f.app.state.playing == active_app) {
@@ -1590,6 +1588,11 @@ fn steam_home_overlay_first(steam_skin: bool, demo: bool, active_app: Option<App
     steam_skin && !demo && active_app.is_none()
 }
 
+// Resolve the destination at edit time: enabling per-game above already switched this frame.
+fn store_armada_choice(store: &mut ProfileStore, active_app: Option<AppId>, next: ArmadaPowerProfile) -> bool {
+    store.update_active(active_app, |p| p.armada_power_profile = Some(preset_from_armada(next)))
+}
+
 fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> i32 {
     qa_choice(rows, step, qa_id("perf-armada-profile"), icons::LIGHTNING, t!("Power"), value)
 }
@@ -1799,6 +1802,66 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w40a_scrolling_game_power_confirm_steps_and_save_are_scoped() {
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let toggle = qa_id("perf-profile-per-game");
+        let power = qa_id("perf-armada-profile");
+        let frame = |item, active, visible, confirm, delta, on| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut result = (None, 0);
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, confirm);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus,
+                    clip: if visible { screen } else { egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 48.0)) },
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.0,
+                    active, place: Place::Page, open_style: true,
+                };
+                let step = Step { item: Some(item), delta };
+                result.0 = qa_toggle(&mut rows, step, toggle, icons::TAG, "fixture", on);
+                result.1 = armada_power_choice(&mut rows, step, "fixture");
+            });
+            assert!(focus.was_steppable(toggle));
+            result
+        };
+        // A is deliberately delivered to Focus even while the enclosing drawer is inactive.
+        assert_eq!(frame(toggle, false, false, true, 0, false), (None, 0));
+        assert_eq!(frame(power, false, false, true, 0, false), (None, 0));
+        assert_eq!(frame(toggle, true, true, false, -1, true), (Some(false), 0));
+        assert_eq!(frame(toggle, true, true, false, 1, false), (Some(true), 0));
+
+        let game = Some(553420);
+        let mut panel = Panel::default();
+        let global = panel.store.global.clone();
+        let (on, other_delta) = frame(toggle, true, false, true, 0, false);
+        assert_eq!((on, other_delta), (Some(true), 0));
+        assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(on.unwrap())).0);
+        assert_eq!(panel.store.active_scope(game), ProfileScope::PerGame(553420));
+        let (other_toggle, delta) = frame(power, true, false, true, 0, true);
+        assert_eq!((other_toggle, delta), (None, 2));
+        let next = stepped(&ArmadaPowerProfile::ALL, ArmadaPowerProfile::Balanced, delta);
+        assert_ne!(next, ArmadaPowerProfile::Balanced);
+        assert!(store_armada_choice(&mut panel.store, game, next));
+        assert_eq!(panel.store.global, global);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILES_FILENAME);
+        let rev = panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+        panel.saver.flush();
+        assert!(panel.saver.committed(rev));
+        let (saved, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(saved.global, global);
+        assert!(saved.per_game[&553420].enabled);
+        assert_eq!(saved.per_game[&553420].profile.armada_power_profile, Some(preset_from_armada(next)));
+    }
 
     #[test]
     fn w26b_panel_watts_use_real_pack_and_never_promote_charge_or_sentinel() {
