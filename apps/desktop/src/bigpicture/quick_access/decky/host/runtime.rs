@@ -290,12 +290,12 @@ fn armada_selector(appid: u32, global: Option<&Value>, game: &Value) -> Option<V
     Some(json!({"read_only":true, "selector_only":true, "tweaks":{"global":{"env":project(global)?},"games":games}}))
 }
 
-const REVIEW: Duration = Duration::from_secs(17);
+const REVIEW: Duration = Duration::from_secs(30);
 const PENDING: usize = 16;
 const DENIED_LIMIT: usize = 64;
 // Each additional question needs time on the one trusted input surface.
-// Bound the whole queue even under constant arrivals. The JS watchdog leaves
-// another 18 seconds to dispatch, run a 10 second Loader operation and reply.
+// Bound the whole queue even under constant arrivals (REVIEW <= REVIEW_MAX < ENTRY_MAX).
+// The JS watchdog leaves another 18 seconds to dispatch, run a 10 second Loader operation and reply.
 const REVIEW_STEP: Duration = Duration::from_secs(5);
 const REVIEW_MAX: Duration = Duration::from_secs(92);
 const ENTRY_MAX: Duration = Duration::from_secs(110);
@@ -4737,7 +4737,10 @@ mod tests {
         let now = Instant::now();
         for id in 1..=PENDING as u64 {
             let review = q.ask(req(id), now).unwrap();
-            assert_eq!(review.until.duration_since(now), REVIEW + REVIEW_STEP * (id as u32 - 1));
+            assert_eq!(
+                review.until.duration_since(now),
+                (REVIEW + REVIEW_STEP * (id as u32 - 1)).min(REVIEW_MAX),
+            );
         }
         assert!(q.ask(req(17), now).is_none());
         assert_eq!(q.pending[&16].until, now + REVIEW_MAX);
