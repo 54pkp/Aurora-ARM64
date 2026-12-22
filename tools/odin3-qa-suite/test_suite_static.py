@@ -405,6 +405,22 @@ class Redlines(unittest.TestCase):
         b["boot"] = "boot-B"
         self.assertEqual(audit.compare(a, b, w)["checks"]["boot"]["status"], "UNKNOWN")
 
+    def test_hot_switch_display_signatures_delta_and_benign_neighbours(self):
+        baseline = [self.row("0", "dpu: earlier underrun")]
+        positives = ["LUT load skipped", "pipe LUT load timed out", "msm_dpu enc35 crtc257 fault",
+                     "wait for commit done returned -110", "[drm] ERROR: enc35"]
+        negatives = ["LUT load complete", "pipe LUT loaded", "enc35 crtc257 ready",
+                     "dpu enc35 0 errors", "dpu errors=0", "wait for commit done returned 0",
+                     "wait for commit done returned -1100", "enc350 ready"]
+        rows = list(baseline)
+        for i, line in enumerate(negatives + positives, 1):
+            with self.subTest(line=line):
+                before = audit.parse_kernel(rows)
+                rows.append(self.row(str(i), line))
+                after = audit.parse_kernel(rows, len(rows) - 1)
+                self.assertEqual(after["prefix"], before["chain"])
+                self.assertEqual(after["errors"] - before["errors"], int(line in positives))
+
     def test_detects_new_display_errors_not_historical_errors(self):
         a, b, w = self.fixture()
         b["kernel"]["data"]["errors"] += 1

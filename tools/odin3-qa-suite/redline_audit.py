@@ -27,7 +27,20 @@ CFG_MAGIC = 0x4F4E5055
 ROUNDTRIP_SCHEMA = "verified-endpoint-bytes-v1"
 ODIN3_VDF_COUNT = 289
 DPU = re.compile(r"\b(?:dpu[\w-]*|msm[_-]dpu[\w-]*|drm[\w-]*|dsi[\w-]*|panel[\w-]*)\b", re.I)
-BAD = re.compile(r"\berror\b|\bfail(?:ed|ure)?\b|\b(?:under|over)run\b|tim(?:e[d -]?out|eout)|\bfault\b", re.I)
+BAD = re.compile(r"\berrors?\b|\bfail(?:ed|ure)?\b|\b(?:under|over)run\b|tim(?:e[d -]?out|eout)|\bfault\b", re.I)
+# Match complete driver signatures, including bare messages without a drm prefix.
+HOT_SWITCH = re.compile(
+    r"\b(?:lut load skipped|pipe lut load timed out|wait for commit done returned -110)\b"
+    r"|\benc35\b(?=.*\b(?:errors?|fault|failed|timeout|timed out|underrun)\b)"
+    r"|(?:\b(?:errors?|fault|failed|timeout|timed out|underrun)\b).*\benc35\b", re.I)
+BENIGN = re.compile(r"\b(?:0|no|zero)\s+(?:errors?|faults?|failures?|timeouts?)\b|\b(?:errors?|faults?|failures?|timeouts?)\s*[:=]\s*0\b", re.I)
+
+
+def display_error(msg, priority):
+    # Remove a benign counter, not the entire line: a real second clause still counts.
+    clean = BENIGN.sub("", msg)
+    return bool(HOT_SWITCH.search(clean) or
+                (DPU.search(clean) and (BAD.search(clean) or (priority <= 3 and clean == msg))))
 
 
 def read_kernel(prefix_len=0):
@@ -58,7 +71,7 @@ def parse_kernel(lines, prefix_len=0):
         h.update(cursor.encode() + b"\x00")
         if n == prefix_len:
             prefix = h.hexdigest()
-        if DPU.search(msg) and (int(item.get("PRIORITY", 6)) <= 3 or BAD.search(msg)):
+        if display_error(msg, int(item.get("PRIORITY", 6))):
             errors += 1
     if not n:
         raise ValueError("empty/unreadable current-boot kernel journal")

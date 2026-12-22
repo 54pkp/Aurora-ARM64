@@ -129,11 +129,32 @@ manage_session() {
     rmdir -- "$dir/menu/applications" "$dir/menu" "$dir" 2>/dev/null || :
   }
   child=
+  own_child_identity() {
+    # Only a non-zombie direct child. Include its start tick so a recycled
+    # numeric PID cannot be mistaken for the original process at escalation.
+    [ -n "$child" ] && IFS= read -r line 2>/dev/null < "/proc/$child/stat" || return 1
+    fields=${line##*) }
+    set -- $fields
+    [ "$#" -ge 20 ] && [ "$2" = "$$" ] && [ "$1" != Z ] || return 1
+    printf '%s\n' "${20}"
+  }
   stop_child() {
-    # The wrapper remains responsive to logout/service stop. Forward only to
-    # the direct child it started, never look up or terminate another session.
+    # Steam's vendor wrapper uses the same tracked direct-child path. Give it
+    # time to release the DRM/LUT; normal logout still returns its own status.
     trap '' HUP INT TERM
-    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi
+    if [ -n "$child" ] && identity=$(own_child_identity); then
+      kill -TERM "$child" 2>/dev/null || :
+      ticks=0
+      while [ "$ticks" -lt 30 ] && [ "$(own_child_identity || :)" = "$identity" ]; do
+        sleep 0.1
+        ticks=$((ticks + 1))
+      done
+      if [ "$(own_child_identity || :)" = "$identity" ]; then
+        kill -KILL "$child" 2>/dev/null || :
+      fi
+      # Never block indefinitely on a process stuck in uninterruptible I/O.
+      if [ "$(own_child_identity || :)" != "$identity" ]; then wait "$child" 2>/dev/null || :; fi
+    fi
     exit 1
   }
   run_child() {
@@ -196,6 +217,7 @@ manage_session() {
           vendor=/usr/share/wayland-sessions/gamescope-session-plus@steam.desktop
           if [ -f "$vendor" ] && [ -x /usr/bin/gamescope-session-plus ] \
             && grep -Fqx -e 'Exec=/usr/bin/gamescope-session-plus steam' -e 'Exec=gamescope-session-plus steam' -- "$vendor"; then
+            # run_child registers the exact vendor PID for bounded TERM/KILL on logout.
             run_child /usr/bin/gamescope-session-plus steam; return
           fi
           echo "Choose the official Steam session at login; no default was changed." >&2

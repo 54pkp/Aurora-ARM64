@@ -2,9 +2,8 @@
 //!
 //! Hot-switching from Gamescope to Aurora Sway on `msm_dpu` can leave KMS plane
 //! `rotation` (e.g. `DRM_MODE_ROTATE_270` = 8) and `COLOR_PIPELINE` (`!= 0`)
-//! set on primary/overlay planes. Patched wlroots resets `rotation` to
-//! `DRM_MODE_ROTATE_0` on active atomic commits, but wlroots 0.20.2 does not
-//! reset `COLOR_PIPELINE`, and `--stock` wlroots resets neither.
+//! set on primary/overlay planes. The three packaged capabilities distinguish
+//! stock, the rotation-only patch and the private takeover reset v2.
 //!
 //! This probe never mutates KMS state, never runs in `--virtual` (headless)
 //! mode, closes its read-only DRM file descriptor immediately before Sway
@@ -15,8 +14,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -168,6 +168,38 @@ impl StalePlane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WlrootsResetCaps {
+    Stock,
+    PatchedRotationOnly,
+    PatchedColorPipelineReset,
+}
+
+pub(super) fn detect_wlroots_caps(lib_path: &Path) -> WlrootsResetCaps {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const V2: &[u8] = b"odin_color_pipeline_reset_v2";
+    const ROTATION: &[u8] = b"WLR_ODIN_SCANOUT_ROTATION";
+    let detect = || -> io::Result<WlrootsResetCaps> {
+        let mut file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(lib_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return Ok(WlrootsResetCaps::Stock);
+        }
+        // Probe bytes only. Never dlopen a candidate or follow the package link.
+        let mut bytes = Vec::new();
+        (&mut file).take(LIMIT).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != meta.len() || file.metadata()?.len() != meta.len() {
+            return Ok(WlrootsResetCaps::Stock);
+        }
+        let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        Ok(if contains(V2) { WlrootsResetCaps::PatchedColorPipelineReset }
+           else if contains(ROTATION) { WlrootsResetCaps::PatchedRotationOnly }
+           else { WlrootsResetCaps::Stock })
+    };
+    detect().unwrap_or(WlrootsResetCaps::Stock)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProbeReport {
     card: PathBuf,
@@ -209,6 +241,17 @@ impl ProbeReport {
         self.stale.iter().any(|p| p.color_pipeline.is_some())
     }
 
+    fn advisory_messages_for_caps(&self, caps: WlrootsResetCaps) -> Vec<String> {
+        if caps != WlrootsResetCaps::PatchedColorPipelineReset {
+            return self.advisory_messages(caps == WlrootsResetCaps::PatchedRotationOnly);
+        }
+        let mut lines = self.advisory_messages(true);
+        if let Some(advice) = lines.get_mut(1) {
+            *advice = "aurora-sway: patched wlroots takeover reset v2 handles stale rotation and COLOR_PIPELINE on first active commit; verifying the actual output".to_owned();
+        }
+        lines
+    }
+
     fn advisory_messages(&self, using_patched_wlroots: bool) -> Vec<String> {
         if self.stale.is_empty() {
             return Vec::new();
@@ -223,10 +266,9 @@ impl ProbeReport {
         )];
         if self.has_stale_color_pipeline() {
             messages.push(
-                "aurora-sway: safeguard: stale COLOR_PIPELINE != 0 (typically left by Gamescope hot-switch) \
-                 is not reset by wlroots 0.20.2 and may cause DRM atomic commit -EINVAL or a black screen; \
-                 recover with a clean boot directly into Aurora Sway (avoid hot-switching from Gamescope)"
-                    .to_owned(),
+                format!("aurora-sway: safeguard: {} does not reset stale COLOR_PIPELINE != 0 left by Gamescope; \
+                         recover with a clean boot directly into Aurora Sway if takeover fails",
+                        if using_patched_wlroots { "rotation-only wlroots" } else { "stock wlroots" }),
             );
         } else if self.has_stale_rotation() && using_patched_wlroots {
             messages.push(
@@ -245,6 +287,255 @@ impl ProbeReport {
         }
         messages
     }
+}
+
+/// The injected snapshot, signals, liveness and clock keep the stop policy testable.
+async fn graceful_stop_gamescope<T, W>(
+    pids: &[T], mut signal: impl FnMut(&T, i32), mut alive: impl FnMut(&T) -> bool,
+    mut wait: impl FnMut(Duration) -> W,
+) where W: std::future::Future<Output = ()> {
+    for pid in pids.iter().filter(|p| alive(p)) {
+        signal(pid, libc::SIGTERM);
+    }
+    let step = Duration::from_millis(100);
+    for _ in 0..30 {
+        if !pids.iter().any(&mut alive) { return; }
+        wait(step).await;
+    }
+    let mut forced = false;
+    for pid in pids.iter().filter(|p| alive(p)) {
+        signal(pid, libc::SIGKILL);
+        forced = true;
+    }
+    if forced { wait(step).await; }
+}
+
+struct GamescopePid { pid: libc::pid_t, fd: OwnedFd }
+
+fn pinned_alive(p: &GamescopePid) -> bool {
+    let mut poll = libc::pollfd { fd: p.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: the pidfd is live and poll points to one initialized element.
+    unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+}
+
+fn login_session(path: &Path) -> Option<u32> {
+    fs::read_to_string(path.join("sessionid")).ok()?.trim().parse::<u32>().ok()
+        .filter(|&n| n != u32::MAX)
+}
+
+fn owned_gamescope(pid: libc::pid_t, uid: u32, sid: libc::pid_t, login: Option<u32>) -> bool {
+    let proc = Path::new("/proc").join(pid.to_string());
+    if !fs::metadata(&proc).is_ok_and(|m| m.uid() == uid) || !fs::read_link(proc.join("exe"))
+        .is_ok_and(|exe| matches!(exe.file_name().and_then(OsStr::to_str), Some("gamescope" | "gamescope-wl")))
+    { return false; }
+    // Same UID alone is insufficient on a multiseat system. Fail closed if
+    // neither the POSIX session nor a valid kernel audit login session matches.
+    if unsafe { libc::getsid(pid) } != sid && !(login.is_some() && login_session(&proc) == login) {
+        return false;
+    }
+    fs::read_to_string(proc.join("status")).is_ok_and(|s| s.lines().find_map(|l| l.strip_prefix("Uid:"))
+        .is_some_and(|uids| {
+            let mut ids = uids.split_whitespace();
+            (0..4).all(|_| ids.next().and_then(|v| v.parse::<u32>().ok()) == Some(uid))
+        }))
+}
+
+pub(super) async fn stop_own_gamescope(headless: bool) {
+    if headless || virtual_session() { return; }
+    let (uid, sid) = unsafe { (libc::geteuid(), libc::getsid(0)) };
+    if sid < 0 { return; }
+    let login = login_session(Path::new("/proc/self"));
+    let Ok(entries) = fs::read_dir("/proc") else { return; };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|v| v.parse::<libc::pid_t>().ok())
+            .filter(|&p| p > 1) else { continue; };
+        if !owned_gamescope(pid, uid, sid, login) { continue; }
+        // Pin the identity, then recheck it: never signal a recycled numeric PID.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if fd < 0 { continue; }
+        let candidate = GamescopePid { pid, fd: unsafe { OwnedFd::from_raw_fd(fd as i32) } };
+        if pinned_alive(&candidate) && owned_gamescope(pid, uid, sid, login) {
+            candidates.push(candidate);
+        }
+    }
+    graceful_stop_gamescope(&candidates, |p, sig| {
+        if pinned_alive(p) && owned_gamescope(p.pid, uid, sid, login) {
+            // SAFETY: only this verified process handle, no process group or numeric PID fallback.
+            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.fd.as_raw_fd(), sig,
+                                    std::ptr::null::<libc::siginfo_t>(), 0u32); }
+        }
+    }, pinned_alive, tokio::time::sleep).await;
+}
+
+pub(super) const POST_SWITCH_DPU_WATCH_SECS: u64 = 15;
+const SELF_HEAL_COOLDOWN_SECS: u64 = 7200;
+const MAX_SELF_HEALS_PER_WINDOW: usize = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HotSwitchDpuFault { LutSkipped, PipeLutTimeout, Encoder35, CommitTimeout }
+
+fn classify_hot_switch_dpu_fault(line: &str) -> Option<HotSwitchDpuFault> {
+    let lower = line.to_ascii_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|s| !s.is_empty()).collect();
+    let phrase = |v: &[&str]| words.windows(v.len()).any(|w| w == v);
+    if phrase(&["lut", "load", "skipped"]) { return Some(HotSwitchDpuFault::LutSkipped); }
+    if phrase(&["pipe", "lut", "load", "timed", "out"]) { return Some(HotSwitchDpuFault::PipeLutTimeout); }
+    if phrase(&["wait", "for", "commit", "done", "returned", "-110"]) {
+        return Some(HotSwitchDpuFault::CommitTimeout);
+    }
+    if words.contains(&"enc35") {
+        let fault = words.iter().enumerate().any(|(i, &word)| {
+            let kind = matches!(word, "error" | "errors" | "fault" | "faults" | "failed" | "failure"
+                | "timeout" | "timeouts" | "underrun")
+                || (word == "timed" && words.get(i+1) == Some(&"out"));
+            let previous = i.checked_sub(1).and_then(|j| words.get(j)).copied();
+            kind && !matches!(previous, Some("0" | "no" | "zero"))
+                && words.get(i+1) != Some(&"0")
+        });
+        if fault { return Some(HotSwitchDpuFault::Encoder35); }
+    }
+    None
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum HealDecision {
+    NoFault, OutsideWindow, TriggerOnce, RateLimited { remaining_secs: u64 },
+}
+
+fn evaluate_self_heal(fault: Option<HotSwitchDpuFault>, elapsed: Duration, now: u64,
+                      last: Option<u64>) -> HealDecision {
+    const { assert!(MAX_SELF_HEALS_PER_WINDOW == 1); }
+    if fault.is_none() { return HealDecision::NoFault; }
+    if elapsed > Duration::from_secs(POST_SWITCH_DPU_WATCH_SECS) { return HealDecision::OutsideWindow; }
+    if let Some(last) = last {
+        let next = last.saturating_add(SELF_HEAL_COOLDOWN_SECS);
+        if now < next || now < last {
+            return HealDecision::RateLimited { remaining_secs: next.saturating_sub(now) };
+        }
+    }
+    HealDecision::TriggerOnce
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct DpuSelfHealGuard { last_heal_epoch: u64 }
+
+fn denied() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "untrusted DPU guard path") }
+
+/// Traverse by open directory descriptor, never by an unchecked mutable parent.
+fn open_state_dir(path: &Path) -> io::Result<fs::File> {
+    use std::path::Component;
+    if !path.is_absolute() { return Err(denied()); }
+    let open_dir = |p: &Path| OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p);
+    let uid = unsafe { libc::geteuid() };
+    let mut dir = open_dir(Path::new("/"))?;
+    let mut components = path.components().peekable();
+    if components.next() != Some(Component::RootDir) || components.peek().is_none() { return Err(denied()); }
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else { return Err(denied()); };
+        let entry = Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string()).join(name);
+        let next = match open_dir(&entry) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&entry) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                open_dir(&entry)?
+            }
+            other => other?,
+        };
+        let meta = next.metadata()?;
+        let final_dir = components.peek().is_none();
+        let root_sticky = !final_dir && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !(meta.uid() == uid || (!final_dir && meta.uid() == 0))
+            || (meta.mode() & 0o022 != 0 && !root_sticky) { return Err(denied()); }
+        dir = next;
+    }
+    Ok(dir)
+}
+
+impl DpuSelfHealGuard {
+    fn reserve_in(dir_path: &Path, fault: HotSwitchDpuFault, elapsed: Duration, now: u64)
+        -> io::Result<HealDecision> {
+        let dir = open_state_dir(dir_path)?;
+        // Serialize the whole read/decide/rename transaction across supervisors.
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let pinned = Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string());
+        let record = pinned.join("dpu-self-heal-guard.json");
+        let existing = match OpenOptions::new().read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&record) {
+            Ok(f) => {
+                let m = f.metadata()?;
+                if !m.is_file() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() }
+                    || m.mode() & 0o022 != 0 || m.len() > 4096 { return Err(denied()); }
+                let mut bytes = Vec::new();
+                f.take(4097).read_to_end(&mut bytes)?;
+                if bytes.len() > 4096 { return Err(denied()); }
+                Some(serde_json::from_slice::<Self>(&bytes).map_err(io::Error::other)?.last_heal_epoch)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let decision = evaluate_self_heal(Some(fault), elapsed, now, existing);
+        if decision == HealDecision::TriggerOnce {
+            let mut tmp = tempfile::NamedTempFile::new_in(&pinned)?;
+            serde_json::to_writer(tmp.as_file_mut(), &Self { last_heal_epoch: now }).map_err(io::Error::other)?;
+            tmp.as_file_mut().flush()?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&record).map_err(|e| e.error)?;
+            dir.sync_all()?;
+        }
+        Ok(decision)
+    }
+}
+
+pub(super) fn reserve_dpu_self_heal(fault: HotSwitchDpuFault, elapsed: Duration) -> io::Result<HealDecision> {
+    if virtual_session() { return Err(denied()); }
+    let home = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()).map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()).map(|p| PathBuf::from(p).join(".local/state")))
+        .ok_or_else(denied)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+    DpuSelfHealGuard::reserve_in(&home.join("aurora-odin"), fault, elapsed, now.as_secs())
+}
+
+/// One incremental current-boot kernel stream; no historical scan and no system writes.
+pub(super) async fn watch_hot_switch_dpu_fault() -> Option<(HotSwitchDpuFault, Duration)> {
+    use tokio::io::AsyncReadExt;
+    if virtual_session() { return None; }
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let since = format!("@{}.{:06}", epoch.as_secs(), epoch.subsec_micros());
+    let opened = std::time::Instant::now();
+    let found = tokio::time::timeout(Duration::from_secs(POST_SWITCH_DPU_WATCH_SECS), async {
+        let mut child = tokio::process::Command::new("/usr/bin/journalctl")
+            .args(["-k", "-b", "--since", &since, "--follow", "--lines=all", "--no-pager", "--quiet", "-o", "cat"])
+            .env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+            .kill_on_drop(true).spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let mut chunk = [0u8; 2048];
+        let mut line = Vec::new();
+        let mut oversized = false;
+        loop {
+            let n = stdout.read(&mut chunk).await.ok()?;
+            if n == 0 { return None; }
+            for &byte in &chunk[..n] {
+                if byte == b'\n' {
+                    if !oversized && let Some(fault) = classify_hot_switch_dpu_fault(&String::from_utf8_lossy(&line)) {
+                        return Some((fault, opened.elapsed()));
+                    }
+                    line.clear();
+                    oversized = false;
+                } else if line.len() < 8192 { line.push(byte); }
+                else { oversized = true; }
+            }
+        }
+    }).await;
+    found.ok().flatten()
 }
 
 fn is_stale_rotation(rotation: u64) -> bool {
@@ -542,7 +833,7 @@ async fn wait_for_panel_modes(sys_drm: &Path, budget: Duration) -> bool {
 
 /// Cancellable, strictly read-only relogin preflight. A missing DSI connector
 /// is advisory (docked operation is valid); GET_OUTPUTS is the launch gate.
-pub(super) async fn wait_for_panel_ready(using_patched_wlroots: bool) -> PrelaunchDrmReport {
+pub(super) async fn wait_for_panel_ready(caps: WlrootsResetCaps) -> PrelaunchDrmReport {
     if virtual_session() {
         return PrelaunchDrmReport { panel_modes_ready: false, kms: PrelaunchKms::Unavailable };
     }
@@ -550,7 +841,7 @@ pub(super) async fn wait_for_panel_ready(using_patched_wlroots: bool) -> Prelaun
         wait_for_panel_modes(Path::new("/sys/class/drm"), Duration::from_millis(2500)).await;
     let kms = match probe_system_kms() {
         Some(report) => {
-            for line in report.advisory_messages(using_patched_wlroots) {
+            for line in report.advisory_messages_for_caps(caps) {
                 eprintln!("{line}");
             }
             if report.has_stale_color_pipeline() {
@@ -914,6 +1205,102 @@ mod tests {
 
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn gamescope_term_and_bounded_kill_use_only_the_snapshot() {
+        use std::cell::{Cell, RefCell};
+        for (dies_at, expected, expected_waits) in [
+            (2, vec![libc::SIGTERM], 2),
+            (30, vec![libc::SIGTERM], 30),
+            (100, vec![libc::SIGTERM, libc::SIGKILL], 31),
+        ] {
+            let ticks = Cell::new(0);
+            let sent = RefCell::new(Vec::new());
+            graceful_stop_gamescope(&[8, 17], |&pid, sig| {
+                assert_eq!(pid, 17);
+                sent.borrow_mut().push(sig);
+            }, |&pid| pid == 17 && ticks.get() < dies_at, |step| {
+                assert_eq!(step, Duration::from_millis(100));
+                ticks.set(ticks.get() + 1);
+                std::future::ready(())
+            }).await;
+            assert_eq!(*sent.borrow(), expected);
+            assert_eq!(ticks.get(), expected_waits);
+        }
+    }
+
+    #[test]
+    fn reset_caps_are_read_only_and_fail_closed_on_links_or_oversize() {
+        use WlrootsResetCaps::*;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("libwlroots-0.20.so");
+        assert_eq!(detect_wlroots_caps(&p), Stock);
+        fs::write(&p, b"ordinary image").unwrap();
+        assert_eq!(detect_wlroots_caps(&p), Stock);
+        fs::write(&p, b"\0WLR_ODIN_SCANOUT_ROTATION\0").unwrap();
+        assert_eq!(detect_wlroots_caps(&p), PatchedRotationOnly);
+        fs::write(&p, b"\0odin_color_pipeline_reset_v2\0WLR_ODIN_SCANOUT_ROTATION\0").unwrap();
+        assert_eq!(detect_wlroots_caps(&p), PatchedColorPipelineReset);
+        let link = dir.path().join("linked"); symlink(&p, &link).unwrap();
+        assert_eq!(detect_wlroots_caps(&link), Stock);
+        OpenOptions::new().write(true).open(&p).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(detect_wlroots_caps(&p), Stock);
+        let report = ProbeReport::from_snapshots("card0".into(), &[PlaneSnapshot {
+            id: 42, kind: None, crtc_id: None, rotation: Some(8), color_pipeline: Some(9),
+        }]);
+        for (caps, expected) in [(Stock, "stock"), (PatchedRotationOnly, "rotation-only"),
+                                 (PatchedColorPipelineReset, "reset v2")] {
+            assert!(report.advisory_messages_for_caps(caps)[1].contains(expected));
+        }
+    }
+
+    #[test]
+    fn hot_switch_signatures_exclude_benign_encoder_and_zero_counters() {
+        use HotSwitchDpuFault::*;
+        for (text, fault) in [
+            ("LUT load skipped", LutSkipped), ("pipe LUT load timed out", PipeLutTimeout),
+            ("msm_dpu enc35 crtc257 fault", Encoder35), ("[drm] ERROR: enc35", Encoder35),
+            ("wait for commit done returned -110", CommitTimeout),
+        ] {
+            assert_eq!(classify_hot_switch_dpu_fault(text), Some(fault), "{text}");
+        }
+        for text in ["LUT load complete", "pipe LUT loaded", "enc35 crtc257 ready",
+                     "dpu enc35 0 errors", "dpu enc35 errors=0", "error enc350",
+                     "wait for commit done returned -1100", "wait for commit done returned 0"] {
+            assert_eq!(classify_hot_switch_dpu_fault(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn dpu_guard_window_and_backward_clock_fail_closed() {
+        use HealDecision::*;
+        let fault = Some(HotSwitchDpuFault::LutSkipped);
+        let end = Duration::from_secs(15);
+        assert_eq!(evaluate_self_heal(None, end, 10, None), NoFault);
+        assert_eq!(evaluate_self_heal(fault, end, 10, None), TriggerOnce);
+        assert_eq!(evaluate_self_heal(fault, end + Duration::from_nanos(1), 10, None), OutsideWindow);
+        assert_eq!(evaluate_self_heal(fault, end, 7209, Some(10)), RateLimited { remaining_secs: 1 });
+        assert_eq!(evaluate_self_heal(fault, end, 7210, Some(10)), TriggerOnce);
+        assert_eq!(evaluate_self_heal(fault, end, 5, Some(10)), RateLimited { remaining_secs: 7205 });
+    }
+
+    #[test]
+    fn persisted_dpu_guard_rejects_reuse_links_bad_mode_and_invalid_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("aurora-odin");
+        let reserve = |now| DpuSelfHealGuard::reserve_in(&dir, HotSwitchDpuFault::Encoder35, Duration::ZERO, now);
+        assert_eq!(reserve(100).unwrap(), HealDecision::TriggerOnce);
+        assert_eq!(reserve(101).unwrap(), HealDecision::RateLimited { remaining_secs: 7199 });
+        let p = dir.join("dpu-self-heal-guard.json");
+        assert_eq!(p.metadata().unwrap().mode() & 0o077, 0);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(reserve(7300).is_err());
+        fs::remove_file(&p).unwrap(); symlink(tmp.path().join("missing"), &p).unwrap();
+        assert!(reserve(7300).is_err());
+        fs::remove_file(&p).unwrap(); fs::write(&p, b"bad").unwrap();
+        assert!(reserve(7300).is_err());
+    }
 
     #[test]
     fn drm_uapi_layouts_and_ioctl_numbers_match_linux_abi() {

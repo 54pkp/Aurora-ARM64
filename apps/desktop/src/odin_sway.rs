@@ -1,5 +1,6 @@
 //! A dedicated Sway session. The supervisor owns both children and sleeps in
-//! epoll between lifecycle events. No process list scans or IPC polling.
+//! epoll between lifecycle events. The dedicated DRM handoff also makes one
+//! identity-scoped Gamescope scan and a bounded current-boot kernel observation.
 use crate::bigpicture::quick_access::chord_bridge::{
     COMPOSITOR_ENV, MENU_CONTROLLER_ENV, menu_controller_env,
 };
@@ -617,6 +618,21 @@ async fn run_once(
     retryable: &mut bool,
     started_at: &mut Option<Instant>,
 ) -> Result<()> {
+    let mut reload = false;
+    let first = run_drm_attempt(settings, retryable, started_at, true, &mut reload).await;
+    if first.is_err() || !reload { return first; }
+    // The guard reservation was persisted before the old Sway was stopped.
+    // Never turn a failed recovery into another generic startup retry/fallback.
+    let result = run_drm_attempt(settings, retryable, started_at, false, &mut reload).await;
+    *retryable = false;
+    result
+}
+
+async fn run_drm_attempt(
+    settings: Settings, retryable: &mut bool, started_at: &mut Option<Instant>,
+    allow_self_heal: bool, reload: &mut bool,
+) -> Result<()> {
+    *reload = false;
     *retryable = false;
     *started_at = None;
     let exe = env::current_exe()?;
@@ -629,7 +645,27 @@ async fn run_once(
     let mut term = signal(SignalKind::terminate())?;
     let mut intr = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
-    if let Some(probe) = check_prelaunch_kms(settings, drm_probe::wait_for_panel_ready) {
+    let dir = root.join(if settings.lab.is_some() {
+        "libexec/sway-rotation"
+    } else {
+        "libexec/sway"
+    });
+    if !settings.headless {
+        // Settings::read already rejected occupied seats. This can only target
+        // the validated login's own Gamescope, never a compositor in another seat.
+        tokio::select! {
+            biased;
+            _ = term.recv() => return Ok(()),
+            _ = intr.recv() => return Ok(()),
+            _ = hup.recv() => return Ok(()),
+            _ = drm_probe::stop_own_gamescope(settings.headless) => {}
+        }
+    }
+    if let Some(probe) = check_prelaunch_kms(settings, |_| {
+        let caps = if settings.stock { drm_probe::WlrootsResetCaps::Stock }
+                   else { drm_probe::detect_wlroots_caps(&dir.join("libwlroots-0.20.so")) };
+        drm_probe::wait_for_panel_ready(caps)
+    }) {
         let report = tokio::select! {
             biased;
             _ = term.recv() => return Ok(()),
@@ -641,11 +677,6 @@ async fn run_once(
             eprintln!("aurora-sway: advisory prelaunch DRM state {report:?}; verifying actual outputs after Sway startup");
         }
     }
-    let dir = root.join(if settings.lab.is_some() {
-        "libexec/sway-rotation"
-    } else {
-        "libexec/sway"
-    });
     let mut cmd = Command::new(dir.join("sway"));
     cmd.arg("-c")
         .arg(config)
@@ -683,6 +714,7 @@ async fn run_once(
     }
     let mut sway = spawn(&mut cmd).inspect_err(|_| *retryable = true)?;
     let mut started = false;
+    let mut suppress_retries = false;
     let pid = sway.id().ok_or("missing compositor pid")?;
     let result = async {
         let (displays, mut probe_ipc) = tokio::select! {
@@ -702,6 +734,35 @@ async fn run_once(
                 v = wait_for_lit_output(&mut probe_ipc, Duration::from_millis(2500)) => v?,
             };
             eprintln!("aurora-sway: startup output {output} is active, powered and mode-set");
+            // Observe before starting the client: a self-heal must never tear
+            // down an active game. Missing/denied journal access is advisory.
+            let observation = tokio::select! {
+                biased;
+                _ = term.recv() => return Ok(()),
+                _ = intr.recv() => return Ok(()),
+                _ = hup.recv() => return Ok(()),
+                v = sway.wait() => return Err(format!("Sway ended during hot-switch watch: {}", v?).into()),
+                event = drm_probe::watch_hot_switch_dpu_fault() => event,
+            };
+            if let Some((fault, elapsed)) = observation {
+                suppress_retries = true;
+                if !allow_self_heal {
+                    return Err(format!("DPU {fault:?} after self-heal; no second reload, deferring to boot guard").into());
+                }
+                match drm_probe::reserve_dpu_self_heal(fault, elapsed)? {
+                    drm_probe::HealDecision::TriggerOnce => {
+                        eprintln!("aurora-sway: DPU {fault:?}; persisted single self-heal, gracefully reloading Sway");
+                        *reload = true;
+                        return Ok(());
+                    }
+                    drm_probe::HealDecision::RateLimited { remaining_secs } => {
+                        return Err(format!("DPU {fault:?}: self-heal rate limited for {remaining_secs}s; deferring to boot guard").into());
+                    }
+                    drm_probe::HealDecision::OutsideWindow | drm_probe::HealDecision::NoFault => {
+                        suppress_retries = false;
+                    }
+                }
+            }
         }
         drop(probe_ipc);
         let events = tokio::select! {
@@ -803,7 +864,7 @@ async fn run_once(
     }
     .await;
     stop(&mut sway).await?;
-    *retryable = !started;
+    *retryable = !started && !suppress_retries;
     result
 }
 
