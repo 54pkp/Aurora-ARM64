@@ -741,7 +741,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.06 | 我的挂单加载 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「在售」加载正常，零 404 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.08 | 费用确认预览 | 受阻 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · 未进入库存，0 交易、0 市场读取，费用确认仍未验证 |
+| N07.08 | 费用确认预览 | 失败 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 已进入 TF2「曼恩公司供应箱钥匙」库存出售预览，只有「重试」无「上架出售」；重试后界面与截图逐字节相同（A83865C1…）；debug 显示钱包字段类型 string、HTTP 200/authenticated=true 但无 parsed fee rules（count 0），手续费仍解析失败；未提交出售、0 写入 |
 | N07.09 | 求购管理 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「求购订单」加载正常，零 404 |
 | N07.10 | 交易历史 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「市场历史记录」真实成交加载正常，零 404 |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -828,7 +828,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
 | P02b.03 | Armada Control · 手势 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回 |
 | P02b.04 | Armada Control · 校准取消 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 陀螺仪 UI 关闭 -> 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` -> UI 开启恢复 `ARMADA_GYRO=1` 100% 还原 |
-| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · 设置页加载被“确认已超时”/“未批准”阻断，未见刷新率行、PanelCalibrationModal 未打开，0 写入，不能计 PASS |
+| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 插件请求确认循环（get_initial_config→set_companion_locked），会话信任/仅允许一次后仍反复弹窗；未进入设置页、未见刷新率行、PanelCalibrationModal 未打开，0 写入 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
 | P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
 | P02c.02 | Armada Control · SSH状态控制 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`，0 碰 sshd/Wi-Fi |

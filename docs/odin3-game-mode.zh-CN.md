@@ -874,3 +874,11 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`N07.08` 保持受阻**：导航未进入库存，0 交易、0 市场读取，费用确认没有新增实机证据。
 - **LSFG 镜像漂移与还原**：发现持久化配置与 `/tmp`/cache 派生 live mirror 的既有漂移；测试仅同步派生镜像以验证热加载，持久化配置未改，结束后两个派生镜像已按快照逐字节还原。此记录不单独构成产品代码 PASS/FAIL。
 - **末态与红线**：wave42a PID 160079、Sway PID 61791 不变，state Home、`modal=null`、`running_game=null`；DPU/LUT/enc35=0，VDF 704、remote saves 421、正式包 84 文件与默认开机项均 0 差异，相关配置基线已恢复。
+
+## Wave 42A 二轮实机回填（DSH QA）
+
+- 范围：qa-dsh3 基于 `aurora.wave42a`（SHA-256 `3f35eec92ea95efe61b37611507dd8ec36971fa2634f4c2a77986dd1ef4118a5`，03:02–03:36）定向复核；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh3\`（`00-session-summary.json` + `manifest/N07.08.json`、`manifest/W40B-02.json`、`manifest/P02b.05.json`）。本轮 0 新 PASS，未实机项不升 PASS。
+- **`N07.08` 受阻转失败**：已进入真实库存出售预览（Team Fortress 2「曼恩公司供应箱钥匙」，详情显示可交易/可在市场出售），但只有「重试」没有「上架出售」；按重试后截图与重试前逐字节相同（SHA-256 `A83865C1…`）。临时脱敏 `RUST_LOG=client::market=debug` 显示钱包证据字段类型为 string、full quote `authenticated=true` HTTP 200，却无 `market parsed fee rules` 行（count 0），wave42a 的十进制手续费修复仍未产出可用 fee rules；未提交出售、0 写入。
+- **`W40B-02` 仍 FAIL**：原生 UI 已持久化 `display.proton_driver=use_xwayland`（`553420.json` SHA-256 `3613e149…`），但 Tunic.exe 相关进程无 `PROTON_ENABLE_WAYLAND` / `PROTON_USE_WAYLAND` / `WINE_GRAPHICS_DRIVER` 三 env；Sway 窗口仍是 `xdg_shell`（非 xwayland），顶部 0–28px 仍见“Secret Legend”蓝色 CSD。Aurora 进程 `^DISPLAY=` count 0 且无 Xwayland 进程，`odin_display.rs` 在 `DISPLAY` 未设时提前返回，偏好被静默忽略；测试创建的 `553420.json` 已删除并重启 aurora 服务，回到 Home。
+- **`P02b.05` 保持受阻**：Decky「插件请求」确认循环（`get_initial_config []` → `set_companion_locked [false]`），会话信任/仅允许一次后仍反复弹同两窗；始终未加载 Armada Control 设置页、未见刷新率/屏幕/校准行、`PanelCalibrationModal` 未打开、0 面板写入。
+- **红线与末态**：DPU/LUT/enc35 增量 0；VDF 704、userdata 4085、remote saves 421、正式包 84、boot manifest 均 0 差异（QA manifest 记录 rc=0）；Sway PID 61791 全程未变、私有 `libwlroots-0.20.so` 仍映射；末态 Home、`modal=null`、`running_game=null`；`agy-test` 残留 none，临时 RUST_LOG 已逐字节还原。
