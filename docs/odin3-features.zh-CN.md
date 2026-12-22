@@ -131,7 +131,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W05.04 | 外屏帧间隔 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 外屏未连接 |
 | W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 |
 | W06.01 | 脱离Gamescope后超分输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` QAM `FSR`+锐度 `3/5` 注入 `WINE_FULLSCREEN_FSR=1` 并实屏验证后还原 |
-| W06.02 | 脱离Gamescope后补帧输出 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 已核验 `LSFG-VK` 层与 `lsfg-vk.dll` 就绪，实机启用需改动配置受非破坏红线约束 |
+| W06.02 | 脱离Gamescope后补帧输出 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · `aurora.wave39a` 上真实游戏 `TUNIC (553420)` 实测 `status-553420.json` 实时 `fg_active=true, multiplier=2, actual_gen_frames=184, native_fps=60.06, output_fps=120.13` 且 MangoHud 叠层显示 `119 FPS`（备注：`aurora.wave39b` 待复验 Wine 标题栏无边框） |
 | W06.03 | 独立限帧效果 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` QAM `60 FPS` 锁定 `16.7ms`，关闭恢复 `120 FPS / 8.3ms` 并还原 |
 | W06.04 | 色调映射输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 非 Gamescope 夜间模式 `3400K` SDR 暖色滤镜实屏生效且零 DPU 报错并还原 |
 | W06.05 | HDR图层兼容 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `DSI-1` `HDR: incapable` 且未装 `VK_LAYER_HDR_wsi`；隔离 `ENABLE_HDR_WSI=1` 启动无崩溃 |
@@ -628,7 +628,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S05.06 | 线程级负载 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 首页空闲 31 线程 2s 采样主线程 1.50%、tokio 0.50%、其余 29 线程 0.00% |
 | S05.07 | 整机功耗 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，设备电池计／USB-PD 的实时整机读数：Wave 12、13、15 分别为 7.3 W、2.8 W、9.0 W。仅按设备读数项验收，不是同负载外接仪表对照。 · [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14)：QAM Performance `4 级 · 完整遥测` 实机回读 `5.1 W / 3.3 W`。 |
 | S05.08 | 游戏渲染帧时间 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 详细 HUD 实时输出 `16.7ms`/`8.3ms` 帧时间与曲线 |
-| S05.09 | 插帧输出计数 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 依赖启用 LSFG-VK 实时插帧，受非破坏红线约束 |
+| S05.09 | 插帧输出计数 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · `aurora.wave39a` 上真实 Proton/Vulkan 游戏 `TUNIC (553420)` 实机 1080p 视觉核验 MangoHud 叠层清晰显示 `DXVK: 119 FPS · 8.4 ms` + GPU/CPU/VRAM/RAM/BATT/帧时间曲线 |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | S06.02 | 长时游玩无卡死 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `VVVVVV` 连续稳态运行 60s（`Rl` 36–44% CPU）无卡死 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | S06.03 | 持续内存增长检查 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
@@ -819,7 +819,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P02a.01 | Armada Control · 全局电源配置 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `default_profile balanced->eco->balanced` 实机切换并独立回读还原 |
 | P02a.02 | Armada Control · 逐游戏电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.03 | Armada Control · 性能调整 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.03 | Armada Control · 性能调整 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · QAM 性能面板帧率限制 `off -> 30 -> off` 独立回读 `perf_profiles.json` 闭环 |
 | P02a.04 | Armada Control · 风扇曲线 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 风扇状态与曲线配置实机读通 |
 | P02a.05 | Armada Control · 充电与散热 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 散热与 `50°C` 实机温度读数读通 |
 | P02a.06 | Armada Control · 灯效 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · RGB 灯效控制状态实机读通 |
