@@ -107,12 +107,16 @@ impl GamePropertiesTab {
     }
 }
 
-fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> Vec<GamePropertiesTab> {
-    GamePropertiesTab::ALL.into_iter().filter(|tab| match tab {
-        GamePropertiesTab::Dlc => has_dlc,
-        GamePropertiesTab::Workshop => has_workshop,
-        _ => true,
-    }).collect()
+fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> &'static [GamePropertiesTab] {
+    // Only four visibility combinations exist. Rows have no account-local data.
+    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 4]> = std::sync::OnceLock::new();
+    &TABS.get_or_init(|| std::array::from_fn(|mask| {
+        GamePropertiesTab::ALL.into_iter().filter(|tab| match tab {
+            GamePropertiesTab::Dlc => mask & 1 != 0,
+            GamePropertiesTab::Workshop => mask & 2 != 0,
+            _ => true,
+        }).collect()
+    }))[has_dlc as usize | ((has_workshop as usize) << 1)]
 }
 
 /// Active submenu level inside the `⚙` Gear Context Menu (`BasicContextMenuModal`).
@@ -259,7 +263,7 @@ pub(crate) struct GearLocalCollectionRow {
 }
 
 /// Read-only context model for the `⚙` Gear Context Menu.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GameGearMenuModel {
     /// Verified detail-page gear, not the Home/Library keyboard F9 surface.
     pub detail_gear: bool,
@@ -676,6 +680,31 @@ fn paint_launcher_detail_gear_header_if_eligible(
     paint_gear_header_scrim(ui.painter(), screen, gear_menu_bounds(screen, s), extent);
 }
 
+// Cache display rows, never interaction or a destructive decision. Compare the complete
+// read-only model (not a lossy projection), including owner, capabilities and collections.
+struct GearRowCache {
+    model: GameGearMenuModel,
+    language: i18n::Lang,
+    rows: Vec<GearMenuRowSpec>,
+    gaps: Vec<bool>,
+    groups: usize,
+}
+
+fn cached_gear_rows(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView) -> std::sync::Arc<GearRowCache> {
+    let id = Id::unique(("sp-gear-row-model-v1", view as u8));
+    let language = i18n::language();
+    if let Some(hit) = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<GearRowCache>>(id))
+        .filter(|item| item.language == language && &item.model == model) {
+        return hit;
+    }
+    let rows = build_gear_menu_rows(model, view);
+    let gaps: Vec<_> = (0..rows.len()).map(|i| gear_gap_after(&rows, i, view)).collect();
+    let groups = gaps.iter().filter(|g| **g).count();
+    let entry = std::sync::Arc::new(GearRowCache { model: model.clone(), language, rows, gaps, groups });
+    ui.ctx().data_mut(|d| d.insert_temp(id, entry.clone()));
+    entry
+}
+
 pub(crate) fn draw_gear_menu(
     state: &mut GameGearMenuState,
     ui: &mut Ui,
@@ -703,7 +732,8 @@ pub(crate) fn draw_gear_menu(
     }
 
     let view = state.view;
-    let rows = build_gear_menu_rows(model, view);
+    let current = cached_gear_rows(ui, model, view);
+    let rows = current.rows.as_slice();
     use super::modals::{FlatContextList, flat_context_shell, paint_flat_context_caption, paint_flat_context_gap};
     let mut list = FlatContextList::new(bounds, s);
     let gap6_root = model.gap6_keyboard_play.is_some() && !model.is_soundtrack && view == GearMenuView::Root;
@@ -739,16 +769,16 @@ pub(crate) fn draw_gear_menu(
 
     let external_title = !model.is_soundtrack && view == GearMenuView::Root && bounds.height() >= 152.0 * s;
     let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
-        .then(|| build_gear_menu_rows(model, GearMenuView::Root));
+        .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
     let side = parent_rows.as_ref().and_then(|root| {
-        let active = root.iter().position(|row| row.key == "manage")?;
-        gear_manage_side_layout(bounds, list, root, active, &rows)
+        let active = root.rows.iter().position(|row| row.key == "manage")?;
+        gear_manage_side_layout(bounds, list, &root.rows, active, rows)
     });
     let flat = external_title || side.is_some();
     let row_h = if flat { list.row_h } else { paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s) };
     let pad_y = if flat { 0.0 } else { 8.0 * s };
     let content_h = if flat {
-        list.body_height(rows.len(), gear_group_count(&rows, view))
+        list.body_height(rows.len(), current.groups)
     } else {
         pad_y * 2.0 + rows.len() as f32 * row_h
     };
@@ -790,7 +820,7 @@ pub(crate) fn draw_gear_menu(
     }
     let p = ui.painter().with_clip_rect(bounds);
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
-        paint_gear_manage_parent(ui, bounds, parent, root, list, s);
+        paint_gear_manage_parent(ui, bounds, parent, &root.rows, list, s);
         paint_flat_context_caption(&p, parent, parent.right(), header_title, s);
     } else if external_title {
         paint_flat_context_caption(&p, card_rect, card_rect.center().x, header_title, s);
@@ -940,7 +970,7 @@ pub(crate) fn draw_gear_menu(
         super::chrome::paint_cell_label(p, cell, &row.label, font, ink);
 
         let next = rows.get(idx + 1);
-        if flat && gear_gap_after(&rows, idx, view) {
+        if flat && current.gaps[idx] {
             paint_flat_context_gap(p, Rect::from_min_size(
                 pos2(rect.left(), rect.bottom()), vec2(rect.width(), list.gap),
             ));
@@ -1053,7 +1083,7 @@ pub(crate) fn draw_gear_menu(
             }
         }
 
-        y += row_h + if flat && gear_gap_after(&rows, idx, view) { list.gap } else { 0.0 };
+        y += row_h + if flat && current.gaps[idx] { list.gap } else { 0.0 };
     }
 
     // The unscrolled native Manage aperture shows whole core rows.
@@ -1390,7 +1420,19 @@ fn paint_properties_left_rail(
     // Preserve the established 44–48px targets up to 1x; at larger
     // text scales use the official denser rail without shrinking hit targets.
     if tabs.is_empty() { return None; }
-    let row_h = profile.row_height(avail_h, tabs.len(), s, floor);
+    // Offset/focus is dynamic; pitch and both label metrics only depend on these inputs.
+    let key = (profile as u8, avail_h.to_bits(), tabs.len(), s.to_bits(), pad_x.to_bits());
+    type RailMetrics = ((u8, u32, usize, u32, u32), (f32, [(f32, f32); 2]));
+    let metrics_id = ui.make_persistent_id("sp-properties-pitch-labels-v1");
+    let (row_h, labels) = ui.ctx().data_mut(|d| {
+        if let Some((_, hit)) = d.get_temp::<RailMetrics>(metrics_id).filter(|(k, _)| *k == key) {
+            return hit;
+        }
+        let value = (profile.row_height(avail_h, tabs.len(), s, floor),
+            [profile.label(false, s, pad_x), profile.label(true, s, pad_x)]);
+        d.insert_temp(metrics_id, (key, value));
+        value
+    });
     let focused = (!locked_tab && !focus.by_pointer)
         .then(|| tabs.iter().position(|tab| Some(tab.id()) == focus.current))
         .flatten();
@@ -1427,6 +1469,7 @@ fn paint_properties_left_rail(
         // The rail has consumed A: entering the form must not submit its first row.
         if enter_on_a && hit.activated {
             focus.set_first_page_entry(true);
+            ui.ctx().request_repaint();
         }
         if hit.focused {
             focus.hide_ring();
@@ -1449,7 +1492,7 @@ fn paint_properties_left_rail(
             nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
         }
         let ink = if emphasized { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
-        let (leading, em) = profile.label(active, s, pad_x);
+        let (leading, em) = labels[active as usize];
         let leading = leading.min(rect.width() * 0.25);
         paint::line(
             &nav_p, pos2(rect.left() + leading, rect.center().y), Align2::LEFT_CENTER,
@@ -2413,8 +2456,10 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         (props_rail_scale, s),
         profile,
     ) {
-        bp.manage.property_tab = selected_tab;
-        ui.ctx().request_repaint();
+        if selected_tab != bp.manage.property_tab || enter_body {
+            bp.manage.property_tab = selected_tab;
+            ui.ctx().request_repaint();
+        }
     }
 
     if f.lb || f.lt || f.rb || f.rt {
@@ -4975,7 +5020,7 @@ mod tests {
             for (dlc, workshop) in [(false,false),(true,true)] {
                 let tabs = visible_property_tabs(dlc, workshop);
                 assert!(tabs.contains(&GamePropertiesTab::Compatibility));
-                for &active in &tabs {
+                for &active in tabs {
                     let ctx = egui::Context::default();
                     let mut focus = Focus::default();
                     focus.current = Some(active.id());
@@ -5078,7 +5123,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (17, "Live game title"),
                     tab, &tabs, false, (1.9, 1.8), RailProfile::OdinWide), None);
-                for &visible in &tabs { assert!(focus.exists(visible.id())); }
+                for &visible in tabs { assert!(focus.exists(visible.id())); }
                 assert!(!focus.exists(Dlc.id()) && !focus.exists(Workshop.id()));
                 selected_bounds = ui.ctx().read_response(tab.id()).unwrap().rect;
             });
@@ -5472,6 +5517,46 @@ mod tests {
             visit(&clipped.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn w36a_review_still_starts_on_cancel_after_warming_gear_cache() {
+        let ctx = egui::Context::default();
+        let game = w20_gear_uninstall_fixture(42);
+        let cancel = Id::unique(("w36a-uninstall-cancel", game.app_id));
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut model = sample_game_gear_model(false, true);
+            model.app_id = game.app_id;
+            let a = cached_gear_rows(ui, &model, GearMenuView::Manage);
+            let b = cached_gear_rows(ui, &model, GearMenuView::Manage);
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
+            assert_eq!(prepare_uninstall_dialog(ui.ctx(), &mut focus, &game, model.steam_account, cancel), Some(false));
+            assert_eq!(focus.current, Some(cancel));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w36a_cached_gear_rows_do_not_rearm_uninstall_or_rebuild_steady_frames() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut model = sample_game_gear_model(false, true);
+            let before = cached_gear_rows(ui, &model, GearMenuView::Manage);
+            let unchanged = cached_gear_rows(ui, &model, GearMenuView::Manage);
+            assert!(std::sync::Arc::ptr_eq(&before, &unchanged));
+            assert_eq!(before.rows, build_gear_menu_rows(&model, GearMenuView::Manage));
+            assert!(before.rows.iter().any(|r| r.key == "uninstall" && r.danger));
+            // A model hit is not confirmation. A changed capability must retire the row.
+            model.installed = false;
+            let after = cached_gear_rows(ui, &model, GearMenuView::Manage);
+            assert!(!std::sync::Arc::ptr_eq(&before, &after));
+            assert!(!after.rows.iter().any(|r| r.key == "uninstall"));
+        });
+        out.textures_delta.clear();
+        assert!(!gear_open_extent(2.0, 0.0, false).1);
+        assert!(std::ptr::eq(visible_property_tabs(false, true), visible_property_tabs(false, true)));
+        assert!(!visible_property_tabs(false, false).contains(&GamePropertiesTab::Workshop));
     }
 
     fn sample_game_gear_model(is_soundtrack: bool, installed: bool) -> GameGearMenuModel {

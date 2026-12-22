@@ -1577,6 +1577,37 @@ fn take_clip_focus_index(
     paths.position(|path| path.as_deref() == Some(want.as_path()))
 }
 
+// Held by the gallery, invalidated with the album snapshot. It contains inert presentation
+// only: decode handles, write authorization, playback and trim identity are never cached here.
+struct MediaPagePaint {
+    id: AppId,
+    name: String,
+    window: PageWindow,
+    tab: MediaTab,
+    lang: i18n::Lang,
+    valid_album: bool,
+    shared: bool,
+    rows: Vec<MediaItemView>,
+    filter: MediaFilterState,
+}
+impl MediaPagePaint {
+    fn matches(&self, id: AppId, name: &str, win: PageWindow, tab: MediaTab, lang: i18n::Lang,
+        valid: bool, shared: bool, open: bool, count: usize) -> bool {
+        self.id == id && self.name == name && self.window == win && self.tab == tab && self.lang == lang
+            && self.valid_album == valid && self.shared == shared && self.filter.dropdown_open == open
+            && self.filter.total_matching == count
+    }
+}
+fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnOnce() -> String) -> Arc<str> {
+    let id = Id::unique(slot);
+    if let Some((_, hit)) = ui.ctx().data(|d| d.get_temp::<(Id, Arc<str>)>(id)).filter(|(k, _)| *k == version) {
+        return hit;
+    }
+    let text: Arc<str> = make().into();
+    ui.ctx().data_mut(|d| d.insert_temp(id, (version, text.clone())));
+    text
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
@@ -1585,6 +1616,7 @@ pub(in crate::bigpicture) struct Gallery {
     sort: SortOrder,
     pending: Option<oneshot::Receiver<Reply>>,
     album: Option<Album>,
+    page_paint: Option<Arc<MediaPagePaint>>,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
     failed: bool,
@@ -1769,6 +1801,27 @@ fn carousel_owns_arrow(delta: i8, count: usize, modal: bool, fullscreen: bool,
 }
 
 impl Gallery {
+    fn page_paint(&mut self, same: bool, id: AppId, name: &str, window: PageWindow, count: usize) -> Arc<MediaPagePaint> {
+        let album = self.album.as_ref().filter(|a| same && a.at < a.names.len());
+        let valid = album.is_some();
+        let shared = same && self.shared;
+        let open = self.filter_dropdown_open;
+        let lang = i18n::language();
+        if let Some(hit) = &self.page_paint
+            && hit.matches(id, name, window, self.tab, lang, valid, shared, open, count) {
+            return Arc::clone(hit);
+        }
+        let rows = album.map(|a| build_steam_media_items(a, id, name, window, self.tab)).unwrap_or_default();
+        let filter = MediaFilterState {
+            selected_game: Some(if shared { t!("Shared local screenshots").to_owned() } else { name.to_owned() }),
+            dropdown_open: open, total_matching: count,
+        };
+        let entry = Arc::new(MediaPagePaint { id, name: name.to_owned(), window, tab: self.tab,
+            lang, valid_album: valid, shared, rows, filter });
+        self.page_paint = Some(Arc::clone(&entry));
+        entry
+    }
+
     fn matches(&self, owner: u64, game: AppId, root: &Path) -> bool {
         owner as u32 != 0
             && self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == game && r == root)
@@ -1927,7 +1980,7 @@ impl Gallery {
             self.cancel_playback();
             self.tab = MediaTab::Clips;
             // The old snapshot contains screenshots only; a new clip tab needs its first scan.
-            self.album = None;
+            self.page_paint = None; self.album = None;
             self.texture = None;
             self.shot_error = None;
         }
@@ -2113,9 +2166,9 @@ impl Gallery {
                         } else {
                             shot_focus_id()
                         });
-                        ctx.request_repaint();
                     }
                     self.failed = false;
+                    self.page_paint = None;
                     self.album = Some(album);
                     match image {
                         Some(Ok(Some(im))) => {
@@ -2139,7 +2192,7 @@ impl Gallery {
                 Ok(Ok(None)) => {
                     self.failed = false;
                     self.shot_error = None;
-                    self.album = None;
+                    self.page_paint = None; self.album = None;
                     self.texture = None;
                     self.step = 0;
                     self.page_step = 0;
@@ -2147,13 +2200,16 @@ impl Gallery {
                 _ => {
                     self.failed = true;
                     self.shot_error = None;
-                    self.album = None;
+                    self.page_paint = None; self.album = None;
                     self.texture = None;
                     self.step = 0;
                     self.page_step = 0;
                 }
             }
+            // Worker wake caused this frame; update runs after painting. Repaint the installed
+            // snapshot/texture once, rather than polling an unchanged grid or fullscreen preview.
             self.pending = None;
+            ctx.request_repaint();
         }
         let (step, page_step, select_index) = self.take_carousel_steps();
         if step != 0 || page_step != 0 || select_index.is_some() {
@@ -2186,7 +2242,7 @@ impl Gallery {
             && !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none();
         if tab_changed {
             // Never show an obsolete tab's list while its replacement is loading.
-            self.album = None;
+            self.page_paint = None; self.album = None;
         }
         let trim_stamp = self.pending_trim_stamp.take();
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
@@ -2343,9 +2399,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let ready = confirm.reviewed;
             confirm.reviewed = true;
             let kind = confirm.kind;
-            let label = confirm.label.clone();
-            let local_path = confirm.local_path.clone();
-            let target_name = confirm.name.clone();
+            let label = confirm.label.as_str();
+            let local_path = confirm.local_path.as_deref();
+            let target_name = confirm.name.as_os_str();
             let target_id = confirm.file_id;
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
             let card_w = area.width().min(720.0 * s);
@@ -2397,7 +2453,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             y += 38.0 * s;
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), accent_col, inner.width());
             y += 28.0 * s;
-            if let Some(ref path_text) = local_path {
+            if let Some(path_text) = local_path {
                 y = paint::wrapped(&p, pos2(inner.left(), y), path_text, w::font(15.0 * s), dim_col, inner.width(), 2).bottom() + 10.0 * s;
             }
             y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), dim_col, inner.width(), 3).bottom() + 20.0 * s;
@@ -2450,7 +2506,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     ConfirmKind::Delete => {
                         let deleted = !bp.media.shared
                             && target_id.is_some_and(|fid| {
-                                bp.media.album.as_ref().is_some_and(|a| a.delete_verified(target_name.as_os_str(), fid))
+                                bp.media.album.as_ref().is_some_and(|a| a.delete_verified(target_name, fid))
                             });
                         bp.media.confirm = None;
                         bp.media.refresh = true;
@@ -2492,7 +2548,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 trim.reviewed = true;
                 (
                     ready,
-                    trim.label.clone(),
+                    trim.label.as_str(),
                     trim.size_bytes,
                     trim.total_duration_secs,
                     trim.range,
@@ -2529,12 +2585,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"), w::font_bold(24.0 * s), title_col, inner.width());
             y += 32.0 * s;
-            let meta_line = format!(
+            let meta_line = cached_media_caption(ui, "sp-media-trim-caption",
+                Id::unique(("trim", label, range.start_secs, range.end_secs, total_duration_secs, size_bytes, i18n::language() as u8)), || format!(
                 "{label} · {} / {} · {}",
                 recording::format_duration_secs(range.duration_secs()),
                 recording::format_duration_secs(total_duration_secs),
                 recording::format_size_bytes(size_bytes),
-            );
+            ));
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &meta_line, w::font_semibold(16.0 * s), accent_col, inner.width());
             y += 28.0 * s;
 
@@ -2660,8 +2717,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         ctx_bg.request_repaint();
                     });
                     bp.media.cancel_trim(&mut bp.focus);
+                    ui.ctx().request_repaint();
                 }
-                ui.ctx().request_repaint();
             }
             bp.media.update(f.app, ui.ctx(), id, false, false, None);
             return f.view.height();
@@ -2703,7 +2760,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), load_col, stage.width());
                 }
                 if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
-                    let caption = format!("{} / {} · {}", a.at + 1, a.names.len(), a.label);
+                    let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
+                        Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
                 }
@@ -3054,22 +3112,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .state
         .app_name(id)
         .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
-        .unwrap_or(t!("Screenshots"))
-        .to_owned();
-    let total_shots = bp.media.album.as_ref().map_or(0, |a| a.names.len());
+        .unwrap_or(t!("Screenshots"));
+    let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
     let active_idx = bp
         .media
         .album
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let win = page_window(active_idx, total_shots, PAGE_SIZE);
-    let page_items = bp
-        .media
-        .album
-        .as_ref()
-        .filter(|a| a.at < a.names.len())
-        .map(|a| build_steam_media_items(a, id, &game_title, win, bp.media.tab))
-        .unwrap_or_default();
+    let page = bp.media.page_paint(same, id, game_title, win, total_shots);
+    let game_title = page.name.as_str();
+    let page_items = &page.rows;
 
     let mut grid_layout = layout_steam_media_stage(gallery_area, page_items.len(), scale);
     let tab_top = grid_layout.header_rect.bottom() + 8.0 * scale;
@@ -3086,20 +3139,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     // Header game/media filter dropdown pill (opens interactive SteamOS filter dropdown).
-    let filter_state = MediaFilterState {
-        selected_game: Some(if show_shared {
-            t!("Shared local screenshots").to_owned()
-        } else {
-            game_title.clone()
-        }),
-        dropdown_open: bp.media.filter_dropdown_open,
-        total_matching: total_shots,
-    };
     let filter_hit = bp.focus.item(ui, control_id(0), grid_layout.filter_pill_rect, ui.clip_rect(), Place::Page);
     if filter_hit.focused {
         bp.focus.hide_ring();
     }
-    steam_skin_views::paint_filter_dropdown_pill(&p, grid_layout.filter_pill_rect, &filter_state, filter_hit.focused, scale);
+    steam_skin_views::paint_filter_dropdown_pill(&p, grid_layout.filter_pill_rect, &page.filter, filter_hit.focused, scale);
     let mut toggle = false;
     if filter_hit.activated && !bp.focus.moved {
         bp.media.filter_dropdown_open = !bp.media.filter_dropdown_open;
@@ -3539,7 +3583,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     // Interactive Media Filter Dropdown overlay rendered above grid tiles.
     if bp.media.filter_dropdown_open {
         let options: [(&str, bool, Option<bool>, Option<MediaTab>); 5] = [
-            (game_title.as_str(), !show_shared, Some(false), None),
+            (game_title, !show_shared, Some(false), None),
             (t!("Shared local screenshots"), show_shared, Some(true), None),
             (MediaTab::All.label(), bp.media.tab == MediaTab::All, None, Some(MediaTab::All)),
             (MediaTab::Screenshots.label(), bp.media.tab == MediaTab::Screenshots, None, Some(MediaTab::Screenshots)),
@@ -3622,6 +3666,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w36a_media_grid_cache_survives_preview_but_not_page_tab_or_scope_changes() {
+        let mut g = Gallery::default();
+        let win = page_window(0, 10, PAGE_SIZE);
+        let a = g.page_paint(true, 7, "A", win, 10);
+        g.fullscreen = true;
+        let b = g.page_paint(true, 7, "A", win, 10);
+        assert!(Arc::ptr_eq(&a, &b));
+        g.fullscreen = false;
+        let next = g.page_paint(true, 7, "A", page_window(9,10,PAGE_SIZE), 10);
+        assert!(!Arc::ptr_eq(&next, &b));
+        g.tab = MediaTab::Clips;
+        let clips = g.page_paint(true, 7, "A", win, 10);
+        assert!(!Arc::ptr_eq(&next, &clips));
+        g.filter_dropdown_open = true;
+        let open = g.page_paint(true, 7, "A", win, 10);
+        assert!(open.filter.dropdown_open && !Arc::ptr_eq(&clips, &open));
+        let other = g.page_paint(false, 8, "B", page_window(0,0,PAGE_SIZE), 0);
+        assert!(other.rows.is_empty());
+        assert_eq!(other.filter.selected_game.as_deref(), Some("B"));
+    }
+
+
     use super::*;
     use std::time::Duration;
 

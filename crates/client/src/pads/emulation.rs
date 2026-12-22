@@ -39,10 +39,10 @@ impl EmulatedDevice {
 
     /// Exact Odin 3 Armada InputPlumber v0.83.0 advertised target device IDs.
     pub const ARMADA_IP_TARGET_IDS: [&'static str; 4] = [
-        "deck-uhid",
-        "xbox-series",
-        "xb360",
-        "ds5",
+        Self::DeckUhid.inputplumber_target_id(),
+        Self::XboxSeries.inputplumber_target_id(),
+        Self::Xbox360.inputplumber_target_id(),
+        Self::DualSense.inputplumber_target_id(),
     ];
 
     pub const ALL: [Self; 4] = Self::ARMADA_IP_TARGETS;
@@ -63,12 +63,7 @@ impl EmulatedDevice {
 
     /// Canonical InputPlumber v0.83.0 virtual target device identifier.
     pub const fn inputplumber_target_id(self) -> &'static str {
-        match self {
-            Self::DeckUhid => "deck-uhid",
-            Self::XboxSeries => "xbox-series",
-            Self::Xbox360 => "xb360",
-            Self::DualSense => "ds5",
-        }
+        self.armada_target_devices()[0]
     }
 
     /// Exact `SetTargetDevices` array sent by `/usr/libexec/armada/controller-type`
@@ -718,7 +713,10 @@ mod tests {
 
     #[test]
     fn emulated_device_brand_labels_are_locale_independent() {
-        for device in EmulatedDevice::ALL {
+        for (device, id) in EmulatedDevice::ALL.into_iter().zip(EmulatedDevice::ARMADA_IP_TARGET_IDS) {
+            assert_eq!(EmulatedDevice::from_target_id(id), Some(device));
+            assert_eq!(device.armada_target_devices()[0], id);
+            assert_eq!(device.armada_target_devices().contains(&"touchpad"), !device.supports_touchpad());
             assert_eq!(device.label_localized(true), device.label());
             assert_eq!(device.label_localized(false), device.label());
         }

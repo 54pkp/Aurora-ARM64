@@ -332,6 +332,8 @@ struct Drawer {
     closing: bool,
     osk_after_close: Option<OskHandoff>,
     dirty: bool,
+    hud_timer: super::level_hud::LayerHudTimer,
+    hud_wake: Option<Instant>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     // The initial QAM key is replayed after Configure. Do not prime it twice.
@@ -715,6 +717,8 @@ impl Drawer {
             closing: false,
             osk_after_close: None,
             dirty: true,
+            hud_timer: Default::default(),
+            hud_wake: None,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             levels_primed_on_open: false,
@@ -890,13 +894,20 @@ impl Drawer {
             return true;
         }
         let Some([w, h]) = self.size else { return true };
-        if !self.slot {
-            return true;
+        let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
+        let show_hud = self.sheet.quick_access.is_none() && root.level_hud.alive(hud_now);
+        let skin_before = root.skin.active_skin();
+        let reduced = show_hud && super::merged_decky_live_accessibility(
+            &app.prefs, root.settings.ensure_accessibility_loaded()).0;
+        let (hud_changed, wait) = self.hud_timer.poll(
+            &root.level_hud, hud_now, show_hud, reduced, skin_before.is_steam_game_mode());
+        self.dirty |= hud_changed;
+        let Some(rt) = self.runtime.as_mut() else { return false };
+        if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
+            if !rt.host.wake_at(at) { return false; }
         }
-        if self.sheet.quick_access.is_none() && root.level_hud.alive(root.level_hud.presentation_time(main.input(|i| i.time))) {
-            self.dirty = true;
-        }
-        let Some(rt) = self.runtime.as_ref() else { return false };
+        // Keep the dirty bit across frame-slot backpressure.
+        if !self.slot { return true; }
         let ctx = rt.ctx.clone();
         {
             let mut next = rt.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -949,7 +960,6 @@ impl Drawer {
             let acc = root.settings.ensure_accessibility_loaded();
             super::merged_decky_live_accessibility(&app.prefs, acc)
         };
-        let skin_before = root.skin.active_skin();
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             sync_drawer_skin_and_decky_prefs(
@@ -961,12 +971,9 @@ impl Drawer {
                 f32::from(merged_scale_pct) / 100.0,
             );
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
-            let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
-            if bp.quick_access.is_none() && root.level_hud.alive(hud_now) {
-                root.level_hud.paint(ui.ctx(), &app.prefs.theme, hud_now, merged_rm, false, bp.is_steam_skin());
-                if let Some(delay) = root.level_hud.next_frame(hud_now, merged_rm) {
-                    main.request_repaint_after_for(delay, ViewportId::ROOT);
-                }
+            if show_hud {
+                let theme = overlay_hud_theme(&app.prefs.theme, skin_before);
+                root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
             }
             if let Some(editor) = &mut self.editor {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
@@ -1484,6 +1491,45 @@ fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
         .filter_map(move |t| Some((t, notice_elapsed(t.until, now)?))).take(3)
 }
 
+// Only arm earlier deadlines. The worker keeps the earliest WakeAt: after a stale
+// wake (e.g. key-repeat extended the HUD), re-arm the remaining interval once.
+fn next_layer_wake(armed: &mut Option<Instant>, now: Instant, delay: Option<Duration>) -> Option<Instant> {
+    if armed.is_some_and(|old| old <= now) { *armed = None; }
+    let at = now.checked_add(delay?)?;
+    if armed.is_none_or(|old| at + Duration::from_millis(1) < old) {
+        *armed = Some(at);
+        Some(at)
+    } else { None }
+}
+
+fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
+    super::steam_skin_switch::resolved_frame_theme(base, skin)
+}
+
+#[test]
+fn hud_host_arms_only_real_deadlines_and_recovers_after_repeated_keys() {
+    let now = Instant::now();
+    let mut armed = None;
+    let t = Duration::from_secs(1);
+    assert_eq!(next_layer_wake(&mut armed, now, Some(t)), Some(now + t));
+    assert_eq!(next_layer_wake(&mut armed, now, Some(t)), None);
+    assert_eq!(next_layer_wake(&mut armed, now, Some(t * 2)), None);
+    assert_eq!(next_layer_wake(&mut armed, now + t, Some(t)), Some(now + t * 2));
+    assert_eq!(next_layer_wake(&mut armed, now + t * 2, None), None);
+}
+
+#[test]
+fn hud_on_both_layers_uses_active_frame_palette() {
+    use super::steam_skin_switch::{ActiveSkin, resolved_frame_theme};
+    let base = ui::Theme::daylight();
+    for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+        let got = overlay_hud_theme(&base, skin);
+        let expected = resolved_frame_theme(&base, skin);
+        assert_eq!((got.raised, got.text, got.border, got.accent),
+                   (expected.raised, expected.text, expected.border, expected.accent));
+    }
+}
+
 /// Lightweight non-interactive (`KeyboardInteractivity::None`) `odin_layer`
 /// surface for rendering in-game toast banners when `app.overlay.ingame` is
 /// absent (e.g. OpenGL/SDL/Wayland games or failed `vk_overlay` attach).
@@ -1499,7 +1545,7 @@ struct ToastOverlay {
     next_wake: Option<Instant>,
     last_signature: Vec<(String, String, u64, u32)>,
     last_corner: Option<super::system::notif_rules::ToastCorner>,
-    had_hud: bool,
+    hud_timer: super::level_hud::LayerHudTimer,
     damage: damage::Damage,
 }
 
@@ -1546,7 +1592,7 @@ impl ToastOverlay {
             clock: NoticeClock { root: main_now, sampled: opened },
             next_wake: None,
             last_signature: Vec::new(),
-            had_hud: false,
+            hud_timer: Default::default(),
             last_corner: None,
             damage: damage::Damage::default(),
         })
@@ -1615,13 +1661,8 @@ impl ToastOverlay {
         let has_renderable = !toasts.is_empty();
         let hud_now = hud.presentation_time(root_now);
         let hud_active = show_hud && hud.alive(hud_now);
-        if hud_active {
-            if let Some(delay) = hud.next_frame(hud_now, reduced) {
-                main.request_repaint_after_for(delay, ViewportId::ROOT);
-            }
-        }
-        self.dirty |= hud_active || self.had_hud;
-        self.had_hud = hud_active;
+        let (hud_changed, hud_delay) = self.hud_timer.poll(hud, hud_now, hud_active, reduced, steam);
+        self.dirty |= hud_changed;
         if !hud_active && (!has_renderable || app.overlay.ingame.is_some()) {
             self.close();
             return true;
@@ -1635,15 +1676,9 @@ impl ToastOverlay {
             let d = Duration::from_millis(u64::from(d.max(1)));
             delay = Some(delay.map_or(d, |old: Duration| old.min(d)));
         }
-        if hud_active && let Some(d) = hud.next_frame(hud_now, reduced) {
-            delay = Some(delay.map_or(d, |old| old.min(d)));
-        }
-        if let Some(d) = delay {
-            let at = now_instant + d;
-            if self.next_wake.is_none_or(|old| old <= now_instant || at + Duration::from_millis(1) < old) {
-                if !self.host.wake_at(at) { self.close(); return true; }
-                self.next_wake = Some(at);
-            }
+        if let Some(d) = hud_delay { delay = Some(delay.map_or(d, |old| old.min(d))); }
+        if let Some(at) = next_layer_wake(&mut self.next_wake, now_instant, delay) {
+            if !self.host.wake_at(at) { self.close(); return true; }
         }
         let Some([w, h]) = self.size else {
             if now_instant >= self.configure_deadline {
@@ -1678,7 +1713,11 @@ impl ToastOverlay {
         let occupied = if hud_active { hud.occupied_rect(screen, anchor, hud_now) } else { None };
         let mut out = self.ctx.run_ui(raw, |ui| {
             if app.overlay.ingame.is_none() { paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied); }
-            if hud_active { hud.paint(ui.ctx(), t, hud_now, reduced, false, steam); }
+            if hud_active {
+                use super::steam_skin_switch::ActiveSkin;
+                let skin = if steam { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault };
+                hud.paint_frame(ui.ctx(), &overlay_hud_theme(t, skin), hud_now, reduced, false, steam);
+            }
         });
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -2907,6 +2946,8 @@ mod tests {
             closing: false,
             osk_after_close: None,
             dirty: false,
+            hud_timer: Default::default(),
+            hud_wake: None,
             events: Vec::new(),
             keys: Vec::new(),
             levels_primed_on_open: false,

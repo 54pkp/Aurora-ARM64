@@ -190,7 +190,6 @@ impl HostSafetyPolicy {
         "set_vela_service_enabled",
     ];
     const FORBIDDEN_WRITE_PATH_PREFIXES: &'static [&'static str] = &["/run/vela-npu/power"];
-    #[allow(dead_code)]
     const FORBIDDEN_STEAM_VDF_NAMES: &'static [&'static str] = &[
         "localconfig.vdf",
         "sharedconfig.vdf",
@@ -245,7 +244,6 @@ impl HostSafetyPolicy {
 
     /// True if writing to `path` would violate a host safety redline
     /// (`/run/vela-npu/power/` or Steam VDF files).
-    #[allow(dead_code)]
     pub(in super::super) fn is_forbidden_write_path(path: &str) -> bool {
         let normalized = path.replace('\\', "/").to_ascii_lowercase();
         if Self::names_native_endpoint(&normalized) { return true; }
@@ -421,7 +419,6 @@ impl HostSafetyPolicy {
     /// A view-wide boolean carries neither an owner, a verified content
     /// fingerprint, nor the exact reviewed method and arguments. It cannot
     /// authorize a call. Native scoped replay goes through SessionGrants.
-    #[allow(dead_code)]
     pub(in super::super) fn session_access(
         plugin_name: &str,
         method: &str,
@@ -487,7 +484,7 @@ pub(in super::super) struct LocalPresence {
 }
 
 impl LocalPresence {
-    #[allow(dead_code)] // Used by D02 passive detection diagnostics and unit tests.
+    #[cfg(test)]
     pub(in super::super) fn detect_at(home: &std::path::Path) -> Self {
         let homebrew = home.join("homebrew");
         let services = homebrew.join("services");
@@ -528,12 +525,12 @@ pub(in super::super) enum LoaderCondition {
 impl LoaderCondition {
     /// Official Steam running and uninstalled Loader states must never trigger
     /// a connection or frontend-slot probe.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(in super::super) const fn may_connect(self) -> bool {
         !matches!(self, Self::OfficialSteamRunning | Self::NotInstalled)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(in super::super) const fn is_transient(self) -> bool {
         matches!(
             self,
@@ -541,7 +538,7 @@ impl LoaderCondition {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(in super::super) const fn to_failure(self) -> Failure {
         match self {
             Self::NotInstalled | Self::Stopped => Failure::NoLoader,
@@ -586,7 +583,7 @@ pub(in super::super) const fn classify_failure(failure: Failure, presence: Local
 /// P01a.08: Format a Loader failure and optional diagnostic detail with strict
 /// redaction of proxy URLs, subscription URLs, Bearer/secret tokens, WebDAV
 /// credentials, and Authorization headers.
-#[allow(dead_code)] // Used by diagnostic dumps and unit tests.
+#[cfg(test)]
 pub(in super::super) fn format_loader_error(failure: Failure, detail: Option<&str>) -> String {
     match detail {
         Some(raw) if !raw.trim().is_empty() => format!(
@@ -830,7 +827,8 @@ type NativeNpuAdapter = (
 /// The standalone memory-only host checker has no board adapter. The full
 /// product provides an inherent board binding in system/armada_power.rs.
 /// This fallback never probes the host, regardless of the checker's architecture.
-#[allow(dead_code)] // Selected when the dedicated offline checker omits the board module.
+// Only the board product has an inherent adapter that shadows this fallback.
+#[cfg_attr(all(target_os = "linux", target_arch = "aarch64", not(test)), allow(dead_code))]
 trait OfflineNpu {
     fn native_npu_adapter() -> Option<NativeNpuAdapter> { None }
 }
@@ -1010,7 +1008,7 @@ impl Session {
     /// The host can provide a reviewed table of (name, version, no-argument
     /// method) triples compiled into the application. Never load this from
     /// plugin metadata. Elevated plugins still require native confirmation.
-    #[allow(dead_code)] // Retained for host-configured reviewed read-only method tables and unit tests.
+    #[cfg(test)]
     pub(in super::super) fn set_reviewed_reads(&mut self, reads: &'static [(&'static str, &'static str, &'static str)]) {
         self.reads = reads;
     }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::time::SystemTime;
 
-use super::accessibility::{const_label, label_for};
+use super::accessibility::const_label;
 #[cfg(test)]
 use super::accessibility::fixed_label;
 use serde::{Deserialize, Serialize};
@@ -41,21 +41,11 @@ pub enum AudioDeviceKind {
     UsbAudio,
 }
 
-/// Legacy settings pass only a Chinese/non-Chinese bit. For a non-Chinese
-/// screen, retain its actual language (not just English). A mismatching bit
-/// still permits an explicit English/Chinese call without changing the locale.
-fn audio_label_language(zh_cn: bool) -> i18n::Lang {
-    match (zh_cn, i18n::language()) {
-        (true, _) => i18n::Lang::SimplifiedChinese,
-        (false, i18n::Lang::SimplifiedChinese) => i18n::Lang::English,
-        (false, current) => current,
-    }
-}
-
 impl AudioDeviceKind {
-    /// Keep the original bool-based const API exactly as it was.
-    pub const fn display_name(self, zh_cn: bool) -> &'static str {
-        if zh_cn { self.label_zh_cn() } else { self.label_en() }
+    /// The legacy argument is retained for source compatibility; the current UI
+    /// language controls the label, just as it does for the other settings rows.
+    pub fn display_name(self, _legacy_locale: bool) -> &'static str {
+        i18n::tr(self.label_en())
     }
 
     pub const fn label_en(self) -> &'static str {
@@ -167,17 +157,16 @@ pub struct BluetoothAudioCardInfo {
 
 impl BluetoothAudioCardInfo {
     /// Short localized summary of the active profile mode (`A2DP` vs `HFP/HSP`).
-    pub fn active_mode_label(&self, zh_cn: bool) -> &'static str {
-        let lang = audio_label_language(zh_cn);
+    pub fn active_mode_label(&self, _legacy_locale: bool) -> &'static str {
         let low = self.active_profile.to_ascii_lowercase();
         if low.contains("a2dp") {
-            label_for!(lang, t!("High Fidelity (A2DP)"))
+            i18n::t!("High Fidelity (A2DP)")
         } else if low.contains("headset") || low.contains("hfp") || low.contains("hsp") {
-            label_for!(lang, t!("Handsfree (HFP/HSP)"))
+            i18n::t!("Handsfree (HFP/HSP)")
         } else if low == "off" {
-            label_for!(lang, t!("Off|Bluetooth profile"))
+            i18n::t!("Off|Bluetooth profile")
         } else {
-            label_for!(lang, t!("Default|Bluetooth profile"))
+            i18n::t!("Default|Bluetooth profile")
         }
     }
 }
@@ -1702,8 +1691,8 @@ Clients
                 let zh = active == i18n::Lang::SimplifiedChinese;
                 for kind in kinds {
                     assert_eq!(kind.label_for_lang(active), i18n::tr(kind.label_en()));
-                    assert_eq!(kind.display_name(false), kind.label_en());
-                    assert_eq!(kind.display_name(true), kind.label_zh_cn());
+                    assert_eq!(kind.display_name(false), i18n::tr(kind.label_en()));
+                    assert_eq!(kind.display_name(true), kind.display_name(false));
                     assert_eq!(kind.label_zh_cn(), fixed_label(i18n::Lang::SimplifiedChinese, kind.label_en()));
                 }
                 for (profile, key) in [
@@ -1730,7 +1719,7 @@ Clients
                         };
                         assert_eq!(card.active_mode_label(zh), expected);
                     }
-                    assert_eq!(card.active_mode_label(!zh), fixed_label(audio_label_language(!zh), key));
+                    assert_eq!(card.active_mode_label(!zh), i18n::tr(key));
                 }
                 assert_eq!(active, i18n::language());
             });

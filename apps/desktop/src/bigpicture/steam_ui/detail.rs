@@ -486,6 +486,60 @@ impl DetailPaintStyle {
     }
 }
 
+// One presentation entry per egui context, never one per game in a large library.
+// Cache only inert paint data: artwork readiness, focus routing and mutations remain live.
+type CtaPaint = (Option<&'static str>, String, SpButtonKind, Option<f32>);
+type FactPaint = (String, String, Option<f32>);
+
+struct DetailPaintModel {
+    title: String,
+    cta: CtaPaint,
+    facts: Vec<FactPaint>,
+    tabs: [SpTabItem<'static>; 4],
+}
+
+fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
+    steam: bool, ppp: f32, focus: Option<Id>, gear_owns_input: bool, now: Option<u64>) -> Id {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (1u8, model.app_id, &model.name, model.is_soundtrack, model.active_tab, model.favorite,
+        model.compat_badge as u8, model.cloud_requires_attention).hash(&mut h);
+    std::mem::discriminant(&model.primary_cta).hash(&mut h);
+    match &model.primary_cta {
+        PrimaryCtaKind::Downloading { progress, label } => (progress.to_bits(), label).hash(&mut h),
+        PrimaryCtaKind::Running { can_resume } => can_resume.hash(&mut h),
+        PrimaryCtaKind::SoundtrackBrowse { downloaded } => downloaded.hash(&mut h),
+        _ => {}
+    }
+    (&model.cloud_status, &model.last_played, model.last_played_unix, &model.play_time,
+        &model.developer_publisher, model.achievements_unlocked, model.achievements_total,
+        model.friends_playing.len(), model.activities.is_empty()).hash(&mut h);
+    // Date changes at the year boundary, or when a future timestamp becomes valid.
+    (now.map(|t| t / 86400), model.last_played_unix.zip(now).is_some_and(|(t,n)| t <= n),
+        i18n::language() as u8, focus, gear_owns_input, steam).hash(&mut h);
+    (view.width().to_bits(), view.height().to_bits(), style.scale.to_bits(), ppp.to_bits(),
+        style.native_rail, style.native_ambient, style.high_contrast).hash(&mut h);
+    // Scroll translation is deliberately absent: it moves geometry but does not change labels.
+    Id::unique(("sp-detail-model-version", h.finish()))
+}
+
+fn detail_paint_model(ui: &Ui, model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
+    steam: bool, focus: Option<Id>, gear: bool, now: Option<u64>) -> std::sync::Arc<DetailPaintModel> {
+    let version = detail_paint_version(model, view, style, steam, ui.ctx().pixels_per_point(), focus, gear, now);
+    let slot = Id::unique("sp-detail-draw-model-v1");
+    type Cached = (Id, std::sync::Arc<DetailPaintModel>);
+    if let Some((_, hit)) = ui.ctx().data(|d| d.get_temp::<Cached>(slot)).filter(|(v, _)| *v == version) {
+        return hit;
+    }
+    let built = std::sync::Arc::new(DetailPaintModel {
+        title: model.name.clone(), cta: resolve_primary_cta(model),
+        facts: detail_metadata_entries(model, style.native_rail, now),
+        tabs: detail_tab_items(model, style.native_rail, i18n::language() == i18n::Lang::SimplifiedChinese),
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(slot, (version, built.clone())));
+    built
+}
+
 /// Authoritative SteamOS Game Mode Game Detail renderer invoked from `screens::game()`.
 /// Returns `(total_content_height, Option<GameDetailAction>)`.
 pub(crate) fn draw(
@@ -560,6 +614,10 @@ fn draw_inner(
     let view = input.view;
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
         .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
+    let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|d| d.as_secs());
+    let prepared = detail_paint_model(ui, model, view, style, input.steam_launcher,
+        bp.focus.current, gear_owns_input, now_unix);
     let top = input.top;
     let clip = ui.clip_rect();
 
@@ -614,7 +672,7 @@ fn draw_inner(
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
     let play_hit =
-        detail_primary_cta_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style);
+        paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta);
     if play_hit.activated && action.is_none() {
         action = Some(GameDetailAction::PrimaryCta);
     }
@@ -638,9 +696,7 @@ fn draw_inner(
     }
 
     // Middle inline metadata on the same horizontal row.
-    let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
-        .map(|d| d.as_secs());
-    paint_inline_metadata(ui.painter(), layout.stats_rect, model, style, now_unix);
+    paint_detail_facts(ui.painter(), layout.stats_rect, &prepared.facts, style);
 
     // Right-aligned `48×48px` icon-only squares (strictly ZERO text pills).
     if model.is_soundtrack {
@@ -696,7 +752,7 @@ fn draw_inner(
     if caption_below_cover {
         let caption = Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s));
         if caption.intersect(clip).is_positive() {
-            paint::wrapped(ui.painter(), caption.min, &model.name, w::font_bold(20.0 * s),
+            paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
                 SpPalette::HIGH_EMPHASIS, content_w, 2);
         }
         strip_top = caption.bottom();
@@ -718,9 +774,7 @@ fn draw_inner(
         let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
         ui.painter().rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     }
-    let tab_items = detail_tab_items(
-        model, style.native_rail, i18n::language() == i18n::Lang::SimplifiedChinese,
-    );
+
 
     let compat_addon = detail_game_info_addon(model.compat_badge, model.is_soundtrack, style.native_rail);
     if let Some(idx) = detail_tab_strip(
@@ -728,7 +782,7 @@ fn draw_inner(
         &mut bp.focus,
         tab_bar_rect,
         clip,
-        &tab_items,
+        &prepared.tabs,
         model.active_tab.index(),
         input.glyph_family,
         style,
@@ -1065,19 +1119,26 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
     }
 }
 
+#[cfg(test)]
 fn detail_primary_cta_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
     model: &GameDetailModel, style: DetailPaintStyle,
 ) -> super::super::focus::Hit {
-    let (icon, label, kind, progress) = resolve_primary_cta(model);
+    paint_model_cta(ui, focus, id, rect, clip, model, style, &resolve_primary_cta(model))
+}
+
+fn paint_model_cta(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    model: &GameDetailModel, style: DetailPaintStyle, (icon, label, kind, progress): &CtaPaint,
+) -> super::super::focus::Hit {
     if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
-        detail_installed_play_button(ui, focus, id, rect, clip, &label, style)
+        detail_installed_play_button(ui, focus, id, rect, clip, label, style)
     } else if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Install)
         && style.native_ambient && !style.high_contrast
     {
-        detail_native_install_button(ui, focus, id, rect, clip, &label, style.scale)
+        detail_native_install_button(ui, focus, id, rect, clip, label, style.scale)
     } else {
-        primitives::sp_button(ui, focus, id, rect, clip, icon, &label, kind, progress, style.scale)
+        primitives::sp_button(ui, focus, id, rect, clip, *icon, label, *kind, *progress, style.scale)
     }
 }
 
@@ -1833,15 +1894,20 @@ fn detail_metadata_entries(
     entries
 }
 
+#[cfg(test)]
 fn paint_inline_metadata(
     p: &Painter, stats_rect: Rect, model: &GameDetailModel, style: DetailPaintStyle, now_unix: Option<u64>,
 ) {
+    let facts = detail_metadata_entries(model, style.native_rail, now_unix);
+    paint_detail_facts(p, stats_rect, &facts, style);
+}
+
+fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], style: DetailPaintStyle) {
     let DetailPaintStyle { scale: s, native_rail, .. } = style;
     if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
         return;
     }
     if !stats_rect.intersect(p.clip_rect()).is_positive() { return; }
-    let entries = detail_metadata_entries(model, native_rail, now_unix);
     if entries.is_empty() { return; }
 
     // The reference uses a separate 24px caption and ~30px fact value on
@@ -3755,6 +3821,42 @@ mod tests {
             collect_shapes(&clipped.shape, &mut flat);
         }
         flat.into_iter().cloned().collect()
+    }
+
+    #[test]
+    fn w36a_detail_model_hits_across_scroll_and_retires_on_visual_changes() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let mut model = sample_game_model(DetailTab::Activity);
+            let style = DetailPaintStyle::for_frame(ui, 1.0, Some(false));
+            let read = |m: &GameDetailModel, v: Rect, s, steam, focus|
+                detail_paint_model(ui, m, v, s, steam, focus, false, Some(200));
+            let a = read(&model, view, style, true, None);
+            let b = read(&model, view.translate(vec2(0.0, -180.0)), style, true, None);
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
+            let changed = |old: &std::sync::Arc<DetailPaintModel>, new: std::sync::Arc<DetailPaintModel>| {
+                assert!(!std::sync::Arc::ptr_eq(old, &new)); new
+            };
+            model.app_id += 1;
+            let b = changed(&a, read(&model, view, style, true, None));
+            model.primary_cta = PrimaryCtaKind::Install;
+            let b = changed(&b, read(&model, view, style, true, None));
+            model.primary_cta = PrimaryCtaKind::Downloading { progress: 0.25, label: String::new() };
+            let b = changed(&b, read(&model, view, style, true, None));
+            assert_eq!(b.cta.3, Some(0.25));
+            let focus = Some(detail_play_id(model.app_id));
+            let b = changed(&b, read(&model, view, style, true, focus));
+            let narrow = view.shrink(16.0);
+            let b = changed(&b, read(&model, narrow, style, true, focus));
+            model.name.push('!');
+            model.play_time.push('!');
+            let b = changed(&b, read(&model, narrow, style, true, focus));
+            assert_eq!(b.title, model.name);
+            assert!(b.facts.iter().any(|(_,v,_)| v == &model.play_time));
+            changed(&b, read(&model, narrow, style, false, focus));
+        });
+        out.textures_delta.clear();
     }
 
     fn sample_game_model(active_tab: DetailTab) -> GameDetailModel {

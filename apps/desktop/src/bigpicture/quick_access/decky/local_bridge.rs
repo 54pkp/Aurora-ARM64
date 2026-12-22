@@ -36,16 +36,16 @@ pub(super) use manager::{
 };
 
 use std::collections::BTreeMap;
+#[cfg(any(target_os = "linux", test))]
 use std::fs;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
 const DECKY_LOADER_PORT: u16 = 1337;
-#[allow(dead_code)]
 const MIN_UNPRIVILEGED_PORT: u16 = 1024;
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 const MAX_TREE_DEPTH: usize = 32;
 
 pub(super) const MAX_HTTP_STREAMS_PER_VIEW: usize = 8;
@@ -60,14 +60,12 @@ const MAX_STREAM_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_OPEN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoopbackScheme {
     Http,
     Ws,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoopbackTarget {
     pub scheme: LoopbackScheme,
@@ -76,7 +74,6 @@ pub(super) struct LoopbackTarget {
     pub path: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LoopbackPolicy {
     /// Listener must belong to a Loader-owned plugin subtree matching `plugin_name`
@@ -110,16 +107,17 @@ fn loopback_policy_for_plugin(plugin_name: &str, port: u16) -> LoopbackPolicy {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifiedLoopbackListener {
     pub pid: u32,
+    #[cfg(test)]
     pub inode: u64,
+    #[cfg(test)]
     pub port: u16,
+    #[cfg(test)]
     pub ipv6: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoopbackVerifyError {
     InvalidUrl,
@@ -186,7 +184,6 @@ pub(super) enum LoopbackStreamEvent {
 /// Shared `reqwest::Client` for generalized loopback HTTP proxy requests.
 /// Always bypasses system proxies and disables redirects so loopback calls
 /// never escape to external networks.
-#[allow(dead_code)]
 pub(super) fn loopback_http_client() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
@@ -220,7 +217,6 @@ pub(super) fn loopback_stream_client() -> Option<&'static reqwest::Client> {
 }
 
 /// Parse and validate a loopback-only `http://` or `ws://` target URL.
-#[allow(dead_code)]
 pub(super) fn parse_loopback_target(raw: &str) -> Result<LoopbackTarget, LoopbackVerifyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
@@ -272,7 +268,7 @@ pub(super) fn parse_loopback_target(raw: &str) -> Result<LoopbackTarget, Loopbac
     })
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 struct ProcListenRow {
     ip: String,
     port: u16,
@@ -281,7 +277,7 @@ struct ProcListenRow {
     ipv6: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_net_listen(table: &str, ipv6: bool) -> Result<Vec<ProcListenRow>, LoopbackVerifyError> {
     let mut lines = table.lines();
     let header = lines.next().ok_or(LoopbackVerifyError::UnreadableProcfs)?;
@@ -314,7 +310,7 @@ fn parse_proc_net_listen(table: &str, ipv6: bool) -> Result<Vec<ProcListenRow>, 
     Ok(rows)
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn is_loopback_proc_ip(ip: &str, ipv6: bool) -> bool {
     if ipv6 {
         matches!(
@@ -326,6 +322,7 @@ fn is_loopback_proc_ip(ip: &str, ipv6: bool) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_wildcard_proc_ip(ip: &str, ipv6: bool) -> bool {
     if ipv6 {
         ip == "00000000000000000000000000000000"
@@ -334,7 +331,7 @@ fn is_wildcard_proc_ip(ip: &str, ipv6: bool) -> bool {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn read_proc_status_ids(proc_root: &Path, pid: u32) -> Result<(u32, u32), LoopbackVerifyError> {
     let text = fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
         .map_err(|_| LoopbackVerifyError::UnreadableProcfs)?;
@@ -354,7 +351,7 @@ fn read_proc_status_ids(proc_root: &Path, pid: u32) -> Result<(u32, u32), Loopba
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn find_pid_for_inode(proc_root: &Path, inode: u64) -> Result<u32, LoopbackVerifyError> {
     let needle = format!("socket:[{inode}]");
     let mut found = None;
@@ -383,7 +380,7 @@ fn find_pid_for_inode(proc_root: &Path, inode: u64) -> Result<u32, LoopbackVerif
     found.ok_or(LoopbackVerifyError::NotListening)
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn verify_loader_plugin_subtree(
     proc_root: &Path,
     pid: u32,
@@ -432,7 +429,7 @@ fn verify_loader_plugin_subtree(
 
 /// Verify a loopback listener in `proc_root` against `policy` without any
 /// per-plugin version or SHA-256 hash pins.
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn verify_loopback_listener_in_proc(
     proc_root: &Path,
     target: &LoopbackTarget,
@@ -519,8 +516,11 @@ pub(super) fn verify_loopback_listener_in_proc(
     }
     Ok(VerifiedLoopbackListener {
         pid,
+        #[cfg(test)]
         inode: listen.inode,
+        #[cfg(test)]
         port: listen.port,
+        #[cfg(test)]
         ipv6: listen.ipv6,
     })
 }
@@ -552,6 +552,7 @@ pub(super) fn verify_loopback_listener(
 /// Ownership check accepts either:
 /// 1. A Loader-owned plugin subtree matching `plugin_name`, OR
 /// 2. A same-UID user daemon or allowlisted root `mihomo`/`clash` daemon.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn verify_loopback_ws_in_proc(
     proc_root: &Path,
     plugin_name: &str,
@@ -1194,6 +1195,7 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
         .unwrap();
         assert_eq!(wc_verified.pid, 200);
         assert_eq!(wc_verified.inode, 5001);
+        assert_eq!(wc_verified.port, 8887);
 
         // Wrong plugin name is rejected.
         assert_eq!(

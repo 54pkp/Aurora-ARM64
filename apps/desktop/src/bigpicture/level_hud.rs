@@ -156,6 +156,12 @@ impl LevelHud {
     }
 
     pub(super) fn paint(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
+        self.paint_frame(ctx, theme, now, reduced, qam, steam);
+        if !qam && let Some(wait) = self.next_frame(now, reduced) { ctx.request_repaint_after(wait); }
+    }
+
+    /// Layer-Shell owns its monotonic wake; don't also start an egui repaint loop.
+    pub(super) fn paint_frame(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
         let Some(alpha) = self.alpha(now, reduced, qam) else { return };
         let e = self.entry.unwrap();
         let (label, value, percent) = e.kind.display();
@@ -181,17 +187,47 @@ impl LevelHud {
                     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f32::from(pct) / 100.0, bar.height())), 2, fill.gamma_multiply(alpha));
                 }
             });
-        if let Some(delay) = self.next_frame(now, reduced) { ctx.request_repaint_after(delay); }
     }
 
+    // Animate only transitions. A static card has one deadline, to fade or disappear.
     pub(super) fn next_frame(&self, now: f64, reduced: bool) -> Option<Duration> {
         let e = self.entry.filter(|_| self.alive(now))?;
-        let until = if !reduced && (now < e.start + FADE_IN || now >= e.last + LIFETIME - FADE_OUT) { 0.016 }
-            else if reduced { e.last + LIFETIME - now } else { e.last + LIFETIME - FADE_OUT - now };
-        Some(Duration::from_secs_f64(until.max(0.001)))
+        let end = e.last + LIFETIME;
+        let fade_at = end - FADE_OUT;
+        let seconds = if reduced { end - now }
+            else if now < e.start + FADE_IN { (e.start + FADE_IN - now).min(0.016) }
+            else if now < fade_at { fade_at - now }
+            else { (end - now).min(0.016) };
+        Some(Duration::from_secs_f64(seconds).max(Duration::from_nanos(1)))
     }
 }
 
+
+/// Per-surface timer. Repeated ROOT logic ticks must not move the next deadline
+/// forward or submit copies of the same resident card. Removing the card dirties once.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct LayerHudTimer {
+    shown: Option<(Kind, u64, bool, bool)>,
+    next: Option<f64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LayerHudTimer {
+    pub(super) fn poll(&mut self, hud: &LevelHud, now: f64, visible: bool, reduced: bool, steam: bool)
+        -> (bool, Option<Duration>)
+    {
+        let shown = hud.entry.filter(|_| visible && hud.alive(now))
+            .map(|e| (e.kind, e.last.to_bits(), reduced, steam));
+        let dirty = self.shown != shown || self.next.is_some_and(|deadline| now >= deadline);
+        if dirty {
+            self.shown = shown;
+            self.next = shown.and_then(|_| hud.next_frame(now, reduced))
+                .map(|wait| now + wait.as_secs_f64());
+        }
+        (dirty, self.next.map(|at| Duration::from_secs_f64((at - now).max(0.0))))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +265,40 @@ mod tests {
         h.needs_audio_refresh(5.0);
         assert!(h.entry.is_none());
         assert!(h.next_frame(5.0, false).is_none());
+    }
+
+    #[test]
+    fn layer_timer_sleeps_through_residence_and_erases_once() {
+        let mut h = LevelHud::default();
+        let mut timer = LayerHudTimer::default();
+        h.show(volume(15), 0.0);
+        assert_eq!(timer.poll(&h, 0.0, true, false, true), (true, Some(Duration::from_millis(16))));
+        assert!(!timer.poll(&h, 0.008, true, false, true).0);
+        assert_eq!(h.next_frame(0.149, false), Some(Duration::from_millis(1)));
+        assert_eq!(timer.poll(&h, 0.15, true, false, true), (true, Some(Duration::from_millis(1350))));
+        assert!(!timer.poll(&h, 1.0, true, false, true).0);
+        assert!(timer.poll(&h, 1.5, true, false, true).0);
+        assert_eq!(h.next_frame(1.799, false), Some(Duration::from_millis(1)));
+        assert_eq!(timer.poll(&h, 1.8, true, false, true), (true, None));
+        assert_eq!(timer.poll(&h, 2.0, true, false, true), (false, None));
+    }
+
+    #[test]
+    fn reduced_hud_updates_on_receipts_not_ready_ticks_and_clears_at_expiry() {
+        let mut h = LevelHud::default();
+        let mut timer = LayerHudTimer::default();
+        h.show(volume(0), 2.0);
+        assert_eq!(timer.poll(&h, 2.0, true, true, false), (true, Some(Duration::from_millis(1800))));
+        for n in 1..100 {
+            assert!(!timer.poll(&h, 2.0 + f64::from(n) / 100.0, true, true, false).0);
+        }
+        h.show(volume(5), 3.0);
+        assert!(timer.poll(&h, 3.0, true, true, false).0);
+        assert!(timer.poll(&h, 3.1, true, true, true).0); // skin switch
+        assert!(!timer.poll(&h, 3.8, true, true, true).0); // stale old expiry
+        assert_eq!(timer.poll(&h, 4.8, true, true, true), (true, None));
+        assert_eq!(h.next_frame(4.8, true), None);
+        assert_eq!(timer.poll(&h, 4.9, false, true, true), (false, None));
     }
 
     #[test]

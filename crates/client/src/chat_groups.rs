@@ -192,6 +192,16 @@ pub fn apply_header(group: &mut ChatGroup, h: &CChatRoomGroupHeaderState) {
     }
 }
 
+fn active_voice_count(rooms: &[ChatRoomChannel]) -> u32 {
+    let present: HashSet<_> = rooms.iter().filter(|r| r.voice_allowed)
+        .flat_map(|r| r.members_in_voice.iter().copied()).filter(|id| *id != 0).collect();
+    u32::try_from(present.len()).unwrap_or(u32::MAX)
+}
+
+fn known_voice_target(summary: Option<&CChatRoomGetChatRoomGroupSummaryResponse>, room: ChatRoomId) -> bool {
+    room != 0 && summary.is_some_and(|s| s.chat_rooms.iter().any(|r| r.chat_id() == room && r.voice_allowed()))
+}
+
 pub fn apply_rooms(group: &mut ChatGroup, default_chat_id: ChatRoomId, rooms: &[CChatRoomState]) {
     let old = std::mem::take(&mut group.rooms);
     let mut next: Vec<ChatRoomChannel> = rooms
@@ -216,7 +226,7 @@ pub fn apply_rooms(group: &mut ChatGroup, default_chat_id: ChatRoomId, rooms: &[
     if default_chat_id != 0 {
         group.default_chat_id = default_chat_id;
     }
-    group.active_voice_member_count = group.rooms.iter().map(|r| r.members_in_voice.len() as u32).sum();
+    group.active_voice_member_count = active_voice_count(&group.rooms);
 }
 
 pub fn apply_group_state(group: &mut ChatGroup, state: &CChatRoomGroupState, user: Option<&CUserChatRoomGroupState>, me: SteamId) {
@@ -567,6 +577,10 @@ pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id:
                     .await
                 {
                     Ok(info) => {
+                        if known_voice_target(info.group_summary.as_ref(), cid.unwrap_or(info.chat_id())) {
+                            sink(Event::Error("Voice channel is read-only".into()));
+                            return;
+                        }
                         gid = info.group_summary.as_ref().map(|s| s.chat_group_id()).unwrap_or(0);
                         if cid.is_none() && info.chat_id() != 0 {
                             cid = Some(info.chat_id());
@@ -613,11 +627,12 @@ fn invite_info_from_summary(
     kick_expires: u32,
     expires: u32,
     already_member: bool,
-) -> GroupInviteInfo {
+) -> Result<GroupInviteInfo, String> {
+    if known_voice_target(summary, chat_id) { return Err("Voice channel is read-only".into()); }
     let gid = summary.map(|s| s.chat_group_id()).unwrap_or(0);
     let raw_name = summary.map(|s| s.chat_group_name()).unwrap_or("");
     let name = if raw_name.trim().is_empty() { format!("Group #{gid}") } else { raw_name.to_string() };
-    GroupInviteInfo {
+    Ok(GroupInviteInfo {
         key,
         group_id: gid,
         chat_id,
@@ -628,7 +643,7 @@ fn invite_info_from_summary(
         kick_expires,
         expires,
         already_member,
-    }
+    })
 }
 
 pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sink: Sink) {
@@ -641,7 +656,8 @@ pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sin
                     &CChatRoomGetInviteLinkInfoRequest { invite_code: Some(code) },
                 )
                 .await
-                .map(|r| {
+                .map_err(|e| e.to_string())
+                .and_then(|r| {
                     invite_info_from_summary(
                         key.clone(),
                         r.group_summary.as_ref(),
@@ -651,8 +667,7 @@ pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sin
                         r.time_expires(),
                         r.user_chat_group_state.is_some(),
                     )
-                })
-                .map_err(|e| e.to_string()),
+                }),
             GroupInviteRef::Direct { group_id, chat_id } => conn
                 .call::<_, CChatRoomGetInviteInfoResponse>(
                     "ChatRoom.GetInviteInfo#1",
@@ -664,7 +679,8 @@ pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sin
                     },
                 )
                 .await
-                .map(|r| {
+                .map_err(|e| e.to_string())
+                .and_then(|r| {
                     invite_info_from_summary(
                         key.clone(),
                         r.group_summary.as_ref(),
@@ -674,8 +690,7 @@ pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sin
                         0,
                         false,
                     )
-                })
-                .map_err(|e| e.to_string()),
+                }),
         };
         sink(Event::GroupInviteResolved { key, result });
     });
@@ -1096,6 +1111,20 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_roster_and_invite_targets_are_room_typed() {
+        let room = |voice_allowed, members_in_voice| ChatRoomChannel { voice_allowed, members_in_voice, ..Default::default() };
+        assert_eq!(active_voice_count(&[room(true, vec![2, 2, 0]), room(true, vec![2, 3]), room(false, vec![9])]), 2);
+        let summary = CChatRoomGetChatRoomGroupSummaryResponse {
+            chat_rooms: vec![CChatRoomState { chat_id: Some(8), voice_allowed: Some(true), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(known_voice_target(Some(&summary), 8));
+        assert!(!known_voice_target(Some(&summary), 0));
+        assert!(!known_voice_target(Some(&summary), 9));
+        assert!(invite_info_from_summary(String::new(), Some(&summary), 8, false, 0, 0, false).is_err());
+    }
 
     #[test]
     fn avatar_url_restricts_ugc_urls_to_trusted_steam_https_hosts() {

@@ -9,6 +9,19 @@ use super::{paint, w};
 use egui::{Align2, pos2};
 
 // A malformed snapshot must never drive a slider or a write past 100%.
+fn host_snapshot_needs_settle(output: bool, light: bool, mute: bool, bluetooth: bool) -> bool {
+    !(output && light && mute && bluetooth)
+}
+
+#[test]
+fn stable_host_controls_do_not_schedule_another_frame() {
+    assert!(!host_snapshot_needs_settle(true, true, true, true));
+    for changed in 0..4 {
+        let same = std::array::from_fn::<_, 4, _>(|idx| idx != changed);
+        assert!(host_snapshot_needs_settle(same[0], same[1], same[2], same[3]));
+    }
+}
+
 fn clamp_percent(percent: u8) -> u8 {
     percent.min(100)
 }
@@ -205,13 +218,14 @@ fn draw_steam_status_row(
     let p = rows.ui.painter();
     let label_font = w::font_semibold(17.0 * s);
     let detail_font = w::font_medium(15.0 * s);
+    // Skip an unnecessary unwrapped detail layout when the label alone is too wide.
     let label_full = p.layout_no_wrap(label.to_owned(), label_font.clone(), egui::Color32::PLACEHOLDER);
-    let detail_full = p.layout_no_wrap(detail.to_owned(), detail_font.clone(), egui::Color32::PLACEHOLDER);
-    let inline = label_full.rows.len() == 1
-        && detail_full.rows.len() == 1
-        && label_full.size().x + detail_full.size().x + 12.0 * s <= inner_width;
+    let fits_label = label_full.rows.len() == 1 && label_full.size().x + 12.0 * s <= inner_width;
+    let detail_full = fits_label.then(|| p.layout_no_wrap(detail.to_owned(), detail_font.clone(), egui::Color32::PLACEHOLDER));
+    let inline = detail_full.as_ref().is_some_and(|g| g.rows.len() == 1
+        && label_full.size().x + g.size().x + 12.0 * s <= inner_width);
     let (label, detail) = if inline {
-        (label_full, detail_full)
+        (label_full, detail_full.expect("inline requires the measured detail"))
     } else {
         (
             steam_status_galley(p, label, label_font, inner_width, 1),
@@ -508,7 +522,7 @@ impl Panel {
         );
         let (same_output, same_mute, same_light) = self.observe(sys);
         let same_bluetooth = self.observe_bluetooth(sys);
-        if !same_output || !same_light || !same_mute || !same_bluetooth {
+        if host_snapshot_needs_settle(same_output, same_light, same_mute, same_bluetooth) {
             if !same_output {
                 self.cancel();
                 self.reset_app_volume();
@@ -817,7 +831,7 @@ impl Panel {
                 play_sound(bp, f, Cue::FocusMove);
                 ctx.request_repaint();
             }
-            if let Some(source_id) = controls.mic_source_id.clone() {
+            if let Some(source_id) = controls.mic_source_id.as_deref() {
                 let mic_muted = controls.mic_muted.unwrap_or(false);
                 let mic_icon = if mic_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
                 if let Some(next_muted) = qa_toggle(
@@ -830,7 +844,7 @@ impl Panel {
                 ) && !controls.pending_mixer
                 {
                     play_sound(bp, f, Cue::Confirm);
-                    bp.system.set_mic_mute(&source_id, next_muted, &ctx);
+                    bp.system.set_mic_mute(source_id, next_muted, &ctx);
                     ctx.request_repaint();
                 }
             }

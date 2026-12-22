@@ -140,18 +140,6 @@ pub(super) fn format_message_timestamp(unix_secs: u64, tz_offset_secs: i64) -> S
     format!("{hour:02}:{minute:02}")
 }
 
-/// Compatibility wrapper: the bool explicitly selects English or Simplified Chinese.
-#[cfg(test)]
-pub(super) fn format_day_separator(
-    msg_unix_secs: u64,
-    now_unix_secs: u64,
-    tz_offset_secs: i64,
-    zh_cn: bool,
-) -> Option<String> {
-    let lang = if zh_cn { i18n::Lang::SimplifiedChinese } else { i18n::Lang::English };
-    format_day_separator_for_lang(msg_unix_secs, now_unix_secs, tz_offset_secs, lang)
-}
-
 /// Format a transcript day separator in the requested UI language. An unknown
 /// message day has no separator; an unknown current day calls for the full date.
 pub(super) fn format_day_separator_for_lang(
@@ -601,7 +589,16 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     // A room and its parent group can disappear together. A release on the
     // old room's Back row must not also pop the group below it.
     let id = Id::unique(("bp-chat-unavailable", f.app.state.steam_id, bp.page().key()));
-    let hit = compact_row(bp, ui, f, id, rect, icons::CARET_LEFT, t!("Chat unavailable"), t!("Back"));
+    let group_id = match bp.page() {
+        super::Page::Group(g) => Some(g),
+        super::Page::Chat(super::ChatTarget::Group(g, r)) if f.app.state.chat_groups.get(&g)
+            .and_then(|group| group.channel(r)).is_some_and(|room| room.voice_allowed) => Some(g),
+        _ => None,
+    };
+    let voice = group_id.and_then(|g| f.app.state.chat_groups.get(&g))
+        .and_then(crate::builtin::group_chat::voice_summary);
+    let hit = compact_row(bp, ui, f, id, rect, icons::CARET_LEFT,
+        voice.as_deref().unwrap_or_else(|| t!("Chat unavailable")), t!("Back"));
     ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("bp-chat-history-request", bp.in_game())), History::default()));
     if hit.activated && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
         bp.back(f.now);
@@ -909,6 +906,16 @@ pub(super) fn header(
         }
         if used > 0.0 {
             right -= used + 16.0 * s;
+        }
+    }
+    if !rejected && !show_link && let ChatTarget::Group(g, _) = target
+        && let Some(voice) = state.chat_groups.get(&g).and_then(crate::builtin::group_chat::voice_summary)
+    {
+        let width = notice_width(right - center.x, paint::text_width(ui.painter(), &voice, super::w::font_medium(16.0 * s)));
+        if width > 0.0 {
+            let label = paint::line(ui.painter(), pos2(right, center.y), egui::Align2::RIGHT_CENTER,
+                &voice, super::w::font_medium(16.0 * s), f.t.text_dim, width);
+            right = label.left() - 16.0 * s;
         }
     }
     ui.ctx().data_mut(|d| d.insert_temp(key, history));
@@ -1459,26 +1466,26 @@ mod tests {
 
         // Day separators relative to `now` (2024-03-01 12:00 UTC).
         let now_utc = 19_783_u64 * 86_400 + 12 * 3600;
-        assert_eq!(format_day_separator(0, now_utc, 0, false), None);
-        assert_eq!(format_day_separator(now_utc - 3600, now_utc, 0, false).as_deref(), Some("Today"));
-        assert_eq!(format_day_separator(now_utc - 3600, now_utc, 0, true).as_deref(), Some("今天"));
-        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 0, false).as_deref(), Some("Yesterday"));
-        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 0, true).as_deref(), Some("昨天"));
+        assert_eq!(format_day_separator_for_lang(0, now_utc, 0, i18n::Lang::English), None);
+        assert_eq!(format_day_separator_for_lang(now_utc - 3600, now_utc, 0, i18n::Lang::English).as_deref(), Some("Today"));
+        assert_eq!(format_day_separator_for_lang(now_utc - 3600, now_utc, 0, i18n::Lang::SimplifiedChinese).as_deref(), Some("今天"));
+        assert_eq!(format_day_separator_for_lang(leap_evening_utc, now_utc, 0, i18n::Lang::English).as_deref(), Some("Yesterday"));
+        assert_eq!(format_day_separator_for_lang(leap_evening_utc, now_utc, 0, i18n::Lang::SimplifiedChinese).as_deref(), Some("昨天"));
         // Same UTC instant in UTC+8 is already 2024-03-01 ("Today" / "今天")!
-        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 8 * 3600, false).as_deref(), Some("Today"));
-        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 8 * 3600, true).as_deref(), Some("今天"));
+        assert_eq!(format_day_separator_for_lang(leap_evening_utc, now_utc, 8 * 3600, i18n::Lang::English).as_deref(), Some("Today"));
+        assert_eq!(format_day_separator_for_lang(leap_evening_utc, now_utc, 8 * 3600, i18n::Lang::SimplifiedChinese).as_deref(), Some("今天"));
 
         // Earlier in the same year (2024-01-15) omits year; previous year (2023-12-31) includes year.
         let jan_15_2024 = (19_723_u64 + 14) * 86_400 + 3600;
-        assert_eq!(format_day_separator(jan_15_2024, now_utc, 0, false).as_deref(), Some("Jan 15"));
-        assert_eq!(format_day_separator(jan_15_2024, now_utc, 0, true).as_deref(), Some("1月15日"));
+        assert_eq!(format_day_separator_for_lang(jan_15_2024, now_utc, 0, i18n::Lang::English).as_deref(), Some("Jan 15"));
+        assert_eq!(format_day_separator_for_lang(jan_15_2024, now_utc, 0, i18n::Lang::SimplifiedChinese).as_deref(), Some("1月15日"));
 
         let dec_31_2023 = (19_723_u64 - 1) * 86_400 + 3600;
-        assert_eq!(format_day_separator(dec_31_2023, now_utc, 0, false).as_deref(), Some("Dec 31, 2023"));
-        assert_eq!(format_day_separator(dec_31_2023, now_utc, 0, true).as_deref(), Some("2023年12月31日"));
+        assert_eq!(format_day_separator_for_lang(dec_31_2023, now_utc, 0, i18n::Lang::English).as_deref(), Some("Dec 31, 2023"));
+        assert_eq!(format_day_separator_for_lang(dec_31_2023, now_utc, 0, i18n::Lang::SimplifiedChinese).as_deref(), Some("2023年12月31日"));
 
         // Extreme timestamps and offsets never panic.
-        assert!(format_day_separator(u64::MAX, now_utc, i64::MAX, false).is_some());
+        assert!(format_day_separator_for_lang(u64::MAX, now_utc, i64::MAX, i18n::Lang::English).is_some());
         assert_eq!(format_message_timestamp(10, i64::MIN).len(), 5);
     }
 }

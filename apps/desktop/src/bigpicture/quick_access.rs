@@ -1005,11 +1005,46 @@ fn draw_steam_qam_panel(
     outside.is_positive() && ui.interact(outside, qa_id("outside"), Sense::click()).clicked()
 }
 
+// Pending backend reads also send completion events. This slow, bounded fallback
+// covers the race between poll and rendering without occupying every vsync.
+fn qam_wake_delay(animating: bool, poll_pending: bool) -> Option<Duration> {
+    if animating { Some(Duration::from_millis(16)) }
+    else if poll_pending { Some(Duration::from_millis(100)) } else { None }
+}
+
+fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Duration> {
+    (retired_this_frame && !layer).then_some(Duration::from_millis(16))
+}
+
+#[test]
+fn only_the_frame_that_retires_a_root_drawer_wakes_background_focus() {
+    assert_eq!(qam_close_settle_delay(true, false), Some(Duration::from_millis(16)));
+    assert_eq!(qam_close_settle_delay(false, false), None);
+    assert_eq!(qam_close_settle_delay(true, true), None);
+    assert_eq!(qam_close_settle_delay(false, true), None);
+}
+
+fn visible_rail_ids(count: usize) -> &'static [Id] {
+    static IDS: std::sync::LazyLock<[Id; STEAM_RAIL_TABS.len()]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| STEAM_RAIL_TABS[i].tab_id()));
+    &IDS[..count]
+}
+
+#[test]
+fn settled_qam_has_no_timer_and_visible_focus_order_is_stable() {
+    assert_eq!(qam_wake_delay(false, false), None);
+    assert_eq!(qam_wake_delay(false, true), Some(Duration::from_millis(100)));
+    assert_eq!(qam_wake_delay(true, true), Some(Duration::from_millis(16)));
+    for count in 1..=STEAM_RAIL_TABS.len() {
+        assert!(visible_rail_ids(count).iter().copied().eq(STEAM_RAIL_TABS[..count].iter().map(|t| t.tab_id())));
+    }
+}
+
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
     };
-    let (base_theme, s, now) = (f.t.clone(), f.s, f.now);
+    let (s, now) = (f.s, f.now);
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
     if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
@@ -1025,22 +1060,21 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine"))) {
         drawer.display_color = eng;
     }
+    // ROOT painted its page with overlay_blocks_bg before take(). Restore its
+    // focus ring once at the next frame; never poll a retired layer or absent drawer.
     let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
-        if bp.surface != super::PictureSurface::Drawer {
-            ui.ctx().request_repaint();
+        if let Some(wait) = qam_close_settle_delay(drawer.closing.is_some(), bp.surface == super::PictureSurface::Drawer) {
+            ui.ctx().request_repaint_after(wait);
         }
         return;
     };
-    if animating {
-        ui.ctx().request_repaint();
-    }
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
     let stock = matches!(drawer.active_steam_tab(), SteamRailTab::Notifications | SteamRailTab::Friends
         | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
     let gap12 = Gap12::for_surface(ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(), s, steam_skin && stock);
     let mut palette = SteamSkinPalette::steam_deck_dark();
     if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
-    let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
+    let theme = if steam_skin { steam_drawer_theme(&f.t, &palette) } else { f.t.clone() };
     let steam_layout = steam_skin.then(|| rail::compute_qam_layout(screen, s, e, drawer_surface));
     let width = steam_layout.map_or_else(|| (660.0 * s).min(screen.width() * 0.90), |l| l.panel_rect.width());
     if drawer_surface
@@ -1048,6 +1082,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     {
         return;
     }
+    if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
         let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface);
         (layout.panel_rect, clicked, layout.content_pane)
@@ -1091,7 +1126,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         |layout| layout.header_rect,
     );
     let active_rail_tabs = drawer.steam_rail_tabs();
-    let active_rail_ids: Vec<Id> = active_rail_tabs.iter().map(|tab| tab.tab_id()).collect();
+    let active_rail_ids = visible_rail_ids(active_rail_tabs.len());
     let active_steam_tab = drawer.active_steam_tab();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
@@ -1118,7 +1153,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         &mut section.focus,
         steam_skin,
         rail::RailInput {
-            visible_tabs: &active_rail_ids,
+            visible_tabs: active_rail_ids,
             active_tab: if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) },
             decky_subpage,
             dir: input.dir,
@@ -1369,8 +1404,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 // A second event drain can run between poll() and rendering.
                 #[cfg(target_arch = "aarch64")]
                 let ready = {
-                    if bp.decky_pending.poll {
-                        rows.ui.ctx().request_repaint();
+                    if let Some(wait) = qam_wake_delay(false, bp.decky_pending.poll) {
+                        rows.ui.ctx().request_repaint_after(wait);
                     }
                     !bp.decky_pending.poll && !bp.decky_pending.apps && !bp.decky_pending.game
                 };
@@ -2409,10 +2444,13 @@ impl<'a> QamLevelGlyph<'a> {
         match self {
             Self::Brightness => {
                 p.circle_filled(at, 4.5 * s, color);
-                for i in 0..8 {
-                    let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let (sin, cos) = angle.sin_cos();
-                    let dir = vec2(cos, sin);
+                // Shared unit geometry: no repeated trig while a stationary slider is visible.
+                static RAYS: std::sync::LazyLock<[egui::Vec2; 8]> = std::sync::LazyLock::new(||
+                    std::array::from_fn(|i| {
+                        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                        vec2(cos, sin)
+                    }));
+                for &dir in RAYS.iter() {
                     p.line_segment(
                         [at + dir * (7.0 * s), at + dir * (10.5 * s)],
                         Stroke::new(2.0 * s, color),
@@ -3246,8 +3284,10 @@ fn system_rows(
     false
 }
 
-fn level_readout(current: Option<u8>) -> String {
-    current.map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"))
+fn level_readout(current: Option<u8>) -> &'static str {
+    // Host snapshots use u8; preserve existing formatting even for out-of-range inputs.
+    static LABELS: [std::sync::OnceLock<String>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    current.map_or("—", |pct| LABELS[usize::from(pct)].get_or_init(|| format!("{pct}%")).as_str())
 }
 
 #[test]
@@ -3294,7 +3334,7 @@ fn level(
             glyph,
             None,
             label,
-            &value,
+            value,
             frac,
             focused,
             s,

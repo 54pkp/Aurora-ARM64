@@ -203,7 +203,9 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
             (m.from, m.time, 0, m.invite.as_ref()?)
         }
         ChatTarget::Group(group, room) => {
-            let channel = state.chat_groups.get(&group)?.channel(room).filter(|c| !c.voice_allowed)?;
+            let stored = state.chat_groups.get(&group)?;
+            if room == 0 || group == 0 || stored.id != group { return None; }
+            let channel = stored.channel(room).filter(|c| !c.voice_allowed)?;
             let m = state.group_messages.get(&(group, room))?.last()?;
             if !super::chat_history::group_history_current(
                 Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
@@ -934,7 +936,15 @@ mod tests {
             group_invite: None, deleted: false, server_msg: None,
             reactions: vec![], mentioned_me: false, media: vec![],
         });
-        assert!(latest(&state, ChatTarget::Group(3, 4)).is_none());
+        let target = ChatTarget::Group(3, 4);
+        assert!(latest(&state, target).is_none());
+        state.chat_groups.get_mut(&3).unwrap().rooms[0].voice_allowed = false;
+        assert!(latest(&state, target).is_some());
+        state.link = client::Link::Offline;
+        assert!(latest(&state, target).is_none());
+        state.link = client::Link::Online;
+        state.chat_groups.get_mut(&3).unwrap().id = 99;
+        assert!(invite_id(&state, target).is_none());
     }
 
     #[test]

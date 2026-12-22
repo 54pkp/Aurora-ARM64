@@ -655,6 +655,17 @@ impl Guard {
         self.can_locate_floating(pid).then_some(placement)
     }
 
+    /// Enqueue one local input transaction while its Aurora request ticket is
+    /// still current. The Sway samples validate the external window; this
+    /// lock closes the local race with a newer keyboard taking its ticket.
+    pub(crate) fn with_current_focus<R>(&self, send: impl FnOnce() -> R) -> Option<R> {
+        if !self.unchanged() { return None; }
+        if self.ticket == 0 { return self.lease.live().then(send); }
+        let owner = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        let current = ticket_can_deliver(owner.as_ref(), self.ticket, self.initial);
+        self.lease.observe(current).then(send)
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         if !self.lease.live() || !self.owns_ticket() {
             return self.lease.observe(false);
@@ -682,6 +693,10 @@ struct ReturnFocus {
     ticket: u64, app: u32, compositor: i32, original: Option<OwnedWindow>,
     retired: Option<std::time::Instant>,
 }
+fn ticket_can_deliver(record: Option<&ReturnFocus>, ticket: u64, window: OwnedWindow) -> bool {
+    record.is_some_and(|r| r.ticket == ticket && r.retired.is_none() && r.original == Some(window))
+}
+
 static RETURN_FOCUS: std::sync::Mutex<Option<ReturnFocus>> = std::sync::Mutex::new(None);
 
 fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u64 {
@@ -693,6 +708,18 @@ fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u
         retired: original.is_none().then(std::time::Instant::now),
     });
     ticket
+}
+
+#[cfg(test)]
+#[test]
+fn w36a_new_target_generation_or_ticket_rejects_queued_input() {
+    let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::XWayland, xid: Some(4) }, started: 5 };
+    let mut r = ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), retired: None };
+    assert!(ticket_can_deliver(Some(&r), 8, w));
+    assert!(!ticket_can_deliver(Some(&r), 9, w));
+    assert!(!ticket_can_deliver(Some(&r), 8, OwnedWindow { started: 6, ..w }));
+    r.retired = Some(std::time::Instant::now());
+    assert!(!ticket_can_deliver(Some(&r), 8, w));
 }
 
 #[cfg(test)]

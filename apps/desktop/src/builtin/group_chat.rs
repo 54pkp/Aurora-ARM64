@@ -74,6 +74,7 @@ fn check_group_send(
 
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
+    view_owner: Option<SteamId>,
     input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
     pub show_members: bool,
     pub member_filter: String,
@@ -89,6 +90,7 @@ impl Default for GroupUiState {
     fn default() -> Self {
         Self {
             chat_id: None,
+            view_owner: None,
             input: Default::default(),
             show_members: true,
             member_filter: String::new(),
@@ -103,6 +105,15 @@ impl Default for GroupUiState {
 }
 
 impl GroupUiState {
+    fn bind_view_owner(&mut self, owner: SteamId) {
+        if self.view_owner.is_some_and(|old| old != owner) {
+            // A pending invite or draft must not survive logout/account replacement.
+            // A reconnect with the same owner, however, keeps the unsent text.
+            *self = Self::default();
+        }
+        self.view_owner = Some(owner);
+    }
+
     fn bind_member_filter(&mut self, owner: SteamId, group: GroupChatId) {
         if self.member_scope != Some((owner, group)) {
             self.member_scope = Some((owner, group));
@@ -129,6 +140,18 @@ impl GroupUiState {
             bans_requested: false,
         });
     }
+}
+
+/// Status text only: voice information has no join, launch or send action.
+pub(crate) fn voice_summary(group: &ChatGroup) -> Option<String> {
+    (group.active_voice_member_count != 0 || group.rooms.iter().any(|ch| ch.voice_allowed))
+        .then(|| format!("{} · {} · {}", t!("Voice channel"),
+            t!("{n} in voice", n = group.active_voice_member_count), t!("Read-only")))
+}
+
+fn selected_text_room(group: &ChatGroup, requested: Option<ChatRoomId>) -> Option<ChatRoomId> {
+    requested.into_iter().chain([group.default_chat_id]).chain(group.rooms.iter().map(|r| r.id))
+        .find(|id| *id != 0 && group.channel(*id).is_some_and(|c| !c.voice_allowed))
 }
 
 /// Group avatar or colored initials square.
@@ -164,6 +187,7 @@ pub fn group_list_section(
     client: &impl Sender,
     actions: &mut Vec<Action>,
 ) -> Option<GroupChatId> {
+    ui_state.bind_view_owner(state.steam_id);
     let q = filter.trim().to_lowercase();
     let groups: Vec<(&ChatGroup, String)> = state
         .group_list()
@@ -210,8 +234,8 @@ pub fn group_list_section(
             child.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add(egui::Label::new(w::text_medium(&name, 14.0, t.text)).truncate());
-                let sub = if g.active_voice_member_count > 0 {
-                    format!("{} {} · {}", icons::SPEAKER_HIGH, t!("{n} in voice", n = g.active_voice_member_count), t!("{n} members", n = g.active_member_count.max(g.members.len() as u32)))
+                let sub = if let Some(voice) = voice_summary(g) {
+                    format!("{} {} · {}", icons::SPEAKER_HIGH, voice, t!("{n} members", n = g.active_member_count.max(g.members.len() as u32)))
                 } else {
                     t!("{n} members", n = g.active_member_count.max(g.members.len() as u32))
                 };
@@ -265,6 +289,7 @@ pub fn group_list_section(
 
 /// Header action buttons for an open group chat (Save ad-hoc, Invite, Members toggle, Settings menu).
 pub fn header_actions(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, g: &ChatGroup, ui_state: &mut GroupUiState, compact: bool) {
+    ui_state.bind_view_owner(state.steam_id);
     let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
     let name = state.group_display_name(g);
     let r = w::icon_button(ui, t, icons::GEAR, t!("Group settings"), false, 0);
@@ -315,6 +340,7 @@ pub fn group_view(
     in_overlay: bool,
     height: f32,
 ) {
+    ui_state.bind_view_owner(state.steam_id);
     let Some(g) = state.chat_groups.get(&group_id).cloned() else {
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
         return;
@@ -326,12 +352,19 @@ pub fn group_view(
         ui_state.loaded_groups.insert(group_id, std::time::Instant::now());
         client.send(Command::OpenChatGroup { group_id });
     }
-    let active_chat_id = ui_state
-        .chat_id
-        .filter(|cid| g.rooms.iter().any(|r| r.id == *cid && !r.voice_allowed))
-        .or_else(|| g.default_text_channel_id())
-        .unwrap_or(g.default_chat_id);
-    ui_state.chat_id = Some(active_chat_id);
+    let selected = selected_text_room(&g, ui_state.chat_id);
+    ui_state.chat_id = selected;
+    let Some(active_chat_id) = selected else {
+        // A voice-only group is informational. Do not bind a text draft,
+        // request history, or construct a composer for a voice destination.
+        if let Some(summary) = voice_summary(&g) {
+            ui.label(w::text(summary, 14.0, t.text_dim));
+        } else {
+            ui.label(w::text(t!("Chat unavailable"), 14.0, t.text_dim));
+        }
+        channel_bar(ui, t, &g, 0, false, ui_state, client);
+        return;
+    };
 
     let channel = (group_id, active_chat_id);
     if state.online() && active_chat_id != 0
@@ -421,13 +454,9 @@ fn channel_bar(
                 } else {
                     let n = ch.members_in_voice.len();
                     let label = if n > 0 { format!("{} {} ({n})", icons::SPEAKER_HIGH, ch_name) } else { format!("{} {}", icons::SPEAKER_HIGH, ch_name) };
-                    let resp = w::tinted_chip(ui, t, &label, (n > 0).then_some(t.online), false);
-                    let tip = if n > 0 {
-                        t!("{n} in voice channel · Voice chat coming next", n = n)
-                    } else {
-                        t!("Voice channel · Voice chat coming next").to_string()
-                    };
-                    resp.on_hover_text(tip);
+                    // Plain hover-only text; not a button, tab stop or a call action.
+                    ui.add(egui::Label::new(w::text(label, 13.0, if n > 0 { t.online } else { t.text_dim }))
+                        .sense(Sense::hover())).on_hover_text(t!("Read-only"));
                 }
             }
             if can_manage {
@@ -1149,6 +1178,7 @@ fn unban_rows(
 
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
 pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState) {
+    ui_state.bind_view_owner(state.steam_id);
     let Some(mut modal) = ui_state.modal.clone() else { return };
     let mut close = false;
     let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 460.0);
@@ -1549,6 +1579,46 @@ mod tests {
         let client = BanRecorder::default();
         unban_rows(false, 42, 101..=109, &client, |_| panic!("unexpected action"));
         assert!(client.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn voice_status_keys_exist_in_all_shipped_translations() {
+        // English is the literal fallback; do not mutate global locale in parallel tests.
+        for table in [
+            include_str!("../../../../crates/i18n/locales/es.toml"),
+            include_str!("../../../../crates/i18n/locales/fr.toml"),
+            include_str!("../../../../crates/i18n/locales/ru.toml"),
+            include_str!("../../../../crates/i18n/locales/zh-CN.toml"),
+        ] {
+            for key in ["Voice channel", "{n} in voice", "Read-only"] {
+                let prefix = format!("\"{key}\" = ");
+                let translation = table.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap();
+                assert!(translation.trim_matches('"').trim().len() > 0);
+                if key.contains("{n}") { assert_eq!(translation.matches("{n}").count(), 1); }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_rooms_never_bind_a_text_draft_or_fallback_to_a_voice_default() {
+        let mut group = ChatGroup { id: 42, default_chat_id: 7,
+            active_voice_member_count: 13, rooms: vec![
+                model::ChatRoomChannel { id: 7, voice_allowed: true, ..Default::default() }
+            ], ..Default::default() };
+        assert!(voice_summary(&group).unwrap().contains("13"));
+        assert_eq!(selected_text_room(&group, Some(7)), None);
+        group.rooms.push(model::ChatRoomChannel { id: 2, ..Default::default() });
+        assert_eq!(selected_text_room(&group, Some(7)), Some(2));
+        let mut ui = GroupUiState::default();
+        ui.bind_view_owner(10);
+        ui.open_join_link();
+        ui.input.select(10, (42, 2)).push_str("unsent");
+        ui.bind_view_owner(10); // Same-owner reconnect keeps drafts.
+        assert!(ui.input.select(10, (43, 2)).is_empty());
+        assert_eq!(ui.input.select(10, (42, 2)).as_str(), "unsent");
+        ui.bind_view_owner(11);
+        assert!(ui.modal.is_none());
+        assert!(ui.input.select(11, (42, 2)).is_empty());
     }
 
     #[test]

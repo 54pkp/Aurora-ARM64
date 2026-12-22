@@ -775,6 +775,23 @@ impl Installation {
     }
 }
 
+/// Fail closed on incomplete metadata before opening the frontend.
+fn check_target_metadata(expected: &Plugin, manifest: &[u8], package: &[u8]) -> Result<(), Issue> {
+    let plugin = Plugin::parse(manifest, Some(package)).ok_or(Issue::Invalid(MANIFEST))?;
+    if plugin.version.is_none() {
+        return Err(Issue::Invalid(PACKAGE));
+    }
+    if plugin.name != expected.name
+        || plugin.version != expected.version
+        || plugin.root != expected.root
+        || plugin.api_version != expected.api_version
+        || (expected.loaded_version.is_some() && expected.loaded_version != plugin.version)
+    {
+        return Err(Issue::Changed);
+    }
+    Ok(())
+}
+
 fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue> {
     if !inventory::displayable(&expected.name) {
         return Err(Issue::Invalid("name"));
@@ -832,17 +849,7 @@ fn locate(home: &Path, expected: &Plugin) -> Result<(Installation, Node), Issue>
         .ok_or_else(|| skipped_error.unwrap_or(Issue::Missing("manifest name")))?;
     let package = folder.file(PACKAGE)?;
     let package_bytes = package.read(MAX_METADATA)?;
-    let plugin = Plugin::parse(&bytes, Some(&package_bytes)).ok_or(Issue::Invalid(MANIFEST))?;
-    if plugin.version.is_none() {
-        return Err(Issue::Invalid(PACKAGE));
-    }
-    if plugin.version != expected.version
-        || plugin.root != expected.root
-        || plugin.api_version != expected.api_version
-        || (expected.loaded_version.is_some() && expected.loaded_version != plugin.version)
-    {
-        return Err(Issue::Changed);
-    }
+    check_target_metadata(expected, &bytes, &package_bytes)?;
     let dist = folder.dir("dist", "dist")?;
     let entry = dist.file(ENTRY)?;
     let installation = Installation {
@@ -954,6 +961,27 @@ mod tests {
         let b = f.load().unwrap();
         assert_eq!(b.source, FRONTEND);
         assert!(b.grant_fingerprint().is_some());
+    }
+
+    #[test]
+    fn invalid_target_metadata_is_not_a_valid_frontend_identity() {
+        let plugin = Plugin::parse(DESCRIPTION, Some(VERSION)).unwrap();
+        assert_eq!(check_target_metadata(&plugin, b"{", VERSION), Err(Issue::Invalid(MANIFEST)));
+        for bad_package in [b"{".as_slice(), b"{}", br#"{"version":""}"#] {
+            assert_eq!(check_target_metadata(&plugin, DESCRIPTION, bad_package), Err(Issue::Invalid(PACKAGE)));
+        }
+        assert_eq!(check_target_metadata(&plugin, DESCRIPTION, VERSION), Ok(()));
+    }
+
+    #[test]
+    fn corrupt_target_metadata_cannot_yield_a_bundle_and_repair_is_local() {
+        for (name, valid) in [(MANIFEST, DESCRIPTION), (PACKAGE, VERSION)] {
+            let f = Fixture::new();
+            fs::write(f.folder.join(name), b"{").unwrap();
+            assert!(f.load().is_err(), "broken {name} must not produce frontend bytes");
+            fs::write(f.folder.join(name), valid).unwrap();
+            assert_eq!(f.load().unwrap().source, FRONTEND);
+        }
     }
 
     #[test]

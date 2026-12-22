@@ -107,9 +107,7 @@ impl Session {
             && self.active
             && !self.blocked
             && !self.expecting_done
-            && !text.is_empty()
-            && text.len() <= 4000
-            && !text.chars().any(char::is_control)
+            && client::text_request::game_keyboard_wire_text(text, false)
     }
     pub(super) fn commit(&mut self, text: String) -> bool {
         if !self.can_send(&text) {
@@ -122,6 +120,14 @@ impl Session {
         method.commit(self.serial);
         self.revoke(Status::Lost);
         true
+    }
+}
+
+// A detached clipboard restore queue can keep the transport alive, but must
+// never keep the OSK's exclusive input-method resource claimed after close.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(method) = self.method.take() { method.destroy(); }
     }
 }
 
@@ -371,10 +377,7 @@ pub(crate) enum FallbackInjectionPlan {
 }
 
 pub(crate) fn plan_fallback_injection(text: &str) -> Option<FallbackInjectionPlan> {
-    if text.is_empty()
-        || text.len() > 4000
-        || text.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
-    {
+    if !client::text_request::game_keyboard_wire_text(text, true) {
         return None;
     }
     let mut keys = Vec::with_capacity(text.len());
@@ -392,6 +395,8 @@ pub(super) struct ClipboardState {
     offers: Vec<(ZwlrDataControlOfferV1, Vec<String>)>,
     selection: Option<ZwlrDataControlOfferV1>,
     outbound: Vec<u8>,
+    paste_source: Option<ZwlrDataControlSourceV1>,
+    armed: bool,
     served: bool,
     cancelled: bool,
 }
@@ -402,14 +407,20 @@ impl ClipboardState {
             offer.destroy();
         }
         self.selection = None;
+        self.outbound.fill(0);
         self.outbound.clear();
+        self.paste_source = None;
+        self.armed = false;
         self.served = false;
         self.cancelled = false;
     }
 
     fn preferred_text_mime(&self, offer: &ZwlrDataControlOfferV1) -> Option<String> {
         let mimes = self.offers.iter().find(|(o, _)| o.id() == offer.id()).map(|(_, m)| m)?;
-        for wanted in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+        // Do not replace an image, a secret/password-manager selection, or an
+        // offer containing extra formats that a text-only restore would lose.
+        if !restorable_mimes(mimes) { return None; }
+        for wanted in TEXT_MIMES {
             if mimes.iter().any(|m| m == wanted) {
                 return Some(wanted.to_string());
             }
@@ -463,20 +474,149 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
     ]);
 }
 
+const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const PASTE_TIMEOUT: Duration = Duration::from_millis(280);
+
+fn restorable_mimes(mimes: &[String]) -> bool {
+    !mimes.is_empty() && mimes.iter().all(|m| TEXT_MIMES.contains(&m.as_str()))
+}
+
+fn paste_delivery_confirmed(served: bool, still_ours: bool, live_target: bool) -> bool {
+    served && still_ours && live_target
+}
+
+fn write_selection(writer: &mut impl Write, bytes: &[u8]) -> bool {
+    // BrokenPipe, WouldBlock or a partial write followed by an error is NOT
+    // an acknowledgement. A later Send may retry with a fresh descriptor.
+    writer.write_all(bytes).is_ok()
+}
+
+fn write_paste_fd(fd: OwnedFd, bytes: &[u8]) -> bool {
+    let mut file = std::fs::File::from(fd);
+    let raw = file.as_raw_fd();
+    // SAFETY: the descriptor stays owned by file throughout both fcntl calls.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    write_selection(&mut file, bytes)
+}
+
+fn fallback_field_open(state: &State) -> bool {
+    !state.closed && state.text.as_ref().is_some_and(|s| {
+        !s.blocked && !s.active && matches!(s.state, Status::Waiting | Status::Unsupported)
+    })
+}
+
+// A restoration source must outlive the one-shot keyboard connection's
+// normal event queue. The dedicated queue retains *only* the previous plain
+// text offer, never the submitted draft; cancellation ends its ownership.
+struct RestoreOwner {
+    bytes: Vec<u8>,
+    stopped: bool,
+}
+
+impl RestoreOwner {
+    fn data_for(&self, mime: &str) -> Option<&[u8]> {
+        (!self.stopped && TEXT_MIMES.contains(&mime)).then_some(self.bytes.as_slice())
+    }
+
+    fn cancel(&mut self) {
+        self.stopped = true;
+        self.bytes.fill(0);
+    }
+}
+
+impl Drop for RestoreOwner {
+    fn drop(&mut self) { self.bytes.fill(0); }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for RestoreOwner {
+    fn event(state: &mut Self, _: &ZwlrDataControlSourceV1, event: zwlr_data_control_source_v1::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { fd, mime_type, .. } => {
+                // The display queue must remain able to process Cancelled, even
+                // if this reader disappears or stops draining its pipe.
+                if let Some(bytes) = state.data_for(&mime_type) { let _ = write_restore_fd(fd, bytes); }
+            }
+            zwlr_data_control_source_v1::Event::Cancelled => state.cancel(),
+            _ => {}
+        }
+    }
+}
+
+fn write_restore_fd(fd: OwnedFd, mut bytes: &[u8]) -> bool {
+    let mut file = std::fs::File::from(fd);
+    let raw = file.as_raw_fd();
+    // SAFETY: file owns this fd and pfd is exclusively borrowed by poll.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 { return false; }
+    let end = Instant::now() + Duration::from_millis(500);
+    while !bytes.is_empty() {
+        if Instant::now() >= end { return false; }
+        match file.write(bytes) {
+            Ok(0) => return false,
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd { fd: raw, events: libc::POLLOUT, revents: 0 };
+                let ms = end.saturating_duration_since(Instant::now()).as_millis().max(1) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                if rc <= 0 || pfd.revents != libc::POLLOUT { return false; }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+struct PreparedRestore {
+    source: ZwlrDataControlSourceV1,
+    activate: std::sync::mpsc::Sender<()>,
+}
+
+impl PreparedRestore {
+    fn new(conn: &Connection, manager: &ZwlrDataControlManagerV1, bytes: Vec<u8>, mimes: &[String]) -> Option<Self> {
+        let mut queue = conn.new_event_queue::<RestoreOwner>();
+        let source = manager.create_data_source(&queue.handle(), ());
+        for mime in mimes { source.offer(mime.clone()); }
+        let (activate, wait) = std::sync::mpsc::channel();
+        let owned = source.clone();
+        let mut owner = RestoreOwner { bytes, stopped: false };
+        let worker = std::thread::Builder::new().name("aurora-clipboard-restore".into()).spawn(move || {
+            if wait.recv().is_ok() {
+                while !owner.stopped && queue.blocking_dispatch(&mut owner).is_ok() {}
+            }
+            owned.destroy();
+            let _ = queue.flush();
+        });
+        if worker.is_err() { source.destroy(); return None; }
+        Some(Self { source, activate })
+    }
+
+    fn install(self, device: &ZwlrDataControlDeviceV1) {
+        device.set_selection(Some(&self.source));
+        let _ = self.activate.send(());
+    }
+}
+
 impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &ZwlrDataControlSourceV1,
+        source: &ZwlrDataControlSourceV1,
         event: zwlr_data_control_source_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.clipboard.paste_source.as_ref().map(Proxy::id) != Some(source.id()) { return; }
         match event {
-            zwlr_data_control_source_v1::Event::Send { fd, .. } => {
-                let mut file = std::fs::File::from(fd);
-                let _ = file.write_all(&state.clipboard.outbound);
-                state.clipboard.served = true;
+            zwlr_data_control_source_v1::Event::Send { fd, mime_type, .. } if state.clipboard.armed
+                && !state.clipboard.cancelled && fallback_field_open(state)
+                && TEXT_MIMES.contains(&mime_type.as_str()) => {
+                state.clipboard.served |= write_paste_fd(fd, &state.clipboard.outbound);
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 state.clipboard.cancelled = true;
@@ -519,13 +659,15 @@ fn read_offer_utf8(
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     offer.receive(mime, write_fd.as_fd());
     drop(write_fd);
-    let _ = conn.flush();
+    conn.flush().ok()?;
 
     let mut out = Vec::new();
     let mut file = std::fs::File::from(read_fd);
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + Duration::from_millis(120);
-    while Instant::now() < deadline && out.len() < MAX_CLIPBOARD_RESTORE_BYTES {
+    // Require a complete EOF-terminated value. Never overwrite the user's
+    // clipboard with a truncated prefix on timeout, overflow or I/O failure.
+    while Instant::now() < deadline {
         let mut pfd = libc::pollfd {
             fd: file.as_raw_fd(),
             events: libc::POLLIN,
@@ -534,31 +676,33 @@ fn read_offer_utf8(
         let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
         // SAFETY: `pfd` points to a single valid `pollfd` on the stack.
         let rc = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
-        if rc <= 0 {
-            break;
-        }
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+        if rc <= 0 { return None; }
         match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(MAX_CLIPBOARD_RESTORE_BYTES - out.len());
-                out.extend_from_slice(&chunk[..take]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(_) => break,
+            Ok(0) => return std::str::from_utf8(&out).is_ok().then_some(out),
+            Ok(n) if out.len() + n <= MAX_CLIPBOARD_RESTORE_BYTES => out.extend_from_slice(&chunk[..n]),
+            Ok(_) => return None,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+            Err(_) => return None,
         }
     }
-    Some(out)
+    None
 }
 
 fn pump_clipboard_events(
     conn: &Connection,
     queue: &mut EventQueue<State>,
     state: &mut State,
+    guard: &Guard,
     budget: Duration,
 ) {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline && !state.clipboard.served && !state.clipboard.cancelled {
-        let _ = queue.dispatch_pending(state);
+        // Re-check focus before dispatching a possibly delayed Send. Never
+        // re-arm a lost lease or accept requests outside this paste window.
+        if !fallback_field_open(state) || guard.with_current_focus(|| {
+            Instant::now() < deadline && queue.dispatch_pending(state).is_ok()
+        }) != Some(true) { break; }
         if state.clipboard.served || state.clipboard.cancelled {
             break;
         }
@@ -581,7 +725,7 @@ fn pump_clipboard_events(
             }
         }
     }
-    let _ = queue.dispatch_pending(state);
+    state.clipboard.armed = false;
 }
 
 /// Inject fallback text directly via live Wayland `zwp_virtual_keyboard_v1`
@@ -603,20 +747,20 @@ pub(super) fn commit_fallback(
     let Some(seat) = seat else {
         return false;
     };
-    if !target.is_some_and(Guard::unchanged) {
-        return false;
-    }
+    let Some(guard) = target else { return false; };
+    if !fallback_field_open(state) || !guard.unchanged() { return false; }
     let q = queue.handle();
     let Some(vkbd) = create_virtual_keyboard(globals, seat, &q) else {
         return false;
     };
-    let _ = queue.roundtrip(state);
+    if queue.roundtrip(state).is_err() || !fallback_field_open(state) {
+        vkbd.destroy();
+        return false;
+    }
 
     let ok = match plan {
         FallbackInjectionPlan::VirtualKeys(keys) => {
-            if !target.is_some_and(Guard::unchanged) {
-                false
-            } else {
+            let sent = guard.with_current_focus(|| {
                 let mut time_ms: u32 = 1;
                 for (keycode, shift) in keys {
                     if shift {
@@ -630,10 +774,9 @@ pub(super) fn commit_fallback(
                         vkbd.modifiers(0, 0, 0, 0);
                     }
                 }
-                let _ = conn.flush();
-                let _ = queue.roundtrip(state);
-                true
-            }
+                conn.flush().is_ok()
+            }) == Some(true);
+            sent && queue.roundtrip(state).is_ok()
         }
         FallbackInjectionPlan::ClipboardPaste => {
             let Ok(dc_mgr) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&q, 1..=2, ()) else {
@@ -642,59 +785,51 @@ pub(super) fn commit_fallback(
             };
             state.clipboard.reset();
             let device = dc_mgr.get_data_device(seat, &q, ());
-            let _ = queue.roundtrip(state);
+            let ok = (|| -> Option<bool> {
+                queue.roundtrip(state).ok()?;
+                if state.clipboard.cancelled || !fallback_field_open(state) { return None; }
+                let prior_offer = state.clipboard.selection.clone();
+                let restore = if let Some(offer) = &prior_offer {
+                    let mime = state.clipboard.preferred_text_mime(offer)?;
+                    let mimes = &state.clipboard.offers.iter().find(|(o, _)| o.id() == offer.id())?.1;
+                    Some(PreparedRestore::new(conn, &dc_mgr, read_offer_utf8(conn, offer, mime)?, mimes)?)
+                } else { None };
+                queue.roundtrip(state).ok()?;
+                if state.clipboard.selection != prior_offer || state.clipboard.cancelled
+                    || !fallback_field_open(state) || !guard.unchanged() { return None; }
 
-            // Snapshot prior UTF-8 clipboard so we can restore it after Ctrl+V.
-            let prior = state
-                .clipboard
-                .selection
-                .clone()
-                .and_then(|offer| {
-                    let mime = state.clipboard.preferred_text_mime(&offer)?;
-                    read_offer_utf8(conn, &offer, mime)
-                });
-
-            let source = dc_mgr.create_data_source(&q, ());
-            source.offer("text/plain;charset=utf-8".into());
-            source.offer("UTF8_STRING".into());
-            source.offer("text/plain".into());
-            state.clipboard.outbound = text.into_bytes();
-            state.clipboard.served = false;
-            state.clipboard.cancelled = false;
-            device.set_selection(Some(&source));
-            let _ = queue.roundtrip(state);
-
-            let sent = if target.is_some_and(Guard::unchanged) {
-                vkbd.modifiers(MOD_CTRL, 0, 0, 0);
-                vkbd.key(1, EVDEV_KEY_V, 1);
-                vkbd.key(8, EVDEV_KEY_V, 0);
-                vkbd.modifiers(0, 0, 0, 0);
-                let _ = conn.flush();
-                pump_clipboard_events(conn, queue, state, Duration::from_millis(160));
-                true
-            } else {
-                false
-            };
-
-            // Restore prior clipboard if one existed.
-            if let Some(prev_bytes) = prior {
-                let restore = dc_mgr.create_data_source(&q, ());
-                restore.offer("text/plain;charset=utf-8".into());
-                restore.offer("UTF8_STRING".into());
-                restore.offer("text/plain".into());
-                state.clipboard.outbound = prev_bytes;
-                state.clipboard.served = false;
-                state.clipboard.cancelled = false;
-                device.set_selection(Some(&restore));
-                let _ = queue.roundtrip(state);
-                pump_clipboard_events(conn, queue, state, Duration::from_millis(60));
-                restore.destroy();
-            }
-            source.destroy();
+                let source = dc_mgr.create_data_source(&q, ());
+                for mime in TEXT_MIMES { source.offer(mime.to_owned()); }
+                state.clipboard.outbound = text.into_bytes();
+                state.clipboard.paste_source = Some(source.clone());
+                device.set_selection(Some(&source));
+                let ready = queue.roundtrip(state).is_ok() && !state.clipboard.cancelled && fallback_field_open(state);
+                if ready && guard.with_current_focus(|| {
+                    vkbd.modifiers(MOD_CTRL, 0, 0, 0);
+                    vkbd.key(1, EVDEV_KEY_V, 1);
+                    vkbd.key(8, EVDEV_KEY_V, 0);
+                    vkbd.modifiers(0, 0, 0, 0);
+                    conn.flush().is_ok()
+                }) == Some(true) {
+                    state.clipboard.armed = true;
+                    pump_clipboard_events(conn, queue, state, guard, PASTE_TIMEOUT);
+                }
+                // Disarm before draining any late Send. Never replace a newer
+                // owner's clipboard when our temporary selection was cancelled.
+                state.clipboard.armed = false;
+                let synced = queue.roundtrip(state).is_ok();
+                let delivered = paste_delivery_confirmed(state.clipboard.served,
+                    !state.clipboard.cancelled && synced, fallback_field_open(state) && guard.unchanged());
+                if synced && !state.clipboard.cancelled && let Some(restore) = restore {
+                    restore.install(&device);
+                }
+                source.destroy();
+                Some(delivered)
+            })().unwrap_or(false);
             device.destroy();
             dc_mgr.destroy();
             state.clipboard.reset();
-            sent
+            ok
         }
     };
 
@@ -735,6 +870,53 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w36a_send_ack_requires_complete_write_and_a_live_paste() {
+        use std::io::{Error, ErrorKind, Result as IoResult};
+        struct Failing { prefix: bool, kind: ErrorKind }
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> IoResult<usize> {
+                if std::mem::take(&mut self.prefix) { Ok(1) } else { Err(Error::from(self.kind)) }
+            }
+            fn flush(&mut self) -> IoResult<()> { Ok(()) }
+        }
+        let payload = "命名/群聊".as_bytes();
+        let mut good = Vec::new();
+        assert!(write_selection(&mut good, payload));
+        assert_eq!(good, payload);
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::WouldBlock] {
+            for prefix in [true, false] { assert!(!write_selection(&mut Failing { prefix, kind }, payload)); }
+        }
+        assert_eq!(PASTE_TIMEOUT.as_millis(), 280);
+        for served in [false, true] {
+            for owned in [false, true] {
+                for live in [false, true] {
+                    assert_eq!(paste_delivery_confirmed(served, owned, live), served && owned && live);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w36a_old_clipboard_owner_serves_repeated_reads_until_real_cancellation() {
+        let mut owner = RestoreOwner { bytes: "prior text".as_bytes().to_vec(), stopped: false };
+        assert_eq!(owner.data_for("UTF8_STRING"), Some("prior text".as_bytes()));
+        assert!(owner.data_for("image/png").is_none());
+        assert_eq!(owner.data_for("text/plain"), Some("prior text".as_bytes()));
+        owner.cancel();
+        assert!(owner.data_for("text/plain").is_none());
+        assert!(owner.bytes.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn w36a_clipboard_restore_does_not_reduce_private_or_rich_selections_to_plain_text() {
+        for extra in ["text/html", "image/png", "x-kde-passwordManagerHint"] {
+            assert!(!restorable_mimes(&["text/plain".into(), extra.into()]));
+        }
+        assert!(!restorable_mimes(&[]));
+        assert!(restorable_mimes(&["UTF8_STRING".into(), "text/plain;charset=utf-8".into()]));
+    }
+
     #[test]
     fn a_single_active_field_and_complete_safe_utf8_are_required() {
         let mut s = Session::default();

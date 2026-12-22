@@ -51,8 +51,16 @@ pub fn floating_client_bounds(
     // The near edge (not the far edge) must intersect on both axes at the
     // same scale. Use that shared lower bound for the farthest visible corner.
     let min_scale = 1.0_f64.max(left / ww).max(top / wh);
-    Some([left.max(0.0) / max_scale, top.max(0.0) / max_scale,
-          (right / min_scale).min(ww), (bottom / min_scale).min(wh)])
+    let bounds = [left.max(0.0) / max_scale, top.max(0.0) / max_scale,
+                  (right / min_scale).min(ww), (bottom / min_scale).min(wh)];
+    (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
+}
+
+/// Validate a draft against the live Wayland route *before* closing the
+/// editor. Steamworks modal callbacks have a different (caller-owned) limit.
+pub fn game_keyboard_wire_text(text: &str, fallback: bool) -> bool {
+    !text.is_empty() && text.len() <= 4000 && text.chars().all(|c|
+        !c.is_control() || fallback && matches!(c, '\n' | '\r' | '\t'))
 }
 
 enum Delivery<E> {
@@ -155,6 +163,17 @@ impl<E> TextRequests<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w36a_wire_drafts_name_chat_and_cancel_bounds() {
+        assert!(game_keyboard_wire_text("玩家🌱", false));
+        assert!(game_keyboard_wire_text("群聊\n二行", true));
+        assert!(!game_keyboard_wire_text("群聊\n二行", false));
+        assert!(game_keyboard_wire_text(&"🌱".repeat(1000), true));
+        for draft in ["".to_owned(), "a\0b".into(), "🌱".repeat(1001)] {
+            for fallback in [true, false] { assert!(!game_keyboard_wire_text(&draft, fallback)); }
+        }
+    }
 
     fn key(app_id: u32, launch: &str, pid: u32, request_id: u64) -> TextRequestKey {
         TextRequestKey {

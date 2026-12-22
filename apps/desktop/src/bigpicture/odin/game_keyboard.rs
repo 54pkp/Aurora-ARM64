@@ -106,7 +106,7 @@ fn floating_field(
     screen: Rect,
     ppp: f32,
 ) -> Option<Rect> {
-    if !ppp.is_finite() || ppp <= 0.0 || !screen.is_positive() {
+    if !ppp.is_finite() || ppp <= 0.0 || !screen.is_finite() || !screen.is_positive() {
         return None;
     }
     let extent = screen.size() * ppp;
@@ -120,8 +120,10 @@ fn floating_field(
     let [left, top, right, bottom] = client::text_request::floating_client_bounds(
         (x, y, width, height), placement.window_size_px, placement.max_game_pixel_scale)?;
     let [ox, oy] = placement.window_origin_px.map(f64::from);
-    let min = vec2((ox + left) as f32, (oy + top) as f32);
-    let max = vec2((ox + right) as f32, (oy + bottom) as f32);
+    // Cover both edges of fractional physical pixels before converting to
+    // points: at 150% an odd pixel must not disappear behind the draft bar.
+    let min = vec2((ox + left).floor() as f32, (oy + top).floor() as f32);
+    let max = vec2((ox + right).ceil() as f32, (oy + bottom).ceil() as f32);
     let field = Rect::from_min_max(screen.min + min / ppp, screen.min + max / ppp).intersect(screen);
     (field.is_finite() && field.is_positive()).then_some(field)
 }
@@ -362,6 +364,7 @@ pub(super) struct Editor {
     closed: bool,
     submit: bool,
     too_long: bool,
+    delivery_rejected: bool,
     steamworks: Option<SteamworksSession>,
     // Only advanced by the fixed demo destination in a virtual session.
     exercise: Option<u8>,
@@ -380,6 +383,7 @@ impl Editor {
             closed: false,
             submit: false,
             too_long: false,
+            delivery_rejected: false,
             steamworks: None,
             exercise: None,
             budget: 0,
@@ -416,6 +420,7 @@ impl Editor {
             closed: false,
             submit: false,
             too_long: false,
+            delivery_rejected: false,
             steamworks: Some(SteamworksSession {
                 key,
                 rect: req.rect,
@@ -566,6 +571,7 @@ impl Editor {
         self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.too_long = false;
+        self.delivery_rejected = false;
         self.submit = false;
         self.exercise = None;
         self.budget = 0;
@@ -788,10 +794,18 @@ impl Editor {
                 break;
             }
             if result.changed {
+                self.delivery_rejected = false;
                 self.too_long = false;
                 repaint = true;
             }
             if result.submitted && !self.too_long && !self.osk.composing() && (modal || !self.draft.is_empty()) {
+                if !modal && !client::text_request::game_keyboard_wire_text(&self.draft, self.fallback) {
+                    // No work item was sent: keep this editor, caret and draft
+                    // for explicit correction. Never retry a paste implicitly.
+                    self.delivery_rejected = true;
+                    self.release_input();
+                    return true;
+                }
                 self.release_input();
                 self.submit = true;
                 self.closed = true;
@@ -974,7 +988,9 @@ impl Editor {
                 .as_ref()
                 .map(|sw| sw.session.description())
                 .filter(|d| !d.is_empty());
-            let header = if self.too_long {
+            let header = if self.delivery_rejected {
+                t!("No text was inserted. Check the active field and try again.")
+            } else if self.too_long {
                 t!("Text too long")
             } else if let Some(desc) = custom_desc {
                 desc
@@ -1294,6 +1310,28 @@ mod tests {
         assert!(!format!("{reply:?}").contains(original));
         assert!(editor.draft.is_empty() && !editor.osk.composing());
         assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+    }
+
+    #[test]
+    fn w36a_refused_native_payload_keeps_local_draft_and_cancel_never_inserts() {
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.draft = "first\nsecond".into();
+        assert!(e.apply_actions(&[osk::OverlayAction::Submit]));
+        assert!(e.delivery_rejected && !e.closed && e.take_submission().is_none());
+        assert_eq!(e.draft, "first\nsecond");
+        assert!(e.apply_actions(&[osk::OverlayAction::Escape]));
+        assert!(e.draft.is_empty() && e.take_submission().is_none());
+    }
+
+    #[test]
+    fn w36a_outer_fractional_field_pixel_is_reserved_at_150_percent() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1280., 720.));
+        let p = FloatingPlacement { output_size_px: [1920, 1080], window_origin_px: [0, 0],
+            window_size_px: [900, 600], max_game_pixel_scale: 2 };
+        let r = floating_field(p, (33, 15, 7, 3), screen, 1.5).unwrap();
+        assert_eq!(r.min, pos2(16.0 / 1.5, 7.0 / 1.5));
+        assert_eq!(r.max, pos2(40.0 / 1.5, 18.0 / 1.5));
     }
 
     #[test]
