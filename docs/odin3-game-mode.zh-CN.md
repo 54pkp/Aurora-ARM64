@@ -698,7 +698,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | D01 | 实机已验证 | 在独立会话快捷菜单核对 Decky Loader v3.3.1 与本机 9 个已安装插件（`116-d01-decky-list.png` 与 `K01`：列表显示「可见 8 个 · 已加载 8 个」，管理页显示已启用并隐藏的 `Tech Collections`），叠加模拟清单覆盖未知/缺失/重复/损坏项单测。 | 独立会话按实际安装内容显示，未知项不冒充已适配，读取失败与未安装区分清楚 |
 | D02 | 实机已验证 | 分别模拟 Loader 未启动、被占用、认证失败、超时、连接中断、官方 Steam 已运行。12 月 16 日在 Odin 3 健康亮屏（`ZERO_PANEL_DPU_ERRORS`）实屏核验 QAM → Decky 正常呈现 `Decky Loader v3.3.1` / `可见 8 个 · 已加载 8 个`（`d02_decky_open.png`，区分已安装/已加载/隐藏项），且 `ss -tn \| grep 1337` 在打开前、清单拉取完成后与关闭后均为零常驻套接字（短连接即用即释、不抢占官方前端槽、无后台重连风暴）；叠加 ARM64 CI `49795854604` 全部 6 类故障边界单测通过（`never_use_steam_frontend_slot` 覆盖 Loader 未启动 `NoLoader` 与官方 Steam 已运行 `Steam`、`frontend_slot_guard_blocks_foreign_and_syn_recv_connections` 与 `reject_other_frontends_before_websocket_upgrade` 覆盖被占用 `Busy`、`auth_and_handshake_errors_classify_timeout_unreachable_drop_and_auth` 覆盖认证失败/超时/断连/不可达、`probe_routes_are_strictly_read_only` 锁定仅只读探测路由零副作用、`ReconnectBackoff` 500ms–30s 指数退避防反复重连）。 | 正确区分安装、加载、禁用与不可达，不抢占官方前端，不反复重连，不调用有副作用的方法探测 |
 | D03 | 实机已验证 | `Armada Control`、`Armada Store`、`LSFG-VK + SGSR` 与 `Tech Collections` 单次只读许可后持续轮询零重复弹窗、权限隔离与退出清理全通（详见[第二十八轮](#2026-12-17-第二十八轮实体屏历史失败复测)与[第三十一轮](#2026-12-17-第三十一轮实体屏-wave-30-31-验收)，`D03.01–D03.09` 9/9 全绿）。 | 每个页面都拿到正确游戏、快捷方式和可见状态，退出停止订阅，待处理结果不会串写到另一个游戏。 |
-| D04 | 开发中 | 检查插件目录、启停、顺序、设置、版本、升级、回滚和加载失败。[管理页](odin3-decky-host.zh-CN.md#通用管理页)已接入版本、排序、隐藏、启停、重载，以及分阶段安装/升级/原子回退（`wave3-agy3`/`wave24-dsh5`）。12 月 16 日实体屏已复核 QAM `Decky → 管理插件` 焦点准确落于子页 `< 返回插件列表`、`DOWN` 正常遍历 `刷新 / 已保存的权限 / 插件顺序`、单按 `ESC` 精确退回一层并恢复焦点至 `管理插件`（`d04_manage1`–`d04_back1.png`）。待实体屏验证完整升级与回滚流程。 | 敏感操作独立确认，失败不破坏其他插件 |
+| D04 | 开发中 | 检查插件目录、启停、顺序、设置、版本、升级、回滚和加载失败。[管理页](odin3-decky-host.zh-CN.md#通用管理页)已接入版本、排序、隐藏、启停、重载，以及分阶段安装/升级/原子回退（`wave3-agy3`/`wave24-dsh5`）。12 月 16 日实体屏已复核 QAM `Decky → 管理插件` 焦点准确落于子页 `< 返回插件列表`、`DOWN` 正常遍历 `刷新 / 已保存的权限 / 插件顺序`、单按 `ESC` 精确退回一层并恢复焦点至 `管理插件`（`d04_manage1`–`d04_back1.png`）。[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 实机通过升级与崩溃隔离（`D04.10/.12`），但坏版本升级没有自动回滚（`D04.11` FAIL），场景维持开发中。 | 敏感操作独立确认，失败不破坏其他插件 |
 | D05 | 实机已验证 | 隔离载入九个已安装插件的原装前端，限制为合成请求和虚拟输入，确认有内容、可响应并正常卸载 | [九份原装入口](odin3-decky-host.zh-CN.md)均绘出内容和按键后帧，退出码均为零。仅覆盖界面层，真实功能逐项见 P01–P10 |
 | D06 | 实机已验证 | 在掌机虚拟屏从菜单打开一个未硬编码的新插件，用确认键切换按钮内容并退出，检查资源归还 | [通用模块回放](odin3-decky-host.zh-CN.md#整包与合成器联调)覆盖 4 套配置共 20 轮。另有两次 vkcube 与实际补帧层共存测试。无实体手柄与游戏验收结论 |
 
@@ -706,8 +706,8 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | --- | --- | --- | --- |
 | P01a | Decky Clash ARM64 · 缺口 | 查看核心、配置与连接状态，切换测试配置，检查仪表板和外部访问开关 | 显示与核心一致，开关实际生效并能恢复。仪表板可操作，日志中无代理或授权信息 |
 | P01b | Decky Clash ARM64 · 缺口 | 使用隔离样本测试订阅导入、编辑、复制、排序、更新、删除、地理数据、升级取消和 WebDAV 备份恢复 | 选中项准确，失败可回退，备份可还原。外部请求另获用户许可，地址和凭据不公开 |
-| P02a | Armada Control · 缺口 | 切换全局和游戏电源配置、性能调整、风扇曲线、充电散热与灯效 | 指定配置可读回，实际状态一致。切换游戏恢复原配置，温度和风扇更新可靠 |
-| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`（4/6）；`P02b.05` RGB 页受阻于 `get_rgb` 重试，`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
+| P02a | Armada Control · 实机已验证 | 切换全局和游戏电源配置、性能调整、风扇曲线、充电散热与灯效。[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 补通 `P02a.02`：TUNIC 保留启动选项直启、逐游戏 Performance override 与退游 Balanced 回退均实机一致，7/7 全通过。 | 指定配置可读回，实际状态一致。切换游戏恢复原配置，温度和风扇更新可靠 |
+| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`；[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 按限定口径补通 `P02b.05`（5/6），`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
 | P02c | Armada Control · 实机已验证 | 检查 SSH、MTP、桌面、休眠及日志、兼容映射和游戏缓存维护（`P02c.01–P02c.08` 8/8 全通过）。[Wave 21/22](#wave-2122-块-a--插件大考实机回填) 打通 `P02c.01/.07`，[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 打通 `P02c.05/.06`，[Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 实机补通 `P02c.02/.03/.04/.08`（常规服务开关、风扇/充电最低风扇/性能二级页读回，及休眠日志写入与 100% 还原）。 | 不误关远程管理连接。重启和会话切换逐次确认，缓存与前缀按目标区分，取消后未删除数据 |
 | P03a | Armada Emulation · 缺口 | 浏览目录和安装状态，测试模拟器安装、替换、更新、取消、卸载和配置重置 | 任务可追踪和取消，失败保留可用版本，配置重置不牵连游戏或存档 |
 | P03b | Armada Emulation · 缺口 | 为隔离样本建立快捷方式、实际启动并移除，检查重载与桌面入口 | Aurora 中存在可运行条目，仅清理本次由插件创建的条目，不改原 Steam 库 |
@@ -854,3 +854,12 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **Wave 40B `W40B-02` 未闭环（维持原状态）**：虽已注入 `PROTON_NO_WM_DECORATION=1`，但在 Proton 11 CachyOS 下 `Tunic.exe`（`app_id=steam_app_553420`）顶部蓝色 Wine CSD 标题栏仍存在。
 - **Wave 40B `W40B-01` 视觉层 PASS / 输入层待续修（维持原状态）**：退游后右侧 QAM 抽屉彻底消失、无双底栏重叠、`org.armada.Power` 自动回退 `Balanced`；但退游后主窗手柄输入响应仍待续修（`PAD_RESPONSIVE_AFTER_EXIT=False`）。
 - **三红线与稳定性记录**：704 `.vdf` 0 改动、正式包 0 改动、活 Sway PID `61791` 与双保活锁全程在线；01:13:58 Home 导航期出现 6 条 `no encoder found for crtc 0`（无黑屏、无 LUT 锁死，已如实记录）。
+
+## Wave 41B 实机回填（DSH QA）
+
+- 范围：qa-dsh1 基于 `aurora.wave41b`（SHA-256 `cc05b11d30173a0da7a122ae50baf696f2788ca24d4bf328a70e60d00ade2414`）执行定向验收；证据根为 `D:\Aurora-Tools\qa-evidence\qa-dsh1\`，结论仅覆盖实际执行路径。
+- **`P02a.02` 转通过，`P02a` 7/7 升为实机已验证**：TUNIC 553420 的 `/usr/libexec/armada/armada-game-launch %command%` 启动选项保持不动并直启成功；QAM Performance 逐游戏 override 实测 Performance，退游恢复 Balanced，`perf_profiles.json` 最终还原基线。
+- **`P02b.05` 按本轮指定口径转通过，`P02b` 5/6 维持开发中**：会话信任后 RGB 页只读加载成功，30 秒审阅窗在 28 秒仍可见、35 秒过期，未批准的 `set_ssh_enabled(false)` 未派发。限制如实保留：sticky 顶栏只做视觉完整性检查，未独立复测滚动驻留；未进入“屏幕刷新率”弹窗。`P02b.06` 仍是物理缺附屏边界。
+- **`D04.10` 与 `D04.12` 转通过，`D04.11` 转失败，`D04` 维持开发中**：`agy-test-dummy` 1.0.0 → 2.0.0 升级成功；坏 v3 升级删除 v2 后导入失败且未自动回滚，手工 DOWNGRADE 不算失败回滚；`agy-test-crash` 崩溃隔离时 Loader MainPID 1892 与 9 个真实插件保持在线。
+- **异常披露**：P02b 期间一次 InputPlumber `CompositeDevice.SendEvent` 探测产生 2 条 `tokio-runtime-worker` panic；服务保持 active、同 PID、`InterceptMode=0`，无重启、无 DPU 错误，该探测路径已停止，不据此虚报输入路径已修复。
+- **末态与红线**：DPU/LUT/enc35 增量 0；704 份 VDF、4085 份 userdata、421 份 remote saves diff=0；正式包 84 文件及 SDDM/Loader manifest diff=0；Sway PID 61791 不变，测试插件与临时授权已清零。

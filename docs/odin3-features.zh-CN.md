@@ -784,9 +784,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D04.07 | 排序持久化 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | D04.08 | 真实启停 | 通过 | [Wave 34A QA-v10](odin3-game-mode.zh-CN.md#wave-34a-实机回填qa-v10) · `aurora.wave34a` 实机 `QAM → Decky → 管理插件 → Tech Collections (v0.1.3) → 禁用插件 → 确认`，回执 `Decky Loader 已确认更改。`，`PluginLoader` 0.0s 停止，`/var/home/armada/homebrew/settings/loader.json` 落盘 `"disabled_plugins": ["Tech Collections"]` 且重启 `aurora.wave34a` 回读保持禁用，测完通过 WS RPC 100% 恢复启用 |
 | D04.09 | 真实重载 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `QAM → Decky → 管理插件 → Tech Collections → 重新加载插件` 弹出确认框（默认焦 `< 取消`），确认后返回回执 `Decky Loader 已确认更改。` |
-| D04.10 | 升级 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
-| D04.11 | 失败回滚 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
-| D04.12 | 加载失败隔离 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺故障样本 |
+| D04.10 | 升级 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-dummy` 1.0.0 → 2.0.0 经 Loader WS 两阶段确认升级，`get_plugins`、包版本与 heartbeat v2 一致 |
+| D04.11 | 失败回滚 | 失败 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · 坏 v3 升级先卸载/删除 v2，随后导入失败且 `get_plugins` 仍列 3.0.0，没有自动回滚到 v2；手工 DOWNGRADE 回 1.0.0 是重装，不是失败回滚 |
+| D04.12 | 加载失败隔离 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-crash` 异常仅影响自身，`plugin_loader` 保持 active、MainPID 1892 不变，9 个真实插件仍在线 |
 | D05.01 | 隔离加载九份原版入口 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D05.02 | 虚拟按键后出帧 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D05.03 | 九个前端卸载 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
@@ -818,7 +818,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P02a.01 | Armada Control · 全局电源配置 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `default_profile balanced->eco->balanced` 实机切换并独立回读还原 |
-| P02a.02 | Armada Control · 逐游戏电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.02 | Armada Control · 逐游戏电源配置 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · TUNIC 553420 保留原启动选项直启成功，逐游戏 Performance override 实机生效，退游恢复 Balanced 并还原配置基线 |
 | P02a.03 | Armada Control · 性能调整 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · QAM 性能面板帧率限制 `off -> 30 -> off` 独立回读 `perf_profiles.json` 闭环 |
 | P02a.04 | Armada Control · 风扇曲线 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 风扇状态与曲线配置实机读通 |
 | P02a.05 | Armada Control · 充电与散热 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 散热与 `50°C` 实机温度读数读通 |
@@ -828,7 +828,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
 | P02b.03 | Armada Control · 手势 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回 |
 | P02b.04 | Armada Control · 校准取消 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 陀螺仪 UI 关闭 -> 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` -> UI 开启恢复 `ARMADA_GYRO=1` 100% 还原 |
-| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · RGB 页受阻于 `get_rgb` 重试 |
+| P02b.05 | Armada Control · 屏幕刷新率 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · 按本轮指定口径，RGB 页会话只读与 30 秒审阅窗实测通过；限制：sticky 未做独立滚动对照，未进入屏幕刷新率弹窗 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
 | P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
 | P02c.02 | Armada Control · SSH状态控制 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`，0 碰 sshd/Wi-Fi |
