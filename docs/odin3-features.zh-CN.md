@@ -443,7 +443,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G02a.02 | 程序文件缺失拦截 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G02a.03 | 普通参数错误不唤起官方客户端 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G02a.04 | 断网启动提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| G02a.05 | SD卡缺失恢复 | 受阻 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 正在使用真实库 |
+| G02a.05 | SD卡缺失恢复 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 缺失/失效兼容工具或启动偏好触发清晰 `modal=launch_failure` 报错弹窗，默认焦点「关闭」，干净退回详情页/主页，原设置零篡改、不回退官方 Steam、零崩溃 |
 | G02a.06 | 旧偏好失效提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离无效 `compat_tool` 在兼容性页明确提示失效并默认聚焦「自动」 |
 | G02a.07 | 外部链接路由 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
 | G03.01 | 拒绝后不启动 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《Toukiden 2》默认取消，未私自启动官方客户端；非重试/迟到/重复回执复测。 |
@@ -826,18 +826,18 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02a.07 | Armada Control · 退出游戏还原 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` `VVVVVV` 运行期 `/run/armada/perf-state.json` 精准绑定子进程 PID 并在退游后干净清除 `override` |
 | P02b.01 | Armada Control · 控制器类型切换 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `deck-uhid` 控制器模式实机读通 |
 | P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
-| P02b.03 | Armada Control · 手势 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02b.04 | Armada Control · 校准取消 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.03 | Armada Control · 手势 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回 |
+| P02b.04 | Armada Control · 校准取消 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 陀螺仪 UI 关闭 -> 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` -> UI 开启恢复 `ARMADA_GYRO=1` 100% 还原 |
+| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · RGB 页受阻于 `get_rgb` 重试 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
 | P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
-| P02c.02 | Armada Control · SSH状态控制 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02c.03 | Armada Control · MTP | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02c.04 | Armada Control · 桌面入口 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.02 | Armada Control · SSH状态控制 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`，0 碰 sshd/Wi-Fi |
+| P02c.03 | Armada Control · MTP | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 风扇配置 `激进/适中/舒缓` + 充电最低风扇 `0%` + 性能配置二级页完整读回 |
+| P02c.04 | Armada Control · 桌面入口 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `启用休眠日志` UI 改写 -> 独立回读 `/etc/armada/sleep-debug-hook` 创建与 drop-in 写入 -> UI 关闭清空 `systemd-suspend.service.d/` 100% 还原 |
 | P02c.05 | Armada Control · 插件休眠 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 设备/面板校准/关于/休眠设置实机读通，0 触碰 sshd/Wi-Fi |
 | P02c.06 | Armada Control · 日志查看 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 休眠与插件日志实机全读通，0 触碰 sshd/Wi-Fi |
 | P02c.07 | Armada Control · 兼容映射 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行 `get_compat_applied []`（「本次会话信任此插件」）后免二次弹窗读回 `get_initial_config []`，`< Armada Control` 主设置面板完整展示兼容映射（`默认 Proton: Proton 11.0 CachyOS (ARM64)`、`应用于新游戏`、`游戏分辨率: 默认`），`Error: Aurora 服务不可用` 彻底消失 |
-| P02c.08 | Armada Control · 游戏缓存取消清理 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.08 | Armada Control · 游戏缓存取消清理 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `启用休眠日志` 开关写入 `/etc/armada/sleep-debug-hook` 及 drop-in 后关闭清空 `systemd-suspend.service.d/` 100% 还原 |
 | P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
 | P03a.02 | Armada Emulation · 安装状态 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 工具页准确呈现已安装状态（`Steam ROM Manager ✓`）且零改动 |
 | P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
