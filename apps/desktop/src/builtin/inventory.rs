@@ -18,6 +18,7 @@ const LISTINGS_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[path = "inventory_market.rs"]
 mod market;
+pub(crate) use market::{StripSale, StripSaleKind};
 #[path = "inventory_trade.rs"]
 mod trade;
 
@@ -36,6 +37,53 @@ const KNOWN: &[(AppId, u64, &str)] = &[
     (322330, 1, "Don't Starve Together"),
     (2923300, 2, "Banana"),
 ];
+
+/// A tab is scoped to one inventory context; labels are never identity.
+pub(crate) type InventoryTab = (AppId, u64, String, Option<u32>);
+
+pub(crate) fn inventory_tabs(state: &client::State, owner: SteamId) -> Vec<InventoryTab> {
+    if owner == 0 { return Vec::new(); }
+    if let Some(Ok(apps)) = state.inventory_apps.get(&owner) {
+        return apps
+            .iter()
+            .flat_map(|a| {
+                let sections: Vec<_> = a.contexts.iter().filter(|c| c.2 > 0).collect();
+                let sections = if sections.is_empty() { a.contexts.iter().take(1).collect() } else { sections };
+                let multi = sections.len() > 1;
+                sections.into_iter().map(move |c| {
+                    let title = if multi && !c.1.is_empty() { format!("{} · {}", a.name, c.1) } else { a.name.clone() };
+                    (a.app_id, c.0, title, Some(c.2))
+                })
+            })
+            .collect();
+    }
+    // A failed or still-pending app directory is not a failed inventory.
+    // Prioritize positive evidence and verify both the cache key and payload.
+    let mut loaded: Vec<_> = state.inventories.iter().filter_map(|(&(who, app, cx), inv)| {
+        (who == owner && app != 0 && cx != 0 &&
+            (inv.steam_id, inv.app_id, inv.context_id) == (owner, app, cx) &&
+            inv.error.is_none() && !inv.items.is_empty()).then_some((app, cx, inv.items.len()))
+    }).collect();
+    loaded.sort_unstable_by_key(|&(a, c, n)| (std::cmp::Reverse(n), a, c));
+    let mut tabs = Vec::new();
+    for (app, cx, _) in loaded {
+        let title = state.app_name(app).map(str::to_owned)
+            .or_else(|| KNOWN.iter().find(|k| k.0 == app).map(|k| k.2.to_owned()))
+            .unwrap_or_else(|| app.to_string());
+        tabs.push((app, cx, title, None));
+    }
+    for &(app, cx, name) in KNOWN {
+        let plausible = matches!(app, 440 | 570 | 730 | 753) || if owner == state.steam_id {
+            state.apps.as_ref().is_none_or(|owned| owned.contains_key(&app))
+        } else {
+            !matches!(state.player_games.get(&owner), Some(Ok(games)) if !games.iter().any(|g| g.app_id == app))
+        };
+        if plausible && !tabs.iter().any(|(a, c, _, _)| (*a, *c) == (app, cx)) {
+            tabs.push((app, cx, state.app_name(app).unwrap_or(name).to_owned(), None));
+        }
+    }
+    tabs
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Sort {
@@ -224,6 +272,12 @@ fn inventory_location(arg: Option<&str>) -> (Option<SteamId>, Option<AppId>, Opt
     (owner, app, asset)
 }
 
+fn inventory_price(state: &client::State, app: AppId, item: &InventoryItem, currency: Option<i32>) -> Option<u64> {
+    let quote = state.market_prices.get(&(app, item.market_hash_name.clone()))?.as_ref().ok()?;
+    if Some(quote.currency) != currency { return None; }
+    quote.lowest_sell.or_else(|| quote.lowest.as_deref().and_then(model::parse_money))
+}
+
 /// A read-only navigation intent is never proof that an item still exists,
 /// belongs to the owner, or is the currently visible app/context.
 fn linked_inventory_item(
@@ -338,58 +392,35 @@ impl Extension for Inventory {
         // One tab per inventory section, from Steam's own list of games with
         // items. Only if that list can't be read, probe well-known games.
         let listed = ctx.state.inventory_apps.get(&owner);
-        let fallback = matches!(listed, Some(Err(_)));
-        let tabs: Vec<(AppId, u64, String, Option<u32>)> = match listed {
-            None => {
-                self.select_item(None);
-                egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
-                    self.header(ui, &t, ctx, owner, mine, &[]);
-                    if mine && self.view == View::Listings {
-                        self.listings_tab_chip(ui, &t, ctx);
-                        if !self.listings_requested {
-                            self.listings_requested = true;
-                            ctx.send(Command::LoadMyListings);
-                        }
-                        ui.add_space(12.0);
-                        self.listings_page(ui, &t, ctx);
-                    } else {
-                        skeleton_grid(ui, &t);
+        let fallback = !matches!(listed, Some(Ok(_)));
+        let tabs = inventory_tabs(ctx.state, owner);
+        // Await the directory before speculative probing; already-loaded sections
+        // remain usable immediately, even while the directory itself is pending.
+        if listed.is_none() && !tabs.iter().any(|(a, c, _, _)| {
+            ctx.state.inventories.get(&(owner, *a, *c)).is_some_and(|i|
+                i.error.is_none() && !i.items.is_empty() && (i.steam_id, i.app_id, i.context_id) == (owner, *a, *c))
+        }) {
+            self.select_item(None);
+            egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
+                self.header(ui, &t, ctx, owner, mine, &[]);
+                if mine && self.view == View::Listings {
+                    self.listings_tab_chip(ui, &t, ctx);
+                    if !self.listings_requested {
+                        self.listings_requested = true;
+                        ctx.send(Command::LoadMyListings);
                     }
-                });
-                self.sell_dialog(ui, &t, ctx);
-                self.trade_dialog(ui, &t, ctx);
-                self.external_handoff_dialog(ui, &t, owner, ctx);
-                return;
-            }
-            Some(Ok(apps)) => apps
-                .iter()
-                .flat_map(|a| {
-                    let sections: Vec<_> = a.contexts.iter().filter(|c| c.2 > 0).collect();
-                    let sections = if sections.is_empty() { a.contexts.iter().take(1).collect() } else { sections };
-                    let multi = sections.len() > 1;
-                    sections.into_iter().map(move |c| {
-                        let title = if multi && !c.1.is_empty() { format!("{} · {}", a.name, c.1) } else { a.name.clone() };
-                        (a.app_id, c.0, title, Some(c.2))
-                    })
-                })
-                .collect(),
-            Some(Err(_)) => KNOWN
-                .iter()
-                .filter(|(app, _, _)| {
-                    *app == 753
-                        || if mine {
-                            ctx.state.apps.as_ref().is_none_or(|a| a.contains_key(app))
-                        } else {
-                            match ctx.state.player_games.get(&owner) {
-                                Some(Ok(g)) => g.iter().any(|g| g.app_id == *app),
-                                _ => true,
-                            }
-                        }
-                })
-                .map(|(app, cx, name)| (*app, *cx, ctx.state.app_name(*app).map(String::from).unwrap_or_else(|| name.to_string()), None))
-                .collect(),
-        };
-        if fallback {
+                    ui.add_space(12.0);
+                    self.listings_page(ui, &t, ctx);
+                } else {
+                    skeleton_grid(ui, &t);
+                }
+            });
+            self.sell_dialog(ui, &t, ctx);
+            self.trade_dialog(ui, &t, ctx);
+            self.external_handoff_dialog(ui, &t, owner, ctx);
+            return;
+        }
+        if matches!(listed, Some(Err(_))) {
             for (app, cx, _, _) in &tabs {
                 if !ctx.state.inventories.contains_key(&(owner, *app, *cx)) && self.requested.insert((owner, *app, *cx)) {
                     ctx.send(Command::LoadInventory { steam_id: owner, app_id: *app, context_id: *cx, language: lang.clone() });
@@ -407,9 +438,13 @@ impl Extension for Inventory {
         if self.app.is_none() {
             if !fallback {
                 self.app = tabs.first().map(|x| (x.0, x.1));
+            } else if let Some((a, c, _, _)) = tabs.first().filter(|(a, c, _, _)| {
+                ctx.state.inventories.get(&(owner, *a, *c)).is_some_and(|i| i.error.is_none() &&
+                    !i.items.is_empty() && (i.steam_id, i.app_id, i.context_id) == (owner, *a, *c))
+            }) {
+                self.app = Some((*a, *c));
             } else if tabs.iter().all(|(a, c, _, _)| ctx.state.inventories.contains_key(&(owner, *a, *c))) {
-                let best = tabs.iter().filter_map(|(a, c, _, _)| ctx.state.inventories.get(&(owner, *a, *c)).map(|i| (*a, *c, i.items.len()))).filter(|x| x.2 > 0).max_by_key(|x| x.2);
-                self.app = Some(best.map(|b| (b.0, b.1)).unwrap_or((753, 6)));
+                self.app = Some((753, 6));
             }
         }
         if tabs.is_empty() && !fallback {
@@ -484,7 +519,8 @@ impl Extension for Inventory {
             }
             ui.add_space(18.0);
 
-            let Some(inv) = ctx.state.inventories.get(&(owner, app, cx)).cloned() else {
+            let Some(inv) = ctx.state.inventories.get(&(owner, app, cx))
+                .filter(|i| (i.steam_id, i.app_id, i.context_id) == (owner, app, cx)).cloned() else {
                 self.select_item(None);
                 skeleton_grid(ui, &t);
                 return;
@@ -551,58 +587,12 @@ impl Extension for Inventory {
             }
             ui.add_space(16.0);
 
-            let q = self.search.trim().to_lowercase();
-            let prices = &ctx.state.market_prices;
-            let price_of = |i: &InventoryItem| -> Option<u64> {
-                match prices.get(&(app, i.market_hash_name.clone())) {
-                    Some(Ok(p)) if Some(p.currency) == currency => p.lowest_sell.or_else(|| p.lowest.as_deref().and_then(model::parse_money)),
-                    _ => None,
-                }
-            };
-            let filtered: Vec<&InventoryItem> = inv
-                .items
-                .iter()
-                .filter(|i| !self.tradable_only || i.tradable)
-                .filter(|i| !self.marketable_only || i.marketable)
-                .filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q) || i.kind.to_lowercase().contains(&q))
-                .filter(|i| self.tags.iter().all(|(cat, vals)| vals.is_empty() || i.tags.iter().any(|(c, v, _)| c == cat && vals.contains(v))))
-                .collect();
-            // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
-            let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
-            let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
-            if self.group {
-                let mut index: std::collections::HashMap<(u64, &str, &str, bool, bool), usize> = Default::default();
-                for i in filtered {
-                    match index.get(&(i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable)) {
-                        Some(&k) => items[k].1 = items[k].1.saturating_add(i.amount),
-                        None => {
-                            index.insert((i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable), items.len());
-                            items.push((i, i.amount));
-                        }
-                    }
-                }
-            } else {
-                items = filtered.into_iter().map(|i| (i, i.amount)).collect();
-            }
-            match self.sort {
-                Sort::Newest => {}
-                Sort::Name => items.sort_by(|a, b| model::cmp_ignore_case(&a.0.name, &b.0.name)),
-                Sort::Kind => items.sort_by(|a, b| a.0.kind.cmp(&b.0.kind).then_with(|| a.0.name.cmp(&b.0.name))),
-                Sort::Price => items.sort_by_key(|(i, n)| std::cmp::Reverse(price_of(i).map(|p| p.saturating_mul(*n)))),
-            }
+            let state = ctx.state;
+            let prices = &state.market_prices;
+            let price_of = |i: &InventoryItem| inventory_price(state, app, i, currency);
+            let items = self.visible_tiles(&inv, cx, &price_of);
             let linked = self.want_asset.and_then(|id| linked_inventory_item(&inv, owner, app, cx, id));
             if self.want_asset.is_some() {
-                // Grouping may show a sibling with the same name/class. Point
-                // the stack at the exact requested asset, never its lookalike.
-                if self.group && linked_visible && let Some(exact) = linked
-                    && let Some((representative, _)) = items.iter_mut().find(|(i, _)| {
-                        i.class_id == exact.class_id && i.name == exact.name &&
-                        i.market_hash_name == exact.market_hash_name && i.tradable == exact.tradable &&
-                        i.marketable == exact.marketable
-                    })
-                {
-                    *representative = exact;
-                }
                 self.select_item(linked.map(|i| i.asset_id));
             } else if self.selected.is_none_or(|s| !items.iter().any(|(i, _)| i.asset_id == s)) {
                 self.select_item(items.first().map(|(i, _)| i.asset_id));
@@ -783,6 +773,77 @@ impl Inventory {
         if interrupted {
             self.active_account = owner;
         }
+    }
+
+    fn item_visible(&self, i: &InventoryItem, cx: u64, q: &str) -> bool {
+        i.asset_id != 0 && i.context_id == cx && (!self.tradable_only || i.tradable)
+            && (!self.marketable_only || i.marketable)
+            && (q.is_empty() || i.name.to_lowercase().contains(q) || i.kind.to_lowercase().contains(q))
+            && self.tags.iter().all(|(cat, vals)| vals.is_empty() ||
+                i.tags.iter().any(|(c, v, _)| c == cat && vals.contains(v)))
+    }
+
+    /// This exact tile list drives both the embedded grid and its controller strip.
+    fn visible_tiles<'a>(&self, inv: &'a model::Inventory, cx: u64,
+        price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
+        let q = self.search.trim().to_lowercase();
+        let filtered: Vec<_> = inv.items.iter().filter(|i| self.item_visible(i, cx, &q)).collect();
+        // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
+        let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
+        let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
+        if self.group {
+            let mut index: std::collections::HashMap<(u64, &str, &str, bool, bool), usize> = Default::default();
+            for i in filtered {
+                match index.get(&(i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable)) {
+                    Some(&k) => items[k].1 = items[k].1.saturating_add(i.amount),
+                    None => {
+                        index.insert((i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable), items.len());
+                        items.push((i, i.amount));
+                    }
+                }
+            }
+        } else {
+            items = filtered.into_iter().map(|i| (i, i.amount)).collect();
+        }
+        match self.sort {
+            Sort::Newest => {}
+            Sort::Name => items.sort_by(|a, b| model::cmp_ignore_case(&a.0.name, &b.0.name)),
+            Sort::Kind => items.sort_by(|a, b| a.0.kind.cmp(&b.0.kind).then_with(|| a.0.name.cmp(&b.0.name))),
+            Sort::Price => items.sort_by_key(|(i, n)| std::cmp::Reverse(price_of(i).map(|p| p.saturating_mul(*n)))),
+        }
+        let linked = self.want_asset.and_then(|id| linked_inventory_item(inv, inv.steam_id, inv.app_id, cx, id));
+        // Grouping may show a sibling with the same name/class. Point
+        // the stack at the exact requested asset, never its lookalike.
+        if self.group && linked_visible && let Some(exact) = linked
+            && let Some((representative, _)) = items.iter_mut().find(|(i, _)| {
+                i.class_id == exact.class_id && i.name == exact.name &&
+                i.market_hash_name == exact.market_hash_name && i.tradable == exact.tradable &&
+                i.marketable == exact.marketable
+            })
+        {
+            *representative = exact;
+        }
+        items
+    }
+
+    pub(crate) fn strip_tiles<'a>(&self, state: &'a client::State, owner: SteamId,
+        app: AppId, cx: u64) -> Vec<(&'a InventoryItem, u64)> {
+        let Some(inv) = state.inventories.get(&(owner, app, cx)).filter(|i| i.error.is_none()
+            && (i.steam_id, i.app_id, i.context_id) == (owner, app, cx)) else { return Vec::new(); };
+        let currency = state.market_currency();
+        self.visible_tiles(inv, cx, |item| inventory_price(state, app, item, currency))
+    }
+
+    pub(crate) fn strip_select_tab(&mut self, state: &client::State, owner: SteamId, app: AppId, cx: u64) {
+        if owner != 0 && self.resolved_owner(state.steam_id) == owner
+            && inventory_tabs(state, owner).iter().any(|(a, c, _, _)| (*a, *c) == (app, cx)) {
+            self.select_tab(app, cx);
+        }
+    }
+
+    pub(crate) fn strip_listings(&self, me: SteamId, owner: SteamId) -> Option<bool> {
+        (me != 0 && self.active_account == me && self.rendered_owner == owner && self.resolved_owner(me) == owner)
+            .then_some(self.view == View::Listings)
     }
 
     pub(crate) fn strip_selection(&self, viewer: SteamId, owner: SteamId) -> Option<((AppId, u64), Option<u64>)> {

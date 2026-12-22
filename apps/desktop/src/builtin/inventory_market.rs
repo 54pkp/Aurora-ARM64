@@ -241,6 +241,65 @@ fn quoted_item_fee(rules: Option<fees::Rules>, item_fee: Option<f64>) -> Option<
     if rules.is_some_and(|r| !(0.0..=1.0).contains(&r.game_default)) { None } else { item_fee }
 }
 
+/// Controller actions are explicitly bound to an owned selected asset. They can
+/// only read a quote or open the existing *unarmed* manual price editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum StripSaleKind { Retry, Preview }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct StripSale {
+    pub(crate) owner: SteamId,
+    pub(crate) app: AppId,
+    pub(crate) context: u64,
+    pub(crate) asset: u64,
+    pub(crate) kind: StripSaleKind,
+}
+
+impl Inventory {
+    pub(crate) fn strip_sale(&self, state: &client::State, owner: SteamId) -> Option<StripSale> {
+        let ((app, context), asset) = self.strip_selection(state.steam_id, owner)?;
+        let asset = asset?;
+        if owner != state.steam_id || self.writes_locked() || self.sell.is_some() ||
+            self.trade.is_some() || self.external_handoff.is_some() || self.confirm_cancel.is_some() { return None; }
+        let inv = state.inventories.get(&(owner, app, context))?;
+        let item = super::linked_inventory_item(inv, owner, app, context, asset)?;
+        if !item.marketable || item.amount == 0 || item.market_hash_name.trim().is_empty()
+            || !self.item_visible(item, context, &self.search.trim().to_lowercase()) { return None; }
+        let key = (app, item.market_hash_name.clone());
+        let kind = match sale_fee_gate(state, owner, &key, item.market_fee, self.full_in_flight.contains(&key), None) {
+            MarketFeeGate::Missing { retry: true } => StripSaleKind::Retry,
+            MarketFeeGate::ReviewOnly if self.access.as_ref().zip(state.inventory_access.as_ref())
+                .is_some_and(|(a,b)| std::sync::Arc::ptr_eq(a,b)) => StripSaleKind::Preview,
+            _ => return None,
+        };
+        Some(StripSale { owner, app, context, asset, kind })
+    }
+
+    /// Checked again on activation, not merely when painting a focusable chip.
+    /// None is returned for a preview: only the existing second, manual
+    /// confirmation in sell_dialog can ever produce a listing command.
+    pub(crate) fn activate_strip_sale(&mut self, state: &client::State, action: StripSale) -> Option<Command> {
+        if self.strip_sale(state, action.owner) != Some(action) { return None; }
+        let StripSale { owner, app, context, asset, kind } = action;
+        let inv = state.inventories.get(&(owner, app, context))?;
+        let item = super::linked_inventory_item(inv, owner, app, context, asset)?;
+        let key = (app, item.market_hash_name.clone());
+        match kind {
+            StripSaleKind::Retry => {
+                let cmd = take_fee_retry(true, state, owner, &key, item.market_fee, None, &mut self.full_in_flight)?;
+                self.full_asked.insert(key);
+                Some(cmd)
+            }
+            StripSaleKind::Preview => {
+                let currency = state.market_currency()?;
+                let rules = state.market_fee_rules(app, &key.1)?;
+                self.open_sell(state, item, item.amount, app, rules, item.market_fee.unwrap_or(rules.game_default), None, currency);
+                None
+            }
+        }
+    }
+}
+
 impl Inventory {
     pub(crate) fn listing_preview_gate(state: &client::State, app: AppId, hash: &str, currency: i32) -> MarketFeeGate {
         let key = (app, hash.to_owned());
@@ -1629,6 +1688,42 @@ mod write_tests {
             assert_eq!(fee_reason(blocked, &state, &key), Some(expected));
         }
         assert_eq!(fee_reason(MarketFeeGate::Restricted, &state, &key), MarketFeeGate::Restricted.reason());
+    }
+
+    #[test]
+    fn w40a_selected_asset_retries_one_read_and_opens_only_an_unarmed_sale_editor() {
+        let mut state = fee_state();
+        state.inventory_access = Some(std::sync::Arc::new(()));
+        let item = InventoryItem { asset_id: 15, context_id: 2, name: "Item".into(), market_hash_name: "TF item".into(),
+            marketable: true, amount: 2, ..Default::default() };
+        let key = (440, item.market_hash_name.clone());
+        state.inventories.insert((7, 440, 2), model::Inventory { steam_id: 7, app_id: 440, context_id: 2,
+            items: vec![item], ..Default::default() });
+        let mut inv = Inventory { active_account: 7, rendered_owner: 7, app: Some((440, 2)), selected: Some(15),
+            access: state.inventory_access.clone(), ..Default::default() };
+        state.market_prices.insert(key.clone(), Err("timeout".into()));
+        let retry = inv.strip_sale(&state, 7).unwrap();
+        assert_eq!(retry.kind, StripSaleKind::Retry);
+        assert!(matches!(inv.activate_strip_sale(&state, retry), Some(Command::MarketPrice {
+            app_id: 440, currency: 23, full: true, country, hash_name }) if country == "JP" && hash_name == key.1));
+        assert!(inv.activate_strip_sale(&state, retry).is_none());
+        assert!(inv.sell.is_none() && inv.pending_sell.is_none());
+        inv.full_in_flight.remove(&key); // simulate the full price receipt
+        state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23, fee_rules: Some(fees::Rules {
+            minimum: 1, percent: 0.05, base: 0, game_default: 0.1 }), ..Default::default() }));
+        let preview = inv.strip_sale(&state, 7).unwrap();
+        assert_eq!(preview.kind, StripSaleKind::Preview);
+        inv.selected = Some(99);
+        assert!(inv.activate_strip_sale(&state, preview).is_none() && inv.sell.is_none());
+        inv.selected = Some(15);
+        inv.search = "does not match".into();
+        assert!(inv.strip_sale(&state, 7).is_none());
+        inv.search.clear();
+        assert!(inv.activate_strip_sale(&state, preview).is_none());
+        let dialog = inv.sell.as_ref().unwrap();
+        assert_eq!((dialog.owner, dialog.app, dialog.context, dialog.asset), (7, 440, 2, 15));
+        assert!(dialog.review.is_none() && !dialog.sending && inv.pending_sell.is_none());
+        assert!(inv.activate_strip_sale(&state, preview).is_none() && inv.pending_sell.is_none());
     }
 
     #[test]

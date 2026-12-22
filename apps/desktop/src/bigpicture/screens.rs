@@ -26,6 +26,7 @@ use crate::builtin::{is_soundtrack_app, music_copy};
 use crate::builtin::is_soundtrack_entry;
 use crate::builtin::library::{Library, MainAction};
 use crate::builtin::store::Store;
+use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_tabs};
 use client::Command;
 use egui::{Align2, Color32, Id, Rect, Ui, Vec2, pos2, vec2};
 use extensions::Action;
@@ -10902,8 +10903,9 @@ enum InventoryControlAction {
     TradeOffers(String),
     CommunityMarket,
     ToggleListings,
-    SelectApp(AppId),
-    SelectItem { app_id: AppId, asset_id: u64 },
+    SelectApp { app_id: AppId, context: u64 },
+    SelectItem { app_id: AppId, context: u64, asset_id: u64 },
+    Sale(StripSale),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10953,10 +10955,11 @@ fn build_inventory_controls(
     target: &InventoryTarget,
     self_id: model::SteamId,
     is_friend: bool,
-    apps: &[model::InventoryApp],
-    active_app: Option<AppId>,
+    apps: &[InventoryTab],
+    active: Option<(AppId, u64)>,
     selected_asset: Option<u64>,
-    items: &[model::InventoryItem],
+    items: &[(&model::InventoryItem, u64)],
+    sale: Option<StripSale>,
 ) -> (Vec<InventoryControl>, Vec<InventoryControl>) {
     let mine = target.owner != 0 && target.owner == self_id;
     let mut primary = Vec::new();
@@ -10999,27 +11002,39 @@ fn build_inventory_controls(
             action: InventoryControlAction::ToggleListings,
         });
     }
-    for app in apps.iter().take(4) {
-        primary.push(InventoryControl {
-            id: Id::unique(("bp-inv-app", app.app_id)),
-            icon: None,
-            label: app.name.clone(),
-            active: !target.listings && active_app == Some(app.app_id),
-            action: InventoryControlAction::SelectApp(app.app_id),
-        });
-    }
+    // Each arrow selects the first real entry on the adjacent page; focus
+    // follows its stable ID. No offsets survive an owner/filter/context change.
+    let game_start = apps.iter().position(|t| Some((t.0, t.1)) == active).unwrap_or(0) / 4 * 4;
+    let tab_chip = |tab: &InventoryTab, arrow: Option<bool>| InventoryControl {
+        id: Id::unique(("bp-inv-app", target.owner, tab.0, tab.1, arrow)),
+        icon: None,
+        label: match arrow { Some(false) => t!("Previous").into(), Some(true) => t!("Next").into(), None => tab.2.clone() },
+        active: arrow.is_none() && !target.listings && active == Some((tab.0, tab.1)),
+        action: InventoryControlAction::SelectApp { app_id: tab.0, context: tab.1 },
+    };
+    if game_start > 0 { primary.push(tab_chip(&apps[game_start - 4], Some(false))); }
+    primary.extend(apps.iter().skip(game_start).take(4).map(|tab| tab_chip(tab, None)));
+    if let Some(tab) = apps.get(game_start + 4) { primary.push(tab_chip(tab, Some(true))); }
 
     let mut item_controls = Vec::new();
-    if !target.listings
-        && let Some(app_id) = active_app
-    {
-        for item in items.iter().filter(|i| i.asset_id != 0).take(6) {
+    if !target.listings && let Some((app_id, context)) = active {
+        let start = items.iter().position(|(i, _)| Some(i.asset_id) == selected_asset).unwrap_or(0) / 6 * 6;
+        let item_chip = |i: &model::InventoryItem, arrow: Option<bool>| InventoryControl {
+            id: Id::unique(("bp-inv-item", target.owner, app_id, context, i.asset_id, arrow)),
+            icon: None,
+            label: match arrow { Some(false) => t!("Previous").into(), Some(true) => t!("Next").into(), None => i.name.clone() },
+            active: arrow.is_none() && selected_asset == Some(i.asset_id),
+            action: InventoryControlAction::SelectItem { app_id, context, asset_id: i.asset_id },
+        };
+        if start > 0 { item_controls.push(item_chip(items[start - 6].0, Some(false))); }
+        item_controls.extend(items.iter().skip(start).take(6).map(|(item, _)| item_chip(item, None)));
+        if let Some((i, _)) = items.get(start + 6) { item_controls.push(item_chip(i, Some(true))); }
+        if let Some(sale) = sale.filter(|r| mine && r.owner == target.owner && r.app == app_id &&
+            r.context == context && selected_asset == Some(r.asset) && items.iter().any(|(i, _)| i.asset_id == r.asset)) {
             item_controls.push(InventoryControl {
-                id: Id::unique(("bp-inv-item", app_id, item.asset_id)),
-                icon: None,
-                label: item.name.clone(),
-                active: selected_asset == Some(item.asset_id),
-                action: InventoryControlAction::SelectItem { app_id, asset_id: item.asset_id },
+                id: Id::unique(("bp-inv-sale", sale)), icon: None, active: false,
+                label: match sale.kind { StripSaleKind::Retry => t!("Retry"), StripSaleKind::Preview => t!("Put up for sale") }.into(),
+                action: InventoryControlAction::Sale(sale),
             });
         }
     }
@@ -11089,11 +11104,36 @@ fn draw_inventory_focus_strip(
         hit.activated
     };
 
+    let first_game = primary.iter().position(|c| matches!(c.action, InventoryControlAction::SelectApp { .. })).unwrap_or(primary.len());
+    let (top, games) = primary.split_at(first_game);
+    let sale_start = items.iter().position(|c| matches!(c.action, InventoryControlAction::Sale(_))).unwrap_or(items.len());
+    let (items, sale) = items.split_at(sale_start);
+    let prefer = |row: &[InventoryControl]| row.iter().find(|c| c.active).or(row.first()).map(|c| c.id);
+    // Do not skip the games row when a narrow chip above aligns with an item
+    // below but not a game. Horizontal navigation still uses actual geometry.
+    if let Some(from) = focus.direction_source_id() {
+        use super::focus::Dir;
+        let in_row = |r: &[InventoryControl]| r.iter().any(|c| c.id == from);
+        let next = match focus.last_dir {
+            Some(Dir::Down) if in_row(top) => prefer(games),
+            Some(Dir::Down) if in_row(games) => prefer(items),
+            Some(Dir::Down) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(sale),
+            Some(Dir::Up) if in_row(sale) => prefer(items),
+            Some(Dir::Up) if in_row(games) => prefer(top),
+            Some(Dir::Up) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(games),
+            _ => None,
+        };
+        if let Some(id) = next { focus.redirect_direction(id); }
+    }
     let mut x = area.left() + pad_x;
     let mut y = area.top() + pad_y;
     let max_x = area.right() - pad_x;
     let font_primary = 18.0 * s;
-    for ctrl in primary {
+    for (index, ctrl) in primary.iter().enumerate() {
+        if index == first_game && index > 0 {
+            x = area.left() + pad_x;
+            y += row_h + gap_y;
+        }
         let icon_w = if ctrl.icon.is_some() { font_primary + 6.0 * s } else { 0.0 };
         let text_w = paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary));
         let chip_w = (text_w + icon_w + 32.0 * s).min((max_x - area.left() - pad_x).max(80.0 * s));
@@ -11128,57 +11168,33 @@ fn draw_inventory_focus_strip(
         used += row_count as f32 * (item_h + gap_y);
     }
 
+    for ctrl in sale {
+        let w = (paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary)) + 32.0 * s)
+            .min((area.width() - 2.0 * pad_x).max(0.0));
+        let rect = Rect::from_min_size(pos2(area.left() + pad_x, area.top() + used), vec2(w, row_h));
+        if draw_chip(focus, ctrl, rect, font_primary) && activated.is_none() { activated = Some(ctrl.action.clone()); }
+        used += row_h + gap_y;
+    }
     (used, activated)
 }
 
 fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area: Rect, arg: Option<&str>) -> f32 {
-    let target = parse_inventory_arg(arg, f.app.state.steam_id);
-    // Read the same live selection that the detail/grid renders, including manual
-    // tab changes. A saved URL is an intent, not proof of current ownership.
-    let live = {
-        let app = &mut *f.app;
-        let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
-        app.registry.with_ext::<crate::builtin::inventory::Inventory, _>("inventory", env, |inv, ctx| {
-            inv.strip_selection(ctx.state.steam_id, target.owner)
-        }).flatten()
-    };
-    let is_friend = f.app.state.friends.get(&target.owner) == Some(&model::Relationship::Friend);
-    let apps = match f.app.state.inventory_apps.get(&target.owner) {
-        Some(Ok(list)) => list.as_slice(),
-        _ => &[],
-    };
-    let active_app_ctx = live.map(|(location, _)| location).or_else(|| target
-        .app_id
-        .map(|app_id| {
-            let ctx = apps
-                .iter()
-                .find(|a| a.app_id == app_id)
-                .and_then(|a| a.contexts.iter().find(|c| c.2 > 0).or(a.contexts.first()).map(|c| c.0))
-                .unwrap_or(if app_id == 753 { 6 } else { 2 });
-            (app_id, ctx)
-        })
-        .or_else(|| {
-            apps.first().map(|a| {
-                let ctx = a.contexts.iter().find(|c| c.2 > 0).or(a.contexts.first()).map(|c| c.0)
-                    .unwrap_or(if a.app_id == 753 { 6 } else { 2 });
-                (a.app_id, ctx)
-            })
-        }));
-    let active_items = active_app_ctx
-        .and_then(|(app_id, ctx)| f.app.state.inventories.get(&(target.owner, app_id, ctx)))
-        .filter(|inv| inv.error.is_none())
-        .map(|inv| inv.items.as_slice())
-        .unwrap_or(&[]);
-
-    let (primary, item_controls) = build_inventory_controls(
-        &target,
-        f.app.state.steam_id,
-        is_friend,
-        apps,
-        active_app_ctx.map(|(a, _)| a),
-        live.and_then(|(_, selected)| selected),
-        active_items,
-    );
+    let mut target = parse_inventory_arg(arg, f.app.state.steam_id);
+    let app = &mut *f.app;
+    let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
+    let Some((primary, item_controls)) = app.registry.with_ext::<Inventory, _>("inventory", env, |inv, ctx| {
+        let me = ctx.state.steam_id;
+        if let Some(listings) = inv.strip_listings(me, target.owner) { target.listings = listings; }
+        let live = inv.strip_selection(me, target.owner);
+        let tabs = inventory_tabs(ctx.state, target.owner);
+        let active = live.map(|(loc, _)| loc).or_else(|| {
+            target.app_id.and_then(|a| tabs.iter().find(|g| g.0 == a))
+                .or(tabs.first()).map(|g| (g.0, g.1))
+        });
+        let items = active.map(|(a, c)| inv.strip_tiles(ctx.state, target.owner, a, c)).unwrap_or_default();
+        build_inventory_controls(&target, me, ctx.state.friends.get(&target.owner) == Some(&model::Relationship::Friend),
+            &tabs, active, live.and_then(|(_, asset)| asset), &items, inv.strip_sale(ctx.state, target.owner))
+    }) else { return 0.0; };
     bp.preferred = primary.first().map(|c| c.id);
     let (used_h, activated) = draw_inventory_focus_strip(
         &mut bp.focus,
@@ -11190,7 +11206,22 @@ fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area
         &item_controls,
     );
     if let Some(action) = activated {
-        activate_inventory_control(bp, f.now, &target, action, |arg| f.app.registry.navigate("inventory", arg));
+        let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
+        match action {
+            InventoryControlAction::Sale(sale) => {
+                app.registry.with_ext::<Inventory, _>("inventory", env, |inv, ctx| {
+                    if let Some(read) = inv.activate_strip_sale(ctx.state, sale) { ctx.send(read); }
+                });
+            }
+            nav => {
+                if let InventoryControlAction::SelectApp { app_id, context } = &nav {
+                    app.registry.with_ext::<Inventory, _>("inventory", env, |inv, ctx| {
+                        inv.strip_select_tab(ctx.state, target.owner, *app_id, *context);
+                    });
+                }
+                activate_inventory_control(bp, f.now, &target, nav, |arg| app.registry.navigate("inventory", arg));
+            }
+        }
     }
     used_h
 }
@@ -11205,9 +11236,14 @@ fn activate_inventory_control(bp: &mut BigPicture, now: f64, target: &InventoryT
         InventoryControlAction::ToggleListings => if target.listings {
             (target.owner != 0).then(|| target.owner.to_string())
         } else { Some("listings".to_owned()) },
-        InventoryControlAction::SelectApp(app_id) => Some(format!("{}/{}", target.owner, app_id)),
-        InventoryControlAction::SelectItem { app_id, asset_id } => {
-            if target.owner == 0 || app_id == 0 || asset_id == 0 { return; }
+        InventoryControlAction::Sale(_) => return, // handled only by the guarded Inventory extension
+        InventoryControlAction::SelectApp { app_id, context } => {
+            bp.focus.redirect_direction(Id::unique(("bp-inv-app", target.owner, app_id, context, None::<bool>)));
+            Some(format!("{}/{}", target.owner, app_id))
+        }
+        InventoryControlAction::SelectItem { app_id, context, asset_id } => {
+            if target.owner == 0 || app_id == 0 || context == 0 || asset_id == 0 { return; }
+            bp.focus.redirect_direction(Id::unique(("bp-inv-item", target.owner, app_id, context, asset_id, None::<bool>)));
             Some(format!("{}/{}/{}", target.owner, app_id, asset_id))
         }
     };
@@ -11738,17 +11774,12 @@ mod inventory_focus_tests {
     fn dpad_down_from_top_bar_enters_inventory_controls_and_items() {
         let owner = 76561198000000001;
         let target = InventoryTarget { owner, app_id: Some(753), listings: false };
-        let apps = vec![model::InventoryApp {
-            app_id: 753,
-            name: "Steam".into(),
-            icon: None,
-            contexts: vec![(6, "Community".into(), 2)],
-        }];
+        let apps = vec![(753, 6, "Steam".to_owned(), Some(2))];
         let items = vec![
             model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
             model::InventoryItem { asset_id: 102, name: "Trading Card B".into(), ..Default::default() },
         ];
-        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some(753), None, &items);
+        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some((753, 6)), None, &items.iter().map(|i| (i, 1)).collect::<Vec<_>>(), None);
         assert!(matches!(primary[0].action, InventoryControlAction::TradeOffers(_)));
         assert_eq!(primary[1].action, InventoryControlAction::CommunityMarket);
         assert_eq!(item_controls.len(), 2);
@@ -11790,13 +11821,73 @@ mod inventory_focus_tests {
         assert_eq!(step(Some(Dir::Down), 1.2), Some(primary[0].id));
         // Frame 3: D-pad Right moves to Community Market.
         assert_eq!(step(Some(Dir::Right), 1.4), Some(primary[1].id));
-        // Frame 4: D-pad Down enters the Inventory items row.
-        let on_item = step(Some(Dir::Down), 1.6);
+        // Game tabs always occupy a separate logical row, including a single tab.
+        assert_eq!(step(Some(Dir::Down), 1.6), Some(primary[3].id));
+        let on_item = step(Some(Dir::Down), 1.8);
         assert!(item_controls.iter().any(|c| Some(c.id) == on_item));
-        // Frame 5-6: D-pad Up returns to the primary controls and then back to the top bar.
-        let back_to_primary = step(Some(Dir::Up), 1.8);
-        assert!(primary.iter().any(|c| Some(c.id) == back_to_primary));
-        assert_eq!(step(Some(Dir::Up), 2.0), Some(bar_id));
+        assert_eq!(step(Some(Dir::Up), 2.0), Some(primary[3].id));
+        assert_eq!(step(Some(Dir::Up), 2.2), Some(primary[0].id));
+        assert_eq!(step(Some(Dir::Up), 2.4), Some(bar_id));
+    }
+
+    #[test]
+    fn w40a_failed_or_pending_app_list_prioritizes_only_this_owners_loaded_tf2() {
+        use crate::builtin::inventory::{Inventory, inventory_tabs};
+        let mut state = client::State::default();
+        state.steam_id = 90;
+        let make = |owner, app, n| model::Inventory { steam_id: owner, app_id: app, context_id: 2,
+            items: (1..=n).map(|asset_id| model::InventoryItem { asset_id, context_id: 2,
+                name: format!("item {asset_id}"), ..Default::default() }).collect(), ..Default::default() };
+        state.inventories.insert((90, 440, 2), make(90, 440, 15));
+        state.inventories.insert((91, 999, 2), make(91, 999, 40));
+        state.inventories.insert((90, 777, 2), make(91, 777, 30)); // malformed owner payload
+        for failed in [false, true] {
+            if failed { state.inventory_apps.insert(90, Err("unavailable".into())); }
+            let tabs = inventory_tabs(&state, 90);
+            assert_eq!((tabs[0].0, tabs[0].1), (440, 2));
+            assert!(!tabs.iter().any(|t| matches!(t.0, 777 | 999)));
+            for known in [(440,2), (570,2), (730,2), (753,6)] {
+                assert!(tabs.iter().any(|t| (t.0, t.1) == known));
+            }
+            let items = Inventory::default().strip_tiles(&state, 90, 440, 2);
+            let target = parse_inventory_arg(Some("90/440"), 90);
+            let mut selected = Some(1);
+            let mut visited = Vec::new();
+            loop {
+                let (primary, row) = build_inventory_controls(&target, 90, false, &tabs, Some((440, 2)), selected, &items, None);
+                assert!(primary.iter().any(|c| c.active && matches!(c.action, InventoryControlAction::SelectApp { app_id: 440, context: 2 })));
+                let mut next = None;
+                for c in row {
+                    let InventoryControlAction::SelectItem { app_id: 440, context: 2, asset_id } = c.action else { panic!("wrong section"); };
+                    if c.id == Id::unique(("bp-inv-item", 90u64, 440u32, 2u64, asset_id, Some(true))) { next = Some(asset_id); }
+                    if c.id == Id::unique(("bp-inv-item", 90u64, 440u32, 2u64, asset_id, None::<bool>)) { visited.push(asset_id); }
+                }
+                if next.is_none() { break; }
+                assert!(next > selected);
+                selected = next;
+            }
+            assert_eq!(visited, (1..=15).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn w40a_only_exact_selected_asset_gets_focusable_retry_or_manual_preview() {
+        use crate::builtin::inventory::{StripSale, StripSaleKind};
+        let target = parse_inventory_arg(Some("90/440"), 90);
+        let item = model::InventoryItem { asset_id: 7, context_id: 2, marketable: true, amount: 1, ..Default::default() };
+        let items = [(&item, 1)];
+        for kind in [StripSaleKind::Retry, StripSaleKind::Preview] {
+            let sale = StripSale { owner: 90, app: 440, context: 2, asset: 7, kind };
+            let (_, row) = build_inventory_controls(&target, 90, false, &[], Some((440, 2)), Some(7), &items, Some(sale));
+            assert_eq!(row.last().unwrap().action, InventoryControlAction::Sale(sale));
+            // The navigation dispatcher never sends a write or routes to a checkout.
+            activate_inventory_control(&mut BigPicture::default(), 1.0, &target, InventoryControlAction::Sale(sale),
+                |_| panic!("no automatic navigation or listing"));
+            for sel in [None, Some(8)] {
+                let (_, row) = build_inventory_controls(&target, 90, false, &[], Some((440, 2)), sel, &items, Some(sale));
+                assert!(!row.iter().any(|c| matches!(c.action, InventoryControlAction::Sale(_))));
+            }
+        }
     }
 
     #[test]
@@ -11805,7 +11896,7 @@ mod inventory_focus_tests {
         let items = [501, 502].map(|asset_id| model::InventoryItem {
             asset_id, name: "Same label".into(), ..Default::default()
         });
-        let (_, chips) = build_inventory_controls(&target, 90, false, &[], Some(753), Some(502), &items);
+        let (_, chips) = build_inventory_controls(&target, 90, false, &[], Some((753, 6)), Some(502), &items.iter().map(|i| (i, 1)).collect::<Vec<_>>(), None);
         assert_ne!(chips[0].id, chips[1].id);
         assert!(!chips[0].active && chips[1].active);
         let mut bp = BigPicture::default();
@@ -11852,16 +11943,11 @@ mod inventory_focus_tests {
 
         let owner = 76561198000000001;
         let target = InventoryTarget { owner, app_id: Some(753), listings: false };
-        let apps = vec![model::InventoryApp {
-            app_id: 753,
-            name: "Steam".into(),
-            icon: None,
-            contexts: vec![(6, "Community".into(), 2)],
-        }];
+        let apps = vec![(753, 6, "Steam".to_owned(), Some(2))];
         let items = vec![
             model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
         ];
-        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some(753), None, &items);
+        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some((753, 6)), None, &items.iter().map(|i| (i, 1)).collect::<Vec<_>>(), None);
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
         let bar_id = Id::unique("bp-inv-ring-top-bar");
         let bar_rect = Rect::from_min_size(pos2(40.0, 16.0), vec2(180.0, 48.0));
