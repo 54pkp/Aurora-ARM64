@@ -1091,52 +1091,69 @@ pub(crate) fn paint_friend_section(
     focused_row: Option<usize>,
     scale: f32,
 ) {
+    paint_friend_section_window(p, layout, entries, entries.len(), privacy_mode, focused_row, scale);
+}
+
+/// Paint only the supplied viewport rows; the header still describes the whole group.
+pub(crate) fn paint_friend_section_window(
+    p: &Painter,
+    layout: &FriendSectionLayout,
+    entries: &[FriendEntryView],
+    total_members: usize,
+    privacy_mode: bool,
+    focused_row: Option<usize>,
+    scale: f32,
+) {
     let s = clamp_scale(scale);
     let accent = layout.status.accent_color();
-    let chevron_size = 9.0 * s;
-    let chevron_center = pos2(
-        layout.header_rect.left() + chevron_size * 0.5,
-        layout.header_rect.center().y,
-    );
-    paint::chevron_triangle(p, chevron_center, chevron_size, !layout.collapsed, accent);
-    let text_offset = chevron_size + 8.0 * s;
-    let header_label = format!("{} ({})", layout.status.section_label(), entries.len());
-
-    paint::line(
-        p,
-        pos2(
-            layout.header_rect.left() + text_offset,
+    let clip = p.clip_rect();
+    if layout.header_rect.intersect(clip).is_positive() {
+        let chevron_size = 9.0 * s;
+        let chevron_center = pos2(
+            layout.header_rect.left() + chevron_size * 0.5,
             layout.header_rect.center().y,
-        ),
-        Align2::LEFT_CENTER,
-        &header_label,
-        w::font_bold(15.0 * s),
-        accent,
-        (layout.header_rect.width() - text_offset).max(1.0),
-    );
+        );
+        paint::chevron_triangle(p, chevron_center, chevron_size, !layout.collapsed, accent);
+        let text_offset = chevron_size + 8.0 * s;
+        let header_label = format!("{} ({})", layout.status.section_label(), total_members);
+
+        paint::line(
+            p,
+            pos2(
+                layout.header_rect.left() + text_offset,
+                layout.header_rect.center().y,
+            ),
+            Align2::LEFT_CENTER,
+            &header_label,
+            w::font_bold(15.0 * s),
+            accent,
+            (layout.header_rect.width() - text_offset).max(1.0),
+        );
+    }
 
     if layout.collapsed {
         return;
     }
 
     for (idx, (row, entry)) in layout.rows.iter().zip(entries.iter()).enumerate() {
+        if !row.container.intersect(clip).is_positive() {
+            continue;
+        }
         let rr = paint::radius(8.0 * s);
         let bg = if focused_row == Some(idx) {
             STEAM_SURFACE_HOVER
         } else {
             STEAM_SURFACE_ELEVATED
         };
-        p.rect_filled(row.container, rr, bg);
-        if focused_row == Some(idx) {
-            paint_focus_glow_ring(p, row.container, 8.0 * s, s);
-        }
+        let stroke = if focused_row == Some(idx) { Stroke::new(2.5 * s, STEAM_FOCUS_RING) } else { Stroke::NONE };
+        p.rect(row.container, rr, bg, stroke, StrokeKind::Inside);
 
         // Avatar tile with exact Steam status accent ring.
         let av_r = paint::radius(6.0 * s);
-        p.rect_filled(row.avatar_rect, av_r, STEAM_BG_DEEP);
-        p.rect_stroke(
+        p.rect(
             row.avatar_rect,
             av_r,
+            STEAM_BG_DEEP,
             Stroke::new((2.5 * s).max(1.5), entry.status.accent_color()),
             StrokeKind::Inside,
         );
@@ -2168,6 +2185,55 @@ mod tests {
                 Shape::Rect(r) if r.rect == band && r.stroke.color == STEAM_FOCUS_RING
                     && r.stroke_kind == StrokeKind::Inside)).count(), 1);
         }
+    }
+
+    #[test]
+    fn w36_friends_300_clip_has_bounded_mesh_and_real_total() {
+        let ctx = egui::Context::default();
+        // Use deterministic egui fonts without reading system fonts or a user profile.
+        let mut defs = egui::FontDefinitions::default();
+        let base = defs.families[&egui::FontFamily::Proportional].clone();
+        for family in ["bold", "semibold"] {
+            defs.families.insert(egui::FontFamily::Name(family.into()), base.clone());
+        }
+        ctx.set_fonts(defs);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let render = |top: f32, supply: usize, collapsed: bool| {
+            let rr = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
+            let layout = FriendSectionLayout {
+                status: FriendStatus::Online, collapsed, header_rect: rr(32.0, top, 1200.0, 48.0),
+                rows: (0..supply).map(|i| {
+                    let y = top + 58.0 + i as f32 * 72.0;
+                    FriendRowLayout { container: rr(32.0, y, 1200.0, 64.0),
+                        avatar_rect: rr(40.0, y + 8.0, 48.0, 48.0),
+                        text_rect: rr(102.0, y + 8.0, 1032.0, 48.0),
+                        badge_rect: Some(rr(1192.0, y + 20.0, 24.0, 24.0)) }
+                }).collect(),
+            };
+            let entries = (0..supply).map(|i| FriendEntryView {
+                name: format!("Friend {i:03}"), status: FriendStatus::Online,
+                activity: "Online".into(), last_preview: None, unread_count: (i % 3) as u32,
+            }).collect::<Vec<_>>();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_friend_section_window(&ui.painter().with_clip_rect(screen), &layout, &entries,
+                                            300, false, Some(1), 1.0);
+            });
+            out.textures_delta.clear();
+            let count = out.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).count();
+            let header = out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text.ends_with("(300)")));
+            let vertices: usize = ctx.tessellate(out.shapes, out.pixels_per_point).iter().map(|p|
+                match &p.primitive { egui::epaint::Primitive::Mesh(m) => m.vertices.len(), _ => 0 }).sum();
+            (count, vertices, header)
+        };
+        let full = render(0.0, 300, false);
+        let window = render(0.0, 10, false);
+        assert_eq!(full, window, "offscreen rows contribute zero shapes and vertices");
+        assert!(full.2 && full.0 > 0 && full.1 > 0);
+        assert!(full.0 < 450 && full.1 < 4000, "300-friend section: {full:?}");
+        assert!(render(0.0, 0, true).2, "collapsed header must still say 300");
+        assert_eq!(render(800.0, 300, false), (0, 0, false));
+        eprintln!("W36 300-friend section 1280x720: {} shapes, {} vertices", full.0, full.1);
     }
 
     #[test]

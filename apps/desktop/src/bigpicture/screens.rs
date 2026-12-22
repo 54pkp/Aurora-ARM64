@@ -9661,10 +9661,129 @@ fn group_friends<'a>(friends: &'a [model::Persona]) -> Vec<FriendSection<'a>> {
         if members.is_empty() {
             continue;
         }
-        members.sort_by_key(|p| (friend_subrank(p), p.display_name().to_lowercase()));
+        members.sort_by_cached_key(|p| (friend_subrank(p), p.display_name().to_lowercase()));
         sections.push(FriendSection { group, members });
     }
     sections
+}
+
+/// IDs, not persona snapshots: avatar/status lookups for painted rows stay live.
+struct FriendSectionOrder {
+    group: FriendGroup,
+    members: Vec<model::SteamId>,
+    row_by_focus: std::collections::HashMap<Id, usize>,
+}
+
+struct FriendRoster {
+    stamp: u64,
+    sections: Vec<FriendSectionOrder>,
+    online: usize,
+    total: usize,
+    first: Option<Id>,
+}
+
+fn friend_row_id(sid: model::SteamId) -> Id {
+    Id::unique(("bp-friend", sid))
+}
+
+fn friend_roster(
+    ctx: &egui::Context, state: &client::State, drafts: &super::chat_drafts::Drafts,
+    collapsed: &std::collections::BTreeSet<u8>,
+) -> std::sync::Arc<FriendRoster> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    state.steam_id.hash(&mut h);
+    state.friends.len().hash(&mut h);
+    i18n::language().code().hash(&mut h);
+    collapsed.hash(&mut h);
+    let mut total = 0usize;
+    for (&id, rel) in &state.friends {
+        if *rel != model::Relationship::Friend { continue; }
+        total += 1;
+        id.hash(&mut h);
+        state.personas.get(&id).map(|p| (
+            &p.name, &p.nickname, p.state.as_u32(), p.game_app_id, &p.game_name, &p.rich_status,
+        )).hash(&mut h);
+        state.unread.get(&id).hash(&mut h);
+        drafts.has(ChatTarget::Friend(id)).hash(&mut h);
+    }
+    total.hash(&mut h);
+    let stamp = h.finish();
+    let key = Id::unique("bp-friends-roster-order");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<std::sync::Arc<FriendRoster>>(key))
+        && hit.stamp == stamp { return hit; }
+    // friend_list clones and sorts; never call it on a cache hit.
+    let list = state.friend_list();
+    let first = chat_history::default_friend_focus_target(&list, collapsed).map(friend_row_id);
+    let mut online = 0;
+    let sections = group_friends(&list).into_iter().map(|section| {
+        let members: Vec<_> = section.members.iter().map(|p| p.steam_id).collect();
+        if section.group != FriendGroup::Offline { online += members.len(); }
+        let row_by_focus = members.iter().enumerate().map(|(i, &id)| (friend_row_id(id), i)).collect();
+        FriendSectionOrder { group: section.group, members, row_by_focus }
+    }).collect();
+    let roster = std::sync::Arc::new(FriendRoster { stamp, sections, online, total, first });
+    ctx.data_mut(|d| d.insert_temp(key, roster.clone()));
+    roster
+}
+
+struct FriendChatOrder {
+    stamp: u64,
+    ids: Vec<model::GroupChatId>,
+    row_by_focus: std::collections::HashMap<Id, usize>,
+}
+
+// group_list also sorts and formats names. Cache only the order, never an
+// account's mutable channel state or text. For unnamed groups the sort key can
+// change when a member receives a new display name.
+fn friend_chat_order(ctx: &egui::Context, state: &client::State) -> std::sync::Arc<FriendChatOrder> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    state.steam_id.hash(&mut h);
+    state.chat_groups.len().hash(&mut h);
+    i18n::language().code().hash(&mut h);
+    for (&id, g) in &state.chat_groups {
+        (id, &g.name, g.is_saved(), g.unread_count() == 0,
+            g.rooms.iter().map(|r| r.time_last_message).max()).hash(&mut h);
+        if g.name.trim().is_empty() {
+            g.active_member_count.hash(&mut h);
+            for id in g.top_members.iter().copied().chain(g.members.iter().map(|m| m.steam_id)) {
+                (id, state.personas.get(&id).map(|p| (&p.name, &p.nickname))).hash(&mut h);
+            }
+        }
+    }
+    let stamp = h.finish();
+    let key = Id::unique("bp-friends-chat-order");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<std::sync::Arc<FriendChatOrder>>(key))
+        && hit.stamp == stamp { return hit; }
+    let ids: Vec<_> = state.group_list().into_iter().map(|g| g.id).collect();
+    let row_by_focus = ids.iter().enumerate().map(|(i, &id)| (Id::unique(("bp-group", id)), i)).collect();
+    let order = std::sync::Arc::new(FriendChatOrder { stamp, ids, row_by_focus });
+    ctx.data_mut(|d| d.insert_temp(key, order.clone()));
+    order
+}
+
+/// Indices in reading order. Visible rows plus a one-row halo anchor geometric
+/// navigation. Keep the current row and its immediate neighbors even when a
+/// held D-pad outruns scroll interpolation. Endpoints bridge adjacent sections.
+fn friend_window(n: usize, top: f32, height: f32, pitch: f32, clip: Rect,
+                 active: bool, focused: Option<usize>) -> Vec<usize> {
+    if n == 0 || height <= 0.0 || pitch <= 0.0 { return Vec::new(); }
+    let start = (((clip.top() - top - height) / pitch).floor() + 1.0).max(0.0) as usize;
+    let end = ((clip.bottom() - top) / pitch).ceil().max(0.0) as usize;
+    let mut out = Vec::new();
+    if clip.is_positive() && start.min(n) < end.min(n) {
+        out.extend(start.saturating_sub(usize::from(active))..end.saturating_add(usize::from(active)).min(n));
+    }
+    if active {
+        out.extend([0, n - 1]);
+        if let Some(i) = focused.filter(|i| *i < n) {
+            out.extend(i.saturating_sub(1)..=(i + 1).min(n - 1));
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
 }
 
 /// Toggle a friend section's collapsed state while keeping gamepad focus
@@ -9693,19 +9812,19 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, transcript_bg);
     }
-    let list = f.app.state.friend_list();
-    let sections = group_friends(&list);
-    let online = list.iter().filter(|p| FriendGroup::classify(p) != FriendGroup::Offline).count();
+    let roster = friend_roster(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed);
+    // mod.rs pairs focus.pause_frame() with content.disable() for QAM, menus and OSK.
+    let active = ui.is_enabled();
     let p = ui.painter().clone();
     p.text(
         pos2(left, y),
         Align2::LEFT_TOP,
-        t!("{n} of {total} online", n = online, total = list.len()),
+        t!("{n} of {total} online", n = roster.online, total = roster.total),
         w::font_medium(22.0 * s),
         if steam_skin { chat_history::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
     );
     y += 56.0 * s;
-    if list.is_empty() {
+    if roster.total == 0 {
         empty(bp, ui, f, y, icons::USERS, t!("No friends yet"), t!("Friends you add on Steam show up here."), None);
         y += 300.0 * s;
     }
@@ -9716,10 +9835,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let card_h = 132.0 * s;
     let clip = ui.clip_rect();
     let mut anim_idx = 0usize;
-    let mut first_focus: Option<Id> = chat_history::default_friend_focus_target(&list, &bp.friends_collapsed)
-        .map(|sid| Id::unique(("bp-friend", sid)));
-
-    for section in &sections {
+    let mut first_focus = roster.first;
+    for section in &roster.sections {
         let header_id = section.group.header_id();
         if first_focus.is_none() {
             first_focus = Some(header_id);
@@ -9734,7 +9851,11 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             };
             let header_h = (48.0 * s).max(44.0);
             let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, header_h));
-            let header_hit = bp.focus.item(ui, header_id, header_rect, clip, Place::Page);
+            let header_hit = if active {
+                bp.focus.item(ui, header_id, header_rect, clip, Place::Page)
+            } else {
+                Hit { focused: bp.focus.current == Some(header_id), activated: false, glow: 0.0, response: None }
+            };
             if header_hit.focused {
                 bp.focus.hide_ring();
             }
@@ -9763,25 +9884,38 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let row_gap = 8.0 * s;
             let mut row_layouts = Vec::new();
             let mut entries = Vec::new();
+            let mut avatar_ids = Vec::new();
             let mut focused_row = None;
             let private = f.app.prefs.hide_chat_previews;
 
             if !collapsed {
-                for (k, fr) in section.members.iter().enumerate() {
+                let focus_idx = bp.focus.current.and_then(|id| section.row_by_focus.get(&id).copied());
+                for k in friend_window(section.members.len(), y, row_h, row_h + row_gap, clip, active, focus_idx) {
+                    let sid = section.members[k];
                     let ry = y + k as f32 * (row_h + row_gap);
                     let container = Rect::from_min_size(pos2(left, ry), vec2(width, row_h));
-                    let card_id = Id::unique(("bp-friend", fr.steam_id));
-                    let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
-                    if hit.activated {
-                        bp.open(Page::Friend(fr.steam_id), f.now);
-                    }
-                    if hit.focused {
-                        bp.focus.hide_ring();
-                        focused_row = Some(k);
-                        if let Some(g) = fr.game_app_id {
-                            bp.bg_want = Some(g);
+                    let card_id = friend_row_id(sid);
+                    let on_screen = container.intersect(clip).is_positive();
+                    let focused = if active {
+                        let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
+                        if hit.activated { bp.open(Page::Friend(sid), f.now); }
+                        if hit.focused {
+                            bp.focus.hide_ring();
+                            if let Some(g) = f.app.state.personas.get(&sid).and_then(|fr| fr.game_app_id) {
+                                bp.bg_want = Some(g);
+                            }
                         }
-                    }
+                        hit.focused
+                    } else { bp.focus.current == Some(card_id) };
+                    // Navigation-only neighbors have geometry, never text, avatars or shapes.
+                    if !on_screen { continue; }
+                    if focused { focused_row = Some(entries.len()); }
+                    let fallback;
+                    let fr = match f.app.state.personas.get(&sid) {
+                        Some(fr) => fr,
+                        None => { fallback = model::Persona { steam_id: sid, ..Default::default() }; &fallback }
+                    };
+                    avatar_ids.push(sid);
                     let ip = 8.0 * s;
                     let av_size = (row_h - 2.0 * ip).max(32.0);
                     let avatar_rect = Rect::from_min_size(pos2(container.left() + ip, container.center().y - av_size * 0.5), vec2(av_size, av_size));
@@ -9815,14 +9949,6 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                         unread_count: u32::try_from(unread_n).unwrap_or(u32::MAX),
                     });
                 }
-            } else {
-                entries.resize_with(section.members.len(), || ssv::FriendEntryView {
-                    name: String::new(),
-                    status: status_kind,
-                    activity: String::new(),
-                    last_preview: None,
-                    unread_count: 0,
-                });
             }
 
             let sec_layout = ssv::FriendSectionLayout {
@@ -9831,20 +9957,19 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 header_rect: header_rect.shrink2(vec2(14.0 * s, 0.0)),
                 rows: row_layouts,
             };
-            ssv::paint_friend_section(ui.painter(), &sec_layout, &entries, private, focused_row, s);
+            if section.members.len() == entries.len() {
+                ssv::paint_friend_section(ui.painter(), &sec_layout, &entries, private, focused_row, s);
+            } else {
+                ssv::paint_friend_section_window(ui.painter(), &sec_layout, &entries, section.members.len(), private, focused_row, s);
+            }
             if !collapsed {
-                for (row, fr) in sec_layout.rows.iter().zip(section.members.iter()) {
-                    if row.container.bottom() < clip.top() || row.container.top() > clip.bottom() {
-                        continue;
-                    }
-                    let _ = w::paint_cover(ui, row.avatar_rect, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(4.0 * s));
-                    let accent = chat_history::presence_accent_color(fr, &f.t, true);
-                    ui.painter().rect_stroke(
-                        row.avatar_rect,
-                        paint::radius(4.0 * s),
-                        egui::Stroke::new((2.5 * s).max(1.5), accent),
-                        egui::StrokeKind::Inside,
-                    );
+                for (row, sid) in sec_layout.rows.iter().zip(avatar_ids) {
+                    let fr = f.app.state.personas.get(&sid);
+                    let url = art::avatar_full(fr.and_then(|p| p.avatar_hash.as_deref()));
+                    // The section already painted the presence border. Inset the actual
+                    // image so it never obscures it; do not tessellate a second outline.
+                    let inset = (2.5 * s).max(1.5);
+                    let _ = w::paint_cover(ui, row.avatar_rect.shrink(inset), &url, paint::radius((6.0 * s - inset).max(0.0)));
                 }
                 y += section.members.len() as f32 * (row_h + row_gap) + 12.0 * s;
             } else {
@@ -9891,19 +10016,20 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             continue;
         }
 
-        for (k, fr) in section.members.iter().enumerate() {
+        for (k, &sid) in section.members.iter().enumerate() {
             let (row, col) = (k / cols, k % cols);
             let r = Rect::from_min_size(pos2(left + col as f32 * (card_w + gap), y + row as f32 * (card_h + gap)), vec2(card_w, card_h));
-            let card_id = Id::unique(("bp-friend", fr.steam_id));
+            let card_id = friend_row_id(sid);
             let hit = bp.focus.item(ui, card_id, r, clip, Place::Page);
             if hit.activated {
-                bp.open(Page::Friend(fr.steam_id), f.now);
+                bp.open(Page::Friend(sid), f.now);
             }
             let cur_idx = anim_idx;
             anim_idx = anim_idx.saturating_add(1);
             if r.bottom() < clip.top() || r.top() > clip.bottom() {
                 continue;
             }
+            let fr = &f.app.state.persona(sid);
             let (a, dy) = appear_motion(ui, bp, cur_idx.min(10), reduced_motion);
             let r = r.translate(vec2(0.0, dy * s));
             let c = paint::faded(ui, r.expand(30.0 * s), a);
@@ -9941,17 +10067,42 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if first_focus.is_some() {
         bp.preferred = first_focus;
     }
-    let groups: Vec<_> = f.app.state.group_list().into_iter().map(|g| (g.id, f.app.state.group_display_name(g))).collect();
-    if !groups.is_empty() {
+    if !f.app.state.chat_groups.is_empty() {
+        let groups = friend_chat_order(ui.ctx(), &f.app.state);
         y += 16.0 * s;
-        heading(ui, f, &mut y, t!("Group chats"));
-        for (id, label) in groups {
-            let (_, hit) = button(bp, ui, f, Id::unique(("bp-group", id)), pos2(left, y), 560.0 * s, Some(icons::USERS), &label, Kind::Secondary, None);
-            if hit.activated {
-                bp.open(Page::Group(id), f.now);
-            }
-            y += 86.0 * s;
+        if Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)).intersect(clip).is_positive() {
+            heading(ui, f, &mut y, t!("Group chats"));
+        } else {
+            heading_text_top(&mut y, s);
         }
+        let pitch = 86.0 * s;
+        let height = 72.0 * s;
+        let focus_idx = bp.focus.current.and_then(|id| groups.row_by_focus.get(&id).copied());
+        for i in friend_window(groups.ids.len(), y, height, pitch, clip, active, focus_idx) {
+            let id = groups.ids[i];
+            let key = Id::unique(("bp-group", id));
+            let at = pos2(left, y + i as f32 * pitch);
+            let rect = Rect::from_min_size(at, vec2(560.0 * s, height));
+            if !rect.intersect(clip).is_positive() {
+                // Keep the neighbor reachable without painting an invisible pill.
+                if active && bp.focus.item(ui, key, rect, clip, Place::Page).activated {
+                    bp.open(Page::Group(id), f.now);
+                }
+                continue;
+            }
+            let Some(group) = f.app.state.chat_groups.get(&id) else { continue; };
+            let label = f.app.state.group_display_name(group);
+            if active {
+                if button(bp, ui, f, key, at, rect.width(), Some(icons::USERS), &label, Kind::Secondary, None).1.activated {
+                    bp.open(Page::Group(id), f.now);
+                }
+            } else {
+                let hit = Hit { focused: bp.focus.current == Some(key), activated: false, glow: 0.0, response: None };
+                let w = paint::pill_width(ui, true, &label, s).max(rect.width());
+                paint::pill(ui, &f.t, Rect::from_min_size(at, vec2(w, height)), Some(icons::USERS), &label, Kind::Secondary, &hit, s, None);
+            }
+        }
+        y += groups.ids.len() as f32 * pitch;
     }
     y - top + 20.0 * s
 }
@@ -11180,6 +11331,62 @@ mod store_price_tests {
             let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
             assert_eq!(labels, vec!["Steam Deck: Unsupported", "Windows"]);
         });
+    }
+
+    #[test]
+    fn w36_friends_viewport_reaches_all_294_rows_even_when_scroll_lags_and_pauses() {
+        use super::friend_window;
+        use egui::{Rect, pos2, vec2};
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        // Fixed viewport while held Down outruns eased scrolling.
+        for i in 0..294 {
+            let ids = friend_window(294, -3500.0, 64.0, 72.0, clip, true, Some(i));
+            assert!(ids.len() <= 18 && ids.contains(&i));
+            if i > 0 { assert!(ids.contains(&(i - 1))); }
+            if i + 1 < 294 { assert!(ids.contains(&(i + 1))); }
+        }
+        let paused = friend_window(294, -3500.0, 64.0, 72.0, clip, false, Some(293));
+        let expected = (0..294).filter(|i| {
+            let y = -3500.0 + *i as f32 * 72.0;
+            y < 720.0 && y + 64.0 > 0.0
+        }).collect::<Vec<_>>();
+        assert_eq!(paused, expected, "no offscreen registrations underneath a drawer");
+        assert!(friend_window(0, 0.0, 64.0, 72.0, clip, true, None).is_empty());
+        assert!(friend_window(294, 721.0, 64.0, 72.0, clip, false, Some(0)).is_empty());
+        let edge = Rect::from_min_max(pos2(0.0, 64.0), pos2(1280.0, 72.0));
+        assert!(friend_window(294, 0.0, 64.0, 72.0, edge, false, None).is_empty());
+    }
+
+    #[test]
+    fn w36_friends_roster_caches_order_not_persona_snapshots() {
+        use super::{BigPicture, FriendGroup, friend_roster, friend_row_id};
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        let mut bp = BigPicture::default();
+        let roster = |state: &client::State, bp: &BigPicture|
+            friend_roster(&ctx, state, &bp.drafts, &bp.friends_collapsed);
+        state.steam_id = 7001;
+        for id in [1, 2, 3] { state.friends.insert(id, model::Relationship::Friend); }
+        state.personas.insert(1, model::Persona { steam_id: 1, name: "Zed".into(),
+            state: model::PersonaState::Online, ..Default::default() });
+        let one = roster(&state, &bp);
+        assert_eq!((one.total, one.online, one.first), (3, 1, Some(friend_row_id(1))));
+        assert!(std::sync::Arc::ptr_eq(&one, &roster(&state, &bp)));
+        state.personas.get_mut(&1).unwrap().avatar_hash = Some("changed".into());
+        assert!(std::sync::Arc::ptr_eq(&one, &roster(&state, &bp)), "avatar is read live");
+        state.unread.insert(1, 7);
+        let unread = roster(&state, &bp);
+        assert!(!std::sync::Arc::ptr_eq(&one, &unread));
+        state.personas.get_mut(&1).unwrap().game_name = Some("Demo".into());
+        let game = roster(&state, &bp);
+        assert_eq!(game.sections[0].group, FriendGroup::InGame);
+        state.personas.get_mut(&1).unwrap().nickname = Some("Alice".into());
+        assert!(!std::sync::Arc::ptr_eq(&game, &roster(&state, &bp)));
+        bp.friends_collapsed.insert(FriendGroup::InGame.key());
+        let collapsed = roster(&state, &bp);
+        assert_ne!(collapsed.first, Some(friend_row_id(1)));
+        state.steam_id = 7002;
+        assert!(!std::sync::Arc::ptr_eq(&collapsed, &roster(&state, &bp)));
     }
 
     #[test]
