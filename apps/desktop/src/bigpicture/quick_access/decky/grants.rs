@@ -746,7 +746,7 @@ const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ("Armada Control", "0.1.0", &[
         "get_initial_config", "get_installed_games", "get_compat_applied", "get_device_config",
         "get_controller_config", "get_profiles_config", "get_experimental_config",
-        "get_about_config", "get_fans_state", "get_sleep_logs_status",
+        "get_about_config", "get_fans_state", "get_sleep_logs_status", "get_rgb",
     ]),
     ("Armada Store", "0.2.0", &["get_catalog", "get_status"]),
     ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"]),
@@ -2830,12 +2830,36 @@ mod tests {
 
     #[test]
     fn known_method_hint_never_assumes_a_prefix_is_read_only() {
-        for method in ["get_fans_state", "get_catalog", "get_settings", "get_status"] {
+        for method in ["get_fans_state", "get_rgb", "get_catalog", "get_settings", "get_status"] {
             assert!(is_read_poll_method(method), "{method}");
         }
         for method in ["load_config", "getPanelState", "fetch_profiles",
-                       "get_delete_all", "check_update", "set_npu_power_mode"] {
+                       "get_delete_all", "check_update", "set_npu_power_mode", "set_rgb"] {
             assert!(!is_read_poll_method(method), "{method}");
         }
+    }
+
+    #[test]
+    fn wave41b_armada_control_get_rgb_session_read_only_never_set_rgb() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let owner = 76561198000041002;
+        let armada = plugin("Armada Control", Some("0.1.0"), true);
+        let scope = scope_at(&root, owner, &armada, &code_a());
+        let mut session = SessionGrants::new();
+
+        assert!(armada_tab_read("Armada Control", Some("0.1.0"), "get_rgb"));
+        assert!(scope.session_eligible("get_rgb", &[]));
+        assert!(session.approve_read_poll(&scope, owner, &armada, &code_a(), "get_rgb", &[]));
+        assert!(session.allowed_verified(&scope, owner, &armada, &code_a(), "get_rgb", &[]));
+        assert!(!scope.session_eligible("get_rgb", &[json!(1)]));
+        assert!(!session.approve_read_poll(&scope, owner, &armada, &code_a(), "get_rgb", &[json!(1)]));
+
+        assert!(!armada_tab_read("Armada Control", Some("0.1.0"), "set_rgb"));
+        assert!(!scope.session_eligible("set_rgb", &[]));
+        assert!(!session.approve_read_poll(&scope, owner, &armada, &code_a(), "set_rgb", &[]));
+        let write_args = vec![json!({"enabled": true, "brightness": 80})];
+        assert!(!scope.session_eligible("set_rgb", &write_args));
+        assert!(!session.approve_read_poll(&scope, owner, &armada, &code_a(), "set_rgb", &write_args));
     }
 }
