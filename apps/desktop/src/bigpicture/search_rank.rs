@@ -104,6 +104,16 @@ impl CompiledQuery {
 
     /// Evaluate the winning [`MatchTier`] for a single candidate using `scratch`
     /// with zero per-candidate heap allocations once `scratch` is warmed.
+    pub(crate) fn match_aliases(&self, title: &str, aliases: &[&str], scratch: &mut SearchScratch) -> Option<MatchTier> {
+        let mut best = self.match_candidate(title, None, scratch);
+        for (i, &alias) in aliases.iter().enumerate() {
+            if best == Some(MatchTier::Exact) { break; }
+            if alias.is_empty() || alias == title || aliases[..i].contains(&alias) { continue; }
+            best = best_tier(best, self.match_candidate(title, Some(alias), scratch));
+        }
+        best
+    }
+
     pub(crate) fn match_candidate(
         &self,
         title: &str,

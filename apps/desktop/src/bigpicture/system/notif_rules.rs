@@ -136,6 +136,11 @@ impl Default for NotificationPolicy {
 }
 
 impl NotificationPolicy {
+    /// Fail closed when no trustworthy policy for this profile is available.
+    pub(crate) fn protected_default() -> Self {
+        NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() }
+    }
+
     /// Look up the rule for `category`, falling back to `category.default_rule()` if absent.
     #[must_use]
     pub fn rule_for(&self, category: NotificationCategory) -> CategoryNotifRule {
@@ -206,10 +211,7 @@ static LIVE_POLICY: OnceLock<Mutex<LivePolicyCache>> = OnceLock::new();
 #[cfg(test)]
 #[must_use]
 pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<NotificationPolicy>(&raw).ok())
-        .unwrap_or_default()
+    LivePolicyCache::default().refresh(path)
 }
 
 /// Return the live cached `NotificationPolicy` from `$XDG_CONFIG_HOME/aurora/notif_rules.json`,
@@ -221,7 +223,7 @@ pub(crate) fn live_policy() -> NotificationPolicy {
     cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
 }
 
-fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() || meta.len() > MAX_POLICY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid notification policy file"));
@@ -235,9 +237,7 @@ fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl LivePolicyCache {
-    fn protected_default() -> NotificationPolicy {
-        NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() }
-    }
+
 
     fn get(&mut self, path: &Path) -> NotificationPolicy {
         // A profile switch invalidates immediately, even inside the poll window.
@@ -254,7 +254,7 @@ impl LivePolicyCache {
             self.last_good = None;
             self.loaded_once = false;
             // Never borrow a prior profile's settings if this one is unreadable.
-            self.policy = Self::protected_default();
+            self.policy = NotificationPolicy::protected_default();
         }
         match read_policy_revision(path) {
             Ok(bytes) => {
@@ -263,7 +263,7 @@ impl LivePolicyCache {
                         self.policy = policy;
                         self.last_good = Some(bytes);
                     } else if self.last_good.is_none() {
-                        self.policy = Self::protected_default();
+                        self.policy = NotificationPolicy::protected_default();
                     }
                 }
             }
@@ -272,7 +272,7 @@ impl LivePolicyCache {
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.last_good.is_none() => {
                 self.policy = NotificationPolicy::default();
             }
-            Err(_) if self.last_good.is_none() => self.policy = Self::protected_default(),
+            Err(_) if self.last_good.is_none() => self.policy = NotificationPolicy::protected_default(),
             Err(_) => {}
         }
         // An unreadable/half-written update must never silently unmute the last
@@ -452,5 +452,21 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
         let loaded = load_policy_from_path(&path);
         assert_eq!(loaded, custom);
+    }
+}
+
+#[cfg(test)]
+mod wave32_notifications {
+    use super::*;
+    #[test]
+    fn damaged_first_revision_stays_private_at_all_corners() {
+        for corner in [ToastCorner::TopLeft, ToastCorner::TopRight, ToastCorner::BottomLeft, ToastCorner::BottomRight] {
+            let p = NotificationPolicy { corner, auto_dnd_in_game: true, ..NotificationPolicy::protected_default() };
+            assert_eq!(p.corner, corner);
+            assert!(p.hide_chat_previews && p.effective_dnd(true));
+            assert!(!p.allows_category(NotificationCategory::ChatMessage, true));
+            assert!(p.allows_category(NotificationCategory::LowBattery, true));
+            assert!(!p.allows_sound(NotificationCategory::LowBattery, true));
+        }
     }
 }

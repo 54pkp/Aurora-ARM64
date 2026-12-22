@@ -737,6 +737,9 @@ fn inspect_launch_options(raw: &str) -> (bool, bool, bool) {
     let mut vela = false;
     let mut mangohud_disabled = false;
     for token in raw.split_whitespace() {
+        // Arguments after the Steam placeholder belong to the game, not the
+        // launcher; a game flag named after a plugin isn't a second wrapper.
+        if token.trim_matches(['\'', '"']) == "%command%" { break; }
         let (l, v) = detect_framegen_token(token);
         lsfg |= l;
         vela |= v;
@@ -1015,7 +1018,17 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
     let mut tokens: Vec<String> = Vec::new();
     if let Some(raw) = existing {
         for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let drop_display = part == "no_display" || part == "fps_only" || part == "horizontal";
+            // Keep the selected marker in its original position. Removing
+            // and appending "horizontal" on every pass used to reorder its
+            // companion fields when two launch wrappers applied the profile.
+            let display = matches!(part, "no_display" | "fps_only" | "horizontal");
+            let selected = match overlay {
+                OverlayLevel::Off => part == "no_display",
+                OverlayLevel::Fps => part == "fps_only",
+                OverlayLevel::HorizontalBar => part == "horizontal",
+                _ => false,
+            };
+            let drop_display = display && (!selected || tokens.iter().any(|t| t == part));
             let drop_fps = fps_limit.as_u32().is_some() && part.starts_with("fps_limit=");
             if !drop_display && !drop_fps {
                 tokens.push(part.to_owned());
@@ -1515,6 +1528,34 @@ mod tests {
         ] {
             assert_eq!(observed.observe(ProfileScope::Global, sample.as_ref()), receipt);
         }
+    }
+
+    #[test]
+    fn high_bit_shortcut_uses_its_own_profile_and_wrapper_is_idempotent() {
+        let steam = 99;
+        let shortcut = 0x8000_0063;
+        let original = BTreeMap::from([("TU_DEBUG".into(), "gmem".into()),
+            ("MANGOHUD_CONFIG".into(), "position=top-left".into())]);
+        let baseline = RuntimeEnvBaseline::from(original.clone());
+        let mut store = ProfileStore::default();
+        assert!(store.set_per_game_enabled(shortcut, true));
+        store.update_active(Some(shortcut), |p| {
+            p.overlay_level = OverlayLevel::HorizontalBar;
+            p.fps_limit = FpsLimit::Fps40;
+        });
+        let env = transition_runtime_env(&store, Some(shortcut), &baseline);
+        assert_eq!(env["AURORA_PERF_FPS_LIMIT"], "40");
+        for next in [Some(steam), None, Some(0)] {
+            assert_eq!(transition_runtime_env(&store, next, &baseline), original);
+        }
+        let mut cmd = Command::new("game");
+        let profile = store.active_profile(Some(shortcut));
+        let libs = vec![PathBuf::from("/test/overlay/libMangoHud.so")];
+        apply_profile_to_command_with(&mut cmd, &profile, &original, &libs, None);
+        let first = cmd_env_map(&cmd);
+        apply_profile_to_command_with(&mut cmd, &profile, &original, &libs, None);
+        assert_eq!(cmd_env_map(&cmd), first);
+        assert_eq!(inspect_launch_options("vela-run %command% lsfg-vk MANGOHUD=0"), (false, true, false));
     }
 
     #[test]

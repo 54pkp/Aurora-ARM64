@@ -5536,3 +5536,5 @@
 "Wallet currency unavailable. Selling is disabled." = "钱包货币不可用，已禁用出售。"
 "Display update in progress; try again." = "显示设置正在更新，请稍后重试。"
 "Rotation" = "旋转方向"
+"Could not save display settings." = "无法保存显示设置。"
+"Could not save accessibility settings." = "无法保存辅助功能设置。"

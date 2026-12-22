@@ -128,7 +128,6 @@ fn chat_month_abbr(month: u8, lang: i18n::Lang) -> &'static str {
 
 /// Format a message's local wall-clock timestamp as `"HH:MM"` (24-hour).
 /// Returns an empty string for missing/zero timestamps.
-#[allow(dead_code)]
 pub(super) fn format_message_timestamp(unix_secs: u64, tz_offset_secs: i64) -> String {
     if unix_secs == 0 {
         return String::new();
@@ -142,7 +141,7 @@ pub(super) fn format_message_timestamp(unix_secs: u64, tz_offset_secs: i64) -> S
 }
 
 /// Compatibility wrapper: the bool explicitly selects English or Simplified Chinese.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn format_day_separator(
     msg_unix_secs: u64,
     now_unix_secs: u64,
@@ -205,7 +204,6 @@ pub(super) fn should_group_messages(
 }
 
 /// Compute per-message bubble grouping and day-separator flags for a transcript.
-#[allow(dead_code)]
 pub(super) fn group_message_bubbles(
     messages: &[(model::SteamId, u64)],
     tz_offset_secs: i64,
@@ -281,7 +279,6 @@ pub(super) fn transcript_layout_job(
 }
 
 /// Compute per-corner radius for a chat bubble based on its group position and direction.
-#[allow(dead_code)]
 pub(super) fn bubble_corner_radius(
     position: BubblePosition,
     outgoing: bool,

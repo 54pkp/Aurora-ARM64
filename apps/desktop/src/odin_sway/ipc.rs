@@ -848,7 +848,7 @@ impl<S: CommandSocket> Events<S> {
                     let from_home = parked_home_focused;
                     parked_home_focused = view == Some(pair.launcher())
                         && event["container"]["shell"] == "xdg_shell"
-                        && event["container"]["app_id"] == "SteamInRust";
+                        && event["container"]["app_id"].as_str() == Some(watch.launcher_app_id());
                     from_home
                 } else {
                     false
@@ -900,7 +900,7 @@ impl<S: CommandSocket> Events<S> {
                         pending = None;
                     }
                     if from_home && reason == Some(Reason::RefocusGame { game: pair.game() })
-                        && event["container"]["shell"] == "xdg_shell"
+                        && matches!(event["container"]["shell"].as_str(), Some("xdg_shell" | "xwayland"))
                         && watch.parked_game_is_live(lease)
                     {
                         // A rejection/timeout is not a successful correction.
@@ -1437,20 +1437,31 @@ fn restore_target_ignoring(
         }
         let mut views = vec![];
         windows(tree, &mut views);
-        views.retain(|node| !ignore(node));
-        let [v] = views.as_slice() else {
-            return None;
-        };
-        if v["pid"] != pid
-            || v["app_id"] != launcher
-            || v["type"] != "con"
-            || v["shell"] != "xdg_shell"
-        {
-            return None;
+        use super::plan::{resolve_multi_window_exit_focus, MultiWindowExitFocus, SessionWindow};
+        let mut remaining = Vec::with_capacity(views.len());
+        let mut home = None;
+        for v in views {
+            let view = View::from(v)?;
+            let launcher_window = view.pid == pid && v["app_id"] == launcher
+                && v["type"] == "con" && v["shell"] == "xdg_shell";
+            if launcher_window && home.replace(v).is_some() {
+                return None;
+            }
+            let companion = !launcher_window && ignore(v);
+            // Never let an unknown or hidden foreign window authorize stealing
+            // focus. It is not a placeholder merely because it is invisible.
+            if !launcher_window && !companion && v["visible"] != true {
+                return None;
+            }
+            remaining.push(SessionWindow {
+                con_id: view.id, is_launcher: launcher_window, visible: v["visible"] == true,
+                focused: v["focused"] == true, is_placeholder: companion,
+            });
         }
-        let id = v["id"]
-            .as_u64()
-            .filter(|&id| id > 0 && id <= i32::MAX as u64)?;
+        let MultiWindowExitFocus::RefocusLauncher { con_id: id } =
+            resolve_multi_window_exit_focus(&remaining) else { return None };
+        let v = home?;
+        if v["id"].as_u64() != Some(id) { return None; }
         if v["focused"] == true && v["fullscreen_mode"] == 0 {
             return Some(RestoreTarget { id, needs_focus: false });
         }
@@ -1487,6 +1498,53 @@ mod tests {
         assert!(restore_target(&ws(vec![home.clone(), json!({"type":"con","id":8,"pid":201})]), 57, "SteamInRust").is_none());
         home["pid"] = json!(58); assert!(!wake(&home));
         home["pid"] = json!(57); home["urgent"] = json!(false); assert!(!wake(&home));
+    }
+
+    #[test]
+    fn w32_close_replay_keeps_real_game_then_restores_home_over_placeholder() {
+        let home = json!({"type":"con","id":7,"pid":57,"shell":"xdg_shell","app_id":"FixtureHome",
+            "focused":false,"visible":true,"fullscreen_mode":0});
+        let placeholder = json!({"type":"con","id":9,"pid":100,"shell":"xwayland",
+            "visible":true,"focused":false,"fullscreen_mode":0,"rect":{"width":1,"height":1}});
+        let mut game = json!({"type":"con","id":8,"pid":99,"shell":"xwayland",
+            "visible":true,"focused":true,"fullscreen_mode":1,"rect":{"width":1920,"height":1080}});
+        let scene = |views: Vec<Value>| json!({"type":"workspace","focused":true,"nodes":views});
+        let watch = Watch::new(57, |_| None);
+        let decide = |tree: &Value| restore_target_ignoring(tree, 57, "FixtureHome",
+            &|v| watch.ignorable_companion(v));
+        assert_eq!(decide(&scene(vec![home.clone(), game.clone(), placeholder.clone()])), None);
+        game["visible"] = json!(false);
+        assert_eq!(decide(&scene(vec![home.clone(), game, placeholder.clone()])), None);
+        assert_eq!(decide(&scene(vec![home, placeholder])), Some(RestoreTarget { id:7, needs_focus:true }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w32_close_replay_issues_one_home_ack_only_after_last_real_window() {
+        let (mut server, mut commands) = tokio::io::duplex(64 * 1024);
+        let home = json!({"type":"con","id":7,"pid":57,"shell":"xdg_shell","app_id":"AuroraFixture",
+            "focused":false,"visible":true,"fullscreen_mode":0});
+        let small = json!({"type":"con","id":10,"pid":100,"shell":"xwayland",
+            "focused":false,"visible":true,"fullscreen_mode":0,"rect":{"width":1,"height":1}});
+        let game = json!({"type":"con","id":8,"pid":99,"shell":"xwayland",
+            "visible":true,"focused":true,"fullscreen_mode":1,"rect":{"width":1920,"height":1080}});
+        let before = json!({"type":"workspace","focused":true,"nodes":[&home,&small,game]});
+        let after = json!({"type":"workspace","focused":true,"nodes":[home,small]});
+        let drive = async {
+            let mut dedupe = RefocusDedupe::default();
+            let watch = Watch::new(57, |_| None);
+            for expected in [false,true] {
+                let ack = restore_launcher_if_needed(&mut commands, 57, "AuroraFixture",
+                    |node| watch.ignorable_companion(node), &mut dedupe, Instant::now(), "fixture").await.unwrap();
+                assert_eq!(ack, expected);
+            }
+        };
+        let replay = async {
+            ipc_exchange(&mut server, GET_TREE, "", &before).await;
+            ipc_exchange(&mut server, GET_TREE, "", &after).await;
+            ipc_exchange(&mut server, RUN_COMMAND, "[con_id=7 pid=57 tiling] focus, fullscreen enable",
+                &json!([{"success":true},{"success":true}])).await;
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(drive,replay) }).await.unwrap();
     }
 
     #[test]

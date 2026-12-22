@@ -83,6 +83,7 @@ impl Local {
 
     pub(super) fn append(&mut self, owner: SteamId, groups: &mut Vec<(String, BTreeSet<AppId>)>) {
         self.refresh(owner);
+        // Clear every private projection before reusing this vector for the current account.
         groups.retain(|(key, _)| !key.starts_with('\0'));
         if let Some(shelf) = &self.shelf {
             for (i, group) in shelf.groups().iter().enumerate() {
@@ -121,7 +122,10 @@ impl Local {
         app: AppId,
         member: bool,
     ) -> Result<(), &'static str> {
-        if owner == 0 || app == 0 {
+        // Shelf IDs are only unique within one account. Never apply a stale UI
+        // event to a same-numbered shelf after sign-out or a switch.
+        if owner != self.owner || owner == 0 || app == 0 {
+            self.refresh(owner);
             return Err(message(Error::Account));
         }
         self.refresh(owner);
@@ -348,9 +352,8 @@ pub(crate) fn upsert_local_shelf_collection(
         let key = shelf.id(index);
         let old = &shelf.groups()[index].games;
         let additions: Vec<_> = clean_appids.difference(old).copied().collect();
-        if additions.is_empty() {
-            return Ok((key.to_string(), old.len()));
-        }
+        // Even a no-op replay must check the selected shelf generation under
+        // its existing lock. Empty SetMany validates without writing JSON.
         shelf.apply(owner, Edit::SetMany(key, additions)).map_err(|e| message(e).to_owned())?;
         return Ok((key.to_string(), shelf.groups()[index].games.len()));
     }
@@ -359,8 +362,9 @@ pub(crate) fn upsert_local_shelf_collection(
         return Err("Collection must include at least one valid game.".to_owned());
     }
     let count = batch.len();
+    let display_name = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
     shelf
-        .apply(owner, Edit::CreateMany(trimmed, batch))
+        .apply(owner, Edit::CreateMany(&display_name, batch))
         .map_err(|e| message(e).to_owned())?;
     let key = shelf
         .groups()
@@ -765,6 +769,19 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave32_logout_clears_private_rows_and_retains_public_groups() {
+        let mut local = Local { owner: 41, draft: "private".into(), ..Default::default() };
+        let mut groups = vec![("\0aurora/41/0".to_owned(), BTreeSet::new()),
+                              ("Public".to_owned(), BTreeSet::new())];
+        local.append(0, &mut groups);
+        local.append(0, &mut groups);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "Public");
+        assert!(local.draft.is_empty() && local.shelf.is_none());
+        assert!(local.toggle_local_membership(0, 0, 1, true).is_err());
+    }
 
     #[test]
     fn normalized_replay_requires_an_unambiguous_private_shelf() {

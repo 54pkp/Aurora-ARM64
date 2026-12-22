@@ -73,6 +73,8 @@ fn local_game_action(
 }
 
 fn open_local_action(bp: &mut BigPicture, action: LocalAction, now: f64) {
+    // Recheck the live surface at dispatch, not only while building the row.
+    if bp.in_game() { return; }
     match action {
         LocalAction::Downloads => bp.switch_tab(Tab::Downloads, now, true),
         LocalAction::Manage(id) => {
@@ -355,7 +357,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             line(&mut y, label);
         }
         let install = game.map(|g| g.state);
-        let found = if install.is_some_and(complete_manifest) {
+        let found = if !bp.in_game() && install.is_some_and(complete_manifest) {
             check_folders(ui, f.app).ready.get().map(|rows| rows.contains_key(&id))
         } else {
             None
@@ -431,6 +433,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         );
         if request.activated && allow && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
             bp.support_pending = Some((scope, frame));
+            bp.focus.current = Some(key("cancel"));
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(key("cancel"));
             ui.ctx().request_repaint();
         }
         y += row_step;
@@ -530,6 +535,13 @@ mod tests {
         bp.open(Page::Support(7, Some(42)), 2.0);
         open_local_action(&mut bp, LocalAction::Manage(42), 3.0);
         assert_eq!(bp.page(), Page::GameManage(42));
+
+        // Recheck at the action boundary if the surface changed after rendering.
+        let mut overlay = BigPicture::default();
+        overlay.surface = super::super::super::PictureSurface::Pages;
+        let prior = overlay.page();
+        open_local_action(&mut overlay, LocalAction::Manage(42), 3.5);
+        assert_eq!(overlay.page(), prior);
 
         // Downloads local action switches directly to the Downloads tab.
         open_local_action(&mut bp, LocalAction::Downloads, 4.0);

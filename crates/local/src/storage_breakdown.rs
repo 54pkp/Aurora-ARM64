@@ -32,6 +32,9 @@ pub struct LibraryStorageBreakdown {
     pub shader_cache_bytes: u64,
     /// Bytes under `<library>/steamapps/compatdata`.
     pub compat_prefixes_bytes: u64,
+    /// Local Workshop payloads under steamapps/workshop/content (not staging files).
+    #[serde(default)]
+    pub workshop_bytes: u64,
     /// Available bytes on the filesystem backing `<library>`, or `None` if unmounted/unavailable.
     pub free_space_bytes: Option<u64>,
 }
@@ -43,6 +46,7 @@ impl LibraryStorageBreakdown {
             .saturating_add(self.soundtracks_bytes)
             .saturating_add(self.shader_cache_bytes)
             .saturating_add(self.compat_prefixes_bytes)
+            .saturating_add(self.workshop_bytes)
     }
 
     /// Accounted Steam content plus available free space on the library volume.
@@ -77,6 +81,10 @@ fn measured_breakdown(library: &Path, apps: &Path) -> LibraryStorageBreakdown {
         soundtracks_bytes: dir_size_no_symlinks(&apps.join("music")),
         shader_cache_bytes: dir_size_no_symlinks(&apps.join("shadercache")),
         compat_prefixes_bytes: dir_size_no_symlinks(&apps.join("compatdata")),
+        workshop_bytes: {
+            let parent = apps.join("workshop");
+            if is_real_dir(&parent) { dir_size_no_symlinks(&parent.join("content")) } else { 0 }
+        },
         free_space_bytes: fs4::available_space(apps).ok(),
     }
 }
@@ -817,6 +825,8 @@ mod tests {
         write_bytes(&apps.join("music/OST/01_theme.flac"), 512);
         write_bytes(&apps.join("shadercache/1234/fossilize.foz"), 256);
         write_bytes(&apps.join("compatdata/1234/pfx/user.reg"), 128);
+        write_bytes(&apps.join("workshop/content/1234/asset.pack"), 64);
+        write_bytes(&apps.join("workshop/downloads/incomplete"), 17);
         // Uncategorized files (e.g. manifests) should not inflate category totals.
         write_bytes(&apps.join("appmanifest_1234.acf"), 999);
 
@@ -826,10 +836,18 @@ mod tests {
         assert_eq!(b.soundtracks_bytes, 512);
         assert_eq!(b.shader_cache_bytes, 256);
         assert_eq!(b.compat_prefixes_bytes, 128);
-        assert_eq!(b.used_bytes(), 3072 + 512 + 256 + 128);
+        assert_eq!(b.workshop_bytes, 64);
+        assert_eq!(b.used_bytes(), 3072 + 512 + 256 + 128 + 64);
         assert!(b.free_space_bytes.is_some());
         assert!(b.category_fraction(b.games_bytes) >= 0.0);
         assert!(b.category_fraction(b.games_bytes) <= 1.0);
+    }
+
+    #[test]
+    fn wave32_legacy_snapshot_defaults_only_missing_workshop_category() {
+        let saved = r#"{"library":"demo","games_bytes":9,"soundtracks_bytes":0,"shader_cache_bytes":3,"compat_prefixes_bytes":2,"free_space_bytes":null}"#;
+        let snapshot: LibraryStorageBreakdown = serde_json::from_str(saved).unwrap();
+        assert_eq!((snapshot.workshop_bytes, snapshot.used_bytes()), (0, 14));
     }
 
     #[test]

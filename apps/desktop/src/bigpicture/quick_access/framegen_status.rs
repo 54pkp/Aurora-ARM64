@@ -436,6 +436,15 @@ pub(super) struct TimingSample {
     pub revision: u64,
     pub direct: bool,
     pub refresh_mhz: Option<u32>,
+    // Saved with the underlying read, not each repaint of its cached value.
+    pub sampled_at: Option<std::time::Instant>,
+}
+
+impl TimingSample {
+    pub(super) fn current(self, now: std::time::Instant) -> bool {
+        self.sampled_at.and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age <= HUD_MAX_AGE)
+    }
 }
 
 /// Independent read-only HUD sampler. Nothing here reads the QAM snapshot.
@@ -606,6 +615,17 @@ pub(crate) fn with_standalone_snapshot<R>(ctx: &egui::Context, paint: impl FnOnc
 mod standalone_tests {
     use super::*;
     #[test]
+    fn zero_count_and_output_alone_are_measurements_not_generated_frames() {
+        let base = LayerReport { launch: (0x8000_0001, 9), native_mfps: Some(60_000),
+            output_mfps: Some(60_000), generated_count: None };
+        for generated_count in [None, Some(0), Some(1)] {
+            let row = LayerReport { generated_count, ..base };
+            assert_eq!(observed_framegen(Some(row)), generated_count == Some(1));
+            assert_eq!(row.output_mfps, Some(60_000));
+        }
+    }
+
+    #[test]
     fn delayed_results_never_cross_a_launch_or_a_freshness_boundary() {
         use std::time::{Instant, SystemTime, Duration};
         let now = Instant::now();
@@ -690,7 +710,9 @@ pub(super) fn layer_readouts(report: Option<LayerReport>) -> [String; 3] {
 /// Only fields gated on the producer's explicit fg_active flag are positive evidence.
 /// A native-only sample is not proof that a saved request is effective.
 pub(super) fn observed_framegen(report: Option<LayerReport>) -> bool {
-    report.is_some_and(|r| r.output_mfps.is_some() || r.generated_count.is_some())
+    // An active layer can present ordinary frames before it generates its
+    // first frame. Neither output FPS nor a zero counter proves generation.
+    report.is_some_and(|r| r.generated_count.is_some_and(|count| count > 0))
 }
 
 /// The UI explicitly distinguishes layer requests/installation from scanout

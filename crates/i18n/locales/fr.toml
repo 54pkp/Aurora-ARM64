@@ -5565,3 +5565,5 @@
 "Wallet currency unavailable. Selling is disabled." = "La devise du portefeuille est indisponible. La vente est désactivée."
 "Display update in progress; try again." = "Mise à jour de l’affichage en cours ; réessayez."
 "Rotation" = "Rotation"
+"Could not save display settings." = "Impossible d’enregistrer les paramètres d’affichage."
+"Could not save accessibility settings." = "Impossible d’enregistrer les paramètres d’accessibilité."

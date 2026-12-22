@@ -184,6 +184,10 @@ fn regional_error(error: &str) -> bool {
         "restrictedcountry", "unavailable for legal reasons"].iter().any(|marker| message.contains(*marker))
 }
 
+fn region_denied(cached: Option<&Result<Vec<News>, String>>) -> bool {
+    matches!(cached, Some(Err(error)) if regional_error(error))
+}
+
 fn article_title(raw: &str) -> String {
     let src = bounded(raw, 1024);
     if !src.contains(['<', '[']) { return sanitize_title(src); }
@@ -362,12 +366,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
-    if let View::Article { title, text, .. } = &view {
+    if let View::Article { app, title, text, .. } = &view {
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
         bp.focus.hide_ring();
         let width = width.min(1100.0 * s);
+        // Never keep painting a frozen article after an explicit regional denial.
+        if region_denied(f.app.state.hub.news.get(app)) {
+            return paint::wrapped(ui.painter(), pos2(left, y),
+                t!("Steam reports that this content is restricted in your region."),
+                w::font(22.0 * s), c_text, width, usize::MAX).bottom() - top + 36.0 * s;
+        }
         let title = if title.is_empty() { t!("News") } else { title.as_ref() };
         y = paint::wrapped(ui.painter(), pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
             .bottom()
@@ -620,7 +630,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     }
                 }
             }
-            if online && active && f.y && !bp.focus.moved {
+            if online && active && f.y && !bp.focus.moved && !region_denied(f.app.state.hub.news.get(&app)) {
                 fetch = Some(app);
             }
         }
@@ -713,6 +723,13 @@ mod tests {
         ];
         let (article, hidden) = body(&blocks, false);
         assert!(hidden);
+        let mut view = View::Article { app: 12, gid: 99, title: "a".into(), text: article.clone().into(),
+            alternate: Some(body(&blocks, true).0.into()), revealed: false };
+        let anchor = view.key();
+        view.toggle();
+        assert_eq!(view.key(), anchor);
+        view.toggle();
+        assert!(matches!(view, View::Article { text, revealed: false, .. } if text.as_ref() == article));
         assert!(body(&blocks, true).0.contains("privatehidden"));
         assert!(article.ends_with("结尾"));
         assert!(article.contains(&"界".repeat(550)));
@@ -766,6 +783,9 @@ mod tests {
 
     #[test]
     fn community_news_empty_error_and_offline_states_are_distinct() {
+        assert!(region_denied(Some(&Err("Region-restricted".into()))));
+        assert!(!region_denied(Some(&Err("Timeout".into()))));
+        assert!(!region_denied(None));
         let online = client::Link::Online;
         let offline = client::Link::Offline;
         let reconnecting = client::Link::Reconnecting { attempt: 1, retry_in: 5 };

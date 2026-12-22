@@ -321,7 +321,12 @@ pub(super) struct TelemetrySnapshot {
     pub display: DisplayTelemetry,
     pub compositor: CompositorKind,
     pub scanout: DirectScanoutStatus,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    plane_observed_at: Option<Instant>,
     pub framegen: FrameGenSnapshot,
+    // Only the bounded mode and sanitizer warning, never arbitrary debug text.
+    #[cfg(target_os = "linux")]
+    turnip_config: Option<(Option<client::odin_turnip::Mode>, bool)>,
     armada: Option<(std::time::SystemTime, client::armada_session::ArmadaPerfState)>,
     pub decky: DeckyPluginsStatus,
 }
@@ -1848,6 +1853,10 @@ fn collect_snapshot_blocking(
             DirectScanoutStatus::Unavailable
         };
         TelemetrySnapshot {
+            turnip_config: scope.and_then(|((app, _), _)| client::odin_turnip::load(app).ok())
+                .map(|settings| settings.config_readout()),
+            #[cfg(target_arch = "aarch64")]
+            plane_observed_at: None,
             armada: read_armada_sample(),
             battery: collect_linux_battery(),
             thermals: collect_linux_thermals(),
@@ -2049,7 +2058,7 @@ impl Panel {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let last_planes_topology = self.last_planes_topology.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let prev_scanout = self.snapshot.as_ref().map(|s| s.scanout);
+        let prev_scanout = self.snapshot.as_ref().map(|s| (s.scanout, s.plane_observed_at));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
@@ -2070,8 +2079,10 @@ impl Panel {
                     let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
                     let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
                     snap.scanout = classify_live_planes_probe(&probe);
-                } else if let Some(prev) = prev_scanout {
+                    snap.plane_observed_at = Some(Instant::now());
+                } else if let Some((prev, at)) = prev_scanout {
                     snap.scanout = prev;
+                    snap.plane_observed_at = at;
                 }
             }
             if tx.send(snap).is_ok() {
@@ -2136,6 +2147,13 @@ impl Panel {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            // Reusing a planes probe across cheap refreshes must not renew its age.
+            // Fresh compositor feedback may still independently confirm a path.
+            if view.scanout.observed_panel_direct().is_some()
+                && !view.plane_observed_at.and_then(|at| now.checked_duration_since(at))
+                    .is_some_and(|age| age <= REFRESH_INTERVAL + Duration::from_secs(2)) {
+                view.scanout = DirectScanoutStatus::Unconfirmed;
+            }
             let mut sway_scanout = None;
             if let Some(summary) = live.sway_summary {
                 view.display = merge_sway_display(
@@ -2192,6 +2210,7 @@ impl Panel {
             super::framegen_status::TimingSample {
                 app: f.app.state.playing, revision: f.app.state.playing_revision,
                 direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
+                sampled_at: self.last_updated,
             },
         ));
         if rows.active {
@@ -2255,6 +2274,21 @@ impl Panel {
             status_row(rows, "perf-native-fps", icons::CHART_BAR, t!("Native FPS"), &native, false);
             status_row(rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
             status_row(rows, "perf-generated-frames", icons::SPARKLE, t!("Generated frames"), &count, false);
+            #[cfg(target_os = "linux")]
+            {
+                use client::odin_turnip::Mode;
+                let (configured, warning) = view.turnip_config.unwrap_or((None, false));
+                let label = match configured {
+                    Some(Mode::Auto) => t!("Auto"), Some(Mode::Sysmem) => "sysmem",
+                    Some(Mode::Gmem) => "gmem", None => t!("Not confirmed"),
+                };
+                let title = format!("Turnip (Armada TU_DEBUG) · {}", t!("Read only"));
+                // This reads a saved setting, not the driver's current render path.
+                // The child-launch sanitizer strips inherited noubwc. Explicit
+                // game overrides are intentionally left alone.
+                let value = if warning { format!("{label} · TU_DEBUG (−noubwc)") } else { label.to_owned() };
+                status_row(rows, "perf-turnip-config", icons::SLIDERS, &title, &value, warning);
+            }
             if let Some(inventory) = format_inventory(&view.framegen) {
                 rows.note(&inventory);
             }

@@ -70,9 +70,8 @@ impl WishItemsProgress {
                 self.error = None;
             }
             Err(e) => {
-                if self.items.is_empty() {
-                    self.error = Some(e.to_string());
-                }
+                // A later chunk can fail after earlier pages were hydrated.
+                self.error = Some(e.to_string());
             }
         }
         self.done = true;
@@ -204,6 +203,7 @@ pub struct Store {
     /// Grace period for Store dialogs.
     frames: u64,
     drawn_frame: u64,
+    wishlist_drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
     query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
@@ -310,6 +310,7 @@ impl Store {
             trailer: None,
             frames: 0,
             drawn_frame: 0,
+            wishlist_drawn_frame: 0,
             trailer_drawn: false,
             fetch_epoch: Arc::new(AtomicU64::new(1)),
             cart_titles_rev: Arc::new(AtomicU64::new(1)),
@@ -865,8 +866,10 @@ impl Store {
     /// Keys the cache by sorted deduped IDs (so drag-reordering doesn't invalidate the cache),
     /// while fetching in rank order so Page 1 hydrates in the very first HTTP request.
     pub(super) fn wishlist_items_progressive(&mut self, app_ids: &[AppId]) -> WishlistItemsBatch {
+        self.wishlist_drawn_frame = self.frames;
         let cache_key = normalize_wishlist_batch_ids(app_ids);
         if cache_key.is_empty() {
+            self.wish_items = None;
             return WishlistItemsBatch {
                 items: Arc::from(Vec::new()),
                 total_requested: 0,
@@ -875,6 +878,11 @@ impl Store {
             };
         }
         if self.wish_items.as_ref().is_none_or(|(k, _)| *k != cache_key) {
+            if !self.online {
+                self.wish_items = None;
+                return WishlistItemsBatch { items: Arc::from(Vec::new()), total_requested: cache_key.len(),
+                    done: true, error: Some(store::Error::OfflinePreview.to_string()) };
+            }
             let rank_ids = normalize_wishlist_rank_ids(app_ids);
             let progress = Arc::new(Mutex::new(WishItemsProgress::new(rank_ids.len())));
             let weak = Arc::downgrade(&progress);
@@ -946,7 +954,13 @@ impl Store {
 
     /// Clear cached batch wishlist hydration so Big Picture can retry after a failure.
     pub(crate) fn bp_retry_wishlist_items(&mut self) {
-        self.wish_items = None;
+        // A second activation must not drop the already-running replacement.
+        if self.wish_items.as_ref().is_some_and(|(_, p)| {
+            let p = p.lock().unwrap();
+            p.done
+        }) {
+            self.wish_items = None;
+        }
     }
 
     /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
@@ -1117,6 +1131,12 @@ impl Extension for Store {
             self.stop_trailer();
         }
         self.frames += 1;
+        // Big Picture and desktop share a worker, but only wishlist draws renew it.
+        if self.frames.saturating_sub(self.wishlist_drawn_frame) > 2
+            && self.wish_items.as_ref().is_some_and(|(_, p)| !p.lock().unwrap().done)
+        {
+            self.wish_items = None;
+        }
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
             self.cancel_on_page_exit();
         }
@@ -2838,6 +2858,7 @@ mod tests {
         store.cart_browser = Some(std::sync::Arc::new(()));
         store.trailer_drawn = true;
 
+        store.wish_items = Some((vec![570], std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(1)))));
         // Tick 3 frames without Store::page() drawing -> triggers page-exit cleanup.
         store.drawn_frame = 0;
         store.frames = 0;
@@ -2846,6 +2867,7 @@ mod tests {
         }
         assert!(store.discovery_skip.is_none());
         assert!(!store.discovery_wait && store.discovery_asked.is_none());
+        assert!(store.wish_items.is_none());
         assert!(!store.wish.heart_pending);
         assert!(!store.suggest.open);
         assert!(store.cart_browser.is_none());
@@ -3271,6 +3293,14 @@ mod tests {
                 .expect("locale ready");
             assert!(std::sync::Arc::ptr_eq(&snap1.items, &snap_reordered.items));
 
+            // A late failure keeps the independently usable first page plus a retryable error.
+            { let mut p = super::WishItemsProgress::new(2);
+              p.push_chunk(vec![fake_item(900)]);
+              p.finish(Err(store::Error::NotFound(42)));
+              let partial = p.batch();
+              assert!(partial.done && partial.error.is_some());
+              assert_eq!(partial.items[0].app_id, 900); }
+
             // Bumping fetch_epoch invalidates stale in-flight tasks.
             let epoch_after = store.bump_fetch_epoch();
             assert_ne!(epoch_after, epoch_before);
@@ -3282,11 +3312,15 @@ mod tests {
             assert!(store.wish_items.is_none());
             assert_eq!(weak.strong_count(), 0);
 
-            // Retry drops strong Arc immediately so weak.strong_count() == 0 cancels the old task.
+            // Duplicate retry while hydrating must not cancel or re-enqueue.
             let progress2 = std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(2)));
             let weak2 = std::sync::Arc::downgrade(&progress2);
             store.wish_items = Some((cache_key.clone(), progress2));
             assert_eq!(weak2.strong_count(), 1);
+            store.bp_retry_wishlist_items();
+            assert_eq!(weak2.strong_count(), 1);
+            { let p = weak2.upgrade().unwrap(); let mut p = p.lock().unwrap();
+              p.done = true; p.error = Some("interrupted".into()); }
             store.bp_retry_wishlist_items();
             assert_eq!(weak2.strong_count(), 0);
 

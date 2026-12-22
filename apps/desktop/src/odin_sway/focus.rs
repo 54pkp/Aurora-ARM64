@@ -379,9 +379,15 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                     return None;
                 }
-                let was_fullscreen = previous.fullscreen;
-                previous.fullscreen = false;
+                // Global fullscreen is a different real mode; it breaks the
+                // 1 -> 0 sequence. An incomplete event carries no mode change.
+                if window["fullscreen_mode"] == 2 {
+                    previous.fullscreen = false;
+                    previous.self_unset_pending = false;
+                    return None;
+                }
                 if window["fullscreen_mode"] != 0 { return None; }
+                let was_fullscreen = std::mem::replace(&mut previous.fullscreen, false);
                 // A focused tiled client may drop its own fullscreen request well
                 // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
                 if allow_self_unset && was_fullscreen && previous.ever_fullscreen && !previous.process.console
@@ -401,7 +407,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 let old = self.mapped.remove(&view.id)?;
                 if old.role.is_some() && !old.process.console {
                     let remaining = self.mapped.values()
-                        .filter(|w| w.process.scope == old.process.scope && !w.process.console)
+                        .filter(|w| w.process.scope == old.process.scope && !w.process.console
+                            && !w.placeholder && self.still_owned(w.view).is_some())
                         .filter_map(|w| Some((w.role?, w.mapped, w.view.id, w.view)))
                         .max_by_key(|&(role, mapped, id, _)| (role == SurfaceRole::Main, mapped, id));
                     if let Some((role, _, _, next)) = remaining {
@@ -1064,6 +1071,23 @@ mod robustness_tests {
             started: pid as u64,
             console: false,
         })
+    }
+
+    #[test]
+    fn w32_unknown_fullscreen_event_does_not_consume_real_tiled_edge() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, game_process);
+        let event = |change, mode| json!({"change":change,"container":{
+            "id":GAME.id,"pid":GAME.pid,"type":"con","shell":"xdg_shell","app_id":"steam_app_42",
+            "focused":true,"rect":{"width":960,"height":1080},"fullscreen_mode":mode}});
+        watch.event(&event("new", json!(1)), now);
+        assert_eq!(watch.event(&event("fullscreen_mode", Value::Null), now), None);
+        assert_eq!(watch.event(&event("fullscreen_mode", json!(0)), now),
+            Some(Reason::PromoteGameFullscreen { game: GAME }));
+        assert_eq!(watch.event(&event("fullscreen_mode", json!(0)), now), None);
+        watch.event(&event("fullscreen_mode", json!(1)), now);
+        watch.event(&event("fullscreen_mode", json!(2)), now);
+        assert_eq!(watch.event(&event("fullscreen_mode", json!(0)), now), None);
     }
 
     #[test]

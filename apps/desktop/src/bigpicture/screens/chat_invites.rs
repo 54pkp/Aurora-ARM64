@@ -107,7 +107,8 @@ pub(super) fn visible(m: &model::GroupMessage) -> bool {
 }
 
 fn is_expired(invite_time: u64, now_unix: u64) -> bool {
-    invite_time == 0 || (now_unix > 0 && now_unix.saturating_sub(invite_time) > INVITE_MAX_AGE_SECS)
+    // A missing local clock or future-dated record cannot prove freshness.
+    invite_time == 0 || now_unix.checked_sub(invite_time).is_none_or(|age| age > INVITE_MAX_AGE_SECS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +230,7 @@ fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -
     }
     let (from, time, ordinal, invite) = raw_tail(state, target)?;
     if matches!(state.friends.get(&from), Some(Relationship::Blocked | Relationship::Ignored))
-        || state.personas.get(&from).is_some_and(|p| matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
+        || state.personas.get(&from).is_some_and(|p| p.steam_id != from || matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
     {
         return None;
     }
@@ -954,6 +955,8 @@ mod tests {
         assert!(latest_at(&state, target, Some(10_000 + INVITE_MAX_AGE_SECS)).is_some());
         assert!(latest_at(&state, target, Some(10_000 + INVITE_MAX_AGE_SECS + 1)).is_none());
         assert!(is_expired(0, 10_000));
+        assert!(is_expired(10_001, 10_000));
+        assert!(is_expired(10_000, 0));
         assert!(!is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS));
         assert!(is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS + 1));
     }

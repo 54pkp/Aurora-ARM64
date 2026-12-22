@@ -5674,3 +5674,5 @@
 "Wallet currency unavailable. Selling is disabled." = "Валюта кошелька недоступна. Продажа отключена."
 "Display update in progress; try again." = "Идёт обновление параметров экрана; повторите попытку."
 "Rotation" = "Поворот"
+"Could not save display settings." = "Не удалось сохранить настройки экрана."
+"Could not save accessibility settings." = "Не удалось сохранить настройки специальных возможностей."

@@ -315,24 +315,9 @@ use host::{Dir, SettingsActionField, SettingsColumnMove, SettingsPageLayout, pai
 use host::SteamSystemStatus;
 
 impl SettingsPageLayout {
-    /// PagedSettingsDialog (sp.css 91371): use the 20vw column, with a 240 logical
-    /// px minimum. On very narrow/high-zoom windows, preserve the detail pane.
-    pub(in crate::bigpicture::settings) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
-        let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-        let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
-        // total_w is already in viewport points: only the CSS px minimum scales.
-        (total_w * 0.20).max(steam_skin_settings::MIN_RAIL_WIDTH * s).min(total_w * 0.34)
-    }
 
-    /// Responsive section rail width: keeps Chinese and English section names
-    /// readable while preserving right-column space at 150% UI scale.
-    pub(in crate::bigpicture::settings) fn nav_column_width(total_w: f32, s: f32) -> f32 {
-        let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-        let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
-        let max_w = (total_w * 0.32).min(380.0 * s);
-        let min_w = (240.0 * s).min(max_w);
-        (total_w * 0.26).clamp(min_w, max_w)
-    }
+
+
 
     /// AuroraDefault keeps its usual rail, 30px gutter and capped content width when
     /// there is room. In a narrow resize, padding and gutter yield to the actual pane.
@@ -341,7 +326,7 @@ impl SettingsPageLayout {
         let pad = pad.max(0.0).min(view.width().max(0.0) * 0.12);
         let left = view.left() + pad;
         let inner = (view.width() - 2.0 * pad).max(0.0);
-        let nav = Self::nav_column_width(inner, s);
+        let nav = host::nav_column_width(inner, s);
         let remaining = (inner - nav).max(0.0);
         let gap = (30.0 * s).min(remaining * 0.25);
         let x = left + nav + gap;
@@ -352,56 +337,15 @@ impl SettingsPageLayout {
         )
     }
 
-    /// Shared by the read-only network and storage detail pages so their rows
-    /// and controller/pointer targets use the same content span and height floor.
-    pub(in crate::bigpicture::settings) fn settings_detail_row(span: egui::Rangef, top: f32, height: f32, scale: f32) -> Rect {
-        Rect::from_min_max(
-            pos2(span.min, top),
-            pos2(span.max.max(span.min), top + paint::row_height(height, scale)),
-        )
-    }
 
-    /// A clipped picker must still have room for its header and one selectable row.
-    pub(in crate::bigpicture::settings) fn settings_picker_fits(screen: Rect, scale: f32) -> bool {
-        let s = primitives::sanitize_scale(scale);
-        primitives::rect_is_finite(screen) && screen.width() >= 120.0 * s && screen.height() >= 135.0 * s
-    }
 
-    /// Compute row height from wrapped label and note heights so multi-line
-    /// Chinese labels and descriptions never clip or truncate at 150% scale.
-    pub(in crate::bigpicture::settings) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
-        let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-        let min_h = (if has_note { 98.0 } else { 76.0 } * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-        let content_h = if has_note {
-            16.0 * s + label_h + 6.0 * s + note_h + 16.0 * s
-        } else {
-            18.0 * s + label_h + 18.0 * s
-        };
-        content_h.max(min_h)
-    }
 
-    /// Described Steam fields fit a 40px control plus 12px above/below it.
-    /// Short single-line rows keep their own density and absolute hit floor.
-    pub(in crate::bigpicture::settings) fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
-        let content = label_h + if has_note { 6.0 * s + note_h } else { 0.0 };
-        let (padding, minimum) = if has_note {
-            let reference = steam_settings_reference_scale(s);
-            (2.0 * steam_skin_settings::SETTINGS_FIELD_PAD * reference, 64.0 * reference)
-        } else {
-            (20.0 * s, 48.0 * s)
-        };
-        (padding + content).max(minimum).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-    }
 
-    /// Use the rail/selector calibration only for matching Steam launcher fields.
-    /// In-game Settings keeps its existing density and AuroraDefault never uses it.
-    pub(in crate::bigpicture::settings) fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
-        if launcher {
-            primitives::sanitize_scale(steam_settings_reference_scale(scale))
-        } else {
-            primitives::sanitize_scale(scale)
-        }
-    }
+
+
+
+
+
 
     pub(in crate::bigpicture::settings) fn steam_settings_card_gap(s: f32) -> f32 {
         steam_skin_settings::SETTINGS_CARD_GAP * steam_settings_reference_scale(s)
@@ -586,10 +530,7 @@ impl SettingsPageLayout {
         (label_h + 6.0 * s + value_h + 24.0 * s).max(min_h)
     }
 
-    pub(in crate::bigpicture::settings) fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
-        let s = primitives::sanitize_scale(scale);
-        (label_h + 24.0 * s).max(64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-    }
+
 
     pub(in crate::bigpicture::settings) fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
         let s = primitives::sanitize_scale(scale);
@@ -638,15 +579,9 @@ impl SettingsPageLayout {
             ink, (field.button.width() - 16.0 * s).max(0.0));
     }
 
-    pub(in crate::bigpicture::settings) fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
-        if steam_skin { w::font(16.0 * scale) } else { w::font_medium(22.0 * scale) }
-    }
 
-    /// Existing W10/ref rasters: update cards occupy 122 px, the time-zone card
-    /// 183 px at the 1.9 control scale. Wrapped content remains the lower bound.
-    pub(in crate::bigpicture::settings) fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -> f32 {
-        measured.max((if time_zone { 96.0 } else { 64.0 }) * primitives::sanitize_scale(control_scale))
-    }
+
+
 }
 
 #[cfg(test)]
@@ -1627,5 +1562,277 @@ mod categories {
         assert_eq!(rows[DISPLAY].1, t!("Display"));
         assert_eq!(rows[SETTINGS_HOME].1, t!("Home"));
         assert_eq!(rows.len(), STORE_SETTINGS + 1);
+    }
+}
+
+// Both skins share focus, title, activation and scroll orchestration after modal dispatch.
+mod columns {
+    use super::host::*;
+    impl SettingsPageLayout {
+        pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
+            let left = f.view.left() + f.pad;
+            let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
+            let p = ui.painter().clone();
+            let steam_launcher = !bp.in_game();
+            let steam_layout = steam_skin.then(|| steam_settings_paint_layout(f.view, s, steam_launcher));
+            let body_top = if let Some(layout) = steam_layout {
+                paint_steam_settings_columns(&p, layout);
+                layout.list.top()
+            } else {
+                p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), f.t.text);
+                top + 68.0 * s
+            };
+
+            let reference = settings_shell_reference(bp, ui, f.view, s,
+                steam_skin && steam_launcher);
+            if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
+                return f.view.height();
+            }
+            if reference.is_none() {
+                gap3::restore_legacy_focus(bp);
+                gap18_inventory::restore_flat(bp);
+            }
+            let semantic_rows = gap1a::has_semantic_rows(steam_skin, steam_launcher);
+            let list = SettingsPageLayout::active_sections(bp, semantic_rows, steam_skin);
+            let cur = bp.focus.current;
+            // begin() has already taken its geometric step. Use the registered
+            // pre-step item, not a tentative top-bar/same-column neighbour.
+            let source = bp.focus.direction_source().map(|(id, _)| id);
+            let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
+            let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
+            let dir = bp.focus.last_dir;
+            let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx());
+
+            let root_owns_input = steam_skin && !skin_overlay
+                && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+                && bp.settings.gap18_advanced_parent.is_none() && !controller_calibration_active(bp);
+            let was = if root_owns_input { source.or(bp.settings.last_focus) } else { bp.settings.last_focus };
+            let from_row = was.is_some() && !is_nav(was) && !is_tab(was)
+                && !(root_owns_input && was.is_some_and(crate::bigpicture::is_bar_id));
+            let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
+                was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
+
+            // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
+            bp.settings.pending_step = None;
+            let mut handled_choice_dir = false;
+            if let (Some(was_id), Some(d @ (Dir::Left | Dir::Right))) = (was, dir)
+                && !skin_overlay && from_row
+                && bp.settings.choice_ids.contains(&was_id)
+            {
+                if d == Dir::Right {
+                    bp.focus.current = Some(was_id);
+                    bp.settings.pending_step = Some((was_id, 1));
+                    handled_choice_dir = true;
+                } else if d == Dir::Left && bp.settings.choice_can_step_left.contains(&was_id) {
+                    bp.focus.current = Some(was_id);
+                    bp.settings.pending_step = Some((was_id, -1));
+                    handled_choice_dir = true;
+                }
+            }
+
+            if column_move == SettingsColumnMove::ReturnToRail {
+                focus_current_section_rail(bp);
+            } else if column_move == SettingsColumnMove::EnterRows {
+                // Keep the actual source category selected until the current body has
+                // registered a real first row (including rows initially offscreen).
+                if let Some(id) = was { bp.focus.redirect_direction(id); }
+            } else if !skin_overlay && !handled_choice_dir {
+                if bp.focus.moved && is_nav(cur) && from_row {
+                    bp.focus.current = if dir == Some(Dir::Left) { Some(nav_id(bp.settings.section)) } else { was };
+                }
+                // The columns aren't the same height: nothing may be right beside you.
+                if !bp.focus.moved && dir == Some(Dir::Left) && from_row && cur == was {
+                    bp.focus.current = Some(nav_id(bp.settings.section));
+                }
+            }
+            let into_rows = column_move == SettingsColumnMove::EnterRows
+                || (!root_owns_input && !skin_overlay && !handled_choice_dir && dir == Some(Dir::Right)
+                    && is_nav(was) && !is_tab(cur) && (bp.focus.moved || cur == was));
+            bp.settings.last_focus = bp.focus.current;
+
+            let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+
+            let (x, width, enter_rows) =
+                gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay);
+
+            // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
+            let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
+            let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
+            let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
+            let order_downloads = bp.settings.section == DOWNLOADS
+                && crate::bigpicture::gap8::order_downloads(steam_skin && steam_launcher, client::STANDALONE_ARM, reference.is_some());
+            let download_unit = crate::bigpicture::gap8::download_flow_unit(order_downloads, reference.map(|r| r.unit), s,
+                || settings_reference_accessible(bp, ui));
+            let gap19_security = reference.is_some() && bp.settings.section == SECURITY;
+            let gap1b_cards = reference.is_some() && gap1a::gap1b_cards(bp.settings.section);
+            let gap_style = reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads || gap19_security || gap1b_cards);
+            let (x, width) = gap_style.zip(steam_layout).map_or((x, width),
+                |(style, layout)| style.columns(f.view, layout.pane));
+            let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
+                && reference.is_some();
+            let scroll_shell_heading = gap2_system || download_unit.is_some();
+            let header_scrolls = scroll_shell_heading || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
+            // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
+            let rows_top = if let Some(layout) = steam_layout {
+                let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
+                let active_title = match bp.settings.section {
+                    APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
+                    CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
+                    CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
+                    CONTROLLER if bp.settings.gap18_advanced_parent.is_some() => gap18_inventory::title(),
+                    OVERLAY => t!("In Game"),
+                    SECURITY if gap19_security => t!("Security|gap19-title"),
+                    APPEARANCE => t!("Customization"),
+                    i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
+                };
+                if let Some(style) = gap_style {
+                    let pane = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+                    let pos = bp.scroller("rows").pos;
+                    style.heading(&p, pane, active_title, bp.settings.section, pos)
+                } else {
+                    if scroll_shell_heading {
+                        // Scroll the heading and rows in the same coordinates. Do not paint into the top bar.
+                        let offset = bp.scroller("rows").pos;
+                        let clip = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+                        steam_skin_settings::paint_settings_page_title(&p.with_clip_rect(p.clip_rect().intersect(clip)),
+                            header_rect.translate(vec2(0.0, -offset)), active_title, title_scale);
+                    } else {
+                        steam_skin_settings::paint_settings_page_title(&p, header_rect, active_title, title_scale);
+                    }
+                    layout.rows_top
+                }
+            } else {
+                body_top
+            };
+            let display_pane = steam_skin && steam_launcher && bp.settings.section == DISPLAY;
+            let area = if display_pane {
+                // Registration, clipped paint, and reveal all share this fixed-header pane,
+                // including after expanding colors or switching automatic/manual resolution.
+                steam_skin_settings::display_rows_viewport(f.view, x, width, rows_top, s)
+            } else {
+                Rect::from_min_max(
+                    pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
+                    pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
+                )
+            };
+            let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
+                && reference.is_some();
+            let mut list_rows = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
+            if display_pane {
+                gap4_display_order(&mut list_rows);
+            }
+            let security_more_id = Id::unique("bp-w201-security-local-options");
+            let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
+            let security_grouped = gap19_security && security::project(&mut list_rows, security_more_open, w201_security_role);
+            let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, steam_skin, steam_launcher, gap7_screen, gap2, reference);
+            let mut list_rows = Self::settings_rows_for_skin(bp, list_rows, steam_skin);
+            if order_downloads {
+                list_rows.sort_by_key(|r| crate::bigpicture::gap8::download_rank(gap8_download_key(r)));
+            }
+            let list_rows = if let Some(group) = gap_group {
+                group.project(list_rows, group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]))
+            } else { list_rows };
+            let controller_inventory = steam_skin && controller_calibration_scope(bp) && !controller_calibration_active(bp)
+                && bp.settings.controller_hub.is_none();
+            let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
+            let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
+            let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
+            let visible_controller_cards = if controller_inventory {
+                // Count the actual rows the renderer has, not the detected total,
+                // which may include devices that cannot receive a test button.
+                list_rows.iter()
+                    .filter(|row| matches!(row, Row::Button { act: Act::TestController(_), .. }))
+                    .take(2)
+                    .count()
+            } else {
+                0
+            };
+            check_storage_return_row(bp, &list_rows);
+            let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
+                SettingsRowPass {
+                    area, rows_top, x, width, header_scrolls, reduced_motion,
+                    steam_skin, steam_launcher, reference, gap_style, gap_group,
+                    gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
+                    gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
+                    gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
+                    dir,
+                }.render(bp, ui, f, list_rows);
+            // Keep the existing Settings scroll endpoints and do not replay background
+            // input on the picker open/dismiss frame.
+            if skin_overlay || settings_dropdown_open(bp) {
+                return f.view.height();
+            }
+            bp.settings.root_row_ids.clear();
+            if root_owns_input {
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
+            }
+            let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
+            let wheel = if ui.rect_contains_pointer(area) {
+                ui.input(|i| i.smooth_scroll_delta.y)
+            } else {
+                0.0
+            };
+            // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
+            if column_move == SettingsColumnMove::Stay && from_row
+                && !is_nav(bp.focus.current)
+                && !is_tab(bp.focus.current)
+                && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
+                && reveal.is_none()
+                && !rendered_rows.is_empty()
+            {
+                let ids: Vec<Id> = rendered_rows.iter().map(|(id, _, _)| *id).collect();
+                if let Some(fallback_id) = Self::resolve_row_focus(bp.focus.current, &ids, bp.settings.last_row_index)
+                    && let Some(idx) = rendered_rows.iter().position(|(id, _, _)| *id == fallback_id)
+                {
+                    bp.focus.current = Some(fallback_id);
+                    bp.settings.last_focus = Some(fallback_id);
+                    bp.settings.last_row_index = Some(idx);
+                    reveal = Some(rendered_rows[idx]);
+                }
+            }
+            // Leading info rows can fill the entire viewport. Reveal the first
+            // actionable row before stepping the scroller, including on A / Right.
+            let entry = first_row.filter(|_| enter_rows || into_rows);
+            if let Some((id, _, _)) = entry {
+                bp.focus.current = Some(id);
+                bp.settings.last_focus = Some(id);
+                bp.settings.last_row_index = Some(0);
+            }
+            let activated_row = picked.is_some() || picked_step.is_some();
+            let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
+            let reveal = Self::follow_row(
+                &mut bp.settings.rows_paused,
+                entry.or(reveal),
+                entry.is_none() && !activated_row && manual,
+                entry.is_some() || dir.is_some() || activated_row,
+            );
+            let reveal = Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view);
+            let sc = bp.scroller("rows");
+            sc.target -= wheel;
+            if f.stick_scroll != 0.0 {
+                sc.target += f.stick_scroll;
+            }
+            if f.lt {
+                sc.target -= view * 0.75;
+            }
+            if f.rt {
+                sc.target += view * 0.75;
+            }
+            if entry.is_some() {
+                sc.target = 0.0;
+            }
+            if let Some((a, b)) = reveal {
+                sc.reveal(a, b, view, 20.0 * s);
+            }
+            sc.clamp(height, view);
+            if reduced_motion {
+                sc.pos = sc.target;
+            }
+            sc.step(ui);
+            let ctx = ui.ctx().clone();
+            SettingsPageLayout::dispatch_row_action(picked, picked_step, bp, f, ctx);
+            f.view.height()
+        }
     }
 }

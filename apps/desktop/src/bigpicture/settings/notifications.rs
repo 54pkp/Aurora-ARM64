@@ -28,7 +28,7 @@ thread_local! {
 }
 
 fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
-    let bytes = std::fs::read(path)?;
+    let bytes = notif_rules::read_policy_revision(path)?;
     serde_json::from_slice(&bytes)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
@@ -50,6 +50,13 @@ pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy
     save_notif_policy_to_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME), policy)
 }
 
+fn protected_notif_view(mut active: notif_rules::NotificationPolicy) -> notif_rules::NotificationPolicy {
+    let fallback = notif_rules::NotificationPolicy::protected_default();
+    active.do_not_disturb |= fallback.do_not_disturb;
+    active.hide_chat_previews |= fallback.hide_chat_previews;
+    active
+}
+
 fn notif_load_view(
     saved: std::io::Result<notif_rules::NotificationPolicy>,
     active: impl FnOnce() -> notif_rules::NotificationPolicy,
@@ -58,8 +65,8 @@ fn notif_load_view(
         Ok(policy) => (policy, NotifRead::Saved),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Default::default(), NotifRead::FirstUse),
         // Do not silently unmute a user or expose previews on a damaged file.
-        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => (active(), NotifRead::Corrupt),
-        Err(_) => (active(), NotifRead::Unreadable),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => (protected_notif_view(active()), NotifRead::Corrupt),
+        Err(_) => (protected_notif_view(active()), NotifRead::Unreadable),
     }
 }
 
@@ -853,7 +860,8 @@ mod notif_persist_tests {
             let (shown, warn) = notif_load_view(load_notif_policy_from_path(bad), || active.clone());
             assert_eq!(warn, expected);
             assert!(warn.message().is_some());
-            assert_eq!(shown, active);
+            assert_eq!(shown, protected_notif_view(active.clone()));
+            assert!(shown.do_not_disturb && shown.hide_chat_previews);
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
     }

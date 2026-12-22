@@ -41,6 +41,11 @@ impl ReadOnlyLibrarySelection {
         entries: &'a [T],
         library_root: impl for<'b> Fn(&'b T) -> &'b Path,
     ) -> Result<&'a T, Unavailable> {
+        if self.root.as_os_str().is_empty()
+            || self.root.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Unavailable::RootMissing);
+        }
         let receipt = usable_receipt.ok_or(Unavailable::NoUsableSnapshot)?;
         if receipt != self.receipt {
             return Err(Unavailable::SnapshotChanged);
@@ -296,6 +301,15 @@ mod tests {
             selected.resolve(Some(receipt), &[removable.clone(), removable.clone()], root),
             Err(Unavailable::DuplicateRoot)
         );
+    }
+
+    #[test]
+    fn wave32_detail_rejects_ambiguous_parent_segments_even_with_matching_receipt() {
+        let receipt = Instant::now();
+        let mut rows = fixture();
+        rows[0].path = PathBuf::from("card/../other");
+        let selected = ReadOnlyLibrarySelection::from_visible_row(receipt, root(&rows[0]));
+        assert_eq!(selected.resolve(Some(receipt), &rows, root), Err(Unavailable::RootMissing));
     }
 
     #[test]

@@ -209,6 +209,12 @@ impl Settings {
         }
     }
 
+    /// Config-only readback for the current game. Never expose arbitrary
+    /// TU_DEBUG text or claim that a selected path / scanout is active.
+    pub fn config_readout(&self) -> (Option<Mode>, bool) {
+        (self.mode(), flags(self.effective()).any(|flag| flag.eq_ignore_ascii_case("noubwc")))
+    }
+
     /// Don't guess which flag the driver will choose in a conflicting file.
     pub fn mode(&self) -> Option<Mode> {
         let mut mode = Mode::Auto;
@@ -377,6 +383,20 @@ fn missing_selected_turnip(value: &std::ffi::OsStr, mut missing: impl FnMut(&Pat
     count != 0
 }
 
+/// Sanitize only a parent-process fallback that the child would otherwise
+/// inherit. An explicit value, empty string or removal is always authoritative.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn sanitize_process_fallback(cmd: &mut Command, id: u32, inherited: Option<&std::ffi::OsStr>) -> bool {
+    if cmd.get_envs().any(|(k, _)| k == TU) { return false; }
+    let Some(raw) = inherited.and_then(|v| v.to_str()) else { return false };
+    let (filtered, removed) = sanitize_tu_debug_for_scanout(raw);
+    if removed {
+        if filtered.is_empty() { cmd.env_remove(TU); } else { cmd.env(TU, filtered); }
+        eprintln!("aurora-turnip: stripped inherited process TU_DEBUG=noubwc for app {id}");
+    }
+    removed
+}
+
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn apply(cmd: &mut Command, id: Option<u32>) {
     let Some(id) = id.filter(|id| *id != 0) else { return };
@@ -393,9 +413,13 @@ pub(crate) fn apply(cmd: &mut Command, id: Option<u32>) {
     }
     match load(id) {
         Ok(settings) => settings.apply(cmd),
-        Err(Error::Invalid) => eprintln!("aurora-turnip: invalid Armada tweaks for app {id}; keeping the launch environment unchanged"),
+        Err(Error::Invalid) => {
+            eprintln!("aurora-turnip: invalid Armada tweaks for app {id}; keeping the launch environment unchanged");
+            return;
+        }
         Err(Error::Unavailable) => {}
     }
+    sanitize_process_fallback(cmd, id, std::env::var_os(TU).as_deref());
 }
 
 #[cfg(test)]
@@ -424,6 +448,34 @@ mod tests {
         for unknown in ["", "/usr/share/vulkan/icd.d", "/tmp/turnip_icd.json", "/etc/vulkan/icd.d/unrelated.json"] {
             assert!(!missing_selected_turnip(unknown.as_ref(), |_| panic!("do not probe unknown paths")));
         }
+    }
+
+    #[test]
+    fn process_fallback_is_child_only_and_cannot_override_an_explicit_removal() {
+        let raw = std::ffi::OsStr::new("gmem,NOUBWC");
+        let mut cmd = Command::new("unused");
+        assert!(sanitize_process_fallback(&mut cmd, 0x8000_0001, Some(raw)));
+        assert!(!sanitize_process_fallback(&mut cmd, 0x8000_0001, Some(raw)));
+        assert_eq!(cmd.get_envs().find(|(k,_)| *k == TU).and_then(|(_,v)|v).and_then(|v|v.to_str()),Some("gmem"));
+        cmd.env_remove(TU);
+        assert!(!sanitize_process_fallback(&mut cmd, 2, Some(raw)));
+        assert_eq!(cmd.get_envs().find(|(k,_)| *k == TU).unwrap().1,None);
+        assert_eq!(raw.to_str(), Some("gmem,NOUBWC"));
+    }
+
+    #[test]
+    fn config_readback_reports_sanitizer_warning_without_mutating_the_source() {
+        let a = sample("sysmem,NOUBWC", json!({}));
+        let b = sample("sysmem,NOUBWC", json!({"env":{"TU_DEBUG":"gmem"}}));
+        let mixed = sample("sysmem,gmem", json!({}));
+        assert_eq!(a.config_readout(), (Some(Mode::Sysmem), true));
+        assert_eq!(b.config_readout(), (Some(Mode::Gmem), false));
+        assert_eq!(mixed.config_readout(), (None, false));
+        let mut cmd = Command::new("unused");
+        a.apply(&mut cmd);
+        a.apply(&mut cmd);
+        assert_eq!(cmd.get_envs().find(|(k,_)| *k == TU).and_then(|(_,v)|v).and_then(|v|v.to_str()),Some("sysmem"));
+        assert_eq!(a.config_readout(), (Some(Mode::Sysmem), true));
     }
 
     #[test]

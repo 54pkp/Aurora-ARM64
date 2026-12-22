@@ -5565,3 +5565,5 @@
 "Wallet currency unavailable. Selling is disabled." = "La divisa de la cartera no está disponible. La venta está deshabilitada."
 "Display update in progress; try again." = "Actualización de pantalla en curso; inténtalo de nuevo."
 "Rotation" = "Rotación"
+"Could not save display settings." = "No se pudo guardar la configuración de pantalla."
+"Could not save accessibility settings." = "No se pudo guardar la configuración de accesibilidad."

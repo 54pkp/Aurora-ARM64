@@ -331,7 +331,17 @@ impl Query {
 pub(crate) fn rank_filtered_entries<T>(
     raw_query: &str,
     entries: &mut Vec<T>,
+    to_candidate: impl FnMut(&T) -> (model::AppId, &str, bool, u64),
+) {
+    rank_filtered_entries_with_aliases(raw_query, entries, to_candidate, |_| &[]);
+}
+
+/// Alias lists belong to the current library snapshot; never cache them across accounts or scans.
+pub(crate) fn rank_filtered_entries_with_aliases<'a, T>(
+    raw_query: &str,
+    entries: &mut Vec<T>,
     mut to_candidate: impl FnMut(&T) -> (model::AppId, &str, bool, u64),
+    mut aliases_for: impl FnMut(model::AppId) -> &'a [&'a str],
 ) {
     use crate::bigpicture::search_rank::{CompiledQuery, MatchTier, SearchScratch, cmp_normalized};
 
@@ -361,26 +371,20 @@ pub(crate) fn rank_filtered_entries<T>(
     let mut metas: Vec<RankMeta> = Vec::with_capacity(entries.len());
     for (orig_idx, entry) in entries.iter().enumerate() {
         let (app_id, title, installed, last_played) = to_candidate(entry);
-        let tier = match compiled.match_candidate(title, None, &mut scratch) {
+        let aliases = aliases_for(app_id);
+        let tier = match compiled.match_aliases(title, aliases, &mut scratch) {
             Some(MatchTier::Exact) => 0,
             Some(MatchTier::Prefix) => 1,
             Some(MatchTier::Acronym) => 2,
             Some(MatchTier::Substring) => 3,
             Some(MatchTier::Unfiltered) => TIER_FALLBACK,
             None => {
-                if !pinyin_query.is_empty() && pinyin_query.matches(title) {
-                    if pinyin_query
-                        .terms
-                        .first()
-                        .is_some_and(|t| t.matches_at_start(title))
-                    {
+                std::iter::once(title).chain(aliases.iter().copied())
+                    .filter(|name| !name.is_empty() && pinyin_query.matches(name))
+                    .map(|name| if pinyin_query.terms.first().is_some_and(|t| t.matches_at_start(name)) {
                         TIER_PINYIN_PREFIX
-                    } else {
-                        TIER_PINYIN_SUBSTRING
-                    }
-                } else {
-                    TIER_FALLBACK
-                }
+                    } else { TIER_PINYIN_SUBSTRING })
+                    .min().unwrap_or(TIER_FALLBACK)
             }
         };
         metas.push(RankMeta { orig_idx, tier, installed, last_played, app_id });
@@ -1098,6 +1102,17 @@ mod tests {
         let over_128 = "a".repeat(129);
         assert!(Query::new(&over_128).matches(&format!("星{}", over_128.to_uppercase())));
         assert!(!Query::new(&over_128).matches(&format!("星{}", "A".repeat(128))));
+    }
+
+    #[test]
+    fn wave32_alias_tier_preserves_display_title_and_grid_identity() {
+        let mut rows = vec![(1, "XH Explorer"), (2, "Second"), (3, "Third"), (4, "Fourth")];
+        let anchor = GridAnchor::at(1, rows.len(), |i| rows[i].0).unwrap();
+        rank_filtered_entries_with_aliases("xh", &mut rows, |r| (r.0, r.1, false, 0),
+            |id| match id { 2 => &["one alias", "XH"], 3 => &["\u{661f}\u{6cb3}"],
+                4 => &["\u{8fdc}\u{661f}\u{6cb3}"], _ => &[] });
+        assert_eq!(rows, [(2, "Second"), (1, "XH Explorer"), (3, "Third"), (4, "Fourth")]);
+        assert_eq!(anchor.replacement(Some(2), rows.len(), |i| rows[i].0), None);
     }
 
     #[test]

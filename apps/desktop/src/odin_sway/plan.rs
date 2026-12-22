@@ -72,7 +72,6 @@ pub(super) fn report(args: &[impl AsRef<OsStr>]) -> Result<()> {
 
 /// Remaining top-level window descriptor inspected when a foreground child
 /// window exits in the dedicated Sway session.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SessionWindow {
     pub con_id: u64,
@@ -84,7 +83,6 @@ pub(crate) struct SessionWindow {
 
 /// Focus target selected after a game or companion window exits so foreground
 /// launcher focus is never dropped to an empty workspace or 1x1 placeholder.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MultiWindowExitFocus {
     /// Another real non-launcher game window remains visible.
@@ -103,7 +101,6 @@ pub(crate) enum MultiWindowExitFocus {
 /// - Once no real non-launcher windows remain visible (even if a 1x1 placeholder
 ///   or unfocused workspace remains), unconditionally return `RefocusLauncher`
 ///   so foreground launcher focus is never dropped on multi-window exit.
-#[allow(dead_code)]
 pub(crate) fn resolve_multi_window_exit_focus(
     remaining: &[SessionWindow],
 ) -> MultiWindowExitFocus {

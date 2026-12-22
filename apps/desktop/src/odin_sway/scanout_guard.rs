@@ -250,7 +250,6 @@ impl ScanoutWatchdog {
     }
 
     /// Returns the currently armed transition kind, if any.
-    #[allow(dead_code)]
     pub(crate) fn active_transition_kind(&self) -> Option<TransitionKind> {
         self.active_transition.map(|(kind, _)| kind)
     }
@@ -269,6 +268,14 @@ impl ScanoutWatchdog {
     fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
         let now_ms = self.monotonic_now(now_ms);
         if let Some((previous, armed)) = self.active_transition {
+            // Layout/focus churn while closing the drawer is not a sampled
+            // physical frame. Keep the close kind and its retry budget: a
+            // later local present must not be able to clear it accidentally.
+            if previous == TransitionKind::OverlayDrawerClose
+                && matches!(kind, TransitionKind::WorkspaceReturn | TransitionKind::DisplayModeChange)
+            {
+                return;
+            }
             // Focus/layout/drawer traffic during teardown is not evidence of a
             // launcher present. Preserve the exit deadline and its retry budget.
             // A genuinely new game launch may supersede the exit observation.
@@ -1142,6 +1149,24 @@ mod tests {
         assert!(!w.health_summary().transition_pending);
         w.begin_game_exit(100);
         assert!(!w.confirm_drawer_window(120, 120));
+    }
+
+    #[test]
+    fn w32_repeated_drawer_events_do_not_turn_repaint_into_scanout_confirmation() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        for base in [0, 100, 200] {
+            w.begin_overlay_drawer_close(base);
+            w.begin_display_transition(base + 1);
+            w.begin_workspace_return(base + 2);
+            w.begin_overlay_drawer_close(base + 3);
+            w.record_present(PresentOutcome::Ok { present_ms: 8.0 }, base + 4);
+            assert_eq!(w.active_transition_kind(), Some(TransitionKind::OverlayDrawerClose));
+            assert_eq!(w.poll_deadline(base + 10), SwapchainRecoveryAction::RequestCompositorRepaint);
+            assert!(!w.confirm_drawer_window(12, 11));
+            assert!(w.confirm_drawer_window(12, 12));
+            assert_eq!(w.repaint_wait_ms(base + 11), None);
+        }
+        assert_eq!(w.health_summary().blank_frame_recoveries, 3);
     }
 
     #[test]

@@ -348,10 +348,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     .unwrap_or(0);
                 let next = color_pass::ColorPreset::ALL
                     [change.index(color_pass::ColorPreset::ALL.len(), idx)];
-                bp.settings.color_engine.settings.apply_preset(next);
-                persist_display_color(&bp.settings, f.actions);
-                let eng = bp.settings.color_engine;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+                edit_display_color(&mut bp.settings, ctx, f.actions, |engine, _| {
+                    engine.settings.apply_preset(next);
+                });
             }),
         ),
         choice(
@@ -363,10 +362,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
             step_act(|bp, f, ctx, delta| {
                 let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
-                bp.settings.color_engine.settings.set_vibrancy(next);
-                persist_display_color(&bp.settings, f.actions);
-                let eng = bp.settings.color_engine;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+                edit_display_color(&mut bp.settings, ctx, f.actions, |engine, _| {
+                    engine.settings.set_vibrancy(next);
+                });
             }),
         ),
         choice(
@@ -386,10 +384,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     .unwrap_or(7);
                 let next = color_pass::DISPLAY_TEMP_STEPS_K
                     [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
-                bp.settings.color_engine.settings.set_temperature_k(next);
-                persist_display_color(&bp.settings, f.actions);
-                let eng = bp.settings.color_engine;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+                edit_display_color(&mut bp.settings, ctx, f.actions, |engine, _| {
+                    engine.settings.set_temperature_k(next);
+                });
             }),
         ),
         toggle(
@@ -403,10 +400,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             },
             night_cfg.enabled,
             act(|bp, f, ctx| {
-                bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
-                persist_display_color(&bp.settings, f.actions);
-                let cfg = bp.settings.night_mode;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                    night.enabled = !night.enabled;
+                });
             }),
         ),
         toggle(
@@ -415,10 +411,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
             night_cfg.use_schedule,
             act(|bp, f, ctx| {
-                bp.settings.night_mode.use_schedule = !bp.settings.night_mode.use_schedule;
-                persist_display_color(&bp.settings, f.actions);
-                let cfg = bp.settings.night_mode;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                    night.use_schedule = !night.use_schedule;
+                });
             }),
         ),
     ];
@@ -436,11 +431,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
                 let next_start = change.index(24, cur_start) as u8;
-                bp.settings.night_mode.schedule =
+                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                    night.schedule =
                     display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
-                persist_display_color(&bp.settings, f.actions);
-                let cfg = bp.settings.night_mode;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                });
             }),
         ));
         out.push(choice(
@@ -454,11 +448,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
                 let next_end = change.index(24, cur_end) as u8;
-                bp.settings.night_mode.schedule =
+                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                    night.schedule =
                     display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
-                persist_display_color(&bp.settings, f.actions);
-                let cfg = bp.settings.night_mode;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                });
             }),
         ));
     }
@@ -480,11 +473,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     .unwrap_or(2);
                 let next = NIGHT_MODE_TEMP_STEPS_K
                     [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
-                bp.settings.night_mode.color_temp_kelvin =
+                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                    night.color_temp_kelvin =
                     display_ergonomics::clamp_color_temp_kelvin(next);
-                persist_display_color(&bp.settings, f.actions);
-                let cfg = bp.settings.night_mode;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+                });
             }),
         ));
     }
@@ -534,10 +526,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             danger: false,
             checked: false,
             act: act(|bp, f, ctx| {
-                bp.settings.color_engine.reset_to_default();
-                let saved = persist_display_color(&bp.settings, f.actions);
-                let eng = bp.settings.color_engine;
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
+                let saved = edit_display_color(&mut bp.settings, ctx, f.actions, |engine, _| engine.reset_to_default());
                 if saved {
                     f.actions.push(Action::Toast(t!("Display colors reset to Native (6500K).").into()));
                 }
@@ -876,8 +865,34 @@ pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &eg
     });
 }
 
-fn persist_display_color(settings: &SettingsState, actions: &mut Vec<Action>) -> bool {
-    report_display_color_save(persist_display_color_parts(settings.color_engine.settings, settings.night_mode), actions)
+fn commit_sdr_edit<T>(protected: bool, mut candidate: T, edit: impl FnOnce(&mut T),
+    save: impl FnOnce(&T) -> std::io::Result<()>, publish: impl FnOnce(T)) -> std::io::Result<bool> {
+    if protected { return Ok(false); }
+    edit(&mut candidate);
+    save(&candidate)?;
+    publish(candidate);
+    Ok(true)
+}
+
+fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
+    edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
+    let candidate = (settings.color_engine, settings.night_mode);
+    match commit_sdr_edit(settings.display_hdr_protected(), candidate, |(engine, night)| edit(engine, night),
+        |(engine, night)| persist_display_color_parts(engine.settings, *night),
+        |(engine, night)| {
+            settings.color_engine = engine;
+            settings.night_mode = night;
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_display_color_engine"), engine);
+                d.insert_temp(Id::unique("aurora_night_mode_config"), night);
+            });
+        }) {
+        Ok(applied) => applied,
+        Err(error) => {
+            display_save_error(actions, t!("Could not save display settings."), error);
+            false
+        }
+    }
 }
 
 pub(super) fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
@@ -1151,11 +1166,14 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
-                bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
-                f.app.prefs.bigpicture_scale =
-                    clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
-                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
-                    |action| f.actions.push(action));
+                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                    candidate.set_ui_text_scale_pct(next);
+                    save_accessibility_to_disk(candidate)
+                }) {
+                    display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    return;
+                }
+                f.app.prefs.bigpicture_scale = clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -1181,10 +1199,13 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             else { t!("Accessibility") },
             bp.settings.accessibility_cfg.high_contrast,
             act(|bp, f, ctx| {
-                bp.settings.accessibility_cfg.high_contrast =
-                    !bp.settings.accessibility_cfg.high_contrast;
-                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
-                    |action| f.actions.push(action));
+                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                    candidate.high_contrast = !candidate.high_contrast;
+                    save_accessibility_to_disk(candidate)
+                }) {
+                    display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    return;
+                }
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -1199,11 +1220,14 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             else { t!("Accessibility") },
             reduced_motion,
             act(|bp, f, ctx| {
-                f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
-                bp.settings.accessibility_cfg.reduced_motion =
-                    f.app.prefs.bigpicture_instant_menus;
-                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
-                    |action| f.actions.push(action));
+                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                    candidate.reduced_motion = !f.app.prefs.bigpicture_instant_menus;
+                    save_accessibility_to_disk(candidate)
+                }) {
+                    display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    return;
+                }
+                f.app.prefs.bigpicture_instant_menus = bp.settings.accessibility_cfg.reduced_motion;
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -1227,9 +1251,13 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     .unwrap_or(0);
                 let next = accessibility::ColorblindFilterMode::ALL
                     [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
-                bp.settings.accessibility_cfg.colorblind_mode = next;
-                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
-                    |action| f.actions.push(action));
+                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                    candidate.colorblind_mode = next;
+                    save_accessibility_to_disk(candidate)
+                }) {
+                    display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    return;
+                }
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -1402,4 +1430,127 @@ fn display_boundary_keeps_disclosure_identity_and_returns_the_same_live_values()
     let encoded = serde_json::to_vec(&stored).unwrap();
     let restored: DisplayColorPersist = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(restored, stored);
+}
+
+// Runtime display state is owned by the same module as its persisted preferences.
+impl SettingsState {
+    fn display_hdr_protected(&self) -> bool {
+        let env_hdr_on = |key: &str| {
+            std::env::var(key).ok().is_some_and(|v| {
+                let s = v.trim();
+                !s.is_empty()
+                    && s != "0"
+                    && !s.eq_ignore_ascii_case("false")
+                    && !s.eq_ignore_ascii_case("off")
+            })
+        };
+        let env_hdr = env_hdr_on("ENABLE_HDR_WSI")
+            || env_hdr_on("DXVK_HDR")
+            || env_hdr_on("PROTON_ENABLE_HDR");
+        let dock_hdr = self.dock_machine.as_ref().is_some_and(|d| {
+            matches!(d.active_plan().mode_state, dock_profile::DockMode::Docked { .. })
+                && d.active_plan().auto_hdr_preserved
+        });
+        self.color_engine.hdr_guard.is_hdr_protected()
+            || env_hdr
+            || dock_hdr
+            || color_pass::live_output_hdr_active()
+    }
+
+    pub(in crate::bigpicture) fn color_settings(&self) -> color_pass::DisplayColorSettings {
+        self.color_engine.settings
+    }
+
+    pub(in crate::bigpicture) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
+        self.night_mode
+    }
+
+    /// Lazily loads `accessibility.json` once without mutating `aurora_decky_live_*`
+    /// temp keys (which are published by a single SSoT writer in `BigPicture::frame()`).
+    pub(in crate::bigpicture) fn ensure_accessibility_loaded(&mut self) -> &accessibility::AccessibilityConfig {
+        if !self.accessibility_loaded {
+            self.accessibility_loaded = true;
+            self.accessibility_cfg = load_accessibility_from_disk();
+        }
+        &self.accessibility_cfg
+    }
+
+    /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
+    /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
+    ///
+    /// Strictly bypasses whenever native HDR or Auto-HDR is active (`BypassedForHdr`).
+    pub(in crate::bigpicture) fn active_color_pass_plan(
+        &mut self,
+        ctx: &egui::Context,
+        clock_hm: &str,
+    ) -> color_pass::ColorPassPlan {
+        ensure_display_color_loaded(self, ctx);
+        let _ = self.ensure_accessibility_loaded();
+        if let Some(cfg) = ctx.data(|d| {
+            d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
+        }) && cfg != self.night_mode
+        {
+            self.night_mode = cfg;
+        }
+        if let Some(eng) = ctx.data(|d| {
+            d.get_temp::<color_pass::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
+        }) && eng != self.color_engine
+        {
+            self.color_engine = eng;
+        }
+
+        let hdr_or_auto_hdr_active = self.display_hdr_protected();
+
+        let wake_epoch = current_wake_epoch();
+        let woke_recently = wake_epoch != self.last_wake_epoch;
+        if woke_recently {
+            self.last_wake_epoch = wake_epoch;
+        }
+        let minute_of_day = if woke_recently {
+            Some(crate::bigpicture::system::local_minute_of_day())
+        } else {
+            crate::bigpicture::system::parse_hm_to_minute_of_day(clock_hm)
+        };
+        let night_active = self.night_mode.enabled
+            && (!self.night_mode.use_schedule
+                || minute_of_day.is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
+        let night_mode_strength = if night_active {
+            let k = f32::from(self.night_mode.clamped_kelvin());
+            let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
+            ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let params = self
+            .color_engine
+            .to_pass_params(night_active, night_mode_strength)
+            .with_colorblind(
+                self.accessibility_cfg.colorblind_mode,
+                self.accessibility_cfg.colorblind_strength,
+            );
+        color_pass::evaluate_color_pipeline_for_scanout(
+            &params,
+            hdr_or_auto_hdr_active,
+            color_pass::live_compositor_supports_ctm(),
+            color_pass::live_direct_scanout_active(),
+        )
+    }
+}
+
+
+#[cfg(test)]
+mod wave32_sdr_tests {
+    use super::commit_sdr_edit;
+    #[test]
+    fn failed_save_never_publishes_candidate() {
+        let mut published = 6500;
+        assert!(commit_sdr_edit(false, published, |k| *k=4200, |_| Err(std::io::ErrorKind::PermissionDenied.into()), |k| published=k).is_err());
+        assert_eq!(published, 6500);
+        assert!(commit_sdr_edit(false, published, |k| *k=4200, |_| Ok(()), |k| published=k).unwrap());
+        assert_eq!(published, 4200);
+    }
+    #[test]
+    fn hdr_bypass_does_not_edit_persist_or_publish_sdr_override() {
+        assert!(!commit_sdr_edit(true, 6500, |_| panic!("edit"), |_| panic!("save"), |_| panic!("publish")).unwrap());
+    }
 }

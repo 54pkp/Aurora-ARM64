@@ -161,7 +161,8 @@ fn timing_notices(
     profile: PerformanceProfile, sample: super::framegen_status::TimingSample,
 ) -> (bool, Option<(u32, u8, u32)>) {
     use super::framegen_status::ConfiguredPipeline::*;
-    if app.filter(|id| *id != 0).is_none() || app != sample.app || revision != sample.revision {
+    if app.filter(|id| *id != 0).is_none() || app != sample.app || revision != sample.revision
+        || !sample.current(Instant::now()) {
         return (false, Option::None);
     }
     // The launcher's own process environment does not belong to this game.
@@ -2464,6 +2465,28 @@ mod tests {
     }
 
     #[test]
+    fn high_bit_shortcut_switch_and_debounced_edits_keep_separate_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILES_FILENAME);
+        let mut panel = Panel::default();
+        let a = 42;
+        let b = 0x8000_002a;
+        for (id, fps) in [(a, FpsLimit::Fps30), (b, FpsLimit::Fps90)] {
+            assert!(panel.observe_app(Some(id)));
+            assert!(panel.store.set_per_game_enabled(id, true));
+            panel.store.update_active(Some(id), |p| p.fps_limit = fps);
+            panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+        }
+        assert!(panel.observe_app(None));
+        panel.saver.flush();
+        let (saved, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(saved.active_profile(Some(a)).fps_limit, FpsLimit::Fps30);
+        assert_eq!(saved.active_profile(Some(b)).fps_limit, FpsLimit::Fps90);
+        assert_eq!(saved.active_profile(None).fps_limit, FpsLimit::Off);
+    }
+
+    #[test]
     fn async_saver_coalesces_rapid_edits_and_flushes_atomically_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(PROFILES_FILENAME);
@@ -2920,13 +2943,17 @@ mod w21_timing_tests {
     #[test]
     fn output_budget_does_not_overwrite_settings_or_cross_launch_scopes() {
         let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, refresh_target: RefreshTarget::Hz120, ..Default::default() };
-        let sample = TimingSample { app: Some(42), revision: 1, direct: true, refresh_mhz: Some(60_000) };
+        let sample = TimingSample { app: Some(42), revision: 1, direct: true, refresh_mhz: Some(60_000),
+            sampled_at: Some(Instant::now()) };
         let fg = ConfiguredPipeline::FrameGeneration(Some(2));
         assert_eq!(timing_notices(Some(42),1,fg,profile,sample),(true,Some((60,2,60))));
         assert_eq!(timing_notices(Some(42),1,fg,profile,TimingSample {refresh_mhz:Some(120_000), ..sample}),(true,None));
         assert_eq!(timing_notices(Some(42),1,ConfiguredPipeline::Upscale,profile,sample),(true,None));
         for (app, rev) in [(None,2), (Some(43),1), (Some(42),3)] {
             assert_eq!(timing_notices(app,rev,fg,profile,sample),(false,None));
+        }
+        for sampled_at in [None, Instant::now().checked_sub(std::time::Duration::from_secs(10))] {
+            assert_eq!(timing_notices(Some(42),1,fg,profile,TimingSample {sampled_at, ..sample}),(false,None));
         }
         assert_eq!(profile.refresh_target, RefreshTarget::Hz120);
     }
