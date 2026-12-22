@@ -135,6 +135,7 @@ pub(crate) struct GameGearMenuState {
     pending_dir: Option<Dir>,
     pending_press: bool,
     root_return_focus: Option<Id>,
+    root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
 }
 
@@ -149,6 +150,7 @@ impl GameGearMenuState {
             pending_dir: None,
             pending_press: false,
             root_return_focus: None,
+            root_return_scroll: Scroller::default(),
             gap6_legend: false,
         }
     }
@@ -184,17 +186,62 @@ impl GameGearMenuState {
 
     fn push_submenu(&mut self, next: GearMenuView, return_id: Id) {
         self.root_return_focus = Some(return_id);
+        self.root_return_scroll = self.scroll;
         self.view = next;
-        self.focus.current = None;
-        self.focus.by_pointer = false;
+        // The child must not navigate, activate or draw the previous list's focus.
+        self.focus = Focus::default();
         self.scroll = Scroller::default();
     }
 
     fn pop_submenu(&mut self) {
         self.view = GearMenuView::Root;
+        self.focus = Focus::default();
         self.focus.current = self.root_return_focus.take();
-        self.focus.by_pointer = false;
-        self.scroll = Scroller::default();
+        self.scroll = std::mem::take(&mut self.root_return_scroll);
+        self.pending_dir = None;
+        self.pending_press = false;
+    }
+}
+
+/// One-shot return from an actual Gear activation. Never replay a chosen action.
+#[derive(Clone, Copy)]
+pub(crate) struct GearReturn {
+    frame: u64,
+    owner: model::SteamId,
+    app: AppId,
+    row: Id,
+    scroll: Scroller,
+    root_row: Option<Id>,
+    root_scroll: Scroller,
+}
+
+impl GearReturn {
+    fn key(app: AppId) -> Id { Id::unique(("uninstall-origin-gear", app)) }
+
+    pub(crate) fn take(ctx: &egui::Context, owner: model::SteamId, app: AppId) -> Option<Self> {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let key = Self::key(app);
+            let entry = d.get_temp::<Self>(key);
+            d.remove::<Self>(key);
+            entry.filter(|e| e.owner == owner && e.app == app
+                && frame.saturating_sub(e.frame) <= 2)
+        })
+    }
+
+    pub(crate) fn restore(self, bp: &mut BigPicture, owner: model::SteamId, app: AppId, now: f64) -> bool {
+        if self.owner != owner || self.app != app || bp.page() != Page::GameManage(app)
+            || bp.stack.iter().rev().nth(1) != Some(&Page::Game(app)) { return false; }
+        bp.back(now);
+        if bp.page() != Page::Game(app) { return false; }
+        bp.open_game_gear_menu(app, now);
+        let Some(state) = bp.game_gear_menu.as_mut() else { return false };
+        state.view = GearMenuView::Manage;
+        state.focus.current = Some(self.row);
+        state.scroll = self.scroll;
+        state.root_return_focus = self.root_row;
+        state.root_return_scroll = self.root_scroll;
+        true
     }
 }
 
@@ -506,6 +553,7 @@ fn gear_manage_side_layout(
     let min_child_h = list.body_height(core, core_gaps);
     // The native Manage child begins half a row above the highlighted
     // parent plus the small outer-list optical baseline offset.
+    if bottom - min_child_h < bounds.top() + list.margin { return None; }
     let child_top = (anchor_y - 0.5 * list.row_h - list.center_bias)
         .clamp(bounds.top() + list.margin, bottom - min_child_h);
     // Match the native three-row aperture rather than making a seven-row
@@ -530,9 +578,10 @@ fn paint_gear_manage_parent(
         let cell = Rect::from_min_size(pos2(rect.left(), top), vec2(rect.width(), list.row_h));
         let manage = row.key == "manage";
         if manage {
-            p.rect_filled(cell, CornerRadius::ZERO, SpPalette::FOCUS_BG);
+            // A breadcrumb, not a second focused action. Only the child owns the focus face.
+            p.rect_filled(cell, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_7);
         }
-        let ink = if manage { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
+        let ink = if manage { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
         paint::line(
             &p, pos2(cell.left() + 14.0 * s, cell.center().y), Align2::LEFT_CENTER,
             &row.label, w::font(SpTypography::FIELD_LABEL * s), ink, (cell.width() - 48.0 * s).max(1.0),
@@ -708,7 +757,7 @@ pub(crate) fn draw_gear_menu(
         let max_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(min_w));
         let card_w = (360.0 * s).clamp(min_w.min(bounds.width()), max_w.min(bounds.width()));
         let title_bar_h = 52.0 * s;
-        let max_card_h = (bounds.height() - 32.0 * s).max(title_bar_h + row_h);
+        let max_card_h = (bounds.height() - 32.0 * s).max(title_bar_h + row_h).min(bounds.height());
         Rect::from_center_size(bounds.center(), vec2(card_w, (title_bar_h + content_h).min(max_card_h)))
     };
 
@@ -748,6 +797,13 @@ pub(crate) fn draw_gear_menu(
     let press = std::mem::take(&mut state.pending_press);
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
 
+    let row_id = |row: &GearMenuRowSpec, idx| if let Some(key) = &row.steam_key {
+        Id::unique(("sp-gear-static", model.steam_account, model.app_id, view as u8, key))
+    } else { gear_row_id(model.app_id, view, row.key, idx) };
+    if !rows.iter().enumerate().any(|(i, row)| Some(row_id(row, i)) == state.focus.current) {
+        state.focus.take_press();
+        state.focus.current = rows.first().map(|row| row_id(row, 0));
+    }
     let viewport = modal_chrome.content_rect;
     let body_clip = viewport.intersect(bounds);
     let body_ui = menu::clipped_child(ui, viewport, body_clip);
@@ -767,9 +823,7 @@ pub(crate) fn draw_gear_menu(
     let pad_x = 14.0 * s;
 
     for (idx, row) in rows.iter().enumerate() {
-        let id = if let Some(key) = &row.steam_key {
-            Id::unique(("sp-gear-static", model.steam_account, model.app_id, view as u8, key))
-        } else { gear_row_id(model.app_id, view, row.key, idx) };
+        let id = row_id(row, idx);
         if first_id.is_none() {
             first_id = Some(id);
         }
@@ -977,6 +1031,10 @@ pub(crate) fn draw_gear_menu(
                     submenu_push = Some((GearMenuView::Developer, id));
                 }
                 "uninstall" => {
+                    let origin = GearReturn { frame: ui.ctx().cumulative_frame_nr(), owner: model.steam_account,
+                        app: model.app_id, row: id, scroll: state.scroll,
+                        root_row: state.root_return_focus, root_scroll: state.root_return_scroll };
+                    ui.ctx().data_mut(|d| d.insert_temp(GearReturn::key(model.app_id), origin));
                     emitted_action = Some(GameGearAction::OpenUninstallConfirm(model.app_id));
                     close_menu = true;
                 }
@@ -1039,6 +1097,10 @@ pub(crate) fn draw_gear_menu(
         ui.ctx().request_repaint();
     }
 
+    if let Some(GameGearAction::OpenProperties(app, tab)) = &emitted_action {
+        let source = (model.steam_account, *tab, ui.ctx().cumulative_frame_nr());
+        ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("gear-property-destination", app)), source));
+    }
     (emitted_action, close_menu)
 }
 
@@ -1208,7 +1270,7 @@ fn resolution_label(mode: &str) -> &str {
 #[test]
 fn w194_compat_back_restores_the_real_opener_without_writing() {
     let mut state = manage::ManageState::default();
-    state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None,
+    state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None, initial_index:0,
         options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())], armed:false });
     let mut focus = crate::bigpicture::focus::Focus::default();
     assert!(state.cancel_inline_confirm(&mut focus));
@@ -1356,7 +1418,10 @@ fn paint_properties_left_rail(
         );
         let tab_id = tab.id();
         let enter_on_a = !locked_tab && tab == active_tab && focus.controller_press_on(tab_id);
-        let hit = focus.item(ui, tab_id, rect, clip, Place::Bar);
+        let hit = if locked_tab {
+            // Keep the category marker, not a second focusable target under a review.
+            focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+        } else { focus.item(ui, tab_id, rect, clip, Place::Bar) };
         // The rail has consumed A: entering the form must not submit its first row.
         if enter_on_a && hit.activated {
             focus.set_first_page_entry(true);
@@ -1783,6 +1848,7 @@ fn arm_gear_uninstall_for_properties(
     if !state.arm_gear_uninstall_review(owner, id, primary_copy) {
         return false;
     }
+    state.gear_origin = GearReturn::take(ctx, owner, id);
     // A previous visit may have left renderer memory for this AppID. Each
     // Gear request starts a new review, with Cancel and a fresh paint frame.
     ctx.data_mut(|data| {
@@ -1979,8 +2045,23 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let defer_copy = false;
     let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
+    let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+    if fresh_visit {
+        let key = Id::unique(("gear-property-destination", id));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let from_gear = ui.ctx().data_mut(|d| {
+            let value = d.get_temp::<(model::SteamId, GamePropertiesTab, u64)>(key);
+            d.remove::<(model::SteamId, GamePropertiesTab, u64)>(key);
+            value
+        });
+        if let Some((owner, tab, opened)) = from_gear
+            && owner == f.app.state.steam_id && frame.saturating_sub(opened) <= 2 {
+            bp.manage.property_tab = tab;
+            bp.focus.current = Some(tab.id());
+        }
+    }
 
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
@@ -2037,14 +2118,35 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             };
             bp.preferred = Some(spec.cancel_id);
             let screen = ctx.content_rect();
-            let mut scroll = ctx.data(|d| d.get_temp::<Scroller>(uninstall_scroll_key)).unwrap_or_default();
+            let mut scroll = ctx.data(|d| d.get_temp::<Scroller>(uninstall_scroll_key)).unwrap_or_else(|| {
+                let mut first = Scroller::default();
+                // The actual renderer clamps to its measured text height. Land on
+                // Cancel even for a long localized warning or multi-line install path.
+                first.target = f32::MAX;
+                first
+            });
+            let pair = [spec.cancel_id, spec.confirm_id];
+            if !bp.focus.current.is_some_and(|id| pair.contains(&id)) {
+                bp.focus.take_press();
+                bp.focus.redirect_direction(spec.cancel_id);
+                scroll.target = f32::MAX;
+            }
             let mut modal_ui = menu::clipped_child(ui, screen, screen);
-            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if !ready { modal_ui.disable(); }
+            let wheel = ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
             let outcome = super::modals::draw_uninstall_confirm_modal(
                 &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel, ready, &spec,
             );
+            // Focus.item can activate offscreen rows. Do not dispatch until the
+            // actual focused confirmation is fully in the measured hit viewport.
+            let visible = bp.focus.current.and_then(|row| ctx.read_response(row))
+                .zip(bp.focus.focused()).is_some_and(|(response, (rect, _))| response.rect.contains_rect(rect));
+            if !visible && (bp.focus.last_dir.is_some() || outcome.confirm_activated) {
+                scroll.target = f32::MAX;
+                ctx.request_repaint();
+            }
             ctx.data_mut(|d| d.insert_temp(uninstall_scroll_key, scroll));
-            match uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked) {
+            match uninstall_dialog_intent(outcome, ready && visible, bp.focus.last_dir, locked) {
                 UninstallDialogIntent::Cancel => {
                     bp.manage.cancel_inline_confirm(&mut bp.focus);
                     bp.preferred = Some(uninst_id);
@@ -2131,8 +2233,11 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                 (None,None) => true, (Some(a),Some(b)) => client::runtime_config::tool_name_matches(a,b), _ => false,
             };
             let selected = sheet.options.iter().position(|(name,_)| is_selected(name));
+            if !sheet.armed {
+                bp.focus.current = None; // Do not borrow a stale option ID from another visit.
+            }
             match primitives::sp_dropdown_overlay(ui,&mut bp.focus,orig_view,t!("Compatibility tool"),
-                &labels,selected.unwrap_or(0),s) {
+                &labels,sheet.initial_index,s) {
                 SpDropdownOutcome::Open => {
                     sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
                 }
@@ -3655,6 +3760,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                             };
                             manage::notify_locked(bp, f, msg);
                         } else {
+                            manage::remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
                             bp.manage.confirm_uninstall = true;
                             pending_focus = Some(cancel_id);
                             ui.ctx().request_repaint();
@@ -4235,6 +4341,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                                     dlc_branch,
                                     g,
                                 );
+                                manage::remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
                                 bp.manage.dlc_plan = Some(plan);
                                 pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
                                 ui.ctx().request_repaint();
@@ -4552,6 +4659,7 @@ mod tests {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { app.local.installations = app.local.games.clone(); }
+            if installed { wave21b_review_and_shortcut_cancel(&mut app, id); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -4624,6 +4732,121 @@ mod tests {
             assert_eq!(scene.bp.focus.direction_source_id(), body);
         }
         println!("{DONE}");
+    }
+
+    // Exercise the same manage::page entry as the launcher in the existing isolated demo process.
+    // Only Cancel / Back is ever sent to a review, never Accept on the destructive row.
+    fn wave21b_review_and_shortcut_cancel(app: &mut crate::app::SteamApp, id: AppId) {
+        use crate::bigpicture::{shortcuts, steam_skin_switch::ActiveSkin, Tab};
+        let owner = app.state.steam_id;
+        let fixture_dlc: Vec<_> = (1..=15).map(|n| id + n).collect();
+        let apps = app.state.apps.as_mut().unwrap();
+        for &child in &fixture_dlc {
+            assert!(apps.insert(child, model::OwnedApp { app_id: child, parent: Some(id), kind: "dlc".into(),
+                name: format!("fixture DLC {child}"), ..Default::default() }).is_none());
+        }
+        for skin in ActiveSkin::ALL {
+            for ((w, h), dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.0),
+                ((1280.0, 720.0), 1.5), ((1920.0, 1080.0), 1.5)] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ctx.set_pixels_per_point(dpi);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(w / dpi, h / dpi));
+                let view = screen.shrink2(vec2(0.0, 48.0));
+                let mut bp = BigPicture::default();
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(id), 0.0);
+                let mut tick = |bp: &mut BigPicture, accept| {
+                    let mut result = (0.0, None);
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                        focused: true, ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, None, accept);
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        let top = view.top() - bp.scroller("page").pos;
+                        let height = manage::page(bp, ui, &mut f, top, id);
+                        let preferred = bp.preferred.unwrap_or(GamePropertiesTab::General.id());
+                        bp.focus.end(&[preferred], preferred);
+                        result = (height, bp.focus.focused().map(|(rect, _)| rect));
+                        assert!(actions.is_empty(), "cancellation must not enqueue a library action");
+                    }).textures_delta.clear();
+                    result
+                };
+                tick(&mut bp, false);
+                bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                let opener = Id::unique(("bp-manage-uninst", id));
+                let cancel = Id::unique(("bp-manage-uninst-cancel", id));
+                bp.focus.current = Some(opener);
+                let (height, rect) = tick(&mut bp, false);
+                let offset = (rect.expect("real uninstall row").center().y - view.center().y)
+                    .clamp(0.0, (height - view.height()).max(0.0));
+                bp.scroller("page").pos = offset;
+                bp.scroller("page").target = offset;
+                tick(&mut bp, true);
+                assert!(bp.manage.confirm_uninstall);
+                let (_, active) = tick(&mut bp, false);
+                assert_eq!(bp.focus.current, Some(cancel));
+                assert!(screen.contains_rect(active.unwrap()));
+                assert!(!bp.focus.exists(opener), "background cannot be a second action owner");
+                bp.scroller("page").pos = 0.0; // Reproduce the host clamping its retired view.
+                bp.scroller("page").target = 0.0;
+                bp.back(2.0);
+                tick(&mut bp, false);
+                assert_eq!(bp.focus.current, Some(opener));
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (offset, offset));
+                assert!(!bp.manage.confirm_uninstall);
+                bp.manage.property_tab = GamePropertiesTab::Dlc;
+                let apply = Id::unique(("bp-manage-dlc-apply", id));
+                bp.focus.current = Some(apply);
+                let (height, rect) = tick(&mut bp, false);
+                let at = bp.scroller("page").pos;
+                let offset = (at + rect.expect("real DLC Apply row").center().y - view.center().y)
+                    .clamp(0.0, (height - view.height()).max(0.0));
+                bp.scroller("page").pos = offset;
+                bp.scroller("page").target = offset;
+                tick(&mut bp, true);
+                assert!(bp.manage.dlc_plan.is_some());
+                tick(&mut bp, false);
+                assert_eq!(bp.focus.current, Some(Id::unique(("bp-manage-dlc-cancel", id))));
+                bp.scroller("page").pos = 0.0;
+                bp.back(2.2);
+                tick(&mut bp, false);
+                assert!(bp.manage.dlc_plan.is_none());
+                assert_eq!(bp.focus.current, Some(apply));
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (offset,offset));
+                drop(tick);
+
+                // Actual shortcut cover picker: choose no file, cancel, and recover the
+                // original search and row. No import, backend mutation or system picker.
+                bp.switch_tab(Tab::Library, 3.0, false);
+                bp.library_query = "fixture query".into();
+                let row = crate::builtin::library::ShortcutRow { key: Id::unique("synthetic shortcut"),
+                    name: "Synthetic shortcut".into(), running: false, custom_cover: None };
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut actions = Vec::new();
+                    let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                        view, pad: 24.0, now: 3.1, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    assert!(shortcuts::open_cover_browser(&mut bp, ui, &f, &row));
+                    bp.back(3.2);
+                    assert!(bp.shortcut_picker.is_none() && actions.is_empty());
+                    assert_eq!(bp.focus.current, Some(row.key));
+                    assert_eq!(bp.library_query, "fixture query");
+                }).textures_delta.clear();
+                bp.open(Page::GameManage(id), 4.0);
+                let mut draft = manage::LaunchEdit::new(id, owner, "saved".into());
+                draft.text = "unsaved provisional edit".into();
+                bp.manage.launch = Some(draft);
+                assert!(bp.close_osk());
+                assert!(bp.manage.launch.is_none());
+            }
+        }
+        for child in fixture_dlc { app.state.apps.as_mut().unwrap().remove(&child); }
     }
 
     struct PropertiesFrames<'a> {
@@ -5280,6 +5503,39 @@ mod tests {
             }
             assert!(!build_gear_menu_rows(&model, GearMenuView::Manage).iter().any(|r| r.key == "play_ready"));
         }
+    }
+
+    #[test]
+    fn wave21b_gear_review_returns_to_live_child_then_original_root_scroll() {
+        let ctx = egui::Context::default();
+        let model = sample_game_gear_model(false, true);
+        let id = model.app_id;
+        let root_row = gear_row_id(id, GearMenuView::Root, "manage", 0);
+        let child_row = gear_row_id(id, GearMenuView::Manage, "uninstall", 0);
+        let mut state = GameGearMenuState::new(id, 1.0);
+        state.scroll.pos = 47.5;
+        state.scroll.target = 61.0;
+        state.push_submenu(GearMenuView::Manage, root_row);
+        state.focus.current = Some(child_row);
+        state.scroll.pos = 12.0;
+        state.scroll.target = 18.0;
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(id), 1.0);
+        bp.open(Page::GameManage(id), 2.0);
+        let source = GearReturn { frame: ctx.cumulative_frame_nr(), owner: 7, app: id, row: child_row,
+            scroll: state.scroll, root_row: state.root_return_focus, root_scroll: state.root_return_scroll };
+        let key = GearReturn::key(id);
+        ctx.data_mut(|d| d.insert_temp(key, source));
+        assert!(GearReturn::take(&ctx, 8, id).is_none(), "never replay across accounts");
+        ctx.data_mut(|d| d.insert_temp(key, source));
+        assert!(GearReturn::take(&ctx, 7, id).unwrap().restore(&mut bp, 7, id, 3.0));
+        assert!(GearReturn::take(&ctx, 7, id).is_none(), "one-shot");
+        let child = bp.game_gear_menu.as_mut().unwrap();
+        assert_eq!((child.view, child.focus.current), (GearMenuView::Manage, Some(child_row)));
+        assert_eq!((child.scroll.pos, child.scroll.target), (12.0, 18.0));
+        assert!(!child.handle_press(Press::B, 3.1));
+        assert_eq!((child.view, child.focus.current), (GearMenuView::Root, Some(root_row)));
+        assert_eq!((child.scroll.pos, child.scroll.target), (47.5, 61.0));
     }
 
     #[test]

@@ -878,27 +878,27 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P05b.05 | Wine Cellar · 使用中工具保护 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | P05b.06 | Wine Cellar · 默认工具检测 | 通过 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05b.07 | Wine Cellar · 失效选择提示 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需删除实机兼容工具制造失效态（只读禁删） |
-| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
-| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
-| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
-| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
-| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
+| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 全局页已渲染；SGSR 默认策略显示已关闭，未见开启后游戏输出的对照。 |
+| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 截图没有活动游戏或独立配置，未验证指定游戏的超分设置及输出。 |
+| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 信息页显示补帧关闭；没有全局启用后游戏内补帧输出的读回。 |
+| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 截图没有活动游戏，未验证逐游戏补帧配置及作用范围。 |
+| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 已显示帧数优化页签，未测设置变更前后的游戏帧率和帧间隔。 |
 | P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次只读许可核验 `LSFG 全局默认`/`未选中游戏` 分区作用域与默认拒绝写入守卫 |
 | P06a.07 | LSFG-VK + SGSR · 配置重置 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 核验全局视图隐藏 `reset_game_override` 防误清且写路径受默认拒绝守卫 |
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
 | P06a.09 | LSFG-VK + SGSR · DLL重扫 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 信息页准确显示 `lsfg-vk.dll` 就绪并与磁盘一致，重扫受权限守卫保护 |
 | P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏即刻渲染 Vela 待命 / 2× FP16 / SGSR 2.0 / 120Hz 实时上报，不再卡在“连接中” |
-| P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06d.03 | LSFG-VK + SGSR · 全局状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 信息页可用，但当前没有活动游戏，未核验目标游戏身份。 |
+| P06d.03 | LSFG-VK + SGSR · 全局状态 | 通过 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · w19-01/02 实屏：SGSR 独立模式、补帧关闭、输出 1920 × 1080／原生直出，运行库等待 Vulkan 层。 |
+| P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 下方逐游戏配置区可见，但无独立配置样本或运行中游戏的状态读回。 |
+| P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 当前等待画面，未取得运行中游戏原生帧与补帧后输出的成对读数。 |
 | P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06e.03 | LSFG-VK + SGSR · 取消改动 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06e.04 | LSFG-VK + SGSR · 确认保存 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06e.05 | LSFG-VK + SGSR · 恢复原值 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 面板可浏览，未在原界面完成补帧值编辑并核对结果。 |
+| P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 面板可浏览，未在原界面完成超分值编辑并核对结果。 |
+| P06e.03 | LSFG-VK + SGSR · 取消改动 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见修改后取消并确认原值不变的实机记录。 |
+| P06e.04 | LSFG-VK + SGSR · 确认保存 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见确认保存后重新打开并读回新值的实机记录。 |
+| P06e.05 | LSFG-VK + SGSR · 恢复原值 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见恢复原值及独立读回的实机记录。 |
 | P06b.01 | LSFG-VK + SGSR · 帧数优化页显示 | 通过 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P06b.02 | LSFG-VK + SGSR · Turnip动态选择 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
 | P06b.03 | LSFG-VK + SGSR · sysmem生效 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
@@ -930,7 +930,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09a.01 | Vela · 详情目标名称 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有目标名称依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：新截图为无游戏状态，详情目标名称仍以前述历史实测为准。 |
 | P09a.02 | Vela · 模型选项展示 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有模型选项依据；`w15-08` 补录业务面板，不等于模型已切换。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：超分／插帧页分别显示对应提示，不据此判定模型已切换。 |
 | P09a.03 | Vela · 状态持续刷新 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收)已有状态刷新依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：手柄切页后可见内容变化；不是游戏中遥测持续刷新的新证明。 |
-| P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · Vela 0.25.1 的手柄页签可切换；系统入口出现 `npu_update_status [false]` 授权提示。尚无真游戏模型切换及生效读回。 |
+| P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · Vela 0.25.1 系统页已到 check_npu_update [3600] 授权提示；更新检查不等于模型切换，仍缺真实游戏中的模型与输出读回。 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.06 | Vela · 快速网格 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 只读渲染快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标 `Tunic.exe`，零写入 |
 | P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

@@ -140,6 +140,20 @@ fn status(entry: &Entry) -> &'static str {
     }
 }
 
+pub(super) fn show_live_mismatch(rows: &mut DrawerRows<'_>, receipt: &manage::LiveMismatch) {
+    let label = |disabled| if disabled { t!("Disabled") } else { t!("Enabled") };
+    rows.note(&format!("{} · {}", receipt.name, t!("Decky Loader {version}", version = &receipt.loader_version)));
+    if receipt.observed_disabled != Some(receipt.expected_disabled) {
+        let actual = receipt.observed_disabled.map(label).unwrap_or_else(|| t!("Unknown"));
+        rows.note(&format!("{} ≠ {}: {}", label(receipt.expected_disabled), t!("Current"), actual));
+    }
+}
+
+pub(super) fn quarantine_reason(health: super::PluginHealth) -> String {
+    t!("This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
+        crashes = health.crashes_in_window, timeouts = health.rpc_timeouts_in_window)
+}
+
 fn loader_version_supported(version: &str) -> bool {
     super::super::loader::manage::is_supported_loader_version(version)
 }
@@ -173,6 +187,7 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
     Some(match notice {
         Notice::Expired => t!("Refresh to check the plugin list again."),
         Notice::Verified => t!("Decky Loader confirmed the change."),
+        Notice::ReadbackMismatch => t!("The plugin or its settings could not be verified. Refresh the list."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
         Notice::QuarantineCleared => t!("Quarantine cleared for this plugin only. No plugin was started."),
@@ -973,24 +988,41 @@ impl Choice {
     }
 }
 
+fn review_focus_live(now: Instant, until: Instant, focus: Option<Id>, cancel: Id, confirm: Id) -> bool {
+    now < until && (focus == Some(cancel) || focus == Some(confirm))
+}
+
+#[cfg(test)]
+#[test]
+fn dangerous_review_defaults_to_cancel_and_expires_at_the_boundary_or_on_focus_loss() {
+    let start = Instant::now();
+    let until = start + super::REVIEW_LIMIT;
+    let cancel = qa_id(CANCEL);
+    let yes = qa_id("synthetic-confirm");
+    assert_eq!(super::REVIEW_LIMIT, std::time::Duration::from_secs(30));
+    assert!(review_focus_live(start, until, Some(cancel), cancel, yes));
+    assert!(review_focus_live(start, until, Some(yes), cancel, yes));
+    assert!(!review_focus_live(until, until, Some(yes), cancel, yes));
+    assert!(!review_focus_live(start, until, None, cancel, yes));
+    assert!(!review_focus_live(start, until, Some(qa_id("outside")), cancel, yes));
+}
+
 impl Review {
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, catalog: Option<&Catalog>, selected: Option<usize>) -> Decision {
         let now = Instant::now();
         let cancel = qa_id(CANCEL);
         let current = rows.focus.current;
-        if now >= self.until || (current != Some(cancel) && current != Some(self.confirm_id)) {
+        if !review_focus_live(now, self.until, current, cancel, self.confirm_id) {
             return Decision::Cancel;
         }
         let Some(catalog) = catalog else { return Decision::Cancel };
         rows.heading(t!("Confirm change"));
         match (self.choice, selected) {
             (Choice::ClearQuarantine, _) => {
-                let PendingChange::ClearQuarantine(name) = &self.plan else { return Decision::Cancel };
-                let Some(index) = catalog.entries().iter().position(|entry| &entry.name == name) else { return Decision::Cancel };
-                if catalog.plugin(index).is_err() || staging::is_npu_locked(name) || !super::plugin_is_quarantined(name) {
-                    return Decision::Cancel;
-                }
-                detail_text(rows, name);
+                let PendingChange::ClearQuarantine(ticket) = &self.plan else { return Decision::Cancel };
+                if !ticket.current(catalog) { return Decision::Cancel; }
+                detail_text(rows, &ticket.name);
+                rows.note(&quarantine_reason(super::plugin_health(&ticket.name)));
                 rows.note(t!("Clear fault history for this plugin and allow it to load again? No other plugin is affected."));
             }
             (Choice::Plugin(action), Some(index)) => {
@@ -1078,10 +1110,8 @@ impl StageReview {
         let cancel = qa_id(CANCEL);
         let current = rows.focus.current;
         let preview = self.plan.preview();
-        if now >= self.until
-            || (current != Some(cancel) && current != Some(self.confirm_id))
-            || staging::is_npu_locked(&preview.plugin_name)
-            || staging::is_npu_locked(&preview.dir_name)
+        if !review_focus_live(now, self.until, current, cancel, self.confirm_id)
+            || preview.touches_protected_package()
         {
             return Decision::Cancel;
         }

@@ -641,6 +641,18 @@ fn bind_draft_view(bp: &mut super::BigPicture, state: &client::State) {
     bp.bind_chat_account(if is_signed_in(state) && state.account != "demo" { state.steam_id } else { 0 });
 }
 
+// Navigation normally selects the draft before input. The header must also
+// bind the actual recipient before resuming an editor after a late view change.
+// A stale Enter, preedit, picker, or confirmation is not a message to the new peer.
+fn enter_draft_target(bp: &mut super::BigPicture, target: super::ChatTarget) {
+    bp.drafts.select(Some(target));
+    bp.drafts.system_preedit(false);
+    bp.chat_keys = false;
+    bp.chat_emoticon_picker = false;
+    bp.osk.reset_focus();
+    bp.osk.caret = bp.drafts.text.chars().count();
+}
+
 fn has_visible_messages(state: &client::State, target: super::ChatTarget) -> bool {
     match target {
         super::ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
@@ -691,6 +703,7 @@ pub(super) fn header(
     let state = &f.app.state;
     bind_draft_view(bp, state);
     if opened {
+        enter_draft_target(bp, target);
         super::chat_invites::returned_to_history(bp, ui);
     }
     if let Some(caret) = bp.drafts.resume() {
@@ -887,6 +900,37 @@ mod tests {
         assert!(bp.drafts.text.is_empty());
         assert!(bp.drafts.take_send(8, target, true, false).is_none());
         assert_eq!(evaluate_send_guard(true, " \t\u{202E} "), SendGuard::EmptyDraft);
+    }
+
+    #[test]
+    fn opening_a_friend_revokes_old_enter_but_preserves_each_editable_draft() {
+        use super::super::{BigPicture, ChatTarget};
+        let (a, b) = (ChatTarget::Friend(921), ChatTarget::Friend(922));
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.steam_id = 19;
+        state.phase = client::state::Phase::LoggedIn;
+        bind_draft_view(&mut bp, &state);
+        enter_draft_target(&mut bp, a);
+        bp.drafts.text = "draft A".into();
+        bp.drafts.rendered(a);
+        bp.drafts.request(a);
+        bp.chat_keys = true;
+        bp.chat_emoticon_picker = true;
+        bp.drafts.system_preedit(true);
+        enter_draft_target(&mut bp, b);
+        assert!(!bp.chat_keys && !bp.chat_emoticon_picker && bp.drafts.text.is_empty());
+        assert!(bp.drafts.take_send(19, a, true, false).is_none());
+        assert!(bp.drafts.take_send(19, b, true, false).is_none());
+        bp.drafts.text = "draft B".into();
+        bp.drafts.suspend(3);
+        enter_draft_target(&mut bp, a);
+        assert_eq!(bp.drafts.text, "draft A");
+        assert_eq!(bp.osk.caret, 7);
+        assert!(bp.drafts.resume().is_none());
+        enter_draft_target(&mut bp, b);
+        assert_eq!(bp.drafts.text, "draft B");
+        assert!(bp.drafts.take_send(19, b, true, false).is_none());
     }
 
     #[test]

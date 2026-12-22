@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) const LIBRARY: &str = "The game folder is unavailable. Check the library drive or SD card.";
+const REMOVABLE_LIBRARY: &str = "The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.";
 pub(super) const GAME_FILE: &str = "The game executable is missing. Verify the game files.";
 pub(super) const CHOICE: &str = "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.";
 pub(super) const MISSING_TOOL: &str = "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.";
@@ -56,7 +57,11 @@ pub(super) fn library(app_id: u32, dir: &Path) -> Result<(), String> {
     if app_id == 0 {
         return Err(NO_OPTION.into());
     }
-    std::fs::read_dir(dir).map_err(|_| LIBRARY)?;
+    std::fs::read_dir(dir).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            && super::runtime_config::is_removable_library_path(dir)
+        { REMOVABLE_LIBRARY } else { LIBRARY }
+    })?;
     Ok(())
 }
 
@@ -262,54 +267,134 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-// Linux pressure-vessel uses a colon list, not shell syntax. Treat each
-// directory as a single value; never turn a relative name or a symlink into
-// an additional host mount. No directory is discovered or created here.
+// Collect only reason codes and counts. Never format a rejected path, env
+// value, symlink destination or I/O error into a warning.
 #[cfg(target_os = "linux")]
-fn verified_pv_directory(path: &Path) -> Option<PathBuf> {
-    let value = path.to_str()?;
-    if !path.is_absolute()
-        || value.bytes().any(|b| b == b':' || b == b'\\' || b.is_ascii_control())
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum PvReject {
+    ControlCharacter,
+    InvalidSyntax,
+    RemovableLibraryUnavailable,
+    DirectoryMissing,
+    SymlinkOrDanglingLink,
+    NotDirectory,
+    AccessUnavailable,
+    ReservedRoot,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PvReview {
+    seen: std::collections::HashSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+    rejected: std::collections::BTreeMap<PvReject, usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl PvReview {
+    fn note(&mut self, reason: PvReject) {
+        *self.rejected.entry(reason).or_default() += 1;
+    }
+
+    fn add(&mut self, path: &Path) {
+        if self.seen.contains(path) { return; }
+        match verified_pv_directory(path) {
+            Ok(dir) if self.seen.insert(dir.clone()) => self.dirs.push(dir),
+            Ok(_) => {}
+            Err(reason) => self.note(reason),
+        }
+    }
+
+    fn add_list(&mut self, value: &OsStr) {
+        let Some(raw) = value.to_str() else {
+            self.note(PvReject::InvalidSyntax);
+            return;
+        };
+        // Never salvage a suffix following an escaped delimiter or newline.
+        if raw.chars().any(char::is_control) {
+            self.note(PvReject::ControlCharacter);
+        } else if raw.contains('\\') {
+            self.note(PvReject::InvalidSyntax);
+        } else {
+            for entry in raw.split(':') {
+                self.add(Path::new(entry));
+            }
+        }
+    }
+
+    fn finish(mut self, source: &'static str) -> Option<OsString> {
+        let joined = if self.dirs.is_empty() { None } else {
+            match std::env::join_paths(&self.dirs) {
+                Ok(list) => Some(list),
+                Err(_) => { self.note(PvReject::InvalidSyntax); None }
+            }
+        };
+        for (reason, count) in &self.rejected {
+            tracing::warn!(source, ?reason, count = *count, "skipped unverified runtime directories");
+        }
+        joined
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unavailable_pv_directory(path: &Path, err: std::io::ErrorKind) -> PvReject {
+    match err {
+        std::io::ErrorKind::NotFound if super::runtime_config::is_removable_library_path(path) =>
+            PvReject::RemovableLibraryUnavailable,
+        std::io::ErrorKind::NotFound => PvReject::DirectoryMissing,
+        std::io::ErrorKind::NotADirectory => PvReject::NotDirectory,
+        _ => PvReject::AccessUnavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verified_pv_directory(path: &Path) -> Result<PathBuf, PvReject> {
+    let value = path.to_str().ok_or(PvReject::InvalidSyntax)?;
+    if value.chars().any(char::is_control) {
+        return Err(PvReject::ControlCharacter);
+    }
+    if !path.is_absolute() || value.contains([':', '\\'])
         || path.components().any(|c| c == std::path::Component::ParentDir)
     {
-        return None;
+        return Err(PvReject::InvalidSyntax);
     }
-    let canonical = std::fs::canonicalize(path).ok()?;
-    // Path equality ignores redundant separators and "." components, but
-    // not symlink redirection. Never promote a file to its parent directory.
-    if canonical != path || canonical.parent().is_none()
-        || canonical == Path::new("/usr") || !canonical.is_dir()
-    {
-        return None;
+    if path.parent().is_none() || path == Path::new("/usr") {
+        return Err(PvReject::ReservedRoot);
     }
-    Some(canonical)
+    // Inspect parents first. A dangling alias (including a parent alias)
+    // is not evidence that the SD card is offline. Never read its target.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        let meta = std::fs::symlink_metadata(&prefix)
+            .map_err(|e| unavailable_pv_directory(path, e.kind()))?;
+        if meta.file_type().is_symlink() { return Err(PvReject::SymlinkOrDanglingLink); }
+        if !meta.is_dir() { return Err(PvReject::NotDirectory); }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| unavailable_pv_directory(path, e.kind()))?;
+    if canonical != path { return Err(PvReject::SymlinkOrDanglingLink); }
+    if !std::fs::metadata(&canonical)
+        .map_err(|e| unavailable_pv_directory(path, e.kind()))?.is_dir() {
+        return Err(PvReject::NotDirectory);
+    }
+    Ok(canonical)
 }
 
 #[cfg(target_os = "linux")]
-fn verified_pv_list(value: &OsStr) -> Option<OsString> {
-    let raw = value.to_str()?;
-    // Reject a malformed list as a unit rather than salvaging a suffix
-    // following an escaped delimiter or a line break.
-    if raw.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
-        return None;
-    }
-    let mut seen = std::collections::HashSet::new();
-    let dirs: Vec<_> = raw.split(':')
-        .filter_map(|part| verified_pv_directory(Path::new(part)))
-        .filter(|dir| seen.insert(dir.clone()))
-        .collect();
-    if dirs.is_empty() { None } else { std::env::join_paths(dirs).ok() }
+fn verified_pv_list(value: &OsStr) -> PvReview {
+    let mut review = PvReview::default();
+    review.add_list(value);
+    review
 }
 
-/// Filter the effective directory list on an inheriting Proton Command.
-/// A Command-local override (including removal) takes priority; an absent
-/// variable stays absent. Do not modify the host environment or loader flags.
+/// A command-local override (including removal) wins over the inherited
+/// list. No host environment, RW mounts or loader flags are changed.
 #[cfg(target_os = "linux")]
-fn filter_pv_env(cmd: &mut Command, key: &str, inherited: Option<&OsStr>) {
+fn filter_pv_env(cmd: &mut Command, key: &'static str, inherited: Option<&OsStr>) {
     let current = cmd.get_envs().find(|(name, _)| *name == OsStr::new(key))
         .map_or(inherited, |(_, value)| value);
     let Some(value) = current else { return };
-    match verified_pv_list(value) {
+    match verified_pv_list(value).finish(key) {
         Some(clean) if clean.as_os_str() == value => {}
         Some(clean) => { cmd.env(key, clean); }
         None => { cmd.env_remove(key); }
@@ -372,15 +457,19 @@ pub(super) fn compat_library_paths(
     if let Some(lib) = runtime_entry.and_then(Path::parent).and_then(library_root_of) {
         push_unique_path(&mut paths, lib);
     }
-    if let Some(existing) = inherited {
-        for path in std::env::split_paths(existing) {
-            push_unique_path(&mut paths, path);
-        }
+    #[cfg(target_os = "linux")]
+    {
+        let mut review = PvReview::default();
+        for path in &paths { review.add(path); }
+        if let Some(existing) = inherited { review.add_list(existing); }
+        review.finish("STEAM_COMPAT_LIBRARY_PATHS")
     }
-    if paths.is_empty() {
-        None
-    } else {
-        std::env::join_paths(&paths).ok()
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(existing) = inherited {
+            for path in std::env::split_paths(existing) { push_unique_path(&mut paths, path); }
+        }
+        if paths.is_empty() { None } else { std::env::join_paths(&paths).ok() }
     }
 }
 
@@ -415,8 +504,9 @@ pub(super) fn configure_proton_env_with(
         inherited_library_paths,
     ) {
         cmd.env("STEAM_COMPAT_LIBRARY_PATHS", libs);
-    } else if let Some(lib) = game_library {
-        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", lib);
+    } else {
+        // Do not inherit or reinstall a list we just rejected.
+        cmd.env_remove("STEAM_COMPAT_LIBRARY_PATHS");
     }
     if let Some(tools) = compat_tool_paths(&tool.dir, runtime_entry, inherited_tool_paths) {
         cmd.env("STEAM_COMPAT_TOOL_PATHS", tools);
@@ -569,7 +659,7 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
         return LaunchFailureDiagnostic::ordinary(OrdinaryLaunchFault::MissingExecutable, recovery, "");
     }
     match error {
-        LIBRARY | MISSING_MANIFEST => LaunchFailureDiagnostic::ordinary(
+        LIBRARY | REMOVABLE_LIBRARY | MISSING_MANIFEST => LaunchFailureDiagnostic::ordinary(
             OrdinaryLaunchFault::UnmountedLibraryOrManifest,
             error,
             "Reconnect the SD card or library drive and verify the game files.",
@@ -608,6 +698,14 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
             error,
             "Check the external URL or non-DRM launch target and try again.",
         ),
+        _ if error.starts_with(super::proton_preflight::MISSING_COMPAT_TOOL_PREFIX)
+            && super::proton_preflight::missing_compat_tool_name(error).is_none() =>
+        {
+            LaunchFailureDiagnostic::ordinary(
+                OrdinaryLaunchFault::MissingCompatTool, MISSING_TOOL,
+                "Return to Compatibility and choose an installed tool.",
+            )
+        }
         _ if error.starts_with("The selected Proton version '")
             || error.starts_with("The Proton version '")
             || error.starts_with("Selected compatibility tool '")
@@ -956,14 +1054,66 @@ mod tests {
         let raw = format!(":{}//./:{}:{}:{}:{}:{}:{}:relative:/usr:/",
             lib.display(), base.join("missing").display(), manifests.display(), file.display(),
             alias.display(), lib.display(), lib.join("../implicit_layer.d").display());
-        assert_eq!(verified_pv_list(OsStr::new(&raw)), Some(expected));
+        let review = verified_pv_list(OsStr::new(&raw));
+        assert_eq!(review.rejected.get(&PvReject::DirectoryMissing), Some(&1));
+        assert_eq!(review.rejected.get(&PvReject::SymlinkOrDanglingLink), Some(&1));
+        assert_eq!(review.rejected.get(&PvReject::NotDirectory), Some(&1));
+        assert_eq!(review.rejected.get(&PvReject::ReservedRoot), Some(&2));
+        assert_eq!(review.finish("test"), Some(expected));
         assert!(!base.join("missing").exists());
-        assert!(verified_pv_directory(&lib.join("bad:entry")).is_none());
+        assert!(verified_pv_directory(&lib.join("bad:entry")).is_err());
         for name in ["two:dirs", "two\ndirs", "two\rdirs"] {
             let dir = base.join(name);
             fs::create_dir(&dir).unwrap();
-            assert!(verified_pv_directory(&dir).is_none());
+            assert!(verified_pv_directory(&dir).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pv_rejects_dangling_parent_and_control_list_without_echoing_private_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let dangling = base.join("personal-label");
+        std::os::unix::fs::symlink(base.join("absent"), &dangling).unwrap();
+        for link in [&dangling, &dangling.join("nested")] {
+            assert_eq!(verified_pv_directory(link), Err(PvReject::SymlinkOrDanglingLink));
+        }
+        let raw = format!("secret label\n:{}", base.display());
+        let review = verified_pv_list(OsStr::new(&raw));
+        assert!(review.dirs.is_empty());
+        assert_eq!(review.rejected, [(PvReject::ControlCharacter, 1)].into_iter().collect());
+        assert_eq!(unavailable_pv_directory(Path::new("/run/media/sd/steamapps"), std::io::ErrorKind::NotFound),
+            PvReject::RemovableLibraryUnavailable);
+        assert_eq!(unavailable_pv_directory(Path::new("/run/media/sd/steamapps"), std::io::ErrorKind::PermissionDenied),
+            PvReject::AccessUnavailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compat_libraries_keep_valid_inherited_order_and_never_reinstall_rejected_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let inside = base.join("internal/steamapps");
+        let sd = base.join("sd/steamapps");
+        let inherited = base.join("extra");
+        let alias = base.join("alias");
+        for p in [&inside, &sd, &inherited] { fs::create_dir_all(p).unwrap(); }
+        std::os::unix::fs::symlink(&inherited, &alias).unwrap();
+        let prior = std::env::join_paths([&inherited, &alias, &sd, &inherited]).unwrap();
+        let expected = std::env::join_paths([&sd, &inside, &inherited]).unwrap();
+        assert_eq!(compat_library_paths(Some(&sd), inside.parent().unwrap(), &inside.join("common/Proton"),
+            None, Some(&prior)), Some(expected));
+        let bad = OsStr::new("invalid\n:/usr");
+        assert_eq!(compat_library_paths(Some(&alias), Path::new(""), Path::new(""), None, Some(bad)), None);
+        let tool = local::compat::CompatTool {
+            app_id: None, name: "fixture".into(), display: "fixture".into(), dir: base.clone(), runtime_app: None,
+        };
+        let mut cmd = Command::new("not-run");
+        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", "old");
+        configure_proton_env_with(&mut cmd, &tool, None, &base, &base, &base,
+            Some(&alias), 42, None, Some(bad), None);
+        assert!(cmd.get_envs().any(|(k, v)| k == OsStr::new("STEAM_COMPAT_LIBRARY_PATHS") && v.is_none()));
     }
 
     #[cfg(target_os = "linux")]
@@ -1018,12 +1168,18 @@ mod tests {
     #[test]
     fn proton_arm64_env_preserves_fex_and_scrubs_stale_host_wine_vars() {
         use std::collections::HashMap;
-        let steam_root = Path::new("/internal/Steam");
-        let tool_dir = Path::new("/internal/Steam/steamapps/common/Proton 11.0 (ARM64)");
-        let runtime_entry = Path::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
-        let install_dir = Path::new("/sd/SteamLibrary/steamapps/common/TUNIC");
-        let game_lib = Path::new("/sd/SteamLibrary/steamapps");
-        let data = Path::new("/sd/SteamLibrary/steamapps/compatdata/553420");
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let steam = base.join("internal/Steam");
+        let tool = steam.join("steamapps/common/Proton 11.0 (ARM64)");
+        let rt = steam.join("steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
+        let sd = base.join("sd/SteamLibrary/steamapps");
+        let game = sd.join("common/TUNIC");
+        let pfx = sd.join("compatdata/553420");
+        let extra = base.join("extra/lib/steamapps");
+        for dir in [&sd, &steam.join("steamapps"), &extra] { fs::create_dir_all(dir).unwrap(); }
+        let (steam_root, tool_dir, runtime_entry) = (steam.as_path(), tool.as_path(), rt.as_path());
+        let (game_lib, install_dir, data) = (sd.as_path(), game.as_path(), pfx.as_path());
         let arm_tool = local::compat::CompatTool {
             app_id: Some(4_628_740),
             name: "proton_11-arm64".into(),
@@ -1043,7 +1199,7 @@ mod tests {
             Some(game_lib),
             553420,
             Some(OsStr::new("/extra/tools")),
-            Some(OsStr::new("/extra/lib/steamapps")),
+            Some(extra.as_os_str()),
             None,
         );
         let envs: HashMap<OsString, Option<OsString>> = cmd
@@ -1075,7 +1231,7 @@ mod tests {
             vec![
                 game_lib.to_path_buf(),
                 steam_root.join("steamapps"),
-                PathBuf::from("/extra/lib/steamapps"),
+                extra.clone(),
             ]
         );
 
@@ -1396,6 +1552,7 @@ mod tests {
         let sd_path = Path::new("/run/media/mmcblk0p1/SteamLibrary/steamapps/common/Arcade");
         let sd_diag = check_library_preflight(42, sd_path, true).unwrap_err();
         assert_eq!(sd_diag.fault, OrdinaryLaunchFault::UnmountedLibraryOrManifest);
+        assert_eq!(sd_diag.message, REMOVABLE_LIBRARY);
         assert!(!sd_diag.should_request_steam_handoff);
         assert!(!sd_diag.may_start_steam_or_host);
         assert!(!sd_diag.mutates_steam_vdf);

@@ -5587,3 +5587,19 @@
 # Wave 18A (slot-04)
 "System clock is healthy." = "Системные часы работают исправно."
 "Unavailable|R5 command" = "Не поддерживается"
+
+# Wave 21A (slot-02)
+"Enter the 6-digit Bluetooth passkey" = "Введите шестизначный код Bluetooth"
+"Enter the Bluetooth PIN (1–16 printable ASCII characters)" = "Введите PIN-код Bluetooth (от 1 до 16 печатных символов ASCII)"
+"Enter code" = "Введите код"
+
+# Wave 21B (slot-06)
+"Could not save this change. Protection remains on." = "Не удалось сохранить изменение. Защита остаётся включённой."
+
+# Wave 21B (slot-10)
+"npu_update_status [false] and check_npu_update [3600]: external update probes. Deny by default; approve only this call. This does not allow hardware writes." = "npu_update_status [false] и check_npu_update [3600] — внешние проверки обновлений. По умолчанию они отклоняются. Разрешение действует только для этого вызова и не даёт права на запись в оборудование."
+"No saved notification settings were found. Using defaults." = "Сохранённые настройки уведомлений не найдены. Используются настройки по умолчанию."
+"Saved notification settings are damaged. Showing the active policy." = "Сохранённые настройки уведомлений повреждены. Показаны действующие настройки."
+"Not saved. The previous notification settings are still active for this session." = "Изменение не сохранено. В этом сеансе по-прежнему действуют прежние настройки уведомлений."
+"The downloads extension is unavailable. Its settings cannot be changed." = "Расширение загрузок недоступно. Его настройки изменить нельзя."
+"Region list unavailable." = "Список регионов недоступен."

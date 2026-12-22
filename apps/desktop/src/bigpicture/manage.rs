@@ -7,7 +7,7 @@ mod progress;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod family_copy;
 
-use super::focus::{Focus, Place};
+use super::focus::{Focus, Place, Scroller};
 use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
@@ -166,15 +166,16 @@ pub(crate) struct LaunchEdit {
     pub(crate) app: AppId,
     owner: model::SteamId,
     pub(crate) text: String,
+    original: String,
 }
 
 impl LaunchEdit {
     pub(crate) fn new(app: AppId, owner: model::SteamId, text: String) -> Self {
-        Self { app, owner, text }
+        Self { app, owner, original: text.clone(), text }
     }
 
     pub(super) fn submitted(self, owner: model::SteamId, app: AppId) -> Option<String> {
-        (self.owner == owner && self.app == app).then_some(self.text)
+        (self.owner == owner && self.app == app && self.text != self.original).then_some(self.text)
     }
 }
 
@@ -184,7 +185,7 @@ mod launch_tests {
 
     #[test]
     fn launch_draft_is_bound_to_owner_and_title() {
-        let draft = || LaunchEdit { app: 100, owner: 7, text: "-novid".into() };
+        let draft = || { let mut d = LaunchEdit::new(100, 7, String::new()); d.text = "-novid".into(); d };
         assert_eq!(draft().submitted(7, 100).as_deref(), Some("-novid"));
         assert_eq!(draft().submitted(7, 200), None);
         assert_eq!(draft().submitted(8, 100), None);
@@ -257,6 +258,7 @@ mod version_tests {
 
 /// One-shot handoff from the Gear menu across opening and initializing a
 /// Properties visit. This authorizes rendering a review, never uninstalling.
+#[derive(PartialEq, Eq)]
 pub(crate) struct GearUninstallRequest {
     owner: model::SteamId,
     pub(crate) app_id: AppId,
@@ -292,7 +294,14 @@ pub struct ManageState {
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
     gear_uninstall_request: Option<GearUninstallRequest>,
+    native_review: Option<GearUninstallRequest>,
+    pub(crate) gear_origin: Option<super::steam_ui::game_menus::GearReturn>,
+    gear_back: Option<super::steam_ui::game_menus::GearReturn>,
+    review_text_offset: f32,
     uninstall_focus: Option<Id>,
+    // Snapshot of the actual page, not a guessed offset for a specific screen size.
+    review_origin: Option<(model::SteamId, AppId, Id, Scroller)>,
+    review_return: Option<(model::SteamId, AppId, Id, Scroller)>,
     restore_focus: Option<Id>,
     beta_return_focus: Option<Id>,
     pub beta_preview: Option<BetaSwitchPreview>,
@@ -309,6 +318,10 @@ pub struct ManageState {
 }
 
 impl ManageState {
+    fn cancel_to(&mut self, row: Id) {
+        self.review_return = self.review_origin.take().filter(|(_, _, target, _)| *target == row);
+    }
+
     pub(crate) fn queue_gear_uninstall_review(&mut self, request: GearUninstallRequest) {
         self.gear_uninstall_request = Some(request);
     }
@@ -316,6 +329,11 @@ impl ManageState {
     pub(crate) fn clear_uninstall_review(&mut self) {
         self.confirm_uninstall = false;
         self.gear_uninstall_request = None;
+        self.native_review = None;
+        self.gear_origin = None;
+        self.gear_back = None;
+        self.review_origin = None;
+        self.review_return = None;
     }
 
     /// Run only after refreshing the destination page. Never retarget an
@@ -331,6 +349,7 @@ impl ManageState {
         {
             return false;
         }
+        self.native_review = Some(request);
         self.property_tab = GamePropertiesTab::InstalledFiles;
         self.confirm_uninstall = true;
         true
@@ -368,6 +387,12 @@ impl ManageState {
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
+            self.native_review = None;
+            self.gear_origin = None;
+            self.gear_back = None;
+            self.review_origin = None;
+            self.review_return = None;
+            self.launch = None;
             self.restore_focus = None;
             self.beta_return_focus = None;
             self.beta_preview = None;
@@ -429,9 +454,12 @@ impl ManageState {
         }
         if self.confirm_uninstall {
             self.confirm_uninstall = false;
+            self.native_review = None;
+            self.gear_back = self.gear_origin.take();
             self.property_tab = GamePropertiesTab::InstalledFiles;
             if let Some(id) = self.app_id {
                 let target = Id::unique(("bp-manage-uninst", id));
+                self.cancel_to(target);
                 self.uninstall_focus = Some(target);
                 focus.current = Some(target);
                 focus.by_pointer = false;
@@ -453,6 +481,7 @@ impl ManageState {
         }
         if let Some(plan) = self.dlc_plan.take() {
             let target = Id::unique(("bp-manage-dlc-apply", plan.app_id));
+            self.cancel_to(target);
             self.restore_focus = Some(target);
             focus.current = Some(target);
             focus.by_pointer = false;
@@ -469,6 +498,15 @@ impl ManageState {
             focus.by_pointer = false;
             focus.moved = true;
             return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(app) = self.app_id && self.runtime.dismiss_tools() {
+            focus.redirect_direction(Id::unique(("bp-manage-compat-tool", app)));
+            return true;
+        }
+        if let Some(draft) = self.launch.take() {
+            focus.redirect_direction(Id::unique(("bp-launch-options", draft.app)));
+            return true; // Discard without sending the draft to the library.
         }
         false
     }
@@ -559,27 +597,30 @@ pub(crate) struct Gap5Tools {
     pub(crate) current: Option<String>,
     pub(crate) options: Vec<(Option<String>, String)>,
     pub(crate) armed: bool,
+    pub(crate) initial_index: usize,
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
-    let (current, choices) = if let Some(g) = installed {
+    let (current, valid, choices) = if let Some(g) = installed {
         let snap = bp.manage.runtime.ensure_snapshot(id,g,Some(app));
-        (snap.config.compat_tool.clone(), runtime_ui::tool_choices(snap.has_native_build,snap.has_windows_build,
+        (snap.config.compat_tool.clone(), snap.resolution.selected_tool_valid, runtime_ui::tool_choices(snap.has_native_build,snap.has_windows_build,
             snap.default_tool_display.as_deref(), &snap.tools))
     } else {
         // Not installed: use declared launch targets, never probe a fabricated executable path.
         let os = |name: &str| app.launch.iter().any(|opt| opt.os_list.split(',').any(|v| v.trim().eq_ignore_ascii_case(name)));
         let win = os("windows") || app.launch.iter().any(|opt| opt.os_list.trim().is_empty()
             && opt.executable.to_ascii_lowercase().ends_with(".exe"));
-        (client::runtime_config::get(id).compat_tool,
+        (client::runtime_config::get(id).compat_tool, true,
             runtime_ui::tool_choices(os("linux"),win,None,&client::runtime_config::discovered_tools()))
     };
-    let options = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
+    let choices: Vec<_> = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
         || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a,b)| client::runtime_config::tool_name_matches(a,b)))
-        .map(|opt| (opt.value,opt.label)).collect();
-    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,options,armed:false }
+        .collect();
+    let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
+    let options = choices.into_iter().map(|opt| (opt.value,opt.label)).collect();
+    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,options,armed:false,initial_index }
 }
 
 #[cfg(target_os = "linux")]
@@ -643,10 +684,154 @@ pub(crate) fn background_dl_label(mode: u8) -> &'static str {
     }
 }
 
+pub(crate) fn remember_review_row(bp: &mut BigPicture, owner: model::SteamId, id: AppId, row: Id) {
+    let scroll = *bp.scroller("page");
+    bp.manage.review_origin = Some((owner, id, row, scroll));
+    bp.manage.review_return = None;
+}
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
-    if bp.is_steam_skin() {
-        return super::steam_ui::game_menus::draw_properties(bp, ui, f, top, id);
+    let owner = f.app.state.steam_id;
+    if let Some(gear) = bp.manage.gear_back.take() && gear.restore(bp, owner, id, f.now) {
+        ui.ctx().request_repaint();
+        return f.view.height();
     }
+    if bp.manage.launch.as_ref().is_some_and(|draft| draft.app != id || draft.owner != owner) {
+        bp.manage.launch = None;
+        bp.osk.reset_focus();
+    }
+    let back = bp.manage.review_return.take().filter(|(who, app, _, _)|
+        *who == owner && *app == id && bp.manage.app_id == Some(id));
+    let top = if let Some((_, _, row, scroll)) = back {
+        *bp.scroller("page") = scroll;
+        bp.focus.take_press();
+        bp.focus.current = Some(row);
+        bp.focus.by_pointer = false;
+        f.view.top() - scroll.pos
+    } else { top };
+    let height = if bp.is_steam_skin() {
+        super::steam_ui::game_menus::draw_properties(bp, ui, f, top, id)
+    } else {
+        draw_aurora_properties(bp, ui, f, top, id)
+    };
+    if let Some((_, _, row, _)) = back && bp.focus.exists(row) {
+        bp.focus.current = Some(row);
+        bp.preferred = Some(row);
+        bp.focus.moved = false; // Host reveal must not scroll an already restored opener.
+    }
+    height
+}
+
+/// Native review uses the normal warning and pills; only its disclosure scrolls.
+/// Button row(s) stay inside the actual viewport, independent of the source page offset.
+fn aurora_review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) -> (Rect, Rect, [Rect; 2]) {
+    let inset = (18.0 * s).min(view.width().min(view.height()) * 0.04);
+    let room = view.shrink(inset);
+    let w = room.width().min(880.0 * s);
+    let pad = (20.0 * s).min(w * 0.07).min(room.height() * 0.07);
+    let inner_w = (w - 2.0 * pad).max(1.0);
+    let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
+    let stack = wanted[0] + gap + wanted[1] > inner_w;
+    let h = (72.0 * s).min(room.height() * 0.24);
+    let actions_h = if stack { 2.0 * h + gap } else { h };
+    let card_h = (2.0 * pad + text_h + gap + actions_h).min(room.height());
+    let card = Rect::from_center_size(room.center(), vec2(w, card_h));
+    let content = card.shrink(pad);
+    let y = content.bottom() - actions_h;
+    let cancel = Rect::from_min_size(pos2(content.left(), y), vec2(wanted[0].min(inner_w), h));
+    let yes = if stack { pos2(content.left(), cancel.bottom() + gap) } else { pos2(cancel.right() + gap, y) };
+    let yes = Rect::from_min_size(yes, vec2(wanted[1].min(inner_w), h));
+    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - gap).max(content.top())));
+    (card, body, [cancel, yes])
+}
+
+fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &model::InstalledGame,
+    name: &str, locked: Option<&str>) -> f32 {
+    let s = f.s;
+    let id = game.app_id;
+    let view = f.view.intersect(ui.clip_rect());
+    if !view.is_positive() { return f.view.height(); }
+    let cancel = Id::unique(("bp-manage-uninst-cancel", id));
+    let confirm = Id::unique(("bp-manage-uninst-go", id));
+    let fresh = bp.manage.uninstall_focus.take() == Some(cancel);
+    let escaped = !matches!(bp.focus.current, Some(row) if row == cancel || row == confirm);
+    let copy = GearUninstallRequest::for_copy(f.app.state.steam_id, game);
+    if bp.manage.native_review.as_ref() != Some(&copy) {
+        bp.manage.cancel_inline_confirm(&mut bp.focus);
+        ui.ctx().request_repaint();
+        return f.view.height();
+    }
+    if fresh || escaped {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(cancel);
+    }
+    bp.preferred = Some(cancel);
+    let labels = [t!("Cancel"), t!("Uninstall")];
+    let wanted = labels.map(|label| paint::pill_width(ui, true, label, s));
+    let (_, measure, _) = aurora_review_layout(view, s, wanted, view.height());
+    let texts = [
+        (t!("Uninstall {name}?", name = name), w::font_bold(24.0 * s), f.t.text),
+        (t!("This deletes {size} from:", size = ui::bytes(game.size_on_disk)), w::font(18.0 * s), f.t.text_dim),
+        (game.install_dir.display().to_string(), w::font(18.0 * s), f.t.text),
+        (t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.").to_owned(),
+            w::font(17.0 * s), f.t.text_faint),
+    ];
+    let rows = texts.map(|(text, font, ink)| {
+        let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.width().max(1.0));
+        job.wrap.break_anywhere = true;
+        (ui.painter().layout_job(job), ink)
+    });
+    let gap = 6.0 * s;
+    let total = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + 3.0 * gap;
+    let (card, body, buttons) = aurora_review_layout(view, s, wanted, total);
+    ui.painter().rect_filled(card, paint::radius(14.0 * s), f.t.surface);
+    ui.painter().rect_stroke(card, paint::radius(14.0 * s), egui::Stroke::new(1.5 * s, f.t.danger),
+        egui::StrokeKind::Inside);
+    let wheel = if ui.rect_contains_pointer(body) {
+        ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+    } else { 0.0 };
+    let limit = (total - body.height()).max(0.0);
+    let offset = &mut bp.manage.review_text_offset;
+    let previous = if fresh { 0.0 } else { *offset };
+    *offset = (previous + f.stick_scroll - wheel).clamp(0.0, limit);
+    let p = ui.painter().with_clip_rect(body);
+    let mut y = body.top() - *offset;
+    for (galley, ink) in rows {
+        let h = galley.size().y;
+        p.galley(pos2(body.left(), y), galley, ink);
+        y += h + gap;
+    }
+    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
+    if fresh { buttons_ui.disable(); }
+    let mut activation = None;
+    for (index, row) in [cancel, confirm].into_iter().enumerate() {
+        let rect = buttons[index];
+        let hit = bp.focus.item(&buttons_ui, row, rect, view, Place::Page);
+        let kind = if index == 0 { Kind::Secondary } else if locked.is_some() { Kind::Muted } else { Kind::Danger };
+        let shown = paint::pill(ui, &f.t, rect, Some(if index == 0 { icons::X } else { icons::TRASH }),
+            labels[index], kind, &hit, s, None);
+        if hit.focused { bp.focus.ring_around_clipped(shown, 36.0 * s, view); }
+        if !fresh && !escaped && hit.activated && view.contains_rect(rect) { activation = Some(row); }
+    }
+    if activation == Some(cancel) {
+        bp.manage.cancel_inline_confirm(&mut bp.focus);
+        ui.ctx().request_repaint();
+    } else if activation == Some(confirm) && bp.focus.last_dir.is_none()
+        && super::handoff::focused(ui.ctx()) {
+        if let Some(reason) = locked { notify_locked(bp, f, reason); }
+        else {
+            let ctx = ui.ctx().clone();
+            let started = with_library(f.app, f.actions, |lib, cx|
+                lib.start_uninstall_bg(cx, ctx, game.clone(), name.to_owned())).unwrap_or(false);
+            if started { bp.manage.clear_uninstall_review(); bp.back(f.now); }
+            else { bp.manage.cancel_inline_confirm(&mut bp.focus); }
+            ui.ctx().request_repaint();
+        }
+    }
+    f.view.height()
+}
+
+fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     let (c_text, c_dim, c_faint, c_play, c_away) =
         (f.t.text, f.t.text_dim, f.t.text_faint, f.t.play, f.t.away);
@@ -725,7 +910,20 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     let defer_copy = false;
     let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+    if bp.manage.arm_gear_uninstall_review(f.app.state.steam_id, id, installed.as_ref().filter(|_| !secondary)) {
+        bp.manage.uninstall_focus = Some(Id::unique(("bp-manage-uninst-cancel", id)));
+        bp.manage.gear_origin = super::steam_ui::game_menus::GearReturn::take(ui.ctx(), f.app.state.steam_id, id);
+    }
 
+    if bp.manage.confirm_uninstall {
+        if let Some(game) = installed.as_ref() {
+            let reason = if running || f.app.state.launching == Some(id) { Some(t!("Close the game first.")) }
+                else if snap.uninstalling { Some(t!("Uninstalling…")) }
+                else if op_busy || launch_pending { Some(busy_message()) } else { None };
+            return draw_aurora_review(bp, ui, f, game, &name, reason);
+        }
+        bp.manage.cancel_inline_confirm(&mut bp.focus);
+    }
     heading(ui, f, &mut y, &t!("Manage {game}", game = name));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if progress::show(bp, ui, f, id, &mut y, width) {
@@ -826,7 +1024,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     {
         bp.osk.reset_focus();
         bp.osk.sync_target(edit_id, &text);
-        bp.manage.launch = Some(LaunchEdit { app: id, owner: f.app.state.steam_id, text });
+        bp.manage.launch = Some(LaunchEdit::new(id, f.app.state.steam_id, text));
         ui.ctx().request_repaint();
     }
     y += row_step;
@@ -1713,6 +1911,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     inner.bottom() - 72.0 * s
                 };
                 let cancel_id = Id::unique(("bp-manage-dlc-cancel", id));
+                bp.preferred = Some(cancel_id);
+                apply_uninstall_focus(&mut bp.manage.restore_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
                 let (r, cancel) = button(
                     bp,
                     ui,
@@ -1790,8 +1990,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                             dlc_branch,
                             g,
                         );
+                        remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
                         bp.manage.dlc_plan = Some(plan);
-                        bp.focus.current = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                        bp.manage.restore_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                        ui.ctx().request_repaint();
                     }
                 }
                 y += 92.0 * s;
@@ -2128,148 +2330,45 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
         let uninst_id = Id::unique(("bp-manage-uninst", id));
         let uninstall_locked = op_busy || running || snap.uninstalling;
-        if bp.manage.confirm_uninstall {
-            bp.preferred = Some(cancel_id);
-            apply_uninstall_focus(&mut bp.manage.uninstall_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
-            let inner_w = width - 44.0 * s;
-            let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
-            let confirm_w = paint::pill_width(ui, true, t!("Uninstall"), s);
-            let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
-            let panel_h = if stack_btns { 288.0 * s } else { 204.0 * s };
-            let panel = Rect::from_min_size(pos2(left, y), vec2(width, panel_h));
-            ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.14));
-            ui.painter().rect_stroke(
-                panel,
-                paint::radius(14.0 * s),
-                egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.6)),
-                egui::StrokeKind::Inside,
-            );
-            let inner = panel.shrink(22.0 * s);
-            ui.painter().text(
-                inner.left_top(),
-                Align2::LEFT_TOP,
-                t!("Uninstall {name}?", name = name),
-                w::font_bold(24.0 * s),
-                c_text,
-            );
-            paint::line(
-                ui.painter(),
-                inner.left_top() + vec2(0.0, 34.0 * s),
-                Align2::LEFT_TOP,
-                &t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)),
-                w::font(18.0 * s),
-                c_dim,
-                inner.width(),
-            );
-            paint::line(
-                ui.painter(),
-                inner.left_top() + vec2(0.0, 60.0 * s),
-                Align2::LEFT_TOP,
-                t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."),
-                w::font(17.0 * s),
-                c_faint,
-                inner.width(),
-            );
-            let cancel_y = if stack_btns {
-                inner.bottom() - 156.0 * s
-            } else {
-                inner.bottom() - 72.0 * s
-            };
-            let (r, cancel) = button(
-                bp,
-                ui,
-                f,
-                cancel_id,
-                pos2(inner.left(), cancel_y),
-                0.0,
-                Some(icons::X),
-                t!("Cancel"),
-                Kind::Secondary,
-                None,
-            );
-            let confirm_pos = if stack_btns {
-                pos2(inner.left(), r.bottom() + 12.0 * s)
-            } else {
-                pos2(r.right() + 18.0 * s, cancel_y)
-            };
-            let (_, confirm) = button(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-uninst-go", id)),
-                confirm_pos,
-                0.0,
-                Some(icons::TRASH),
-                t!("Uninstall"),
-                if uninstall_locked { Kind::Muted } else { Kind::Danger },
-                None,
-            );
-            if cancel.activated {
-                bp.manage.cancel_inline_confirm(&mut bp.focus);
-                ui.ctx().request_repaint();
-            } else if confirm.activated {
-                if uninstall_locked {
-                    let msg = if running {
-                        t!("Close the game first.")
-                    } else if snap.uninstalling {
-                        t!("Uninstalling…")
-                    } else {
-                        busy_message()
-                    };
-                    notify_locked(bp, f, msg);
-                } else {
-                    let ctx = ui.ctx().clone();
-                    let started = with_library(f.app, f.actions, |lib, cx| {
-                        lib.start_uninstall_bg(cx, ctx, g.clone(), name.clone())
-                    })
-                    .unwrap_or(false);
-                    bp.manage.confirm_uninstall = false;
-                    bp.manage.uninstall_focus = None;
-                    if started {
-                        bp.back(f.now);
-                    }
-                }
-            }
-            y = panel.bottom() + 20.0 * s;
+        apply_uninstall_focus(&mut bp.manage.uninstall_focus, uninst_id, &mut bp.preferred, &mut bp.focus.current);
+        let label = if running {
+            t!("Close the game first.")
+        } else if snap.uninstalling {
+            t!("Uninstalling…")
         } else {
-            apply_uninstall_focus(&mut bp.manage.uninstall_focus, uninst_id, &mut bp.preferred, &mut bp.focus.current);
-            let label = if running {
-                t!("Close the game first.")
-            } else if snap.uninstalling {
-                t!("Uninstalling…")
-            } else {
-                t!("Uninstall")
-            };
-            let (_, hit) = button(
-                bp,
-                ui,
-                f,
-                uninst_id,
-                pos2(left, y),
-                0.0,
-                Some(icons::TRASH),
-                label,
-                if uninstall_locked { Kind::Muted } else { Kind::Danger },
-                None,
-            );
-            if hit.activated {
-                if uninstall_locked {
-                    let msg = if running {
-                        t!("Close the game first.")
-                    } else if snap.uninstalling {
-                        t!("Uninstalling…")
-                    } else {
-                        busy_message()
-                    };
-                    notify_locked(bp, f, msg);
+            t!("Uninstall")
+        };
+        let (_, hit) = button(
+            bp,
+            ui,
+            f,
+            uninst_id,
+            pos2(left, y),
+            0.0,
+            Some(icons::TRASH),
+            label,
+            if uninstall_locked { Kind::Muted } else { Kind::Danger },
+            None,
+        );
+        if hit.activated {
+            if uninstall_locked {
+                let msg = if running {
+                    t!("Close the game first.")
+                } else if snap.uninstalling {
+                    t!("Uninstalling…")
                 } else {
-                    bp.manage.confirm_uninstall = true;
-                    bp.manage.uninstall_focus = Some(cancel_id);
-                    ui.ctx().request_repaint();
-                }
+                    busy_message()
+                };
+                notify_locked(bp, f, msg);
+            } else {
+                remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
+                bp.manage.native_review = Some(GearUninstallRequest::for_copy(f.app.state.steam_id, &g));
+                bp.manage.confirm_uninstall = true;
+                bp.manage.uninstall_focus = Some(cancel_id);
+                ui.ctx().request_repaint();
             }
-            y += 90.0 * s;
         }
+        y += 90.0 * s;
     } else {
         bp.manage.uninstall_focus = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2298,6 +2397,35 @@ pub(crate) fn apply_uninstall_focus(
 
 #[cfg(test)]
 mod dlc_tests {
+    #[test]
+    fn wave21b_review_footer_and_disclosure_fit_at_both_densities() {
+        use egui::{Rect, pos2, vec2};
+        for (w,h) in [(1280.0,720.0),(1920.0,1080.0),(420.0,600.0)] {
+            for dpi in [1.0,1.5] {
+                let view = Rect::from_min_size(pos2(5.0,45.0),vec2(w/dpi,h/dpi-80.0));
+                let (card,body,[cancel,yes]) = super::aurora_review_layout(view,1.0,[150.0,250.0],4000.0);
+                assert!(view.contains_rect(card) && card.contains_rect(body));
+                assert!(card.contains_rect(cancel) && card.contains_rect(yes));
+                assert!(body.height() > 0.0 && body.bottom() < cancel.top());
+                assert!(!cancel.intersects(yes));
+            }
+        }
+    }
+
+    #[test]
+    fn wave21b_cancel_discards_changed_draft_and_never_saves_an_unchanged_one() {
+        let mut state = super::ManageState::default();
+        let mut focus = super::Focus::default();
+        let draft = super::LaunchEdit::new(42, 7, "original".into());
+        assert!(draft.submitted(7, 42).is_none());
+        let mut draft = super::LaunchEdit::new(42, 7, "original".into());
+        draft.text.push_str(" discard me");
+        state.launch = Some(draft);
+        assert!(state.cancel_inline_confirm(&mut focus));
+        assert!(state.launch.is_none());
+        assert_eq!(focus.current, Some(egui::Id::unique(("bp-launch-options", 42u32))));
+    }
+
     #[test]
     fn all_owned_dlc_are_reachable_and_ties_use_app_id() {
         let mut apps: Vec<_> = (1..=64).rev().map(|app_id| model::OwnedApp {

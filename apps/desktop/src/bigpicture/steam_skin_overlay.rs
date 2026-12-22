@@ -679,9 +679,33 @@ pub(crate) fn toast_opacity(elapsed_ms: u32, duration_ms: u32) -> f32 {
     }
 }
 
+/// All native and Steam cards schedule the same entry/exit samples. A fully
+/// transparent first frame must still request the next frame.
+pub(crate) fn toast_alpha_and_tick(ctx: &egui::Context, elapsed_ms: u32, duration_ms: u32) -> f32 {
+    if elapsed_ms < duration_ms {
+        let (fade_in, fade_out) = toast_fade_phases(duration_ms);
+        let until_fade_out = duration_ms.saturating_sub(fade_out).saturating_sub(elapsed_ms);
+        let next = if elapsed_ms < fade_in || until_fade_out == 0 { 16 } else { until_fade_out };
+        ctx.request_repaint_after(std::time::Duration::from_millis(u64::from(next)));
+    }
+    toast_opacity(elapsed_ms, duration_ms)
+}
+
 /// Match Big Picture's merged preference, including in the renderer's independent context.
 pub(crate) fn toast_reduced_motion(bp: &mut super::BigPicture, prefs: &crate::app::Prefs) -> bool {
     super::merged_decky_live_accessibility(prefs, bp.settings.ensure_accessibility_loaded()).0
+}
+
+/// Single setting-to-anchor conversion for achievements, ordinary cards and
+/// the hardware HUD (including the independent game layer context).
+pub(crate) fn policy_toast_anchor(corner: super::system::notif_rules::ToastCorner) -> Align2 {
+    use super::system::notif_rules::ToastCorner::*;
+    match corner {
+        BottomRight => Align2::RIGHT_BOTTOM,
+        TopRight => Align2::RIGHT_TOP,
+        BottomLeft => Align2::LEFT_BOTTOM,
+        TopLeft => Align2::LEFT_TOP,
+    }
 }
 
 /// The legacy single-card layout.
@@ -777,13 +801,7 @@ pub(crate) fn paint_steam_toast_at(
     if !viewport.is_positive() || !base_rect.is_positive() || spec.elapsed_ms >= spec.duration_ms {
         return None;
     }
-    // The game renderer has its own repaint gate. Tick only during the two
-    // fades, and sleep until fade-out when the card is steady.
-    let (fade_in, fade_out) = toast_fade_phases(spec.duration_ms);
-    let until_fade_out = spec.duration_ms.saturating_sub(fade_out).saturating_sub(spec.elapsed_ms);
-    let next_ms = if spec.elapsed_ms < fade_in || until_fade_out == 0 { 16 } else { until_fade_out };
-    painter.ctx().request_repaint_after(std::time::Duration::from_millis(u64::from(next_ms)));
-    let alpha = toast_opacity(spec.elapsed_ms, spec.duration_ms);
+    let alpha = toast_alpha_and_tick(painter.ctx(), spec.elapsed_ms, spec.duration_ms);
     if alpha <= 0.001 {
         return None;
     }

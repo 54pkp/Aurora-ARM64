@@ -578,7 +578,9 @@ impl Panel {
                     if let Some((toast, _)) = self.status_toast {
                         rows.note(toast);
                     }
-                    let nav = h.show(rows, plugin);
+                    // The scope is native inventory identity, never plugin-supplied UI
+                    // text. It changes only the guide shown in the native review.
+                    let nav = with_vela_review_scope(vela_0251_review_identity(plugin), || h.show(rows, plugin));
                     if matches!(nav, Some(Navigation::Reconnect)) {
                         self.native_modals.cancel_all();
                         self.host = None;
@@ -1000,6 +1002,33 @@ fn power_view_badge(reserved: bool, view_read_only: bool) -> &'static str {
     else { view_access_badge(view_read_only) }
 }
 
+// The typed request queue belongs to host. Do not derive authorization from
+// rendered text, or suggest that an unknown request matches a captured call.
+fn vela_0251_review_identity(p: &Plugin) -> bool {
+    ready(p) && p.name == "Vela" && p.version.as_deref() == Some("0.25.1")
+        && p.api_version == Some(1) && !p.root
+}
+
+thread_local! {
+    // Synchronous, UI-thread-only scope. Never carries grants or request data.
+    static VELA_0251_REVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_vela_review_scope<T>(audited: bool, draw: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { VELA_0251_REVIEW.set(self.0); }
+    }
+    let _restore = Restore(VELA_0251_REVIEW.replace(audited));
+    draw()
+}
+
+fn vela_review_guide(is_plugin_request: bool) -> Option<&'static str> {
+    (is_plugin_request && VELA_0251_REVIEW.get()).then(|| t!(
+        "npu_update_status [false] and check_npu_update [3600]: external update probes. Deny by default; approve only this call. This does not allow hardware writes."
+    ))
+}
+
 /// Map the outer scroller's content y to a pinned title and the independent body clip.
 fn review_flow(
     flow_y: f32, viewport_top: f32, scale: f32, paint_title: impl FnOnce(f32) -> f32,
@@ -1017,6 +1046,13 @@ fn with_review_heading<T>(
     heading: &str,
     content: impl FnOnce(&mut DrawerRows<'_>) -> T,
 ) -> T {
+    let guide = vela_review_guide(heading == t!("Plugin request"));
+    let content = |rows: &mut DrawerRows<'_>| {
+        // An explicit legend: host paints its actual method and arguments below.
+        // Neither skin interprets the legend as classification of another call.
+        if let Some(note) = guide { rows.note(note); }
+        content(rows)
+    };
     let steam = rows.ui.ctx().data(|d| {
         d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
     }).is_some_and(|skin| skin.is_steam_game_mode());
@@ -2570,6 +2606,42 @@ mod tests {
             _ => None,
         }).collect();
         (hit, activated, labels)
+    }
+
+    #[test]
+    fn vela_probe_guide_is_scoped_to_matching_native_review_without_a_grant() {
+        let mut p = loaded_plugin("Vela");
+        p.version = Some("0.25.1".into());
+        p.loaded_version = p.version.clone();
+        p.api_version = Some(1);
+        p.root = false;
+        assert!(vela_0251_review_identity(&p));
+        assert!(vela_review_guide(true).is_none());
+        with_vela_review_scope(vela_0251_review_identity(&p), || {
+            let guide = vela_review_guide(true).unwrap();
+            assert!(guide.contains("npu_update_status [false]") && guide.contains("check_npu_update [3600]"));
+            assert!(vela_review_guide(false).is_none());
+            with_vela_review_scope(false, || assert!(vela_review_guide(true).is_none()));
+            assert!(vela_review_guide(true).is_some());
+        });
+        assert!(vela_review_guide(true).is_none());
+        p.root = true;
+        assert!(!vela_0251_review_identity(&p));
+        p.root = false;
+        p.loaded_version = Some("0.25.2".into());
+        assert!(!vela_0251_review_identity(&p));
+
+        use loader::standard::{Access, HostSafetyPolicy as Safety};
+        for (method, args) in [("npu_update_status", vec![serde_json::json!(false)]),
+            ("check_npu_update", vec![serde_json::json!(3600)])] {
+            assert!(!Safety::is_forbidden_npu_write(method, &args));
+            assert_eq!(Safety::base_access("Vela", method, &args), Access::Confirm);
+            assert_eq!(Safety::session_access("Vela", method, &args, true), Access::Confirm);
+        }
+        // Native hardware classification is authoritative. This guide cannot
+        // change generic routing or mint any one-time/session/persistent grant.
+        assert!(Safety::is_forbidden_npu_write("set_npu_power_mode", &[]));
+        assert_eq!(Safety::base_access("Vela", "set_npu_power_mode", &[]), Access::Denied);
     }
 
     #[test]

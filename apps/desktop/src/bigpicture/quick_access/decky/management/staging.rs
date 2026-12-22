@@ -63,6 +63,8 @@ static TX_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_PARTIAL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_PUBLISHED_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Fail after the temporary state file has actually been created and written,
     // so the test exercises unlink and compensating swap rather than an early return.
     static FAIL_WRITTEN_STATE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -322,6 +324,13 @@ impl StagedPlan {
         };
 
         let live_dir = self.plugins_root.join(&self.preview.dir_name);
+        let dir_id = |path: &Path| -> Result<(u64, u64), StageError> {
+            let meta = fs::symlink_metadata(path).map_err(io_err)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() { return Err(StageError::PreconditionChanged); }
+            Ok((meta.dev(), meta.ino()))
+        };
+        let candidate_id = self.staged_dir.as_deref().map(&dir_id).transpose()?;
+        let previous_id = if self.preview.operation == Operation::Install { None } else { Some(dir_id(&live_dir)?) };
         let superseded_backup_id = state
             .plugins
             .get(&self.preview.plugin_name)
@@ -344,7 +353,7 @@ impl StagedPlan {
                 }
                 ensure_no_duplicate_name(&self.plugins_root, &staged_identity.name, None)?;
                 let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
-                fs::rename(&staged_owned, &live_dir).map_err(|err| {
+                rename_noreplace(&staged_owned, &live_dir).map_err(|err| {
                     let _ = fs::remove_dir_all(&staged_owned);
                     io_err(err)
                 })?;
@@ -380,13 +389,15 @@ impl StagedPlan {
                     return Err(err);
                 }
                 // `staged_owned` now holds the displaced previous live plugin.
-                if let Err(err) = fs::rename(&staged_owned, &backup_dir) {
+                if let Err(err) = rename_noreplace(&staged_owned, &backup_dir) {
                     // Restore the previous live plugin in place. Only delete the
                     // staged copy once the displaced tree is safely moved back.
-                    if atomic_swap_dirs(&staged_owned, &live_dir).is_ok() {
-                        let _ = fs::remove_dir_all(&staged_owned);
-                        sync_dir_best_effort(&self.plugins_root);
+                    if Some(dir_id(&staged_owned)?) != previous_id || Some(dir_id(&live_dir)?) != candidate_id {
+                        return Err(StageError::PreconditionChanged);
                     }
+                    atomic_swap_dirs(&staged_owned, &live_dir)?;
+                    fs::remove_dir_all(&staged_owned).map_err(io_err)?;
+                    sync_dir_best_effort(&self.plugins_root);
                     return Err(io_err(err));
                 }
                 sync_dir_best_effort(&self.plugins_root);
@@ -466,12 +477,59 @@ impl StagedPlan {
                     return Err(StageError::ReadOnlyLocked);
                 }
                 let displaced = self.staging_root.join(WORK_DIR).join(unique_token("uninstall"));
-                fs::rename(&live_dir, &displaced).map_err(io_err)?;
+                rename_noreplace(&live_dir, &displaced).map_err(io_err)?;
                 sync_dir_best_effort(&self.plugins_root);
                 let undo = Undo::RestoreLive(displaced.clone());
                 (undo, Some(displaced), None)
             }
         };
+
+        // Both directory receipts belong to this transaction. Never recursively
+        // remove a live name, overwrite a newly installed sibling, or compensate
+        // using an unverified replacement at a remembered path.
+        let compensate = || -> Result<(), StageError> {
+            if let Some(id) = candidate_id && dir_id(&live_dir)? != id {
+                return Err(StageError::PreconditionChanged);
+            }
+            match &undo {
+                Undo::RemoveLive => {
+                    let private = self.staging_root.join(WORK_DIR).join(unique_token("aborted-install"));
+                    rename_noreplace(&live_dir, &private).map_err(io_err)?;
+                    fs::remove_dir_all(&private).map_err(io_err)?;
+                }
+                Undo::RestoreLive(displaced) => {
+                    if Some(dir_id(displaced)?) != previous_id { return Err(StageError::PreconditionChanged); }
+                    rename_noreplace(displaced, &live_dir).map_err(io_err)?;
+                }
+                Undo::SwapBackup(displaced) | Undo::SwapDisplaced(displaced) => {
+                    if Some(dir_id(displaced)?) != previous_id { return Err(StageError::PreconditionChanged); }
+                    atomic_swap_dirs(displaced, &live_dir)?;
+                    fs::remove_dir_all(displaced).map_err(io_err)?;
+                }
+            }
+            sync_dir_best_effort(&self.plugins_root);
+            Ok(())
+        };
+        let publication = (|| {
+            #[cfg(test)]
+            if FAIL_PUBLISHED_VERIFY.with(|flag| flag.replace(false)) { return Err(StageError::DigestMismatch); }
+            if let Some(id) = candidate_id
+                && (dir_id(&live_dir)? != id || inspect_package_dir(&live_dir)? != staged_identity)
+            { return Err(StageError::DigestMismatch); }
+            match &undo {
+                Undo::RestoreLive(path) | Undo::SwapBackup(path) | Undo::SwapDisplaced(path) => {
+                    if Some(dir_id(path)?) != previous_id
+                        || Some(inspect_package_dir(path)?) != self.preview.current
+                    { return Err(StageError::DigestMismatch); }
+                }
+                Undo::RemoveLive => {}
+            }
+            Ok(())
+        })();
+        if let Err(err) = publication {
+            compensate()?;
+            return Err(err);
+        }
 
         let prev_record = state.plugins.get(&self.preview.plugin_name);
         let transition_count = prev_record.map_or(0, |r| r.transition_count).saturating_add(1);
@@ -518,31 +576,7 @@ impl StagedPlan {
         }
 
         if let Err(err) = save_state_locked(&locked.dir, &state) {
-            // Best-effort compensating rollback so the live tree matches the
-            // state that remains persisted on disk.
-            match undo {
-                Undo::RemoveLive => {
-                    let _ = fs::remove_dir_all(&live_dir);
-                    sync_dir_best_effort(&self.plugins_root);
-                }
-                Undo::RestoreLive(displaced) => {
-                    if fs::rename(&displaced, &live_dir).is_ok() {
-                        sync_dir_best_effort(&self.plugins_root);
-                    }
-                }
-                Undo::SwapBackup(backup_dir) => {
-                    if atomic_swap_dirs(&backup_dir, &live_dir).is_ok() {
-                        let _ = fs::remove_dir_all(&backup_dir);
-                        sync_dir_best_effort(&self.plugins_root);
-                    }
-                }
-                Undo::SwapDisplaced(displaced) => {
-                    if atomic_swap_dirs(&displaced, &live_dir).is_ok() {
-                        let _ = fs::remove_dir_all(&displaced);
-                        sync_dir_best_effort(&self.plugins_root);
-                    }
-                }
-            }
+            compensate()?;
             return Err(err);
         }
 
@@ -703,21 +737,7 @@ impl PluginLifecycle {
         ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, None)?;
 
         let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
-        if let Err(err) = copy_verified_tree(source_dir, &staged_dir) {
-            let _ = fs::remove_dir_all(&staged_dir);
-            return Err(err);
-        }
-        let verified = match inspect_package_dir(&staged_dir) {
-            Ok(id) if id == source_identity => id,
-            Ok(_) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(StageError::DigestMismatch);
-            }
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(err);
-            }
-        };
+        let verified = stage_verified_tree(source_dir, &staged_dir, &source_identity)?;
 
         let requests_root = verified.root;
         Ok(StagedPlan {
@@ -788,21 +808,7 @@ impl PluginLifecycle {
         ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, Some(dir_name))?;
 
         let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
-        if let Err(err) = copy_verified_tree(source_dir, &staged_dir) {
-            let _ = fs::remove_dir_all(&staged_dir);
-            return Err(err);
-        }
-        let verified = match inspect_package_dir(&staged_dir) {
-            Ok(id) if id == source_identity => id,
-            Ok(_) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(StageError::DigestMismatch);
-            }
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(err);
-            }
-        };
+        let verified = stage_verified_tree(source_dir, &staged_dir, &source_identity)?;
 
         let requests_root = verified.root;
         let root_escalated = requests_root && !live_identity.root;
@@ -907,21 +913,7 @@ impl PluginLifecycle {
         }
 
         let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("rollback"));
-        if let Err(err) = copy_verified_tree(&backup_dir, &staged_dir) {
-            let _ = fs::remove_dir_all(&staged_dir);
-            return Err(err);
-        }
-        let verified = match inspect_package_dir(&staged_dir) {
-            Ok(id) if id == backup.identity => id,
-            Ok(_) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(StageError::DigestMismatch);
-            }
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(err);
-            }
-        };
+        let verified = stage_verified_tree(&backup_dir, &staged_dir, &backup.identity)?;
 
         let requests_root = verified.root;
         let root_escalated = requests_root && !live_identity.root;
@@ -2033,11 +2025,25 @@ impl TreeScan {
     }
 }
 
-fn copy_verified_tree(src: &Path, dst: &Path) -> Result<(), StageError> {
-    let mut dirs = 0usize;
-    let mut files = 0usize;
-    let mut total_bytes = 0u64;
-    copy_dir_recursive(src, dst, 0, &mut dirs, &mut files, &mut total_bytes)
+fn stage_verified_tree(src: &Path, dst: &Path, expected: &PackageIdentity) -> Result<PackageIdentity, StageError> {
+    // Ownership begins only after exclusive creation. A pre-existing work slot
+    // belongs to someone else, even if its generated name happens to collide.
+    DirBuilder::new().mode(0o755).create(dst).map_err(io_err)?;
+    let mut work = WorkDirGuard(Some(dst.to_owned()));
+    let result = (|| {
+        let (mut dirs, mut files, mut bytes) = (0, 0, 0);
+        copy_dir_recursive(src, dst, 0, &mut dirs, &mut files, &mut bytes)?;
+        let readback = inspect_package_dir(dst)?;
+        if &readback != expected { return Err(StageError::DigestMismatch); }
+        Ok(readback)
+    })();
+    if result.is_err() {
+        fs::remove_dir_all(dst).map_err(io_err)?;
+    }
+    // The confirmed copy is now owned by the return plan. On panic or cleanup
+    // failure the guard still drops only this private candidate.
+    work.0.take();
+    result
 }
 
 fn copy_dir_recursive(
@@ -2055,10 +2061,9 @@ fn copy_dir_recursive(
     if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
         return Err(StageError::UnsafeFileType("source directory"));
     }
-    DirBuilder::new()
-        .mode(0o755)
-        .create(dst)
-        .map_err(io_err)?;
+    if depth != 0 {
+        DirBuilder::new().mode(0o755).create(dst).map_err(io_err)?;
+    }
 
     let mut entries = Vec::new();
     for item in fs::read_dir(src).map_err(io_err)? {
@@ -2099,6 +2104,10 @@ fn copy_dir_recursive(
                 MAX_STAGE_FILE_BYTES.min(remaining),
             )?;
             *total_bytes = total_bytes.saturating_add(copied);
+            #[cfg(test)]
+            if FAIL_PARTIAL_COPY.with(|flag| flag.replace(false)) {
+                return Err(StageError::Io("fixture: interrupted after first private copy".into()));
+            }
         } else {
             return Err(StageError::UnsafeFileType("special file in package"));
         }
@@ -2307,7 +2316,15 @@ fn io_err(err: io::Error) -> StageError {
     StageError::Io(err.to_string())
 }
 
+fn rename_noreplace(a: &Path, b: &Path) -> io::Result<()> {
+    rename_dirs(a, b, libc::RENAME_NOREPLACE)
+}
+
 fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    rename_dirs(a, b, RENAME_EXCHANGE)
+}
+
+fn rename_dirs(a: &Path, b: &Path, flags: libc::c_uint) -> io::Result<()> {
     let ca = CString::new(a.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "nul in path"))?;
     let cb = CString::new(b.as_os_str().as_bytes())
@@ -2320,7 +2337,7 @@ fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
             ca.as_ptr(),
             libc::AT_FDCWD,
             cb.as_ptr(),
-            RENAME_EXCHANGE,
+            flags,
         )
     };
     if rc == 0 {
@@ -3596,6 +3613,48 @@ mod tests {
         assert_eq!(compute_package_digest(&tmp.path().join("plugins/alpha")).unwrap(), first.active.sha256);
         assert_eq!(compute_package_digest(&sibling).unwrap(), sibling_digest);
         assert!(lifecycle.preview_failed_upgrade(&newest).is_err());
+    }
+
+    #[test]
+    fn partial_copy_and_post_exchange_verification_restore_only_this_candidate() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let a = tmp.path().join("source-one");
+        let b = tmp.path().join("source-two");
+        let sibling = lifecycle.plugins_root.join("sibling");
+        write_plugin_fixture(&a, "SyntheticTarget", "1", false, "one");
+        write_plugin_fixture(&b, "SyntheticTarget", "2", false, "two");
+        write_plugin_fixture(&sibling, "SyntheticSibling", "1", false, "never change");
+        let old = compute_package_digest(&a).unwrap();
+        let new = compute_package_digest(&b).unwrap();
+        let unrelated = compute_package_digest(&sibling).unwrap();
+        lifecycle.preview_install(&a, "target", &old).unwrap().commit_with_grants(Some(41), &store).unwrap();
+        let state = fs::read(lifecycle.staging_root.join(STATE_FILE)).unwrap();
+        let work = lifecycle.staging_root.join(WORK_DIR);
+        let backups = lifecycle.staging_root.join(BACKUPS_DIR);
+        let live = lifecycle.plugins_root.join("target");
+        let intact = || {
+            assert_eq!(compute_package_digest(&live).unwrap(), old);
+            assert_eq!(compute_package_digest(&sibling).unwrap(), unrelated);
+            assert_eq!(fs::read(lifecycle.staging_root.join(STATE_FILE)).unwrap(), state);
+            assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+        };
+        FAIL_PARTIAL_COPY.with(|flag| flag.set(true));
+        assert!(matches!(lifecycle.preview_upgrade(&b, "target", &new), Err(StageError::Io(_))));
+        assert!(!FAIL_PARTIAL_COPY.with(|flag| flag.replace(false)));
+        intact();
+        let plan = lifecycle.preview_upgrade(&b, "target", &new).unwrap();
+        FAIL_PUBLISHED_VERIFY.with(|flag| flag.set(true));
+        assert!(matches!(plan.commit_with_grants(Some(41), &store), Err(StageError::DigestMismatch)));
+        assert!(!FAIL_PUBLISHED_VERIFY.with(|flag| flag.replace(false)));
+        intact();
+        // Exclusive allocation failure is not ownership: never clean a pre-existing slot.
+        let collision = work.join("owned-by-sibling");
+        fs::create_dir(&collision).unwrap();
+        fs::write(collision.join("receipt"), b"unrelated").unwrap();
+        assert!(stage_verified_tree(&b, &collision, &inspect_package_dir(&b).unwrap()).is_err());
+        assert_eq!(fs::read(collision.join("receipt")).unwrap(), b"unrelated");
     }
 
     #[test]

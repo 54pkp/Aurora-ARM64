@@ -44,7 +44,7 @@ pub(super) const QUICK_EMOJIS: &[&str] = &[
     "🎮", "🎉", "⭐", "💯", "🙏", "✨",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PickerItem {
     Emoticon { name: String },
     Emoji { glyph: &'static str, file: String },
@@ -330,7 +330,15 @@ struct TrayCursor {
     scope: Id,
     frame: u64,
     index: usize,
+    item: Id,
     owns: bool,
+}
+
+// A pointer hover can change Focus.current while cells register. Only a sealed
+// snapshot after registration may paint a highlight or consume an activation.
+fn chosen_cell(focused: Option<Id>, cell: Id, activated: bool, accept: bool) -> (bool, bool) {
+    let selected = focused == Some(cell);
+    (selected, selected && activated && accept)
 }
 
 /// Draw a paged picker, keeping the active controller cell in view.
@@ -370,8 +378,9 @@ pub(super) fn draw_tray(
     let prior = ui.ctx().data(|d| d.get_temp::<TrayCursor>(cache_key))
         .filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1 && c.index < items.len());
     let current = (0..items.len()).find(|&i| bp.focus.current == Some(item_id(i)));
-    let mut index = current.or(prior.map(|c| c.index)).unwrap_or(0);
-    if let Some(prev) = prior {
+    let stable = prior.filter(|c| Id::unique(&items[c.index]) == c.item);
+    let mut index = current.or(stable.map(|c| c.index)).unwrap_or(0);
+    if let Some(prev) = stable {
         if prev.frame == frame {
             index = prev.index;
         } else if let Some(dir) = bp.focus.last_dir.filter(|_| prev.owns && ui.is_enabled() && !bp.focus.by_pointer) {
@@ -437,7 +446,8 @@ pub(super) fn draw_tray(
     let cell_rad = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
 
     let mut picked = None;
-    for (pos, item) in items[start..start + visible_count].iter().enumerate() {
+    let mut cells = Vec::with_capacity(visible_count);
+    for pos in 0..visible_count {
         let idx = start + pos;
         let row = pos / cols;
         let col = pos % cols;
@@ -445,17 +455,25 @@ pub(super) fn draw_tray(
         let y = grid_top + row as f32 * (cell_h + gap);
         let cell = Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h));
         let hit = bp.focus.item(ui, item_id(idx), cell, clip, Place::Page);
-        if hit.focused { index = idx; }
-        apply_cell_focus_ring(bp, cell, s, steam_skin, hit.focused);
+        cells.push((idx, cell, hit.activated, hit.glow));
+    }
+    let final_focus = bp.focus.current;
+    let accept = stable.is_some_and(|prev| prev.frame < frame)
+        && bp.focus.last_dir.is_none() && ui.ctx().current_pass_index() == 0;
+    for (idx, cell, activated, glow) in cells {
+        let item = &items[idx];
+        let (focused, select) = chosen_cell(final_focus, item_id(idx), activated, accept);
+        if focused { index = idx; }
+        apply_cell_focus_ring(bp, cell, s, steam_skin, focused);
 
         if steam_skin {
-            let cell_fill = if hit.focused {
+            let cell_fill = if focused {
                 Color32::WHITE
             } else {
                 ssv::STEAM_SURFACE_ELEVATED
             };
             p.rect_filled(cell, cell_rad, cell_fill);
-            if !hit.focused {
+            if !focused {
                 p.rect_stroke(
                     cell,
                     cell_rad,
@@ -464,10 +482,10 @@ pub(super) fn draw_tray(
                 );
             }
         } else {
-            p.rect_filled(cell, cell_rad, w::mix(f.t.surface, f.t.surface_hover, hit.glow));
+            p.rect_filled(cell, cell_rad, w::mix(f.t.surface, f.t.surface_hover, if focused { glow } else { 0.0 }));
         }
 
-        let fg = if steam_skin && hit.focused {
+        let fg = if steam_skin && focused {
             ssv::STEAM_TEXT_ON_FOCUS
         } else {
             f.t.text
@@ -498,12 +516,10 @@ pub(super) fn draw_tray(
             }
         }
 
-        if hit.activated && bp.focus.last_dir.is_none() && ui.ctx().current_pass_index() == 0 {
-            picked = Some(item.token());
-        }
+        if select { picked = Some(item.token()); }
     }
     let owns = bp.focus.current == Some(item_id(index));
-    ui.ctx().data_mut(|d| d.insert_temp(cache_key, TrayCursor { scope, frame, index, owns }));
+    ui.ctx().data_mut(|d| d.insert_temp(cache_key, TrayCursor { scope, frame, index, item: Id::unique(&items[index]), owns }));
 
     (tray_h + 10.0 * s, picked)
 }
@@ -649,6 +665,17 @@ mod tests {
         let side = (22.0_f32 * 2.6).round();
         assert_eq!(min.x, side * 2.0 + 36.0);
         assert_eq!(min.y, side + 24.0);
+    }
+
+    #[test]
+    fn pointer_after_controller_has_one_visual_owner_and_only_one_insert() {
+        let ids = [item_id(0), item_id(1), item_id(2)];
+        // Both previous pad focus and a later pointer target reported activation
+        // while registering. Only the final, visible target gets either effect.
+        let selected = ids.map(|id| chosen_cell(Some(ids[2]), id, id != ids[1], true));
+        assert_eq!(selected, [(false, false), (false, false), (true, true)]);
+        assert_eq!(chosen_cell(Some(ids[2]), ids[2], true, false), (true, false));
+        assert_eq!(chosen_cell(None, ids[0], true, true), (false, false));
     }
 
     #[test]

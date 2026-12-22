@@ -676,8 +676,10 @@ pub fn build_pair_and_connect_cmds(mac: &str) -> Result<Vec<ArgvCommand>, BluezE
 }
 
 /// A request belongs to exactly one locally initiated pairing session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BtPairPromptKind {
+    RequestPasskey,
+    RequestPinCode,
     ConfirmPasskey(u32),
     AuthorizeJustWorks,
     DisplayPasskey { passkey: u32, entered: u16 },
@@ -692,8 +694,68 @@ pub(crate) struct BtPasskeyPrompt {
     pub requested_at: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BtPairDecision { Confirm, Reject, Cancel }
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum BtPairDecision { Confirm, Reject, Cancel, SubmitPasskey(u32), SubmitPin(String) }
+
+// Never print authentication material through receipts, Debug assertions, or tracing.
+impl fmt::Debug for BtPairPromptKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RequestPasskey => "RequestPasskey", Self::RequestPinCode => "RequestPinCode",
+            Self::ConfirmPasskey(_) => "ConfirmPasskey(redacted)", Self::AuthorizeJustWorks => "AuthorizeJustWorks",
+            Self::DisplayPasskey { .. } => "DisplayPasskey(redacted)",
+        })
+    }
+}
+impl fmt::Debug for BtPairDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Confirm => "Confirm", Self::Reject => "Reject", Self::Cancel => "Cancel",
+            Self::SubmitPasskey(_) => "SubmitPasskey(redacted)", Self::SubmitPin(_) => "SubmitPin(redacted)",
+        })
+    }
+}
+
+impl BtPairPromptKind {
+    pub(crate) fn input(self) -> bool { matches!(self, Self::RequestPasskey | Self::RequestPinCode) }
+
+    pub(crate) fn permits_draft(self, text: &str) -> bool {
+        match self {
+            Self::RequestPasskey => text.len() <= 6 && text.bytes().all(|b| b.is_ascii_digit()),
+            Self::RequestPinCode => text.len() <= 16 && text.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn accepts_text(self, text: &str) -> bool {
+        self.permits_draft(text) && !text.is_empty() && (self != Self::RequestPasskey || text.len() == 6)
+    }
+
+    pub(crate) fn submit(self, text: String) -> Option<BtPairDecision> {
+        if !self.accepts_text(&text) { return None; }
+        match self {
+            Self::RequestPasskey => text.parse().ok().map(BtPairDecision::SubmitPasskey),
+            Self::RequestPinCode => Some(BtPairDecision::SubmitPin(text)),
+            _ => None,
+        }
+    }
+
+    fn accepts(self, decision: &BtPairDecision) -> bool {
+        use BtPairDecision::*;
+        match decision {
+            Reject | Cancel => true,
+            Confirm => matches!(self, Self::ConfirmPasskey(_) | Self::AuthorizeJustWorks),
+            SubmitPasskey(key) => self == Self::RequestPasskey && *key <= 999_999,
+            SubmitPin(pin) => self == Self::RequestPinCode && self.accepts_text(pin),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PairEntry {
+    pub(crate) text: String,
+    pub(crate) editing: bool,
+}
 
 pub(crate) fn format_passkey_six_digits(key: u32) -> String {
     format!("{:03} {:03}", key / 1000, key % 1000)
@@ -710,6 +772,7 @@ struct PairState {
     active: bool,
     visible_at: Instant,
     phase: PairPhase,
+    entry: Option<PairEntry>,
     // DisplayPasskey is a notification, never a request the UI can approve.
     pending: Option<(BtPasskeyPrompt, Option<PairAnswer>)>,
 }
@@ -717,6 +780,7 @@ struct PairState {
 impl PairState {
     fn cancel(&mut self) {
         self.active = false;
+        self.entry = None;
         if let Some((_, Some(tx))) = self.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
     }
 }
@@ -732,7 +796,7 @@ const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
         Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, visible_at: Instant::now(), phase: PairPhase::Ready, pending: None,
+            active: true, visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
         }) })
     }
 
@@ -772,14 +836,15 @@ impl BtPairSession {
 
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn request(&self, kind: BtPairPromptKind) -> Option<PairResponse> {
-        use BtPairPromptKind::{AuthorizeJustWorks, ConfirmPasskey};
-        if !matches!(kind, AuthorizeJustWorks | ConfirmPasskey(0..=999_999)) { return None; }
+        use BtPairPromptKind::{AuthorizeJustWorks, ConfirmPasskey, RequestPasskey, RequestPinCode};
+        if !matches!(kind, RequestPasskey | RequestPinCode | AuthorizeJustWorks | ConfirmPasskey(0..=999_999)) { return None; }
         let now = Instant::now();
         let mut s = self.locked();
         Self::expire(&mut s, now);
         if !s.active || s.phase != PairPhase::Ready { return None; }
         let (tx, rx) = tokio::sync::oneshot::channel();
         s.phase = PairPhase::Decision;
+        s.entry = kind.input().then(PairEntry::default);
         s.pending = Some((self.prompt(kind, now), Some(tx)));
         Some(rx)
     }
@@ -806,13 +871,31 @@ impl BtPairSession {
         true
     }
 
+    // The UI borrows the draft for one frame; a cancel/timeout during painting
+    // invalidates its ID and discards the returned draft instead of reviving it.
+    pub(crate) fn take_entry(&self, id: u64) -> Option<PairEntry> {
+        let mut s = self.locked();
+        Self::expire(&mut s, Instant::now());
+        if !s.active || !s.pending.as_ref().is_some_and(|(p, _)| p.id == id && p.kind.input()) { return None; }
+        s.entry.take()
+    }
+
+    pub(crate) fn return_entry(&self, id: u64, entry: PairEntry) -> bool {
+        let mut s = self.locked();
+        Self::expire(&mut s, Instant::now());
+        if !s.active || s.entry.is_some() || !s.pending.as_ref().is_some_and(|(p, _)| p.id == id && p.kind.input()) { return false; }
+        s.entry = Some(entry);
+        true
+    }
+
     pub(crate) fn answer(&self, id: u64, choice: BtPairDecision) -> bool {
         let mut s = self.locked();
         Self::expire(&mut s, Instant::now());
         if !s.active || !s.pending.as_ref().is_some_and(|(p, tx)|
-            p.id == id && (tx.is_some() || choice != BtPairDecision::Confirm)) { return false; }
+            p.id == id && p.kind.accepts(&choice) && (tx.is_some() || matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel))) { return false; }
         let (_, tx) = s.pending.take().expect("checked above under lock");
-        if choice != BtPairDecision::Confirm { s.active = false; }
+        s.entry = None;
+        if matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel) { s.active = false; }
         if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel(); return false; }
         true
     }
@@ -1123,12 +1206,13 @@ pub(crate) mod native {
             else { Err(AgentError::Rejected("Not the active BlueZ daemon".into())) }
         }
 
-        async fn ask(&self, header: &zbus::message::Header<'_>, device: &OwnedObjectPath, kind: BtPairPromptKind) -> Result<(), AgentError> {
+        async fn ask(&self, header: &zbus::message::Header<'_>, device: &OwnedObjectPath, kind: BtPairPromptKind) -> Result<BtPairDecision, AgentError> {
             let rx = self.binding.request(header.sender().map(|n| n.as_str()), device.as_str(), &self.session, kind)
                 .ok_or_else(|| AgentError::Rejected("Not an available request for the selected device".into()))?;
             self.ctx.request_repaint();
             match tokio::time::timeout(PAIR_PROMPT_TIMEOUT, rx).await {
-                Ok(Ok(BtPairDecision::Confirm)) if self.session.active() => Ok(()),
+                Ok(Ok(choice)) if !matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel)
+                    && kind.accepts(&choice) && self.session.active() => Ok(choice),
                 Ok(Ok(BtPairDecision::Reject)) => Err(AgentError::Rejected("User declined pairing".into())),
                 _ => { self.session.cancel(); self.ctx.request_repaint(); Err(AgentError::Canceled("Pairing canceled".into())) }
             }
@@ -1137,13 +1221,29 @@ pub(crate) mod native {
 
     #[zbus::interface(name = "org.bluez.Agent1")]
     impl PairAgent {
+        #[zbus(name = "RequestPasskey")]
+        async fn request_passkey(&self, device: OwnedObjectPath,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<u32, AgentError> {
+            match self.ask(&header, &device, BtPairPromptKind::RequestPasskey).await? {
+                BtPairDecision::SubmitPasskey(key) => Ok(key),
+                _ => Err(AgentError::Rejected("Pairing input was not submitted".into())),
+            }
+        }
+        #[zbus(name = "RequestPinCode")]
+        async fn request_pin_code(&self, device: OwnedObjectPath,
+            #[zbus(header)] header: zbus::message::Header<'_>) -> Result<String, AgentError> {
+            match self.ask(&header, &device, BtPairPromptKind::RequestPinCode).await? {
+                BtPairDecision::SubmitPin(pin) => Ok(pin),
+                _ => Err(AgentError::Rejected("Pairing input was not submitted".into())),
+            }
+        }
         async fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32,
             #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.ask(&header, &device, BtPairPromptKind::ConfirmPasskey(passkey)).await
+            self.ask(&header, &device, BtPairPromptKind::ConfirmPasskey(passkey)).await.map(|_| ())
         }
         async fn request_authorization(&self, device: OwnedObjectPath,
             #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.ask(&header, &device, BtPairPromptKind::AuthorizeJustWorks).await
+            self.ask(&header, &device, BtPairPromptKind::AuthorizeJustWorks).await.map(|_| ())
         }
         async fn display_passkey(&self, device: OwnedObjectPath, passkey: u32, entered: u16,
             #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
@@ -1189,10 +1289,11 @@ pub(crate) mod native {
             session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
         if !session.active() { return Err("Pairing canceled".into()); }
         bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
-            &(&path, "DisplayYesNo")).await.map_err(|e| e.to_string())?;
+            &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
         let pair = async {
             if !session.active() { return Err("Pairing canceled".to_owned()); }
-            bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await.map_err(|e| e.to_string())?;
+            bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await
+                .map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
             if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
             Ok(())
         };
@@ -1506,10 +1607,79 @@ mod wave8_pair_tests {
             assert_eq!(p.kind, AuthorizeJustWorks);
             assert!(!session.finish_pair()); // A pending decision is not a completed Pair.
             assert!(!binding.display(Some(":1.42"), selected, &session, 42, 0));
-            assert!(session.answer(p.id, choice));
-            assert_eq!(rx.try_recv(), Ok(choice));
+            assert!(session.answer(p.id, choice.clone()));
+            assert_eq!(rx.try_recv(), Ok(choice.clone()));
             assert_eq!(session.active(), choice == BtPairDecision::Confirm);
             assert!(binding.request(Some(":1.42"), selected, &session, AuthorizeJustWorks).is_none());
+        }
+    }
+
+    #[test]
+    fn input_formats_are_exact_and_never_logged() {
+        use BtPairPromptKind::{RequestPasskey, RequestPinCode};
+        for (text, expected) in [("000000",0), ("000042",42), ("999999",999999)] {
+            assert_eq!(RequestPasskey.submit(text.into()), Some(BtPairDecision::SubmitPasskey(expected)));
+        }
+        for bad in ["", "12345", "1234567", "１２３４５６", "+12345", "12 345"] {
+            assert!(RequestPasskey.submit(bad.into()).is_none());
+        }
+        for pin in [" ", "A", "qA!9", "1234567890abcdef"] {
+            assert_eq!(RequestPinCode.submit(pin.into()), Some(BtPairDecision::SubmitPin(pin.into())));
+        }
+        for bad in ["", "1234567890abcdef0", "x\n", "x\0", "é"] { assert!(RequestPinCode.submit(bad.into()).is_none()); }
+        for (v, raw) in [(format!("{:?}", BtPairDecision::SubmitPin("private-fixture".into())), "private-fixture"),
+            (format!("{:?}", BtPairDecision::SubmitPasskey(654321)), "654321"),
+            (format!("{:?}", BtPairPromptKind::ConfirmPasskey(654321)), "654321"),
+            (format!("{:?}", BtPairPromptKind::DisplayPasskey { passkey: 654321, entered: 3 }), "654321")] {
+            assert!(v.contains("redacted") && !v.contains(raw));
+        }
+    }
+
+    #[test]
+    fn input_needs_exact_binding_kind_id_and_explicit_submission() {
+        use BtPairPromptKind::{RequestPasskey, RequestPinCode};
+        for (kind, code) in [(RequestPasskey, "012345"), (RequestPinCode, "Fixture 1!")] {
+            let (binding, session) = selected_fixture();
+            assert!(binding.request(Some(":1.999"), &binding.device, &session, kind).is_none());
+            assert!(binding.request(Some(":1.42"), "/other", &session, kind).is_none());
+            let mut rx = binding.request(Some(":1.42"), &binding.device, &session, kind).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            let draft = session.take_entry(id).unwrap();
+            assert!(session.return_entry(id, draft));
+            assert!(!session.answer(id + 1, kind.submit(code.to_owned()).unwrap()));
+            assert!(!session.answer(id, BtPairDecision::Confirm));
+            assert!(!session.answer(id, BtPairDecision::SubmitPin("".into())));
+            assert!(!session.answer(id, BtPairDecision::SubmitPasskey(1_000_000)));
+            let wrong = if kind == RequestPinCode { BtPairDecision::SubmitPasskey(12) } else { BtPairDecision::SubmitPin("012345".into()) };
+            assert!(!session.answer(id, wrong));
+            assert!(rx.try_recv().is_err());
+            assert!(session.answer(id, kind.submit(code.to_owned()).unwrap()));
+            assert_eq!(rx.try_recv().ok(), kind.submit(code.to_owned()));
+            assert!(session.take_entry(id).is_none());
+            assert!(session.finish_pair());
+        }
+    }
+
+    #[test]
+    fn canceled_or_timed_out_input_cannot_restore_draft_or_pair() {
+        use BtPairPromptKind::{RequestPasskey,RequestPinCode};
+        for kind in [RequestPasskey, RequestPinCode] {
+            for timeout in [false, true] {
+                let (_, session) = selected_fixture();
+                let mut rx = session.request(kind).unwrap();
+                let id = session.visible_prompt().unwrap().id;
+                let mut draft = session.take_entry(id).unwrap();
+                draft.text.push_str("000012"); draft.editing = true;
+                if timeout {
+                    let mut s = session.locked();
+                    let now = Instant::now();
+                    s.pending.as_mut().unwrap().0.requested_at = now - PAIR_PROMPT_TIMEOUT;
+                    BtPairSession::expire(&mut s, now);
+                } else { assert!(session.answer(id, BtPairDecision::Reject)); }
+                assert_eq!(rx.try_recv(), Ok(if timeout { BtPairDecision::Cancel } else { BtPairDecision::Reject }));
+                assert!(!session.return_entry(id, draft));
+                assert!(!session.active() && !session.finish_pair());
+            }
         }
     }
 

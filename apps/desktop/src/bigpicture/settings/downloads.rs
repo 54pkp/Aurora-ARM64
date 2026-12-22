@@ -10,7 +10,12 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
 type DownloadSnapshot = (DownloadSettings, Vec<(String, String)>);
 
 fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>) -> Vec<Row> {
-    use crate::builtin::downloads::download_step;
+    assemble_download_rows(auto_updates, snapshot, append_platform_download_rows)
+}
+
+fn assemble_download_rows(
+    auto_updates: bool, snapshot: Option<DownloadSnapshot>, independent: impl FnOnce(&mut Vec<Row>),
+) -> Vec<Row> {
     let mut out = vec![toggle(
         "dl-auto-updates",
         t!("Automatic updates"),
@@ -18,13 +23,28 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
         auto_updates,
         flag(|x| &mut x.auto_updates),
     )];
-    let Some((s, regions)) = snapshot else {
+    if let Some((s, regions)) = snapshot {
+        append_extension_download_rows(&mut out, s, regions);
+    } else {
         out.push(Row::Info {
             label: t!("Download settings").into(),
-            value: t!("The downloads extension is unavailable. Only automatic updates can be changed.").into(),
+            value: t!("The downloads extension is unavailable. Its settings cannot be changed.").into(),
         });
-        return out;
-    };
+        // Never invent values or build actions for an unavailable backend.
+        let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
+            else { t!("Only auto-update games between") };
+        for label in [t!("Allow downloads while playing"), t!("Download region"), t!("Limit bandwidth"),
+            schedule, t!("Parallel connections"), t!("Show speeds in bits per second")] {
+            out.push(Row::Info { label: label.into(), value: t!("Unavailable").into() });
+        }
+    }
+    // These prefs use their own provider, not the downloads extension.
+    independent(&mut out);
+    out
+}
+
+fn append_extension_download_rows(out: &mut Vec<Row>, s: DownloadSettings, regions: Vec<(String, String)>) {
+    use crate::builtin::downloads::download_step;
     let region = if s.region == "auto" {
         t!("Automatic (recommended)").to_string()
     } else {
@@ -45,18 +65,12 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
             s.while_playing,
             dl(|d| d.while_playing = !d.while_playing),
         ),
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        toggle(
-            "dl-steam-gameplay",
-            t!("Allow downloads during gameplay"),
-            t!("Let Steam update other games and download shaders while you play. Off uses less memory."),
-            client::gameplay_downloads(),
-            act(|_, _, _| {
-                client::set_gameplay_downloads(!client::gameplay_downloads());
-                client::apply_steam_prefs();
-            }),
-        ),
-        choice(
+        if regions.is_empty() {
+            // A saved id is still useful, but an empty measurement is not a
+            // current menu of servers. Other extension settings remain active.
+            Row::Info { label: t!("Download region").into(),
+                value: format!("{region} · {}", t!("Region list unavailable.")) }
+        } else { choice(
             "dl-region",
             t!("Download region"),
             t!("Measured from this PC: the closest servers usually download fastest."),
@@ -76,7 +90,7 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
                     d.tv_apply(cx, st);
                 });
             }),
-        ),
+        ) },
         toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
     ]);
     if s.limit_bandwidth {
@@ -178,7 +192,20 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
         s.show_bits,
         dl(|d| d.show_bits = !d.show_bits),
     ));
+}
 
+fn append_platform_download_rows(out: &mut Vec<Row>) {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    out.push(toggle(
+        "dl-steam-gameplay",
+        t!("Allow downloads during gameplay"),
+        t!("Let Steam update other games and download shaders while you play. Off uses less memory."),
+        client::gameplay_downloads(),
+        act(|_, _, _| {
+            client::set_gameplay_downloads(!client::gameplay_downloads());
+            client::apply_steam_prefs();
+        }),
+    ));
     // Shader pre-caching & Vulkan pre-compilation.
     let locked = client::steam_settings_locked();
     if let Some(precache) = client::steam_setting(client::SteamSetting::ShaderPreCaching) {
@@ -195,6 +222,8 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
                 let _ = client::set_steam_setting(client::SteamSetting::ShaderPreCaching, !precache);
             }),
         ));
+    } else if !client::STANDALONE_ARM {
+        out.push(Row::Info { label: t!("Enable shader pre-caching").into(), value: t!("Unavailable").into() });
     }
     #[cfg(not(windows))]
     {
@@ -225,6 +254,9 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
                     let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
                 }),
             ));
+        } else if !precompile && !client::STANDALONE_ARM {
+            out.push(Row::Info { label: t!("Allow background processing of Vulkan shaders").into(),
+                value: t!("Unavailable").into() });
         }
     }
     #[cfg(windows)]
@@ -242,8 +274,10 @@ fn download_settings_rows(auto_updates: bool, snapshot: Option<DownloadSnapshot>
                 let _ = client::set_steam_setting(client::SteamSetting::ShaderBackgroundProcessing, !bg);
             }),
         ));
+    } else if !client::STANDALONE_ARM {
+        out.push(Row::Info { label: t!("Allow background processing of Vulkan shaders").into(),
+            value: t!("Unavailable").into() });
     }
-    out
 }
 
 #[cfg(test)]
@@ -251,15 +285,28 @@ mod extension_availability_tests {
     use super::*;
 
     #[test]
-    fn missing_downloads_keeps_only_the_real_auto_updates_toggle_and_read_only_note() {
+    fn missing_downloads_keeps_independent_actions_without_inventing_extension_settings() {
         for auto in [false, true] {
-            let rows = download_settings_rows(auto, None);
-            assert!(matches!(rows.as_slice(), [
-                Row::Toggle { key, enabled: true, on, act: Act::Effect(_), .. },
-                Row::Info { label, value },
-            ] if key == "dl-auto-updates" && *on == auto && label == t!("Download settings")
-                && value == t!("The downloads extension is unavailable. Only automatic updates can be changed.")));
+            let rows = assemble_download_rows(auto, None, |out| {
+                out.push(toggle("independent-platform-pref", "fixture", "", true, act(|_, _, _| {})));
+            });
+            assert!(matches!(&rows[0], Row::Toggle { key, enabled: true, on, .. } if key == "dl-auto-updates" && *on == auto));
+            assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("The downloads extension is unavailable. Its settings cannot be changed.")));
+            assert!(rows[2..rows.len()-1].iter().all(|row| matches!(row, Row::Info { value, .. } if value == t!("Unavailable"))));
+            assert!(matches!(rows.last(), Some(Row::Toggle { key, enabled: true, .. }) if key == "independent-platform-pref"));
         }
+    }
+
+    #[test]
+    fn missing_region_status_disables_only_region_selection_and_preserves_saved_id() {
+        let settings = DownloadSettings { region: "fixture-7".into(), ..Default::default() };
+        let no_regions = assemble_download_rows(true, Some((settings.clone(), vec![])), |_| {});
+        assert!(no_regions.iter().any(|r| matches!(r, Row::Info { label, value } if label == t!("Download region")
+            && value.contains("fixture-7") && value.contains(t!("Region list unavailable.")))));
+        assert!(!no_regions.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "dl-region")));
+        assert!(no_regions.iter().any(|r| matches!(r, Row::Toggle { key, enabled: true, .. } if key == "dl-limit-bw")));
+        let ready = assemble_download_rows(true, Some((settings, vec![("fixture-7".into(), "Fixture".into())])), |_| {});
+        assert!(ready.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "dl-region")));
     }
 }
 

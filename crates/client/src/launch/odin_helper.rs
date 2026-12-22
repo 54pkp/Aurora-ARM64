@@ -64,6 +64,7 @@ impl Drop for Setup {
 pub(crate) enum Failure {
     Start(std::io::Error),
     Command(String),
+    Exited(std::process::ExitStatus),
     Timeout(u64),
     Cleanup(String),
 }
@@ -77,7 +78,11 @@ impl Failure {
             Self::Start(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 "The system denied access to Proton setup. Check execute permissions and library drive mount options."
             }
-            Self::Start(_) | Self::Command(_) => "Proton setup failed. Check the compatibility tool and try again.",
+            Self::Exited(status) if status.code() == Some(255) =>
+                "Proton setup exited with code 255. Check the selected compatibility tool and reconnect its library drive before retrying.",
+            Self::Exited(status) if status.code().is_none() =>
+                "Proton setup was interrupted. Check the library drive and retry from the game.",
+            Self::Start(_) | Self::Command(_) | Self::Exited(_) => "Proton setup failed. Check the compatibility tool and try again.",
             Self::Timeout(_) => "Proton setup timed out. Launch stopped. Press Play to retry.",
             Self::Cleanup(_) => "Proton setup stopped. Check for remaining setup processes before retrying.",
         }
@@ -89,6 +94,7 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Start(e) => write!(f, "prefix helper start: {e}"),
             Self::Command(e) => f.write_str(e),
+            Self::Exited(status) => write!(f, "prefix helper exited with {status}"),
             Self::Timeout(seconds) => write!(f, "prefix setup timed out after {seconds}s"),
             Self::Cleanup(e) => write!(f, "prefix helper cleanup incomplete: {e}"),
         }
@@ -320,7 +326,7 @@ mod isolated {
                     return if status.success() {
                         Ok(())
                     } else {
-                        Err(Failure::Command(format!("exited with {status}")))
+                        Err(Failure::Exited(status))
                     };
                 }
                 Ok(false) => {
@@ -369,6 +375,19 @@ mod tests {
         assert_eq!(message(ErrorKind::Other), failed);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn setup_255_reports_code_and_recovery_not_a_guessed_cause() {
+        #[cfg(unix)]
+        let status = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(255 << 8);
+        #[cfg(windows)]
+        let status = <std::process::ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(255);
+        let error = Failure::Exited(status);
+        assert!(error.message().contains("code 255"));
+        assert!(error.message().contains("library drive"));
+        assert!(!error.message().contains("Steam handoff"));
+    }
+
     #[test]
     fn launch_host_policy_setup_cannot_be_skipped_by_a_second_play() {
         let jobs = PrefixSetups::default();
@@ -411,6 +430,9 @@ mod tests {
                 .to_string()
                 .contains("19")
         );
+        let error = run(Command::new("/bin/sh").args(["-c", "exit 255"]), limit).unwrap_err();
+        assert!(matches!(&error, Failure::Exited(status) if status.code() == Some(255)));
+        assert!(error.message().contains("code 255"));
         assert!(run(&mut Command::new("/nonexistent/aurora-test-helper"), limit).is_err());
     }
 

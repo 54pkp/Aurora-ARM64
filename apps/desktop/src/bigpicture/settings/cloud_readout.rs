@@ -27,8 +27,10 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     rows.push(info(t!("Games syncing"), s.active.len()));
     rows.push(info(t!("Games with conflicts"), if s.online { s.conflicts.len().to_string() }
         else { t!("Reconnect to review").into() }));
-    rows.push(info(t!("Pending offline saves (games)"), s.pending.as_ref().map(|p| p.len().to_string())
-        .unwrap_or_else(|| t!("Not yet verified").into())));
+    let (pending_count, check_rows) = pending_readout(s.online, s.pending.as_ref(), |id| {
+        game_action(&view, id, GameAction::Check)
+    });
+    rows.push(pending_count);
     let last = s.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
@@ -58,14 +60,10 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             let repaint = ctx.clone();
             check.refresh_backups(move || repaint.request_repaint());
         })));
+    rows.extend(check_rows);
     let mut add_game = |id, action| {
         rows.push(game_row(s.online, id, action, || game_action(&view, id, action)));
     };
-    if let Some(pending) = &s.pending {
-        for &id in pending {
-            add_game(id, GameAction::Check);
-        }
-    }
     for &id in &s.conflicts {
         add_game(id, GameAction::Review);
     }
@@ -75,6 +73,20 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     if let Some((id, _, _)) = s.last { browse.insert(id); }
     for id in browse { add_game(id, GameAction::Browse); }
     rows
+}
+
+// One account-owned snapshot supplies both skins. Losing the link does not
+// lose the verified queue; an unverified snapshot is never displayed as zero.
+fn pending_readout(
+    online: bool,
+    pending: Option<&std::collections::BTreeSet<model::AppId>>,
+    mut check: impl FnMut(model::AppId) -> Act,
+) -> (Row, Vec<Row>) {
+    let count = pending.map(|set| set.len().to_string()).unwrap_or_else(|| t!("Not yet verified").into());
+    let games = pending.into_iter().flatten().map(|&id| {
+        game_row(online, id, GameAction::Check, || check(id))
+    }).collect();
+    (info(t!("Pending offline saves (games)"), count), games)
 }
 
 fn info(label: &str, value: impl ToString) -> Row {
@@ -164,6 +176,34 @@ mod tests {
         let id = 41;
         let row = game_row(true, id, GameAction::Check, || act(|_, _, _| {}));
         assert!(matches!(row, Row::Button { key, .. } if key == "cloud-check-41"));
+    }
+
+    #[test]
+    fn same_owned_queue_survives_disconnect_without_an_offline_dispatch() {
+        let ids = [41, 73].into_iter().collect();
+        for online in [false, true] {
+            let mut built = Vec::new();
+            let (count, rows) = pending_readout(online, Some(&ids), |id| {
+                built.push(id);
+                act(|_, _, _| {})
+            });
+            assert!(matches!(count, Row::Info { value, .. } if value == "2"));
+            assert_eq!(rows.len(), 2);
+            if online {
+                assert_eq!(built, [41, 73]);
+                for (row, id) in rows.iter().zip([41, 73]) {
+                    assert!(matches!(row, Row::Button { key, .. } if *key == format!("cloud-check-{id}")));
+                }
+            } else {
+                assert!(built.is_empty());
+                assert!(rows.iter().all(|r| matches!(r, Row::Info { .. })));
+            }
+        }
+        for (pending, expected) in [(Some(&std::collections::BTreeSet::new()), "0"), (None, t!("Not yet verified"))] {
+            let (count, rows) = pending_readout(false, pending, |_| panic!("no owned pending game"));
+            assert!(matches!(count, Row::Info { value, .. } if value == expected));
+            assert!(rows.is_empty());
+        }
     }
 
     #[test]

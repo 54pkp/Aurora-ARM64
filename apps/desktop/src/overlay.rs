@@ -1021,7 +1021,7 @@ impl Overlay {
     }
 
     pub(crate) fn set_achievement_quiet(&mut self, quiet: bool) {
-        self.achievement_notifications.set_quiet(quiet);
+        self.achievement_notifications.set_quiet(quiet || suppress_passive_in_drm());
     }
 
     fn set_achievement_private(&mut self, private: bool) {
@@ -2342,13 +2342,33 @@ fn load_once(app: &mut SteamApp) {
     }
 }
 
-fn overlay_toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool) -> Vec<(String, String, u64)> {
-    toasts
-        .iter()
-        .rev()
-        .take(3)
+// Match the Odin standalone layer's opt-in: passive cards must not wake
+// the in-game HUD or leak into a frame opened by an explicit feedback toast.
+fn suppress_passive_in_drm() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        crate::odin_session::is_drm_session()
+            && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { false }
+}
+
+fn hud_candidates(toasts: &[crate::app::Toast], feedback_only: bool) -> impl Iterator<Item = &crate::app::Toast> {
+    toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback()).take(3)
+}
+
+fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, String) {
+    // Typed chat (including Steam kind 13) is redacted before the renderer
+    // receives it. The title guard also covers legacy feedback-style previews.
+    let (title, body) = toast.display_parts(hide_chat_previews);
+    achievement_notifications::format_hud_toast(&title, &body, hide_chat_previews)
+}
+
+fn overlay_toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64)> {
+    hud_candidates(toasts, feedback_only)
         .map(|toast| {
-            let (title, body) = toast.display_parts(hide_chat_previews);
+            let (title, body) = hud_copy(toast, hide_chat_previews);
             (title, body, toast.until.to_bits())
         })
         .collect()
@@ -2372,12 +2392,13 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     s.set_open_for(active_game, app.overlay.open && enabled);
     let active = app.overlay.open && enabled && session_ok;
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
-    let toast_sig = overlay_toast_signature(&app.toasts, app.prefs.hide_chat_previews);
+    let feedback_only = suppress_passive_in_drm();
+    let toast_sig = overlay_toast_signature(&app.toasts, app.prefs.hide_chat_previews, feedback_only);
+    let has_toasts = !toast_sig.is_empty();
     if toast_sig != app.overlay.last_toast_sig {
         app.overlay.last_toast_sig = toast_sig;
         s.wake_now();
     }
-    let has_toasts = !app.toasts.is_empty();
     let notifications_visible = enabled && popups.achievements && app.overlay.achievement_notifications.visible();
     // An achievement arrives on the main context, not the game's repaint gate.
     // Wake the renderer on appearance and dismissal even when a pinned HUD is idle.
@@ -3127,15 +3148,16 @@ fn content(
         let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
             &mut app.bigpicture, &app.prefs,
         );
+        let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open);
         let occupied = if notifications_enabled {
-            app.overlay.achievement_notifications.show(&ctx, chrome_t, corner, reduced_motion, app.overlay.open)
+            app.overlay.achievement_notifications.show_at(&ctx, chrome_t, placement, reduced_motion)
         } else {
             None
         };
-        let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open).after(occupied);
         render_toasts_hud(
             &app.toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
-            main_now, in_game_renderer, placement, reduced_motion,
+            main_now, in_game_renderer, placement.after(occupied), reduced_motion,
+            app.overlay.game.is_some() && suppress_passive_in_drm(),
         );
     }
     overview_window(app, &ctx, chrome_t);
@@ -4999,8 +5021,15 @@ mod win_path_tests {
     }
 }
 
-fn toast_remaining_ms(until: f64, main_now: f64) -> u32 {
-    ((until - main_now).max(0.0) * 1000.0) as u32
+// The app creates both feedback and event previews with until = main_now + 5.
+const HUD_TOAST_MS: u32 = 5_000;
+
+fn hud_elapsed_ms(until: f64, main_now: f64) -> Option<u32> {
+    let start = until - f64::from(HUD_TOAST_MS) / 1000.0;
+    if !until.is_finite() || !main_now.is_finite() || main_now < start || main_now >= until {
+        return None;
+    }
+    Some((((main_now - start) * 1000.0) as u32).min(HUD_TOAST_MS - 1))
 }
 
 /// Both skins and both kinds of toast share one anchor and one usable rectangle.
@@ -5013,13 +5042,7 @@ struct ToastPlacement {
 
 impl ToastPlacement {
     fn from_policy(bounds: Rect, corner: crate::bigpicture::system::notif_rules::ToastCorner, open: bool) -> Self {
-        use crate::bigpicture::system::notif_rules::ToastCorner;
-        let anchor = match corner {
-            ToastCorner::BottomRight => Align2::RIGHT_BOTTOM,
-            ToastCorner::TopRight => Align2::RIGHT_TOP,
-            ToastCorner::BottomLeft => Align2::LEFT_BOTTOM,
-            ToastCorner::TopLeft => Align2::LEFT_TOP,
-        };
+        let anchor = crate::bigpicture::steam_skin_overlay::policy_toast_anchor(corner);
         Self::new(bounds, anchor, open)
     }
 
@@ -5050,6 +5073,7 @@ impl ToastPlacement {
             .pivot(self.anchor)
             .fixed_pos(self.anchor.pos_in_rect(&inner))
             .constrain(false)
+            .fade_in(false) // The card clock, not Area creation time, drives opacity.
             .interactable(false)
             .order(egui::Order::Foreground)
     }
@@ -5061,22 +5085,12 @@ fn steam_hud_toast_spec(
     main_now: f64,
 ) -> Option<crate::bigpicture::steam_skin_overlay::SteamToastSpec> {
     use crate::bigpicture::steam_skin_overlay::{SteamToastKind, SteamToastSpec};
+    let elapsed_ms = hud_elapsed_ms(toast.until, main_now)?;
     let is_feedback = toast.is_feedback();
-    let (title, body) = if is_feedback {
-        let (raw_title, raw_body) = toast.display_parts(false);
-        achievement_notifications::format_hud_toast(&raw_title, &raw_body, false)
-    } else {
-        let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
-        achievement_notifications::format_hud_toast(&raw_title, &raw_body, hide_chat_previews)
-    };
+    let (title, body) = hud_copy(toast, hide_chat_previews);
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    let remaining_ms = toast_remaining_ms(toast.until, main_now);
-    let duration_ms = 5000_u32;
-    let elapsed_ms = duration_ms
-        .saturating_sub(remaining_ms)
-        .clamp(1, duration_ms - 1);
     let (kind, hide_preview) = if is_feedback {
         (
             SteamToastKind::SystemFeedback {
@@ -5097,7 +5111,7 @@ fn steam_hud_toast_spec(
     Some(SteamToastSpec {
         kind,
         elapsed_ms,
-        duration_ms,
+        duration_ms: HUD_TOAST_MS,
         hide_preview,
     })
 }
@@ -5113,6 +5127,7 @@ fn render_toasts_hud(
     in_game_renderer: bool,
     placement: ToastPlacement,
     reduced_motion: bool,
+    feedback_only: bool,
 ) {
     let content = placement.bounds;
     if toasts.is_empty() || !content.is_positive() || (!in_game_renderer && is_odin_session()) {
@@ -5126,7 +5141,7 @@ fn render_toasts_hud(
         let painter = ctx.layer_painter(id);
         // 20 px clears the next card's full 14 px of entry travel as well.
         let step = skin::TOAST_HEIGHT + 20.0;
-        for (idx, spec) in toasts.iter().rev().take(3)
+        for (idx, spec) in hud_candidates(toasts, feedback_only)
             .filter_map(|toast| steam_hud_toast_spec(toast, hide_chat_previews, main_now))
             .enumerate()
         {
@@ -5142,16 +5157,15 @@ fn render_toasts_hud(
         .show(ctx, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(content));
             ui.set_max_width(max_w);
-            for toast in toasts.iter().rev().take(3) {
-                let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
-                let (title, body) = achievement_notifications::format_hud_toast(
-                    &raw_title,
-                    &raw_body,
-                    hide_chat_previews,
-                );
+            for toast in hud_candidates(toasts, feedback_only) {
+                let Some(elapsed) = hud_elapsed_ms(toast.until, main_now) else { continue };
+                let alpha = crate::bigpicture::steam_skin_overlay::toast_alpha_and_tick(ctx, elapsed, HUD_TOAST_MS);
+                let (title, body) = hud_copy(toast, hide_chat_previews);
                 if title.is_empty() && body.is_empty() {
                     continue;
                 }
+                let previous_opacity = ui.opacity();
+                ui.multiply_opacity(alpha);
                 egui::Frame::new()
                     .fill(t.chrome.gamma_multiply(0.94))
                     .stroke(Stroke::new(1.0, t.border))
@@ -5167,6 +5181,7 @@ fn render_toasts_hud(
                             ui.add(egui::Label::new(w::text(body, 12.0, t.text_dim)).truncate());
                         }
                     });
+                ui.set_opacity(previous_opacity);
                 ui.add_space(6.0);
             }
         });
@@ -5894,7 +5909,7 @@ mod overlay_page_tests {
 
         let toast = crate::app::Toast::feedback_for_test("Shot", "", 5.0);
         let start = steam_hud_toast_spec(&toast, false, 0.0).unwrap();
-        assert_eq!((start.duration_ms, start.elapsed_ms), (5000, 1));
+        assert_eq!((start.duration_ms, start.elapsed_ms), (5000, 0));
         let entry = steam_hud_toast_spec(&toast, false, 0.1).unwrap();
         assert_eq!(entry.elapsed_ms, 100);
         let alpha = toast_opacity(entry.elapsed_ms, entry.duration_ms);
@@ -5929,15 +5944,16 @@ mod overlay_page_tests {
             achievements.update(true, &ctx);
             let render = || {
                 let mut occupied = None;
-                let out = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen),
                     // Overlay clock at 2 s, main clock at 500 s.
                     time: Some(2.0), ..Default::default()
                 }, |ui| {
                     occupied = achievements.show(ui.ctx(), &theme, corner, true, true);
                     let hud = ToastPlacement::from_policy(ui.ctx().content_rect(), corner, true).after(occupied);
-                    render_toasts_hud(&toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true);
+                    render_toasts_hud(&toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true, false);
                 });
+                out.textures_delta.clear(); // No GPU in this render/geometry fixture.
                 (occupied.expect("achievement footprint"), out)
             };
             let _ = render(); // Aurora's egui Area measures itself on the first pass.
@@ -5970,8 +5986,11 @@ mod overlay_page_tests {
             assert_eq!(achievement.center().y < hud.center().y, top);
         }
         // Remaining duration uses main_now (500.0), not s.ctx clock (2.0).
-        assert_eq!(toast_remaining_ms(504.5, 500.0), 4500);
-        assert_eq!(toast_remaining_ms(499.0, 500.0), 0);
+        assert_eq!(hud_elapsed_ms(504.5, 500.0), Some(500));
+        assert_eq!(hud_elapsed_ms(499.0, 500.0), None);
+        assert_eq!(hud_elapsed_ms(505.0, 499.0), None);
+        assert_eq!(hud_elapsed_ms(505.0, f64::NAN), None);
+        assert_eq!(hud_elapsed_ms(f64::INFINITY, 500.0), None);
     }
 
     #[test]
@@ -5986,20 +6005,36 @@ mod overlay_page_tests {
     #[test]
     fn overlay_toast_signature_tracks_second_toast_and_expiry_clearing() {
         let mut toasts = vec![crate::app::Toast::feedback_for_test("Screenshot saved", "", 105.0)];
-        let sig1 = overlay_toast_signature(&toasts, false);
+        let sig1 = overlay_toast_signature(&toasts, false, false);
         assert_eq!(sig1.len(), 1);
 
         // Second toast arriving while already drawing changes the signature so ingame_frame wakes Session.
         toasts.push(crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 107.0));
-        let sig2 = overlay_toast_signature(&toasts, false);
+        let sig2 = overlay_toast_signature(&toasts, false, false);
         assert_ne!(sig1, sig2);
         assert_eq!(sig2.len(), 2);
 
         // Expiring all toasts yields an empty signature so ingame_frame sends a clearing frame.
         toasts.retain(|t| t.until > 108.0);
-        let sig3 = overlay_toast_signature(&toasts, false);
+        let sig3 = overlay_toast_signature(&toasts, false, false);
         assert!(sig3.is_empty());
         assert_ne!(sig2, sig3);
+    }
+
+    #[test]
+    fn direct_output_receipt_does_not_reveal_or_displace_feedback() {
+        use crate::app::Toast;
+        let mut cards = vec![Toast::feedback_for_test("Receipt", "ok", 105.0)];
+        for _ in 0..4 { cards.push(Toast::chat_for_test("private name", "secret body", 105.0)); }
+        assert_eq!(overlay_toast_signature(&cards, true, true),
+            vec![("Receipt".to_string(), "ok".to_string(), 105.0_f64.to_bits())]);
+        let previews = overlay_toast_signature(&cards, true, false);
+        assert_eq!(previews.len(), 3);
+        assert!(previews.iter().all(|(title, body, _)| !title.contains("private name") && body.is_empty()));
+        assert!(overlay_toast_signature(&cards[1..], false, true).is_empty());
+        let legacy = Toast::feedback_for_test("New message", "secret body", 105.0);
+        assert!(hud_copy(&legacy, true).1.is_empty());
+        assert!(steam_hud_toast_spec(&legacy, true, 101.0).unwrap().resolved_copy().2.is_empty());
     }
 
     #[test]

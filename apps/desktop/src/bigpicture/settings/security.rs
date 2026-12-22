@@ -1,6 +1,36 @@
 //! Family controls and PIN settings.
 use super::*;
 
+impl SettingsState {
+    pub(in crate::bigpicture) fn restore_pin_row(&mut self, section: usize, row: Id) -> bool {
+        if self.section != section { return false; }
+        self.last_focus = Some(row);
+        true
+    }
+}
+
+fn remember_family_entry(bp: &mut BigPicture) {
+    let row = Id::unique(("bp-set-row", bp.settings.section, "family-manage"));
+    bp.focus.current = Some(row);
+    bp.settings.last_focus = Some(row);
+}
+
+fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpicture::pin_modal::PinModalPurpose) -> Act {
+    let from = format!("{prefix}-{key}");
+    let to = format!("{prefix}-{next}");
+    act(move |bp, _, _| {
+        let section = bp.settings.section;
+        let opener = Id::unique(("bp-set-row", section, from.as_str()));
+        let successor = Id::unique(("bp-set-row", section, to.as_str()));
+        bp.focus.current = Some(opener);
+        bp.settings.last_focus = Some(opener);
+        bp.open_pin_modal(purpose, net_diag::current_unix_secs().unwrap_or(0));
+        if let Some(modal) = bp.pin_modal.as_mut() {
+            modal.remember_settings_row(section, opener, successor);
+        }
+    })
+}
+
 pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let now = FamilyReceiptStamp::now();
     if f.app.demo || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
@@ -18,6 +48,7 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
     rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
         act(|bp, f, _| {
             if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
+                remember_family_entry(bp);
                 bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
             }
         })));
@@ -58,7 +89,21 @@ fn apply_family_change(
         FamilyChange::Restrict => Some(&mut policy.restrict_store_and_settings),
     };
     if let Some(setting) = setting {
+        let relaxing = *setting;
+        if relaxing && ctrl.is_configured() && !matches!(ctrl.state(), family_pin::PinLockState::Unlocked) {
+            return Some(Action::Toast(t!("Restricted by Family View PIN").into()));
+        }
         *setting = !*setting;
+        if relaxing {
+            // Persist only a candidate. The live policy never becomes weaker
+            // while the write is pending or if it fails.
+            let mut candidate = ctrl.clone();
+            candidate.set_policy(policy);
+            return match save(&candidate) {
+                Ok(()) => { ctrl.set_policy(policy); None }
+                Err(_) => Some(Action::Toast(t!("Could not save this change. Protection remains on.").into())),
+            };
+        }
         ctrl.set_policy(policy);
     }
     match save(ctrl) {
@@ -113,10 +158,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Set Family View PIN").into(),
             danger: false,
             checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, now);
-            }),
+            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew),
         });
     } else if matches!(pin_state, family_pin::PinLockState::Unlocked) {
         rows.push(Row::Button {
@@ -133,10 +175,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Set Family View PIN").into(),
             danger: false,
             checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, now);
-            }),
+            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew),
         });
         rows.push(Row::Button {
             key: format!("{key_prefix}-remove"),
@@ -144,10 +183,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Remove PIN").into(),
             danger: true,
             checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable, now);
-            }),
+            act: pin_row_action(key_prefix, "remove", "set", crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable),
         });
     } else {
         rows.push(Row::Button {
@@ -156,10 +192,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Unlock Family View").into(),
             danger: false,
             checked: false,
-            act: act(|bp, _, _| {
-                let now = net_diag::current_unix_secs().unwrap_or(0);
-                bp.open_pin_modal(crate::bigpicture::pin_modal::PinModalPurpose::Unlock, now);
-            }),
+            act: pin_row_action(key_prefix, "unlock", "lock", crate::bigpicture::pin_modal::PinModalPurpose::Unlock),
         });
     }
 
@@ -243,11 +276,58 @@ mod persistence_tests {
     }
 
     #[test]
+    fn failed_relaxation_of_any_policy_keeps_protection() {
+        use family_pin::LockScreenPolicy;
+        let on = LockScreenPolicy { lock_on_wake: true, lock_on_login: true,
+            lock_on_desktop_switch: true, restrict_store_and_settings: true };
+        for change in [FamilyChange::Wake, FamilyChange::Login, FamilyChange::DesktopSwitch, FamilyChange::Restrict] {
+            let mut ctrl = family_pin::PinLockController::unconfigured();
+            ctrl.set_policy(on);
+            let notice = apply_family_change(&mut ctrl, change, |candidate| {
+                assert_ne!(candidate.policy(), on);
+                failed_save(candidate)
+            });
+            assert_eq!(ctrl.policy(), on);
+            assert!(matches!(notice, Some(Action::Toast(text)) if text == t!("Could not save this change. Protection remains on.")));
+        }
+    }
+
+    #[test]
+    fn locked_session_cannot_relax_policy_even_if_save_would_succeed() {
+        let mut ctrl = family_pin::PinLockController::unconfigured();
+        ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
+        let before = ctrl.policy();
+        ctrl.lock();
+        let notice = apply_family_change(&mut ctrl, FamilyChange::Restrict, |_| panic!("must not attempt a save"));
+        assert!(matches!(notice, Some(Action::Toast(text)) if text == t!("Restricted by Family View PIN")));
+        assert_eq!(ctrl.policy(), before);
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+    }
+
+    #[test]
+    fn family_back_restores_initiating_row_and_pin_row_is_section_scoped() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.open_settings_at(FAMILY_READOUT, 0.5);
+        remember_family_entry(&mut bp);
+        let row = Id::unique(("bp-set-row", FAMILY_READOUT, "family-manage"));
+        bp.open(Page::Embedded("bp-family-management".into(), None), 1.0);
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(row));
+        assert!(!bp.settings.restore_pin_row(FAMILY_READOUT + 1, Id::unique("stale")));
+        assert!(bp.settings.restore_pin_row(FAMILY_READOUT, row));
+        assert_eq!(bp.settings.last_focus, Some(row));
+    }
+
+    #[test]
     fn successful_writes_keep_the_existing_feedback() {
         let mut ctrl = family_pin::PinLockController::unconfigured();
         ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
         assert!(matches!(apply_family_change(&mut ctrl, FamilyChange::Lock, |_| Ok(())),
             Some(Action::Toast(text)) if text == t!("Lock Family View")));
-        assert!(apply_family_change(&mut ctrl, FamilyChange::Wake, |_| Ok(())).is_none());
+        // An unlocked owner may persist a policy relaxation.
+        let mut owner = family_pin::PinLockController::unconfigured();
+        owner.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
+        assert!(apply_family_change(&mut owner, FamilyChange::Wake, |_| Ok(())).is_none());
     }
 }

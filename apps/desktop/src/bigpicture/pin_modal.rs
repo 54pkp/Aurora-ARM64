@@ -181,6 +181,7 @@ enum PinFeedback {
     Cooldown { remaining_secs: u64 },
     ConfirmStepPrompt,
     ConfirmMismatch,
+    ProtectionRetained,
 }
 
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
@@ -199,6 +200,8 @@ pub(crate) struct PinLockModal {
     persist_to_disk: bool,
     persist_path: Option<std::path::PathBuf>,
     status_notice: Option<&'static str>,
+    // IDs only: never keep entered symbols, credentials or paths in the bookmark.
+    opener: Option<(usize, Id, Id)>,
 }
 
 impl fmt::Debug for PinLockModal {
@@ -243,6 +246,7 @@ impl PinLockModal {
             persist_to_disk: !cfg!(test),
             persist_path: None,
             status_notice: None,
+            opener: None,
         }
     }
 
@@ -298,6 +302,17 @@ impl PinLockModal {
             }
             Some(Ok(())) | None => success,
         };
+    }
+
+    pub(crate) fn remember_settings_row(&mut self, section: usize, opener: Id, after_change: Id) {
+        self.opener = Some((section, opener, after_change));
+    }
+
+    fn return_row(&mut self, outcome: PinModalOutcome) -> Option<(usize, Id)> {
+        if outcome == PinModalOutcome::Pending { return None }
+        self.opener.take().map(|(section, opener, after_change)| {
+            (section, if outcome == PinModalOutcome::Cancelled { opener } else { after_change })
+        })
     }
 
     /// Queue controller/keyboard [`Press`] events captured by `BigPicture::frame`.
@@ -372,6 +387,30 @@ impl PinLockModal {
         PinInputKey::digit(digit).is_some_and(|key| self.push_key(key, ctrl, now_secs))
     }
 
+    /// Clear this attempt, not the first entry of a two-step setup, the
+    /// controller, its retry allowance, or the modal itself.
+    fn clear_current_entry(&mut self) -> (PinModalOutcome, Option<Cue>) {
+        let changed = !self.digits.is_empty();
+        self.wipe_current_digits();
+        self.clear_entry_error();
+        (PinModalOutcome::Pending, changed.then_some(Cue::Back))
+    }
+
+    fn retained_notice() -> &'static str {
+        t!("Could not save this change. Protection remains on.")
+    }
+
+    fn retain_after_save_error(&mut self, ctrl: &mut PinLockController, previous: PinLockController,
+        error: &std::io::Error) -> PinModalOutcome {
+        tracing::warn!(kind = ?error.kind(), "family protection change was not saved");
+        *ctrl = previous;
+        ctrl.lock();
+        self.feedback = Some(PinFeedback::ProtectionRetained);
+        self.status_notice = Some(Self::retained_notice());
+        self.error_started_at = None;
+        PinModalOutcome::Pending
+    }
+
     fn record_entry_error(&mut self, status: PinFeedback) {
         self.feedback = Some(status);
         self.error_started_at = Some(std::time::Instant::now());
@@ -418,6 +457,13 @@ impl PinLockModal {
         now_secs: u64,
     ) -> PinModalOutcome {
         ctrl.tick(now_secs);
+        // A setup modal opened while the owner was unlocked is not authority
+        // to rotate an existing PIN after the screen has since relocked.
+        if self.purpose == PinModalPurpose::ConfigureNew && ctrl.is_configured()
+            && !matches!(ctrl.state(), super::system::family_pin::PinLockState::Unlocked) {
+            self.wipe_draft();
+            return PinModalOutcome::Cancelled;
+        }
         if self.is_in_cooldown(ctrl, now_secs) {
             let remaining_secs = ctrl.remaining_cooldown_secs(now_secs).max(1);
             self.feedback = Some(PinFeedback::Cooldown { remaining_secs });
@@ -435,16 +481,17 @@ impl PinLockModal {
         match self.purpose {
             PinModalPurpose::Unlock => {
                 self.wipe_draft();
+                let previous = ctrl.clone();
                 match ctrl.verify_pin(&code, now_secs) {
                     PinVerifyOutcome::Unlocked => {
-                        self.persist_with_notice(ctrl, None);
+                        if let Some(Err(error)) = self.persist_controller(ctrl) {
+                            return self.retain_after_save_error(ctrl, previous, &error);
+                        }
+                        self.status_notice = None;
                         self.feedback = None;
                         PinModalOutcome::Unlocked
                     }
-                    PinVerifyOutcome::NotConfigured => {
-                        self.feedback = None;
-                        PinModalOutcome::Unlocked
-                    }
+                    PinVerifyOutcome::NotConfigured => PinModalOutcome::Cancelled,
                     PinVerifyOutcome::WrongPin {
                         attempts_until_cooldown,
                         ..
@@ -472,13 +519,22 @@ impl PinLockModal {
             }
             PinModalPurpose::VerifyToDisable => {
                 self.wipe_draft();
+                let previous = ctrl.clone();
                 match ctrl.verify_pin(&code, now_secs) {
-                    PinVerifyOutcome::Unlocked | PinVerifyOutcome::NotConfigured => {
-                        ctrl.clear_pin();
-                        self.persist_with_notice(ctrl, None);
+                    PinVerifyOutcome::Unlocked => {
+                        // A verified removal is still only a candidate until its
+                        // save succeeds. Never publish an unlocked, empty record on I/O failure.
+                        let mut candidate = ctrl.clone();
+                        candidate.clear_pin();
+                        if let Some(Err(error)) = self.persist_controller(&candidate) {
+                            return self.retain_after_save_error(ctrl, previous, &error);
+                        }
+                        *ctrl = candidate;
+                        self.status_notice = None;
                         self.feedback = None;
                         PinModalOutcome::Disabled
                     }
+                    PinVerifyOutcome::NotConfigured => PinModalOutcome::Cancelled,
                     PinVerifyOutcome::WrongPin {
                         attempts_until_cooldown,
                         ..
@@ -516,8 +572,21 @@ impl PinLockModal {
                 ConfigureStage::ConfirmSecond { first_digits } => {
                     let matched = *first_digits == self.digits;
                     if matched {
-                        ctrl.set_pin(&code);
-                        self.persist_with_notice(ctrl, Some(t!("PIN saved securely on this device")));
+                        if ctrl.is_configured() {
+                            let mut candidate = ctrl.clone();
+                            candidate.set_pin(&code);
+                            if let Some(Err(error)) = self.persist_controller(&candidate) {
+                                self.wipe_draft();
+                                let previous = ctrl.clone();
+                                return self.retain_after_save_error(ctrl, previous, &error);
+                            }
+                            *ctrl = candidate;
+                            self.status_notice = Some(t!("PIN saved securely on this device"));
+                        } else {
+                            // Enabling for the first time remains protective in this session.
+                            ctrl.set_pin(&code);
+                            self.persist_with_notice(ctrl, Some(t!("PIN saved securely on this device")));
+                        }
                         self.wipe_draft();
                         self.feedback = None;
                         PinModalOutcome::Configured
@@ -547,6 +616,7 @@ impl PinLockModal {
             return self.apply_quick_pin_press(press, ctrl, now_secs);
         }
         match press {
+            Press::L3 => self.clear_current_entry(),
             Press::Move(dir) => {
                 self.focus = self.focus.move_dir(dir);
                 (PinModalOutcome::Pending, Some(Cue::FocusMove))
@@ -616,6 +686,7 @@ impl PinLockModal {
                     (PinModalOutcome::Pending, Some(Cue::Back))
                 }
             }
+            Press::Move(Dir::Left) => self.clear_current_entry(),
             Press::L3 => {
                 let outcome = self.handle_back();
                 (outcome, Some(Cue::Back))
@@ -672,9 +743,15 @@ impl PinLockModal {
         }
     }
 
+    fn error_animation(&self, now: std::time::Instant, reduced_motion: bool) -> Option<f32> {
+        if reduced_motion { return None }
+        super::steam_ui::modals::active_pin_error_secs(self.error_started_at, now, false)
+    }
+
     /// Existing status copy shared by both skins; never contains PIN tokens.
     fn display_feedback(&self, danger: Color32, accent: Color32, body_fg: Color32) -> Option<(String, Color32)> {
         match self.feedback {
+            Some(PinFeedback::ProtectionRetained) => Some((Self::retained_notice().to_owned(), danger)),
             Some(PinFeedback::WrongAttempts { remaining }) => Some((
                 t!("Incorrect PIN. {n} attempts remaining.", n = remaining),
                 danger,
@@ -690,7 +767,7 @@ impl PinLockModal {
                 Some((t!("The PINs do not match. Start again.").to_owned(), danger))
             }
             Some(PinFeedback::ConfirmStepPrompt) => {
-                Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
+                Some((t!("Confirm").to_owned(), accent))
             }
             None if matches!(self.purpose, PinModalPurpose::ConfigureNew) => {
                 Some((self.status_notice.unwrap_or_else(|| t!("Set Family View PIN")).to_owned(), body_fg))
@@ -756,6 +833,11 @@ impl PinLockModal {
         // The host already consumes status_notice for ConfigureNew. Its Disabled
         // branch uses a generic title, so deliver the failure via its toast queue.
         self.queue_disabled_notice(outcome, &mut bp.pin_pending_toast);
+        if let Some((section, row)) = self.return_row(outcome)
+            && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
+            bp.focus.current = Some(row);
+            bp.focus.by_pointer = false;
+        }
         outcome
     }
 
@@ -822,6 +904,7 @@ impl PinLockModal {
         if armed {
             let mut key_digits = Vec::new();
             let mut key_backspace = false;
+            let mut clear_entry = false;
             let mut key_toggle_mode = false;
             let mut key_escape_cancel = false;
             ctx.input(|i| {
@@ -850,6 +933,7 @@ impl PinLockModal {
                         egui::Key::Num7 => Some(7),
                         egui::Key::Num8 => Some(8),
                         egui::Key::Num9 => Some(9),
+                        egui::Key::Delete => { clear_entry = true; None }
                         egui::Key::Backspace => {
                             key_backspace = true;
                             None
@@ -885,18 +969,39 @@ impl PinLockModal {
                 nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
                 ctx.request_repaint();
             }
-            if key_backspace && self.backspace() {
+            if clear_entry {
+                let (_, cue) = self.clear_current_entry();
+                if let Some(cue) = cue { nav_sound::play_with_policy(cue, nav_policy); }
+                ctx.request_repaint();
+            } else if key_backspace && self.backspace() {
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
                 ctx.request_repaint();
             }
         }
 
         // 3. Paint modal card & 3x4 keypad + Confirm button.
-        let screen = ui.max_rect();
+        let full = ui.max_rect();
         let s = sanitize_scale(f.s);
+        let (screen, footer) = clear_control_layout(full, s);
+        // Own an independent strip in both skins: this click is never an
+        // outside dismissal or a click on Confirm, even on a small viewport.
+        let clear = ui.interact(footer, Id::unique("bp-pin-clear-current"), Sense::click());
+        let clear_clicked = armed && clear.clicked();
+        if clear_clicked {
+            let (_, cue) = self.clear_current_entry();
+            if let Some(cue) = cue { nav_sound::play_with_policy(cue, nav_policy); }
+            ctx.request_repaint();
+        }
+        let hint = if self.input_mode == PinInputMode::Numeric { "L3" } else { "←" };
+        ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
+        paint::line(ui.painter(), footer.center(), Align2::CENTER_CENTER,
+            &format!("{hint} / Del   {}", t!("Clear")), w::font_semibold(16.0 * s), f.t.text, footer.width());
+        // A Clear click must never also activate an overlapping control on a
+        // constrained viewport or become the outside-dismiss click in either skin.
+        let armed = armed && !clear_clicked;
         let steam = bp.is_steam_skin();
         let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
-        let shake = super::steam_ui::modals::active_pin_error_secs(self.error_started_at, std::time::Instant::now(), reduced_motion);
+        let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
         if shake.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -1344,6 +1449,13 @@ impl PinLockModal {
     }
 }
 
+fn clear_control_layout(full: Rect, scale: f32) -> (Rect, Rect) {
+    let height = (48.0 * scale).max(MIN_KEYPAD_CELL_PX).min(full.height().max(0.0) * 0.25);
+    let y = full.bottom() - height;
+    (Rect::from_min_max(full.min, pos2(full.right(), y)),
+     Rect::from_min_max(pos2(full.left(), y), full.max))
+}
+
 fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
@@ -1368,6 +1480,62 @@ mod tests {
         let code = PinCode::from_digits(pin).expect("valid pin");
         let rec = PinLockRecord::with_salt(&code, "0011223344556677", LockScreenPolicy::default());
         PinLockController::from_record(rec)
+    }
+
+    #[test]
+    fn explicit_clear_preserves_confirmation_and_the_two_b_modes_stay_distinct() {
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
+        for _ in 0..MIN_PIN_LEN { assert!(modal.push_digit(1, &ctrl, 100)); }
+        assert_eq!(modal.submit(&mut ctrl, 100), PinModalOutcome::Pending);
+        assert!(matches!(&modal.stage, ConfigureStage::ConfirmSecond { first_digits } if first_digits.len() == MIN_PIN_LEN));
+        assert!(modal.push_digit(2, &ctrl, 101));
+        assert!(modal.push_digit(3, &ctrl, 101));
+        assert_eq!(modal.apply_press(Press::B, &mut ctrl, 101).0, PinModalOutcome::Pending);
+        assert_eq!(modal.entered_len(), 1);
+        assert_eq!(modal.apply_press(Press::L3, &mut ctrl, 101).0, PinModalOutcome::Pending);
+        assert_eq!(modal.entered_len(), 0);
+        assert!(matches!(&modal.stage, ConfigureStage::ConfirmSecond { first_digits } if first_digits.len() == MIN_PIN_LEN));
+        assert_eq!(modal.apply_press(Press::L3, &mut ctrl, 101).0, PinModalOutcome::Pending);
+        assert_eq!(modal.apply_press(Press::B, &mut ctrl, 101).0, PinModalOutcome::Cancelled);
+        assert!(matches!(&modal.stage, ConfigureStage::EnterFirst));
+        assert!(!ctrl.is_configured());
+
+        let mut quick = PinLockModal::open(PinModalPurpose::ConfigureNew, 102);
+        quick.set_input_mode(PinInputMode::QuickPin);
+        assert_eq!(quick.apply_press(Press::B, &mut ctrl, 102).0, PinModalOutcome::Pending);
+        assert_eq!(quick.entered_len(), 1);
+        assert_eq!(quick.apply_press(Press::Move(Dir::Left), &mut ctrl, 102).0, PinModalOutcome::Pending);
+        assert_eq!(quick.entered_len(), 0);
+        assert_eq!(quick.apply_press(Press::B, &mut ctrl, 102).0, PinModalOutcome::Pending);
+        assert_eq!(quick.entered_len(), 1);
+        assert!(!ctrl.is_configured());
+    }
+
+    #[test]
+    fn cancel_return_is_one_shot_and_only_success_can_select_the_successor() {
+        let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
+        let origin = Id::unique("synthetic-remove");
+        let successor = Id::unique("synthetic-setup");
+        modal.remember_settings_row(2, origin, successor);
+        assert_eq!(modal.return_row(PinModalOutcome::Pending), None);
+        assert_eq!(modal.return_row(PinModalOutcome::Cancelled), Some((2, origin)));
+        assert_eq!(modal.return_row(PinModalOutcome::Cancelled), None);
+        modal.remember_settings_row(2, origin, successor);
+        assert_eq!(modal.return_row(PinModalOutcome::Disabled), Some((2, successor)));
+    }
+
+    #[test]
+    fn clear_hit_target_does_not_overlap_the_modal_body() {
+        for (width, height, scale) in [(1280., 800., 1.), (800., 480., 1.5), (300., 100., 2.)] {
+            let full = Rect::from_min_size(pos2(5., 7.), vec2(width, height));
+            let (body, footer) = clear_control_layout(full, scale);
+            assert_eq!(body.top(), full.top());
+            assert_eq!(body.bottom(), footer.top());
+            assert_eq!(footer.bottom(), full.bottom());
+            assert!(footer.height() > 0. && body.height() > 0.);
+            assert!(!body.contains(footer.center()));
+        }
     }
 
     #[test]
@@ -1470,6 +1638,12 @@ mod tests {
         assert!(!modal.backspace());
         assert!(modal.feedback.is_none() && modal.error_started_at.is_none());
         modal.record_entry_error(PinFeedback::WrongAttempts { remaining: 1 });
+        let wrong = modal.display_feedback(color, color, color).unwrap().0;
+        assert_eq!(wrong, t!("Incorrect PIN. {n} attempts remaining.", n = 1));
+        assert_ne!(wrong, t!("The PINs do not match. Start again."));
+        let now = modal.error_started_at.unwrap();
+        assert_eq!(modal.error_animation(now, true), None);
+        assert_eq!(modal.error_animation(now, false), Some(0.0));
         assert!(modal.push_digit(1, &ctrl, 11));
         assert!(modal.feedback.is_none() && modal.error_started_at.is_none());
     }
@@ -1624,7 +1798,7 @@ mod tests {
 
         ctrl.lock();
         let mut remove = PinLockModal::open(PinModalPurpose::VerifyToDisable, 102);
-        remove.set_persist_path(path);
+        remove.set_persist_path(path.clone());
         assert_eq!(enter(&mut remove, &mut ctrl, 2, 102), PinModalOutcome::Pending);
         assert!(ctrl.is_configured());
         assert_eq!(ctrl.failed_attempts(), 1);
@@ -1633,12 +1807,27 @@ mod tests {
         assert!(pending.is_none());
 
         let outcome = enter(&mut remove, &mut ctrl, 1, 103);
-        assert_eq!(outcome, PinModalOutcome::Disabled);
-        assert!(!ctrl.is_configured());
+        assert_eq!(outcome, PinModalOutcome::Pending);
+        assert!(ctrl.is_configured());
+        assert_eq!(ctrl.state(), PinLockState::Locked);
         assert_eq!(remove.entered_len(), 0);
-        assert_eq!(remove.status_notice(), Some(warning));
+        assert_eq!(remove.status_notice(), Some(PinLockModal::retained_notice()));
         remove.queue_disabled_notice(outcome, &mut pending);
-        assert_eq!(pending.as_deref(), Some(warning));
+        assert!(pending.is_none());
+        let mut unlock = PinLockModal::open(PinModalPurpose::Unlock, 104);
+        unlock.set_persist_path(path);
+        assert_eq!(enter(&mut unlock, &mut ctrl, 1, 104), PinModalOutcome::Pending);
+        assert!(ctrl.is_configured());
+        assert_eq!(ctrl.state(), PinLockState::Locked);
+        assert_eq!(unlock.entered_len(), 0);
+        assert_eq!(unlock.status_notice(), Some(PinLockModal::retained_notice()));
+        assert!(!ctrl.can_access_surface(crate::bigpicture::system::family_pin::RestrictedSurface::Settings));
+        // A modal must also refuse to rotate a pre-existing PIN after a
+        // session relock; it must not treat either typing or failed I/O as an unlock.
+        let mut rotation = PinLockModal::open(PinModalPurpose::ConfigureNew, 105);
+        assert_eq!(enter(&mut rotation, &mut ctrl, 3, 105), PinModalOutcome::Cancelled);
+        assert_eq!(ctrl.state(), PinLockState::Locked);
+        assert!(ctrl.is_configured());
         assert_eq!(std::fs::read(blocker).unwrap(), b"unchanged");
     }
 

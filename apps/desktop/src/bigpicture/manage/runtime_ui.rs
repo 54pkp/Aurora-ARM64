@@ -80,6 +80,11 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    #[cfg(target_os = "linux")]
+    pub(super) fn dismiss_tools(&mut self) -> bool {
+        std::mem::take(&mut self.tools_open)
+    }
+
     /// Reset both cached probe and expanded UI when switching games or accounts.
     pub(super) fn clear(&mut self) {
         #[cfg(target_os = "linux")]
@@ -427,6 +432,14 @@ fn save_device_preset_preserving(
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub(super) fn tool_entry_index(choices: &[ToolOption], saved: Option<&str>, valid: bool) -> Option<usize> {
+    if valid && let Some(i) = choices.iter().position(|opt| choice_matches(saved, opt.value.as_deref())) {
+        return Some(i);
+    }
+    choices.iter().position(|opt| opt.value.is_none())
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
     match (saved, option) {
         (None, None) => true,
@@ -495,7 +508,8 @@ pub(super) fn show(
     let inner_x = left + 18.0 * s;
     let right_x = card.right() - 18.0 * s;
     let label_w = (width * 0.36).max(160.0 * s);
-    let value_w = (width - label_w - 48.0 * s).max(120.0 * s);
+    let label_w = label_w.min((width - 48.0 * s).max(1.0) * 0.48);
+    let value_w = (width - label_w - 48.0 * s).max(1.0);
     paint::line(
         ui.painter(),
         pos2(inner_x, *y + 14.0 * s),
@@ -577,6 +591,7 @@ pub(super) fn show(
         icons::WINDOWS
     };
     let tool_value = current_tool_summary(&snap);
+    let mut just_opened = false;
     if runtime_row(
         bp,
         ui,
@@ -590,12 +605,13 @@ pub(super) fn show(
     .activated
     {
         bp.manage.runtime.tools_open = !bp.manage.runtime.tools_open;
+        just_opened = bp.manage.runtime.tools_open;
     }
     *y += row_step;
 
     if bp.manage.runtime.tools_open {
         let indent = 20.0 * s;
-        let sub_w = (width - indent).max(200.0 * s);
+        let sub_w = (width - indent).max(1.0);
         let sub_h = 52.0 * s;
         let sub_step = 58.0 * s;
         let choices = tool_choices(
@@ -610,6 +626,11 @@ pub(super) fn show(
             *y = paint::wrapped(ui.painter(), pos2(left + indent, *y),
                 t!("No installed Proton versions found."), w::font(17.5 * s), text_dim,
                 sub_w, usize::MAX).bottom() + 10.0 * s;
+        }
+        if just_opened && let Some(index) = tool_entry_index(&choices, snap.config.compat_tool.as_deref(), snap.resolution.selected_tool_valid) {
+            // Focus only: opening or dismissing cannot rewrite the saved tool.
+            bp.focus.redirect_direction(Id::unique(("bp-manage-compat-choice", id, choices[index].value.as_deref())));
+            ui.ctx().request_repaint();
         }
         for opt in choices {
             let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
@@ -642,6 +663,7 @@ pub(super) fn show(
                 &status,
             )
             .activated
+                && !just_opened
                 && !busy
                 && !selected
             {
@@ -663,7 +685,7 @@ pub(super) fn show(
     let inline_refresh = !external_tool_picker && bp.manage.runtime.tools_open;
     if remedy.is_some() || inline_refresh {
         let (x, w, h, step) = if inline_refresh {
-            (left + 20.0 * s, (width - 20.0 * s).max(200.0 * s), 52.0 * s, 64.0 * s)
+            (left + 20.0 * s, (width - 20.0 * s).max(1.0), 52.0 * s, 64.0 * s)
         } else {
             (left, width, row_h, row_step)
         };
@@ -863,7 +885,7 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
 
     if bp.manage.runtime.emulation_open {
         let indent = 20.0 * s;
-        let sub_w = (width - indent).max(200.0 * s);
+        let sub_w = (width - indent).max(1.0);
         let sub_h = 52.0 * s;
         let sub_step = 58.0 * s;
         for preset in SELECTABLE_DEVICE_PRESETS {
@@ -1040,6 +1062,18 @@ mod tests {
         assert_eq!(binary_label(BinaryKind::LinuxX86_64ViaFex), t!("Linux x86-64 via FEX"));
         assert_eq!(binary_label(BinaryKind::WindowsX64ViaProtonFex), t!("Windows x64 via Proton + FEX"));
         assert_eq!(binary_label(BinaryKind::Unknown), t!("Not detected"));
+    }
+
+    #[test]
+    fn wave21b_both_picker_paths_focus_automatic_without_changing_stale_choices() {
+        let mut rows = tool_choices(true, true, Some("Proton"), &sample_tools());
+        rows.swap(0, 1); // Use the semantic Automatic option, not a presumed ordinal.
+        let missing = Some("removed version");
+        assert_eq!(tool_entry_index(&rows, missing, false), Some(1));
+        assert_eq!(tool_entry_index(&rows, missing, true), Some(1));
+        assert_eq!(tool_entry_index(&rows, Some(client::NATIVE), false), Some(1));
+        assert_eq!(tool_entry_index(&rows, Some(client::NATIVE), true), Some(0));
+        assert_eq!(tool_entry_index(&[], missing, false), None);
     }
 
     #[test]

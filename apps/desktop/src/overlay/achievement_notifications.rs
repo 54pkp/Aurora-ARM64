@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::ToastPlacement;
+#[cfg(test)]
 use crate::bigpicture::system::notif_rules::ToastCorner;
 use egui::{Align, Align2, CornerRadius, Margin, Rect, Stroke, vec2};
 use i18n::t;
@@ -233,6 +234,7 @@ impl Notifications {
         (!title.is_empty()).then_some(title)
     }
 
+    #[cfg(test)]
     pub(super) fn show(
         &self, ctx: &egui::Context, theme: &Theme, corner: ToastCorner,
         reduced_motion: bool, overlay_open: bool,
@@ -242,7 +244,7 @@ impl Notifications {
 
     /// Returns the occupied footprint for the ordinary HUD stack, including
     /// Aurora's actual layout height rather than an estimate based on font size.
-    fn show_at(
+    pub(super) fn show_at(
         &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
     ) -> Option<Rect> {
         let achievement = self.queue.front().filter(|_| self.visible())?;
@@ -250,15 +252,12 @@ impl Notifications {
         if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
             return None;
         }
+        let until = self.expires?;
+        let remaining = until.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() { return None; }
+        let duration_ms = TOAST_DURATION.as_millis() as u32;
+        let elapsed_ms = TOAST_DURATION.saturating_sub(remaining).as_millis() as u32;
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
-            let duration_ms = TOAST_DURATION.as_millis() as u32;
-            let remaining_ms = self
-                .expires
-                .map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u32)
-                .unwrap_or(duration_ms);
-            let elapsed_ms = duration_ms
-                .saturating_sub(remaining_ms)
-                .clamp(1, duration_ms.saturating_sub(1));
             let title = self
                 .displayed_title(achievement)
                 .unwrap_or_else(|| t!("Achievement unlocked").to_string());
@@ -295,12 +294,14 @@ impl Notifications {
             // Reserve the resting slot even during an almost-transparent fade.
             return Some(skin::compute_toast_rect_in_corner(content, placement.anchor, 0.0));
         }
+        let alpha = crate::bigpicture::steam_skin_overlay::toast_alpha_and_tick(ctx, elapsed_ms, duration_ms);
         let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
         let text_w = (max_w - 76.0).max(100.0);
         let area = placement.area(egui::Id::unique("overlay-achievement-notification"), 20.0, 22.0)
             .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
                 ui.set_clip_rect(ui.clip_rect().intersect(content));
                 egui::Frame::new()
                     .fill(theme.raised)
@@ -358,13 +359,14 @@ mod tests {
                 notices.expires = Some(Instant::now() + Duration::from_secs(3));
                 let render = || {
                     let mut achievement = None;
-                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, true);
                         achievement = notices.show_at(ui.ctx(), &theme, placement, true);
                         render_toasts_hud(
-                            &toasts, false, steam, ui.ctx(), &theme, 1.0, true, placement.after(achievement), true,
+                            &toasts, false, steam, ui.ctx(), &theme, 1.0, true, placement.after(achievement), true, false,
                         );
                     });
+                    out.textures_delta.clear(); // No GPU in the shape fixture.
                     (achievement.expect("achievement footprint"), out)
                 };
                 let _ = render(); // egui Area measures itself on its first pass.
@@ -516,9 +518,10 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             let _ = n.show(ui.ctx(), &Theme::default(), ToastCorner::BottomRight, false, false);
         });
+        out.textures_delta.clear();
         let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,

@@ -5449,3 +5449,19 @@
 # Wave 18A (slot-04)
 "System clock is healthy." = "系统时间正常。"
 "Unavailable|R5 command" = "不支持"
+
+# Wave 21A (slot-02)
+"Enter the 6-digit Bluetooth passkey" = "输入 6 位数字蓝牙配对码"
+"Enter the Bluetooth PIN (1–16 printable ASCII characters)" = "输入蓝牙 PIN（1 至 16 个可打印 ASCII 字符）"
+"Enter code" = "输入配对码"
+
+# Wave 21B (slot-06)
+"Could not save this change. Protection remains on." = "无法保存此更改。保护仍然开启。"
+
+# Wave 21B (slot-10)
+"npu_update_status [false] and check_npu_update [3600]: external update probes. Deny by default; approve only this call. This does not allow hardware writes." = "npu_update_status [false] 和 check_npu_update [3600] 是外部更新探测。默认拒绝；确认仅对本次调用有效，不授予硬件写入权限。"
+"No saved notification settings were found. Using defaults." = "未找到已保存的通知设置，正在使用默认设置。"
+"Saved notification settings are damaged. Showing the active policy." = "已保存的通知设置已损坏，当前显示的是实际生效的设置。"
+"Not saved. The previous notification settings are still active for this session." = "未保存。本次会话仍使用原有通知设置。"
+"The downloads extension is unavailable. Its settings cannot be changed." = "下载扩展不可用，无法更改该扩展的设置。"
+"Region list unavailable." = "地区列表不可用。"

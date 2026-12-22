@@ -1516,7 +1516,13 @@ struct LibraryGridFocusObservation {
     tab: LibraryTab,
     collection: Option<CollectionKey>,
     focused: Option<(Id, usize)>,
+    anchor: Option<super::super::screens::library_search::GridAnchor<Id>>,
     revealing: Option<Id>,
+}
+
+pub(crate) fn forget_grid_focus(ui: &Ui, in_game: bool) {
+    let key = Id::unique(("bp-steam-library-repacked-focus", in_game));
+    ui.ctx().data_mut(|d| d.remove::<LibraryGridFocusObservation>(key));
 }
 
 /// A facet/catalog repack can retain an AppId but move it out of the view.
@@ -1526,7 +1532,7 @@ struct LibraryGridFocusObservation {
 fn recover_repacked_game_focus(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
     focus: Option<(Id, usize)>, card: impl Fn(usize) -> Rect, row: impl Fn(usize) -> usize,
-    interact: Rect, defer_reveal: bool,
+    interact: Rect, defer_reveal: bool, replaced: bool,
 ) -> Option<Id> {
     if !ui.is_enabled() || model.search_open || !interact.is_positive() {
         // A drawer or text entry must not overwrite the last interactive layout.
@@ -1542,7 +1548,7 @@ fn recover_repacked_game_focus(
         let hidden = !rect.intersect(interact).is_positive();
         let relocated = previous.focused.is_some_and(|(old_id, old_row)|
             old_id == id && old_row != row(index));
-        if !hidden || (!relocated && previous.revealing != Some(id)) {
+        if !hidden || (!replaced && !relocated && previous.revealing != Some(id)) {
             return None;
         }
         if !defer_reveal {
@@ -1557,6 +1563,8 @@ fn recover_repacked_game_focus(
     });
     ui.ctx().data_mut(|data| data.insert_temp(key, LibraryGridFocusObservation {
         tab: model.active_tab, collection, focused: focus.map(|(id, index)| (id, row(index))), revealing,
+        anchor: focus.and_then(|(_, index)| super::super::screens::library_search::GridAnchor::at(
+            index, model.games.len(), |i| model.games[i].focus_id)),
     }));
     revealing
 }
@@ -1655,8 +1663,24 @@ fn draw_capsule_grid(
         }
         packed
     });
-    let focused = bp.focus.current
-        .and_then(|id| ids.iter().position(|&item| item == id).map(|index| (id, index)));
+    let mut focused = bp.focus.current.and_then(|id|
+        ids.iter().position(|&item| item == id).map(|index| (id, index)));
+    let mut replaced = false;
+    if focused.is_none() && ui.is_enabled() && !model.search_open && !bp.focus.by_pointer
+        && let Some(current) = bp.focus.current
+    {
+        let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+        let old = ui.ctx().data(|d| d.get_temp::<LibraryGridFocusObservation>(key));
+        if let Some(anchor) = old.filter(|o| o.tab == model.active_tab
+            && o.collection.as_ref() == model.drilled_collection.as_ref().map(|(k, _)| k)).and_then(|o| o.anchor)
+            && let Some(next) = anchor.replacement(Some(current), ids.len(), |i| ids[i])
+        {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(next);
+            focused = ids.iter().position(|&id| id == next).map(|i| (next, i));
+            replaced = true;
+        }
+    }
     let jump = if let Some(packed) = &shelves {
         if input.lt == input.rt || model.search_open { None } else {
             let page_rows = (clip.height() / row_h).floor().max(1.0) as usize;
@@ -1677,7 +1701,7 @@ fn draw_capsule_grid(
         || (ui.rect_contains_pointer(input.view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
     let recovering = recover_repacked_game_focus(
         bp, ui, model, focused, tile, row_of, clip.intersect(input.view),
-        manual_scroll || jump.is_some(),
+        manual_scroll || jump.is_some(), replaced,
     );
     if !model.search_open {
         bp.preferred = Some(model.games[0].focus_id);
@@ -4817,6 +4841,32 @@ mod tests {
         assert_eq!(first_return_pos, before_pos);
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(bp.focus.focused().unwrap().0, before_rect);
+    }
+
+    #[test]
+    fn wave21_favorite_removed_during_reorder_preserves_neighbor_without_replaying_a() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (mut model, cols, _) = multirow_fixture(view);
+        model.active_tab = LibraryTab::Favorites;
+        let cards = model.games.iter().map(|g| (g.app_id, FixtureArt::Missing, FixtureArt::Missing))
+            .collect::<Vec<_>>();
+        let (_cover, _) = install_fixture_covers(&ctx, &cards);
+        let index = cols + 1;
+        let selected = model.games[index].focus_id;
+        let neighbor = model.games[index + 1].focus_id;
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::super::Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(selected);
+        multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        model.games.remove(index);
+        model.games.reverse();
+        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(action.is_none());
+        assert_eq!(bp.focus.current, Some(neighbor));
+        assert!(bp.focus.exists(neighbor));
     }
 
     #[test]

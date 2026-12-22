@@ -10,6 +10,19 @@
 
 回填时以有记录的实际范围为准。即使场景已通过，也不推定扩展条件全部通过。遇到相反实测时记录版本、入口与复现条件，分别复核受影响的功能和原场景。更新两份清单后运行 `python tools/odin3-progress.py`，提交前用 `--check` 核对。
 
+## Wave 18–19 实机回填
+
+以下记录来自 Odin 3 的两次 QA-v3 验收。构建提交已在 Git 中核对，包 SHA 前缀取自现场回执。表中列出复核过的原始截图；调用日志、手柄操作过程和审计数值另注明为现场回执，本次没有重新操作设备。
+
+| 构建与项目 | 实机观察 | 验收结论 |
+| --- | --- | --- |
+| `aurora.wave18`（`97f1d320`，包 SHA `f3a55238`）· 存储与通知 | QA 用手柄进入「设置 → 存储空间」，`w18-10-storage-add-btn.jpg` 可见「添加 Aurora 游戏库」。在「设置 → 通知」展开位置下拉框，`w18-11-notif-corner-dropdown.jpg` 显示右下、右上、左下、左上（`ToastCorner::TopLeft`）；当时勾选的是右下。 | 通过的是入口和选项展示，不是已添加库、已向左上角投递通知或游戏内成就已同步。L10.04/.05/.08/.11 保持受阻，G13、N05 不追加通过项。 |
+| Wave 18 · Wine Cellar / Armada Control | `w18-03-wc-compat-list.jpg` 显示 Wine Cellar 仍在 Preparing，Aurora 提示本机后端不可用。现场回执：Wine Cellar 0.1.7 的验证已越过 `NotLoaderOwned`，改为 `WrongOwner`。Armada Control 0.1.0 的 `w18-09-armada-ctrl-mid.jpg` 仍显示 `get_initial_config []` 单次权限提示。 | P05a.02 未取得可用的兼容工具列表；P02a/b 的会话信任未覆盖上述方法。未将权限提示当成调用成功。 |
+| `aurora.wave19`（`ccd983db`，包 SHA `d974ea93`）· LSFG-VK + SGSR | `w19-01-lsfg-panel.jpg` 的原装面板可见「信息 / LSFG / Odin3 / SGSR / 帧数优化」五个页签。信息页明示「Vulkan 层未就绪」「SGSR 独立模式」、补帧关闭（Odin R44 H2.9）、输出 1920 × 1080／原生直出、运行库与超大核等待 Vulkan 层。`w19-02-lsfg-mid.jpg` 为向下滚动后的同页，含简体中文 / English 切换控件和逐游戏配置区；截图中仍选中简体中文。QA 回执记录纯手柄滚动正常，该次操作未出现 fatal JS error。 | **P06d.03 全局状态通过**：未运行游戏时，全局模式、关闭状态与等待条件均有实际画面。没有活动游戏、实时原生／补帧帧率对照或设置写入／回退证据；其余相关受阻项不转绿。 |
+| Wave 19 · Vela 0.25.1 | 据现场回执，系统页的 `npu_update_status [false]` 已触发 `/var/lib/vela-npu/vela-npu-update.sh --check`；`w19-03-vela-sys-top.jpg` 显示后续阻塞是 `check_npu_update [3600]` 的授权提示。 | 该图不证明已批准调用、完成更新或切换模型；P09a.04 仍缺真实游戏中的模型切换与输出读回。 |
+
+两次现场回执均记录 `ZERO_PANEL_DPU_ERRORS` 基线 15、增量 0，289 份 Steam VDF 为 `VDF_OK`，正式安装目录 0 改动。它们是验收期间的记录，不是本次文档核对新测的结果。本轮仅新增 P06d.03 一项：小功能 **634/845**，完整场景仍为 **58/118**。
+
 ## Wave 16–17 实机回填
 
 以下按 Odin 3 QA-v3 的 Wave 16、17 回执归档。构建提交可在 Git 中核对；包和已部署 `host.js` 的 SHA 前缀取自现场回执。本次复核了表中列出的原始实屏，未重新操作设备。截图、现场日志摘要和仍缺的逐条读数分别标明。

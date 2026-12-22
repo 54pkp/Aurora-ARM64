@@ -1692,7 +1692,7 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
         session.answer(prompt.id, bluez_manager::BtPairDecision::Reject);
     }
     bp.settings.cancel_bt_pair();
-    if active { restore_modal_origin(bp, origin); }
+    if active { bp.osk.reset_focus(); restore_modal_origin(bp, origin); }
     active
 }
 
@@ -1717,6 +1717,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         bp.settings.cancel_bt_pair();
         if let Some(modal) = shown {
             bp.focus.take_press();
+            bp.osk.reset_focus();
             restore_modal_origin(bp, modal.origin);
             return true;
         }
@@ -1726,6 +1727,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     let Some(prompt) = prompt else {
         if let Some(modal) = bp.settings.bt_pair_modal.take() {
             bp.focus.take_press();
+            bp.osk.reset_focus();
             restore_modal_origin(bp, modal.origin);
             return true; // Do not let the closing prompt activate the device row below.
         }
@@ -1743,6 +1745,10 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         _ => BtPairModal { prompt, origin, fresh: true, pointer_armed: false },
     };
     use bluez_manager::BtPairPromptKind::*;
+    if modal.prompt.kind.input() {
+        show_bt_pair_entry(bp, ui, f, &session, modal);
+        return true;
+    }
     let can_confirm = !matches!(modal.prompt.kind, DisplayPasskey { .. });
     bp.focus.current = Some(pair_focus(modal.fresh, bp.focus.current, cancel, can_confirm.then_some(confirm)));
     if modal.fresh { bp.focus.take_press(); }
@@ -1760,6 +1766,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
     let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
     let (title, value, size, instructions) = match modal.prompt.kind {
+        RequestPasskey | RequestPinCode => unreachable!("handled by input modal"),
         ConfirmPasskey(key) => (t!("Confirm Bluetooth pairing"), bluez_manager::format_passkey_six_digits(key),
             34.0, t!("Check that both devices show the same code.").to_owned()),
         AuthorizeJustWorks => (t!("Confirm Bluetooth pairing"), t!("Pair this device?").to_owned(),
@@ -1800,9 +1807,128 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     true
 }
 
+// Cancel is the initial focus. Closing the keyboard with Done is not consent
+// to send a code: only a separate press on Pair answers the Agent1 request.
+fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    session: &bluez_manager::BtPairSession, mut modal: BtPairModal) {
+    use bluez_manager::{BtPairDecision, BtPairPromptKind};
+    use crate::bigpicture::osk;
+    let id = modal.prompt.id;
+    let kind = modal.prompt.kind;
+    let Some(mut entry) = session.take_entry(id) else {
+        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin); return;
+    };
+    let (cancel, edit, confirm) = (Id::unique(("bt-input-cancel", id)),
+        Id::unique(("bt-input-edit", id)), Id::unique(("bt-input-submit", id)));
+    let valid = kind.accepts_text(&entry.text);
+    let screen = ui.ctx().content_rect();
+    let s = f.s;
+    let p = ui.painter().clone();
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
+    let height = if entry.editing { (screen.height() - osk::overlay_height(screen, s, &bp.osk)).max(0.) }
+        else { screen.height() };
+    let card = Rect::from_center_size(pos2(screen.center().x, screen.top() + height * 0.5),
+        vec2((570. * s).min(screen.width()), (290. * s).min(height)));
+    p.rect_filled(card, paint::radius(10. * s), f.t.surface);
+    let pos = |x: f32, y: f32| pos2(card.left() + x * card.width(), card.top() + y * card.height());
+    let title = if kind == BtPairPromptKind::RequestPasskey { t!("Enter the 6-digit Bluetooth passkey") }
+        else { t!("Enter the Bluetooth PIN (1–16 printable ASCII characters)") };
+    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
+    for (y, line, size) in [(0.12, title.to_owned(), 21.), (0.28, name, 18.),
+        (0.41, modal.prompt.mac.clone(), 16.)] {
+        paint::line(&p, pos(0.5, y), Align2::CENTER_CENTER, &line,
+            w::font_semibold(size * s), f.t.text, card.width() * 0.93);
+    }
+    let field = Rect::from_center_size(pos(0.5, 0.58), vec2(card.width() * 0.86, card.height() * 0.20));
+    p.rect_filled(field, paint::radius(5. * s), f.t.surface_hover);
+    let mut decision = None;
+    if modal.fresh { bp.focus.take_press(); bp.focus.redirect_direction(cancel); }
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc {
+        decision = Some(BtPairDecision::Reject);
+    } else if entry.editing {
+        bp.osk.sync_target(edit, &entry.text);
+        bp.osk.allow_pinyin(false);
+        // Do not normalize partial/oversized pasted credentials into valid ones.
+        ui.ctx().input_mut(|i| i.events.retain(|e| match e {
+            egui::Event::Text(v) | egui::Event::Paste(v) => kind.permits_draft(v),
+            _ => true,
+        }));
+        let before = entry.text.clone();
+        osk::edit_physical_segment(&mut bp.osk, &mut entry.text, ui.ctx(), false, false, false, false);
+        if !kind.permits_draft(&entry.text) { entry.text = before; }
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let press = bp.focus.take_press();
+        let input = osk::OskInput { confirm: !enter && press, dir: bp.focus.last_dir,
+            x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
+        let mut close = enter;
+        for action in osk::draw_overlay(&mut bp.osk, ui, &f.t, s, screen, f.now, t!("Done"), input) {
+            if let osk::OverlayAction::Char(c) = &action {
+                let mut buf = [0; 4];
+                if !kind.permits_draft(c.encode_utf8(&mut buf)) { continue; }
+            }
+            let cap = if kind == BtPairPromptKind::RequestPasskey { 6 } else { 16 };
+            let out = osk::apply_overlay_action(&mut bp.osk, &mut entry.text, action, Some(cap), false);
+            // Never perform clipboard, function-key, or other external side effects.
+            if out.hide || out.submitted { close = true; break; }
+        }
+        if close {
+            bp.osk.reset_focus(); entry.editing = false; modal.pointer_armed = false; bp.focus.redirect_direction(edit);
+        }
+    } else {
+        if ![Some(cancel), Some(edit), valid.then_some(confirm)].contains(&bp.focus.current)
+            || bp.focus.current.is_none() { bp.focus.redirect_direction(cancel); }
+        bp.preferred = Some(cancel);
+        for (key, rect, label) in [
+            (cancel, Rect::from_center_size(pos(0.27, 0.85), vec2(card.width()*0.40, card.height()*0.17)), t!("Cancel")),
+            (edit, field, ""),
+            (confirm, Rect::from_center_size(pos(0.73, 0.85), vec2(card.width()*0.40, card.height()*0.17)), t!("Pair")),
+        ] {
+            let enabled = key != confirm || valid;
+            let controller = bp.focus.controller_press_on(key);
+            let hit = enabled.then(|| bp.focus.item(ui, key, rect, screen, Place::Bar));
+            let focused = hit.as_ref().is_some_and(|h| h.focused);
+            p.rect_filled(rect, paint::radius(5. * s), if focused { f.t.accent } else { f.t.surface_hover });
+            if key != edit { p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18.*s),
+                if focused { f.t.on_accent } else if enabled { f.t.text } else { f.t.text_dim }); }
+            if !modal.fresh && (controller || modal.pointer_armed) && hit.is_some_and(|h| h.activated) {
+                if key == cancel { decision = Some(BtPairDecision::Reject); break; }
+                if key == edit { entry.editing = true; bp.osk.reset_focus(); }
+                if key == confirm { decision = kind.submit(std::mem::take(&mut entry.text)); break; }
+            }
+        }
+    }
+    let mask = "•".repeat(entry.text.len());
+    p.text(field.center(), Align2::CENTER_CENTER,
+        if mask.is_empty() { t!("Enter code") } else { mask.as_str() }, w::font_semibold(20.*s), f.t.text);
+    if let Some(decision) = decision {
+        session.answer(id, decision);
+        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin);
+    } else if session.return_entry(id, entry) {
+        modal.fresh = false;
+        if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
+        bp.settings.bt_pair_modal = Some(modal);
+    } else {
+        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin);
+    }
+}
+
 // Pure input ownership rules, shared with off-device fixtures.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_y_route(open: bool, y: bool) -> (bool, bool) { (open && y, !open && y) }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_mask(text: &str, visible: bool) -> String {
+    if visible { text.to_owned() } else { "•".repeat(text.chars().count()) }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_retry_focus(bp: &mut BigPicture, active_field: u8) {
+    let field = wifi_field(active_field);
+    bp.osk.reset_focus();
+    bp.focus.redirect_direction(field);
+    bp.preferred = Some(field);
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_back_layer(open: &mut bool) -> bool {
@@ -1943,17 +2069,18 @@ pub(super) fn show_wifi_modal(
                     }
                     *submitted_at = None;
                     *error = Some(t!("Could not connect. Check the network and try again.").into());
-                    bp.focus.current = Some(wifi_field(*active_field));
+                    wifi_retry_focus(bp, *active_field);
                 } else if at.elapsed() >= Duration::from_secs(25) {
                     *submitted_at = None;
                     *error = Some(t!("Wi-Fi connection not confirmed.").into());
-                    bp.focus.current = Some(wifi_field(*active_field));
+                    wifi_retry_focus(bp, *active_field);
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(150));
             }
             let waiting = submitted_at.is_some();
             let was_open = *osk_open;
-            let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y);
+            let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y && !waiting);
+            let toggle_visibility = toggle_visibility && (!*hidden || (!*open_network && *active_field == 1));
             let osk_h = if was_open { crate::bigpicture::osk::overlay_height(screen, s, &bp.osk) } else { 0. };
             let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
             let card_h = if *hidden && !was_open { 350.0 * s } else if *hidden { 296.0 * s } else { 236.0 * s };
@@ -2036,7 +2163,7 @@ pub(super) fn show_wifi_modal(
                 if *hidden {
                     let opt = Rect::from_min_size(pos2(row.left(), connect_rect.top() - field_h - 6.0 * s), vec2(field_w, field_h));
                     let hit = bp.focus.item(ui, open_id, opt, screen, Place::Bar);
-                    if hit.activated && !waiting { *open_network = !*open_network; }
+                    if hit.activated && !waiting { *open_network = !*open_network; *show_psk = false; }
                     p.rect_filled(opt, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
                     let mark = if *open_network { "[x]" } else { "[ ]" };
                     p.text(opt.center(), Align2::CENTER_CENTER, format!("{mark} {}", t!("Open network (no password)")),
@@ -2049,7 +2176,7 @@ pub(super) fn show_wifi_modal(
                     p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18. * s),
                         if hit.focused { f.t.on_accent } else { text_col });
                     if !waiting && hit.activated {
-                        if id == toggle { if !toggle_visibility { *show_psk = !*show_psk; } }
+                        if id == toggle { if !toggle_visibility && !*open_network { *show_psk = !*show_psk; } }
                         else { submit = true; }
                     }
                 }
@@ -2059,11 +2186,7 @@ pub(super) fn show_wifi_modal(
             if psk_active {
                 p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
             }
-            let masked_psk: String = if *show_psk {
-                psk.clone()
-            } else {
-                "•".repeat(psk.chars().count())
-            };
+            let masked_psk = wifi_mask(psk, *show_psk);
             crate::bigpicture::osk::paint_single_line_field(
                 &p,
                 psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
@@ -2113,7 +2236,7 @@ pub(super) fn show_wifi_modal(
                 // Allow the editor to consume Enter to finish preedit.
                 let mut next = physical_submit && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 for action in crate::bigpicture::osk::draw_overlay(
-                    &mut bp.osk, ui, &f.t, s, screen, f.now, t!("Connect"), osk_input,
+                    &mut bp.osk, ui, &f.t, s, screen, f.now, if *hidden && *active_field == 0 && !*open_network { t!("Next") } else { t!("Connect") }, osk_input,
                 ) {
                     let password = !*hidden || *active_field == 1;
                     let tgt = if password { &mut *psk } else { &mut *ssid };
@@ -2133,7 +2256,8 @@ pub(super) fn show_wifi_modal(
                 if next && *osk_open {
                     if *hidden && *active_field == 0 {
                         if let Err(msg) = net_diag::validate_wifi_ssid(ssid) { *error = Some(msg.into()); }
-                        else { *active_field = 1; *error = None; }
+                        else if *open_network { submit = true; }
+                        else { *active_field = 1; *show_psk = false; *error = None; }
                     } else { submit = true; }
                 }
             }
@@ -2154,7 +2278,7 @@ pub(super) fn show_wifi_modal(
                     *error = Some(t!("Another Wi-Fi change is pending.").into());
                 } else {
                     *submitted_at = Some((Instant::now(), bp.sys_status.controls.wifi_status.clone(), false));
-                    *error = Some(t!("Connecting…").into()); *osk_open = false;
+                    *error = Some(t!("Connecting…").into()); *osk_open = false; *show_psk = false;
                     let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
                     bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, *hidden, ui.ctx());
                     bp.focus.current = Some(wifi_field(*active_field));
@@ -2536,6 +2660,28 @@ mod wave8_settings_tests {
         assert!(wifi_back(&mut bp));
         assert!(bp.settings.wifi_modal.is_none());
         assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[test]
+    fn hidden_wifi_mask_retry_and_cancel_keep_target() {
+        let raw = "Føø 密";
+        assert_eq!(wifi_mask(raw,false).chars().count(), raw.chars().count());
+        assert_eq!(wifi_mask(raw,true),raw);
+        assert!(!wifi_mask(raw,false).contains('密'));
+        for (open,y,expected) in [(true,true,(true,false)), (false,true,(false,true)), (true,false,(false,false))] {
+            assert_eq!(wifi_y_route(open,y), expected);
+        }
+        let mut bp = BigPicture::default();
+        let origin = Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden"));
+        bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
+            security: net_diag::WifiSecurity::Wpa2, psk: raw.into(), hidden: true, active_field: 1,
+            osk_open: false, open_network: false, origin, submitted_at: None, show_psk: false, error: None });
+        wifi_retry_focus(&mut bp,1);
+        assert_eq!(bp.focus.current,Some(wifi_field(1)));
+        assert_eq!(bp.preferred,Some(wifi_field(1)));
+        assert!(wifi_back(&mut bp));
+        assert_eq!(bp.focus.current,Some(origin));
+        assert!(bp.settings.wifi_modal.is_none());
     }
 
     #[test]

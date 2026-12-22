@@ -76,7 +76,7 @@ pub(super) enum PendingChange {
     /// User-reordered plugin order persisted in Aurora's config without
     /// overwriting Decky Loader's `settings.json`.
     AuroraOrder(Vec<String>),
-    ClearQuarantine(String),
+    ClearQuarantine(QuarantineReview),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -98,6 +98,7 @@ enum Notice {
     Ready,
     Expired,
     Verified,
+    ReadbackMismatch,
     Queued,
     Unknown,
     Failed(Failure),
@@ -162,6 +163,64 @@ fn lock_health_guard() -> MutexGuard<'static, HealthGuard> {
     shared_health_guard().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// One token per current quarantine. An old confirmation cannot release a new
+// quarantine of an identically named package, even with the same crash count.
+fn quarantine_tokens() -> MutexGuard<'static, std::collections::BTreeMap<String, Arc<()>>> {
+    static TOKENS: OnceLock<Mutex<std::collections::BTreeMap<String, Arc<()>>>> = OnceLock::new();
+    TOKENS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RetryIdentity { version: String, root: bool, api: Option<u32> }
+
+pub(super) struct QuarantineReview {
+    name: String,
+    identity: Option<RetryIdentity>,
+    token: Option<Arc<()>>,
+}
+
+impl QuarantineReview {
+    fn capture(name: String, catalog: Option<&Catalog>) -> Self {
+        let identity = catalog.and_then(|c| c.retry_identity(&name));
+        let guard = lock_health_guard();
+        let token = (!is_npu_protected(&name) && guard.is_quarantined(&name))
+            .then(|| quarantine_tokens().entry(name.clone()).or_default().clone());
+        Self { name, identity, token }
+    }
+
+    fn current(&self, catalog: &Catalog) -> bool {
+        let guard = lock_health_guard();
+        self.identity.is_some() && self.identity == catalog.retry_identity(&self.name)
+            && guard.is_quarantined(&self.name)
+            && self.token.as_ref().zip(quarantine_tokens().get(&self.name)).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    fn clear(self, catalog: Option<&Catalog>) -> bool {
+        let found = catalog.and_then(|c| c.retry_identity(&self.name));
+        self.clear_identity(found)
+    }
+
+    fn clear_identity(self, found: Option<RetryIdentity>) -> bool {
+        self.identity.is_some() && self.identity == found
+            && self.token.as_ref().is_some_and(|token| clear_quarantine_if(&self.name, Some(token)))
+    }
+}
+
+impl Catalog {
+    fn retry_identity(&self, name: &str) -> Option<RetryIdentity> {
+        if is_npu_protected(name) || self.local.unavailable || self.local.truncated || self.local.unreadable != 0 {
+            return None;
+        }
+        let mut found = self.local.plugins.iter().filter(|p| p.name == name);
+        let plugin = found.next()?;
+        let version = plugin.version.as_ref().filter(|v| super::inventory::displayable(v))?;
+        if found.next().is_some() || self.entries().iter().any(|entry| entry.name == name && entry.version.as_ref() != Some(version)) {
+            return None;
+        }
+        Some(RetryIdentity { version: version.clone(), root: plugin.root, api: plugin.api_version })
+    }
+}
+
 /// Query the current sliding-window health snapshot for `plugin`.
 pub(super) fn plugin_health(plugin: &str) -> PluginHealth {
     lock_health_guard().health(plugin)
@@ -187,9 +246,23 @@ pub(super) fn plugin_quarantine_notice(plugin: &str) -> Option<&'static str> {
 /// user retry (`Retry (un-quarantine)`).
 pub(super) fn clear_plugin_quarantine(plugin: &str) -> bool {
     if is_npu_protected(plugin) { return false; }
-    let previously_quarantined = lock_health_guard().on_user_retry(plugin);
+    clear_quarantine_if(plugin, None)
+}
+
+fn clear_quarantine_if(plugin: &str, expected: Option<&Arc<()>>) -> bool {
+    if is_npu_protected(plugin) { return false; }
+    let mut guard = lock_health_guard();
+    if !guard.is_quarantined(plugin) { return false; }
+    let mut tokens = quarantine_tokens();
+    if expected.is_some_and(|want| tokens.get(plugin).is_none_or(|live| !Arc::ptr_eq(want, live))) {
+        return false;
+    }
+    if !guard.on_user_retry(plugin) { return false; }
+    tokens.remove(plugin);
+    drop(tokens);
+    drop(guard);
     super::host::reset_verified_plugin_backoff(plugin);
-    previously_quarantined
+    true
 }
 
 /// Read-only scan of verified staged rollback backup versions keyed by plugin
@@ -225,7 +298,11 @@ pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
             notice: None,
         };
     }
-    lock_health_guard().record_crash(plugin)
+    let mut guard = lock_health_guard();
+    let was = guard.is_quarantined(plugin);
+    let health = guard.record_crash(plugin);
+    if !was && health.quarantined { quarantine_tokens().insert(plugin.to_owned(), Arc::new(())); }
+    health
 }
 
 /// Record a backend RPC timeout reported by `host/runtime.rs` into the
@@ -439,6 +516,7 @@ fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)>
 }
 
 enum Reply {
+    ReadbackMismatch(manage::LiveMismatch),
     Read(Catalog, bool),
     Queued,
     Unknown,
@@ -547,6 +625,7 @@ pub(super) struct Management {
     grants: Grants,
     notice: Notice,
     stage_receipt: StageReceipt,
+    readback_mismatch: Option<manage::LiveMismatch>,
     refresh_error: Option<Failure>,
     moved_row: Option<Id>,
     suppress: bool,
@@ -1243,7 +1322,7 @@ impl Management {
 
     fn review_quarantine(&mut self, name: String, frame: u64) -> Navigation {
         self.review = Some(Review {
-            plan: PendingChange::ClearQuarantine(name),
+            plan: PendingChange::ClearQuarantine(QuarantineReview::capture(name, self.catalog.as_ref())),
             choice: Choice::ClearQuarantine,
             confirm_id: qa_id("decky-clear-quarantine-confirm").with(frame),
             until: Instant::now() + REVIEW_LIMIT,
@@ -1295,11 +1374,15 @@ impl Management {
                     let reload_name = plan.reload_name().map(str::to_owned);
                     let state = match plan.apply_confirmed().await? {
                         Outcome::Verified(state) => state,
+                        Outcome::ReadbackMismatch(receipt) => return Ok(Reply::ReadbackMismatch(receipt)),
                         Outcome::Unknown => return Ok(Reply::Unknown),
                         Outcome::Queued => return Ok(Reply::Queued),
                     };
                     if let Some(name) = reload_name {
-                        lock_health_guard().on_plugin_reload(&name);
+                        let mut guard = lock_health_guard();
+                        if guard.is_quarantined(&name) { return Ok(Reply::Unknown); }
+                        guard.on_plugin_reload(&name);
+                        drop(guard);
                         super::host::reset_verified_plugin_backoff(&name);
                     }
                     // Reuse the existing Loader readback. Refresh local metadata only.
@@ -1579,7 +1662,7 @@ impl Management {
                         let sync_error = if let Ok(outcome) = &result {
                             if !available() || !stage_view.load(Ordering::Acquire) {
                                 Some(Failure::Session)
-                            } else if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback)
+                            } else if operation != staging::Operation::Uninstall
                                 && plugin_is_quarantined(&outcome.plugin_name)
                             {
                                 Some(Failure::Rejected)
@@ -1696,9 +1779,14 @@ impl Management {
                         self.refresh_error = sync_error;
                         self.stage_receipt = StageReceipt { synced: sync_error.is_none() };
                         if self.stage_receipt.clears_isolation(operation, &outcome.plugin_name) {
-                            lock_health_guard().on_plugin_reload(&outcome.plugin_name);
-                            if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
-                                super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
+                            let mut guard = lock_health_guard();
+                            // Never clear a quarantine raised while the Loader receipt was in flight.
+                            if !guard.is_quarantined(&outcome.plugin_name) {
+                                guard.on_plugin_reload(&outcome.plugin_name);
+                                drop(guard);
+                                if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
+                                    super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
+                                }
                             }
                         }
                         self.notice = Notice::StageApplied {
@@ -1738,10 +1826,14 @@ impl Management {
                 self.armada_tweaks_active = armada_tweaks_active;
                 if writing { Notice::Verified } else { Notice::Ready }
             }
+            Ok(Reply::ReadbackMismatch(receipt)) => {
+                self.readback_mismatch = Some(receipt);
+                Notice::ReadbackMismatch
+            }
             Ok(Reply::Unknown) => Notice::Unknown,
             Ok(Reply::Queued) => Notice::Queued,
             // A failed manual refresh tells us nothing about a previous write.
-            Err(error) if !writing && matches!(self.notice, Notice::Unknown | Notice::Queued) => {
+            Err(error) if !writing && matches!(self.notice, Notice::Unknown | Notice::Queued | Notice::ReadbackMismatch) => {
                 self.refresh_error = Some(error);
                 self.notice
             }
@@ -1964,10 +2056,8 @@ impl Management {
                         self.moved_row = self.selected?.id(self.catalog.as_ref()?);
                     }
                     match review.plan {
-                        PendingChange::ClearQuarantine(name) => {
-                            if !is_npu_protected(&name) && clear_plugin_quarantine(&name) {
-                                self.notice = Notice::QuarantineCleared;
-                            }
+                        PendingChange::ClearQuarantine(ticket) => {
+                            self.notice = if ticket.clear(self.catalog.as_ref()) { Notice::QuarantineCleared } else { Notice::Expired };
                             self.suppress = true;
                             ctx.request_repaint();
                         }
@@ -2178,14 +2268,8 @@ impl Management {
                 }
                 let health = lock_health_guard().health(&plugin_name);
                 if health.quarantined && !is_npu_protected(&plugin_name) {
-                    let notice = health.notice.map(i18n::tr).unwrap_or_else(|| {
-                        t!("This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually.")
-                    });
-                    rows.note(&t!(
-                        "Quarantined ({count} crashes in window): {notice}",
-                        count = health.crashes_in_window,
-                        notice = notice,
-                    ));
+                    rows.note(&controls::quarantine_reason(health));
+                    if let Some(notice) = health.notice { rows.note(i18n::tr(notice)); }
                     let reset_label = t!("Reset quarantine & retry");
                     if rows.button(
                         qa_id("decky-health-reset-detail").with(&plugin_name),
@@ -2222,6 +2306,8 @@ impl Management {
                     names = quarantined.join(", "),
                 ));
                 for plugin_name in quarantined {
+                    let health = plugin_health(&plugin_name);
+                    rows.note(&controls::quarantine_reason(health));
                     let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
                     if rows.button(
                         qa_id("decky-health-reset-list").with(&plugin_name),
@@ -2255,6 +2341,9 @@ impl Management {
                 launch_options: launch_options.as_deref(),
                 armada_tweaks_active: self.armada_tweaks_active,
             };
+            if self.notice == Notice::ReadbackMismatch && let Some(receipt) = &self.readback_mismatch {
+                controls::show_live_mismatch(rows, receipt);
+            }
             let (notice, disk_only) = self.stage_receipt.list_notice(self.notice);
             if let Some(message) = disk_only {
                 rows.note(message);
@@ -3332,6 +3421,33 @@ mod health_and_rollback_tests {
         assert!(clear_plugin_quarantine(plugin));
         assert!(plugin_is_quarantined(sibling));
         assert!(clear_plugin_quarantine(sibling));
+    }
+
+    #[test]
+    fn manual_release_binds_package_identity_and_this_quarantine_without_starting_a_sibling() {
+        let name = "Wave21 isolated synthetic";
+        let other = "Wave21 sibling synthetic";
+        let isolate = |name: &str| {
+            for _ in 0..super::super::health_guard::MAX_CRASHES { record_runtime_crash(name); }
+            record_runtime_rpc_timeout(name);
+        };
+        let id = RetryIdentity { version: "1".into(), root: false, api: Some(1) };
+        let ticket = || { let mut t = QuarantineReview::capture(name.into(), None); t.identity = Some(id.clone()); t };
+        isolate(name); isolate(other);
+        let summary = plugin_health(name);
+        assert!(summary.quarantined && summary.crashes_in_window > 0 && summary.rpc_timeouts_in_window == 1);
+        assert!(!controls::quarantine_reason(summary).is_empty());
+        assert!(!ticket().clear_identity(Some(RetryIdentity { version: "2".into(), ..id.clone() })));
+        assert!(plugin_is_quarantined(name));
+        let obsolete = ticket();
+        assert!(ticket().clear_identity(Some(id.clone())));
+        assert!(plugin_can_load(name) && plugin_is_quarantined(other)); // no Loader RPC or implicit start
+        isolate(name);
+        assert!(!obsolete.clear_identity(Some(id.clone())));
+        assert!(plugin_is_quarantined(name) && plugin_is_quarantined(other));
+        assert!(ticket().clear_identity(Some(id.clone())));
+        assert!(clear_plugin_quarantine(other));
+        assert!(!clear_plugin_quarantine(other));
     }
 
     #[test]

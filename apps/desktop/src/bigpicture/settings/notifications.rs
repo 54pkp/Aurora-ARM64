@@ -6,16 +6,29 @@ pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
 // One notification settings view is active on the UI thread. Reset this
 // diagnostic when a new SettingsState loads; it carries no policy or profile data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotifRead { Saved, FirstUse, Corrupt, Unreadable }
+
+impl NotifRead {
+    fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Saved => None,
+            Self::FirstUse => Some(t!("No saved notification settings were found. Using defaults.")),
+            Self::Corrupt => Some(t!("Saved notification settings are damaged. Showing the active policy.")),
+            Self::Unreadable => Some(t!("Could not read saved notification settings. Showing the active policy.")),
+        }
+    }
+}
+
 thread_local! {
-    static NOTIF_READ_WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Keep the read result independent of a subsequent failed save.
+    static NOTIF_FILE_STATE: std::cell::Cell<(NotifRead, bool)> = const {
+        std::cell::Cell::new((NotifRead::Saved, false))
+    };
 }
 
 fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(err) => return Err(err),
-    };
+    let bytes = std::fs::read(path)?;
     serde_json::from_slice(&bytes)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
@@ -40,11 +53,13 @@ pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy
 fn notif_load_view(
     saved: std::io::Result<notif_rules::NotificationPolicy>,
     active: impl FnOnce() -> notif_rules::NotificationPolicy,
-) -> (notif_rules::NotificationPolicy, bool) {
+) -> (notif_rules::NotificationPolicy, NotifRead) {
     match saved {
-        Ok(policy) => (policy, false),
+        Ok(policy) => (policy, NotifRead::Saved),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Default::default(), NotifRead::FirstUse),
         // Do not silently unmute a user or expose previews on a damaged file.
-        Err(_) => (active(), true),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => (active(), NotifRead::Corrupt),
+        Err(_) => (active(), NotifRead::Unreadable),
     }
 }
 
@@ -58,10 +73,11 @@ fn apply_notif_change(
     // Toast rendering and filtering read the disk-backed live policy. Do not
     // display an uncommitted choice or promise a session override they cannot see.
     if save(&next).is_err() {
+        NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, true));
         return Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()));
     }
     *current = next;
-    NOTIF_READ_WARNING.set(false);
+    NOTIF_FILE_STATE.set((NotifRead::Saved, false));
     None
 }
 
@@ -342,9 +358,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
     );
     if !bp.settings.notif_policy_loaded {
         bp.settings.notif_policy_loaded = true;
-        let (policy, warning) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
+        let (policy, read) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
         bp.settings.notif_policy = policy;
-        NOTIF_READ_WARNING.set(warning);
+        NOTIF_FILE_STATE.set((read, false));
     }
     let corner = bp.settings.notif_policy.corner;
     let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
@@ -357,10 +373,14 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
         .notif_policy
         .rule_for(notif_rules::NotificationCategory::DownloadComplete);
     let mut rows = Vec::new();
-    if NOTIF_READ_WARNING.get() {
+    let (read, write_failed) = NOTIF_FILE_STATE.get();
+    if let Some(message) = read.message() {
+        rows.push(Row::Info { label: t!("Notifications").into(), value: message.into() });
+    }
+    if write_failed {
         rows.push(Row::Info {
             label: t!("Notifications").into(),
-            value: t!("Could not read saved notification settings. Showing the active policy.").into(),
+            value: t!("Not saved. The previous notification settings are still active for this session.").into(),
         });
     }
     rows.extend([
@@ -814,20 +834,23 @@ mod notif_persist_tests {
     use super::*;
 
     #[test]
-    fn missing_policy_is_quiet_but_corrupt_and_unreadable_policy_warn_and_keep_active() {
+    fn first_use_corrupt_and_unreadable_policies_have_distinct_session_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.json");
         let (fresh, warn) = notif_load_view(load_notif_policy_from_path(&path), || panic!("not a load error"));
         assert_eq!(fresh, notif_rules::NotificationPolicy::default());
-        assert!(!warn);
+        assert_eq!(warn, NotifRead::FirstUse);
+        assert!(warn.message().is_some());
+        assert!(!path.exists());
 
         let active = notif_rules::NotificationPolicy { do_not_disturb: true, ..Default::default() };
         std::fs::write(&path, b"{bad").unwrap();
         assert_eq!(load_notif_policy_from_path(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         // A directory is a deterministic unreadable-as-file fixture even as root.
-        for bad in [path.as_path(), dir.path()] {
+        for (bad, expected) in [(path.as_path(), NotifRead::Corrupt), (dir.path(), NotifRead::Unreadable)] {
             let (shown, warn) = notif_load_view(load_notif_policy_from_path(bad), || active.clone());
-            assert!(warn);
+            assert_eq!(warn, expected);
+            assert!(warn.message().is_some());
             assert_eq!(shown, active);
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
@@ -902,13 +925,16 @@ mod notif_persist_tests {
         let mut policy = notif_rules::NotificationPolicy::default();
         let old = policy.clone();
         let change = |p: &mut notif_rules::NotificationPolicy| p.corner = notif_rules::ToastCorner::TopRight;
+        NOTIF_FILE_STATE.set((NotifRead::Corrupt, false));
         let feedback = apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&blocked, p));
         assert!(matches!(feedback, Some(Action::Toast(text)) if !text.is_empty()));
         assert_eq!(policy, old);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Corrupt, true));
 
         let good = dir.path().join("policy.json");
         assert!(apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&good, p)).is_none());
         assert_eq!(policy.corner, notif_rules::ToastCorner::TopRight);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, false));
         assert_eq!(load_notif_policy_from_path(&good).unwrap(), policy);
     }
 }

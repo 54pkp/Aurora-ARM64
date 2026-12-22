@@ -50,6 +50,8 @@ pub struct AccountPages {
     family_owner: SteamId,
     family_pending: bool,
     family_entry_focus: bool,
+    /// Temporary focus owner for the embedded offline/loading status only.
+    family_status_focus: Option<egui::Id>,
     family_fresh: bool,
     family_cache: Option<std::sync::Arc<model::FamilyStatus>>,
     family_notice: Option<(bool, String)>,
@@ -77,6 +79,7 @@ impl Default for AccountPages {
             family_owner: 0,
             family_pending: false,
             family_entry_focus: false,
+            family_status_focus: None,
             family_fresh: false,
             family_cache: None,
             family_notice: None,
@@ -514,9 +517,47 @@ impl AccountPages {
     pub(super) fn enter_family_management(&mut self) {
         self.discard_family_edits();
         self.family_entry_focus = true;
+        self.family_status_focus = None;
         if !self.family_pending && !self.family_busy {
             self.asked[3] = false;
             self.family_fresh = false;
+        }
+    }
+
+    fn family_owns_dialog(&self) -> bool {
+        self.family_confirm.is_some() || self.family_invite_open || self.family_renaming
+    }
+
+    // Waiting for fresh data must not focus a destructive action. Hand off
+    // once to Refresh, but never steal focus back from navigation or a dialog.
+    fn claim_family_entry(&mut self, id: egui::Id, focused: Option<egui::Id>, temporary: bool) -> bool {
+        if self.family_owns_dialog() { return false; }
+        if self.family_entry_focus {
+            self.family_entry_focus = false;
+            self.family_status_focus = temporary.then_some(id);
+            return true;
+        }
+        if let Some(previous) = self.family_status_focus {
+            if previous != id && (focused.is_none() || focused == Some(previous)) {
+                self.family_status_focus = temporary.then_some(id);
+                return true;
+            }
+            if focused.is_some() && focused != Some(previous) {
+                self.family_status_focus = None;
+            }
+        }
+        false
+    }
+
+    fn family_status_line(&mut self, ui: &mut Ui, t: &Theme, text: &str, embedded: bool) {
+        let label = egui::Label::new(w::text(text, 13.5, t.text_dim)).wrap();
+        if embedded {
+            let status = ui.add(label.sense(egui::Sense::focusable_noninteractive()));
+            if self.claim_family_entry(status.id, ui.memory(|m| m.focused()), true) {
+                status.request_focus();
+            }
+        } else {
+            ui.add(label);
         }
     }
 
@@ -964,7 +1005,7 @@ impl AccountPages {
         }
         self.draw_family_page(ui, t, ctx, embedded, has_header);
         if embedded {
-            let open = self.family_confirm.is_some() || self.family_invite_open || self.family_renaming;
+            let open = self.family_owns_dialog();
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_submodal_open"), open));
         }
     }
@@ -977,7 +1018,7 @@ impl AccountPages {
             w::page_title(ui, t, title, Some(t!("Steam Families: share your library and set limits for children.")));
         }
         if me == 0 {
-            wrapped(ui, w::text(t!("Sign in to view your Steam Family."), 13.5, t.text_dim));
+            self.family_status_line(ui, t, t!("Sign in to view your Steam Family."), embedded);
             return;
         }
         self.family_notice_banner(ui, t);
@@ -988,8 +1029,7 @@ impl AccountPages {
         if embedded && online && !self.family_pending && !self.family_busy {
             ui.push_id("bp-family-safe-refresh", |ui| {
                 let refresh = w::button(ui, t, Some(icons::REFRESH), t!("Refresh Steam Family"), w::Kind::Secondary, w::Size::Md);
-                if std::mem::take(&mut self.family_entry_focus) && !self.family_invite_open
-                    && self.family_confirm.is_none() && !self.family_renaming {
+                if self.claim_family_entry(refresh.id, ui.memory(|m| m.focused()), false) {
                     refresh.request_focus();
                 }
                 if refresh.clicked() {
@@ -1010,7 +1050,7 @@ impl AccountPages {
             } else {
                 t!("Could not verify your Steam Family.")
             };
-            wrapped(ui, w::text(label, 13.5, t.text_dim));
+            self.family_status_line(ui, t, label, embedded);
             if !embedded && online && !self.family_pending && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 self.asked[3] = false;
                 ui.ctx().request_repaint();
@@ -1027,7 +1067,7 @@ impl AccountPages {
         if self.family_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(w::text(t!("Updating Steam Family…"), 13.0, t.text_dim));
+                self.family_status_line(ui, t, t!("Updating Steam Family…"), embedded);
             });
             ui.add_space(8.0);
         }
@@ -1343,6 +1383,27 @@ mod family_access_tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn embedded_family_owns_safe_entry_without_stealing_from_dialog_or_navigation() {
+        let mut page = AccountPages::default();
+        let waiting = egui::Id::unique("synthetic-wait");
+        let safe = egui::Id::unique("synthetic-refresh");
+        let manual = egui::Id::unique("synthetic-navigation");
+        page.enter_family_management();
+        page.family_invite_open = true;
+        assert!(!page.claim_family_entry(waiting, None, true));
+        assert!(page.family_entry_focus);
+        page.family_invite_open = false;
+        assert!(page.claim_family_entry(waiting, None, true));
+        assert!(!page.claim_family_entry(waiting, Some(waiting), true));
+        assert!(page.claim_family_entry(safe, Some(waiting), false));
+        assert!(!page.claim_family_entry(safe, Some(manual), false));
+        page.enter_family_management();
+        assert!(page.claim_family_entry(waiting, None, true));
+        assert!(!page.claim_family_entry(safe, Some(manual), false));
+        assert!(!page.claim_family_entry(safe, None, false));
     }
 
     #[test]

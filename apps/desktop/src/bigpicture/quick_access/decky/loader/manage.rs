@@ -41,6 +41,8 @@ struct Settings {
 pub(in super::super) struct Snapshot {
     version: String,
     plugins: Vec<Entry>,
+    // UI merges saved flags with runtime flags; a lifecycle receipt must not.
+    memory_disabled: std::collections::BTreeMap<String, bool>,
     settings: Settings,
 }
 
@@ -60,10 +62,27 @@ pub(in super::super) enum Outcome {
     /// Confirmed by the Loader's settings and inventory. This is not proof
     /// that a plugin's own initialization or shutdown succeeded.
     Verified(Snapshot),
+    /// A settings/event receipt disagreed with the Loader's separate live inventory.
+    ReadbackMismatch(LiveMismatch),
     /// The reload RPC returned, but no matching import was observed.
     Queued,
     /// A write may already have happened. Refresh manually, never replay.
     Unknown,
+}
+
+#[derive(Debug)]
+pub(in super::super) struct LiveMismatch {
+    pub name: String,
+    pub loader_version: String,
+    pub expected_disabled: bool,
+    pub observed_disabled: Option<bool>,
+}
+
+impl Target {
+    fn mismatch(&self, after: &Snapshot) -> Outcome {
+        Outcome::ReadbackMismatch(LiveMismatch { name: self.name.clone(), loader_version: after.version.clone(),
+            expected_disabled: self.operation == Operation::Disable, observed_disabled: after.memory_disabled.get(&self.name).copied() })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,9 +266,24 @@ impl Plan {
             let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
             let result = self.apply_on(&mut ws, self.check_local(), WRITE_TIMEOUT, EVENT_TIMEOUT).await;
             close(&mut ws).await;
-            result
+            result.map(|outcome| self.confirm_runtime_receipt(outcome))
         })
         .await
+    }
+
+    // Only the public confirmed entry point delivers an operation result to the UI.
+    // A null reply, saved setting, or matching event alone is not an in-memory receipt.
+    fn confirm_runtime_receipt(&self, outcome: Outcome) -> Outcome {
+        let Outcome::Verified(after) = outcome else { return outcome; };
+        if let Change::Lifecycle(t) = &self.change {
+            let disabled = t.operation == Operation::Disable;
+            if after.memory_disabled.get(&t.name) != Some(&disabled)
+                || after.memory_disabled.len() != self.before.memory_disabled.len()
+                || self.before.memory_disabled.iter().any(|(name, old)|
+                    name != &t.name && after.memory_disabled.get(name) != Some(old))
+            { return t.mismatch(&after); }
+        }
+        Outcome::Verified(after)
     }
 
     async fn check_local(&self) -> Result<(), Failure> {
@@ -275,6 +309,7 @@ impl Plan {
         write_limit: Duration,
         event_limit: Duration,
     ) -> Result<Outcome, Failure> {
+        if let Change::Lifecycle(target) = &self.change { target.check_policy()?; }
         let mut wire = Wire {
             socket,
             expected: None,
@@ -300,6 +335,7 @@ impl Plan {
         .await
         .map_err(|_| Failure::Timeout)??;
         if let Change::Lifecycle(target) = &self.change {
+            target.check_policy()?; // quarantine may have changed during the native gate
             wire.expected = Some(target);
         }
         let write = async {
@@ -325,6 +361,8 @@ impl Plan {
             let after = wire.snapshot().await?;
             if self.matches(&after) {
                 Ok(Outcome::Verified(after))
+            } else if let Change::Lifecycle(target) = &self.change {
+                Ok(target.mismatch(&after))
             } else {
                 Ok(Outcome::Unknown)
             }
@@ -395,6 +433,13 @@ fn check_manifest_dirs(home: &std::path::Path) -> Result<(), Failure> {
 }
 
 impl Target {
+    fn check_policy(&self) -> Result<(), Failure> {
+        if is_npu_protected_target(&self.name)
+            || (self.operation != Operation::Disable && super::super::management::plugin_is_quarantined(&self.name))
+        { return Err(Failure::Rejected); }
+        Ok(())
+    }
+
     fn verify_local(&self, local: &Inventory) -> Result<(), Failure> {
         if local.unavailable || local.truncated || local.unreadable != 0 {
             return Err(Failure::Unavailable);
@@ -501,11 +546,10 @@ async fn verified_stage_commit_on(
     socket: &mut Socket, op: PostCommitSync, plugin_name: &str, dir_name: &str, limit: Duration,
 ) -> Result<(), Failure> {
     timeout(limit, async {
+        // There is no expected version here. Never dispatch or acknowledge an
+        // unverified reload via the generic import/uninstall path.
+        if op == PostCommitSync::Reload { return Err(Failure::Rejected); }
         sync_after_stage_commit_on(socket, op, plugin_name, dir_name, limit).await?;
-        // Reload has its own event + version verification in verified_staged_reload_on.
-        if op == PostCommitSync::Reload {
-            return Ok(());
-        }
         let mut wire = Wire {
             socket,
             expected: None,
@@ -539,6 +583,7 @@ async fn verified_staged_reload_on(
     let id = request_id();
     let frame = post_commit_sync_message(PostCommitSync::Reload, name, dir, id)?;
     timeout(limit, async {
+        target.check_policy()?;
         socket.send(Message::Text(frame.to_string().into())).await.map_err(|_| Failure::Interrupted)?;
         let mut wire = Wire { socket, expected: Some(&target), observed: false, ignore_unsolicited_lifecycle_events: false };
         loop {
@@ -551,6 +596,7 @@ async fn verified_staged_reload_on(
         wire.expected = None;
         let state = wire.snapshot().await?;
         if !is_supported_loader_version(state.loader_version())
+            || state.memory_disabled.get(name) != Some(&false)
             || !state.plugins().iter().any(|p| p.name == name && !p.disabled && p.version.as_deref() == Some(version))
         { return Err(Failure::Unavailable); }
         Ok(())
@@ -782,6 +828,7 @@ impl Wire<'_> {
                 .as_bool()
                 .ok_or(Failure::Invalid)?,
         };
+        let memory_disabled = loaded.iter().map(|p| (p.name.clone(), p.disabled)).collect();
         let mut plugins: Vec<_> = loaded
             .into_iter()
             .map(|plugin| Entry {
@@ -801,6 +848,7 @@ impl Wire<'_> {
         Ok(Snapshot {
             version,
             plugins,
+            memory_disabled,
             settings,
         })
     }
@@ -900,10 +948,50 @@ mod stage_inventory_receipt_tests {
     fn inventory(version: &str, names: &[&str]) -> Snapshot {
         Snapshot {
             version: version.to_owned(),
+            memory_disabled: names.iter().map(|n| ((*n).to_owned(), true)).collect(),
             plugins: names.iter().map(|name| Entry {
                 name: (*name).to_owned(), version: None, hidden: false, disabled: true,
             }).collect(),
             settings: Settings { order: vec![], hidden: vec![], disabled: vec![], alphabetical: false },
+        }
+    }
+
+    #[test]
+    fn lifecycle_receipts_require_live_target_and_unchanged_siblings_not_only_merged_settings() {
+        for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
+            let mut before = inventory("v3.3.1", &["Selected", "Sibling"]);
+            let original = operation == Operation::Enable;
+            before.memory_disabled.insert("Selected".into(), original);
+            before.plugins[0].disabled = original;
+            before.plugins[0].version = Some("1".into());
+            if original { before.settings.disabled.push("Selected".into()); }
+            let mut after = before.clone();
+            let disabled = operation == Operation::Disable;
+            after.settings.disabled = if disabled { vec!["Selected".into()] } else { Vec::new() };
+            after.plugins[0].disabled = disabled;
+            after.memory_disabled.insert("Selected".into(), disabled);
+            let target = Target { operation, name: "Selected".into(), version: "1".into(), root: false, api: Some(1) };
+            let plan = Plan { before, change: Change::Lifecycle(target) };
+            assert!(plan.matches(&after));
+            assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(after.clone())), Outcome::Verified(_)));
+            for (name, flag) in [("Selected", !disabled), ("Sibling", false)] {
+                let mut stale = after.clone();
+                stale.memory_disabled.insert(name.into(), flag);
+                assert!(plan.matches(&stale), "the merged settings alone look correct");
+                assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(stale)), Outcome::ReadbackMismatch(_)));
+            }
+            after.memory_disabled.remove("Selected");
+            assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(after)), Outcome::ReadbackMismatch(_)));
+        }
+    }
+
+    #[test]
+    fn protected_names_never_pass_final_lifecycle_gate_even_for_an_already_built_plan() {
+        for name in ["Odin3 NPU Power", "odin3-npu-power"] {
+            for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
+                let target = Target { operation, name: name.into(), version: "0.1.1".into(), root: false, api: Some(1) };
+                assert_eq!(target.check_policy(), Err(Failure::Rejected));
+            }
         }
     }
 

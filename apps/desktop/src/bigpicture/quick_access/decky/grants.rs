@@ -2726,7 +2726,7 @@ mod tests {
         let epoch = scope.epoch().unwrap();
         let mut session = SessionGrants::new();
         for method in [
-            "get_initial_config", "get_future_capability", "read_journal", "get_catalog",
+            "get_future_capability", "read_journal", "get_catalog",
             "get_npu_status", "set_npu_profile", "set_vela_service_enabled", "set_tdp",
             "run_as_root", "reboot", "switchToDesktop", "clearCache",
             "stopSSHService", "set_ssh_enabled", "external_update", "check_updates",
@@ -2737,10 +2737,33 @@ mod tests {
             assert_eq!(scope.remember(method, &[], epoch, || true), Err(RememberError::Failed));
             assert!(!scope.allowed_verified(owner, &control, &code_a(), method, &[]));
         }
+        // get_initial_config with arguments or from another plugin/version must never enter a session.
+        for bad_args in [vec![json!(1)], vec![json!({})]] {
+            assert!(!session.approve_read_poll(&scope, owner, &control, &code_a(), "get_initial_config", &bad_args));
+            assert!(!session.allowed_verified(&scope, owner, &control, &code_a(), "get_initial_config", &bad_args));
+            assert!(!scope.reusable("get_initial_config", &bad_args));
+            assert!(!scope.bindable("get_initial_config", &bad_args));
+        }
+        let other_ver = plugin("Armada Control", Some("0.2.0"), true);
+        let other_scope = scope_at(&root, owner, &other_ver, &code_a());
+        assert!(!other_scope.session_eligible("get_initial_config", &[]));
+        assert!(!session.approve_read_poll(&other_scope, owner, &other_ver, &code_a(), "get_initial_config", &[]));
         assert_eq!(session.len(), 0);
+        // Exact zero-arg Armada Control 0.1.0 get_initial_config [] enters view-scoped session trust only,
+        // while staying non-readonly (redacted), non-reusable, non-bindable, and never persisted.
+        assert!(super::super::loader::standard::HostSafetyPolicy::is_non_readonly_getter("Armada Control", "get_initial_config"));
+        assert!(scope.session_eligible("get_initial_config", &[]));
+        assert!(!scope.reusable("get_initial_config", &[]));
+        assert!(!scope.bindable("get_initial_config", &[]));
+        assert_eq!(scope.remember("get_initial_config", &[], epoch, || true), Err(RememberError::Failed));
+        assert!(session.approve_read_poll(&scope, owner, &control, &code_a(), "get_initial_config", &[]));
+        assert!(session.allowed_verified(&scope, owner, &control, &code_a(), "get_initial_config", &[]));
+        assert!(!session.allowed_verified(&scope, owner, &control, &code_a(), "get_initial_config", &[json!(1)]));
         let mut vela = plugin("Vela", Some("0.25.1"), false);
         vela.loaded_version = vela.version.clone();
         let vscope = scope_at(&root, owner, &vela, &code_a());
+        assert!(!vscope.session_eligible("get_initial_config", &[]));
+        assert!(!session.approve_read_poll(&vscope, owner, &vela, &code_a(), "get_initial_config", &[]));
         let mode = [json!("eco"), json!(true)];
         assert!(!vscope.bindable("set_npu_power_mode", &mode));
         assert!(!session.approve_read_poll(&vscope, owner, &vela, &code_a(), "set_npu_power_mode", &mode));

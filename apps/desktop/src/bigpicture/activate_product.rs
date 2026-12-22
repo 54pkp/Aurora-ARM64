@@ -169,6 +169,9 @@ impl Session {
 #[derive(Default)]
 pub(crate) struct ActivateProductModal {
     session: Option<Session>,
+    // KeyActivated has no request ID. Closing the editor cannot cancel an
+    // already-dispatched command or let its response unlock a second submission.
+    outstanding: bool,
 }
 
 impl ActivateProductModal {
@@ -177,7 +180,7 @@ impl ActivateProductModal {
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.busy)
+        self.session.is_some() && self.outstanding
     }
 
     pub(crate) fn osk_open(&self) -> bool {
@@ -211,8 +214,8 @@ impl ActivateProductModal {
 
     /// Native input maps both physical Escape and gamepad B to Back. A cancel in the
     /// same batch wins over Enter/A and over the deferred opening of the keyboard.
-    fn close_on_back(&mut self, presses: &[(Press, bool)]) -> bool {
-        if self.is_open() && presses.iter().any(|(press, _)| *press == Press::B) {
+    fn close_on_back(&mut self, presses: &[(Press, bool)], native_escape: bool) -> bool {
+        if self.is_open() && (native_escape || presses.iter().any(|(press, _)| *press == Press::B)) {
             self.close();
             true
         } else {
@@ -232,6 +235,7 @@ impl ActivateProductModal {
     }
 
     pub(crate) fn open_osk(&mut self) -> bool {
+        if self.outstanding { return false; }
         let Some(s) = self.session.as_mut() else {
             return false;
         };
@@ -274,6 +278,7 @@ impl ActivateProductModal {
 
     /// Mutable access to the key draft while open and not currently activating.
     pub(crate) fn key_mut(&mut self) -> Option<&mut String> {
+        if self.outstanding { return None; }
         let s = self.session.as_mut()?;
         if s.busy {
             None
@@ -284,6 +289,7 @@ impl ActivateProductModal {
 
     /// Observe `client::Event::KeyActivated`.
     pub(crate) fn on_key_activated(&mut self, result: &Result<Vec<String>, String>) {
+        if !std::mem::take(&mut self.outstanding) { return; }
         if let Some(s) = self.session.as_mut().filter(|s| s.busy) {
             s.busy = false;
             s.result = Some(result.clone());
@@ -300,14 +306,15 @@ impl ActivateProductModal {
     pub(crate) fn on_disconnect_or_account_change(&mut self, account_changed: bool) {
         if account_changed {
             self.close();
-        } else if let Some(s) = self.session.as_mut() {
-            s.busy = false;
+            self.outstanding = false;
         }
+        // Link loss alone is not a failed activation receipt. Keep an issued
+        // request locked until its result or an actual login/account boundary.
     }
 
     /// Whether `Activate` is currently enabled and ready to submit.
     pub(crate) fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
-        self.session
+        !self.outstanding && self.session
             .as_ref()
             .is_some_and(|s| s.can_submit(online, demo, frame))
     }
@@ -320,6 +327,7 @@ impl ActivateProductModal {
         demo: bool,
         frame: u64,
     ) -> bool {
+        if self.outstanding { return false; }
         let Some(s) = self.session.as_mut() else {
             return false;
         };
@@ -327,6 +335,7 @@ impl ActivateProductModal {
             return false;
         }
         let key = s.key.trim().to_string();
+        self.outstanding = true;
         s.busy = true;
         s.osk_open = false;
         s.result = None;
@@ -345,6 +354,7 @@ impl ActivateProductModal {
         let Some(s) = self.session.as_mut() else {
             return ModalOutcome::None;
         };
+        if self.outstanding && press != Press::B { return ModalOutcome::None; }
         s.handle_press(press, from_keys, online, demo, frame)
     }
 }
@@ -386,7 +396,8 @@ pub(crate) fn show(
         && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
-    if window_focused && bp.activate_product.close_on_back(presses) {
+    let native_escape = window_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if window_focused && bp.activate_product.close_on_back(presses, native_escape) {
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         ui.ctx().request_repaint();
         return;
@@ -437,7 +448,7 @@ pub(crate) fn show(
     }
     let can_submit = bp.activate_product.can_submit(online, demo, frame);
     let retry = session.can_retry_entry();
-    let busy = session.busy;
+    let busy = bp.activate_product.is_busy();
     let osk_is_open = session.osk_open && !busy;
     let focused = session.focused;
     let key_text = session.key.clone();
@@ -897,7 +908,7 @@ mod tests {
                 let back = (Press::B, keyboard);
                 let accept = (Press::A, keyboard);
                 let batch = if back_first { [back, accept] } else { [accept, back] };
-                assert!(modal.close_on_back(&batch));
+                assert!(modal.close_on_back(&batch, false));
                 assert!(modal.key_mut().is_none());
                 assert!(!modal.open_deferred_osk(2));
                 assert!(!modal.submit_with(&client, true, false, 2));
@@ -935,6 +946,30 @@ mod tests {
         assert!(!modal.is_open());
         assert!(rx.try_recv().is_err());
         let _ = client;
+    }
+
+    #[test]
+    fn raw_escape_beats_submit_and_reopening_cannot_duplicate_an_unresolved_command() {
+        let (client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 1);
+        *modal.key_mut().unwrap() = "SYNTHETIC-ONE".into();
+        assert!(modal.close_on_back(&[(Press::A, true)], true));
+        assert!(!modal.submit_with(&client, true, false, 2));
+        assert!(rx.try_recv().is_err());
+        modal.open(7, 3);
+        *modal.key_mut().unwrap() = "SYNTHETIC-TWO".into();
+        assert!(modal.submit_with(&client, true, false, 4));
+        assert!(modal.close_on_back(&[(Press::B, false)], false));
+        modal.open(7, 5);
+        modal.on_disconnect_or_account_change(false);
+        assert!(modal.is_busy() && !modal.can_submit(true, false, 6));
+        assert!(!modal.submit_with(&client, true, false, 6));
+        modal.on_key_activated(&Ok(vec!["stale synthetic result".into()]));
+        assert!(!modal.is_activated() && !modal.is_busy());
+        assert!(modal.key_mut().unwrap().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(client::Command::ActivateKey { .. })));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

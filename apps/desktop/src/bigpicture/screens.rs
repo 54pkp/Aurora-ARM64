@@ -261,6 +261,19 @@ pub(super) fn heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) -> Rect {
 /// A shelf of `n` tiles that scrolls sideways to follow the focus. Returns
 /// the tiles near the screen: (index, rect, hit).
 fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n: usize, tile: Vec2, id: impl Fn(usize) -> Id) -> Vec<(usize, Rect, Hit)> {
+    shelf_with_input(bp, ui, f, y, key, n, tile, true, id)
+}
+
+fn shelf_hit(interactive: bool, register: impl FnOnce() -> Hit) -> Hit {
+    if interactive { register() }
+    else { Hit { activated: false, focused: false, glow: 0.0, response: None } }
+}
+
+// Paint live results underneath the keyboard without registering actionable
+// page targets. This also covers the very frame X opens the OSK.
+#[allow(clippy::too_many_arguments)]
+fn shelf_with_input(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str,
+    n: usize, tile: Vec2, interactive: bool, id: impl Fn(usize) -> Id) -> Vec<(usize, Rect, Hit)> {
     let gap = 26.0 * f.s;
     let width = f.view.width() - 2.0 * f.pad;
     let pos = bp.scroller(key).pos;
@@ -269,7 +282,7 @@ fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n:
     for i in 0..n {
         let at = i as f32 * (tile.x + gap);
         let r = Rect::from_min_size(pos2(f.view.left() + f.pad + at - pos, *y), tile);
-        let hit = bp.focus.item(ui, id(i), r, clip, Place::Page);
+        let hit = shelf_hit(interactive, || bp.focus.item(ui, id(i), r, clip, Place::Page));
         if hit.focused && bp.focus.moved {
             bp.scroller(key).reveal(at, at + tile.x, width, tile.x * 0.6 + gap);
         }
@@ -281,7 +294,7 @@ fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n:
     // A sideways wheel or Shift+wheel over the row scrolls it (the focus
     // only follows the D-pad and keys).
     let row = Rect::from_min_max(pos2(f.view.left(), *y), pos2(f.view.right(), *y + tile.y));
-    if ui.rect_contains_pointer(row) {
+    if interactive && ui.rect_contains_pointer(row) {
         let dx = ui.input(|i| i.smooth_scroll_delta.x);
         if dx != 0.0 {
             sc.target -= dx;
@@ -2285,6 +2298,7 @@ fn load_library_view(bp: &mut BigPicture, ui: &Ui, owner: model::SteamId) -> (Id
         bp.library_search_open = false;
         bp.library_filter = None;
         bp.steam_library_collection = None;
+        super::steam_ui::library::forget_grid_focus(ui, bp.in_game());
     }
     (key, view)
 }
@@ -3186,7 +3200,18 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     let cache = bp.library_cache.as_ref().unwrap();
     let rebuilt = view.grid.as_ref().is_none_or(|grid| grid.fingerprint != cache.fingerprint || grid.source != active_filter);
     if rebuilt {
-        view.grid = Some(std::sync::Arc::new(LibraryGrid::new(cache, active_filter.clone())));
+        let next = LibraryGrid::new(cache, active_filter.clone());
+        if ui.is_enabled() && !bp.library_search_open && !bp.focus.by_pointer
+            && let Some(old) = view.grid.as_ref().filter(|old| old.source == active_filter)
+            && let Some(i) = old.tiles.iter().position(|t| Some(t.1) == bp.focus.current)
+            && let Some(anchor) = library_search::GridAnchor::at(i, old.tiles.len(), |j| old.tiles[j].1)
+            && let Some(id) = anchor.replacement(bp.focus.current, next.tiles.len(), |j| next.tiles[j].1)
+        {
+            // An A press aimed at the removed card must not launch its replacement.
+            bp.focus.take_press();
+            bp.focus.redirect_direction(id);
+        }
+        view.grid = Some(std::sync::Arc::new(next));
     }
     let filtered = &view.grid.as_ref().unwrap().tiles;
     let waiting = view.waiting.take();
@@ -8152,7 +8177,10 @@ type GlobalSearchHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 /// Retain only the last search, including empty results. Typing must not depend
 /// on Store connectivity, and idle frames must not rescan a large library.
 fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -> GlobalSearchHits {
-    let collections_rev = with_library(f.app, f.actions, |lib, _| lib.collections_rev()).unwrap_or(0);
+    let Some(collections_rev) = with_library(f.app, f.actions, |lib, _| lib.collections_rev()) else {
+        // A missing visibility provider is not equivalent to a valid revision zero.
+        return Default::default();
+    };
     let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
     let signature = Id::unique((raw, f.app.state.steam_id, f.app.apps_rev, f.app.local_rev,
         f.app.player_games_rev, collections_rev, prefer_han, f.app.demo));
@@ -8169,10 +8197,17 @@ fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -
         return Default::default();
     };
     let query = library_search::Query::new(raw);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let aliases = (!query.is_empty() && !f.app.demo).then(|| {
+        library_search::copy_titles(f.app.local.installations.iter().map(|g| (g.app_id, g.name.as_str())))
+    });
     let history: std::collections::HashMap<_, _> = f.app.state.player_games.get(&f.app.state.steam_id)
         .and_then(|r| r.as_ref().ok()).into_iter().flatten().map(|g| (g.app_id, g.name.as_str())).collect();
     let mut rows: Vec<_> = crate::builtin::entries(&f.app.state, &f.app.local).iter().filter_map(|e| {
         let names = [e.name, e.installed.map_or("", |g| g.name.as_str()), history.get(&e.app_id).copied().unwrap_or("")];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let names = library_search::expand_titles(&names, aliases.as_ref()
+            .and_then(|all| all.get(&e.app_id)).map(Vec::as_slice));
         let title = global_search_title(&query, &names, hidden.contains(&e.app_id), prefer_han)?;
         Some((e.app_id, title.to_owned(), e.installed.is_some()))
     }).collect();
@@ -8196,6 +8231,34 @@ mod store_search_tests {
         assert!(global_search_title(&q, &["Half-Life"], true, false).is_none());
         assert!(global_search_title(&q, &["Portal"], false, false).is_none());
         assert!(global_search_title(&library_search::Query::new(" "), &["Portal"], false, false).is_none());
+    }
+
+    #[test]
+    fn wave21_live_osk_preview_cannot_register_focus_or_consume_a_on_edits() {
+        // The candidate picker and the committed field can change independently.
+        // Updating either while editing cannot call the background Focus::item.
+        for _edit in ["p", "po", "p", "", "上屏"] {
+            let hit = super::shelf_hit(false, || panic!("background received an input target"));
+            assert!(!hit.focused && !hit.activated && hit.response.is_none());
+        }
+        let hit = super::shelf_hit(true, || super::Hit {
+            activated: true, focused: true, glow: 1.0, response: None,
+        });
+        assert!(hit.focused && hit.activated);
+    }
+
+    #[test]
+    fn wave21_typing_deletion_and_hidden_results_keep_appid_identity() {
+        let rows = [(11u32, "Portal", false), (22, "Portal", false), (33, "Porter", true)];
+        for (raw, expected) in [("p", vec![11, 22]), ("port", vec![11, 22]),
+            ("porter", vec![]), ("port", vec![11, 22]), ("", vec![])] {
+            let q = library_search::Query::new(raw);
+            let hits: Vec<_> = rows.iter().filter_map(|&(id, s, hide)|
+                global_search_title(&q, &[s], hide, false).map(|_| id)).collect();
+            assert_eq!(hits, expected);
+        }
+        assert_ne!(super::global_hit_id(false, 11), super::global_hit_id(false, 22));
+        assert_ne!(super::global_hit_id(false, 11), super::global_hit_id(true, 11));
     }
 
     #[test]
@@ -8224,6 +8287,10 @@ mod store_search_tests {
         debounce_store_query(&mut last, "vv", 0.9);
         assert_eq!(last, "vv");
     }
+}
+
+fn global_hit_id(store: bool, id: AppId) -> Id {
+    Id::unique((if store { "bp-result" } else { "bp-global-library-hit" }, id))
 }
 
 pub(super) fn search_input_id() -> Id {
@@ -8278,13 +8345,16 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.focused {
         bp.focus.ring_around(field, field_r);
     }
-    if hit.activated || (!bp.search_osk_open && f.x && ui.is_enabled()) {
+    if !bp.search_osk_open && ui.is_enabled() && (hit.activated || f.x) {
         bp.search_osk_open = true;
         bp.osk.reset_focus();
-        bp.focus.current = Some(box_id);
     }
     y += 80.0 * s + 32.0 * s;
     bp.preferred = Some(box_id);
+    let browse_hits = ui.is_enabled() && !bp.search_osk_open;
+    if bp.search_osk_open {
+        bp.focus.current = Some(box_id);
+    }
 
     let query = bp.query.trim().to_owned();
     if query.is_empty() {
@@ -8296,8 +8366,8 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         p.text(pos2(left, y), Align2::LEFT_TOP, t!("No matching games"), w::font(22.0 * s), f.t.text_dim);
         y += 50.0 * s;
     } else {
-        let tiles = shelf(bp, ui, f, &mut y, "global-library-hits", local.len(), vec2(140.0 * s, 210.0 * s),
-            |i| Id::unique(("bp-global-library-hit", local[i].0)));
+        let tiles = shelf_with_input(bp, ui, f, &mut y, "global-library-hits", local.len(),
+            vec2(140.0 * s, 210.0 * s), browse_hits, |i| global_hit_id(false, local[i].0));
         for (i, r, hit) in tiles {
             let (id, title, _) = &local[i];
             capsule(bp, ui, f, r, &hit, i.min(10), *id, title, "", false);
@@ -8339,7 +8409,8 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 p.text(pos2(left, y), Align2::LEFT_TOP, t!("No games found"), w::font(22.0 * s), f.t.text_dim);
                 return y - top + 60.0 * s;
             }
-            let tiles = shelf(bp, ui, f, &mut y, "global-store-hits", items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-result", items[i].app_id)));
+            let tiles = shelf_with_input(bp, ui, f, &mut y, "global-store-hits", items.len(),
+                vec2(420.0 * s, 196.0 * s), browse_hits, |i| global_hit_id(true, items[i].app_id));
             for (i, r, hit) in tiles {
                 store_tile(bp, ui, f, r, &hit, i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
             }

@@ -552,6 +552,10 @@ fn draw_inner(
     input: DetailDrawInput,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
+    // A disabled background still draws egui controls. Keep its logical opener
+    // for Back, but never paint or consume the detail focus behind the Gear drawer.
+    let gear_owns_input = bp.game_gear_menu.as_ref().is_some_and(|g| g.app_id == model.app_id);
+    let opener = if gear_owns_input { bp.focus.current.take() } else { None };
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
@@ -746,7 +750,13 @@ fn draw_inner(
     }
 
     let total_height = (panel_area.top() + panel_h - top + 36.0 * s).max(view.height());
-    (total_height, action)
+    if gear_owns_input {
+        bp.focus.current = opener;
+        bp.focus.hide_ring();
+        (total_height, None)
+    } else {
+        (total_height, action)
+    }
 }
 
 
@@ -3800,6 +3810,24 @@ mod tests {
         );
         out.textures_delta.clear();
         (flatten_clipped_shapes(&out.shapes), action)
+    }
+
+    #[test]
+    fn wave21b_detail_gear_is_the_only_owner_and_keeps_the_underlying_opener() {
+        let model = sample_game_model(DetailTab::Activity);
+        let mut bp = BigPicture::default();
+        let gear = detail_gear_id(model.app_id);
+        bp.focus.current = Some(gear);
+        bp.open_game_gear_menu(model.app_id, 1.0);
+        let (shapes, action) = run_detail_frame(&mut bp, &model, false, false, true, true);
+        assert!(action.is_none());
+        assert_eq!(bp.focus.current, Some(gear));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let face = compute_detail_hero_layout(view, view.top(), 40.0, false, false, 1.0).icon_btn_rects[1].unwrap();
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+            if r.rect == face && r.fill == SpPalette::FOCUS_BG)));
+        bp.close_game_gear_menu();
+        assert_eq!(bp.focus.current, Some(gear));
     }
 
     #[test]

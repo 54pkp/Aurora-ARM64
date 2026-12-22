@@ -15,11 +15,22 @@ pub const MISSING_COMPAT_TOOL_PREFIX: &str = "Selected compatibility tool '";
 pub const MISSING_COMPAT_TOOL_SUFFIX: &str =
     "' is unavailable. Reset to Automatic or choose an installed tool.";
 
+// Do not attach the reset action to an invalid identifier or display raw
+// control characters, private paths or excessively long metadata.
+fn displayable_missing_tool(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256
+        && !name.chars().any(char::is_control) && !name.contains(['/', '\\'])
+}
+
 /// Format a missing compatibility tool error using the pre-contracted `G05.04`
 /// template so desktop UI can extract `{name}` via [`missing_compat_tool_name`]
 /// and translate it via `t!()` in all locales.
 pub fn format_missing_compat_tool(name: &str) -> String {
-    format!("{MISSING_COMPAT_TOOL_PREFIX}{name}{MISSING_COMPAT_TOOL_SUFFIX}")
+    if displayable_missing_tool(name) {
+        format!("{MISSING_COMPAT_TOOL_PREFIX}{name}{MISSING_COMPAT_TOOL_SUFFIX}")
+    } else {
+        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.".into()
+    }
 }
 
 /// Extract the missing compatibility tool name from a formatted `G05.04` error
@@ -27,7 +38,7 @@ pub fn format_missing_compat_tool(name: &str) -> String {
 pub fn missing_compat_tool_name(err: &str) -> Option<&str> {
     let rest = err.strip_prefix(MISSING_COMPAT_TOOL_PREFIX)?;
     let name = rest.strip_suffix(MISSING_COMPAT_TOOL_SUFFIX)?;
-    (!name.trim().is_empty() && !name.chars().any(char::is_control)).then_some(name)
+    displayable_missing_tool(name).then_some(name)
 }
 
 /// Standard entry binary candidates searched relative to a compatibility tool
@@ -1461,6 +1472,13 @@ mod tests {
 
         for bad in ["", "  ", "\u{2003}", "\t", "GE\nProton", "A\0B", "A\u{85}B"] {
             assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(bad)), None);
+        }
+        for bad in ["/private/account/tool", "A\u{85}B", "nested\\tool", &"x".repeat(257)] {
+            let safe = format_missing_compat_tool(bad);
+            assert!(!safe.contains(bad));
+            let forged = format!("{MISSING_COMPAT_TOOL_PREFIX}{bad}{MISSING_COMPAT_TOOL_SUFFIX}");
+            assert_eq!(missing_compat_tool_name(&forged), None);
+            assert_eq!(missing_compat_tool_name(&safe), None);
         }
         for good in ["GE-Proton", "Pi's 工具", " Experimental "] {
             assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(good)), Some(good));

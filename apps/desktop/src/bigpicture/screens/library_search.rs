@@ -270,6 +270,35 @@ pub(super) fn expand_titles<'a>(base: &'a [&'a str], extra: Option<&[&'a str]>) 
     names
 }
 
+/// Transient, same-view grid cursor. Only IDs are retained, never titles or collection data.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridAnchor<T> {
+    id: T,
+    index: usize,
+    after: Option<T>,
+    before: Option<T>,
+}
+
+impl<T: Copy + Eq> GridAnchor<T> {
+    pub(crate) fn at(index: usize, len: usize, id: impl Fn(usize) -> T) -> Option<Self> {
+        (index < len).then(|| Self {
+            id: id(index), index,
+            after: (index + 1 < len).then(|| id(index + 1)),
+            before: index.checked_sub(1).map(id),
+        })
+    }
+
+    // A user who already moved to another card or back to the toolbar owns that decision.
+    pub(crate) fn replacement(&self, current: Option<T>, len: usize, id: impl Fn(usize) -> T) -> Option<T> {
+        if current != Some(self.id) || len == 0 || (0..len).any(|i| id(i) == self.id) {
+            return None;
+        }
+        [self.after, self.before].into_iter().flatten()
+            .find(|&neighbor| (0..len).any(|i| id(i) == neighbor))
+            .or_else(|| Some(id(self.index.min(len - 1))))
+    }
+}
+
 pub(crate) struct Query {
     terms: Vec<Term>,
 }
@@ -780,6 +809,21 @@ fn spellings(ch: char) -> &'static [Reading] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave21_grid_favorite_removal_returns_to_next_surviving_id_even_after_sort() {
+        let ids = [11_u32, 22, 33, 44];
+        let a = GridAnchor::at(1, ids.len(), |i| ids[i]).unwrap();
+        let pick = |now: &[u32], current| a.replacement(current, now.len(), |i| now[i]);
+        assert_eq!(pick(&[44, 11, 33], Some(22)), Some(33));
+        assert_eq!(pick(&[44, 11], Some(22)), Some(11));
+        assert_eq!(pick(&[55, 66, 77], Some(22)), Some(66));
+        assert_eq!(pick(&[55], Some(22)), Some(55));
+        assert_eq!(pick(&[44, 22, 11], Some(22)), None);
+        assert_eq!(pick(&[44, 11, 33], Some(99)), None);
+        assert_eq!(pick(&[], Some(22)), None);
+        assert!(GridAnchor::<u32>::at(0, 0, |_| unreachable!()).is_none());
+    }
 
     #[test]
     fn offline_collection_titles_use_a_named_copy_without_caching_a_removed_card() {

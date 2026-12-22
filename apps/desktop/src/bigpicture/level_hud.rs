@@ -32,7 +32,13 @@ impl Kind {
             Self::Volume { percent, muted, available } => (t!("Volume"), percent, muted, available),
             Self::Brightness { percent, available } => (t!("Brightness"), percent, false, available),
         };
-        if !available { return (label, t!("Unavailable").into(), None); }
+        if !available {
+            let why = match self {
+                Self::Volume { .. } => t!("Audio backend unavailable"),
+                Self::Brightness { .. } => t!("Backlight unavailable"),
+            };
+            return (label, why.into(), None);
+        }
         if muted { return (label, t!("Muted").into(), Some(0)); }
         match percent {
             Some(p) => (label, format!("{}%", p.min(100)), Some(p.min(100))),
@@ -52,8 +58,36 @@ pub(super) struct LevelHud {
     next_audio: f64,
 }
 
+/// Share the notice column's horizontal bounds rather than crossing it on
+/// scaled displays. On portrait screens where both cannot fit side by side,
+/// put the hardware value at the opposite vertical edge.
+fn level_rect(screen: Rect, toast_anchor: Align2) -> Option<Rect> {
+    use super::steam_skin_overlay::compute_toast_rect_in_corner;
+    if !screen.is_finite() || screen.width() < 108.0 || screen.height() < 48.0 { return None; }
+    let card = compute_toast_rect_in_corner(screen, toast_anchor, 0.0);
+    let left = screen.left() + 12.0;
+    let right = screen.right() - 12.0;
+    let (lo, hi) = if toast_anchor.x() == egui::Align::Min {
+        ((card.right() + 8.0).max(left), right)
+    } else {
+        (left, (card.left() - 8.0).min(right))
+    };
+    let inset = (screen.height() * 0.05).clamp(4.0, 36.0).min(screen.height() - 44.0);
+    let (lo, hi, y) = if hi - lo >= 84.0 {
+        (lo, hi, screen.top() + inset)
+    } else {
+        let y = if toast_anchor.y() == egui::Align::Min { screen.bottom() - inset - 44.0 }
+            else { screen.top() + inset };
+        (left, right, y)
+    };
+    let width = (hi - lo).min(280.0);
+    let x = (screen.center().x - width * 0.5).clamp(lo, (hi - width).max(lo));
+    Some(Rect::from_min_size(pos2(x, y), vec2(width, 44.0)))
+}
+
 impl LevelHud {
     pub(super) fn needs_audio_refresh(&mut self, now: f64) -> bool {
+        self.retire_expired(now);
         if now >= self.next_audio || self.next_audio - now > 5.0 {
             self.next_audio = now + 4.0;
             true
@@ -69,9 +103,14 @@ impl LevelHud {
         self.entry.map_or(now, |e| now.max(e.last + e.last_mono.elapsed().as_secs_f64()))
     }
 
+    fn retire_expired(&mut self, now: f64) {
+        if !self.alive(now) { self.clear(); }
+    }
+
     pub(super) fn clear(&mut self) { self.entry = None; }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
+        if !now.is_finite() { self.clear(); return; }
         let start = self.entry.filter(|e| self.alive(now)
             && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind))
             .map_or(now, |e| e.start);
@@ -98,6 +137,7 @@ impl LevelHud {
             }
             self.volume = value;
         }
+        self.retire_expired(now);
         if qam { self.clear(); } else if let Some(kind) = change { self.show(kind, now); }
     }
 
@@ -113,11 +153,11 @@ impl LevelHud {
         let Some(alpha) = self.alpha(now, reduced, qam) else { return };
         let e = self.entry.unwrap();
         let (label, value, percent) = e.kind.display();
-        let screen = ctx.content_rect();
-        let width = (screen.width() - 24.0).min(280.0);
-        if width < 84.0 || screen.height() < 48.0 { return; }
-        let size = vec2(width, 44.0);
-        let top = pos2(screen.center().x - width * 0.5, screen.top() + (screen.height() * 0.05).clamp(4.0, 36.0));
+        let corner = super::system::notif_rules::live_policy().corner;
+        let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
+        let Some(bounds) = level_rect(ctx.content_rect(), anchor) else { return };
+        let size = bounds.size();
+        let top = bounds.min;
         let (bg, fg, rail, fill) = if steam {
             (SpPalette::GREYNEUTRAL_2, SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_6, SpPalette::BLUE_8)
         } else { (theme.raised, theme.text, theme.border, theme.accent) };
@@ -173,10 +213,31 @@ mod tests {
         let missing = Kind::Volume { percent: None, muted: true, available: false };
         assert_eq!(volume(0).display().1, "0%");
         assert_eq!(mute.display().1, t!("Muted"));
-        assert_eq!(missing.display().1, t!("Unavailable"));
+        assert_eq!(missing.display().1, t!("Audio backend unavailable"));
+        let unsupported = Kind::Brightness { percent: Some(73), available: false };
+        assert_eq!(unsupported.display().1, t!("Backlight unavailable"));
+        assert_eq!(unsupported.display().2, None);
         assert_eq!(missing.display().2, None);
         h.show(Kind::Brightness { percent: Some(60), available: true }, 3.0);
         assert_eq!(h.entry.unwrap().start, 3.0);
+        h.needs_audio_refresh(5.0);
+        assert!(h.entry.is_none());
+        assert!(h.next_frame(5.0, false).is_none());
+    }
+
+    #[test]
+    fn scaled_level_hud_clears_all_four_notice_columns_and_portrait_edges() {
+        for size in [vec2(1280.0, 720.0), vec2(640.0, 360.0), vec2(320.0, 640.0)] {
+            let screen = Rect::from_min_size(pos2(43.0, 59.0), size);
+            for anchor in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+                let level = level_rect(screen, anchor).unwrap();
+                assert!(screen.contains_rect(level));
+                for offset in [0.0, 96.0, 192.0, 288.0] {
+                    let card = super::super::steam_skin_overlay::compute_toast_rect_in_corner(screen, anchor, offset);
+                    assert!(!level.intersect(card).is_positive());
+                }
+            }
+        }
     }
 
     #[test]
@@ -211,14 +272,17 @@ mod tests {
         let mut h = LevelHud::default();
         h.show(volume(35), 0.0);
         for steam in [false, true] {
-            let _out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0))),
                 ..Default::default()
             }, |ui| {
+                ui.ctx().memory_mut(|m| m.request_focus(row));
                 let before = ui.ctx().memory(|m| m.focused());
+                assert_eq!(before, Some(row));
                 h.paint(ui.ctx(), &theme, 0.5, false, false, steam);
                 assert_eq!(before, ui.ctx().memory(|m| m.focused()));
             });
+            out.textures_delta.clear(); // No GPU: this test only inspects focus.
             assert_eq!(focus.current, Some(row));
         }
     }

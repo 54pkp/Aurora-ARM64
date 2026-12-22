@@ -600,6 +600,68 @@ pub(crate) struct MarketListingRowSpec<'a> {
     pub focused: bool,
 }
 
+// A paging destination is registered on the *next* UI pass; feeding it to
+// Focus::end while the previous page is registered would select the All chip.
+// Keep this ticket in view-local egui temp state and consume it after the new
+// rows register. It contains no text, query payload, or submit capability.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WishlistPageFocus {
+    pub owner: model::SteamId,
+    pub view: egui::Id, // visit + filter/sort + destination page
+    pub issued_frame: u64,
+    pub first_app: model::AppId,
+}
+
+impl WishlistPageFocus {
+    pub(crate) fn destination(self, owner: model::SteamId, view: egui::Id, frame: u64,
+        explicit_navigation: bool, page_apps: &[model::AppId]) -> Option<egui::Id> {
+        if self.owner != owner || owner == 0 || self.view != view || explicit_navigation
+            || self.issued_frame.checked_add(1) != Some(frame) { return None; }
+        let app = if self.first_app != 0 && page_apps.contains(&self.first_app) { self.first_app }
+            else { page_apps.iter().copied().find(|id| *id != 0)? };
+        Some(egui::Id::unique(("bp-wish-row", app)))
+    }
+}
+
+// This layer can authorize displaying a review or refreshing a quote, never
+// placing a sale. Regional policy outranks even a valid fee quote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketFeeGate { Overview, Restricted, Missing { retry: bool }, ReviewOnly }
+
+impl MarketFeeGate {
+    pub(crate) fn for_quote(restricted: bool, can_query: bool, in_flight: bool,
+        rules: Option<model::fees::Rules>, item_fee: Option<f64>) -> Self {
+        if restricted { return Self::Restricted; }
+        let verified = rules.is_some_and(|r| (0.0..=1.0).contains(&r.percent)
+            && (0.0..=1.0).contains(&item_fee.unwrap_or(r.game_default))
+            && r.base <= u64::from(u32::MAX) && r.minimum <= u64::from(u32::MAX));
+        if can_query && !in_flight && verified { Self::ReviewOnly }
+        else { Self::Missing { retry: can_query && !in_flight } }
+    }
+
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Overview => Some(i18n::t!("Read-only · No transactions")),
+            Self::Restricted => Some(i18n::t!("Regional restrictions apply: availability, gift eligibility, and key redemption depend on your Steam store region.")),
+            Self::Missing { .. } => Some(i18n::t!("Market fees unavailable. Selling is disabled.")),
+            Self::ReviewOnly => None,
+        }
+    }
+
+    // Re-evaluate the current live account and item on the explicit Retry
+    // click. A stale quote, a duplicate click or a region block cannot sell.
+    pub(crate) fn retry_quote(state: &client::State, owner: model::SteamId, app: model::AppId,
+        name: &str, item_fee: Option<f64>, restricted: bool, in_flight: bool) -> Option<client::Command> {
+        let currency = state.market_currency()?;
+        let allowed = owner != 0 && owner == state.steam_id && app != 0 && !name.trim().is_empty()
+            && state.account != "demo" && state.phase == client::state::Phase::LoggedIn && state.online();
+        if Self::for_quote(restricted, allowed, in_flight, state.market_fee_rules(app, name), item_fee)
+            != (Self::Missing { retry: true }) { return None; }
+        Some(client::Command::MarketPrice { app_id: app, hash_name: name.to_owned(), currency,
+            country: state.country.clone(), full: true })
+    }
+}
+
 /// Top-level render specification for the Read-Only Community Market screen.
 #[derive(Clone, Debug)]
 pub(crate) struct MarketViewSpec<'a> {
@@ -614,7 +676,7 @@ pub(crate) struct MarketViewSpec<'a> {
 impl<'a> MarketViewSpec<'a> {
     /// Always returns the explicit read-only invariant badge.
     pub(crate) fn read_only_badge(&self) -> &'static str {
-        i18n::t!("Read-only · No transactions")
+        MarketFeeGate::Overview.reason().expect("overview always has a read-only label")
     }
 }
 
@@ -1332,6 +1394,37 @@ mod tests {
             assert_eq!(text.fallback_color, SpPalette::AMBER);
             assert!(layout.compat_pill.contains_rect(text.visual_bounding_rect()));
         });
+    }
+
+    #[test]
+    fn paging_ticket_targets_current_destination_rows_only_and_never_all() {
+        let view = egui::Id::unique(("visit", 2));
+        let ticket = WishlistPageFocus { owner: 19, view, issued_frame: 40, first_app: 31 };
+        let row = |app: model::AppId| egui::Id::unique(("bp-wish-row", app));
+        assert_eq!(ticket.destination(19, view, 41, false, &[32, 31]), Some(row(31)));
+        assert_eq!(ticket.destination(19, view, 41, false, &[32]), Some(row(32)));
+        for (owner, dest, frame, moved) in [(20, view, 41, false), (19, egui::Id::NULL, 41, false),
+            (19, view, 40, false), (19, view, 42, false), (19, view, 41, true)] {
+            assert_eq!(ticket.destination(owner, dest, frame, moved, &[31]), None);
+        }
+        assert_eq!(ticket.destination(19, view, 41, false, &[]), None);
+    }
+
+    #[test]
+    fn uncertain_fees_can_only_retry_the_read_and_region_wins() {
+        use MarketFeeGate::*;
+        let rules = model::fees::Rules { percent: 0.05, minimum: 1, base: 0, game_default: 0.1 };
+        assert_eq!(MarketFeeGate::for_quote(false, true, false, Some(rules), None), ReviewOnly);
+        assert_eq!(MarketFeeGate::for_quote(true, true, false, Some(rules), None), Restricted);
+        for rate in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            assert_eq!(MarketFeeGate::for_quote(false, true, false, Some(rules), Some(rate)), Missing { retry: true });
+        }
+        for (query, flight, retry) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let gate = MarketFeeGate::for_quote(false, query, flight, None, None);
+            assert_eq!(gate, Missing { retry });
+            assert!(gate.reason().is_some());
+        }
+        assert!(MarketFeeGate::retry_quote(&client::State::default(), 19, 7, "synthetic", None, false, false).is_none());
     }
 
     #[test]

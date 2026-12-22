@@ -2592,6 +2592,13 @@ mod tests {
         assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Tab(Tab::Home)), (None, None));
         assert_banners(&panel, None, false, true);
         assert_eq!(panel.cached_plugins, shared_plugins);
+        // Scope transitions (None -> A -> B -> None) intentionally clear prior telemetry
+        // so one scope's readback is never displayed for another game or Home.
+        assert_eq!(panel.armada_telemetry, None);
+        let (home_tx, home_rx) = oneshot::channel();
+        panel.armada_pending = Some(home_rx);
+        home_tx.send(Some(live_telemetry.clone())).unwrap();
+        panel.poll_background();
         assert_eq!(panel.armada_telemetry, Some(live_telemetry));
         assert_eq!(panel.store, original_store);
     }

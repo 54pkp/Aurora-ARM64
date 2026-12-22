@@ -5478,3 +5478,19 @@
 # Wave 18A (slot-04)
 "System clock is healthy." = "L’horloge système fonctionne correctement."
 "Unavailable|R5 command" = "Non pris en charge"
+
+# Wave 21A (slot-02)
+"Enter the 6-digit Bluetooth passkey" = "Saisissez le code Bluetooth à 6 chiffres"
+"Enter the Bluetooth PIN (1–16 printable ASCII characters)" = "Saisissez le code PIN Bluetooth (1 à 16 caractères ASCII imprimibles)"
+"Enter code" = "Saisir le code"
+
+# Wave 21B (slot-06)
+"Could not save this change. Protection remains on." = "Impossible d’enregistrer cette modification. La protection reste active."
+
+# Wave 21B (slot-10)
+"npu_update_status [false] and check_npu_update [3600]: external update probes. Deny by default; approve only this call. This does not allow hardware writes." = "npu_update_status [false] et check_npu_update [3600] sont des vérifications externes de mise à jour. Elles sont refusées par défaut ; l’autorisation ne vaut que pour cet appel et ne permet aucune écriture sur le matériel."
+"No saved notification settings were found. Using defaults." = "Aucun réglage de notification enregistré n’a été trouvé. Les réglages par défaut sont utilisés."
+"Saved notification settings are damaged. Showing the active policy." = "Les réglages de notification enregistrés sont endommagés. Les réglages en vigueur sont affichés."
+"Not saved. The previous notification settings are still active for this session." = "La modification n’a pas été enregistrée. Les réglages de notification précédents restent en vigueur pour cette session."
+"The downloads extension is unavailable. Its settings cannot be changed." = "L’extension de téléchargement est indisponible. Ses réglages ne peuvent pas être modifiés."
+"Region list unavailable." = "La liste des régions est indisponible."

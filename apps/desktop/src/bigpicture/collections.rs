@@ -272,6 +272,11 @@ fn message(error: Error) -> &'static str {
     }
 }
 
+// Prefer the successor at the deleted ordinal, then the preceding last group.
+fn neighbor_after_delete(removed: usize, remaining: usize) -> Option<usize> {
+    remaining.checked_sub(1).map(|last| removed.min(last))
+}
+
 // Only invalidate the filter that names the deleted Aurora-owned shelf.
 // Raw Steam filters and other owners' shelves may have the same visible name.
 fn clear_deleted_filter(filter: &mut Option<super::LibraryFilter>, key: &str) {
@@ -497,6 +502,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             _ => None,
         };
         if let Some(shelf) = &mut bp.local_groups.shelf {
+            let removed = match mode {
+                Mode::Delete(id) => (0..shelf.groups().len()).find(|&i| shelf.id(i) == id),
+                _ => None,
+            };
             match shelf.apply(f.app.state.steam_id, edit) {
                 Ok(()) => {
                     if toggle {
@@ -506,7 +515,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             Mode::Rename(id) => Some(id),
                             // Shelf::apply appends the new collection.
                             Mode::Browse => shelf.groups().len().checked_sub(1).map(|i| shelf.id(i)),
-                            Mode::Delete(_) => None,
+                            Mode::Delete(_) => removed.and_then(|i| neighbor_after_delete(i, shelf.groups().len())).map(|i| shelf.id(i)),
                         };
                         bp.local_groups.discard_editor();
                         bp.library_search_open = false;
@@ -753,6 +762,13 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave21_local_deletion_keeps_a_real_neighbor_or_back_if_empty() {
+        assert_eq!(neighbor_after_delete(1, 2), Some(1));
+        assert_eq!(neighbor_after_delete(2, 2), Some(1));
+        assert_eq!(neighbor_after_delete(0, 0), None);
+    }
 
     #[test]
     fn wave3_deleting_a_local_shelf_preserves_other_filters_and_owners() {
