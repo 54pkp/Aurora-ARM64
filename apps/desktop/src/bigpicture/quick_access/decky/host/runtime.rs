@@ -42,33 +42,6 @@ const ODIN_LAYER_FILES: [&str; 5] = [
     "VkLayer_VELA_npu_20_sr.json",
 ];
 
-/// A layer being installed is not evidence that it is loaded or generating frames.
-/// Look only at the user's fixed manifest directory. Never read a manifest, invoke
-/// a plugin getter, migrate settings, or treat a reported path as an input path.
-fn installed_odin_layers(home: &std::path::Path) -> Option<Vec<&'static str>> {
-    let mut dir = home.to_path_buf();
-    if !dir.is_absolute() || !dir.symlink_metadata().ok()?.is_dir() {
-        return None;
-    }
-    for component in [".local", "share", "vulkan", "implicit_layer.d"] {
-        dir.push(component);
-        if !dir.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-    }
-    // Probe only the five known names, not unrelated files or symlink targets.
-    let mut installed = Vec::new();
-    for name in ODIN_LAYER_FILES {
-        match dir.join(name).symlink_metadata() {
-            Ok(m) if m.is_file() => installed.push(name),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-    Some(installed)
-}
-
 /// Presentation-only warning. This never grants or denies any Loader action;
 /// the Loader policy remains authoritative when lane 07 is applied.
 fn may_stop_ssh(method: &str) -> bool {
@@ -186,50 +159,6 @@ fn turnip_write_ack(appid: u32, expected: Option<&Value>, ack: &Value) -> Option
     armada_selector(appid, global, game)
 }
 
-fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&'static str>>) -> Value {
-    // Installed manifests alone imply neither active layers nor an output rate.
-    // No raw backend payload, file paths, old reports or multiplier estimates.
-    // The isolated page unconditionally dereferences these objects. Capability
-    // defaults describe the partial view, not live backend settings.
-    let profile = json!({
-        "fg_enabled": false, "fg_backend": "odin", "odin_model": "r38_h1",
-        "passthrough_only": false, "multiplier": 2, "flow_scale": 0.75,
-        "fp16_enabled": false, "sgsr_enabled": false, "sgsr_sharpness": 1.0,
-        "scale_mode": "auto", "pipeline_order": "post_fg", "sgsr_edge_dir": false,
-        "vela_override_sgsr": false, "cpu_boost_enabled": false, "steam_tamer_enabled": false,
-        "thermal_target_c": null
-    });
-    // The frontend calls toFixed on both rates whenever telemetry is non-null.
-    let telemetry = match (fps[0], fps[1]) {
-        (Some(native), Some(output)) if native.is_finite() && output.is_finite() => {
-            json!({"native_fps": native, "output_fps": output})
-        }
-        _ => Value::Null,
-    };
-    let language = super::ui_language_code();
-    json!({
-        "app_id": appid, "app_name": "", "ui_language": language,
-        "read_only": true, "partial": true, "has_app_override": false, "override_details": [],
-        "profile": profile, "global_profile": profile,
-        "section_overrides": {"lsfg": false, "sgsr": false, "opt": false},
-        "runtime": {"ready": false, "installed_layer_manifests": installed, "active_layers": null},
-        "telemetry": telemetry,
-        "panel": {
-            "supported": false, "measured_hz": null, "is_calibrated": false,
-            "live": {"frame_len_120": null}, "saved": {"frame_len_120": null},
-            "defaults": {"frame_len_120": null}
-        },
-        "dll": {"found": false, "filename": null},
-        "vela": {"active_for_game": false, "vela_installed": false, "model": null},
-        "cpu_boost": {"active": false, "supported": false, "boosted_threads": []},
-        "thermal": {"supported": false},
-        "system_opt": {
-            "memory": {"total_mb": 0, "avail_mb": 0, "cached_mb": 0, "used_pct": 0},
-            "tamed_thread_count": 0, "last_cleanup": null
-        }
-    })
-}
-
 fn clock_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).unwrap_or(0)
@@ -275,16 +204,6 @@ fn filter_lsfg_report(name: &str, args: &mut Vec<Value>, game: Option<u32>, sinc
     }
     *args = vec![report];
     true
-}
-
-fn recent_panel_rates(info: &Value, appid: u32, since: u64, now_ms: u64) -> [Option<f64>; 2] {
-    let t = &info["runtime"]["telemetry"];
-    if appid == 0 || t["appid"].as_u64() != Some(u64::from(appid))
-        || !t["sampled_at_ms"].as_u64().filter(|ts| *ts >= since).and_then(|ts| now_ms.checked_sub(ts)).is_some_and(|age| age <= 3_000)
-    {
-        return [None, None];
-    }
-    [safe_fps(&t["native_fps"]), safe_fps(&t["output_fps"])]
 }
 
 /// Read only known regular local Armada files. Preserve the overlay semantics:
@@ -1410,22 +1329,6 @@ async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -
     .await
 }
 
-// This future does not capture a Session and has no path to a Loader RPC.
-fn local_lsfg_call(req: &Request, info: &Value, report_since_ms: u64) -> CallFuture<'static> {
-    let id = req.id;
-    let appid = lsfg_panel_args(&req.args, scoped_game(info));
-    let now = clock_ms();
-    let fps = appid.map(|id| recent_panel_rates(info, id, report_since_ms, now)).unwrap_or([None, None]);
-    Box::pin(async move {
-        let Some(appid) = appid else { return (id, Err(CallError::Service(t!("Permission denied")))); };
-        let result = tokio::task::spawn_blocking(move || {
-            let layers = std::env::var_os("HOME").and_then(|home| installed_odin_layers(std::path::Path::new(&home)));
-            bounded_lsfg_panel(appid, fps, layers)
-        }).await.map_err(|_| CallError::Service(t!("Aurora service unavailable")));
-        (id, result)
-    })
-}
-
 // Reviewed first-screen query, not an instruction to check for updates. On
 // Vela 0.25.1 auto=true (also the default) may contact GitHub and write the
 // cache; false returns the existing state. Never rewrite an explicit update
@@ -1472,7 +1375,7 @@ fn armada_initial_sequence(plugin: &Plugin, req: &Request, approval: &Approval) 
     }
 }
 
-fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plugin, info: &Value, report_since_ms: u64) -> CallFuture<'a> {
+fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plugin, info: &Value) -> CallFuture<'a> {
     let source = plugin.name.as_str();
     let id = req.id;
     let current = scoped_game(info);
@@ -1480,9 +1383,6 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plug
         return Box::pin(async move { (id, Err(CallError::Service(t!("Permission denied")))) });
     }
     let own = matches!(&req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy);
-    if own && source == LSFG_PLUGIN && req.method == "get_panel_state" {
-        return local_lsfg_call(&req, info, report_since_ms);
-    }
     if let RequestTarget::CrossPlugin { target_plugin, .. } = &req.target
         && (source == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN || req.method == "patch_tweaks"
             || (target_plugin == LSFG_PLUGIN && req.method == "get_panel_state"))
@@ -2657,7 +2557,7 @@ async fn serve<'a>(
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
                         call_gens.insert(next_call, fence.generation());
-                        calls.insert(next_call, rpc(s, req, approval, plugin, &info, report_since_ms));
+                        calls.insert(next_call, rpc(s, req, approval, plugin, &info));
                     } else {
                         reply(write, req.id, Err(t!("Not approved"))).await?;
                     }
@@ -4129,7 +4029,7 @@ async fn serve<'a>(
                         let (args, target) = if legacy && plugin_name == LSFG_PLUGIN && method == "get_panel_state"
                             && msg["args"].is_array() {
                             let Value::Array(v) = msg["args"].take() else { return Err(Fault::Renderer) };
-                            (v,RequestTarget::LoaderLegacy)
+                            (v,RequestTarget::Loader)
                         } else if legacy {
                             let kwargs = match msg["args"].take() {
                                 Value::Object(map) => Value::Object(map),
@@ -4157,20 +4057,9 @@ async fn serve<'a>(
                             continue;
                         }
                         let mut req=Request{id,method,args,target};
-                        if plugin_name == LSFG_PLUGIN && req.method == "get_panel_state" {
-                            // Owned Loader / LoaderLegacy only. requests.id and PENDING
-                            // already ran; retain cancellation, account/generation and reply fences.
-                            if fixture || npu_locked || fence.owner.is_none()
-                                || requests.is_denied(&req.method,&req.args)
-                                || s.access(&req.method,&req.args) == Access::Denied
-                                || lsfg_panel_args(&req.args,scoped_game(&info)).is_none() {
-                                reply(write,id,Err(t!("Permission denied"))).await?;
-                            } else {
-                                next_call+=1;
-                                call_ids.insert(id,next_call);
-                                call_gens.insert(next_call,fence.generation());
-                                calls.insert(next_call,local_lsfg_call(&req,&info,report_since_ms));
-                            }
+                        if plugin_name == LSFG_PLUGIN && req.method == "get_panel_state"
+                            && lsfg_panel_args(&req.args,scoped_game(&info)).is_none() {
+                            reply(write,id,Err(t!("Permission denied"))).await?;
                             continue;
                         }
                         if plugin_name == "Vela" && req.method == "update_state" {
@@ -4234,7 +4123,7 @@ async fn serve<'a>(
                                     next_call+=1;
                                     call_ids.insert(id,next_call);
                                     call_gens.insert(next_call,fence.generation());
-                                    calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin,&info,report_since_ms));
+                                    calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin,&info));
                                 } else if calls.len()+approvals.pending_len()>=PENDING {
                                     reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 } else {
@@ -5817,54 +5706,22 @@ mod tests {
     }
 
     #[test]
-    fn wave17a_lsfg_partial_panel_matches_isolated_page_shape() {
-        let fixtures: Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../tools/odin3-decky-preview/fixtures.json"
-        ))).unwrap();
-        let mut expected = fixtures[LSFG_PLUGIN]["get_panel_state"].clone();
-        let view = bounded_lsfg_panel(7, [Some(31.5), None], Some(vec![ODIN_LAYER_FILES[0]]));
-        // Locale is process-wide: assert the two valid tags without changing it
-        // (other tests may be running concurrently).
-        assert!(matches!(view["ui_language"].as_str(), Some("zh" | "en")));
-        expected["ui_language"] = view["ui_language"].clone();
-        expected["app_id"] = json!(7);
-        expected["read_only"] = json!(true);
-        expected["partial"] = json!(true);
-        expected["runtime"]["installed_layer_manifests"] = json!([ODIN_LAYER_FILES[0]]);
-        expected["runtime"]["active_layers"] = Value::Null;
-        expected["dll"]["filename"] = Value::Null;
-        expected["vela"]["model"] = Value::Null;
-        assert_eq!(view, expected);
-        assert_eq!(view["vela"]["active_for_game"], false);
-        assert_eq!(view["profile"]["fg_enabled"], false);
-        assert_eq!(view["global_profile"]["sgsr_enabled"], false);
-    }
-
-    #[test]
-    fn wave17a_lsfg_partial_panel_keeps_unknown_observations_distinct() {
-        let absent = bounded_lsfg_panel(7, [None, None], None);
-        assert_eq!(absent["runtime"], json!({
-            "installed_layer_manifests": null, "active_layers": null, "ready": false
-        }));
-        assert_eq!(absent["telemetry"], Value::Null);
-        let empty = bounded_lsfg_panel(7, [None, Some(58.0)], Some(vec![]));
-        assert_eq!(empty["runtime"]["installed_layer_manifests"], json!([]));
-        assert_eq!(empty["telemetry"], Value::Null);
-    }
-
-    #[test]
-    fn wave19a_lsfg_panel_requires_two_finite_measurements() {
-        for fps in [
-            [None, None], [Some(37.0), None], [None, Some(58.0)],
-            [Some(f64::NAN), Some(72.0)], [Some(37.0), Some(f64::INFINITY)],
-            [Some(f64::NEG_INFINITY), Some(72.0)], [Some(37.0), Some(f64::NAN)],
-        ] {
-            assert_eq!(bounded_lsfg_panel(7, fps, None).get("telemetry"), Some(&Value::Null));
-        }
-        let view = bounded_lsfg_panel(7, [Some(37.0), Some(72.0)], None);
-        assert_eq!(view["telemetry"], json!({"native_fps": 37.0, "output_fps": 72.0}));
-        assert_eq!(view["runtime"]["ready"], false);
-        assert_eq!(view["profile"]["fg_enabled"], false);
+    fn p06e_lsfg_get_panel_state_requires_confirm_and_scoped_game() {
+        assert!(standard::HostSafetyPolicy::is_non_readonly_getter(LSFG_PLUGIN, "get_panel_state"));
+        assert_eq!(
+            standard::HostSafetyPolicy::session_access(LSFG_PLUGIN, "get_panel_state", &[json!(0)], true),
+            Access::Confirm
+        );
+        assert_eq!(
+            standard::HostSafetyPolicy::session_access(LSFG_PLUGIN, "get_panel_state", &[json!(7)], true),
+            Access::Confirm
+        );
+        assert_eq!(lsfg_panel_args(&[json!(0)], None), Some(0));
+        assert_eq!(lsfg_panel_args(&[json!(7)], Some(7)), Some(7));
+        assert_eq!(lsfg_panel_args(&[json!(7)], None), None);
+        assert_eq!(lsfg_panel_args(&[json!(8)], Some(7)), None);
+        assert_eq!(lsfg_panel_args(&[json!({"app_id": 7})], Some(7)), None);
+        assert_eq!(lsfg_panel_args(&[], Some(7)), None);
     }
 
     #[test]
@@ -5891,16 +5748,6 @@ mod tests {
 
     #[test]
     fn wave9b_stale_layer_and_frame_reports_never_imply_output() {
-        let mut sample = json!({"runtime":{"telemetry":{
-            "appid":7,"sampled_at_ms":100,"native_fps":37,"output_fps":72}}});
-        assert_eq!(recent_panel_rates(&sample, 7, 0, 150), [Some(37.0), Some(72.0)]);
-        assert_eq!(recent_panel_rates(&sample, 8, 0, 150), [None, None]);
-        assert_eq!(recent_panel_rates(&sample, 7, 0, 4000), [None, None]);
-        sample["runtime"]["telemetry"]["output_fps"] = Value::Null;
-        assert_eq!(recent_panel_rates(&sample, 7, 0, 150), [Some(37.0), None]);
-        let panel = bounded_lsfg_panel(7, [None,None], Some(vec![ODIN_LAYER_FILES[0]]));
-        assert!(panel["runtime"]["active_layers"].is_null());
-        assert!(panel["telemetry"]["output_fps"].is_null());
         let mut wire = vec![json!({"appid":7,"sampled_at_ms":500,"layers":[ODIN_LAYER_FILES[1],"obsolete.json"],"native_fps":38,"output_fps":72})];
         assert!(!filter_lsfg_report("layer_status", &mut wire, Some(8), 0, 600));
         assert!(!filter_lsfg_report("layer_status", &mut wire, Some(7), 0, 4000));
