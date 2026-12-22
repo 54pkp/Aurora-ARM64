@@ -434,6 +434,9 @@ struct Manager {
     config: ManagerConfig,
     handles: BTreeMap<u64, Handle>,
     senders: BTreeMap<u64, mpsc::Sender<ConnCommand>>,
+    // Closing a single socket must not wait for its command queue, handshake,
+    // or the next peer check. JoinSet still owns/reaps every child.
+    by_handle: BTreeMap<u64, tokio::task::AbortHandle>,
     tasks: JoinSet<()>,
     auth: Auth,
     review: Option<PendingReview>,
@@ -442,7 +445,7 @@ struct Manager {
     readonly_verifier_fixture: Option<fn(Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError>>,
     health: wine_cellar::BackendHealthTracker,
     pending_open: BTreeMap<u64,String>,
-    declared_id_high_water:u64,
+    view_id_high_water:u64,
     conn_tx: mpsc::Sender<ConnEvent>,
     output: mpsc::Sender<BridgeOutput>,
     events: mpsc::Sender<Notice>,
@@ -463,13 +466,14 @@ pub(in super::super) fn start(
         config,
         handles: BTreeMap::new(),
         senders: BTreeMap::new(),
+        by_handle: BTreeMap::new(),
         tasks: JoinSet::new(),
         auth: Auth::Unknown,
         review: None,
         last_identity: None,
         #[cfg(test)]
         readonly_verifier_fixture: None,
-        health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), declared_id_high_water:0,
+        health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), view_id_high_water:0,
         conn_tx,
         output,
         events,
@@ -517,7 +521,8 @@ impl Manager {
                 }
             }
         }
-        self.tasks.abort_all();
+        // No more operations on this view after its command channel is gone.
+        self.tasks.shutdown().await;
     }
 
     async fn command(&mut self, command: BridgeCommand) {
@@ -574,12 +579,14 @@ impl Manager {
                 }
             }
             ConnEvent::PeerChanged(id) => {
+                self.by_handle.remove(&id);
                 self.senders.remove(&id);
                 if self.handles.contains_key(&id) {
                     self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
                 }
             }
             ConnEvent::Closed(id) => {
+                self.by_handle.remove(&id);
                 self.senders.remove(&id);
                 if let Some(handle) = self.handles.remove(&id) {
                     if let BridgeMode::Declared(d)=self.config.mode {
@@ -682,17 +689,17 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             return;
         }
+        // transport.js assigns increasing ids in a view, including general
+        // sockets. Late events may never bind to a replacement transport.
+        if !timer {
+            if id <= self.view_id_high_water { return; }
+            self.view_id_high_water = id;
+        }
         if general_plugin.is_none() {
             if matches!(self.health.state(),wine_cellar::BackendConnectionState::RetryExhausted{..}) {
                 let _=self.output.send(BridgeOutput::Page(page_close(id))).await;
                 let _=self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
                 return; // A page timer is never a user-initiated reopen.
-            }
-            if !timer {
-                // transport.js assigns strictly increasing ids per view. Do
-                // not let a queued event from an old socket claim a new one.
-                if id<=self.declared_id_high_water{return;}
-                self.declared_id_high_water=id;
             }
         }
         if self.auth == Auth::Saved && !self.config.grant.as_ref().is_some_and(BridgeGrant::allowed) {
@@ -1383,9 +1390,10 @@ impl Manager {
         let target = declaration.target;
         let url = declaration.url.to_owned();
         let events = self.conn_tx.clone();
-        self.tasks.spawn(async move {
+        let abort = self.tasks.spawn(async move {
             connection(id, target, url, expected_pid, PeerChecks::EveryRequest, rx, events).await;
         });
+        self.by_handle.insert(id, abort);
     }
 
     fn spawn_general_connection(&mut self, id: u64, target: PendingWsTarget) {
@@ -1395,7 +1403,7 @@ impl Manager {
             handle.state = HandleState::Connecting;
         }
         let events = self.conn_tx.clone();
-        self.tasks.spawn(async move {
+        let abort = self.tasks.spawn(async move {
             connection(
                 id,
                 ("127.0.0.1", target.port),
@@ -1407,6 +1415,7 @@ impl Manager {
             )
             .await;
         });
+        self.by_handle.insert(id, abort);
     }
 
     async fn close_awaiting(&mut self) {
@@ -1424,6 +1433,12 @@ impl Manager {
     async fn close_handle(&mut self, id: u64, notify_page: bool) {
         self.pending_open.remove(&id);
         let state = self.handles.remove(&id).map(|handle| handle.state);
+        if let Some(task) = self.by_handle.remove(&id) { task.abort(); }
+        if state.is_some() && self.handles.is_empty() {
+            self.last_identity = None;
+            self.config.write_context = None;
+            self.sent_fallback_notices = false;
+        }
         if let Some(tx) = self.senders.remove(&id) {
             let _ = tx.try_send(ConnCommand::Close);
         }
@@ -1446,6 +1461,10 @@ impl Manager {
 
     async fn abort_view(&mut self, status: BridgeStatus, auth: Auth) {
         self.auth = auth;
+        // Revoke live IO before yielding to a potentially full page output queue.
+        self.tasks.abort_all();
+        self.by_handle.clear();
+        self.last_identity = None;
         self.finish_pending().await;
         self.config.write_context=None;
         self.health.on_bridge_status(status, Instant::now());
@@ -1456,7 +1475,6 @@ impl Manager {
         for id in ids {
             self.close_handle(id, true).await;
         }
-        self.tasks.abort_all();
         let _ = self.output.send(BridgeOutput::Status(status)).await;
     }
 }
@@ -1756,12 +1774,13 @@ mod tests {
             config,
             handles,
             senders: BTreeMap::new(),
+            by_handle: BTreeMap::new(),
             tasks: JoinSet::new(),
             auth: Auth::Once,
             review: None,
             last_identity: None,
             readonly_verifier_fixture: None,
-            health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), declared_id_high_water:0,
+            health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), view_id_high_water:0,
             conn_tx,
             output: out_tx,
             events: events_tx,
@@ -2340,6 +2359,27 @@ mod tests {
         assert!(out.try_recv().is_err());
         assert!(old.try_recv().is_err());
         assert!(fresh.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn close_aborts_only_its_transport_even_when_command_queue_is_full() {
+        let (mut manager, _out) = test_manager(WritePolicy::ReadOnly, None);
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(super::ConnCommand::Send("queued".into())).is_ok());
+        manager.senders.insert(1, tx);
+        let closing = manager.tasks.spawn(std::future::pending::<()>());
+        let sibling = manager.tasks.spawn(std::future::pending::<()>());
+        manager.by_handle.insert(1, closing.clone());
+        manager.by_handle.insert(2, sibling.clone());
+        manager.close_handle(1, false).await;
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), manager.tasks.join_next())
+            .await.expect("closed handle must be reaped without draining its command queue");
+        assert!(finished.unwrap().unwrap_err().is_cancelled());
+        assert!(closing.is_finished());
+        assert!(!sibling.is_finished());
+        assert!(matches!(rx.try_recv(), Ok(super::ConnCommand::Send(_))));
+        assert!(!manager.by_handle.contains_key(&1));
+        assert!(manager.by_handle.contains_key(&2));
     }
 
     #[tokio::test]

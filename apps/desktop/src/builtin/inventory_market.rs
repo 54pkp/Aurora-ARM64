@@ -272,8 +272,24 @@ fn take_fee_retry(clicked: bool, state: &client::State, owner: SteamId, key: &(A
     if pending.insert(key.clone()) { Some(cmd) } else { None }
 }
 
-fn fee_notice(ui: &mut Ui, t: &Theme, gate: MarketFeeGate) -> bool {
-    if let Some(reason) = gate.reason() {
+// Keep the reason for the read failure separate from permission to list.
+// Unknown server errors are not assumed to be transport errors.
+fn fee_reason(gate: MarketFeeGate, state: &client::State, key: &(AppId, String)) -> Option<&'static str> {
+    if matches!(gate, MarketFeeGate::Missing { .. }) {
+        if !state.online() { return Some(t!("You're offline")); }
+        if let Some(Err(error)) = state.market_prices.get(key) {
+            let lower = error.to_ascii_lowercase();
+            if ["timed out", "timeout", "network", "connection refused", "connection reset", "dns"]
+                .iter().any(|part| lower.contains(part)) {
+                return Some(t!("Connection error"));
+            }
+        }
+    }
+    gate.reason()
+}
+
+fn fee_notice(ui: &mut Ui, t: &Theme, gate: MarketFeeGate, state: &client::State, key: &(AppId, String)) -> bool {
+    if let Some(reason) = fee_reason(gate, state, key) {
         ui.label(w::text(reason, 12.5, t.away));
     }
     matches!(gate, MarketFeeGate::Missing { retry: true })
@@ -618,7 +634,10 @@ impl Inventory {
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
         let Some(currency) = wallet_currency(ctx) else {
-            if mine { ui.label(w::text(MarketFeeGate::wallet_unavailable_reason(), 12.5, t.away)); }
+            if mine {
+                let reason = if ctx.state.online() { MarketFeeGate::wallet_unavailable_reason() } else { t!("You're offline") };
+                ui.label(w::text(reason, 12.5, t.away));
+            }
             return;
         };
         let key = (app, item.market_hash_name.clone());
@@ -635,7 +654,7 @@ impl Inventory {
         w::caption(ui, t, t!("Community Market"));
         let gate = sale_fee_gate(ctx.state, ctx.state.steam_id, &key, item.market_fee, self.full_in_flight.contains(&key), None);
         if (mine || matches!(view, PriceCacheView::Error) || gate == MarketFeeGate::Restricted)
-            && let Some(cmd) = take_fee_retry(fee_notice(ui, t, gate), ctx.state, ctx.state.steam_id, &key,
+            && let Some(cmd) = take_fee_retry(fee_notice(ui, t, gate, ctx.state, &key), ctx.state, ctx.state.steam_id, &key,
                 item.market_fee, None, &mut self.full_in_flight) {
             ctx.send(cmd);
         }
@@ -824,7 +843,7 @@ impl Inventory {
                 if d.sending {
                     ui.label(w::text(t!("Listing your item…"), 13.0, t.text_dim));
                 } else {
-                    retry = fee_notice(ui, t, gate);
+                    retry = fee_notice(ui, t, gate, ctx.state, &key);
                     close = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
                 }
             });
@@ -1523,6 +1542,20 @@ mod write_tests {
         assert!(matches!(gate(&state), MarketFeeGate::Missing { .. }));
         state.market_prices.insert(key.clone(), Err("This region is restricted".into()));
         assert_eq!(gate(&state), MarketFeeGate::Restricted);
+    }
+
+    #[test]
+    fn quote_transport_failure_and_unknown_fees_remain_distinct_and_both_block_sales() {
+        let mut state = fee_state();
+        let key = (7, "fixture".to_owned());
+        for (error, expected) in [("connection reset", t!("Connection error")),
+            ("no fee schedule", t!("Market fees unavailable. Selling is disabled."))] {
+            state.market_prices.insert(key.clone(), Err(error.into()));
+            let blocked = sale_fee_gate(&state, 7, &key, None, false, None);
+            assert!(matches!(blocked, MarketFeeGate::Missing { .. }));
+            assert_eq!(fee_reason(blocked, &state, &key), Some(expected));
+        }
+        assert_eq!(fee_reason(MarketFeeGate::Restricted, &state, &key), MarketFeeGate::Restricted.reason());
     }
 
     #[test]

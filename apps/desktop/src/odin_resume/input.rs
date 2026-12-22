@@ -1,6 +1,5 @@
 //! Invalidate queued presses and repeat timers across a sleep boundary.
 //! No polling thread. Each input source stamps the sample before it queues it.
-#![cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 use super::Action;
 use tokio::sync::watch;
 
@@ -16,6 +15,9 @@ pub(crate) struct InputStamp {
 }
 
 impl InputStamp {
+    /// Every boundary, including a disconnected monitor, retires the old
+    /// generation. No action can opt out or enqueue an old repeat afterwards.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn invalidate(&mut self, action: Action) {
         self.generation = self.generation.wrapping_add(1);
         match action {
@@ -96,6 +98,19 @@ mod tests {
         tx.send_modify(|s| s.invalidate(Action::Resume));
         assert!(!ui.accepts(after));
         assert!(ui.accepts(pad.stamp()));
+    }
+
+    #[test]
+    fn all_four_boundaries_retire_the_actual_enqueue_stamp() {
+        let (input, transition) = Input::test_pair();
+        for action in [Action::PrepareForSleep, Action::MonitorLost, Action::Reconnected, Action::Resume] {
+            let queued = input.stamp();
+            transition(action);
+            assert_ne!(queued, input.stamp());
+            assert_eq!(input.if_current(queued, || panic!("stale button or repeat escaped")), None::<()>);
+            let fresh = input.if_current(input.stamp(), || ());
+            assert_eq!(fresh.is_some(), action != Action::PrepareForSleep);
+        }
     }
 
     #[test]

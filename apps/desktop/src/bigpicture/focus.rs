@@ -526,7 +526,9 @@ impl Focus {
             let dt = if self.steam_ring_id != self.current {
                 self.steam_ring_id = self.current;
                 self.steam_ring_anim.trigger(reduced_motion);
-                0.0 // The interval before this focus change belongs to the previous target.
+                // Advance one clamped frame so fade-in outline is visible on the trigger frame
+                // without attributing any prior idle gap to the new target.
+                ui.input(|i| i.stable_dt)
             } else {
                 // egui substitutes predicted_dt after delayed (non-immediate) redraws.
                 // Count the actual pulse interval; advance() still bounds sleep/wake gaps at 50 ms.

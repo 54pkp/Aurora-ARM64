@@ -976,12 +976,36 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
 /// "Activate a product" dialog (product keys).
 pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
     let t = app.prefs.theme.clone();
-    let Some(dlg) = &mut app.activate else { return };
+    let Some(dlg) = &mut app.activate else {
+        // A sign-out or account reset may dismiss the modal without drawing it.
+        let session_id = activation_session_id(ctx);
+        ctx.data_mut(|d| d.remove::<ActivationSession>(session_id));
+        return;
+    };
     if show_activate_dialog(ctx, &t, dlg, |key| {
         app.client.send(Command::ActivateKey { key });
     }) {
         app.activate = None;
     }
+}
+
+#[derive(Clone, Copy)]
+struct ActivationSession {
+    return_focus: Option<egui::Id>,
+    submitted: bool,
+}
+
+fn activation_session_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("activate-product-focus", ctx.viewport_id()))
+}
+
+fn finish_activation_dialog(ctx: &egui::Context, session: ActivationSession) {
+    let session_id = activation_session_id(ctx);
+    ctx.data_mut(|d| d.remove::<ActivationSession>(session_id));
+    ctx.memory_mut(|m| {
+        if let Some(focused) = m.focused() { m.surrender_focus(focused); }
+        if let Some(id) = session.return_focus { m.request_focus(id); }
+    });
 }
 
 fn show_activate_dialog(
@@ -993,18 +1017,32 @@ fn show_activate_dialog(
     let modal_id = egui::Id::unique("activate");
     let layer = egui::LayerId::new(egui::Order::Foreground, modal_id);
     let top = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == layer));
-    // A focused TextEdit may consume Escape or surrender focus as it draws.
-    // Let a pre-existing context menu handle its own Escape, otherwise take it
-    // before creating any widget or generating an activation for this frame.
-    if top && !egui::Popup::is_any_open(ctx)
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() { m.surrender_focus(id); }
-        });
-        return true;
+    let session_id = activation_session_id(ctx);
+    let field = egui::Id::unique("activate-product-key-input");
+    let previous = ctx.data(|d| d.get_temp::<ActivationSession>(session_id));
+    let session = previous.unwrap_or_else(|| ActivationSession {
+        return_focus: ctx.memory(|m| m.focused()).filter(|id| *id != field),
+        submitted: false,
+    });
+    if previous.is_none() {
+        ctx.data_mut(|d| d.insert_temp(session_id, session));
+        dlg.busy = false;
     }
-    let mouse_back = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
+    // A late reply from a dismissed dialog must not decorate a new, unsubmitted one.
+    if !session.submitted { dlg.result = None; }
+    // Decide before the TextEdit processes this frame's text/Enter. A nested
+    // popup still owns its own back action; do not navigate the page behind it.
+    if top && !egui::Popup::is_any_open(ctx) {
+        let cancel = ctx.input_mut(|i| {
+            let escape = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            escape || i.pointer.button_pressed(egui::PointerButton::Extra1)
+                || i.pointer.button_pressed(egui::PointerButton::Extra2)
+        });
+        if cancel {
+            finish_activation_dialog(ctx, session);
+            return true;
+        }
+    }
     let mut close = false;
     let mut activate_key: Option<String> = None;
     let modal = ui::widgets::modal(ctx, modal_id).show(ctx, |ui| {
@@ -1014,10 +1052,12 @@ fn show_activate_dialog(
         ui.add_space(4.0);
         ui.label(w::text(t!("Enter a product key from a retail box, a bundle or a gift email."), 13.5, t.text_dim));
         ui.add_space(10.0);
-        ui.add_enabled(
+        let edit = ui.add_enabled(
             !dlg.busy,
-            egui::TextEdit::singleline(&mut dlg.key).id(egui::Id::unique("activate-product-key-input")).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
-        ).with_edit_menu();
+            egui::TextEdit::singleline(&mut dlg.key).id(field).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
+        );
+        if previous.is_none() && top { edit.request_focus(); }
+        edit.with_edit_menu();
         match &dlg.result {
             Some(Ok(items)) => {
                 ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Activated!")), 14.0, t.play));
@@ -1045,21 +1085,18 @@ fn show_activate_dialog(
             }
         });
     });
-    if !modal.any_popup_open && (modal.should_close() || (modal.is_top_modal && mouse_back)) {
-        ctx.memory_mut(|m| {
-            if let Some(focused) = m.focused() {
-                m.surrender_focus(focused);
-            }
-        });
-        close = true;
+    if close || (!modal.any_popup_open && modal.should_close()) {
+        finish_activation_dialog(ctx, session);
+        return true;
     }
-    if !close && !dlg.busy && let Some(key) = activate_key {
+    if !dlg.busy && let Some(key) = activate_key {
         // Set before dispatch; redraws/held inputs cannot submit another command.
         dlg.busy = true;
         dlg.result = None;
+        ctx.data_mut(|d| d.insert_temp(session_id, ActivationSession { submitted: true, ..session }));
         on_activate(key);
     }
-    close
+    false
 }
 
 fn account_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
@@ -2349,7 +2386,35 @@ mod tests {
         let _ = ctx.run_ui(esc(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
         });
-        assert!(closed && dlg.busy && commands.is_empty());
+        assert!(closed && !dlg.busy && commands.is_empty());
+    }
+
+    #[test]
+    fn activation_back_restores_invoker_and_reopen_discards_stale_result() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut dlg = crate::app::Activate::default();
+        let opener = egui::Id::unique("activation-invoker");
+        let field = egui::Id::unique("activate-product-key-input");
+        for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.memory_mut(|m| m.request_focus(opener));
+                dlg.busy = true;
+                dlg.result = Some(Err("stale".into()));
+                assert!(!show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
+                assert!(ui.memory(|m| m.has_focus(field)));
+                assert!(!dlg.busy && dlg.result.is_none());
+            });
+            let input = egui::RawInput { events: vec![
+                egui::Event::Text("SHOULD-NOT-APPEAR".into()),
+                egui::Event::PointerButton { pos: egui::pos2(12.0, 12.0), button, pressed: true, modifiers: egui::Modifiers::NONE },
+            ], ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                assert!(show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
+                assert!(ui.memory(|m| m.has_focus(opener)));
+                assert!(dlg.key.is_empty());
+            });
+        }
     }
 
     #[test]

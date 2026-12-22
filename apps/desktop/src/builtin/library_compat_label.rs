@@ -5,7 +5,6 @@ use i18n::t;
 
 /// Separate display strings for official Steam Deck verification vs Odin 3 ARM64
 /// runtime notes so the two compatibility sources are never conflated.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompatibilityLabels {
     pub official_deck_badge: String,
@@ -39,13 +38,11 @@ pub(crate) fn odin3_compatibility_disclaimer() -> &'static str {
 }
 
 /// Prefix label for Odin 3 ARM64 local runtime notes.
-#[allow(dead_code)]
 pub(crate) fn odin3_runtime_note_label() -> &'static str {
     t!("Odin 3 ARM64 runtime note")
 }
 
 /// Build cleanly separated official Steam Deck rating and Odin 3 ARM64 runtime note labels.
-#[allow(dead_code)]
 pub(crate) fn compatibility_summary(deck_rating: u8, runtime_hint: Option<&str>) -> CompatibilityLabels {
     let official_deck_badge = format!(
         "{} · {}",

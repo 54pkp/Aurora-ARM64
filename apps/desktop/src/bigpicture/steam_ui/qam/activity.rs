@@ -220,7 +220,9 @@ impl Rows<'_> {
 
     fn note(&mut self, text: &str) {
         let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
-        primitives::sp_row_info(self.ui.painter(), rect, text, "", self.scale);
+        if let Some(clip) = super::rail::visible_row(rect, self.viewport, self.ui.clip_rect()) {
+            primitives::sp_row_info(&self.ui.painter().with_clip_rect(clip), rect, text, "", self.scale);
+        }
     }
 
     /// Registration is independent of clipping so D-pad scrolling still lands
@@ -434,8 +436,8 @@ pub(crate) fn draw_notifications(
     let mut action = None;
     if let Some((key, _, label, kind)) = first_summary {
         record(&mut action, rows.button_at(key, &label, Some(&unread), None, lead), A::OpenSummary(kind));
-    } else {
-        primitives::sp_section_header(ui.painter(), lead, &unread, s);
+    } else if let Some(clip) = super::rail::visible_row(lead, rows.viewport, ui.clip_rect()) {
+        primitives::sp_section_header(&ui.painter().with_clip_rect(clip), lead, &unread, s);
     }
     record(
         &mut action,

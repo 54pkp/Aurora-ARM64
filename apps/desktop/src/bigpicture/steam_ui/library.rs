@@ -629,6 +629,8 @@ struct LibraryDrawInput<'a> {
     now: f64,
     wall_unix: Option<u64>,
     theme: &'a Theme,
+    // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
+    create_program: Option<&'a std::cell::Cell<bool>>,
     x: bool,
     y: bool,
     lb: bool,
@@ -686,6 +688,20 @@ pub(crate) fn draw(
     top: f32,
     model: &LibraryModel,
 ) -> (f32, Option<LibraryAction>) {
+    // The immutable paint model is also the source of IDs for GridAnchor and footer actions:
+    // sort one view, once, before either the grid or the focus observer sees it.
+    let mut ranked = None;
+    if bp.is_steam_skin() && !f.app.demo && !model.search_query.trim().is_empty() && model.games.len() > 1 {
+        let aliases = super::super::search_rank::library_copy_aliases(&f.app.state, &f.app.local);
+        if model.games.iter().any(|g| aliases.get(&g.app_id).is_some_and(|names| names.iter().any(|&n| n != g.title))) {
+            let view = ranked.insert(model.clone());
+            super::super::search_rank::rank_filtered_entries_with_aliases(&view.search_query, &mut view.games,
+                |g| (g.app_id, g.title.as_str(), g.installed, g.last_played_unix.unwrap_or(0)),
+                |id| aliases.get(&id).map(Vec::as_slice).unwrap_or_default());
+        }
+    }
+    let model = ranked.as_ref().unwrap_or(model);
+    let create_program = std::cell::Cell::new(false);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
@@ -758,6 +774,7 @@ pub(crate) fn draw(
             wall_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
             theme: &f.t,
+            create_program: Some(&create_program),
             x: f.x,
             y: f.y,
             lb: f.lb,
@@ -775,6 +792,10 @@ pub(crate) fn draw(
         },
         model,
     );
+    if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam {
+        super::super::shortcuts::open_create_program(bp, ui, f);
+        return (height, None);
+    }
     if steam_layout && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
         let key = Id::unique("w195-gap6-grid");
         if !covered && !model.search_open && !model.loading_library
@@ -2673,7 +2694,17 @@ fn draw_non_steam_grid(
     if import_hit.activated {
         action = Some(LibraryAction::OpenImportShortcuts);
     }
-    y = import_rect.bottom() + 16.0 * s;
+    let add_label = t!("Add a non-Steam game");
+    let add_w = (paint::text_width(ui.painter(), add_label, w::font_semibold(14.0 * s)) + 56.0 * s)
+        .max(180.0 * s).min(width);
+    let gap = 10.0 * s;
+    let origin = if import_w + gap + add_w <= width { pos2(import_rect.right() + gap, y) }
+        else { pos2(left, import_rect.bottom() + gap) };
+    let add_rect = Rect::from_min_size(origin, vec2(add_w, import_h));
+    let add_hit = primitives::sp_button(ui, &mut bp.focus, super::super::shortcuts::add_program_id(),
+        add_rect, clip, Some(icons::PLUS), add_label, SpButtonKind::Neutral, None, s);
+    if action.is_none() && add_hit.activated && let Some(request) = input.create_program { request.set(true); }
+    y = add_rect.bottom() + 16.0 * s;
 
     if model.shortcuts.is_empty() {
         let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip, model, s);
@@ -5272,6 +5303,7 @@ mod tests {
             now: 2.0,
             wall_unix: None,
             theme,
+            create_program: None,
             x: false,
             y: false,
             lb: false,
@@ -6973,6 +7005,7 @@ mod tests {
             .collect();
         assert!(ns_texts.iter().any(|t| t == "RetroArch"));
         assert!(ns_texts.iter().any(|t| t == t!("Import from Steam")));
+        assert!(ns_texts.iter().any(|t| t == t!("Add a non-Steam game")));
 
         // 4. Soundtracks renders read-only 2:3 soundtrack cards (zero Play/Install/Uninstall/Compat controls).
         let mut ost_model = sample_model(LibraryTab::Soundtracks);

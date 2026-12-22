@@ -565,7 +565,11 @@ pub(super) struct Picker {
     revision: u64,
     reveal: Option<usize>,
     cover_browser: Option<CoverBrowser>,
+    create_program: Option<CreateProgram>,
 }
+
+#[derive(Default)]
+struct CreateProgram { chosen: Option<PathBuf> }
 
 impl Picker {
     fn new(owner: u64, shortcuts: Vec<(Shortcut, bool)>, previous_query: String) -> Self {
@@ -594,7 +598,7 @@ impl Picker {
                 }
             }
         }
-        Self { owner, entries, previous_query, revision: 0, reveal: None, cover_browser: None }
+        Self { owner, entries, previous_query, revision: 0, reveal: None, cover_browser: None, create_program: None }
     }
 
     fn cover_browser(owner: u64, target_key: Id, target_name: String, previous_query: String) -> Self {
@@ -605,6 +609,7 @@ impl Picker {
             revision: 0,
             reveal: None,
             cover_browser: Some(CoverBrowser::new(target_key, target_name)),
+            create_program: None,
         }
     }
 
@@ -748,6 +753,78 @@ pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
     *bp.scroller("page") = Default::default();
 }
 
+pub(super) fn add_program_id() -> Id { Id::unique("bp-steam-library-add-program") }
+
+pub(super) fn open_create_program(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    if bp.in_game() || !accepts_input(bp, ui) { return; }
+    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
+        f.actions.push(Action::Toast(t!("Sign in to import your Steam shortcuts.").into()));
+        return;
+    };
+    if with_library(f.app, f.actions, |lib, ctx| active_shortcut_count(lib, ctx.state, owner)).flatten().is_none() { return; }
+    let mut picker = Picker::new(owner, Vec::new(), std::mem::take(&mut bp.library_query));
+    picker.create_program = Some(CreateProgram::default());
+    bp.shortcut_picker = Some(picker);
+    bp.focus.pause_frame();
+    bp.focus.current = None;
+    *bp.scroller("page") = Default::default();
+    ui.ctx().request_repaint();
+}
+
+fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
+    let draft = picker.create_program.as_mut().expect("create picker");
+    let s = f.s;
+    let x = f.view.left() + f.pad;
+    let mut y = top + 16.0 * s;
+    heading(ui, f, &mut y, t!("Add a non-Steam game"));
+    if let Some(name) = draft.chosen.as_ref().and_then(|p| p.file_stem()) {
+        let w = (f.view.width() - 2.0 * f.pad).max(1.0);
+        paint::line(ui.painter(), pos2(x, y), egui::Align2::LEFT_TOP, &name.to_string_lossy(),
+            ui::widgets::font_semibold(18.0 * s), SpPalette::HIGH_EMPHASIS, w);
+        y += 38.0 * s;
+    }
+    let choose = Id::unique("bp-program-choose");
+    let add = Id::unique("bp-program-save");
+    let cancel = Id::unique("bp-program-cancel");
+    bp.preferred = Some(choose);
+    let mut row = |bp: &mut BigPicture, id, icon, label, kind| {
+        let (r, hit) = button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None);
+        y = r.bottom() + 12.0 * s;
+        hit.activated && accepts_input(bp, ui)
+    };
+    let choose_hit = row(bp, choose, icons::FOLDER, t!("Choose…"), Kind::Secondary);
+    let save_hit = draft.chosen.is_some() && row(bp, add, icons::PLUS, t!("Add a non-Steam game"), Kind::Primary);
+    let cancel_hit = row(bp, cancel, icons::BACK, t!("Cancel"), Kind::Secondary);
+    if cancel_hit {
+        bp.shortcut_picker = Some(picker);
+        close_picker(bp);
+    } else if choose_hit {
+        if let Some(path) = crate::builtin::library::choose_shortcut_program() {
+            draft.chosen = Some(path);
+            bp.focus.current = Some(add);
+        }
+        bp.focus.pause_frame();
+        bp.shortcut_picker = Some(picker);
+    } else if save_hit && let Some(path) = draft.chosen.as_deref() {
+        let result = with_library(f.app, f.actions, |lib, ctx| {
+            active_shortcut_count(lib, ctx.state, picker.owner)?;
+            Some(lib.add_bp_program(picker.owner, path))
+        }).flatten();
+        bp.shortcut_picker = Some(picker);
+        match result {
+            Some(Ok(key)) => { close_picker(bp); bp.focus.current = Some(key); }
+            Some(Err(message)) => f.actions.push(Action::Toast(message.into())),
+            None => { close_picker(bp); }
+        }
+        bp.focus.pause_frame();
+    } else {
+        bp.shortcut_picker = Some(picker);
+        return y - top + 30.0 * s;
+    }
+    ui.ctx().request_repaint();
+    y - top + 30.0 * s
+}
+
 pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
     let Some(picker) = bp.shortcut_picker.take() else { return false };
     bp.library_query = picker.previous_query;
@@ -758,7 +835,7 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
             picker
                 .cover_browser
                 .map(|b| b.target_key)
-                .unwrap_or_else(import_id),
+                .unwrap_or_else(|| if picker.create_program.is_some() { add_program_id() } else { import_id() }),
         );
     }
     true
@@ -961,6 +1038,9 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     if picker.cover_browser.is_some() {
         return cover_browser_ui(bp, ui, f, top, picker);
     }
+    if picker.create_program.is_some() {
+        return create_program_ui(bp, ui, f, top, picker);
+    }
     let open_search = f.x && accepts_input(bp, ui);
     if open_search {
         bp.focus.pause_frame();
@@ -1029,10 +1109,11 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     let cleared = bp.library_query.is_empty() && !query.is_empty();
     let reveal = picker.reveal.take();
     let mut visible = Vec::new();
-    for (index, entry) in picker.entries.iter_mut().enumerate() {
-        if !cleared && !entry.matches(&query) {
-            continue;
-        }
+    // Render in relevance order, but keep the stable original index for focus/selection/refresh.
+    let order = super::search_rank::ranked_shortcut_indices(&bp.library_query,
+        picker.entries.iter().enumerate().map(|(i, e)| (i, e.name.as_str(), e.label.as_str())));
+    for index in order {
+        let entry = &mut picker.entries[index];
         // A pointer press from before the refresh cannot select a new row at the same index.
         let id = Id::unique(("bp-shortcut-pick", picker.owner, picker.revision, index));
         if visible.is_empty() || reveal == Some(index) {
@@ -1268,19 +1349,27 @@ fn apply_cover_update(
 
 fn disambiguate_and_filter_rows(
     mut rows: Vec<crate::builtin::library::ShortcutRow>,
-    query: &Query,
+    raw: &str,
 ) -> Vec<crate::builtin::library::ShortcutRow> {
     rows.sort_by_cached_key(|g| g.name.to_lowercase());
-    // Same-name profiles have different launch keys. Don't modify saved titles.
-    for group in rows.chunk_by_mut(|a, b| same_display_name(&a.name, &b.name)) {
+    let mut labels = vec![String::new(); rows.len()];
+    let mut offset = 0;
+    for group in rows.chunk_by(|a, b| same_display_name(&a.name, &b.name)) {
         if group.len() > 1 {
-            for (i, row) in group.iter_mut().enumerate() {
-                row.name = format!("#{} · {}", i + 1, row.name);
+            for (i, row) in group.iter().enumerate() {
+                labels[offset + i] = format!("#{} · {}", i + 1, row.name);
             }
         }
+        offset += group.len();
     }
-    rows.retain(|g| query.matches(&g.name));
-    rows
+    let order = super::search_rank::ranked_shortcut_indices(raw,
+        rows.iter().enumerate().map(|(i, row)| (i, row.name.as_str(), labels[i].as_str())));
+    let mut by_index: Vec<_> = rows.into_iter().map(Some).collect();
+    order.into_iter().map(|i| {
+        let mut row = by_index[i].take().expect("rank returns unique row indices");
+        if !labels[i].is_empty() { row.name = std::mem::take(&mut labels[i]); }
+        row
+    }).collect()
 }
 
 pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
@@ -1292,8 +1381,7 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
     let rows = with_library(f.app, f.actions, |lib, ctx|
         active_shortcut_count(lib, ctx.state, owner).map(|_| lib.shortcut_rows(ctx))).flatten().unwrap_or_default();
     let no_games = rows.is_empty();
-    let query = Query::new(&bp.library_query);
-    (disambiguate_and_filter_rows(rows, &query), no_games)
+    (disambiguate_and_filter_rows(rows, &bp.library_query), no_games)
 }
 
 fn shortcut_error(error: &str) -> String {
@@ -1784,7 +1872,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].key, rows[1].key);
 
-        let shown = disambiguate_and_filter_rows(rows, &Query::new("kzgj"));
+        let shown = disambiguate_and_filter_rows(rows, "kzgj");
         assert_eq!(shown.len(), 2);
         assert_ne!(shown[0].name, shown[1].name);
         assert!(shown[0].name.contains("空之轨迹") && shown[1].name.contains("空之轨迹"));

@@ -1976,12 +1976,38 @@ async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> grant
         .unwrap_or(grants::RevokeOutcome::Failed)
 }
 
+// Also covers parse errors and cancellation of the whole serve future; neither
+// is guaranteed to pass through the explicit teardown branches.
+struct ModalLease(egui::Context, u64);
+impl Drop for ModalLease {
+    fn drop(&mut self) {
+        if let Some(hub) = lookup_modal_hub(&self.0) { hub.cancel_for_view(self.1); }
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+// Failing to enqueue Close is not a successful close: the manager might
+// still be draining buffered writes. Fail closed for this view only. Its
+// JoinSet is owned by the aborted task, never shared with sibling plugins.
+fn retire_bridge(
+    id: Option<u64>,
+    commands: &mut Option<mpsc::Sender<BridgeCommand>>,
+    output: &mut Option<mpsc::Receiver<BridgeOutput>>,
+    task: &mut Option<AbortOnDrop>,
+) -> bool {
+    let Some(tx) = commands.as_ref() else { return false; };
+    if id.is_some_and(|id| tx.try_send(BridgeCommand::Close { id }).is_ok()) { return false; }
+    drop(task.take());
+    drop(commands.take());
+    drop(output.take());
+    true
 }
 
 /// Snapshot-derived game boundary for the active plugin view.
@@ -2230,6 +2256,7 @@ pub(super) async fn run_with_hooks(
     owner: Option<u64>,
     hooks: RuntimeHooks,
 ) -> R<()> {
+    let projection = services::tech::ViewLease::bind(&info, owner.filter(|_| !fixture), &plugin.name);
     if !fixture {
         check_plugin_attach(&plugin.name)?;
     }
@@ -2237,7 +2264,7 @@ pub(super) async fn run_with_hooks(
     let npu_locked = grants::is_npu_plugin(&plugin_name);
     let on_fault = hooks.on_fault.clone();
     let result = run_inner(
-        plugin, info, preview, fixture, bridge_ok, size, actions, client, owner, hooks,
+        plugin, info, preview, fixture, bridge_ok, size, actions, client, owner, hooks, projection,
     )
     .await;
     if let Err(fault) = result
@@ -2283,6 +2310,7 @@ async fn run_inner(
     client: &Client,
     owner: Option<u64>,
     hooks: RuntimeHooks,
+    projection: services::tech::ViewLease,
 ) -> R<()> {
     let owner = owner.filter(|&id| id != 0 && !fixture);
     let npu_locked = grants::is_npu_plugin(&plugin.name);
@@ -2445,6 +2473,7 @@ async fn run_inner(
                 bridge,
                 shortcut_ctx,
                 hooks,
+                projection,
             )=>result,
         };
         drop(write);
@@ -2524,6 +2553,7 @@ async fn serve<'a>(
     bridge: Prepared,
     shortcut_ctx: Option<shortcuts::Context>,
     hooks: RuntimeHooks,
+    mut projection: services::tech::ViewLease,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
     let clash_status_view = plugin_name == redaction::CLASH_PLUGIN
@@ -2531,7 +2561,7 @@ async fn serve<'a>(
     // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
     // `bridge_out` carries page events, native status and authorization sheets
     // back through the same serve loop (one writer for the page channel).
-    let (bridge_cmd, mut bridge_out, _bridge_task) = match bridge {
+    let (mut bridge_cmd, mut bridge_out, mut bridge_task) = match bridge {
         Prepared::Ready(config) => {
             let (cmd_tx, cmd_rx) = mpsc::channel(32);
             let (out_tx, out_rx) = mpsc::channel(32);
@@ -2569,6 +2599,7 @@ async fn serve<'a>(
     let mut warnings = 0_u8;
     let mut storage_tx: Option<mpsc::Sender<Value>> = None;
     let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let _modal_lease = ModalLease(client.ctx.clone(), view_token);
     let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
     let mut http_streams = LoopbackHttpStreams::new();
     let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
@@ -2744,6 +2775,23 @@ async fn serve<'a>(
                             view_gen.advance();
                             session_grants.clear();
                             if transition.account_changed {
+                                projection.revoke();
+                                // A new owner requires fresh native disclosure, not a
+                                // projection or marker inherited from the old account.
+                                let disclosed = info.get("accountScope").is_some() || info.get("auroraNativeReview").is_some();
+                                if let Some(obj) = info.as_object_mut() {
+                                    for field in ["collections", "accountScope", "auroraNativeReview"] { obj.remove(field); }
+                                }
+                                if disclosed && let Some(obj) = value.get_mut("data").and_then(Value::as_object_mut) {
+                                    // Explicit tombstones: JS may merge updates into its old snapshot.
+                                    obj.insert("collections".into(), json!([]));
+                                    obj.insert("accountScope".into(), Value::Null);
+                                    obj.insert("auroraNativeReview".into(), Value::Null);
+                                }
+                                if retire_bridge(None, &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
+                                    bridge_alive = false;
+                                    client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
+                                }
                                 power_view = false;
                                 super::super::context::publish_power_review(&mut info, plugin_name, false);
                                 if let Some(data) = value.get_mut("data").filter(|v| v.is_object()) {
@@ -2783,8 +2831,9 @@ async fn serve<'a>(
                                 }
                             }
                             for sub_id in transition.dropped_subs {
-                                if let Some(tx) = &bridge_cmd {
-                                    let _ = tx.try_send(BridgeCommand::Close { id: sub_id });
+                                if retire_bridge(Some(sub_id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
+                                    bridge_alive = false;
+                                    client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
                                 }
                                 send(
                                     write,
@@ -3171,12 +3220,16 @@ async fn serve<'a>(
                     Some("bridge_close")=>{
                         if let Some(id)=msg["id"].as_u64(){
                             fence.unsubscribe(id);
-                            if let Some(tx)=&bridge_cmd{let _=tx.try_send(BridgeCommand::Close{id});}
+                            if retire_bridge(Some(id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
+                                bridge_alive = false;
+                                client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
+                            }
                         }
                     }
                     Some("cancel")=>{
                         let was_pending = msg["id"].as_u64().is_some_and(|id| requests.pending.contains_key(&id));
                         let id=requests.cancel(&msg)?;
+                        collection_sync_appids.remove(&id);
                         let issued = call_ids.remove(&id);
                         if let Some(seq)=issued{
                             calls.remove(&seq);
@@ -6060,6 +6113,35 @@ mod tests {
         assert!(
             parse_decky_backend_args(&json!({"route": "loader/reload_plugin", "args": ["Odin3 NPU Power"]})).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn full_close_queue_aborts_its_bridge_instead_of_leaving_io_live() {
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(tx.try_send(BridgeCommand::Close { id: 1 }).is_ok());
+        let (_out_tx, rx) = mpsc::channel(1);
+        let (stopped, done) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move { let _sender = stopped; std::future::pending::<()>().await });
+        let (mut commands, mut output, mut task) = (Some(tx), Some(rx), Some(AbortOnDrop(worker)));
+        assert!(retire_bridge(Some(2), &mut commands, &mut output, &mut task));
+        assert!(tokio::time::timeout(Duration::from_secs(2), done)
+            .await.expect("retired manager task must drop its sender").is_err());
+        assert!(commands.is_none() && output.is_none() && task.is_none());
+    }
+
+    #[test]
+    fn dropped_runtime_lease_cancels_the_modal_without_explicit_teardown() {
+        let ctx = egui::Context::default();
+        let hub = native_modal::NativeModalHub::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), hub.clone()));
+        let mut rx = hub.request(99, native_modal::NativeModalKind::CollectionSync {
+            plugin_name: "Tech Collections".into(), name: "Local".into(), appid_count: 1,
+        }).unwrap();
+        drop(ModalLease(ctx.clone(), 100));
+        assert!(hub.has_active());
+        drop(ModalLease(ctx, 99));
+        assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+        assert!(!hub.has_active());
     }
 
     #[test]

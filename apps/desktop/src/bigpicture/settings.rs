@@ -119,7 +119,7 @@ use display::{
     ensure_display_color_loaded, accessibility_rows,
     DISPLAY_COLOR_DISCLOSURE, display_color_group_member,
 };
-use downloads::{
+use downloads::{STORAGE_PREFS_FILENAME,
     show_eject_confirm_modal, open_storage_top_app,
     storage_details_open, enter_storage_details,
     close_storage_details, apply_storage_transition_focus, check_storage_return_row,
@@ -214,33 +214,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use ui::{icons, widgets as w};
 
-#[derive(Clone, Eq, PartialEq)]
-struct StorageEntry {
-    path: PathBuf,
-    free_bytes: Option<u64>,
-    summary: local::ContentSummary,
-    breakdown: local::storage_breakdown::LibraryStorageBreakdown,
-    per_game: std::collections::BTreeMap<model::AppId, local::storage_breakdown::PerGameStorageBreakdown>,
-    cached_copies: Vec<storage_details::CachedCopy>,
-    orphaned: local::storage_breakdown::OrphanedStorageSummary,
-    mount_summary: hardware_info::StorageMountSummary,
-    verified_removable_mount: Option<PathBuf>,
-}
+use downloads::{StorageDetailParent, StorageEntry, StorageUiPrefs};
 
-/// Aurora-local preferred default install drive (never mutates Steam VDFs).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct StorageUiPrefs {
-    default_library_path: Option<String>,
-}
-
-pub(crate) use display_ergonomics::PowerSleepPolicy;
-pub(crate) use display_ergonomics::{POWER_SLEEP_POLICY_FILENAME, POWER_SLEEP_MAX_MINS};
-pub(crate) const POWER_SLEEP_PRESETS_MINS: [u16; 6] = [0, 5, 10, 15, 30, 60];
-const _: () = assert!(POWER_SLEEP_PRESETS_MINS[5] <= POWER_SLEEP_MAX_MINS);
+pub(crate) use power::{PowerSleepPolicy, POWER_SLEEP_POLICY_FILENAME, POWER_SLEEP_MAX_MINS, POWER_SLEEP_PRESETS_MINS};
 
 const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
-const STORAGE_PREFS_FILENAME: &str = "storage_prefs.json";
 
 fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -501,111 +479,6 @@ pub struct SettingsState {
     last_feedback_wake_epoch: Option<u64>,
 }
 
-impl SettingsState {
-    pub(super) fn observe_family_event(
-        &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
-    ) {
-        self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
-    }
-
-    pub(super) fn stop_input_test(&mut self) {
-        // Also called when Big Picture loses visibility or the window loses focus.
-        self.cancel_bt_pair();
-        self.input_test = None;
-    }
-
-    /// Begin ordinary Steam Settings at System without overriding deep links.
-    fn initialize_section(&mut self, steam_skin: bool) -> bool {
-        if !self.section_initialized {
-            self.section_initialized = true;
-            if steam_skin {
-                self.section = SYSTEM;
-            }
-        }
-        if !steam_skin && self.section == ACCESSIBILITY {
-            // The dedicated category is only in SteamSkin. If the live skin
-            // changes here, its original controls are still on Display.
-            self.open_at(DISPLAY);
-            return true;
-        }
-        false
-    }
-
-    /// Open on this section (previews, Quick Access shortcuts).
-    pub fn open_at(&mut self, section: usize) {
-        self.section_initialized = true;
-        self.reset_themes_navigation();
-        self.stop_input_test();
-        self.section = section.min(sections().len().saturating_sub(1));
-        if self.section != BLUETOOTH {
-            self.bt_scan = None;
-        }
-        self.confirm_until = 0.0;
-        self.signout_guard = None;
-        self.eject_confirm = None;
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        { self.wifi_modal = None; }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            if self.section == INTERNET {
-                self.wifi_scanned_once = false;
-            }
-        }
-        self.last_row_index = None;
-        self.storage_cache = None;
-        self.storage_rx = None;
-        self.controller_cache = None;
-        self.themes = None;
-        #[cfg(target_os = "linux")]
-        {
-            self.proton_cache = None;
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn opened_section_for_test(&self) -> usize {
-        self.section
-    }
-
-    /// A new Settings visit starts on the selected rail, not the previous visit's body.
-    /// The per-frame skin fallback must not call this visit-boundary reset.
-    pub(super) fn reset_for_reopen(&mut self) {
-        self.cancel_bt_pair();
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        { self.wifi_modal = None; }
-        self.reset_themes_navigation();
-        self.last_focus = None;
-        self.last_row_index = None;
-        self.root_row_ids.clear();
-        self.root_rendered = false;
-        self.nav_paused = None;
-        self.rows_paused = None;
-        self.choice_ids.clear();
-        self.choice_can_step_left.clear();
-        self.pending_step = None;
-    }
-
-    pub(super) fn reset_themes_navigation(&mut self) {
-        self.steam_theme_nav.clear();
-        self.skin_dropdown.clear();
-        self.osk_position_dropdown.clear();
-        self.osk_theme_dropdown.clear();
-        self.listed_dropdown = ListedDropdown::default();
-        self.network_details.clear();
-        self.network_transition_focus = None;
-        self.storage_detail_parent = None;
-        self.storage_transition_focus = None;
-        self.storage_return_expected = None;
-        self.bluetooth_overview_parent = None;
-        self.bluetooth_transition_focus = None;
-        self.controller_hub = None;
-        self.gap18_advanced_parent = None;
-        self.controller_calibration_parent = None;
-        self.controller_calibration_transition = None;
-    }
-
-
-}
 
 pub(super) const GENERAL: usize = 0;
 pub(super) const DOWNLOADS: usize = 1;
@@ -680,8 +553,6 @@ pub(crate) fn disabled_toggle_toast(note: &str) -> String {
     }
 }
 
-const SPEEDS_KBPS: [u32; 7] = [1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
-const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 
 type SettingsEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context)>;
 enum Act {
@@ -820,15 +691,7 @@ fn settings_rows_for_skin(bp: &BigPicture, rows: Vec<Row>, steam_skin: bool) -> 
     SettingsPageLayout::settings_rows_for_skin(bp, rows, steam_skin)
 }
 
-#[derive(Clone)]
-struct StorageDetailParent {
-    selected: storage_details::ReadOnlyLibrarySelection,
-    row_index: Option<usize>,
-    pos: f32,
-    target: f32,
-}
-
-const STORAGE_DETAILS_MAX_AGE: Duration = Duration::from_secs(15);
+use downloads::STORAGE_DETAILS_MAX_AGE;
 
 struct BluetoothOverviewParent {
     row_index: Option<usize>,
@@ -848,37 +711,8 @@ struct ControllerCalibrationParent {
     scroll_target: f32,
 }
 
-fn focus_current_section_rail(bp: &mut BigPicture) {
-    let rail = nav_id(bp.settings.section);
-    bp.focus.redirect_direction(rail);
-    bp.settings.last_focus = Some(rail);
-    bp.settings.last_row_index = None;
-    bp.settings.nav_paused = None;
-    bp.settings.rows_paused = None;
-    bp.settings.pending_step = None;
-}
-
-fn back_from_root_body(bp: &mut BigPicture) -> bool {
-    if !matches!(bp.page(), Page::Settings) || !bp.is_steam_skin() || !bp.settings.root_rendered
-        || bp.settings.eject_confirm.is_some() || bp.settings.input_test.is_some()
-        || settings_dropdown_open(bp) || bp.settings.steam_theme_nav.is_open()
-        || bp.settings.network_details.is_open() || bp.settings.storage_detail_parent.is_some()
-        || bp.settings.bluetooth_overview_parent.is_some() || bp.settings.controller_hub.is_some()
-        || bp.settings.gap18_advanced_parent.is_some() || controller_calibration_active(bp)
-    {
-        return false;
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if bp.settings.wifi_modal.is_some() { return false; }
-    // The rail/top bar wins even if the cached body id vanished in the previous frame.
-    // B on a choice returns to the rail; only Left adjusts a non-minimum choice.
-    let Some(id) = bp.focus.current.or(bp.settings.last_focus) else { return false; };
-    if super::is_bar_id(id) || (0..=REMOTE_READOUT).any(|i| id == nav_id(i)) {
-        return false;
-    }
-    focus_current_section_rail(bp);
-    true
-}
+fn focus_current_section_rail(bp: &mut BigPicture) { SettingsPageLayout::focus_current_section_rail(bp) }
+fn back_from_root_body(bp: &mut BigPicture) -> bool { SettingsPageLayout::back_from_root_body(bp) }
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
@@ -941,76 +775,11 @@ pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f
     settings_shell_reference(bp, ui, view, scale, eligible).map(|r| r.unit)
 }
 
-fn gap8_download_key(row: &Row) -> &str {
-    match row {
-        Row::Choice { key, .. } | Row::Button { key, .. } | Row::Toggle { key, .. } => key,
-        _ => "",
-    }
-}
+use downloads::gap8_download_key;
 
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if f.app.demo {
-        pad_test::fixture(bp, ui.ctx());
-        if bp.settings.input_test.is_some() {
-            return f.view.height();
-        }
-    }
-    let s = f.s;
-    let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
-    if bp.settings.initialize_section(steam_skin) {
-        bp.focus.current = None;
-    }
-    if system::show_bt_pair_modal(bp, ui, f) {
-        return f.view.height();
-    }
-    if show_eject_confirm_modal(bp, ui, f, steam_skin) {
-        return f.view.height();
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if show_wifi_modal(bp, ui, f, steam_skin) {
-        return f.view.height();
-    }
-    if steam_skin {
-        steam_theme_nav::apply_transition_focus(bp);
-        apply_network_transition_focus(bp);
-        apply_storage_transition_focus(bp);
-        apply_bluetooth_transition_focus(bp);
-        apply_controller_calibration_transition(bp);
-        // The published Bluetooth overview must never enter the Bluetooth
-        // root builder, which drains its worker and schedules real probes.
-        if show_bluetooth_overview(bp, ui, f.view, f.pad, f.s, Instant::now()) {
-            return f.view.height();
-        }
-        if bp.settings.bluetooth_overview_parent.is_some() {
-            bp.settings.bluetooth_overview_parent = None;
-        }
-        // Storage root owns scanner/probe, default library and eject. The
-        // read-only child must never build those rows or drain that probe.
-        if storage_details_open(bp) {
-            draw_cached_storage_details(bp, ui, f.view, f.pad, f.s, &f.app.local.libraries, Instant::now());
-            return f.view.height();
-        }
-        if bp.settings.storage_detail_parent.is_some() {
-            bp.settings.storage_detail_parent = None;
-        }
-        // Never build the live Internet root while displaying this child:
-        // rows(INTERNET) may poll RTC diagnostics and queue a Wi-Fi scan.
-        if network_details_open(bp) {
-            draw_network_details_page(bp, ui, f);
-            return f.view.height();
-        }
-        if bp.settings.network_details.is_open() {
-            bp.settings.network_details.clear();
-        }
-    } else {
-        bp.settings.reset_themes_navigation();
-    }
-    if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
-        bp.settings.bt_scan = None;
-    }
-    SettingsPageLayout::draw_columns(bp, ui, f, steam_skin, s)
+    SettingsPageLayout::draw_page(bp, ui, f)
 }
 
 #[cfg(test)]

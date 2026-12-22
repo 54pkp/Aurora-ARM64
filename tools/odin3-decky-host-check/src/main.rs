@@ -184,6 +184,7 @@ mod local_bridge {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum BridgeStatus {
         Unavailable,
+        Disconnected,
     }
 
     pub(crate) enum BridgeCommand {
@@ -519,6 +520,20 @@ mod bundle {
 mod services {
     use super::*;
     pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) mod tech {
+        use serde_json::Value;
+
+        pub(crate) struct ViewLease;
+
+        impl ViewLease {
+            pub(crate) fn bind(_info: &Value, _owner: Option<u64>, _plugin: &str) -> Self {
+                Self
+            }
+
+            pub(crate) fn revoke(&mut self) {}
+        }
+    }
 
     #[derive(Clone, Debug, Default)]
     pub struct FilePickerRequest {

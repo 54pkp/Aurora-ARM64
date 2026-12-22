@@ -6,8 +6,75 @@
 
 use std::cmp::Ordering;
 
+pub(crate) use super::screens::library_search::rank_filtered_entries_with_aliases;
+
+/// Only titles of the current snapshot, never paths, user handles, or Steam launch options.
+pub(crate) fn library_copy_aliases<'a>(state: &'a client::State, local: &'a local::LocalState)
+    -> std::collections::HashMap<model::AppId, Vec<&'a str>>
+{
+    let copies = local.games.iter();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let copies = copies.chain(local.installations.iter());
+    let copies = copies.map(|g| (g.app_id, g.name.as_str()));
+    let history = (state.steam_id != 0).then(|| state.player_games.get(&state.steam_id))
+        .flatten().and_then(|rows| rows.as_ref().ok()).into_iter().flat_map(|rows| rows.iter())
+        .map(|g| (g.app_id, g.name.as_str()));
+    let mut aliases = super::screens::library_search::copy_titles(copies.chain(history));
+    // Do not allocate a Vec for every unchanged owned title in a five-digit account.
+    // Both the Steam game model and this ranker use the same owner's history and scanned copies.
+    if let Some(apps) = &state.apps {
+        aliases.retain(|id, names| {
+            let Some(title) = apps.get(id).map(|g| g.name.as_str())
+                .filter(|n| super::screens::library_search::usable_title(n)) else { return true };
+            if names.iter().all(|&name| name == title) { return false; }
+            if !names.contains(&title) { names.push(title); }
+            true
+        });
+    }
+    aliases
+}
+
+/// Input is already account-scoped. IDs here are row ordinals, *not* Steam AppIDs:
+/// multiple shortcuts may have the same or zero AppID but must never share an alias.
+pub(crate) fn ranked_shortcut_indices<'a>(
+    raw: &str, rows: impl Iterator<Item = (usize, &'a str, &'a str)>,
+) -> Vec<usize> {
+    use super::screens::library_search::Query;
+    if raw.trim().is_empty() { return rows.map(|(i, _, _)| i).collect(); }
+    let query = Query::new(raw);
+    let mut aliases = Vec::new();
+    let mut matched = Vec::new();
+    for (index, title, label) in rows {
+        if query.matches_title_or_aliases(title, &[label]) {
+            let ordinal = aliases.len() as u32;
+            aliases.push([label]);
+            matched.push((ordinal, title, index));
+        }
+    }
+    rank_filtered_entries_with_aliases(raw, &mut matched, |r| (r.0, r.1, false, 0),
+        |ordinal| &aliases[ordinal as usize]);
+    matched.into_iter().map(|(_, _, index)| index).collect()
+}
+
+
 #[cfg(test)]
 use model::AppId;
+
+#[cfg(test)]
+mod shortcut_alias_tests {
+    use super::*;
+    #[test]
+    fn filters_then_ranks_aliases_without_conflating_rows_or_stealing_focus() {
+        let source = [(9, "Plain A", "夜空星河"), (41, "Plain B", "星河冒险"),
+            (3, "Plain C", "XH Classic"), (7, "No Match", "unused")];
+        let ranked = ranked_shortcut_indices("xh", source.into_iter());
+        assert_eq!(ranked, [3, 41, 9]); // literal, Pinyin prefix, Pinyin infix
+        assert_eq!(ranked_shortcut_indices("  ", source.into_iter()), [9, 41, 3, 7]);
+        let anchor = crate::bigpicture::screens::library_search::GridAnchor::at(1, ranked.len(), |i| ranked[i]).unwrap();
+        assert_eq!(anchor.replacement(Some(41), 2, |i| [9, 3][i]), Some(9));
+        assert_eq!(anchor.replacement(Some(999), 2, |i| [9, 3][i]), None);
+    }
+}
 
 /// Reusable scratch buffers for zero-allocation-per-candidate search ranking.
 #[derive(Default)]

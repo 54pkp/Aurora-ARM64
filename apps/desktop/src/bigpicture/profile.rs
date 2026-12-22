@@ -841,6 +841,28 @@ fn profile_display_name(state: &client::State, id: SteamId) -> String {
 // Main Native Profile Page (`Page::Profile(SteamId)`)
 // ============================================================================
 
+// The header and grid are separate geometry groups. A layout/scroll change must
+// not turn their controller edge into a jump to a banner or the shell chrome.
+fn own_profile_edge(id: SteamId, src: Option<Id>, dir: Option<Dir>, rb: bool, cols: usize) -> Option<Id> {
+    let edit = Id::unique(("bp-prof-edit", id));
+    let copy = Id::unique(("bp-prof-copy", id));
+    let link = |key: &str| Id::unique(("bp-prof-link", id, key));
+    let header = src.is_none() || src == Some(edit) || src == Some(copy);
+    if header && (rb || dir == Some(Dir::Down)) { return Some(link("inventory")); }
+    if dir == Some(Dir::Right) && (src.is_none() || src == Some(edit)) { return Some(copy); }
+    if dir == Some(Dir::Right) && src == Some(copy) { return Some(link("inventory")); }
+    if dir == Some(Dir::Left) && src == Some(copy) { return Some(edit); }
+    if dir == Some(Dir::Up) && ["inventory", "badges", "reviews"].iter().take(cols)
+        .any(|key| src == Some(link(key))) { return Some(edit); }
+    None
+}
+
+fn sync_profile_focus(hit: &super::focus::Hit, controller: bool) {
+    if controller && hit.focused && let Some(response) = &hit.response && response.enabled() {
+        response.request_focus();
+    }
+}
+
 pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
     let s = f.s;
@@ -867,6 +889,15 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 
     // ---- Hero Identity Card ----
     let steam_skin = is_steam_skin(ui.ctx());
+    let semantic = mine && open && steam_skin && !bp.profile.comment_open;
+    if semantic {
+        let dir = bp.focus.last_dir;
+        let source = if dir.is_some() { bp.focus.direction_source_id() } else { bp.focus.current };
+        let cols = if width >= 920.0 * s { 3 } else { 2 };
+        if let Some(next) = own_profile_edge(id, source, dir, f.rb, cols) {
+            bp.focus.redirect_direction(next);
+        }
+    }
     let summary_text = info.as_ref().map(|i| plain_markup(&i.summary));
     let summary_lines = summary_text
         .as_deref()
@@ -964,6 +995,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     bp.preferred.get_or_insert(first_id);
     if mine {
         let (r, hit) = button(bp, ui, f, first_id, pos2(bx, y), 0.0, Some(icons::NOTE), t!("Edit profile"), Kind::Primary, None);
+        sync_profile_focus(&hit, semantic && !bp.focus.by_pointer && (bp.focus.moved || ui.memory(|m| m.focused().is_none())));
         if hit.activated {
             bp.profile.edit.section = EditSection::General;
             bp.open(Page::ProfileEdit, f.now);
@@ -995,6 +1027,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         y = row_bottom + 14.0 * s;
     }
     let (r, copy_hit) = button(bp, ui, f, Id::unique(("bp-prof-copy", id)), pos2(bx, y), 0.0, Some(icons::COPY), t!("Copy SteamID"), Kind::Secondary, None);
+    sync_profile_focus(&copy_hit, semantic && !bp.focus.by_pointer && (bp.focus.moved || ui.memory(|m| m.focused().is_none())));
     if copy_hit.activated {
         ui.ctx().copy_text(id.to_string());
         f.actions.push(Action::Toast(t!("SteamID copied").into()));
@@ -1134,7 +1167,7 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
         Web(String),
     }
 
-    let entries = [
+    let mut entries = [
         ("games", icons::BOOKS, t!("Games"), games, Target::Page(Page::ProfileGames(id))),
         ("badges", icons::MEDAL, t!("Badges"), badges, Target::Page(Page::ProfileBadges(id))),
         ("reviews", icons::THUMBS_UP, t!("Reviews"), reviews, Target::Page(Page::ProfileReviews(id))),
@@ -1152,11 +1185,14 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
     let cell_h = 66.0 * s;
     let steam_skin = is_steam_skin(ui.ctx());
     let cell_rad = surface_radius(12.0, steam_skin, s);
+    if steam_skin && mine { entries.swap(0, 4); } // Inventory is the controller entry tile.
 
     for row in entries.chunks(cols) {
         for (c, (key, icon, label, count, target)) in row.iter().enumerate() {
             let rect = Rect::from_min_size(pos2(left + c as f32 * (cell_w + gap), y), vec2(cell_w, cell_h));
             let hit = bp.focus.item(ui, Id::unique(("bp-prof-link", id, *key)), rect, ui.clip_rect(), Place::Page);
+            sync_profile_focus(&hit, steam_skin && mine && !bp.profile.comment_open && !bp.focus.by_pointer
+                && (bp.focus.moved || ui.memory(|m| m.focused().is_none())));
             if rect.intersects(ui.clip_rect()) {
                 let p = ui.painter();
                 p.rect_filled(rect, paint::radius(cell_rad), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
@@ -3678,6 +3714,34 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_profile_header_grid_round_trip_has_semantic_egui_focus() {
+        let id = 7u64;
+        let edit = Id::unique(("bp-prof-edit", id));
+        let copy = Id::unique(("bp-prof-copy", id));
+        let inventory = Id::unique(("bp-prof-link", id, "inventory"));
+        let ctx = egui::Context::default();
+        let mut focus = super::super::focus::Focus::default();
+        for (src, dir, rb, dest) in [(None, Some(Dir::Down), false, inventory),
+            (Some(edit), Some(Dir::Right), false, copy), (Some(copy), None, true, inventory),
+            (Some(inventory), Some(Dir::Up), false, edit)] {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                focus.current = src;
+                focus.begin(ui, dir, false);
+                let source = if dir.is_some() { focus.direction_source_id() } else { focus.current };
+                focus.redirect_direction(own_profile_edge(id, source, dir, rb, 2).unwrap());
+                for (n, target) in [edit, copy, inventory].into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(5.0, 5.0 + 32.0 * n as f32), vec2(80.0, 25.0));
+                    let hit = focus.item(ui, target, rect, ui.clip_rect(), Place::Page);
+                    sync_profile_focus(&hit, true);
+                }
+                assert_eq!(focus.current, Some(dest));
+                assert_eq!(ui.memory(|m| m.focused()), Some(dest));
+            });
+        }
+        assert_eq!(own_profile_edge(id, Some(Id::unique(("bp-prof-edit", 8u64))), Some(Dir::Down), false, 3), None);
+    }
 
     #[test]
     fn parses_native_profile_routes() {

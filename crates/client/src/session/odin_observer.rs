@@ -2,7 +2,7 @@
 //! blocking game waiter, never on the session loop. No process-list scan.
 use super::{
     AppId, LaunchTx, LaunchUpdate, odin_stop,
-    odin_tracking::{Change, Leader, Scope, State, Views, Windows, native_fullscreen_hint, owned_path, populated},
+    odin_tracking::{Change, FullscreenHints, Leader, Scope, State, Views, Windows, eligible_window_comm, owned_path, populated},
 };
 use serde_json::Value;
 use std::{
@@ -173,14 +173,14 @@ async fn subscribe_windows(path: &Path, sway: i32, uid: u32) -> io::Result<UnixS
 struct WindowWake {
     ready: Arc<tokio::sync::Notify>,
     reader: tokio::task::JoinHandle<()>,
-    flashes: Arc<Mutex<std::collections::VecDeque<((u64, u32), Instant)>>>,
+    flashes: Arc<Mutex<FullscreenHints>>,
 }
 
 impl WindowWake {
     fn new(path: PathBuf, sway: i32, uid: u32) -> Self {
         let ready = Arc::new(tokio::sync::Notify::new());
         let signal = Arc::clone(&ready);
-        let flashes = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let flashes = Arc::new(Mutex::new(FullscreenHints::default()));
         let hints = Arc::clone(&flashes);
         let reader = tokio::spawn(async move {
             loop {
@@ -189,13 +189,11 @@ impl WindowWake {
                 ).await {
                     while let Ok(ev) = read_frame(&mut sock, WINDOW_EVENT, 2 * 1024 * 1024).await {
                         let change = ev["change"].as_str();
-                        if matches!(change, Some("new" | "fullscreen_mode"))
-                            && let Some(key) = native_fullscreen_hint(&ev["container"])
+                        if let Some(change @ ("new" | "fullscreen_mode" | "close")) = change
                             && let Ok(mut hints) = hints.lock()
                         {
-                            // Do not retain titles, trees, or arbitrary event data.
-                            if hints.len() == 16 { hints.pop_front(); }
-                            hints.push_back((key, Instant::now()));
+                            // Keep only a bounded set of identities and timestamps.
+                            hints.record(change, &ev["container"], Instant::now());
                         }
                         if matches!(change, Some("new" | "fullscreen_mode" | "floating" | "move" | "focus" | "close")) {
                             // At most one queued wake, including while GET_TREE is in flight.
@@ -203,6 +201,8 @@ impl WindowWake {
                         }
                     }
                 }
+                // Unseen close/new events across a broken stream invalidate its hints.
+                if let Ok(mut hints) = hints.lock() { *hints = FullscreenHints::default(); }
                 // A broken/unsupported subscription never stalls normal polling.
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -210,10 +210,15 @@ impl WindowWake {
         Self { ready, reader, flashes }
     }
 
+    fn recent_flashes(&self) -> Vec<(u64, u32)> {
+        self.flashes.lock().map(|mut hints| hints.recent(Instant::now())).unwrap_or_default()
+    }
+
+    // The IPC integration fixture inspects one event in isolation. Real probes
+    // use recent_flashes so a placeholder snapshot cannot consume the hint.
+    #[cfg(test)]
     fn take_flashes(&self) -> Vec<(u64, u32)> {
-        self.flashes.lock().map(|mut hints| hints.drain(..)
-            .filter_map(|(key, at)| (at.elapsed() <= Duration::from_millis(350)).then_some(key))
-            .collect()).unwrap_or_default()
+        self.flashes.lock().map(|mut hints| std::mem::take(&mut *hints).recent(Instant::now())).unwrap_or_default()
     }
 
     async fn wait(&self, delay: Duration) {
@@ -337,7 +342,7 @@ impl Probe {
         let tree = verified_reply(scope, self.scope(None), tree)?;
         // A short fullscreen event can precede this GET_TREE. It only helps
         // the very same still-mapped native surface with verified ownership.
-        let flashes = events.map(WindowWake::take_flashes).unwrap_or_default();
+        let flashes = events.map(WindowWake::recent_flashes).unwrap_or_default();
         Some(self.views.inspect_snapshot(self.app_id, &tree, &members, &flashes, |pid| {
             // Recheck membership after the IPC round trip. Only inspect
             // the comm of a candidate from this specific game's cgroup.
@@ -350,9 +355,7 @@ impl Probe {
             };
             path.metadata().is_ok_and(|m| m.uid() == self.uid)
                 && group(pid, &raw, &self.unit).as_deref() == Some(self.dir.as_path())
-                && !["conhost.exe", "wineconsole.exe", "wineboot.exe", "systemd-run"]
-                    .iter()
-                    .any(|s| name.trim_end().eq_ignore_ascii_case(s))
+                && eligible_window_comm(&name)
         }))
     }
 

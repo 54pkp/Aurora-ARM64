@@ -607,6 +607,7 @@ fn draw_inner(
     let behind_gear = !model.is_soundtrack
         && bp.game_gear_menu.as_ref().is_some_and(|gear| gear.app_id == model.app_id);
     let body = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style);
+    let caption_below_cover = body.caption_below_cover;
     paint_detail_body_material(ui.painter(), layout.hero_rect, clip, body, style);
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
@@ -691,8 +692,17 @@ fn draw_inner(
 
     // The detail strip has no full-width rules. Leave the measured air
     // between the action buttons and the selected, rounded label.
+    let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
+    if caption_below_cover {
+        let caption = Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s));
+        if caption.intersect(clip).is_positive() {
+            paint::wrapped(ui.painter(), caption.min, &model.name, w::font_bold(20.0 * s),
+                SpPalette::HIGH_EMPHASIS, content_w, 2);
+        }
+        strip_top = caption.bottom();
+    }
     let flow_strip = Rect::from_min_size(
-        pos2(content_left, layout.action_row_rect.bottom() + 4.0 * s),
+        pos2(content_left, strip_top),
         vec2(content_w, (44.0 * s).max(paint::MIN_HIT_TARGET_PX)),
     );
 
@@ -1377,6 +1387,7 @@ type DetailWash = [Color32; DETAIL_BODY_WASH_COLUMNS];
 
 #[derive(Default)]
 struct DetailBodyMaterial {
+    caption_below_cover: bool,
     texture: Option<egui::load::SizedTexture>,
     wash: Option<DetailWash>,
 }
@@ -1455,10 +1466,12 @@ fn paint_hero_banner(
     let blurred_logo = behind_gear && w::image_state(ui, &logo_url) == w::ImageState::Ready
         && detail_soft_art_texture(ui, slot, &logo_url, true)
             .is_some_and(|art| paint_detail_art(ui, slot, art, Some(align)));
-    if !blurred_logo && !w::paint_contain(ui, slot, &logo_url, align) && !model.name.is_empty() {
+    let missing_logo = !blurred_logo && !w::paint_contain(ui, slot, &logo_url, align);
+    if missing_logo && show_detail_title_fallback(backdrop.is_some(), &model.name) {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
-    DetailBodyMaterial { texture: underlay, wash }
+    DetailBodyMaterial { texture: underlay, wash,
+        caption_below_cover: missing_logo && backdrop.is_some() && !model.name.trim().is_empty() }
 }
 
 
@@ -1717,6 +1730,10 @@ fn paint_detail_art(ui: &Ui, rect: Rect, art: egui::load::SizedTexture, contain:
 
 /// Anchor the measured galley, not a one-line font estimate: a wrapped
 /// title must remain in the same bottom-left safe area as transparent artwork.
+fn show_detail_title_fallback(has_cover: bool, name: &str) -> bool {
+    !has_cover && !name.trim().is_empty()
+}
+
 fn paint_hero_title(p: &Painter, safe: Rect, title: &str, s: f32) -> Rect {
     let size = (SpTypography::PAGE_TITLE * 1.85 * s).clamp(24.0 * s, 44.0 * s);
     let ink = SpPalette::HIGH_EMPHASIS;
@@ -1823,6 +1840,7 @@ fn paint_inline_metadata(
     if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
         return;
     }
+    if !stats_rect.intersect(p.clip_rect()).is_positive() { return; }
     let entries = detail_metadata_entries(model, native_rail, now_unix);
     if entries.is_empty() { return; }
 
@@ -1845,10 +1863,10 @@ fn paint_inline_metadata(
         }
         let lw = paint::text_width(p, label, label_font.clone());
         let vw = paint::text_width(p, value, value_font.clone());
-        // Before painting a long status/date, reserve readable slots for the
-        // following facts if this model includes play time. Never fabricate a
+        // Before painting a long status/date, reserve readable slots for all
+        // following facts, including when play time is absent. Never fabricate a
         // positive column when the strip cannot actually fit another one.
-        let following = if model.play_time.is_empty() { 0 } else { entries.len() - i - 1 };
+        let following = entries.len() - i - 1;
         let hi = inline_metadata_cap(remaining, following, col_gap, s);
         let lo = (64.0 * s).min(hi);
         let desired = if progress.is_some() { vw.ceil() + 72.0 * s + 1.0 } else { vw };
@@ -3123,7 +3141,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 let style = DetailPaintStyle::for_frame(ui, 1.8, contrast)
                     .with_odin_rail(os, false, view, contrast);
-                let material = DetailBodyMaterial { texture: loaded.then_some(soft), wash: supplied.then_some(wash).flatten() };
+                let material = DetailBodyMaterial { caption_below_cover: false, texture: loaded.then_some(soft), wash: supplied.then_some(wash).flatten() };
                 paint_detail_body_material(ui.painter(), hero, clip, material, style);
             });
             out.textures_delta.clear();
@@ -3974,6 +3992,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave35a_loaded_cover_does_not_gain_a_duplicate_title_when_logo_is_missing() {
+        assert!(!show_detail_title_fallback(true, "长中文标题"));
+        assert!(show_detail_title_fallback(false, "长中文标题"));
+        assert!(!show_detail_title_fallback(false, " "));
     }
 
     #[test]

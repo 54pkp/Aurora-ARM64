@@ -706,6 +706,12 @@ impl ManualPreview {
             self.cancel();
             return Err(PreviewError::OwnerMismatch);
         }
+        if self.native_view.is_some_and(|token|
+            super::services::tech::review_source(current_owner, &self.plugin, token).is_none())
+        {
+            self.cancel();
+            return Err(PreviewError::Cancelled);
+        }
         let mut live_names = self.existing_names.clone();
         for name in live_existing_names {
             let norm = normalize_collection_name(name);

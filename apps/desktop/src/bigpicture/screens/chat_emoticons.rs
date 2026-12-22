@@ -14,7 +14,9 @@ use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::HashSet;
-use ui::steam_text::{self, Mode, Piece};
+use ui::steam_text::{self, Piece};
+#[cfg(test)]
+use ui::steam_text::Mode;
 use ui::{icons, widgets as w};
 
 pub(super) const STEAM_COMMUNITY_APP_ID: AppId = 753;
@@ -99,8 +101,12 @@ pub(super) fn media_bubble_min_size(pieces: &[Piece], font_size: f32, s: f32, wr
     let max_w = wrap + pad_x;
     if pic_only {
         let side = (font_size * 2.6).round();
-        let min_w = (side * media_count as f32 + pad_x).min(max_w);
-        vec2(min_w, side + pad_y)
+        // show_pieces uses a wrapped row and a two-point vertical gap.
+        // Reserving the width but only one row's height used to clip row two.
+        let per_row = ((wrap / side.max(1.0)).floor() as usize).max(1);
+        let rows = media_count.div_ceil(per_row);
+        let min_w = (side * media_count as f32 + pad_x).min(max_w.max(side + pad_x));
+        vec2(min_w, rows as f32 * side + (rows - 1) as f32 * 2.0 + pad_y)
     } else if has_sticker {
         let min_w = (128.0 + pad_x).min(max_w);
         vec2(min_w, 128.0 + pad_y)
@@ -212,16 +218,30 @@ pub(super) fn collect_items(state: &client::State) -> Vec<PickerItem> {
 /// Adds a leading space before `:emoticon:` if the character immediately before
 /// the caret is ASCII alphanumeric (matching `steam_text::parse` word boundary rules).
 pub(super) fn insert_token(osk: &mut OskState, text: &mut String, token: &str) -> bool {
-    let needs_leading_space = token.starts_with(':')
-        && !osk.selected_all
-        && osk.caret > 0
-        && text
-            .chars()
-            .nth(osk.caret.saturating_sub(1))
-            .is_some_and(|ch| ch.is_ascii_alphanumeric());
-    if needs_leading_space {
-        let spaced = format!(" {token}");
-        osk::insert_text_at_caret(osk, text, &spaced, Some(MAX_DRAFT_CHARS), false)
+    use crate::builtin::chat_render::chat_token_len;
+    let count = if osk.selected_all { 0 } else { text.chars().count() };
+    let mut caret = osk.caret.min(count);
+    if !osk.selected_all {
+        // The OSK indexes scalar values. Snap a caret inside an existing
+        // emoticon/emoji to its right edge, not between a joiner and its glyph.
+        let mut pos = 0;
+        let mut rest = text.as_str();
+        while pos < caret {
+            let ch = rest.chars().next().expect("caret clamped to draft");
+            let n = chat_token_len(rest).unwrap_or(ch.len_utf8());
+            pos += rest[..n].chars().count();
+            rest = &rest[n..];
+        }
+        caret = pos;
+    }
+    let needs_space = token.starts_with([':', 'ː']) && caret > 0
+        && text.chars().nth(caret - 1).is_some_and(|c| c.is_ascii_alphanumeric());
+    // The generic text editor truncates at the scalar limit. Picker tokens
+    // must be all-or-nothing; a partial delimiter/selector changes meaning.
+    if count + usize::from(needs_space) + token.chars().count() > MAX_DRAFT_CHARS { return false; }
+    osk.caret = caret;
+    if needs_space {
+        osk::insert_text_at_caret(osk, text, &format!(" {token}"), Some(MAX_DRAFT_CHARS), false)
     } else {
         osk::insert_text_at_caret(osk, text, token, Some(MAX_DRAFT_CHARS), false)
     }
@@ -241,7 +261,7 @@ pub(super) fn draw_draft_preview(
     if draft.trim().is_empty() {
         return 0.0;
     }
-    let pieces = steam_text::parse(draft, Mode::Chat);
+    let pieces = crate::builtin::chat_render::chat_pieces(draft);
     if !has_preview_media(&pieces) && !steam_text::has_rich_content(&pieces) {
         return 0.0;
     }
@@ -656,6 +676,35 @@ mod tests {
         assert_eq!(ascii, "🎮");
         assert_eq!(osk.caret, 1);
         assert!(!osk.selected_all);
+    }
+
+    #[test]
+    fn insert_keeps_vs16_zwj_and_both_delimited_tokens_atomic() {
+        for protected in ["❤️", "🙂‍↔️", ":happy:", "ːportal2ː"] {
+            let mut text = format!("{protected}!");
+            let mut osk = OskState::default();
+            osk.caret = 1;
+            assert!(insert_token(&mut osk, &mut text, "🎮"));
+            assert_eq!(text, format!("{protected}🎮!"));
+        }
+        let mut text = "x".repeat(MAX_DRAFT_CHARS - 1);
+        let mut osk = OskState::default();
+        osk.caret = text.len();
+        assert!(!insert_token(&mut osk, &mut text, "🙂‍↔️"));
+        assert_eq!(text.len(), MAX_DRAFT_CHARS - 1);
+        let mut text = String::from("hello");
+        osk.caret = 5;
+        assert!(insert_token(&mut osk, &mut text, "ːportal2ː"));
+        assert_eq!(text, "hello ːportal2ː");
+    }
+
+    #[test]
+    fn narrow_pic_only_bubble_reserves_every_wrapped_row() {
+        let pieces = crate::builtin::chat_render::chat_pieces(":happy:ːportal2ː🙂‍↔️");
+        let side = (22.0_f32 * 2.6).round();
+        let min = media_bubble_min_size(&pieces, 22.0, 1.0, side * 1.5);
+        assert_eq!(min.y, side * 3.0 + 4.0 + 24.0);
+        assert!(min.x >= side + 36.0);
     }
 
     #[test]

@@ -316,6 +316,15 @@ mod tests {
     const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
 
     #[test]
+    fn escaped_chinese_thread_breadcrumb_preserves_label_and_parent_route() {
+        let page = r#"<div class="forum_op "><div class="topic">测试</div></div><script>InitializeForumTopic({"forum_display_name":"\u7efc\u5408\u8ba8\u8bba","forum_url":"https:\/\/steamcommunity.com\/app\/42\/discussions\/0\/"});</script>"#;
+        let thread = hub::parse_thread(page).unwrap();
+        assert_eq!(thread.forum, "综合讨论");
+        assert_eq!(thread.forum_url, "https://steamcommunity.com/app/42/discussions/0/");
+        assert_eq!(return_view(&HubView::default(), TOPIC), Some(View::Forum { app: 42, forum: "discussions/0/".into() }));
+    }
+
+    #[test]
     fn same_named_subforums_navigate_by_path() {
         let row = |path: &str| hub::Forum { name: "General".into(), path: path.into(), threads: 0 };
         let first = row("discussions/0/");

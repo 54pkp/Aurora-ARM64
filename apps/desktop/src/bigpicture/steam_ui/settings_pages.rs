@@ -634,6 +634,17 @@ fn settings_page_boundary_keeps_both_skins_geometry_and_touch_floor() {
 // Draw the projected right-hand list in its actual order. This module is a
 // descendant of the settings host so private row/effect types stay private.
 mod row_renderer {
+    // Steam rows use their measured text height; never silently elide the final CJK line.
+    fn settings_text_rows(steam_skin: bool, default_limit: usize) -> usize {
+        if steam_skin { usize::MAX } else { default_limit }
+    }
+
+    #[test]
+    fn w34_steam_wrap_keeps_all_lines_without_changing_default_row_limits() {
+        assert_eq!(settings_text_rows(true, 2), usize::MAX);
+        assert_eq!(settings_text_rows(false, 2), 2);
+        assert_eq!(settings_text_rows(false, 3), 3);
+    }
     use super::host::*;
 
     impl SettingsRowPass {
@@ -1035,9 +1046,9 @@ mod row_renderer {
                         } else {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
-                        let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
+                        let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, settings_text_rows(steam_skin, 2));
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                        let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
+                        let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
                         let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                         y += h + row_gap;
@@ -1203,7 +1214,7 @@ mod row_renderer {
                             continue;
                         }
                         let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
-                        let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, 2);
+                        let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, settings_text_rows(steam_skin, 2));
                         let h = field_height(label_g.size().y, 0.0, false);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                         y += h + row_gap;
@@ -1833,6 +1844,237 @@ mod columns {
             let ctx = ui.ctx().clone();
             SettingsPageLayout::dispatch_row_action(picked, picked_step, bp, f, ctx);
             f.view.height()
+        }
+    }
+}
+
+// Shared page lifecycle; both skins use the same host state and dispatch paths.
+mod page_session {
+    use super::host::*;
+    impl SettingsState {
+        pub(in crate::bigpicture) fn stop_input_test(&mut self) {
+            // Also called when Big Picture loses visibility or the window loses focus.
+            self.cancel_bt_pair();
+            self.input_test = None;
+        }
+
+        /// Begin ordinary Steam Settings at System without overriding deep links.
+        pub(in crate::bigpicture::settings) fn initialize_section(
+            &mut self,
+            steam_skin: bool,
+        ) -> bool {
+            if !self.section_initialized {
+                self.section_initialized = true;
+                if steam_skin {
+                    self.section = SYSTEM;
+                }
+            }
+            if !steam_skin && self.section == ACCESSIBILITY {
+                // The dedicated category is only in SteamSkin. If the live skin
+                // changes here, its original controls are still on Display.
+                self.open_at(DISPLAY);
+                return true;
+            }
+            false
+        }
+
+        /// Open on this section (previews, Quick Access shortcuts).
+        pub fn open_at(&mut self, section: usize) {
+            self.section_initialized = true;
+            self.reset_themes_navigation();
+            self.stop_input_test();
+            self.section = section.min(sections().len().saturating_sub(1));
+            if self.section != BLUETOOTH {
+                self.bt_scan = None;
+            }
+            self.confirm_until = 0.0;
+            self.signout_guard = None;
+            self.eject_confirm = None;
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                self.wifi_modal = None;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                if self.section == INTERNET {
+                    self.wifi_scanned_once = false;
+                }
+            }
+            self.last_row_index = None;
+            self.storage_cache = None;
+            self.storage_rx = None;
+            self.controller_cache = None;
+            self.themes = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.proton_cache = None;
+            }
+        }
+
+        #[cfg(test)]
+        pub(in crate::bigpicture) fn opened_section_for_test(&self) -> usize {
+            self.section
+        }
+
+        /// A new Settings visit starts on the selected rail, not the previous visit's body.
+        /// The per-frame skin fallback must not call this visit-boundary reset.
+        pub(in crate::bigpicture) fn reset_for_reopen(&mut self) {
+            self.cancel_bt_pair();
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                self.wifi_modal = None;
+            }
+            self.reset_themes_navigation();
+            self.last_focus = None;
+            self.last_row_index = None;
+            self.root_row_ids.clear();
+            self.root_rendered = false;
+            self.nav_paused = None;
+            self.rows_paused = None;
+            self.choice_ids.clear();
+            self.choice_can_step_left.clear();
+            self.pending_step = None;
+        }
+
+        pub(in crate::bigpicture) fn reset_themes_navigation(&mut self) {
+            self.steam_theme_nav.clear();
+            self.skin_dropdown.clear();
+            self.osk_position_dropdown.clear();
+            self.osk_theme_dropdown.clear();
+            self.listed_dropdown = ListedDropdown::default();
+            self.network_details.clear();
+            self.network_transition_focus = None;
+            self.storage_detail_parent = None;
+            self.storage_transition_focus = None;
+            self.storage_return_expected = None;
+            self.bluetooth_overview_parent = None;
+            self.bluetooth_transition_focus = None;
+            self.controller_hub = None;
+            self.gap18_advanced_parent = None;
+            self.controller_calibration_parent = None;
+            self.controller_calibration_transition = None;
+        }
+    }
+
+    impl SettingsPageLayout {
+        pub(in crate::bigpicture::settings) fn focus_current_section_rail(bp: &mut BigPicture) {
+            let rail = nav_id(bp.settings.section);
+            bp.focus.redirect_direction(rail);
+            bp.settings.last_focus = Some(rail);
+            bp.settings.last_row_index = None;
+            bp.settings.nav_paused = None;
+            bp.settings.rows_paused = None;
+            bp.settings.pending_step = None;
+        }
+
+        pub(in crate::bigpicture::settings) fn back_from_root_body(bp: &mut BigPicture) -> bool {
+            if !matches!(bp.page(), Page::Settings)
+                || !bp.is_steam_skin()
+                || !bp.settings.root_rendered
+                || bp.settings.eject_confirm.is_some()
+                || bp.settings.input_test.is_some()
+                || settings_dropdown_open(bp)
+                || bp.settings.steam_theme_nav.is_open()
+                || bp.settings.network_details.is_open()
+                || bp.settings.storage_detail_parent.is_some()
+                || bp.settings.bluetooth_overview_parent.is_some()
+                || bp.settings.controller_hub.is_some()
+                || bp.settings.gap18_advanced_parent.is_some()
+                || controller_calibration_active(bp)
+            {
+                return false;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if bp.settings.wifi_modal.is_some() {
+                return false;
+            }
+            // The rail/top bar wins even if the cached body id vanished in the previous frame.
+            // B on a choice returns to the rail; only Left adjusts a non-minimum choice.
+            let Some(id) = bp.focus.current.or(bp.settings.last_focus) else {
+                return false;
+            };
+            if crate::bigpicture::is_bar_id(id) || (0..=REMOTE_READOUT).any(|i| id == nav_id(i)) {
+                return false;
+            }
+            Self::focus_current_section_rail(bp);
+            true
+        }
+
+        /// The settings page: scrollable sections on the left, scrollable rows on the right.
+        pub(in crate::bigpicture::settings) fn draw_page(
+            bp: &mut BigPicture,
+            ui: &mut Ui,
+            f: &mut Frame,
+        ) -> f32 {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if f.app.demo {
+                pad_test::fixture(bp, ui.ctx());
+                if bp.settings.input_test.is_some() {
+                    return f.view.height();
+                }
+            }
+            let s = f.s;
+            let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
+            if bp.settings.initialize_section(steam_skin) {
+                bp.focus.current = None;
+            }
+            if system::show_bt_pair_modal(bp, ui, f) {
+                return f.view.height();
+            }
+            if show_eject_confirm_modal(bp, ui, f, steam_skin) {
+                return f.view.height();
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if show_wifi_modal(bp, ui, f, steam_skin) {
+                return f.view.height();
+            }
+            if steam_skin {
+                steam_theme_nav::apply_transition_focus(bp);
+                apply_network_transition_focus(bp);
+                apply_storage_transition_focus(bp);
+                apply_bluetooth_transition_focus(bp);
+                apply_controller_calibration_transition(bp);
+                // The published Bluetooth overview must never enter the Bluetooth
+                // root builder, which drains its worker and schedules real probes.
+                if show_bluetooth_overview(bp, ui, f.view, f.pad, f.s, Instant::now()) {
+                    return f.view.height();
+                }
+                if bp.settings.bluetooth_overview_parent.is_some() {
+                    bp.settings.bluetooth_overview_parent = None;
+                }
+                // Storage root owns scanner/probe, default library and eject. The
+                // read-only child must never build those rows or drain that probe.
+                if storage_details_open(bp) {
+                    draw_cached_storage_details(
+                        bp,
+                        ui,
+                        f.view,
+                        f.pad,
+                        f.s,
+                        &f.app.local.libraries,
+                        Instant::now(),
+                    );
+                    return f.view.height();
+                }
+                if bp.settings.storage_detail_parent.is_some() {
+                    bp.settings.storage_detail_parent = None;
+                }
+                // Never build the live Internet root while displaying this child:
+                // rows(INTERNET) may poll RTC diagnostics and queue a Wi-Fi scan.
+                if network_details_open(bp) {
+                    draw_network_details_page(bp, ui, f);
+                    return f.view.height();
+                }
+                if bp.settings.network_details.is_open() {
+                    bp.settings.network_details.clear();
+                }
+            } else {
+                bp.settings.reset_themes_navigation();
+            }
+            if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
+                bp.settings.bt_scan = None;
+            }
+            SettingsPageLayout::draw_columns(bp, ui, f, steam_skin, s)
         }
     }
 }

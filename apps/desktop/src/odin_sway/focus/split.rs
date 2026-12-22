@@ -318,11 +318,31 @@ fn native(v: &Value) -> Option<View> {
         .then_some(View::from(v)?)
 }
 
+/// A game may be an X11 toplevel; the Aurora launcher never is. A bare shell
+/// string is not sufficient: require a real XID, a normal nontransient tile
+/// and measured geometry. Process generation/scope are checked by Watch.
+fn xwayland_game_tile(v: &Value, scope: &str, launcher: u32) -> bool {
+    let app = scope.rsplit('/').next().and_then(|unit| super::launch_unit_id(unit, launcher));
+    app.is_some() && super::steam_app_id(v).is_none_or(|label| Some(label) == app)
+        && v["type"] == "con" && v["shell"] == "xwayland"
+        && v["window"].as_u64().is_some_and(|id| (1..=u32::MAX as u64).contains(&id))
+        && v["window_properties"].get("transient_for").is_some_and(Value::is_null)
+        && super::eligible_known_xwayland_game(v) && !super::is_transient_or_placeholder_focus(v)
+        && super::surface_role(v) == Some(super::SurfaceRole::Main)
+        && !matches!(v["floating"].as_str(), Some("auto_on" | "user_on"))
+}
+
+fn game_tile(v: &Value, game: View, scope: &str, launcher: u32) -> bool {
+    View::from(v) == Some(game) && !super::is_placeholder_surface(v)
+        && (native(v) == Some(game)
+            || (xwayland_game_tile(v, scope, launcher) && children(v).is_some_and(<[Value]>::is_empty)))
+}
+
 /// Restoration filter for an already-identified launcher window. Unlike initial
 /// discovery (`native`), `urgent=true` must not strand the launcher on workspace 9001.
 fn restorable_launcher(v: &Value) -> Option<View> {
     (eligible_known_launcher(v)
-        && v["shell"] == "xdg_shell"
+        && v["shell"] == "xdg_shell" && v["app_id"] == "SteamInRust"
         && v["fullscreen_mode"] == 0
         && v["window"].is_null()
         && children(v)?.is_empty())
@@ -365,19 +385,20 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             return None;
         }
         let view = View::from(v)?;
-        let w = self.still_owned(view)?;
-        if !w.fullscreen || w.process.console || w.placeholder || w.split_spent
-            || v["shell"].as_str().is_some_and(|shell| shell != "xdg_shell")
+        let w = self.owned_parked_game(view)?;
+        let x11 = xwayland_game_tile(v, &w.process.scope, self.launcher);
+        if !w.fullscreen || w.split_spent
+            || v["shell"].as_str().is_some_and(|shell| shell != "xdg_shell" && !x11)
             || v["type"].as_str().is_some_and(|kind| kind != "con")
             || matches!(v["floating"].as_str(), Some("user_on" | "auto_on"))
         {
             return None;
         }
         // Sparse startup events are hints only: both fresh trees must still prove the
-        // exact native pair. A late self-unset needs positive native-tile evidence.
+        // exact pair. A late self-unset needs positive main-tile evidence.
         if now.saturating_duration_since(w.mapped) > STARTUP
             && (w.repromote_count < super::MAX_SELF_UNSET_REPROMOTES
-                || v["shell"] != "xdg_shell" || v["type"] != "con"
+                || (v["shell"] != "xdg_shell" && !x11) || v["type"] != "con"
                 || super::owned_role(v, &w.process, self.launcher) != Some(super::SurfaceRole::Main))
         {
             return None;
@@ -389,10 +410,10 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
     }
 
     pub(crate) fn split_pair(&self, root: &Value, game: View, now: Instant) -> Option<Pair> {
-        let w = self.still_owned(game)?;
+        let w = self.owned_parked_game(game)?;
         // Measure freshness from the eligible edge, not map time: a 2s startup edge
         // may be dispatched just after 2s, and a retry-exhausted late edge is valid too.
-        if w.process.console || w.fullscreen || now.saturating_duration_since(w.split_requested?) > STARTUP {
+        if w.fullscreen || now.saturating_duration_since(w.split_requested?) > STARTUP {
             return None;
         }
         let home = park_scene(root)?;
@@ -405,9 +426,9 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         if rect(left)? != (0, 0, 960, 1080) || rect(right)? != (960, 0, 960, 1080) {
             return None;
         }
-        let (target, ui) = if native(left)? == game { (left, right) } else { (right, left) };
+        let (target, ui) = if View::from(left)? == game { (left, right) } else { (right, left) };
         let launcher = native(ui)?;
-        if native(target)? != game
+        if !game_tile(target, game, &w.process.scope, self.launcher)
             || matches!(target["floating"].as_str(), Some("user_on" | "auto_on"))
             || matches!(ui["floating"].as_str(), Some("user_on" | "auto_on"))
             || game.pid == self.launcher
@@ -459,13 +480,12 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
     /// successful parking transition, not merely a matching numeric PID.
     pub(crate) fn parked_game_is_live(&self, lease: &Lease) -> bool {
         let pair = &lease.pair;
-        lease.populated() == Some(true)
-            && self.still_owned(pair.game).is_some_and(|w| {
-                w.ever_fullscreen
-                    && !w.process.console
-                    && w.process.started == pair.game_started
-                    && w.process.scope == pair.scope
-            })
+        lease.populated() == Some(true) && self.owns_pair_game(pair)
+    }
+
+    fn owns_pair_game(&self, pair: &Pair) -> bool {
+        self.owned_parked_game(pair.game).is_some_and(|w|
+            w.process.started == pair.game_started && w.process.scope == pair.scope)
     }
 
     /// Whether any window from this launch scope is still mapped. While one
@@ -476,13 +496,14 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
 
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn pin_split(&self, pair: Pair) -> Option<Lease> {
+        if !self.owns_pair_game(&pair) { return None; }
         #[cfg(test)]
         if let Some(pin) = &self.pin_override {
             return pin(pair);
         }
         #[cfg(target_os = "linux")]
         {
-            let scope = self.still_owned(pair.game)?.process.scope.clone();
+            let scope = &pair.scope;
             // The exact leaf was already checked against /proc/<pid>/cgroup in
             // launch_scope(), and still_owned() just re-read it. Use that path
             // instead of guessing the user-manager prefix: nested slices and
@@ -492,7 +513,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             }
             // `path` is the events file itself: populated() compares the open
             // descriptor's inode with this path to reject a replaced unit.
-            let path = PathBuf::from("/sys/fs/cgroup").join(&scope).join("cgroup.events");
+            let path = PathBuf::from("/sys/fs/cgroup").join(scope).join("cgroup.events");
             let file = File::open(&path).ok()?;
             // SAFETY: AsyncFd owns this File. Its descriptor is never replaced,
             // borrowed for closing, or transferred during registration.
@@ -502,9 +523,8 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                 // lets restore re-check the state without depending on epoll.
                 Err(error) => LeaseFd::Poll(error.into_parts().0),
             };
-            let still = self.still_owned(pair.game).is_some();
             let lease = Lease { pair, path, fd };
-            (lease.populated()? && still).then_some(lease)
+            self.parked_game_is_live(&lease).then_some(lease)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -532,9 +552,9 @@ impl Pair {
         &self.scope
     }
 
-    /// This branch is only for the native split that this pair actually
-    /// parked. Refuse any foreign surfaces, display/workspace changes or
-    /// intentional full-width tiled layouts. There is no XWayland fallback.
+    /// Only the exact split that this lease parked is eligible. For both
+    /// protocols, retain the output, geometry, focus and launcher constraints;
+    /// callers also verify the pinned process generation and cgroup twice.
     pub(crate) fn parked_game_scene<'a>(&self, root: &'a Value) -> Option<ParkedGameScene<'a>> {
         let output = park_output(root)?;
         let [a, b] = children(output)? else { return None };
@@ -557,7 +577,7 @@ impl Pair {
         let launcher = children(parked)?.first()?;
         let game_rect = rect(game)?;
         let focus = focus(root)?;
-        if native(game)? != self.game
+        if !game_tile(game, self.game, &self.scope, self.launcher.pid)
             || !matches!(game_rect, (0 | 960, 0, 960, 1080))
             || super::is_placeholder_surface(game)
             || game["visible"] != true
@@ -968,6 +988,120 @@ mod tests {
         tree["nodes"][1]["nodes"].as_array_mut().unwrap().push(workspace(81, "9", false, vec![stale], vec![]));
         assert!(locate_view(&tree, LAUNCHER).is_none());
         assert!(watch.split_pair(&tree, GAME, now).is_none());
+    }
+
+    fn x11_game(node: &mut Value) {
+        node["shell"] = json!("xwayland");
+        node["app_id"] = Value::Null;
+        node["window"] = json!(0x460001_u32);
+        node["window_properties"] = json!({
+            "class": "steam_app_42", "window_type": "normal", "transient_for": null
+        });
+    }
+
+    #[test]
+    fn w34_verified_xwayland_exit_pins_the_game_not_the_launcher() {
+        let now = Instant::now();
+        let mut watch = Watch::new(LAUNCHER.pid, process);
+        let mut tree = split(Some(GAME), vec![]);
+        let game = &mut tree["nodes"][1]["nodes"][0]["nodes"][1];
+        x11_game(game);
+        game["fullscreen_mode"] = json!(1);
+        watch.event(&json!({"change":"new","container":game}), now);
+        game["fullscreen_mode"] = json!(0);
+        let exit = json!({"change":"fullscreen_mode","container":game});
+        assert_eq!(watch.split_trigger(&exit, now), Some(GAME));
+        watch.event_inner(&exit, now, false);
+        let pair = watch.split_pair(&tree, GAME, now).expect("verified X11 split");
+        assert_eq!(pair.launcher(), LAUNCHER);
+        let mut moved = parked();
+        let home = &mut moved["nodes"][1]["nodes"][0];
+        home["focused"] = json!(false);
+        home["nodes"] = json!([tree["nodes"][1]["nodes"][0]["nodes"][1]]);
+        assert!(pair.parked_game_scene(&moved).is_some());
+        for (field, bad) in [
+            ("window", json!(0)), ("shell", json!("other")), ("floating", json!("user_on")),
+            ("geometry", json!({"width":1,"height":1})),
+            ("window_properties", json!({"transient_for":3})),
+            ("window_properties", json!({"class":"steam_app_7","transient_for":null})),
+            ("window_properties", json!({"class":"conhost.exe","transient_for":null})),
+        ] {
+            let mut parked_bad = moved.clone();
+            parked_bad["nodes"][1]["nodes"][0]["nodes"][0][field] = bad.clone();
+            assert!(pair.parked_game_scene(&parked_bad).is_none(), "{field}");
+            let mut unparked_bad = tree.clone();
+            unparked_bad["nodes"][1]["nodes"][0]["nodes"][1][field] = bad;
+            assert!(watch.split_pair(&unparked_bad, GAME, now).is_none(), "{field}");
+        }
+        x11_game(&mut moved["nodes"][1]["nodes"][1]["nodes"][0]);
+        assert!(pair.parked_game_scene(&moved).is_none(), "Home must remain native");
+    }
+
+    #[test]
+    fn w34_pinned_scope_and_generation_rechecked_on_each_live_query() {
+        use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+        let now = Instant::now();
+        let mut watch = ready(now);
+        let pair = watch.split_pair(&split(Some(GAME), vec![]), GAME, now).unwrap();
+        let state = Arc::new(AtomicU8::new(1));
+        let lease = Lease::mock(pair.clone(), state.clone());
+        assert!(watch.parked_game_is_live(&lease));
+        for stale in [0, 2] {
+            state.store(stale, Ordering::SeqCst);
+            assert!(!watch.parked_game_is_live(&lease));
+        }
+        state.store(1, Ordering::SeqCst);
+        let mut wrong_start = pair.clone();
+        wrong_start.game_started += 1;
+        assert!(!watch.parked_game_is_live(&Lease::mock(wrong_start, state.clone())));
+        let mut wrong_scope = pair;
+        wrong_scope.scope.push_str("-different");
+        assert!(!watch.parked_game_is_live(&Lease::mock(wrong_scope, state)));
+        let measured = |width| json!({"change":"focus","container":{
+            "id":GAME.id,"pid":GAME.pid,"fullscreen_mode":0,"rect":{"width":width,"height":width}}});
+        watch.event(&measured(1), now);
+        assert!(!watch.parked_game_is_live(&lease));
+        watch.event(&event("focus", GAME, 0), now); // sparse: still a placeholder
+        assert!(!watch.parked_game_is_live(&lease));
+        watch.event(&measured(720), now);
+        assert!(watch.parked_game_is_live(&lease));
+        watch.mapped.get_mut(&GAME.id).unwrap().process.console = true;
+        assert!(!watch.parked_game_is_live(&lease));
+    }
+
+    #[test]
+    fn w34_refocus_event_rejects_replaced_owner_or_mapped_placeholder() {
+        use std::cell::RefCell;
+        let now = Instant::now();
+        let original = process(GAME.pid).unwrap();
+        let owner = RefCell::new(original.clone());
+        let mut watch = Watch::new(LAUNCHER.pid, |pid| (pid == GAME.pid).then(|| owner.borrow().clone()));
+        watch.event(&event("new", GAME, 1), now);
+        let mut tree = split(Some(GAME), vec![]);
+        x11_game(&mut tree["nodes"][1]["nodes"][0]["nodes"][1]);
+        let why = super::super::Reason::RefocusGame { game: GAME };
+        for cause in ["start", "scope", "console", "placeholder", "unchanged"] {
+            *owner.borrow_mut() = original.clone();
+            watch.mapped.get_mut(&GAME.id).unwrap().placeholder = cause == "placeholder";
+            match cause {
+                "start" => owner.borrow_mut().started += 1,
+                "scope" => owner.borrow_mut().scope.push_str("-different"),
+                "console" => owner.borrow_mut().console = true,
+                _ => (),
+            }
+            watch.event(&event("focus", LAUNCHER, 0), now);
+            assert_eq!(watch.event(&event("focus", GAME, 0), now), (cause == "unchanged").then_some(why), "{cause}");
+            assert_eq!(watch.select(&tree, why, now), (cause == "unchanged").then_some(GAME), "{cause}");
+        }
+        let mut dup = tree.clone();
+        let stale = view(GAME.id, 999, "foreign", false, false, 0, 0);
+        dup["nodes"][1]["nodes"].as_array_mut().unwrap().push(workspace(88, "8", false, vec![stale], vec![]));
+        assert_eq!(watch.select(&dup, why, now), None);
+        dup["nodes"][1]["nodes"][0]["nodes"][1]["fullscreen_mode"] = json!(1);
+        assert!(!watch.refocus_confirmed(&dup, GAME));
+        let mut small = tree;
+        small["nodes"][1]["nodes"][0]["nodes"][1]["geometry"] = json!({"width":1,"height":1});
+        assert_eq!(watch.select(&small, why, now), None);
     }
 
     #[test]

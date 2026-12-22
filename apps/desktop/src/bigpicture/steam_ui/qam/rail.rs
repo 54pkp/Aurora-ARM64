@@ -14,6 +14,12 @@ use super::super::{chrome, primitives};
 const NATIVE_QAM_WIDTH_RATIO: f32 = 660.0 / 1920.0;
 const NATIVE_QAM_RAIL_RATIO: f32 = 90.0 / 1920.0;
 
+/// Compute the actual paintable part of a row without disturbing its navigation slot.
+pub(super) fn visible_row(row: Rect, viewport: Rect, ui_clip: Rect) -> Option<Rect> {
+    let clip = row.intersect(viewport).intersect(ui_clip);
+    clip.is_positive().then_some(clip)
+}
+
 /// The right-hand QAM drawer and its inner-left rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QamLayout {
@@ -352,6 +358,15 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn wave35a_rows_outside_the_scissor_do_not_layout_text() {
+        let row = Rect::from_min_max(pos2(0., 10.), pos2(100., 60.));
+        let pane = Rect::from_min_max(pos2(0., 60.), pos2(100., 100.));
+        assert_eq!(visible_row(row, pane, row), None);
+        assert_eq!(visible_row(row, row, pane), None);
+        assert_eq!(visible_row(row, row, row), Some(row));
+    }
 
     #[test]
     fn wave29_scaled_chrome_collapses_inside_short_window() {

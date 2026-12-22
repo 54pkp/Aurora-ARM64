@@ -671,6 +671,14 @@ fn confirm_card_padding(viewport: Vec2, width: f32, scale: f32) -> Vec2 {
     )
 }
 
+// The review text scrolls; the action row never scrolls out with it.
+fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) -> (f32, f32) {
+    let height = (card_bottom - card_top).max(0.0);
+    let h = button_h.min(height).max(0.0);
+    let bottom = card_bottom - padding.max(0.0).min(height - h);
+    (bottom - h, h)
+}
+
 fn confirm_heading_job(title: &str, width: f32, scale: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
@@ -1024,13 +1032,15 @@ fn draw_confirm_modal_with_style(
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
     let pad_y = css_pad.y + CONFIRM_CARD_BORDER * s;
     let inner_w = (card_w - pad_x * 2.0).max(1.0);
-    let title = ui.painter().layout_job(confirm_heading_job(&spec.title, inner_w, s));
+    let mut heading = confirm_heading_job(&spec.title, inner_w, s);
+    heading.wrap.max_rows = usize::MAX;
+    let title = ui.painter().layout_job(heading);
     let title_h = (30.0 * s).max(title.size().y);
     let body_font = w::font(SpTypography::FIELD_LABEL * s);
     let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
     // Do not ellipsize the installed copy path or the warning. The existing
     // review scroller remains available if the full disclosure needs more room.
-    let body_rows = if uninstall { usize::MAX } else { 4 };
+    let body_rows = usize::MAX;
     let body_h: f32 = spec
         .body_lines
         .iter()
@@ -1064,7 +1074,10 @@ fn draw_confirm_modal_with_style(
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, stick_delta, content_h, card.height());
-    let p = ui.painter().with_clip_rect(clip);
+    let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
+    let body_bottom = (button_y - button_gap_y).max(clip.top());
+    let body_clip = Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom));
+    let p = ui.painter().with_clip_rect(clip.intersect(body_clip));
     let mut y = card.top() - offset + pad_y;
 
     p.galley(pos2(card.left() + pad_x, y), title, SpPalette::HIGH_EMPHASIS);
@@ -1093,10 +1106,8 @@ fn draw_confirm_modal_with_style(
             );
             primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
         }
-        y += warning_h;
     }
-    y += button_gap_y;
-    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, y), vec2(inner_w, btn_h));
+    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
     let outcome = paint_cancel_confirm_pair(
         ui,
         focus,
@@ -1650,6 +1661,17 @@ pub(crate) fn draw_pin_modal(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w34_confirm_actions_stay_in_both_logical_viewports() {
+        for height in [720.0_f32, 800.0] {
+            let (y, h) = confirm_footer(24.0, height - 24.0, 30.0, 72.0);
+            assert_eq!(y + h, height - 54.0);
+            assert_eq!(h, 72.0);
+            assert!(y > 500.0);
+        }
+        assert_eq!(confirm_footer(10.0, 38.0, 30.0, 72.0), (10.0, 28.0));
+    }
 
     #[test]
     fn power_shell_tracks_picture_scale_without_changing_actions() {

@@ -364,6 +364,10 @@ fn menu_trailing_inset(room: f32, measured: f32, preferred: f32, minimum: f32) -
 }
 
 #[allow(clippy::too_many_arguments)]
+fn menu_label_top(top: f32, height: f32, measured_h: f32) -> f32 {
+    top + ((height - measured_h) * 0.5).max(0.0)
+}
+
 fn paint_menu_row(
     ui: &Ui,
     focus: Option<&mut Focus>,
@@ -503,9 +507,20 @@ fn paint_menu_row(
             w::font_medium(fitted), fg, width);
     } else {
         // Keep arbitrary game titles bounded; real route labels get two lines.
-        let font = w::font_medium(fitted.min(rect.height() * 0.35));
-        let h = p.layout_no_wrap("M".to_owned(), font.clone(), fg).size().y;
-        paint::wrapped(&label_painter, pos2(label_x, cy - h), &row.label, font, fg, width, 2);
+        // Center the actual wrapped galley rather than guessing two line heights.
+        // The animated icon and caret keep their columns even for wider CJK labels.
+        let mut text_size = fitted.min(rect.height() * 0.35);
+        let floor = (9.0 * s).min(text_size);
+        let galley = loop {
+            let job = egui::text::LayoutJob::simple(row.label.clone(), w::font_medium(text_size), fg, width);
+            let g = p.layout_job(job);
+            if g.size().y <= rect.height() || text_size <= floor {
+                break g;
+            }
+            text_size = (text_size - 1.0).max(floor);
+        };
+        let y = menu_label_top(rect.top(), rect.height(), galley.size().y);
+        label_painter.galley(pos2(label_x, y), galley, fg);
     }
 
     if badge_w > 0.0 {
@@ -667,6 +682,13 @@ pub(crate) fn draw(
 mod tests {
     use super::*;
     use super::super::super::focus::Dir;
+
+    #[test]
+    fn w34_multiline_menu_label_centers_true_height_without_top_clip() {
+        assert_eq!(menu_label_top(40.0, 66.0, 52.0), 47.0);
+        assert_eq!(menu_label_top(40.0, 66.0, 22.0), 62.0);
+        assert_eq!(menu_label_top(40.0, 66.0, 70.0), 40.0);
+    }
 
     #[test]
     fn w25_menu_gutter_yields_to_long_labels_before_wrapping() {

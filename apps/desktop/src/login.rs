@@ -2046,6 +2046,22 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_qr_cancel_drops_old_challenge_and_preserves_ephemeral_choice() {
+        let mut form = LoginForm::default();
+        form.set_remember_me(false);
+        let url = "https://s.team/q/1/fixture-expired";
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+        form.receive_qr(url);
+        form.on_failed("The login session expired, try again", false);
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+        let _ = form.cancel_login();
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: url.into() }));
+        assert!(form.admit_event(&client::Event::LoginCancelled));
+        assert!(!form.remember_me());
+        assert!(!form.qr.visible(&Phase::Qr(url.into())));
+    }
+
+    #[test]
     fn c01_07_cancel_login_and_steam_guard_return_cleanly_to_safe_state() {
         use client::Event;
         let mut form = LoginForm {

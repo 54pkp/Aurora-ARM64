@@ -81,9 +81,9 @@ const BACK_BOUNCE_GUARD: Duration = Duration::from_millis(80);
 /// G10.04 chord window: a simultaneous Guide+X press can lose X to the game
 /// before InterceptMode=3 takes effect, and the profile's `ui_osk` (or a late
 /// `ui_action`) then arrives just after Guide is released. Defer a short Guide
-/// tap's menu emission by this window so a late chord partner wins instead of
-/// opening the plain menu. A deliberate hold (>= GUIDE_CHORD_HOLD) has already
-/// given the chord time to register, so it emits immediately on release.
+/// tap's menu emission so a late chord partner wins instead of opening the plain
+/// menu. Near the hold boundary, keep the remaining transport grace instead
+/// of letting which ready input stream was polled first decide the action.
 const GUIDE_CHORD_HOLD: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +132,10 @@ impl Gate {
     /// mapping ACK. A release from this generation must never open a drawer.
     pub fn invalidate(&mut self) {
         let blocked = self.blocked | self.held | self.drain_held;
-        *self = Self { blocked, ..Self::default() };
+        // The same target fd can outlive a sleep edge. Preserve sampled levels
+        // only as a neutral-first baseline, never its pre-press or ACK latch.
+        let target_held = self.target_held;
+        *self = Self { blocked, target_held, ..Self::default() };
     }
 
     /// Account for releases while dropping pre-resume and paused signals.
@@ -225,6 +228,12 @@ impl Gate {
             return Step::Ignore;
         }
         self.target_held |= mask;
+        if self.blocked & (Key::Guide.mask() | mask) != 0 {
+            // The previous generation owns this edge. A later fresh Guide
+            // may not borrow it as an X/A pre-press until physical neutral.
+            self.target_down_at[slot] = None;
+            return Step::Ignore;
+        }
         self.target_down_at[slot] = Some(now);
         let guide_pending = self.held & Key::Guide.mask() != 0
             || self.pending_guide.is_some_and(|deadline| now < deadline);
@@ -450,9 +459,16 @@ impl Gate {
             // A mapped menu receives the same out-of-order face-button reports
             // as an unmapped one. Do not dispatch its Guide/close action until
             // an intentional short tap can be distinguished from Guide+X/A.
-            if !self.open_sent && held_for.is_some_and(|held| held < GUIDE_CHORD_HOLD) {
-                self.pending_guide.get_or_insert(now + GUIDE_CHORD_WINDOW);
-                return Step::Ignore;
+            if !self.open_sent && let Some(held) = held_for {
+                // Below 300ms a short tap gets the full transport window.
+                // From 300ms on the remaining grace shrinks continuously:
+                // a release at 300/301ms does not beat a concurrent X/A, but
+                // a deliberate hold past hold+window still opens immediately.
+                let grace = GUIDE_CHORD_WINDOW.saturating_sub(held.saturating_sub(GUIDE_CHORD_HOLD));
+                if !grace.is_zero() {
+                    self.pending_guide.get_or_insert(now + grace);
+                    return Step::Ignore;
+                }
             }
             if self.capture_by.is_some() {
                 self.pending_guide = Some(now);
@@ -2112,17 +2128,94 @@ mod tests {
     }
 
     #[test]
-    fn guide_hold_300ms_opens_menu_immediately_on_release() {
-        // A deliberate 300ms hold gave any chord partner time to register
-        // while Guide was down, so release emits the menu with no window.
+    fn guide_hold_past_transport_grace_opens_menu_immediately_on_release() {
+        // A long Guide held for the hold threshold plus the transport
+        // allowance has already exhausted the chord grace at release.
         let mut g = Gate::default();
         let t = Instant::now();
         assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
         assert_eq!(
-            g.event("ui_guide", 0.0, t + GUIDE_CHORD_HOLD),
+            g.event("ui_guide", 0.0, t + GUIDE_CHORD_HOLD + GUIDE_CHORD_WINDOW),
             Step::Key(Key::Guide)
         );
         assert!(g.pending_guide.is_none());
+    }
+
+    #[test]
+    fn hold_boundary_partners_win_in_both_delivery_orders_without_a_plain_menu() {
+        for ms in [299, 300, 301] {
+            for (partner, expected) in [("ui_action", Key::Keyboard), ("ui_accept", Key::Quick)] {
+                for guide_up_first in [false, true] {
+                    let t = Instant::now();
+                    let edge = t + Duration::from_millis(ms);
+                    let mut gate = Gate::default();
+                    assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t, None), Step::Acquire);
+                    assert_eq!(gate.captured_chord(t), Step::Ignore);
+                    if guide_up_first {
+                        assert_eq!(gate.profile_event("ui_guide", 0., edge), Step::Ignore);
+                    }
+                    assert_eq!(gate.profile_event(partner, 1., edge), Step::Key(expected));
+                    if !guide_up_first {
+                        assert_eq!(gate.profile_event("ui_guide", 0., edge), Step::Ignore);
+                    }
+                    assert_eq!(gate.profile_event(partner, 1., edge), Step::Ignore);
+                    assert_eq!(gate.due(edge + GUIDE_CHORD_WINDOW), Step::Ignore);
+                    assert_eq!(gate.closed(edge + GUIDE_CHORD_WINDOW), Step::Ignore);
+                    assert_eq!(gate.profile_event(partner, 0., edge + GUIDE_CHORD_WINDOW), Step::Release);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_target_and_ack_racing_a_boundary_release_do_not_lose_the_shortcut() {
+        let t = Instant::now();
+        for x in [false, true] {
+            for ack_first in [false, true] {
+                let mut g = Gate::default();
+                let edge = t + GUIDE_CHORD_HOLD;
+                assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., t, None), Step::Acquire);
+                if ack_first { assert_eq!(g.captured_chord(t), Step::Ignore); }
+                assert_eq!(g.profile_event("ui_guide", 0., edge), Step::Ignore);
+                let shadow = |g: &mut Gate, down| if x {
+                    g.target_x_shadow(down, edge)
+                } else {
+                    g.target_south_shadow(down, edge)
+                };
+                let expected = Step::Key(if x { Key::Keyboard } else { Key::Quick });
+                assert_eq!(shadow(&mut g, true), if ack_first { expected } else { Step::Ignore });
+                if !ack_first { assert_eq!(g.captured_chord(edge), expected); }
+                assert_eq!(g.profile_event(if x { "ui_action" } else { "ui_accept" }, 1., edge), Step::Ignore);
+                assert_eq!(g.due(edge + GUIDE_CHORD_WINDOW), Step::Ignore);
+            }
+        }
+    }
+
+    #[test]
+    fn invalidation_discards_pending_chords_and_never_borrows_a_held_target() {
+        for (x, expected) in [(true, Key::Keyboard), (false, Key::Quick)] {
+            let t = Instant::now();
+            let levels = (x, !x, false);
+            let shadow = |g: &mut Gate, down, at| if x {
+                g.target_x_shadow(down, at)
+            } else {
+                g.target_south_shadow(down, at)
+            };
+            let mut g = Gate::default();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., t, None), Step::Acquire);
+            assert_eq!(shadow(&mut g, true, t), Step::Ignore);
+            g.invalidate();
+            assert_eq!(g.captured_chord(t), Step::Ignore);
+            assert_eq!(g.due(t + GUIDE_CHORD_HOLD), Step::Ignore);
+            assert_eq!(g.profile_event("ui_guide", 0., t + GUIDE_CHORD_HOLD), Step::Ignore);
+            let wake = t + Duration::from_secs(1);
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., wake, Some(levels)), Step::Acquire);
+            assert_eq!(g.captured_chord(wake), Step::Ignore);
+            assert_eq!(shadow(&mut g, true, wake), Step::Ignore);
+            assert_eq!(shadow(&mut g, false, wake), Step::Ignore);
+            assert_eq!(shadow(&mut g, true, wake), Step::Key(expected));
+            assert_eq!(g.profile_event("ui_guide", 0., wake + GUIDE_CHORD_HOLD), Step::Ignore);
+        }
     }
 
     #[test]

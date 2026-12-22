@@ -2328,6 +2328,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_real_recovery_plans_never_relaunch_an_exited_game_or_power_cycle_the_panel() {
+        let now = Instant::now();
+        let before = big_picture_state(Some(620), true);
+        let after = big_picture_state(None, true);
+        let mut recovery = Recovery::default();
+        for reconnect in [false, true, false] {
+            let entry = recovery.on_prepare_for_sleep(before.as_snapshot());
+            assert_eq!(entry.display.mode, DisplayRecoveryMode::ReadOnlyVerifyOnly);
+            assert!(!entry.display.allow_dpms_toggle);
+            let wake = if reconnect {
+                recovery.on_monitor_lost();
+                recovery.on_reconnected(now, after)
+            } else {
+                recovery.on_wake(now, after, false)
+            };
+            // A surviving snapshot is not a command to start app 620 again.
+            assert_eq!(wake.reconciliation, GameReconciliation::GameExitedRestoreBigPicture { app_id: Some(620) });
+            assert!(wake.restore_bigpicture_focus);
+            assert!(recovery.next_reconcile_wait(now).is_none());
+            assert_eq!(wake.display.mode, DisplayRecoveryMode::ReadOnlyVerifyOnly);
+            assert!(!wake.display.allow_dpms_toggle);
+            assert_eq!(recovery.dpms_toggles(), 0);
+        }
+    }
+
+    #[test]
     fn zero_dpms_toggle_guarantee_blocks_all_dpms_and_output_power_mutations() {
         assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
         assert!(!DisplayRecoveryPlan::before_sleep().allow_dpms_toggle);

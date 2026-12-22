@@ -826,16 +826,13 @@ pub(super) fn edit_physical_segment(
     split_tabs: bool,
 ) -> (bool, i8) {
     use egui::{Event, Key};
+    // Retire the previous field's candidate page and held touch/controller actions
+    // even when a blur means this frame will not process keyboard events.
+    if guard_code || !copy_allowed {
+        state.allow_pinyin(false);
+    }
     if !state.accepts_input(ctx) {
         return (false, 0);
-    }
-    // Password, masked, and Steam Guard fields strictly bypass Pinyin composition.
-    if guard_code || !copy_allowed {
-        if state.composing() {
-            state.cancel_preedit();
-        }
-        state.chinese_layout = false;
-        state.pinyin_enabled = false;
     }
     let mut edits = Vec::new();
     let mut tab = 0;
@@ -4172,6 +4169,22 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn wave35a_masked_transition_discards_a_paged_word_and_all_previous_holds() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::from("mask");
+        preedit(&mut state, "shi");
+        assert!(state.pinyin.next_page());
+        held_keys(&mut state);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            edit_physical_segment(&mut state, &mut text, ui.ctx(), false, false, false, false);
+        });
+        assert_eq!(text, "mask");
+        assert!(!state.pinyin_enabled && !state.chinese_layout);
+        assert_no_pending_input(&state);
+    }
 
     #[test]
     fn masked_input_never_copies_or_cuts_into_the_system_clipboard() {

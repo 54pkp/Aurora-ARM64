@@ -13,17 +13,11 @@ use std::time::Duration;
 const MAX_TOOLS: usize = 128;
 const TOOLS: &str = "compatTools";
 const MAX_LAUNCH_OPTIONS_BYTES: usize = 2048;
-#[allow(dead_code)]
 const MAX_FETCH_HEADERS: usize = 32;
-#[allow(dead_code)]
 const MAX_FETCH_HEADER_BYTES: usize = 8 * 1024;
-#[allow(dead_code)]
 const MAX_FETCH_BODY_BYTES: usize = 1024 * 1024;
-#[allow(dead_code)]
 const MAX_FETCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-#[allow(dead_code)]
 const MAX_URL_BYTES: usize = 4096;
-#[allow(dead_code)]
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_PICKER_EXTENSIONS: usize = 64;
 const MAX_PICKER_EXTENSION_LEN: usize = 32;
@@ -36,7 +30,6 @@ const MAX_STREAM_ID: u64 = (1u64 << 53) - 1;
 
 /// Shared `reqwest::Client` reused across Decky host `fetchNoCors` requests so
 /// TLS sessions and connection pools are not rebuilt per call.
-#[allow(dead_code)]
 fn shared_http_client() -> Result<&'static reqwest::Client, ServiceError> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
@@ -393,7 +386,7 @@ pub(super) mod tech {
     };
     use super::super::context::title;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
+    use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
 
     pub(in super::super) fn is_plugin(name: &str) -> bool {
         name.trim().eq_ignore_ascii_case("Tech Collections")
@@ -411,10 +404,36 @@ pub(super) mod tech {
     pub(in super::super) fn review_source(owner: u64, plugin: &str, token: u64) -> Option<Arc<Source>> {
         if owner == 0 || !is_plugin(plugin) { return None; }
         let weak = SOURCES.get()?.lock().ok()?.get(&token).cloned()?;
-        weak.upgrade().filter(|s| s.owner == owner)
+        weak.upgrade().filter(|s| s.owner == owner && s.live.load(Ordering::Acquire))
+    }
+
+    /// The UI can still hold its panel after the renderer exits. Tie the
+    /// review registry to the actual runtime future, not that panel's Arc.
+    pub(in super::super) struct ViewLease(Option<Weak<Source>>);
+
+    impl ViewLease {
+        pub(in super::super) fn bind(info: &Value, owner: Option<u64>, plugin: &str) -> Self {
+            let source = info.get(TOKEN).and_then(Value::as_str).and_then(|v| v.parse().ok())
+                .and_then(|token| owner.and_then(|id| review_source(id, plugin, token)));
+            Self(source.as_ref().map(Arc::downgrade))
+        }
+
+        pub(in super::super) fn revoke(&mut self) {
+            let Some(source) = self.0.take().and_then(|w| w.upgrade()) else { return; };
+            source.live.store(false, Ordering::Release);
+            if let Some(map) = SOURCES.get() && let Ok(mut rows) = map.lock() {
+                rows.remove(&source.token);
+            }
+            if let Ok(mut rows) = source.proposals.lock() { rows.clear(); }
+            if let Ok(mut proof) = source.proof.lock() { *proof = Weak::new(); }
+        }
+    }
+    impl Drop for ViewLease {
+        fn drop(&mut self) { self.revoke(); }
     }
 
     pub(in super::super) struct Source {
+        live: AtomicBool,
         token: u64,
         pub(in super::super) owner: u64,
         pub(in super::super) version: String,
@@ -465,7 +484,7 @@ pub(super) mod tech {
             // remains unknown, and the preview re-intersects live visibility.
             let installed = disclosed_installation(info);
             let source = Arc::new(Self {
-                token, owner, version: version.to_owned(), scope, installed, proposals: Mutex::default(), proof: Mutex::default(),
+                live: AtomicBool::new(true), token, owner, version: version.to_owned(), scope, installed, proposals: Mutex::default(), proof: Mutex::default(),
             });
             SOURCES.get_or_init(Mutex::default).lock().ok()?.insert(token, Arc::downgrade(&source));
             info.as_object_mut()?.insert(TOKEN.into(), json!(token.to_string()));
@@ -581,6 +600,7 @@ pub(super) mod tech {
                 _ => return None,
             };
             let mut map = source.proposals.lock().ok()?;
+            if !source.live.load(Ordering::Acquire) { return None; }
             if map.len() >= MAX_ROWS && !map.contains_key(&key) { return None; }
             map.insert(key, proposed);
             Some(())
@@ -646,7 +666,10 @@ pub(super) mod tech {
     }
     impl Receipts {
         fn check(&self, owner: u64) -> Result<(), ()> {
-            if owner == 0 || self.owner.is_some_and(|old| old != owner) { Err(()) } else { Ok(()) }
+            if owner == 0 || self.owner.is_some_and(|old| old != owner)
+                || self.view.is_some_and(|id| review_source(owner, "Tech Collections", id).is_none()) {
+                Err(())
+            } else { Ok(()) }
         }
         pub(in super::super) fn import(
             &mut self, owner: u64, visible: &BTreeSet<u32>, preview: &mut ManualPreview, store: &mut dyn Local,
@@ -817,6 +840,24 @@ pub(super) mod tech {
             assert_eq!(other_source.count(),0);
             drop(source);
             assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["ok"],false);
+        }
+
+        #[test]
+        fn dropping_one_renderer_lease_revokes_only_its_disclosure_even_if_ui_lives() {
+            let (old, data) = disclosed_test(718);
+            let (sibling, next) = disclosed_test(718);
+            let mut old_lease = ViewLease::bind(&data, Some(718), "Tech Collections");
+            let _next_lease = ViewLease::bind(&next, Some(718), "Tech Collections");
+            let args = json!({"name":"One","appids":[10]});
+            stage(&data, "collection_sync_local", &args);
+            stage(&next, "collection_sync_local", &args);
+            assert_eq!((old.count(), sibling.count()), (1, 1));
+            old_lease.revoke();
+            drop(old_lease);
+            stage(&data, "collection_sync_local", &args);
+            assert!(review_source(718, "Tech Collections", old.token).is_none());
+            assert!(review_source(718, "Tech Collections", sibling.token).is_some());
+            assert_eq!((old.count(), sibling.count()), (0, 1));
         }
 
         fn disclosed_test(owner: u64) -> (Arc<Source>, Value) {

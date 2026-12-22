@@ -288,6 +288,17 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         let late_map = !self.mapped.contains_key(&view.id)
             && matches!(change, "floating" | "title" | "fullscreen_mode")
             && surface_role(window).is_some();
+        // Sparse IPC events do not overwrite the last measured geometry. But a
+        // positive placeholder observation invalidates even an existing lease.
+        if matches!(change, "focus" | "fullscreen_mode")
+            && let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
+        {
+            if is_placeholder_surface(window) {
+                w.placeholder = true;
+            } else if size(&window["rect"]).is_some() {
+                w.placeholder = false;
+            }
+        }
         match if late_map { "new" } else { change } {
             "new" => {
                 self.mapped.remove(&view.id);
@@ -349,14 +360,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     return None;
                 }
                 let from_launcher = std::mem::take(&mut self.launcher_focused);
-                if from_launcher && window["fullscreen_mode"] == 0 {
-                    if let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
-                        && !w.process.console
-                        && w.ever_fullscreen
-                    {
-                        w.fullscreen = false;
-                        return Some(Reason::RefocusGame { game: view });
-                    }
+                if from_launcher && window["fullscreen_mode"] == 0
+                    && self.owned_parked_game(view).is_some()
+                {
+                    self.mapped.get_mut(&view.id)?.fullscreen = false;
+                    return Some(Reason::RefocusGame { game: view });
                 }
                 return None;
             }
@@ -476,6 +484,14 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         (w.view == view && (self.identify)(view.pid)? == w.process).then_some(w)
     }
 
+    /// A remembered fullscreen is not an identity. Re-read the owner (including
+    /// process start time and launch scope) before using a parked or returning game.
+    fn owned_parked_game(&self, view: View) -> Option<&Mapped> {
+        let w = self.still_owned(view)?;
+        (view.pid != self.launcher && w.ever_fullscreen && !w.placeholder
+            && !w.process.console && !w.process.scope.is_empty()).then_some(w)
+    }
+
     /// Validate against the committed tree. Floating game presentation is
     /// separate from restoring an interrupted, previously fullscreen tile.
     pub(super) fn select(&self, root: &Value, reason: Reason, now: Instant) -> Option<View> {
@@ -554,15 +570,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     /// Restore fullscreen when switching focus back from Aurora to a running
     /// game window that was tiled half-screen alongside the launcher.
     fn select_refocus_game(&self, root: &Value, game: View) -> Option<View> {
-        let main = self.still_owned(game)?;
-        if main.process.console || !main.ever_fullscreen {
-            return None;
-        }
-        let mut workspace = None;
-        visit_scene(root, None, &mut |ws, node| {
-            if View::from(node) == Some(game) { workspace = ws; }
-        });
-        let workspace = workspace?;
+        let main = self.owned_parked_game(game)?;
+        let workspace = unique_game_workspace(root, game)?;
         if !std::ptr::eq(focus_search_root(root)?, workspace) { return None; }
         let output = workspace["output"].as_str()?;
         if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
@@ -589,6 +598,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 launcher = true;
             } else if key == game && target.is_none()
                 && (eligible_known_game(view) || eligible_known_xwayland_game(view))
+                && refocus_surface_is_real(view)
             {
                 target = Some(view);
             } else if !is_harmless_refocus_companion(self, view, key, &main.process.scope) {
@@ -603,12 +613,14 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     }
 
     pub(super) fn refocus_confirmed(&self, tree: &Value, game: View) -> bool {
-        if self.still_owned(game).is_none() { return false; }
+        if self.owned_parked_game(game).is_none() { return false; }
         let Some(active) = focus_search_root(tree) else { return false; };
+        if !unique_game_workspace(tree, game).is_some_and(|ws| std::ptr::eq(ws, active)) { return false; }
         let mut confirmed = false;
         visit_scene(active, None, &mut |_, node| {
             if View::from(node) == Some(game) && node["focused"] == true
                 && node["visible"] == true && node["fullscreen_mode"] == 1
+                && refocus_surface_is_real(node)
             {
                 confirmed = true;
             }
@@ -691,6 +703,15 @@ fn eligible_known_launcher(v: &Value) -> bool {
 /// Proton set `_NET_WM_STATE_DEMANDS_ATTENTION` (`urgent=true`) while backgrounded.
 fn eligible_known_game(v: &Value) -> bool {
     eligible_inner(v, true)
+}
+
+/// Geometry or labels alone never identify a game. Once ownership is checked,
+/// a console class or missing/placeholder dimensions still veto a focus target.
+fn refocus_surface_is_real(v: &Value) -> bool {
+    !is_transient_or_placeholder_focus(v)
+        && size(&v["rect"]).or_else(|| size(&v["geometry"])).is_some_and(|(w, h)| w > 1 && h > 1)
+        && ![v["window_properties"]["class"].as_str(), v["app_id"].as_str()]
+            .into_iter().flatten().any(is_console)
 }
 
 fn is_transient_or_placeholder_focus(v: &Value) -> bool {
@@ -832,6 +853,20 @@ fn eligible_xwayland_game_inner(v: &Value, allow_urgent: bool) -> bool {
 
 fn eligible_known_xwayland_game(v: &Value) -> bool {
     eligible_xwayland_game_inner(v, true)
+}
+
+/// The compositor addresses a container ID, so an ID appearing twice is
+/// ambiguous even when only one copy has the expected PID.
+fn unique_game_workspace(root: &Value, game: View) -> Option<&Value> {
+    let mut workspace = None;
+    let mut matches = 0;
+    visit_scene(root, None, &mut |ws, node| {
+        if node["id"].as_u64() == Some(game.id) {
+            matches += 1;
+            if View::from(node) == Some(game) { workspace = ws; }
+        }
+    });
+    if matches == 1 { workspace } else { None }
 }
 
 // Unlike scene_all's intentionally small local ambiguity cap, discovery may

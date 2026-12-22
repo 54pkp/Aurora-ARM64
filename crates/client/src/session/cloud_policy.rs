@@ -305,6 +305,11 @@ impl Policy {
 
     /// A confirmed exit is necessary but does not itself authorize an upload.
     pub(super) fn finished(&mut self, app: AppId) -> bool {
+        // A duplicate stop notification is not a new exit and cannot cancel
+        // the first one's live retry (or enqueue a second upload).
+        if !self.exits.contains_key(&app) && self.uploads.get(&app).is_some_and(Permit::valid) {
+            return false;
+        }
         self.uploads.remove(&app);
         let Some(exit) = self.exits.remove(&app).filter(Permit::same_target) else {
             self.skipped.insert(app);
@@ -426,6 +431,20 @@ mod tests {
         assert!(p.finished(7), "stage the observed local run for reconciliation");
         assert!(!p.can_retry(7) && p.permit(7).is_none());
         assert!(p.manual_at(fresh).unwrap().valid());
+    }
+
+    #[test]
+    fn duplicate_exit_cannot_restage_or_retire_a_live_retry() {
+        let mut policy = Policy::default();
+        policy.configure(true, vec![]);
+        policy.started(17, true);
+        assert!(policy.finished(17));
+        assert!(policy.can_retry(17));
+        assert!(!policy.finished(17));
+        assert!(policy.can_retry(17));
+        policy.disconnect();
+        assert!(!policy.finished(17));
+        assert!(!policy.can_retry(17));
     }
 
     #[test]

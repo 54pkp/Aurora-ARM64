@@ -65,7 +65,6 @@ impl PlaybackPolicy {
     }
 
     /// Normalized master volume in `0.01..=1.0`, or `None` when suppressed.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn effective_volume(self) -> Option<f32> {
         if !self.allows_playback() {
             return None;
@@ -601,7 +600,9 @@ fn worker_loop(mailbox: &'static Mailbox) {
 /// volume; non-blocking, debounced/coalesced, and silently backs off if
 /// PipeWire is temporarily unavailable.
 pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
-    if !policy.allows_playback() {
+    // pw-play/paplay/aplay already mix through the master sink. Use the
+    // effective level as the gate; scaling the samples would apply it twice.
+    if policy.effective_volume().is_none() {
         return false;
     }
     let Some(player) = Player::global() else {
@@ -614,7 +615,6 @@ pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
 ///
 /// Non-blocking, debounced, and silently no-ops when disabled or when no audio
 /// playback backend (`pw-play`, `paplay`, `aplay`) is available.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn play(cue: Cue, enabled: bool) -> bool {
     play_with_policy(
         cue,
@@ -688,7 +688,10 @@ mod tests {
     #[test]
     fn disabled_play_is_silent_noop() {
         for cue in Cue::ALL {
-            assert!(!play(cue, false));
+            let policy = PlaybackPolicy {
+                ui_nav_sounds: false, do_not_disturb: false, system_muted: false, volume_percent: None,
+            };
+            assert!(!play_with_policy(cue, policy));
         }
     }
 

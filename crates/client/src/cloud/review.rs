@@ -252,6 +252,8 @@ impl Review {
 
     /// Called by the session loop only after its generation and grant checks.
     pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
+        // Reusing a report buffer must never retain the previous dialog's handle.
+        report.review = None;
         if self.account == 0 || self.app == 0 || report.app_id != self.app {
             return None;
         }
@@ -265,8 +267,17 @@ impl Review {
         if !report.errors.is_empty()
             || self.files.is_empty()
             || report.conflicts.len() != self.files.len()
-            || !report.conflicts.iter().all(|c| self.files.contains_key(&c.name))
         {
+            return None;
+        }
+        // Equal counts are not enough: a duplicated row can hide a companion,
+        // or carry old timestamps/sizes while the scanned record has changed.
+        let mut seen = BTreeSet::new();
+        if !report.conflicts.iter().all(|c| seen.insert(&c.name) && self.files.get(&c.name)
+            .is_some_and(|v| v.metadata == [c.local_time, c.local_size, c.cloud_time, c.cloud_size]))
+        {
+            report.conflicts.clear();
+            report.review_changed = true;
             return None;
         }
         self.previous = None;
@@ -1583,6 +1594,20 @@ mod cloud_policy {
             assert!(now.publish(&mut report).is_none());
             assert!(report.review_changed && report.review.is_none() && report.conflicts.is_empty());
             assert!(!report.errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_or_changed_display_rows_cannot_publish_an_old_answer() {
+        for duplicate in [true, false] {
+            let mut review = Review::new(&target(), None, None);
+            let one = add(&mut review, "one", "save1", "a", "b", "one");
+            let mut two = add(&mut review, "two", "save2", "c", "d", "two");
+            if duplicate { two = one.clone(); } else { two.local_size += 1; }
+            let mut report = CloudReport { app_id: 7, conflicts: vec![one, two],
+                review: Some(Arc::new(())), ..Default::default() };
+            assert!(review.publish(&mut report).is_none());
+            assert!(report.review.is_none() && report.review_changed && report.conflicts.is_empty());
         }
     }
 

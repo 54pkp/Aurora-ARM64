@@ -170,9 +170,19 @@ fn linux_non_host_mode(
     }
 }
 
+// Both the picked-volume preflight and a later conflict resume must carry the
+// same ordinary no-handoff reason when the original installation disappears.
+const SELECTED_LIBRARY_CHANGED: &str = "Storage changed. Select the library again.";
+
 /// Classify an ordinary local/environment launch error into a `G02a` diagnostic
 /// that never requests an official Steam handoff or starts the official client.
 pub fn diagnose_ordinary_launch_error(error: &str) -> runtime_config::LaunchFailureDiagnostic {
+    if error == SELECTED_LIBRARY_CHANGED {
+        return runtime_config::LaunchFailureDiagnostic::ordinary(
+            runtime_config::OrdinaryLaunchFault::UnmountedLibraryOrManifest, error,
+            "Reconnect the same SD card or library drive and select the installed copy again.",
+        );
+    }
     // These are local preflight results, not a reason to repair or recreate a prefix.
     // Give a targeted first check instead of the generic "reconnect the drive" hint.
     let recovery = if error.starts_with("This compatibility tool needs x86 translation on ARM64.") {
@@ -839,7 +849,7 @@ fn check_copy<V>(
 ) -> Result<(), String> {
     let Some(copy) = selected else { return Ok(()) };
     if copy.app != app || copy.dir != dir || !present(&copy.volume, dir) {
-        return Err("Storage changed. Select the library again.".into());
+        return Err(SELECTED_LIBRARY_CHANGED.into());
     }
     Ok(())
 }
@@ -1049,7 +1059,7 @@ impl LaunchArgs {
         if !local::odin_verify::manual_targets(app, installations)
             .any(|game| game.install_dir == copy.dir && game.library == copy.volume.root())
         {
-            return Err("Storage changed. Select the library again.".into());
+            return Err(SELECTED_LIBRARY_CHANGED.into());
         }
         self.check_selected_copy(app, &copy.dir)?;
         Ok(Some(copy.dir.clone()))
@@ -5170,7 +5180,11 @@ mod linux {
     pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
-            let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
+            let root = local::find_steam_root().ok_or(if super::STANDALONE_ARM {
+                odin_launch::ROOT
+            } else {
+                "Windows games need a Steam install for Proton"
+            })?;
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
             // A path can belong to several games or accounts. On the handheld
             // only an explicit import can associate it with a Steam shortcut ID.
@@ -8516,13 +8530,56 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             drop(first);
             let next = ComposedLaunch::default().wrap_child(Command::new("/fixture/other game"), "two", true);
             assert_eq!(next.get_program(), "/fixture/other game");
-            assert_eq!(next.get_envs().count(), 0);
+            // Removing the login marker is an explicit child-local entry, not
+            // a leaked game override. Presence of any assigned value is a leak.
+            assert!(next.get_envs().all(|(_, value)| value.is_none()));
             assert!(checked_composition(options, &spec, shortcut, true, |_| false, || false).is_err());
             let conflict = checked_composition("ENABLE_VELA=1 %command%", &spec, shortcut, true, allowed, || false).unwrap_err();
             assert!(conflict.contains("LSFG-VK/SGSR") && conflict.contains("Vela"));
         }
         assert!(GamePluginWrappers { lsfg_vk: true, vela: true, ..Default::default() }.spec().is_err());
         assert!(GamePluginWrappers { mangohud_dlsym: true, ..Default::default() }.spec().is_err());
+    }
+
+    #[test]
+    fn w35_vela_options_roundtrip_with_empty_and_quoted_operands_for_both_routes() {
+        use odin_wrapper::{ComposedLaunch, checked_composition};
+        let options = r#"DXVK_HDR=1 mangohud vela armada-run vela %command% "" 'save "slot 1"' "a b""#;
+        let spec = GamePluginWrappers {
+            vela: true, armada_control: true, mangohud: true, ..Default::default()
+        }.spec().unwrap();
+        let allowed = |p: &str| matches!(p, "/usr/bin/armada-run" | "/usr/bin/vela" | "/usr/bin/mangohud");
+        for shortcut in [false, true] {
+            let first = ComposedLaunch::from(checked_composition(options, &spec, shortcut, true, allowed, || false).unwrap());
+            assert_eq!(first.wrapper, ["/usr/bin/armada-run", "/usr/bin/vela", "/usr/bin/mangohud"]);
+            assert_eq!(first.args, ["", r#"save "slot 1""#, "a b"]);
+            let second = checked_composition(&first.to_launch_options(), &spec, shortcut, true, allowed, || false).unwrap();
+            assert_eq!(ComposedLaunch::from(second), first);
+            assert!(checked_composition("ENABLE_VELA=0 %command%", &spec, shortcut, true, allowed, || false).is_err());
+        }
+    }
+
+    #[test]
+    fn w35_replaced_volume_is_an_actionable_local_error() {
+        let d = diagnose_ordinary_launch_error(SELECTED_LIBRARY_CHANGED);
+        assert_eq!(d.fault, runtime_config::OrdinaryLaunchFault::UnmountedLibraryOrManifest);
+        assert!(d.recovery.contains("same SD card"));
+        assert!(!d.should_request_steam_handoff && !d.may_start_steam_or_host && !d.mutates_steam_vdf);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn w35_missing_tool_folder_or_media_does_not_select_official_for_an_arm_launch() {
+        for reason in [odin_launch::MISSING_TOOL, "The game working folder is unavailable. Verify the game files.", odin_launch::LIBRARY] {
+            for official_preference in [false, true] {
+                let result = linux_non_host_mode(Err(reason.into()), Path::new("."), true, official_preference, None,
+                    |_| panic!("a failed plan must not resolve a client"));
+                assert_eq!(result.as_ref().err().map(String::as_str), Some(reason));
+                assert!(!runtime_config::should_request_steam_handoff_for_mode(&result));
+                let d = diagnose_ordinary_launch_error(reason);
+                assert!(!d.recovery.is_empty() && !d.should_request_steam_handoff && !d.may_start_steam_or_host);
+            }
+        }
     }
 
     #[test]

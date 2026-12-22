@@ -66,18 +66,67 @@ pub(crate) fn clear_account_ui(ctx: &egui::Context) {
     });
 }
 
+/// Byte width of one complete chat media token. Use the renderer's emoji
+/// matcher so FE0F, skin tones and ZWJ sequences stay on one side of a cut.
+pub(crate) fn chat_token_len(s: &str) -> Option<usize> {
+    let first = s.chars().next()?;
+    if !matches!(first, ':' | 'ː') {
+        return ui::steam_text::emoji_at(s).map(|(n, _)| n);
+    }
+    let inner = &s[first.len_utf8()..];
+    let len = inner.bytes().take(65)
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
+    ((2..=64).contains(&len) && inner[len..].starts_with(first)
+        && inner[..len].bytes().any(|b| b.is_ascii_alphabetic())).then_some(len + 2 * first.len_utf8())
+}
+
+/// Steam's explicit U+02D0 delimiter is unambiguous even when a sender puts
+/// it directly after an ASCII word. Never reinterpret a code span or a link.
+pub(crate) fn chat_pieces(text: &str) -> Vec<ui::steam_text::Piece> {
+    use ui::steam_text::Piece;
+    let parsed = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+    if !text.contains('ː') { return parsed; }
+    let mut out = Vec::with_capacity(parsed.len());
+    for piece in parsed {
+        match piece {
+            Piece::Text(s, style) if !style.code && style.link.is_none() && s.contains('ː') => {
+                let mut start = 0;
+                let mut scanned = 0;
+                while let Some(delta) = s[scanned..].find('ː') {
+                    let at = scanned + delta;
+                    if let Some(n) = chat_token_len(&s[at..]) {
+                        if start < at { out.push(Piece::Text(s[start..at].to_owned(), style.clone())); }
+                        let delim = 'ː'.len_utf8();
+                        out.push(Piece::Emoticon(s[at + delim..at + n - delim].to_owned(), style.clone()));
+                        start = at + n;
+                        scanned = start;
+                    } else {
+                        scanned = at + 'ː'.len_utf8();
+                    }
+                }
+                if start < s.len() { out.push(Piece::Text(s[start..].to_owned(), style)); }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn short_url_label(url: &str) -> String {
     let trimmed = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(36).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+    let mut end = 0;
+    let mut left = 36;
+    while let Some(ch) = trimmed[end..].chars().next() {
+        let n = chat_token_len(&trimmed[end..]).unwrap_or(ch.len_utf8());
+        let chars = trimmed[end..end + n].chars().count();
+        if chars > left { return format!("{}…", &trimmed[..end]); }
+        left -= chars;
+        end += n;
     }
+    trimmed.to_owned()
 }
 
 /// Text placed on the clipboard when copying a chat message.
@@ -199,7 +248,7 @@ pub fn render_message_text(
     _media: &[ChatMedia],
     text_color: Color32,
 ) -> egui::Response {
-    let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+    let pieces = chat_pieces(text);
     if ui::steam_text::has_inline_media(&pieces) {
         let mut clicked = None;
         let inner = ui.scope(|ui| {
@@ -629,6 +678,19 @@ mod tests {
                 assert_eq!(ui.input(|i| i.key_pressed(Key::Escape)), !open);
             });
         }
+    }
+
+    #[test]
+    fn chat_message_and_preview_keep_complete_media_boundaries() {
+        use ui::steam_text::Piece;
+        let pieces = chat_pieces("hiːportal2ː中文:happy:❤️‍🔥🙂‍↔️!");
+        let names: Vec<_> = pieces.iter().filter_map(|p| match p { Piece::Emoticon(n, _) => Some(n.as_str()), _ => None }).collect();
+        let glyphs: Vec<_> = pieces.iter().filter_map(|p| match p { Piece::Emoji(_, g, _) => Some(g.as_str()), _ => None }).collect();
+        assert_eq!(names, ["portal2", "happy"]);
+        assert_eq!(glyphs, ["❤️‍🔥", "🙂‍↔️"]);
+        assert!(chat_pieces("http://example.test/aːportal2ː").iter().all(|p| !matches!(p, Piece::Emoticon(..))));
+        let prefix = "x".repeat(35);
+        assert_eq!(short_url_label(&format!("{prefix}🙂‍↔️end")), format!("{prefix}…"));
     }
 
     #[test]

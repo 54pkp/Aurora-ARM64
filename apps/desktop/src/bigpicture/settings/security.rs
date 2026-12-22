@@ -460,3 +460,11 @@ fn security_boundary_keeps_unrecognized_real_rows_and_never_activates_them() {
         Row::Toggle { key: desktop, on: false, .. }, Row::Toggle { key: future, on: true, .. }]
         if wake == "sec-pin-wake" && value == "fixture" && desktop == "sec-pin-desktop" && future == "future-warning"));
 }
+
+impl SettingsState {
+    pub(in crate::bigpicture) fn observe_family_event(
+        &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
+    ) {
+        self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
+    }
+}

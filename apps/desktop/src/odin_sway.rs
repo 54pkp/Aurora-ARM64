@@ -90,13 +90,13 @@ const DISPLAY_PPI_ENV: &str = "AURORA_DISPLAY_PPI";
 const ODIN3_PANEL_PPI: &str = "367";
 /// Fallback restore delay when a game window closes while its launch scope
 /// still has live child processes.
-#[allow(dead_code)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) const FALLBACK_RESTORE_DELAY: Duration = Duration::from_millis(150);
 
 /// Skip the 150 ms `RESTORE_DELAY` when the launched game scope has already
 /// exited cleanly (`scope_populated == Some(false)` or `!scope_open`),
 /// making return to Aurora Home instant.
-#[allow(dead_code)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) const fn restore_delay_for_scope(scope_populated: Option<bool>, scope_open: bool) -> Duration {
     if matches!(scope_populated, Some(false)) || !scope_open {
         Duration::ZERO

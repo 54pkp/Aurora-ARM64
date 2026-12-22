@@ -224,8 +224,10 @@ fn native_toplevel(node: &Value) -> bool {
         Some("dialog" | "popup" | "popup_menu" | "menu" | "tooltip" | "xdg_popup")))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) fn native_fullscreen_hint(node: &Value) -> Option<(u64, u32)> {
+const NATIVE_HINT_TTL: Duration = Duration::from_millis(350);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_fullscreen_hint(node: &Value) -> Option<(u64, u32)> {
     if node["shell"] != "xdg_shell" || !native_toplevel(node)
         || node["visible"] == false || is_placeholder_surface(node)
         || !matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
@@ -236,11 +238,45 @@ pub(super) fn native_fullscreen_hint(node: &Value) -> Option<(u64, u32)> {
         u32::try_from(node["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?))
 }
 
+/// This buffer never proves a launch, it only bridges a transient fs 1 -> 0.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct FullscreenHints(std::collections::VecDeque<(Key, Instant)>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl FullscreenHints {
+    pub(super) fn record(&mut self, change: &str, node: &Value, now: Instant) {
+        let Some(id) = node["id"].as_u64().filter(|id| *id != 0) else { return };
+        if matches!(change, "close" | "new") {
+            self.0.retain(|((old, _), _)| *old != id);
+        }
+        if matches!(change, "new" | "fullscreen_mode") && let Some(key) = native_fullscreen_hint(node) {
+            self.0.retain(|((old, _), _)| *old != id);
+            if self.0.len() == 16 { self.0.pop_front(); }
+            self.0.push_back((key, now));
+        }
+    }
+
+    pub(super) fn recent(&mut self, now: Instant) -> Vec<Key> {
+        // GET_TREE may first see the predecessor or a 1x1 placeholder. An
+        // unsuccessful read does not consume a hint or extend its lifetime.
+        self.0.retain(|(_, at)| now.saturating_duration_since(*at) <= NATIVE_HINT_TTL);
+        self.0.iter().map(|&(key, _)| key).collect()
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn eligible_window_comm(comm: &str) -> bool {
+    let name = comm.trim_end();
+    !name.is_empty() && !["conhost", "conhost.exe", "wineconsole", "wineconsole.exe",
+        "wineboot", "wineboot.exe", "systemd-run"].iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 #[derive(Default)]
 pub(super) struct Views {
     known: BTreeSet<Key>,
     // Only visible, verified native primary windows from the last good tree.
-    // A hidden sample can consume the hint but cannot perpetuate it.
+    // A hidden sample can consume the hint once but cannot perpetuate it.
     visible_native: BTreeMap<Key, Instant>,
 }
 
@@ -305,17 +341,18 @@ impl Views {
                     game |= match node["shell"].as_str() {
                         Some("xdg_shell") if native_toplevel(node) => {
                             let key = (id, pid);
-                            let recent = flashes.contains(&key) || self.visible_native.get(&key)
-                                .is_some_and(|&last| now.duration_since(last) <= Duration::from_millis(350));
+                            let prior = self.visible_native.get(&key).copied()
+                                .filter(|&last| now.saturating_duration_since(last) <= NATIVE_HINT_TTL);
+                            let recent = flashes.contains(&key) || prior.is_some();
                             let tiled = !floating && node["type"] == "con";
                             let named = node["app_id"].as_str().is_some_and(|s| !s.trim().is_empty());
                             let sized = has_surface_at_least(node, 320, 200);
-                            if visible && (fullscreen || ((tiled || named || recent) && sized)) {
+                            if visible && (fullscreen || ((tiled || named) && sized)) {
                                 visible_native.insert(key, now);
                                 true
                             } else {
-                                // Same id and verified live PID; a foreign or never-visible
-                                // surface cannot start accounting through hysteresis.
+                                // Never extend an old fullscreen edge just because
+                                // this remapped view still has the same dimensions.
                                 recent && sized
                             }
                         }
@@ -840,6 +877,45 @@ mod tests {
             small_views.inspect_for_app(VVVVVV_APP_ID, &small_wayland, &members, |_| true),
             Windows::Other
         );
+    }
+
+    #[test]
+    fn w35_native_flash_survives_early_reads_but_not_expiry_close_or_reuse() {
+        let t0 = Instant::now();
+        let mut hints = FullscreenHints::default();
+        let mut node = view("xdg_shell");
+        let key = (55, 242);
+        hints.record("new", &node, t0);
+        node["fullscreen_mode"] = json!(0);
+        hints.record("fullscreen_mode", &node, t0 + Duration::from_millis(1));
+        let members = BTreeSet::from([242]);
+        let mut views = Views::default();
+        node["type"] = json!("floating_con"); // unnamed, cannot start by size alone
+        let tree = |n| json!({"type":"root","nodes":[],"floating_nodes":[n]});
+        node["rect"] = json!({"width":1,"height":1});
+        assert_eq!(views.inspect_snapshot(42, &tree(node.clone()), &members, &hints.recent(t0), |_| true), Windows::Other);
+        node["rect"] = json!({"width":640,"height":480});
+        let sample = hints.recent(t0 + Duration::from_millis(100));
+        assert_eq!(sample, [key]);
+        assert_eq!(views.inspect_snapshot(42, &tree(node.clone()), &members, &sample, |_| false), Windows::Other);
+        assert_eq!(views.inspect_snapshot(42, &tree(node.clone()), &members, &sample, |_| true), Windows::Game);
+        assert!(hints.recent(t0 + NATIVE_HINT_TTL + Duration::from_millis(1)).is_empty());
+        assert_eq!(views.inspect_snapshot(42, &tree(node.clone()), &members, &[], |_| true), Windows::Other);
+        node["fullscreen_mode"] = json!(1);
+        hints.record("fullscreen_mode", &node, t0);
+        hints.record("close", &json!({"id":55}), t0);
+        assert!(hints.recent(t0).is_empty());
+        hints.record("fullscreen_mode", &node, t0);
+        hints.record("new", &json!({"id":55,"pid":243}), t0);
+        assert!(hints.recent(t0).is_empty());
+    }
+
+    #[test]
+    fn w35_console_helper_names_do_not_become_main_windows() {
+        for name in ["conhost", "CONHOST.EXE\n", "WineConsole", "wineboot.exe", "systemd-run", ""] {
+            assert!(!eligible_window_comm(name));
+        }
+        assert!(eligible_window_comm("my-conhost-game\n"));
     }
 
     #[test]

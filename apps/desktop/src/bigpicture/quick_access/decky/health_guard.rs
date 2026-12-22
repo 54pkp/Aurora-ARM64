@@ -84,6 +84,10 @@ impl DisconnectRecovery {
     /// Returns `Some(delay)` if a bounded automatic retry was scheduled, or
     /// `None` if hard-yielded to official Steam or manual retry is required.
     pub(super) fn record_failure(&mut self, failure: Failure, now: Instant) -> Option<Duration> {
+        // A late timeout/disconnect from a displaced session cannot release
+        // official Steam's reservation. A manual probe or a confirmed healthy
+        // response explicitly starts a new recovery epoch.
+        if self.yielded_to_steam { return None; }
         #[cfg(test)]
         {
             self.last_failure = Some(failure);
@@ -618,6 +622,36 @@ mod tests {
         assert!(guard.on_plugin_reload("Recoverable"));
         assert!(!guard.is_quarantined("Recoverable"));
         assert!(guard.can_load("Recoverable"));
+    }
+
+    #[test]
+    fn steam_preempts_pending_backoff_and_stale_failures_cannot_release_it() {
+        let mut r = DisconnectRecovery::new();
+        let t = Instant::now();
+        assert_eq!(r.record_failure(Failure::Timeout, t), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+        assert_eq!(r.record_failure(Failure::Steam, t), None);
+        for late in [Failure::Interrupted, Failure::Unreachable, Failure::Busy] {
+            assert_eq!(r.record_failure(late, t), None);
+            assert_eq!(r.poll(t + Duration::from_secs(30)), RecoveryDecision::YieldedToSteam);
+        }
+        assert_eq!(r.last_failure(), Some(Failure::Steam));
+        r.on_manual_reconnect();
+        assert_eq!(r.attempts(), 0);
+        assert_eq!(r.record_failure(Failure::Timeout, t), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+    }
+
+    #[test]
+    fn resetting_a_crash_quarantine_does_not_refresh_a_siblings_two_crash_budget() {
+        let mut g = HealthGuard::new();
+        let t = Instant::now();
+        for name in ["Wine Cellar", "Tech Collections"] {
+            g.record_crash_at(name, t);
+            g.record_crash_at(name, t);
+        }
+        assert!(g.record_crash_at("Wine Cellar", t + WINDOW).quarantined);
+        assert!(g.on_user_retry("Wine Cellar"));
+        assert!(g.record_crash_at("Tech Collections", t + WINDOW).quarantined);
+        assert!(g.can_load("Wine Cellar"));
     }
 
     #[test]

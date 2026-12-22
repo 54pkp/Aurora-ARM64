@@ -264,6 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn account_switch_drops_old_library_even_after_the_new_library_is_visible() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let live = LoginEvents::new(&out);
+        (live.events)(Event::Apps(vec![]));
+        assert!(matches!(rx.try_recv(), Ok(Event::Apps(_))));
+        old(Event::Apps(vec![]));
+        old(Event::Wishlist(vec![(7, 0)]));
+        old(Event::MyListings(Ok(Default::default())));
+        assert!(rx.try_recv().is_err());
+        (live.events)(Event::Wishlist(vec![(42, 0)]));
+        assert!(matches!(rx.try_recv(), Ok(Event::Wishlist(list)) if list == [(42, 0)]));
+    }
+
+    #[test]
     fn retired_store_responses_cannot_repopulate_even_a_reopened_account() {
         let (out, rx) = recorder();
         let old = {

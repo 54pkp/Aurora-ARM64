@@ -1425,3 +1425,45 @@ pub(super) fn draw_cached_storage_details(
     scroll.clamp(result.next_y - origin, body.height());
     scroll.step(ui);
 }
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct StorageEntry {
+    pub(super) path: PathBuf,
+    pub(super) free_bytes: Option<u64>,
+    pub(super) summary: local::ContentSummary,
+    pub(super) breakdown: local::storage_breakdown::LibraryStorageBreakdown,
+    pub(super) per_game: std::collections::BTreeMap<model::AppId, local::storage_breakdown::PerGameStorageBreakdown>,
+    pub(super) cached_copies: Vec<storage_details::CachedCopy>,
+    pub(super) orphaned: local::storage_breakdown::OrphanedStorageSummary,
+    pub(super) mount_summary: hardware_info::StorageMountSummary,
+    pub(super) verified_removable_mount: Option<PathBuf>,
+}
+
+/// Aurora-local preferred default install drive (never mutates Steam VDFs).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct StorageUiPrefs {
+    pub(super) default_library_path: Option<String>,
+}
+
+pub(super) const STORAGE_PREFS_FILENAME: &str = "storage_prefs.json";
+
+const SPEEDS_KBPS: [u32; 7] = [1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
+const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
+
+#[derive(Clone)]
+pub(super) struct StorageDetailParent {
+    pub(super) selected: storage_details::ReadOnlyLibrarySelection,
+    pub(super) row_index: Option<usize>,
+    pub(super) pos: f32,
+    pub(super) target: f32,
+}
+
+pub(super) const STORAGE_DETAILS_MAX_AGE: Duration = Duration::from_secs(15);
+
+pub(super) fn gap8_download_key(row: &Row) -> &str {
+    match row {
+        Row::Choice { key, .. } | Row::Button { key, .. } | Row::Toggle { key, .. } => key,
+        _ => "",
+    }
+}

@@ -244,8 +244,8 @@ pub(crate) fn paint_host_hints(
     let Some(family) = family.filter(|family| *family != GlyphFamily::Keyboard) else {
         return false;
     };
-    let rect = rect.intersect(p.clip_rect());
-    if !rect_is_finite(rect) || !rect.is_positive() {
+    let clip = rect.intersect(p.clip_rect());
+    if !rect_is_finite(rect) || !clip.is_positive() {
         return false;
     }
 
@@ -269,7 +269,9 @@ pub(crate) fn paint_host_hints(
     if total > rect.width() || badge > rect.height() {
         return false;
     }
-    let p = p.with_clip_rect(rect);
+    // Keep hint positions anchored to the panel across touch/pad transitions;
+    // clipping limits ink, not the available layout width.
+    let p = p.with_clip_rect(clip);
     let mut x = rect.center().x - total * 0.5;
     for ((glyphs, label), width) in items.into_iter().zip(widths) {
         let cy = rect.center().y;

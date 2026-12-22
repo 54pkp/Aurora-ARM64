@@ -140,101 +140,57 @@ const BTN_B: u16 = 0x2000;
 const BTN_X: u16 = 0x4000;
 const BTN_Y: u16 = 0x8000;
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FaceAction {
-    Confirm,
-    Cancel,
-    WestAction,
-    NorthAction,
+enum FaceAction { Confirm, Cancel, WestAction, NorthAction }
+
+impl FaceAction {
+    const fn glyph(self) -> &'static str {
+        match self { Self::Confirm => "A", Self::Cancel => "B", Self::WestAction => "X", Self::NorthAction => "Y" }
+    }
+
+    const fn calibrated_bit(self) -> u16 {
+        match self { Self::Confirm => BTN_A, Self::Cancel => BTN_B, Self::WestAction => BTN_X, Self::NorthAction => BTN_Y }
+    }
 }
 
-/// Synchronized face-button glyph hints and logical action mapping for Xbox
-/// vs Nintendo A/B & X/Y layouts.
+/// The same four actions drive calibrated input, physical glyphs and their hints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FaceLayout {
-    nintendo: bool,
-    south_glyph: &'static str,
-    east_glyph: &'static str,
-    west_glyph: &'static str,
-    north_glyph: &'static str,
-    south_logical_bit: u16,
-    east_logical_bit: u16,
-    west_logical_bit: u16,
-    north_logical_bit: u16,
-}
+struct FaceLayout { nintendo: bool }
 
 impl FaceLayout {
-    const fn for_nintendo(nintendo: bool) -> Self {
-        if nintendo {
-            Self {
-                nintendo: true,
-                south_glyph: "B",
-                east_glyph: "A",
-                west_glyph: "Y",
-                north_glyph: "X",
-                south_logical_bit: BTN_B,
-                east_logical_bit: BTN_A,
-                west_logical_bit: BTN_Y,
-                north_logical_bit: BTN_X,
-            }
-        } else {
-            Self {
-                nintendo: false,
-                south_glyph: "A",
-                east_glyph: "B",
-                west_glyph: "X",
-                north_glyph: "Y",
-                south_logical_bit: BTN_A,
-                east_logical_bit: BTN_B,
-                west_logical_bit: BTN_X,
-                north_logical_bit: BTN_Y,
-            }
-        }
-    }
+    const fn for_nintendo(nintendo: bool) -> Self { Self { nintendo } }
 
-    /// Physical diamond `((south), (east), (west), (north))` synced to
-    /// calibrated `live.buttons` (which already applies `swap_nintendo_buttons`
-    /// when `nintendo_layout` is on).
-    fn diamond_state(
-        self,
-        calibrated_buttons: u16,
-    ) -> ((&'static str, bool), (&'static str, bool), (&'static str, bool), (&'static str, bool)) {
-        (
-            (self.south_glyph, calibrated_buttons & self.south_logical_bit != 0),
-            (self.east_glyph, calibrated_buttons & self.east_logical_bit != 0),
-            (self.west_glyph, calibrated_buttons & self.west_logical_bit != 0),
-            (self.north_glyph, calibrated_buttons & self.north_logical_bit != 0),
-        )
-    }
-
-    /// Confirm glyph and physical diamond position (`"south"` on Xbox, `"east"` on Nintendo).
-    #[cfg_attr(not(test), allow(dead_code))]
-    const fn confirm_hint(self) -> (&'static str, &'static str) {
-        if self.nintendo { ("A", "east") } else { ("A", "south") }
-    }
-
-    /// Cancel glyph and physical diamond position (`"east"` on Xbox, `"south"` on Nintendo).
-    #[cfg_attr(not(test), allow(dead_code))]
-    const fn cancel_hint(self) -> (&'static str, &'static str) {
-        if self.nintendo { ("B", "south") } else { ("B", "east") }
-    }
-
-    /// Map a raw physical face button bit (`0x1000` South, `0x2000` East,
-    /// `0x4000` West, `0x8000` North) to its synchronized logical action and glyph.
-    #[cfg_attr(not(test), allow(dead_code))]
-    const fn resolve_raw_button(self, raw_bit: u16) -> Option<(FaceAction, &'static str)> {
-        match (self.nintendo, raw_bit) {
-            (false, BTN_A) => Some((FaceAction::Confirm, self.south_glyph)),
-            (false, BTN_B) => Some((FaceAction::Cancel, self.east_glyph)),
-            (false, BTN_X) => Some((FaceAction::WestAction, self.west_glyph)),
-            (false, BTN_Y) => Some((FaceAction::NorthAction, self.north_glyph)),
-            (true, BTN_A) => Some((FaceAction::Cancel, self.south_glyph)),
-            (true, BTN_B) => Some((FaceAction::Confirm, self.east_glyph)),
-            (true, BTN_X) => Some((FaceAction::NorthAction, self.west_glyph)),
-            (true, BTN_Y) => Some((FaceAction::WestAction, self.north_glyph)),
+    const fn action_at(self, bit: u16) -> Option<FaceAction> {
+        use FaceAction::*;
+        match (self.nintendo, bit) {
+            (false, BTN_A) | (true, BTN_B) => Some(Confirm),
+            (false, BTN_B) | (true, BTN_A) => Some(Cancel),
+            (false, BTN_X) | (true, BTN_Y) => Some(WestAction),
+            (false, BTN_Y) | (true, BTN_X) => Some(NorthAction),
             _ => None,
         }
+    }
+
+    fn resolve_raw_button(self, raw_bit: u16) -> Option<(FaceAction, &'static str)> {
+        self.action_at(raw_bit).map(|action| (action, action.glyph()))
+    }
+
+    fn diamond_state(
+        self, calibrated_buttons: u16,
+    ) -> ((&'static str, bool), (&'static str, bool), (&'static str, bool), (&'static str, bool)) {
+        let cell = |bit| {
+            let (action, glyph) = self.resolve_raw_button(bit).expect("known physical face bit");
+            (glyph, calibrated_buttons & action.calibrated_bit() != 0)
+        };
+        (cell(BTN_A), cell(BTN_B), cell(BTN_X), cell(BTN_Y))
+    }
+
+    const fn confirm_hint(self) -> (&'static str, &'static str) {
+        (FaceAction::Confirm.glyph(), if self.nintendo { "east" } else { "south" })
+    }
+
+    const fn cancel_hint(self) -> (&'static str, &'static str) {
+        (FaceAction::Cancel.glyph(), if self.nintendo { "south" } else { "east" })
     }
 }
 
@@ -1067,9 +1023,15 @@ impl ControllerPage {
                         button_pill(ui, t, "Menu", b(0x0010));
                     });
                     ui.add_space(10.0);
-                    let (south, east, west, north) =
-                        FaceLayout::for_nintendo(nintendo).diamond_state(live.buttons);
-                    face_diamond(ui, t, south, east, west, north);
+                    let layout = FaceLayout::for_nintendo(nintendo);
+                    let (south, east, west, north) = layout.diamond_state(live.buttons);
+                    let (confirm, confirm_pos) = layout.confirm_hint();
+                    let (cancel, cancel_pos) = layout.cancel_hint();
+                    let arrow = |position| if position == "south" { "\u{2193}" } else { "\u{2192}" };
+                    face_diamond(ui, t, south, east, west, north).on_hover_text(format!(
+                        "{} {}: {}\n{} {}: {}", arrow(confirm_pos), confirm, t!("Confirm"),
+                        arrow(cancel_pos), cancel, t!("Cancel"),
+                    ));
                     if live.misc || live.touchpad || live.paddles.iter().any(|p| *p) {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2701,9 +2663,9 @@ fn face_diamond(
     east: (&str, bool),
     west: (&str, bool),
     north: (&str, bool),
-) {
+) -> egui::Response {
     let sz = 26.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(sz * 3.0, sz * 3.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(sz * 3.0, sz * 3.0), Sense::hover());
     let p = ui.painter();
     let dot = |gx: f32, gy: f32, (lbl, on): (&str, bool)| {
         let c = pos2(rect.left() + (gx + 0.5) * sz, rect.top() + (gy + 0.5) * sz);
@@ -2716,6 +2678,7 @@ fn face_diamond(
     dot(2.0, 1.0, east);
     dot(0.0, 1.0, west);
     dot(1.0, 2.0, south);
+    response
 }
 
 fn paint_key_box(p: &egui::Painter, t: &Theme, rect: Rect, label: &str, active: bool, radius: CornerRadius) {

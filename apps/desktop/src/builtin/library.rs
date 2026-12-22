@@ -389,7 +389,6 @@ impl CustomGame {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunningShortcut {
     pub(crate) launch_id: u64,
-    #[allow(dead_code)]
     pub(crate) pid: u32,
     pub(crate) app_id: Option<u32>,
 }
@@ -409,6 +408,13 @@ pub(crate) fn bp_discovered_shortcuts(input: Vec<(local::shortcuts::Shortcut, bo
     input.into_iter().filter(|(s, new)| *new && !s.hidden && !s.name.trim().is_empty()
         && (s.app_id == 0 || seen.insert(s.app_id)))
         .map(|(s, _)| (s.app_id, s.display_name())).collect()
+}
+
+/// Shared by the desktop editor and the controller-facing Add flow. Choosing a file never launches it.
+pub(crate) fn choose_shortcut_program() -> Option<PathBuf> {
+    let dialog = if cfg!(windows) { rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"]) }
+        else { rfd::FileDialog::new() };
+    dialog.pick_file()
 }
 
 fn wait_for_shortcut(mut child: std::process::Child) {
@@ -2268,13 +2274,16 @@ impl Library {
 
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
         let mut items = entries(ctx.state, ctx.local);
-        let q = self.search.to_lowercase();
+        let query = crate::bigpicture::LibraryQuery::new(&self.search);
+        let aliases = (!query.is_empty() && ctx.state.account != "demo")
+            .then(|| crate::bigpicture::search_rank::library_copy_aliases(ctx.state, ctx.local));
+        let names = |id| aliases.as_ref().and_then(|m| m.get(&id)).map(Vec::as_slice).unwrap_or_default();
         let filter_history = self.filter == Filter::Playing || self.adv.play.iter().any(|p| *p >= 2);
         let history = ListHistory::new(ctx.state, &ctx.local.accounts,
-            filter_history || matches!(self.sort, Sort::Recent | Sort::Playtime));
+            !query.is_empty() || filter_history || matches!(self.sort, Sort::Recent | Sort::Playtime));
         items.retain(|e| {
             let played = filter_history.then(|| history.get(e));
-            (model::contains_ignore_case(e.name, &q))
+            query.matches_title_or_aliases(e.name, names(e.app_id))
                 && match self.filter {
                     Filter::All => true,
                     Filter::Installed => e.installed.is_some(),
@@ -2290,6 +2299,8 @@ impl Library {
                 && self.adv_match_kind(e, played.and_then(|h| h.minutes).unwrap_or(0), is_soundtrack_app(ctx, e.app_id))
         });
         history.sort(&mut items, self.sort);
+        crate::bigpicture::search_rank::rank_filtered_entries_with_aliases(&self.search, &mut items,
+            |e| (e.app_id, e.name, e.installed.is_some(), history.get(e).last.unwrap_or(0)), names);
         items
     }
 
@@ -2958,9 +2969,7 @@ impl Library {
                 let hint = if cfg!(windows) { t!("Path to the game's .exe") } else { t!("Path to the game's program (Linux or Windows .exe)") };
                 ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(hint).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
                 if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    // Linux programs often have no extension (or are AppImages): show everything there.
-                    let dialog = if cfg!(windows) { rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"]) } else { rfd::FileDialog::new() };
-                    if let Some(path) = dialog.pick_file() {
+                    if let Some(path) = choose_shortcut_program() {
                         g.exe = path.display().to_string();
                         if g.name.is_empty() {
                             g.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -3601,12 +3610,25 @@ impl Library {
     }
 
     fn matching_shortcuts(&self) -> Vec<usize> {
-        let query = crate::bigpicture::LibraryQuery::new(&self.search);
-        self.custom
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| (self.shortcut_belongs_to_active_account(g) && query.matches(&g.name)).then_some(i))
-            .collect()
+        let visible = self.custom.iter().enumerate().filter(|(_, g)| self.shortcut_belongs_to_active_account(g));
+        if self.search.trim().is_empty() { return visible.map(|(i, _)| i).collect(); }
+        let labels: Vec<_> = visible.map(|(i, g)| {
+            let label = g.steam_app_id.filter(|&id| id != 0)
+                .map(|id| format!("ID {id} · {}", g.name)).unwrap_or_default();
+            (i, g.name.as_str(), label)
+        }).collect();
+        crate::bigpicture::search_rank::ranked_shortcut_indices(&self.search,
+            labels.iter().map(|(i, name, label)| (*i, *name, label.as_str())))
+    }
+
+    pub(crate) fn add_bp_program(&mut self, owner: SteamId, path: &std::path::Path) -> Result<egui::Id, &'static str> {
+        if owner == 0 || self.active_shortcut_owner() != Some(owner) || self.editing_shortcut.is_some() {
+            return Err(t!("No matching games"));
+        }
+        let name = path.file_stem().and_then(|v| v.to_str()).unwrap_or_default().to_owned();
+        let exe = path.to_str().ok_or(t!("Choose a program and enter a name."))?.to_owned();
+        let index = self.save_shortcut(CustomGame { name, exe, ..Default::default() })?;
+        Ok(self.custom[index].key())
     }
 
     fn save_shortcut(&mut self, mut game: CustomGame) -> Result<usize, &'static str> {
@@ -3752,7 +3774,7 @@ impl Library {
 
     pub(crate) fn running_shortcuts(&self) -> Vec<RunningShortcut> {
         let mut launches: Vec<_> = self.running_shortcuts.lock().unwrap().values().copied().collect();
-        launches.sort_by_key(|launch| launch.launch_id);
+        launches.sort_by_key(|launch| (launch.launch_id, launch.pid));
         launches
     }
 
@@ -4239,9 +4261,13 @@ impl Library {
                 });
             });
             ui.add_space(10.0);
-            if let Some(text) = preview {
+            if !soundtrack && let Some(app) = &owned {
+                let labels = compat_label::compatibility_summary(app.deck, preview.as_deref());
                 egui::Frame::new().outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
-                    ui.add(egui::Label::new(w::text(format!("{} · {}", t!("Launch preview"), text), 14.0, t.text_dim)).wrap());
+                    ui.label(w::text(&labels.official_deck_badge, 14.0, t.text_dim));
+                    if client::STANDALONE_ARM {
+                        ui.add(egui::Label::new(w::text(&labels.odin3_runtime_note, 14.0, t.text_dim)).wrap());
+                    }
                 });
                 ui.add_space(8.0);
             }
@@ -5420,8 +5446,8 @@ impl Library {
         }
     }
 
-    /// Hidden from the library by the user.
-    #[allow(dead_code)]
+    /// Used by the handheld install view and its tests.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn launch_dialog_pending(&self) -> bool {
         self.launch_dialog_pending_for(false)
     }
@@ -5453,11 +5479,6 @@ impl Library {
     /// Steam Cloud conflict before a game starts): the app draws these
     /// every frame, so a launch from a shortcut, a plugin or another page
     /// isn't left waiting on a dialog that isn't shown.
-    #[allow(dead_code)]
-    pub(crate) fn background_dialogs(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
-        self.background_dialogs_for(ui, ctx, false);
-    }
-
     pub(crate) fn background_dialogs_for(&mut self, ui: &mut Ui, ctx: &mut Ctx, big_picture: bool) {
         let t = ctx.theme.clone();
         if !big_picture {
@@ -7913,6 +7934,40 @@ mod themed_library_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(library.running_shortcuts().is_empty());
+    }
+
+    #[test]
+    fn bp_program_creates_only_after_matching_owner_and_never_updates_an_existing_edit() {
+        let mut lib = Library::default();
+        lib.account = Some(42);
+        let path = std::path::Path::new("test-program.exe");
+        assert!(lib.add_bp_program(7, path).is_err());
+        assert!(lib.custom.is_empty());
+        let key = lib.add_bp_program(42, path).unwrap();
+        assert_eq!(lib.custom[0].name, "test-program");
+        assert_eq!(lib.custom[0].steam_app_id, None);
+        assert_eq!(lib.custom[0].owner_account_id, Some(42));
+        assert!(lib.add_bp_program(42, path).is_err());
+        lib.editing_shortcut = Some((0, key));
+        assert!(lib.add_bp_program(42, std::path::Path::new("another.exe")).is_err());
+        assert_eq!(lib.custom.len(), 1);
+        assert_eq!(lib.custom[0].key(), key);
+    }
+
+    #[test]
+    fn shortcut_ranking_returns_real_indices_and_limits_id_aliases_to_current_owner() {
+        let mut lib = Library::default();
+        lib.account = Some(42);
+        for (name, id, owner) in [("夜空星河", 221, 42), ("星河冒险", 222, 42), ("XH Classics", 223, 42), ("XH Private", 4242, 7)] {
+            lib.custom.push(CustomGame { name: name.into(), exe: name.into(), steam_app_id: Some(id),
+                owner_account_id: Some(owner), ..Default::default() });
+        }
+        lib.search = "xh".into();
+        assert_eq!(lib.matching_shortcuts(), [2, 1, 0]);
+        lib.search = "ID 222".into();
+        assert_eq!(lib.matching_shortcuts(), [1]);
+        lib.search = "4242".into();
+        assert!(lib.matching_shortcuts().is_empty());
     }
 
     #[test]

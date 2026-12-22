@@ -103,6 +103,7 @@ struct Record {
     related: Vec<(u64, String)>,
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
+    detail_cached: bool,
     detail_failed: bool,
     change: Option<bool>,
     change_error: Option<ChangeError>,
@@ -282,6 +283,7 @@ pub(crate) struct History {
     errors: ReadCache<AppId, bool, 32>,
     blocked: ReadCache<(AppId, u64), (), 96>,
     list_anchor: Option<ListAnchor>,
+    catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
     local_page: u32,
     dependency: Option<DependencyLink>,
     dependency_path: Vec<u64>,
@@ -620,6 +622,7 @@ impl History {
             return;
         }
         self.catalog_app = app;
+        self.catalog_return = None;
         self.local_page = 1;
         self.search_text.clear();
         self.submitted_search.clear();
@@ -772,6 +775,7 @@ impl History {
                     }
                 } else {
                     self.disconnected = true;
+                    self.confirm_unsubscribe = None;
                 }
                 return;
             }
@@ -823,6 +827,7 @@ impl History {
                     row.size = e.size;
                 }
                 row.detail_failed = false;
+                row.detail_cached = true;
                 row.detail_subscribed = item.subscribed;
                 for (cid, name) in &mut related {
                     if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
@@ -865,12 +870,12 @@ impl History {
                 }
             }
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
-                if *request_id == self.browse_req {
+                if *request_id == self.browse_req && self.browse_loading {
                     self.browse_total = *total;
                     self.browse_items = items.clone();
                     self.browse_loading = false;
                     self.browse_loaded = true;
-                } else if *request_id == self.sub_req {
+                } else if *request_id == self.sub_req && self.sub_loading {
                     self.sub_total = *total;
                     self.sub_items = items.clone();
                     self.sub_loading = false;
@@ -983,6 +988,12 @@ impl History {
         self.visible_dependencies(app, link.parent)
             .find(|&(child, _)| child == id)
             .map(|(_, name)| (link.parent, name))
+    }
+
+    fn uncached_dependency_parent(&self, app: AppId, id: u64) -> Option<u64> {
+        // A sync/error row does not supply a child's detail metadata.
+        if self.detail(app, id).is_some_and(|r| r.detail_cached) || self.catalog_entry(app, id).is_some() { return None; }
+        self.dependency_context(app, id).map(|(parent, _)| parent)
     }
 
     fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str)> {
@@ -1108,6 +1119,22 @@ fn ws_row(
 
 fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
     Id::unique(("ws-item", owner, app, id))
+}
+
+fn catalog_row_id(owner: SteamId, app: AppId, tab: WorkshopTab, id: u64) -> Id {
+    Id::unique(("ws-cat", owner, app, tab as u8, id))
+}
+
+fn open_catalog_detail(bp: &mut BigPicture, tab: WorkshopTab, page: u32, anchor: ListAnchor, now: f64) {
+    bp.workshop.catalog_return = Some((tab, page, anchor));
+    bp.focus.current = Some(catalog_row_id(anchor.owner, anchor.app, tab, anchor.item));
+    bp.focus.by_pointer = false;
+    bp.open(Page::Workshop(anchor.owner, anchor.app, Some(anchor.item)), now);
+}
+
+fn catalog_return_target(anchor: ListAnchor, ids: &[u64]) -> Option<u64> {
+    if ids.contains(&anchor.item) { Some(anchor.item) }
+    else { anchor.neighbor.filter(|id| ids.contains(id)).or_else(|| ids.first().copied()) }
 }
 
 fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
@@ -1589,6 +1616,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             header.push_str(&format!(" · {size_str}"));
         }
         caption(ui, f, &mut y, &header);
+        if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
+            caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
+        }
         if let Some(installed) = installed {
             caption(ui, f, &mut y, if installed { t!("Installed locally") } else { t!("Not installed") });
         }
@@ -1665,9 +1695,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         &mut y,
                         &t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed),
                     );
-                    if !missing_ids.is_empty() {
-                        let ids = missing_ids.iter().take(8).map(u64::to_string).collect::<Vec<_>>().join(", ");
-                        caption(ui, f, &mut y, &t!("Missing required item IDs: {ids}", ids = ids));
+                    // Keep every bounded dependency ID accessible, without
+                    // feeding an entire long list into one three-line caption.
+                    let missing: Vec<_> = missing_ids.iter().map(u64::to_string).collect();
+                    for group in missing.chunks(3) {
+                        caption(ui, f, &mut y, &t!("Missing required item IDs: {ids}", ids = group.join(", ")));
                     }
                 } else {
                     caption(
@@ -1693,8 +1725,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     y += row_h + (8.0 * s).max(6.0);
                 }
             }
-        } else if let Some((parent, _)) = dependency {
-            caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
         }
         return y - top + 24.0 * s;
     }
@@ -1825,6 +1855,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     return y - top + 24.0 * s;
                 }
             }
+            let mut reveal = None;
+            if !(loading && entries.is_empty())
+                && let Some((saved_tab, saved_page, anchor)) = bp.workshop.catalog_return.take()
+                && (saved_tab, saved_page, anchor.owner, anchor.app) == (tab, page_num, owner, app)
+            {
+                let ids: Vec<_> = entries.iter().map(|row| row.id).collect();
+                let target = catalog_return_target(anchor, &ids);
+                let focus = target.map_or(back_id, |id| catalog_row_id(owner, app, tab, id));
+                bp.focus.current = Some(focus);
+                bp.focus.by_pointer = false;
+                bp.preferred = Some(focus);
+                reveal = target;
+            }
             if loading && entries.is_empty() {
                 caption(ui, f, &mut y, t!("Loading…"));
             } else if entries.is_empty() {
@@ -1855,19 +1898,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     } else {
                         size_str
                     };
-                    let row_id = Id::unique(("ws-cat", owner, app, tab as u8, entry.id));
+                    let row_id = catalog_row_id(owner, app, tab, entry.id);
                     let bounds = rect(y);
+                    if reveal == Some(entry.id) && !f.view.contains_rect(bounds) {
+                        bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
+                    }
                     let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint);
                     if hit.activated && active && !bp.workshop.search_osk_open {
                         activated_id = Some(entry.id);
                     }
                     y += row_h + (10.0 * s).max(6.0);
                 }
-                if let Some(id) = activated_id {
-                    bp.open(Page::Workshop(owner, app, Some(id)), f.now);
-                    ui.ctx().request_repaint();
-                    return y - top + 24.0 * s;
-                }
+                // The renderer still clamps the outgoing list, so include the
+                // pager in its full height before navigating to a detail.
 
                 let pages = catalog_page_count(total);
                 if pages > 1 {
@@ -1889,7 +1932,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             if page_num < pages && online { paint::Kind::Secondary } else { paint::Kind::Muted },
                         ),
                     ];
-                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online {
+                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online && activated_id.is_none() {
                         let next_page = if dir == 0 && page_num > 1 {
                             Some(page_num - 1)
                         } else if dir == 1 && page_num < pages {
@@ -1907,6 +1950,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             ui.ctx().request_repaint();
                         }
                     }
+                }
+                if let Some(id) = activated_id {
+                    let ids: Vec<_> = entries.iter().map(|row| row.id).collect();
+                    open_catalog_detail(bp, tab, page_num, ListAnchor {
+                        owner, app, item: id, neighbor: adjacent_neighbor(&ids, id),
+                    }, f.now);
+                    ui.ctx().request_repaint();
                 }
             }
             y - top + 24.0 * s
@@ -2211,6 +2261,20 @@ mod tests {
             entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(), ..Default::default()
         });
         (h, UnsubscribeTarget { owner: 41, app: 11, item: 7 })
+    }
+
+    #[test]
+    fn disconnect_cancels_open_unsubscribe_without_dispatching_a_local_action() {
+        let (mut history, target) = tracked_fixture();
+        history.confirm_unsubscribe = Some(target);
+        history.event(&Event::Link(client::Link::Offline));
+        assert!(history.confirm_unsubscribe.is_none());
+        assert!(history.track_command(target, Command::UnsubscribeWorkshop {
+            app_id: target.app, file_id: target.item,
+        }).is_none());
+        history.event(&Event::Link(client::Link::Online));
+        assert!(history.confirm_unsubscribe.is_none());
+        assert!(history.detail(target.app, target.item).is_none());
     }
 
     #[test]
@@ -2698,6 +2762,38 @@ mod tests {
         assert_eq!(child.subscription(), Some(true));
         assert_eq!(child.display_title(h.dependency_context(11, 8).unwrap().1), "Updated");
         assert_eq!(h.related_rows(11, 7)[0].1, "Updated");
+    }
+
+    #[test]
+    fn catalog_return_preserves_deep_row_and_recovers_after_removal() {
+        let mut bp = BigPicture::default();
+        let page = Page::Workshop(41, 11, None);
+        bp.open(page.clone(), 1.0);
+        bp.scroller("page").pos = 761.0;
+        let anchor = ListAnchor { owner: 41, app: 11, item: 74, neighbor: Some(75) };
+        open_catalog_detail(&mut bp, WorkshopTab::Subscribed, 3, anchor, 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(catalog_row_id(41, 11, WorkshopTab::Subscribed, 74)));
+        assert_eq!(bp.scroller("page").pos, 761.0);
+        assert_eq!(bp.workshop.catalog_return, Some((WorkshopTab::Subscribed, 3, anchor)));
+        assert_eq!(catalog_return_target(anchor, &[71, 75]), Some(75));
+        assert_eq!(catalog_return_target(anchor, &[]), None);
+    }
+
+    #[test]
+    fn transfer_only_dependency_keeps_parent_and_unknown_subscription() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
+        let row = h.items.get_or_default(8);
+        row.app = 11;
+        row.download = Some(true);
+        assert_eq!(h.uncached_dependency_parent(11, 8), Some(7));
+        assert_eq!(h.is_subscribed_in_view(11, 8), None);
+        h.items.get_mut(&8).unwrap().detail_cached = true;
+        assert_eq!(h.uncached_dependency_parent(11, 8), None);
     }
 
     #[test]

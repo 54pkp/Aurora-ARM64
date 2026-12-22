@@ -384,14 +384,8 @@ impl SystemMonitor {
     /// the exact prior volume percentage across mute/unmute transitions.
     pub fn toggle_mute(&mut self, ctx: Option<egui::Context>) {
         let (target_muted, restore_vol) = if let Ok(mut audio) = self.audio.lock() {
-            let mut vol = audio.volume_percent;
-            let mut muted = audio.volume_muted;
-            let mut prior = audio.pre_mute_volume;
-            let result = apply_mute_toggle(&mut vol, &mut muted, &mut prior);
-            audio.volume_percent = vol;
-            audio.volume_muted = muted;
-            audio.pre_mute_volume = prior;
-            result
+            let SharedAudio { volume_percent, volume_muted, pre_mute_volume, .. } = &mut *audio;
+            apply_mute_toggle(volume_percent, volume_muted, pre_mute_volume)
         } else {
             return;
         };
@@ -1059,7 +1053,7 @@ pub(crate) fn parse_pactl_volume(output: &str) -> Option<u8> {
 /// Toggle mute while preserving the exact prior non-zero volume percentage.
 /// Returns `(new_muted, volume_to_restore)` where `volume_to_restore` is `Some(pct)`
 /// when unmuting recovers a saved volume after the backend reported `0%` while muted.
-#[allow(dead_code)]
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 pub(crate) fn apply_mute_toggle(
     volume_percent: &mut Option<u8>,
     volume_muted: &mut bool,
@@ -1249,7 +1243,6 @@ pub(crate) fn friendly_audio_sink_name_for_lang(
 }
 
 /// Map raw ALSA/PipeWire sink names using the currently active UI language.
-#[allow(dead_code)]
 pub(crate) fn friendly_audio_sink_name(desc: Option<&str>, node_name: &str) -> String {
     friendly_audio_sink_name_for_lang(desc, node_name, i18n::language())
 }
@@ -1476,6 +1469,20 @@ mod tests {
         assert_eq!(friendly_audio_sink_name_for_lang(None, "alsa_output.custom_dac_sink", en), "custom dac");
         assert_eq!(friendly_audio_sink_name_for_lang(None, "", zh), "音频输出");
         assert_eq!(friendly_audio_sink_name_for_lang(None, "", en), "Audio Output");
+    }
+
+    #[test]
+    fn exact_volume_roundtrips_all_levels_after_backend_zero_or_unknown() {
+        for original in 1..=100 {
+            for while_muted in [None, Some(0)] {
+                let (mut level, mut muted, mut prior) = (Some(original), false, None);
+                assert_eq!(apply_mute_toggle(&mut level, &mut muted, &mut prior), (true, None));
+                level = while_muted;
+                assert_eq!(apply_mute_toggle(&mut level, &mut muted, &mut prior), (false, Some(original)));
+                assert_eq!(level, Some(original));
+                assert!(!muted);
+            }
+        }
     }
 
     #[test]

@@ -68,13 +68,19 @@ fn alias_for(folder: &Path) -> Option<PathBuf> {
     Some(alias)
 }
 
-/// `value` with every occurrence of `folder` replaced by `alias`.
+/// Rewrite complete mount paths only. Wrapper flags, path lists, opaque argv
+/// and sibling mounts may all contain the same bytes; keep argv unparsed.
 fn swap(value: &OsStr, folder: &Path, alias: &Path) -> OsString {
     let (v, from, to) = (value.as_bytes(), folder.as_os_str().as_bytes(), alias.as_os_str().as_bytes());
     let mut out = Vec::with_capacity(v.len());
     let mut i = 0;
     while i < v.len() {
-        if v[i..].starts_with(from) {
+        let path_start = i == 0 || v[i - 1] == b':' || (v[i - 1] == b'='
+            && v[..i - 1].iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.')));
+        let suffix = v[i..].strip_prefix(from);
+        if !from.is_empty() && path_start && suffix.is_some_and(|tail| {
+            tail.is_empty() || tail.starts_with(b"/") || tail.starts_with(b":/")
+        }) {
             out.extend_from_slice(to);
             i += from.len();
         } else {
@@ -151,6 +157,24 @@ mod tests {
         assert_eq!(colon_folder(Path::new("/home/me/Games/x")), None);
         let swapped = swap(OsStr::new("--gameDir=/mnt/u:1/lib/x"), Path::new("/mnt/u:1"), Path::new("/data/mnt/abc"));
         assert_eq!(swapped, OsString::from("--gameDir=/data/mnt/abc/lib/x"));
+    }
+
+    #[test]
+    fn w35_alias_preserves_wrapper_operands_quotes_and_sibling_mounts() {
+        let (mount, alias) = (Path::new("/mnt/u:1"), Path::new("/data/alias"));
+        for (before, after) in [
+            ("/mnt/u:1", "/data/alias"),
+            ("--game=/mnt/u:1/a b", "--game=/data/alias/a b"),
+            ("/opt/lib:/mnt/u:1/lib:/mnt/u:10/lib", "/opt/lib:/data/alias/lib:/mnt/u:10/lib"),
+            ("/mnt/u:1:2/game", "/mnt/u:1:2/game"),
+            ("/mnt/u:1-other/game", "/mnt/u:1-other/game"),
+            ("/other/mnt/u:1/game", "/other/mnt/u:1/game"),
+            ("literal '/mnt/u:1/path'", "literal '/mnt/u:1/path'"),
+            ("--title=one two", "--title=one two"),
+            ("", ""),
+        ] {
+            assert_eq!(swap(OsStr::new(before), mount, alias), OsStr::new(after));
+        }
     }
 
     /// A program under a colon path runs, from the colon-free path.

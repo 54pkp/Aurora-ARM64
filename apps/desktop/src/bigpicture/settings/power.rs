@@ -368,3 +368,8 @@ pub(super) fn spawn_hardware_charge_limit(f: &Frame, policy: armada_power::Charg
         let _ = (f, clean);
     }
 }
+
+pub(crate) use display_ergonomics::PowerSleepPolicy;
+pub(crate) use display_ergonomics::{POWER_SLEEP_POLICY_FILENAME, POWER_SLEEP_MAX_MINS};
+pub(crate) const POWER_SLEEP_PRESETS_MINS: [u16; 6] = [0, 5, 10, 15, 30, 60];
+const _: () = assert!(POWER_SLEEP_PRESETS_MINS[5] <= POWER_SLEEP_MAX_MINS);

@@ -247,10 +247,7 @@ pub(crate) fn draw_readout(
     model: &PerformanceReadout<'_>,
 ) {
     use ReadoutKind as K;
-    let visible = rect.intersect(clip).intersect(ui.clip_rect());
-    if !visible.is_positive() {
-        return;
-    }
+    let Some(visible) = super::rail::visible_row(rect, clip, ui.clip_rect()) else { return };
     let (icon, label) = match model.kind {
         K::AppliedProfile => (icons::SLIDERS, t!("Armada profile readback")),
         K::SystemDraw => (icons::LIGHTNING, t!("System draw (estimate)")),
@@ -319,7 +316,7 @@ pub(crate) fn draw_readout(
         pos2(left, rect.top() + 7.0 * s),
         Align2::LEFT_TOP,
         label,
-        w::font_semibold(SpTypography::ACTIVITY_META * s),
+        w::font_semibold(stacked_label_size(font_size, width, title_width)),
         title_fg,
         width,
     );
@@ -334,6 +331,10 @@ pub(crate) fn draw_readout(
     );
 }
 
+fn stacked_label_size(size: f32, available: f32, measured: f32) -> f32 {
+    size * (available / measured.max(1.0)).clamp(0.78, 1.0)
+}
+
 fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
     label + value + 12.0 * scale <= available
 }
@@ -343,6 +344,13 @@ mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn wave35a_localized_label_fits_before_elision_without_shrinking_short_labels() {
+        assert_eq!(stacked_label_size(16., 200., 100.), 16.);
+        assert!((stacked_label_size(16., 90., 100.) - 14.4).abs() < 0.001);
+        assert!(stacked_label_size(16., 80., 500.) > 12.);
+    }
 
     #[test]
     fn w25_readout_uses_inline_only_when_both_complete_strings_fit() {

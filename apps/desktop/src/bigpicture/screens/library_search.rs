@@ -227,7 +227,6 @@ impl LibraryFilterState {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn usable_title(title: &str) -> bool {
     let title = title.trim();
     !title.is_empty() && !title.eq_ignore_ascii_case("unknown")
@@ -235,7 +234,6 @@ pub(crate) fn usable_title(title: &str) -> bool {
 
 // One snapshot only. Extra installation names are search aliases, never
 // evidence that a copy is reachable or that this account owns the game.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn copy_titles<'a>(rows: impl Iterator<Item = (u32, &'a str)>) -> std::collections::HashMap<u32, Vec<&'a str>> {
     let mut names = std::collections::HashMap::<_, Vec<_>>::new();
     for (id, name) in rows {
@@ -315,6 +313,11 @@ impl Query {
 
     /// Each term must match a single title, but different terms can come
     /// from different names for the same game (e.g. installed and owned).
+    pub(crate) fn matches_title_or_aliases(&self, title: &str, aliases: &[&str]) -> bool {
+        self.terms.iter().all(|term| term.matches(title) ||
+            aliases.iter().any(|&alias| !alias.is_empty() && alias != title && term.matches(alias)))
+    }
+
     pub(crate) fn matches_any(&self, names: &[&str]) -> bool {
         self.terms.iter().all(|term| {
             names.iter().enumerate().any(|(i, &name)| {

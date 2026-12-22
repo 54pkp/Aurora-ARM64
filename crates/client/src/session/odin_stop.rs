@@ -210,9 +210,12 @@ impl<T> Gate<T> {
         if current != Some(id) {
             return Action::Ignore;
         }
-        let Some(scope) = target.take().filter(|target| target.app() == id) else {
+        // Focus may cross titles while the native surface is remapping. A
+        // mismatched observation must not consume another game's only handle.
+        if target.as_ref().is_none_or(|scope| scope.app() != id) {
             return Action::Unverified;
-        };
+        }
+        let Some(scope) = target.take() else { return Action::Unverified };
         self.sent = true;
         Action::Run(Request {
             serial: self.since,
@@ -549,6 +552,9 @@ mod tests {
         }
         assert_eq!(f.0.borrow().reads, 0);
         assert!(matches!(gate.request(12, Some(12), order()), Action::Unverified));
+        // A later, correctly scoped intent can still use the original handle.
+        // Fake only: no process is observed or signalled by taking a request.
+        assert!(matches!(gate.request(11, Some(11), order()), Action::Run(_)));
         let mut missing = Gate::<Fake>::game(None);
         assert!(missing.scoped());
         assert!(matches!(missing.request(11, Some(11), order()), Action::Unverified));

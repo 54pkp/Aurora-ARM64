@@ -136,7 +136,7 @@ impl Proof {
     fn same_files(&self, observed: &Self) -> bool {
         self.belongs(observed.owner, observed.app) && self.scope == observed.scope
             && self.files.len() == observed.files.len()
-            && self.files.iter().all(|(k, v)| observed.files.get(k).is_some_and(|n| n.sha == v.sha && n.bytes == v.bytes))
+            && self.files.iter().all(|(k, v)| observed.files.get(k).is_some_and(|n| n.sha == v.sha && n.bytes == v.bytes && n.base == v.base))
     }
 
     fn authorize(&mut self, before: &Self, prior: Option<&Self>) -> Result<(), &'static str> {
@@ -984,6 +984,16 @@ mod cloud_ownership {
         let mut next = sample("a");
         next.authorize(&sample("a"), Some(&a)).unwrap();
         assert!(test_plan(next, "a", "f"));
+    }
+
+    #[test]
+    fn unchanged_local_bytes_cannot_carry_an_offline_claim_across_a_new_sync_base() {
+        let mut prior = sample("a");
+        prior.authorize(&sample("f"), None).unwrap();
+        let mut observed = sample("a");
+        for slot in observed.files.values_mut() { slot.base = Some("d".repeat(40)); }
+        assert!(!prior.same_files(&observed));
+        assert!(observed.clone().authorize(&observed, Some(&prior)).is_err());
     }
 
     #[test]

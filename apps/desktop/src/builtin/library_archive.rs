@@ -335,7 +335,7 @@ impl Library {
             && self.collection_owner.is_some_and(|id| id != 0 && self.account == Some(id))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn create_local_collection(&mut self, raw_name: &str, games: &[AppId]) -> Result<usize, &'static str> {
         if self.collection_demo {
             return Err("demo");
@@ -358,7 +358,7 @@ impl Library {
         Ok(self.collections.len() - 1)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn rename_local_collection(&mut self, index: usize, raw_name: &str) -> Result<(), &'static str> {
         if self.collection_demo {
             return Err("demo");
@@ -380,7 +380,7 @@ impl Library {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn delete_local_collection(&mut self, index: usize) -> bool {
         if !self.has_collection_ownership() || index >= self.collections.len() {
             return false;
@@ -389,7 +389,6 @@ impl Library {
         true
     }
 
-    #[allow(dead_code)]
     pub(crate) fn record_dynamic_collections(&mut self, owner: SteamId, list: &[model::SteamCollection]) {
         if self.collection_demo || owner == 0 || self.collection_owner != Some(owner) || self.account != Some(owner) {
             return;
@@ -420,7 +419,7 @@ impl Library {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_dynamic_rule(
         &mut self,
         owner: SteamId,
@@ -445,13 +444,11 @@ impl Library {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn account_dynamic_collections(&self, state: &client::State) -> &[DynamicCollection] {
         if state.phase != client::state::Phase::LoggedIn
             || state.steam_id == 0
             || state.account == "demo"
-            || self.collection_demo
-            || self.collection_owner != Some(state.steam_id)
+            || !self.has_collection_ownership()
             || self.account != Some(state.steam_id)
         {
             return &[];

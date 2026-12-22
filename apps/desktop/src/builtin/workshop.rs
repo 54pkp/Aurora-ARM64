@@ -42,6 +42,7 @@ pub struct Workshop {
     submitted: String,
     request: u64,
     loading: bool,
+    disconnected: bool,
     items: Vec<WorkshopEntry>,
     total: u64,
     /// Trending period in days.
@@ -69,6 +70,17 @@ impl Workshop {
         self.tag_search = Default::default();
     }
 
+    fn observe_link(&mut self, link: &client::Link) {
+        let offline = !matches!(link, client::Link::Online);
+        if offline == self.disconnected { return; }
+        self.disconnected = offline;
+        // Retain the visible offline page. Its requests cannot complete on a
+        // later transport, even if the same Steam ID and language return.
+        self.request = self.request.wrapping_add(1);
+        self.loading = false;
+        self.tags_requested = None;
+    }
+
     fn bind_language(&mut self, language: &'static str) -> bool {
         if self.language == language && self.tags_requested.is_some() { return false; }
         if self.language != language {
@@ -86,11 +98,12 @@ impl Workshop {
     }
 
     fn accepts_results(&self, request_id: u64, current_language: &str) -> bool {
-        self.app.is_some() && request_id == self.request && self.language == current_language
+        !self.disconnected && self.loading && self.app.is_some()
+            && request_id == self.request && self.language == current_language
     }
 
     fn accepts_tags(&self, app: AppId, request: u64) -> bool {
-        self.app == Some(app) && self.tags_requested == Some(request)
+        !self.disconnected && self.app == Some(app) && self.tags_requested == Some(request)
     }
 
     fn accepts_tags_for_language(&self, app: AppId, request: u64, current_language: &str) -> bool {
@@ -99,6 +112,7 @@ impl Workshop {
 
     fn query(&mut self, ctx: &Ctx) {
         let Some(app) = self.app else { return };
+        if self.disconnected || !ctx.state.online() { return; }
         self.request += 1;
         self.loading = true;
         let (q, days) = self.tab.query();
@@ -144,11 +158,15 @@ impl Extension for Workshop {
             }
             Event::LoggedIn { steam_id, account } => {
                 let next = if account == "demo" || *steam_id == 0 { None } else { Some(*steam_id) };
-                if self.owner != next {
-                    self.reset_session(next);
-                }
+                self.reset_session(next);
+                self.disconnected = false;
                 return;
             }
+            Event::Link(link) => {
+                self.observe_link(link);
+                return;
+            }
+            _ if self.disconnected => return,
             _ => {}
         }
         let current_language = i18n::language().steam_name();
@@ -193,7 +211,7 @@ impl Extension for Workshop {
             return;
         };
         // A completed empty page is still a result. Query once per app/language.
-        if self.bind_language(i18n::language().steam_name()) {
+        if !self.disconnected && ctx.state.online() && self.bind_language(i18n::language().steam_name()) {
             self.query(ctx);
             self.tags_requested = Some(self.request);
             ctx.send(Command::LoadWorkshopTags { app_id: app, language: self.language.into(), request_id: self.request });
@@ -355,7 +373,9 @@ impl Workshop {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if super::hub::subscribed_for(ctx.state.steam_id, it.id) == Some(true) {
                         w::pill(ui, t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
-                    } else if it.id != 0 && super::hub::workshop_ready(ctx.state, app)
+                    } else if it.id != 0 && !self.disconnected
+                        && super::hub::active_workshop_owner(self.owner, ctx.state).is_some()
+                        && super::hub::workshop_ready(ctx.state, app)
                         && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked() {
                         ctx.send(Command::WorkshopSubscribe { app_id: app, file_id: it.id });
                     }
@@ -582,6 +602,7 @@ fn workshop_language_switch_drops_stale_results_and_tags_before_page_redraw() {
     let mut view = Workshop { app: Some(440), ..Default::default() };
     assert!(view.bind_language("english"));
     let req_en = view.request;
+    view.loading = true;
     view.tags_requested = Some(req_en);
 
     // While UI language is still english, matching request is accepted.
@@ -597,11 +618,27 @@ fn workshop_language_switch_drops_stale_results_and_tags_before_page_redraw() {
     assert!(view.bind_language("schinese"));
     assert_ne!(view.request, req_en);
     let req_zh = view.request;
+    view.loading = true;
     view.tags_requested = Some(req_zh);
     assert!(!view.accepts_results(req_en, "schinese"));
     assert!(view.accepts_results(req_zh, "schinese"));
     assert!(!view.accepts_tags_for_language(440, req_en, "schinese"));
     assert!(view.accepts_tags_for_language(440, req_zh, "schinese"));
+}
+
+#[test]
+fn workshop_old_catalog_receipts_cannot_reenter_after_same_owner_reconnect() {
+    let mut view = Workshop { app: Some(440), owner: Some(3), language: "english",
+        request: 41, tags_requested: Some(41), loading: true, ..Default::default() };
+    assert!(view.accepts_results(41, "english"));
+    view.observe_link(&client::Link::Offline);
+    view.observe_link(&client::Link::Online);
+    assert!(!view.accepts_results(41, "english") && !view.accepts_tags(440, 41));
+    view.loading = true;
+    view.tags_requested = Some(view.request);
+    assert!(view.accepts_results(view.request, "english") && view.accepts_tags(440, view.request));
+    view.loading = false;
+    assert!(!view.accepts_results(view.request, "english"));
 }
 
 #[test]

@@ -1059,6 +1059,60 @@ fn paging_total(s: &str) -> Option<u64> {
     span.trim().replace([',', '.', ' '], "").parse().ok()
 }
 
+/// Read a JSON string from the forum's script, not from user-written post HTML.
+fn extract_json_string_field(body: &str, field: &str) -> Option<String> {
+    let key = format!("\"{field}\"");
+    for script in body.split("<script").skip(1) {
+        let Some((_, contents)) = script.split_once('>') else { continue };
+        let Some((js, _)) = contents.split_once("</script>") else { continue };
+        for (at, _) in js.match_indices(&key) {
+            if !js[..at].trim_end().ends_with(['{', ',']) { continue; }
+            let Some(raw) = js[at + key.len()..].trim_start().strip_prefix(':').map(str::trim_start)
+                .filter(|v| v.starts_with('"')) else { continue };
+            // Find the closing unescaped quote in bytes; serde validates JSON
+            // escapes, surrogate pairs and UTF-8 content before HTML is decoded.
+            let mut escaped = false;
+            for (i, &b) in raw.as_bytes().iter().enumerate().skip(1) {
+                if b < 0x20 { break; }
+                if !escaped && b == b'"' {
+                    if let Ok(s) = serde_json::from_str::<String>(&raw[..=i]) {
+                        return Some(decode(&s));
+                    }
+                    break;
+                }
+                escaped = !escaped && b == b'\\';
+            }
+        }
+    }
+    None
+}
+
+fn forum_breadcrumb(body: &str) -> &str {
+    element(body, "<div class=\"forum_breadcrumbs\"").unwrap_or("")
+}
+
+fn breadcrumb_forum_link(crumb: &str) -> Option<(String, String)> {
+    crumb.split("<a ").skip(1).filter_map(|a| {
+        let (tag, text) = a.split_once('>')?;
+        let url = decode(between(tag, "href=\"", "\"")?);
+        let path = url.strip_prefix("https://steamcommunity.com/app/")?.trim_end_matches('/');
+        let mut parts = path.split('/');
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !numeric(parts.next()?) { return None; }
+        let kind = parts.next()?;
+        let sub = parts.next();
+        if !(matches!(kind, "discussions" | "tradingforum" | "eventcomments")
+            && sub.is_none_or(numeric) && parts.next().is_none()) { return None; }
+        Some((url, strip_tags(text.split_once("</a>")?.0)))
+    }).last()
+}
+
+fn breadcrumb_name(crumb: &str, thread: bool) -> String {
+    if thread && let Some((_, name)) = breadcrumb_forum_link(crumb) { return name; }
+    let text = strip_tags(crumb);
+    text.rsplit(['>', '»', '›']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("").to_owned()
+}
+
 pub fn parse_topics(body: &str, app_id: AppId) -> Result<TopicPage, String> {
     if !body.contains("forum_topics") && !body.contains("forum_list") {
         if body.contains("is private") || body.contains("must be logged in") {
@@ -1084,10 +1138,10 @@ pub fn parse_topics(body: &str, app_id: AppId) -> Result<TopicPage, String> {
             forums.push(Forum { name, path: path.to_string(), threads });
         }
     }
-    let forum = between(body, "\"forum_display_name\":\"", "\"").map(|s| decode(&s.replace("\\/", "/"))).unwrap_or_else(|| {
-        // The forum page's breadcrumb as a fallback.
-        between(body, "<div class=\"forum_breadcrumbs\">", "</div>").map(strip_tags).unwrap_or_default()
-    });
+    let crumb = forum_breadcrumb(body);
+    let forum = extract_json_string_field(body, "forum_display_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| breadcrumb_name(crumb, false));
     let mut topics = Vec::new();
     let mut rest = body;
     while let Some(at) = rest.find("class=\"forum_topic ") {
@@ -1162,8 +1216,12 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
     let json = between(body, "InitializeCommentThread(", "</script>").unwrap_or_default();
     let total = between(json, "\"total_count\":", ",").and_then(|n| n.trim().parse().ok()).unwrap_or(0);
     let page_size = between(json, "\"pagesize\":", ",").and_then(|n| n.trim().parse().ok()).unwrap_or(15);
-    let forum = between(body, "\"forum_display_name\":\"", "\"").map(|s| decode(&s.replace("\\/", "/"))).unwrap_or_default();
-    let forum_url = between(body, "\"forum_url\":\"", "\"").map(|s| s.replace("\\/", "/")).unwrap_or_default();
+    let crumb = forum_breadcrumb(body);
+    let forum = extract_json_string_field(body, "forum_display_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| breadcrumb_name(crumb, true));
+    let forum_url = extract_json_string_field(body, "forum_url").filter(|url| !url.trim().is_empty())
+        .or_else(|| breadcrumb_forum_link(crumb).map(|(url, _)| url)).unwrap_or_default();
     let can_reply = between(body, "\"can_reply\":", ",").map(|v| v.trim() == "1").unwrap_or(true);
     let mut posts = Vec::new();
     if let Some(list) = body.find("class=\"commentthread_comments\"").map(|i| &body[i..]) {
@@ -1236,6 +1294,27 @@ mod tests {
   <div class="forum_topic_op">someone</div>
 </div>
 </div>"#;
+
+    #[test]
+    fn forum_json_unicode_quotes_and_surrogate_pairs_decode_before_html() {
+        let literal = r#""forum_display_name" : "\u7efc\u5408\u8ba8\u8bba &amp; \"QA\" \ud83d\ude00""#;
+        let html = format!(r#"<div class="forum_topics"></div><script>InitializeForum({{{literal}}})</script>"#);
+        assert_eq!(parse_topics(&html, 42).unwrap().forum, "综合讨论 & \"QA\" 😀");
+        let thread = THREAD.replace(r#""forum_display_name":"General Discussions""#, literal);
+        let parsed = parse_thread(&thread).unwrap();
+        assert_eq!(parsed.forum, "综合讨论 & \"QA\" 😀");
+        assert_eq!(parsed.forum_url, "https://steamcommunity.com/app/413150/discussions/0/");
+    }
+
+    #[test]
+    fn malformed_field_uses_forum_breadcrumb_not_the_thread_title() {
+        let crumb = r#"<div class="forum_breadcrumbs"><a href="https://steamcommunity.com/app/42/">Game</a> &gt; <a href="https://steamcommunity.com/app/42/discussions/0/">综合讨论</a> › Topic</div>"#;
+        let bad = THREAD.replace("General Discussions", r"\uD800")
+            .replace(r#""forum_url":"https:\/\/steamcommunity.com\/app\/413150\/discussions\/0\/""#, r#""forum_url": null"#);
+        let t = parse_thread(&format!("{crumb}{bad}")).unwrap();
+        assert_eq!((t.forum.as_str(), t.forum_url.as_str()), ("综合讨论", "https://steamcommunity.com/app/42/discussions/0/"));
+        assert_eq!(parse_topics(&format!("<div class=\"forum_topics\"></div>{}", crumb.replace(" › Topic", "")), 42).unwrap().forum, "综合讨论");
+    }
 
     #[test]
     fn reads_forum_pages() {
