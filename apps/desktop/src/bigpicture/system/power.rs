@@ -8,8 +8,153 @@
 //! double, so no real session, bus or power operation is touched.
 
 use std::collections::VecDeque;
+
+use std::path::{Path, PathBuf};
+
+/// Resolve the *running bundle's* launcher, never an arbitrary command from the environment.
+pub(crate) fn managed_desktop_switch_target() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        let launcher = PathBuf::from(std::env::var_os("AURORA_SESSION_LAUNCHER")?);
+        let handoff = PathBuf::from(std::env::var_os("AURORA_SESSION_HANDOFF")?);
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        if unsafe { libc::geteuid() } == 0
+            || std::env::var_os("AURORA_ISOLATED_PROBE").is_some()
+            || std::env::var_os("AURORA_WAYLAND_PROBE").is_some()
+            || std::env::var("AURORA_DESKTOP_FALLBACK_ACTIVE").as_deref() == Ok("1")
+            || !managed_session::valid(&std::env::current_exe().ok()?, &runtime, &launcher, &handoff)
+        {
+            return None;
+        }
+        Some((launcher, handoff))
+    }
+    #[cfg(not(target_os = "linux"))]
+    { None }
+}
+
+#[cfg(target_os = "linux")]
+mod managed_session {
+    use super::Path;
+    use std::fs::{self, Metadata, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    fn safe_dirs(path: &Path, uid: u32) -> bool {
+        path.is_absolute() && fs::canonicalize(path).is_ok_and(|canonical| canonical == path)
+            && path.ancestors().all(|p| fs::symlink_metadata(p).is_ok_and(|m|
+                m.is_dir() && (m.uid() == 0 || m.uid() == uid)
+                    && (m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0))))
+    }
+    fn private_dir(path: &Path, uid: u32) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
+    }
+
+    // Never open a link, block on a non-regular marker, or read an unbounded file.
+    fn marker(path: &Path, expected: &[u8], links: u64) -> Option<Metadata> {
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok()?;
+        let m = file.metadata().ok()?;
+        let uid = unsafe { libc::geteuid() };
+        if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0
+            || m.nlink() != links || m.len() != expected.len() as u64 { return None; }
+        let mut bytes = Vec::new();
+        file.take(expected.len() as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes == expected).then_some(m)
+    }
+
+    pub(super) fn valid(exe: &Path, runtime: &Path, launcher: &Path, handoff: &Path) -> bool {
+        let uid = unsafe { libc::geteuid() };
+        let Some(bundle) = exe.parent() else { return false };
+        let suffix = handoff.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("aurora-return."));
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_launcher) = std::ffi::CString::new(launcher.as_os_str().as_bytes()) else { return false };
+        launcher == bundle.join("launch-aurora") && safe_dirs(bundle, uid)
+            && unsafe { libc::faccessat(libc::AT_FDCWD, c_launcher.as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0
+            && fs::symlink_metadata(launcher).is_ok_and(|m| m.is_file() && (m.uid() == 0 || m.uid() == uid)
+                && m.mode() & 0o111 != 0 && m.mode() & 0o6022 == 0 && m.nlink() == 1)
+            && handoff.parent() == Some(runtime) && suffix.is_some_and(|s|
+                s.len() == 6 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+            && safe_dirs(runtime, uid) && private_dir(runtime, uid) && private_dir(handoff, uid)
+            && marker(&handoff.join("phase"), b"aurora\n", 1).is_some()
+            && marker(&handoff.join("to-plasma"), b"plasma\n", 1).is_some()
+            && fs::symlink_metadata(handoff.join("next")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    pub(super) fn published(handoff: &Path) -> bool {
+        // The bundle publishes a hard link, not just a caller-provided string.
+        let a = marker(&handoff.join("to-plasma"), b"plasma\n", 2);
+        let b = marker(&handoff.join("next"), b"plasma\n", 2);
+        matches!((a,b), (Some(a), Some(b)) if (a.dev(),a.ino()) == (b.dev(),b.ino()))
+    }
+}
+
+/// Publish the fixed choice with the existing non-clobbering helper. No shell,
+/// compositor/Steam control, process termination or automatic retry here.
+pub(crate) fn request_managed_desktop_switch(launcher: &Path, handoff: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !managed_desktop_switch_target().is_some_and(|(l,h)| l.as_path() == launcher && h.as_path() == handoff) {
+            return Err("Unavailable".into());
+        }
+        let runtime = handoff.parent().ok_or("Unavailable")?;
+        let status = std::process::Command::new(launcher).arg("--switch-to-desktop").arg(handoff)
+            .env_clear().env("PATH", "/usr/bin:/bin").env("XDG_RUNTIME_DIR", runtime)
+            .stdin(std::process::Stdio::null()).status().map_err(|_| "Unavailable".to_owned())?;
+        if status.success() && managed_session::published(handoff) { Ok(()) } else { Err("Unavailable".into()) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (launcher, handoff); Err("Unavailable".into()) }
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn managed_switch_rejects_foreign_or_linked_targets_and_checks_publication() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bundle = root.join("bundle");
+    let runtime = root.join("run");
+    let dir = runtime.join("aurora-return.A12b3C");
+    for p in [&root, &bundle, &runtime, &dir] {
+        if p != &root { fs::create_dir(p).unwrap(); }
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let exe = bundle.join("aurora");
+    let launcher = bundle.join("launch-aurora");
+    fs::write(&launcher, b"fixture: never executed").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let phase = dir.join("phase");
+    let plasma = dir.join("to-plasma");
+    fs::write(&phase, b"aurora\n").unwrap();
+    fs::write(&plasma, b"plasma\n").unwrap();
+    for p in [&phase, &plasma] { fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap(); }
+    let valid = || managed_session::valid(&exe, &runtime, &launcher, &dir);
+    assert!(valid());
+    assert!(!managed_session::valid(&exe, &runtime, Path::new("launch-aurora"), &dir));
+    assert!(!managed_session::valid(&exe, &runtime, &root.join("launch-aurora"), &dir));
+    let alias = runtime.join("aurora-return.ABCDEF");
+    symlink(&dir, &alias).unwrap();
+    assert!(!managed_session::valid(&exe, &runtime, &launcher, &alias));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!valid());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&phase, b"plasma\n").unwrap();
+    assert!(!valid());
+    fs::write(&phase, b"aurora\n").unwrap();
+    assert!(!managed_session::published(&dir));
+    fs::hard_link(&plasma, dir.join("next")).unwrap();
+    assert!(managed_session::published(&dir));
+    assert!(!valid()); // pending request may not be sent twice
+    fs::remove_file(dir.join("next")).unwrap();
+    fs::rename(&launcher, bundle.join("real")).unwrap();
+    symlink(bundle.join("real"), &launcher).unwrap();
+    assert!(!valid());
+}
 
 /// The actions offered, in menu order. Lock is per session; the rest are
 /// system-wide logind operations.
@@ -407,16 +552,18 @@ pub(crate) enum DestructiveAction {
     PowerOff,
     #[cfg(test)]
     ExitAurora,
+    SwitchDesktop,
     SignOut,
 }
 
 impl DestructiveAction {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Sleep,
         Self::Restart,
         Self::PowerOff,
         Self::ExitAurora,
+        Self::SwitchDesktop,
         Self::SignOut,
     ];
 
@@ -430,7 +577,7 @@ impl DestructiveAction {
             Self::PowerOff => Some(PowerAction::ShutDown),
             #[cfg(test)]
             Self::ExitAurora => None,
-            Self::SignOut => None,
+            Self::SignOut | Self::SwitchDesktop => None,
         }
     }
 }

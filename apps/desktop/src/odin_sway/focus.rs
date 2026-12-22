@@ -7,6 +7,7 @@ use std::{
 };
 
 const MAX_WINDOWS: usize = 64;
+const MAX_SELF_UNSET_REPROMOTES: u8 = 3;
 const STARTUP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,9 @@ struct Mapped {
     mapped: Instant,
     fullscreen: bool,
     ever_fullscreen: bool,
+    // Per container/process generation, not per event socket or successful retry.
+    repromote_count: u8,
+    self_unset_pending: bool,
     // Only the companion which actually interrupted a fullscreen game may
     // restore it. A game may deliberately switch to a window between maps.
     covered: Option<View>,
@@ -223,6 +227,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             self.mapped.insert(view.id, Mapped {
                 view, process, mapped: known.map_or(now, |w| w.mapped),
                 fullscreen, ever_fullscreen: fullscreen || known.is_some_and(|w| w.ever_fullscreen),
+                repromote_count: known.map_or(0, |w| w.repromote_count), self_unset_pending: false,
                 covered: None, corrected: true, split_spent: true,
                 placeholder: is_placeholder_surface(node), role, applied: role,
             });
@@ -254,6 +259,10 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 self.returning = None;
                 self.launcher_focused = true;
                 for w in self.mapped.values_mut() {
+                    if w.self_unset_pending {
+                        w.self_unset_pending = false;
+                        w.applied = Some(SurfaceRole::Main);
+                    }
                     w.covered = None;
                     w.split_spent = true;
                     w.corrected |= w.process.console;
@@ -291,6 +300,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         mapped: now,
                         fullscreen: is_fullscreen,
                         ever_fullscreen: is_fullscreen,
+                        repromote_count: 0,
+                        self_unset_pending: false,
                         covered,
                         corrected: false,
                         split_spent: false,
@@ -338,6 +349,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             "fullscreen_mode" => {
                 let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                 if window["fullscreen_mode"] == 1 {
+                    previous.self_unset_pending = false;
                     previous.fullscreen = true;
                     previous.ever_fullscreen = true;
                     previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
@@ -352,8 +364,21 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                     return None;
                 }
+                let was_fullscreen = previous.fullscreen;
                 previous.fullscreen = false;
                 if window["fullscreen_mode"] != 0 { return None; }
+                // A focused tiled client may drop its own fullscreen request well
+                // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
+                if was_fullscreen && previous.ever_fullscreen && !previous.process.console
+                    && !previous.placeholder && !self.launcher_focused && focused_tile(window)
+                    && owned_role(window, &previous.process, self.launcher) == Some(SurfaceRole::Main)
+                    && previous.repromote_count < MAX_SELF_UNSET_REPROMOTES
+                {
+                    previous.repromote_count += 1;
+                    previous.self_unset_pending = true;
+                    previous.applied = None;
+                    return Some(Reason::PromoteGameFullscreen { game: view });
+                }
                 if let Some(reason) = self.sized_event(view, window) { return Some(reason); }
             }
             "close" => {
@@ -365,7 +390,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         .filter_map(|w| Some((w.role?, w.mapped, w.view.id, w.view)))
                         .max_by_key(|&(role, mapped, id, _)| (role == SurfaceRole::Main, mapped, id));
                     if let Some((role, _, _, next)) = remaining {
-                        self.mapped.get_mut(&next.id)?.applied = None;
+                        let remaining = self.mapped.get_mut(&next.id)?;
+                        remaining.self_unset_pending = false;
+                        remaining.applied = None;
                         return Some(role.reason(next));
                     }
                 }
@@ -411,6 +438,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             w.role = owned_role(node, &w.process, self.launcher);
         }
         let role = w.role?;
+        if w.self_unset_pending && role == SurfaceRole::Main { return None; }
         (node["fullscreen_mode"] == 0 && w.applied != Some(role)
             && w.applied != Some(SurfaceRole::Main)).then(|| role.reason(view))
     }
@@ -582,6 +610,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             }
             Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game } => {
                 if let Some(w) = self.mapped.get_mut(&game.id) {
+                    w.self_unset_pending = false;
                     w.role = reason.role();
                     w.applied = w.role;
                 }
@@ -589,6 +618,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             Reason::Return { .. } | Reason::RefocusGame { .. } => {}
         }
     }
+}
+
+fn focused_tile(node: &Value) -> bool {
+    node["focused"] == true && node["type"] == "con"
+        && !matches!(node["floating"].as_str(), Some("user_on" | "auto_on"))
 }
 
 fn size(value: &Value) -> Option<(u64, u64)> {

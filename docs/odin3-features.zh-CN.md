@@ -14,6 +14,10 @@
 
 [构建](#构建会话与回退) · [显示](#wayland直出与-hdr) · [账号](#账号离线与中文) · [游戏库](#首页游戏库与安装) · [启动](#游戏启动与授权) · [手柄](#手柄与游戏内键盘) · [游戏内服务](#游戏内服务与云存档) · [系统](#系统性能与休眠) · [商店](#商店社交与社区) · [Decky](#decky-loader-与界面宿主) · [插件](#插件功能与跨插件配合)
 
+## Wave 10–11 实机证据补记
+
+[按游戏和测试包查看回执及边界](odin3-game-mode.zh-CN.md#wave-1011-实机回填)。两包的 QA 摘要新增了 SD Win32 PE32 和 FEX Linux 游戏全屏/退游、Unity 游戏内 QAM 关闭还焦后的实体 A 键，以及 Into the Breach 的异常退出提示。G05 现有编号细分的是兼容工具/参数等条件，不能用一次 `code=255` 弹窗替代；G15 的云同步读写也不能用 Baba Is You 的默认取消焦点替代，该焦点记在 G16.03。Decky 列表不截断与弹窗能滚动只证 D03 的界面，不代表会话授权已通。此次只追加具名证据，不新增编号、不给完整场景加票。
+
 ## Wave 9 回填与 Wave 6 睡醒复核
 
 [Wave 9 回执与覆盖范围](odin3-game-mode.zh-CN.md#wave-9-实机回填)按构建 `f350dfc0` 记录。W09.01 已有 TUNIC 与空载样本，缺可核对的同负载 KWin 帧间隔；其他游戏和手柄回归不覆盖各行全部验收条件。S07.10 依据[后续实机里程碑](odin3-2026-12-21-progress.zh-CN.md#wave-8-milestone)从未测转为通过；不连带升级完整 S07 场景。
@@ -155,13 +159,13 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W10.03 | 隔离合成器异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.04 | 隔离客户端异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.05 | 隔离监护进程异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
+| W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Katana ZERO（SD/Win32 PE32）全屏可玩；Baba Is You（SD/FEX x86_64）全屏。未区分首页和详情启动入口。 |
 | W11.02 | 从首页启动后退出自动回前台 | 通过 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：首页启动后退出已实机自动回到首页前台。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
 | W11.03 | 从详情启动后退出自动回前台 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
-| W12.01 | 游戏上方菜单显示 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.01 | 游戏上方菜单显示 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Megabonk 实屏：Sway tick 使原生 QAM 显示在 3D 游戏上；顶部遮罩断层仍待复测。 |
 | W12.02 | 触摸返回关闭菜单 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.03 | 归还手柄拦截权 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W12.04 | 游戏收到回交后的实体确认键 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.04 | 游戏收到回交后的实体确认键 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Megabonk 关闭 QAM 并还焦后，实体 A 键进入 3D 角色选择；打开 QAM 的 tick 不计作实体键。 |
 | W13.01 | 隐藏启动器事件唤醒 | 通过 | [W13](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W13.02 | 虚拟屏菜单呈现反馈 | 通过 | [W13](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W14.01 | 菜单打开时手柄接管 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
@@ -415,11 +419,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G01.04 | 识别TUNIC官方库来源 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《TUNIC》无边框全屏、Hello 与退游零残留。 |
 | G01.05 | TUNIC接口初始化 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` `LaunchMode::Aurora` + 回环 `steamclient64.dll` `Hello(553420)` 零 `SteamAPI_Init() failed` · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《TUNIC》无边框全屏、Hello 与退游零残留。 |
 | G01.06 | 组件仅在必要时加载 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 VVVVVV 仅走 FEX 原生 Linux，/proc/maps 零 Proton/Wine |
-| G01a.01 | SD卡Linux游戏启动 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01a.01 | SD卡Linux游戏启动 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Baba Is You 的 SD/FEX Chowdren 也是全屏启动样本，退游恢复。 |
 | G01a.02 | VVVVVV标题获焦 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01a.03 | VVVVVV实体手柄操作 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01a.04 | VVVVVV正常关闭 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G01b.01 | 机身Proton游戏启动 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01b.01 | 机身Proton游戏启动 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：另有内置存储 Megabonk 经 Proton 游玩到 3D 角色选择的样本。 |
 | G01b.02 | TUNIC标题获焦 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01b.03 | TUNIC实体方向键 | 通过 | [标题实测](odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测) |
 | G01b.04 | TUNIC正常关闭 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -464,7 +468,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G05.08 | 不同游戏配置隔离 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · VVVVVV 设 `123` 与 Dementium II 隔离，还原后 4 份 Steam VDF 零改动 |
 | G06.01 | Xwayland手动切回后响应方向键 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G06.02 | 切回后保留音频流 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| G06.03 | 切回后恢复全屏 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：切回恢复实屏 1920×1080 全屏。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》/《TUNIC》全屏与退出回归；VVVVVV 平铺待 Wave 11 slot-01 复测。 |
+| G06.03 | 切回后恢复全屏 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：切回恢复实屏 1920×1080 全屏。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》/《TUNIC》全屏与退出回归；VVVVVV 平铺待 Wave 11 slot-01 复测。 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：VVVVVV 首次提全屏约 5 秒后又退成 960×1080；非此前手动切回样本，持续全屏未验收。 |
 | G06.04 | 退出后回到原游戏详情 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》/《TUNIC》全屏与退出回归；VVVVVV 平铺待 Wave 11 slot-01 复测。 |
 | G06.05 | 多游戏间焦点切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC`+`VVVVVV`+Aurora 多窗口焦点切换与干净退出零残留 |
 
@@ -553,8 +557,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G16.01 | 识别双端改动 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 Mock-Cloud E2E 准确识别 `2 conflicting files` |
-| G16.02 | 显示两端时间 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗展示本地与云端对比信息 |
-| G16.03 | 冲突取消 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗默认聚焦 `Cancel` |
+| G16.02 | 显示两端时间 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗展示本地与云端对比信息 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：新样本显示时间但长中文日期被截断；完整可读性尚未通过。 |
+| G16.03 | 冲突取消 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗默认聚焦 `Cancel` · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Baba Is You 冲突对话框默认聚焦取消；不据此认定已确认覆盖或上传。 |
 | G16.04 | 覆盖前备份 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 原子写入 `BackupReceipt`（`manifest.json` + SHA-1）并保留仅本地文件 |
 | G16.05 | 备份恢复 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 一键回滚精准还原冲突前本地 SHA-1 |
 | G16.06 | 断网后重试 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
@@ -765,7 +769,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.02 | 详情游戏ID正确 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.03 | 关闭插件释放WebKit进程 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| D03.04 | 单次许可后轮询可用 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `Armada Control`/`Armada Store` 单次允许只读 getter 后持续轮询零重复弹窗 |
+| D03.04 | 单次许可后轮询可用 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `Armada Control`/`Armada Store` 单次允许只读 getter 后持续轮询零重复弹窗 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：列表防截断/弹窗滚动有正向记录；Armada Control 的会话信任后零参 get_initial_config 仍报错，不能据此重签该权限路径。 |
 | D03.05 | 永久许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.06 | 撤销许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.07 | 运行中目标切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `QAM -> Decky -> Vela` 只读核验 `551730` → `70300` 目标实时切换 |

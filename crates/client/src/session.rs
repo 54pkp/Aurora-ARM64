@@ -506,6 +506,8 @@ type LaunchProbe = ();
 
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 enum LaunchUpdate {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    TransferGameStarted,
     LeaderExited(u32),
     Started(Option<StopScope>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2423,6 +2425,12 @@ struct Online {
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
+    throttle: crate::download::WorkerThrottle,
+    download_games: HashSet<AppId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    manual_requests: HashSet<AppId>,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    restored_paused: HashSet<AppId>,
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2996,6 +3004,12 @@ async fn online(
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         active_req: None,
+        throttle: Default::default(),
+        download_games: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        manual_requests: Default::default(),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        restored_paused: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         held: Default::default(),
         downloads_restored: false,
@@ -3091,6 +3105,9 @@ async fn online(
     }
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
+    // Session serializes policy changes with pause/resume, disconnect and storage checks.
+    let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
+    throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     if !offline_start {
         sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
@@ -4545,6 +4562,8 @@ async fn online(
                                 }
                                 req
                             };
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            st.manual_requests.insert(req.app_id);
                             st.queue.push_back(req);
                         }
                         st.pump(sink, &dl_tx);
@@ -4552,32 +4571,15 @@ async fn online(
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::GameDownloadPause { job, game, playing }) => {
-                    let Some((id, p)) = st.active.as_ref() else { continue };
-                    let id = *id;
-                    if crate::odin_install_finish::publishing(p)
-                        || st.held.worker() != Some((id, job)) || !st.active_req.as_ref().is_some_and(|req| req.app_id == id) {
-                        continue;
-                    }
-                    // A connectivity pause is not a user pause. Transfer
-                    // ownership to the game until the last game exits.
-                    let paused = !st.auto_paused && p.paused.load(std::sync::atomic::Ordering::Relaxed);
-                    if st.held.game_pause(job, game, playing, paused) {
-                        if playing {
-                            st.auto_paused = false;
-                            p.paused.store(true, std::sync::atomic::Ordering::Relaxed);
-                            st.save_downloads(sink);
-                        } else if st.link != Link::Online {
-                            // Let reconnect validate the target. No user
-                            // pause was requested by this game exit.
-                            st.auto_paused = true;
-                            st.save_downloads(sink);
-                        } else {
-                            st.resume_download(id, sink);
-                        }
+                Some(Command::GameDownloadPause { job, .. }) => {
+                    // Older views can request a recheck; stale queued UI events never
+                    // manufacture manual pause/resume commands or revive a replacement.
+                    if st.held.worker().is_some_and(|(_, current)| current == job) {
+                        st.refresh_active_throttle(sink);
                     }
                 }
                 Some(Command::PauseDownload { app_id }) => {
+                    if !st.active.as_ref().is_some_and(|(id, _)| *id == app_id) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         if !st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) { continue; }
@@ -4586,11 +4588,18 @@ async fn online(
                         }
                         st.held.manual_control(app_id, true);
                     }
+                    st.throttle.manual(false, false);
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
                     st.save_downloads(sink);
                 }
-                Some(Command::ResumeDownload { app_id }) => st.resume_download(app_id, sink),
+                Some(Command::ResumeDownload { app_id }) => {
+                    if st.active.as_ref().is_some_and(|(id, _)| *id == app_id) {
+                        let playing = st.download_gameplay();
+                        st.throttle.manual(true, playing);
+                        st.resume_download(app_id, sink);
+                    }
+                }
                 Some(Command::SetAutoDownloads(on)) => {
                     st.auto_downloads = on;
                     // Turned back on: pick up anything saved and get it going
@@ -4620,9 +4629,11 @@ async fn online(
                 }
                 Some(Command::DownloadLimits { limit_kbps, concurrency }) => {
                     st.limit_kbps = limit_kbps;
+                    // This queued message carries concurrency as well. Do not replay a
+                    // stale UI cap over a newer atomically published settings snapshot.
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
-                        p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
+                        p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
                     }
                 }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(
@@ -4799,6 +4810,7 @@ async fn online(
                     let _ = tx.send(());
                 });
             }
+            _ = throttle_tick.tick(), if st.active.is_some() => st.refresh_active_throttle(sink),
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4903,6 +4915,13 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
                 let (host_cloud_dir, failure) = match update {
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    LaunchUpdate::TransferGameStarted => {
+                        if st.running.contains_key(&app_id) && st.download_games.insert(app_id) {
+                            st.refresh_active_throttle(sink);
+                        }
+                        continue;
+                    }
                     LaunchUpdate::LeaderExited(pid) => {
                         // Keep the reservation without following a recycled PID.
                         // StopGame on this route uses only its pinned scope.
@@ -4914,6 +4933,8 @@ async fn online(
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Observed(receipt) => {
                         if let Some(event) = receipt.take_for(st.stop_flags.get(&app_id)) {
+                            if matches!(&event, Event::GameStarted { app_id: id } if *id == app_id)
+                                && st.download_games.insert(app_id) { st.refresh_active_throttle(sink); }
                             sink(event);
                         }
                         continue;
@@ -5061,6 +5082,8 @@ async fn online(
                     st.playing = None;
                     let _ = games_played(&conn, None);
                 }
+                st.download_games.remove(&app_id);
+                st.refresh_active_throttle(sink);
                 if !offline_stop_published {
                     sink(Event::GameStopped { app_id });
                 }
@@ -5693,6 +5716,46 @@ impl Online {
         }
     }
 
+    fn download_gameplay(&self) -> bool {
+        self.playing.is_some() || !self.download_games.is_empty()
+    }
+
+    fn refresh_active_throttle(&mut self, sink: &Sink) {
+        let playing = self.download_gameplay();
+        let Some((id, p)) = &self.active else { return };
+        let id = *id;
+        if !self.active_req.as_ref().is_some_and(|req| req.app_id == id)
+            || p.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || p.ended.load(std::sync::atomic::Ordering::Acquire)
+            || matches!(p.phase(), depot::Phase::Finishing | depot::Phase::Done) { return; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if (!self.auto_paused && self.held.manually_paused(id)) || self.held.paused.is_some_and(|(held, _)| held == id) {
+            self.throttle.owns_pause = false;
+            p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let was_owned = self.throttle.owns_pause;
+        let online = self.link == Link::Online;
+        if self.throttle.apply(p, playing, crate::download::GameplayThrottleOverride::UseGlobal,
+            self.auto_paused, online)
+        {
+            self.auto_paused = false;
+            self.resume_download(id, sink);
+        } else if self.throttle.owns_pause {
+            // Reconnect may not independently release a gameplay-owned pause.
+            self.auto_paused = false;
+            if !was_owned {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some((worker, job)) = self.held.worker()
+                    && worker == id && let Some(game) = self.playing.or_else(|| self.download_games.iter().next().copied()) {
+                    // Publish the reason only after this specific worker claimed the pause.
+                    self.held.game_pause(job, game, true, false);
+                }
+                self.save_downloads(sink);
+            }
+        }
+    }
+
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((id, progress)) = &self.active
@@ -5708,6 +5771,10 @@ impl Online {
             if self.held.paused.is_some_and(|(id, _)| id == app_id) { self.held.paused = None; }
         }
         self.queue.retain(|q| q.app_id != app_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.manual_requests.remove(&app_id);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        self.restored_paused.remove(&app_id);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         self.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
         if self.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
@@ -5718,6 +5785,12 @@ impl Online {
     }
 
     fn resume_download(&mut self, app_id: AppId, _sink: &Sink) {
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if self.link != Link::Online {
+            self.auto_paused = true;
+            self.save_downloads(_sink);
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let Some(req) = self.active_req.as_ref().filter(|r| r.app_id == app_id) else { return };
@@ -5776,6 +5849,7 @@ impl Online {
             } else {
                 crate::download::held::Reason::NotReady
             };
+            self.manual_requests.remove(&req.app_id);
             self.held.hold(req, reason);
             self.save_downloads(sink);
         };
@@ -5801,9 +5875,17 @@ impl Online {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
-        progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
+        progress.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
+        self.throttle = Default::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.throttle.priority = self.manual_requests.remove(&app_id); }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if self.restored_paused.remove(&app_id) {
+            progress.paused.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.active = Some((app_id, progress.clone()));
+        self.refresh_active_throttle(sink);
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
         let (conn_rx, cell, me, done, sink2) = (self.conn_tx.subscribe(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
         let host = self.download_host.clone();
@@ -5830,7 +5912,7 @@ impl Online {
                 let (speed, disk_speed) = match (samples.front(), samples.back()) {
                     (Some(a), Some(b)) if b.0 > a.0 => {
                         let secs = (b.0 - a.0).as_secs_f64();
-                        (((b.1 - a.1) as f64 / secs) as u64, (b.2.saturating_sub(a.2) as f64 / secs) as u64)
+                        ((b.1.saturating_sub(a.1) as f64 / secs) as u64, (b.2.saturating_sub(a.2) as f64 / secs) as u64)
                     }
                     _ => (0, 0),
                 };
@@ -5839,9 +5921,8 @@ impl Online {
                 if p2.ended.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let mut status = crate::download::status(app_id, &p2, speed);
+                let mut status = crate::download::sampled_status(app_id, &p2, speed, disk_speed);
                 status.install_dir = Some(dest.clone());
-                status.disk_speed = disk_speed;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if session.is_closed() { break; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5918,7 +5999,7 @@ impl Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn persist_held(&self) -> std::io::Result<()> {
         let paused = self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
-            || (!self.auto_paused && !self.held.paused_for_game(*id)
+            || (!self.auto_paused && !self.throttle.owns_pause && !self.held.paused_for_game(*id)
                 && p.paused.load(std::sync::atomic::Ordering::Relaxed)));
         let bytes = self.held.encode(self.active_req.as_ref(), paused, &self.queue)?;
         store::write_private(&self.downloads_path(), &bytes)
@@ -5934,15 +6015,16 @@ impl Online {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     fn save_downloads(&self, _sink: &Sink) {
         let paused = self.active.as_ref().is_some_and(|(_, p)| {
-            !self.auto_paused && p.paused.load(std::sync::atomic::Ordering::Relaxed)
+            !self.auto_paused && !self.throttle.owns_pause && p.paused.load(std::sync::atomic::Ordering::Relaxed)
         });
         let path = self.downloads_path();
         if self.active_req.is_none() && self.queue.is_empty() {
             let _ = std::fs::remove_file(&path);
-        } else if let Ok(bytes) = crate::download::encode_queue(
-            self.active_req.as_ref().map(|req| (req, paused)),
-            self.queue.iter(),
-        ) {
+        } else if let Ok(bytes) = crate::download::encode_persisted_queue(&self.active_req.iter()
+            .map(|req| (req, paused))
+            .chain(self.queue.iter().map(|req| (req, self.restored_paused.contains(&req.app_id))))
+            .map(|(req, paused)| crate::download::PersistedDownload { request: req.clone(), paused,
+                paused_failure: false, pause_error: None }).collect::<Vec<_>>()) {
             if let Err(e) = store::write_private(&path, &bytes) {
                 tracing::warn!("couldn't save {}: {e}", path.display());
             }
@@ -5970,24 +6052,18 @@ impl Online {
         }
         let Ok(bytes) = std::fs::read(self.downloads_path()) else { return };
         let Some(list) = crate::download::decode_queue(&bytes) else { return };
-        let mut paused_apps = std::collections::HashSet::new();
         for entry in list {
             let req = entry.request;
             let busy = self.active.as_ref().is_some_and(|a| a.0 == req.app_id) || self.queue.iter().any(|q| q.app_id == req.app_id);
             if !busy && self.apps.contains_key(&req.app_id) {
                 tracing::info!("resuming the download of {} (paused={})", req.app_id, entry.paused);
                 if entry.paused {
-                    paused_apps.insert(req.app_id);
+                    self.restored_paused.insert(req.app_id);
                 }
                 self.queue.push_back(req);
             }
         }
         self.pump(sink, done);
-        if let Some((active_id, p)) = &self.active {
-            if paused_apps.contains(active_id) {
-                p.paused.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
         self.save_downloads(sink);
     }
 
@@ -6849,7 +6925,11 @@ impl Online {
                 self.official.insert(app_id, dir.to_path_buf());
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
                 tokio::task::spawn_blocking(move || {
-                    let started = || sink(Event::GameStarted { app_id });
+                    let started = || {
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        sink(Event::GameStarted { app_id });
+                    };
                     let result = launch::run_through_steam(app_id, &args, me, offline, started);
                     if let Err(e) = &result {
                         sink(Event::Error(e.clone()));
@@ -6921,7 +7001,11 @@ impl Online {
                 let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
                 let (tx, sink, args, dir2) = (exit_tx.clone(), sink.clone(), args.clone(), dir.to_path_buf());
                 tokio::task::spawn_blocking(move || {
-                    let started = || sink(Event::GameStarted { app_id });
+                    let started = || {
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        sink(Event::GameStarted { app_id });
+                    };
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
@@ -7086,6 +7170,8 @@ impl Online {
             route.revoke();
         }
         self.playing = Some(app_id);
+        self.download_games.insert(app_id);
+        self.refresh_active_throttle(sink);
         if self.link == Link::Online {
             let _ = games_played(&self.conn, Some(app_id));
         } else {
@@ -7856,12 +7942,7 @@ impl Online {
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.connected(sink);
-        if self.auto_paused {
-            self.auto_paused = false;
-            if let Some((app_id, _)) = &self.active {
-                self.resume_download(*app_id, sink);
-            }
-        }
+        self.refresh_active_throttle(sink);
         self.flush_offline(sink);
         self.send_offline_lists(sink);
     }

@@ -145,6 +145,9 @@ pub enum DownloadTriggerKind {
     Manual,
     #[default]
     AutoUpdate,
+    /// An automatic transfer already admitted by the scheduler. Changing the
+    /// admission window must not stop it; gameplay and bandwidth remain live.
+    AdmittedBackground,
 }
 
 /// Bandwidth cap and scheduled-window policy compatible with `download_schedule.rs`.
@@ -275,7 +278,7 @@ pub const fn evaluate_throttle(
         return ThrottleDecision::Allow { cap_bytes_per_sec, limit_kbps };
     }
 
-    if !policy.auto_updates_enabled {
+    if matches!(ctx.trigger, DownloadTriggerKind::AutoUpdate) && !policy.auto_updates_enabled {
         return ThrottleDecision::Defer {
             reason: ThrottleDeferReason::AutoUpdatesDisabled,
         };
@@ -288,7 +291,7 @@ pub const fn evaluate_throttle(
     }
 
     if let Some(window) = policy.allowed_window {
-        if !window.contains(ctx.now) {
+        if matches!(ctx.trigger, DownloadTriggerKind::AutoUpdate) && !window.contains(ctx.now) {
             return ThrottleDecision::Defer {
                 reason: ThrottleDeferReason::OutsideScheduleWindow {
                     opens_at: window.start,
@@ -331,6 +334,66 @@ static ACTIVE_THROTTLE_POLICY: std::sync::LazyLock<std::sync::RwLock<ThrottlePol
 pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
     if let Ok(mut guard) = ACTIVE_THROTTLE_POLICY.write() {
         *guard = policy;
+    }
+}
+
+/// Publish the complete settings snapshot, including admission and live policy.
+pub fn set_throttle_policy(policy: ThrottlePolicy) {
+    set_active_throttle_policy(policy);
+}
+
+/// One session worker owns this record. Manual, connectivity and storage
+/// pauses must never be released merely because another game stopped.
+#[derive(Default)]
+pub(crate) struct WorkerThrottle {
+    pub(crate) owns_pause: bool,
+    pub(crate) priority: bool,
+    resume_override: bool,
+}
+
+impl WorkerThrottle {
+    pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
+        self.owns_pause = false;
+        self.resume_override = resume && playing;
+    }
+
+    fn context(&mut self, playing: bool, per_game_override: GameplayThrottleOverride) -> ThrottleContext {
+        if !playing { self.resume_override = false; }
+        ThrottleContext {
+            trigger: if self.priority || self.resume_override {
+                DownloadTriggerKind::Manual
+            } else {
+                DownloadTriggerKind::AdmittedBackground
+            },
+            is_playing: playing,
+            per_game_override,
+            // Admitted transfers do not consult the scheduler's wall clock.
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn apply(
+        &mut self, p: &depot::Progress, playing: bool,
+        per_game_override: GameplayThrottleOverride, connection_pause: bool, online: bool,
+    ) -> bool {
+        let ctx = self.context(playing, per_game_override);
+        let paused = p.paused.load(Ordering::Acquire);
+        let decision = apply_active_throttle(p, &ctx);
+        self.transition(decision, paused, connection_pause, online)
+    }
+
+    /// Only signal a resume. The session revalidates the target before
+    /// clearing Progress.paused, never from a detached progress ticker.
+    fn transition(&mut self, decision: ThrottleDecision, paused: bool, connection_pause: bool, online: bool) -> bool {
+        if !decision.is_allowed() {
+            self.owns_pause |= !paused || connection_pause;
+            return false;
+        }
+        if online && (self.owns_pause || connection_pause) {
+            self.owns_pause = false;
+            return true;
+        }
+        false
     }
 }
 
@@ -947,6 +1010,15 @@ pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus 
         install_dir: None,
         disk_speed: 0,
     }
+}
+
+/// A checking or publishing phase can do real writes without any network I/O.
+pub(crate) fn sampled_status(app_id: AppId, p: &depot::Progress, net: u64, disk: u64) -> DownloadStatus {
+    let mut value = status(app_id, p, net);
+    if !value.paused && value.phase != DownloadPhase::Done {
+        value.disk_speed = disk;
+    }
+    value
 }
 
 pub(crate) fn install_folder_name(app: &OwnedApp) -> Result<String, String> {
@@ -2313,6 +2385,50 @@ mod throttle_tests {
         p.paused.store(false, Ordering::Relaxed);
         p.set_phase(depot::Phase::Done);
         assert_eq!(status(42, &p, 123).speed, 0);
+    }
+
+    #[test]
+    fn disk_writes_during_checking_and_finishing_are_not_network_traffic() {
+        let p = depot::Progress::default();
+        for phase in [depot::Phase::Checking, depot::Phase::Finishing] {
+            p.set_phase(phase);
+            let sample = sampled_status(42, &p, 50_000, 8_192);
+            assert_eq!((sample.speed, sample.disk_speed), (0, 8_192));
+        }
+        p.set_phase(depot::Phase::Done);
+        let done = sampled_status(42, &p, 50_000, 8_192);
+        assert_eq!((done.speed, done.disk_speed), (0, 0));
+    }
+
+    #[test]
+    fn active_gameplay_pause_is_owned_by_one_job_and_never_steals_manual_pause() {
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(2, 4)),
+            limit_bandwidth: true, limit_kib_per_sec: 512, ..Default::default()
+        };
+        for already_paused in [false, true] {
+            let mut worker = WorkerThrottle::default();
+            let p = depot::Progress::default();
+            p.paused.store(already_paused, Ordering::Release);
+            let enter = apply_throttle_to_progress(&p, &policy, &worker.context(true, GameplayThrottleOverride::UseGlobal));
+            assert!(!worker.transition(enter, already_paused, false, true));
+            assert!(p.paused.load(Ordering::Acquire));
+            assert_eq!(p.limit_kbps.load(Ordering::Acquire), 512);
+            let exit = apply_throttle_to_progress(&p, &policy, &worker.context(false, GameplayThrottleOverride::UseGlobal));
+            assert!(exit.is_allowed(), "an admitted transfer does not re-enter the window");
+            assert_eq!(worker.transition(exit, true, false, true), !already_paused);
+        }
+        let mut worker = WorkerThrottle::default();
+        let blocked = evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::NeverAllow));
+        assert!(!worker.transition(blocked, false, false, true));
+        worker.manual(false, true);
+        let allowed = evaluate_throttle(&policy, &worker.context(false, GameplayThrottleOverride::UseGlobal));
+        assert!(!worker.transition(allowed, true, false, true));
+        worker.manual(true, true);
+        assert!(evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::NeverAllow)).is_allowed());
+        let _ = worker.context(false, GameplayThrottleOverride::UseGlobal);
+        assert!(!evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::NeverAllow)).is_allowed());
+        assert!(evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::AlwaysAllow)).is_allowed());
     }
 
     #[test]

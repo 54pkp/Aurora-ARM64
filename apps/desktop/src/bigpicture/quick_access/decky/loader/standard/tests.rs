@@ -356,6 +356,31 @@ async fn known_side_effects_cannot_be_automatically_approved() {
 }
 
 #[tokio::test]
+async fn wave13b_armada_initial_config_one_confirmed_call_not_a_blanket_denial() {
+    const PLUGIN: &str = "Armada Control";
+    const METHOD: &str = "get_initial_config";
+    run(async {
+        let (mut session, mut peer) = pair_with(Identity {
+            name: PLUGIN.into(), version: "0.1.0".into(), root: true, ..identity()
+        }).await;
+        session.set_reviewed_reads(&[(PLUGIN, "0.1.0", METHOD)]);
+        assert_eq!(session.access_with_trust(METHOD, &[], true), Access::Confirm);
+        assert_eq!(session.call(METHOD, vec![], Approval::Automatic).await, Err(Failure::Rejected));
+        let (reply, ()) = tokio::join!(session.call(METHOD, vec![], Approval::Confirmed(1)), async {
+            peer.verify(json!([])).await;
+            let msg = peer.read().await;
+            assert_eq!(msg["route"], "loader/call_plugin_method");
+            assert_eq!(msg["args"], json!([PLUGIN, METHOD]));
+            peer.answer(msg["id"].as_u64().unwrap(), json!({"fixture": true})).await;
+        });
+        assert_eq!(reply, Ok(json!({"fixture": true})));
+        assert_eq!(session.call(METHOD, vec![], Approval::Automatic).await, Err(Failure::Rejected));
+        assert_eq!(session.call(METHOD, vec![], Approval::Confirmed(1)).await, Err(Failure::Rejected));
+        tokio::join!(session.close(), peer.closed());
+    }).await;
+}
+
+#[tokio::test]
 async fn closing_the_view_during_preflight_prevents_dispatch_even_with_a_live_caller() {
     run(async {
         let (view, owner) = mpsc::channel::<()>(1);

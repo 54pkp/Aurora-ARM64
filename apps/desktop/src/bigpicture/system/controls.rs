@@ -972,6 +972,7 @@ struct State {
     audio_at: Option<Instant>,
     audio_retry: Option<Instant>,
     light_retry: Option<Instant>,
+    eager_light_at: Option<Instant>,
     radios_at: Option<Instant>,
     mixer_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
@@ -985,6 +986,23 @@ struct State {
 }
 
 impl State {
+    fn queue_sysfs_snapshot(&mut self, want_audio: bool, now: Instant) {
+        if self.active.read_sysfs {
+            return;
+        }
+        // QAM needs a first brightness value independently of the health refresh
+        // deadline. Avoid repaint -> read -> repaint loops on machines without a panel.
+        let eager = want_audio && self.report.light.is_none()
+            && self.eager_light_at.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(4));
+        if eager || self.refresh.due(now) || self.light_retry.is_some_and(|at| now >= at) {
+            if eager {
+                self.eager_light_at = Some(now);
+            }
+            self.queued.read_sysfs = true;
+            self.light_retry = None;
+        }
+    }
+
     fn live_audio_prefs(&mut self) -> AudioUiPrefs {
         #[cfg(test)]
         if let Some(ov) = self.audio_prefs_override {
@@ -1588,6 +1606,13 @@ impl SystemMonitor {
         }
     }
 
+    /// The first frame of each new layer may follow a recent failed probe.
+    /// Retry immediately on open; subsequent frames share the bounded retry.
+    pub(crate) fn prime_drawer_levels(&mut self, ctx: &egui::Context) {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).eager_light_at = None;
+        let _ = self.snapshot(true, Some(ctx));
+    }
+
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
         let now = Instant::now();
         let wall = minute();
@@ -1598,10 +1623,7 @@ impl SystemMonitor {
             {
                 s.queued.read_clock = true;
             }
-            if !s.active.read_sysfs && (s.refresh.due(now) || s.light_retry.is_some_and(|at| now >= at)) {
-                s.queued.read_sysfs = true;
-                s.light_retry = None;
-            }
+            s.queue_sysfs_snapshot(want_audio, now);
             if want_audio
                 && !s.active.read_audio
                 && s.active.audio.is_none()
@@ -1674,6 +1696,7 @@ impl SystemMonitor {
         state.audio_at = None;
         state.audio_retry = None;
         state.light_retry = None;
+        state.eager_light_at = None;
         state.radios_at = None;
         state.mixer_at = None;
         state.unplug_guard.reset();
@@ -2665,4 +2688,24 @@ fn hci_quick_connect_cmd_enforces_hci_only_adapter_and_valid_mac() {
     assert!(build_hci_quick_connect_cmd("", "AA:BB:CC:DD:EE:FF").is_err());
     assert!(build_hci_quick_connect_cmd("hci0", "not-a-mac").is_err());
     assert!(build_hci_quick_connect_cmd("hci0", "AA:BB:CC:DD:EE:FF; rm -rf /").is_err());
+}
+
+#[test]
+fn qam_missing_light_reads_immediately_without_polling_on_each_repaint() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.refresh.finish(now, false);
+    state.queue_sysfs_snapshot(false, now);
+    assert!(!state.queued.read_sysfs);
+    state.active.read_sysfs = true;
+    state.queue_sysfs_snapshot(true, now);
+    assert!(!state.queued.read_sysfs);
+    state.active.read_sysfs = false;
+    state.queue_sysfs_snapshot(true, now);
+    assert!(state.queued.read_sysfs);
+    state.queued.read_sysfs = false;
+    state.queue_sysfs_snapshot(true, now + Duration::from_millis(16));
+    assert!(!state.queued.read_sysfs);
+    state.queue_sysfs_snapshot(true, now + Duration::from_secs(4));
+    assert!(state.queued.read_sysfs);
 }

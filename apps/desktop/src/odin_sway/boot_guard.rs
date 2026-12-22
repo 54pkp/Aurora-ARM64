@@ -297,10 +297,16 @@ if "$bundle/launch-aurora" --return-to-game-mode "$XDG_RUNTIME_DIR"; then exit 9
     fn packaged_session_owner_obeys_explicit_handoffs_and_never_replaces_a_live_seat() {
         let dir = tempfile::tempdir().unwrap();
         let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/odin3");
-        let status = std::process::Command::new("sh")
+        let output = std::process::Command::new("sh")
             .args(["-c", PACKAGED_HANDOFF_FIXTURE, "handoff-fixture"])
-            .arg(packaging).current_dir(dir.path()).status().unwrap();
-        assert!(status.success());
+            .arg(packaging).current_dir(dir.path()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "handoff fixture failed ({}): stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
 

@@ -731,8 +731,10 @@ pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
 }
 
 // Native inventory + the checked-in offline audit and arguments fixtures
-// identify these exact argument-free reads. get_initial_config and
-// get_panel_state have known side effects; check_updates may do network I/O.
+// identify these exact argument-free reads. Armada's initial config also
+// invokes host helpers not covered by the plugin fingerprint. It must remain
+// a fresh per-call review unless the backend read boundary can be verified.
+// get_panel_state has known side effects; check_updates may do network I/O.
 // Never infer read access from a name prefix, a page claim, or the word "get".
 const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ("Armada Control", "0.1.0", &[
@@ -2465,6 +2467,28 @@ mod tests {
         assert!(!grants.is_plugin_session_trusted(&s, &changed, &code_a(), 1));
         grants.clear();
         assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+    }
+
+    #[test]
+    fn wave13b_armada_session_trust_does_not_subsume_host_config_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = 76561198000013002;
+        let p = plugin("Armada Control", Some("0.1.0"), true);
+        let scope = scope_at(dir.path(), owner, &p, &code_a());
+        let mut session = SessionGrants::new();
+        assert!(session.approve_plugin_session(&scope, &p, &code_a(), 1));
+        assert!(session.is_plugin_session_trusted(&scope, &p, &code_a(), 1));
+        assert!(scope.session_eligible("get_compat_applied", &[]));
+        for args in [vec![], vec![json!(null)], vec![json!({"profile": 1})]] {
+            let m = "get_initial_config";
+            assert!(!scope.session_eligible(m, &args));
+            assert!(!scope.bindable(m, &args));
+            assert!(!session.approve_read_poll(&scope, owner, &p, &code_a(), m, &args));
+            assert!(!session.allowed_verified(&scope, owner, &p, &code_a(), m, &args));
+        }
+        assert!(!session.is_plugin_session_trusted(&scope, &p, &code_b(), 1));
+        session.clear();
+        assert!(!session.is_plugin_session_trusted(&scope, &p, &code_a(), 1));
     }
 
     #[test]

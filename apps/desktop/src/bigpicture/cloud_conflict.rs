@@ -830,7 +830,7 @@ pub(crate) fn show(
 
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
     let card_w = if steam_skin {
-        super::steam_ui::modals::confirm_card_width(screen, s)
+        cloud_review_width(screen.width(), f.pad, s)
     } else { max_card_w.min(980.0 * s) };
     let inner_pad = 28.0 * s;
     let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
@@ -1040,7 +1040,11 @@ pub(crate) fn show(
                 if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_3 } else { t.surface },
             );
             let short = file_display_name(&c.name, 42);
-            let name_w = (row.width() * 0.34).max(120.0 * s);
+            let name_w = if steam_skin {
+                row.width() * 0.26
+            } else {
+                (row.width() * 0.34).max(120.0 * s)
+            };
             paint::line(
                 &lp,
                 pos2(row.left() + 12.0 * s, row.center().y),
@@ -1057,13 +1061,15 @@ pub(crate) fn show(
                 t!("No cloud copy").to_string()
             };
             let detail_x = row.left() + 12.0 * s + name_w + 12.0 * s;
-            let detail_w = ((row.right() - detail_x - 20.0 * s) / 2.0).max(80.0 * s);
+            let available = (row.right() - detail_x - 20.0 * s) / 2.0;
+            let detail_w = if steam_skin { available.max(0.0) } else { available.max(80.0 * s) };
+            let date_font = if steam_skin { 13.5 } else { 14.5 };
             paint::line(
                 &lp,
                 pos2(detail_x, row.center().y),
                 Align2::LEFT_CENTER,
                 &local_desc,
-                w::font(14.5 * s),
+                w::font(date_font * s),
                 t.text_dim,
                 detail_w,
             );
@@ -1073,7 +1079,7 @@ pub(crate) fn show(
                 pos2(detail_x + detail_w + 10.0 * s, row.center().y),
                 Align2::LEFT_CENTER,
                 &cloud_desc,
-                w::font(14.5 * s),
+                w::font(date_font * s),
                 if has_remote { t.text_dim } else { t.away },
                 detail_w,
             );
@@ -1314,6 +1320,10 @@ pub(crate) fn show(
     }
 }
 
+fn cloud_review_width(view_width: f32, pad: f32, scale: f32) -> f32 {
+    (view_width - 2.0 * pad).max(1.0).min(920.0 * scale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_meta_card(
     p: &egui::Painter,
@@ -1363,8 +1373,15 @@ fn paint_meta_card(
         inner.width() - 28.0 * s,
     );
     let mut ry = inner.top() + 34.0 * s;
-    let label_w = inner.width() * 0.42;
-    let value_w = inner.width() - label_w - 8.0 * s;
+    let label_w = if steam_skin {
+        rows.iter()
+            .map(|(label, _)| p.layout_no_wrap((*label).to_owned(), w::font(15.0 * s), t.text_dim).size().x.ceil())
+            .fold(0.0_f32, f32::max)
+            .min(inner.width().max(0.0) * 0.30)
+    } else {
+        inner.width() * 0.42
+    };
+    let value_w = (inner.width() - label_w - 8.0 * s).max(0.0);
     for (k, v) in rows {
         paint::line(
             p,
@@ -1392,6 +1409,31 @@ fn paint_meta_card(
 mod tests {
     use super::*;
     use model::{CloudConflict, CloudFile};
+
+    #[test]
+    fn steam_review_long_chinese_timestamp_is_not_elided() {
+        let stamp = "2026年10月4日, 11:58:23";
+        for (view, s) in [(1280.0, 1.0), (1920.0, 1.5), (800.0, 0.9)] {
+            let pad = 40.0 * s;
+            let width = cloud_review_width(view, pad, s);
+            assert!(width <= view - 2.0 * pad && width <= 920.0 * s);
+            let compare = Rect::from_min_size(pos2(4.0, 8.0), vec2((width - 72.0 * s) / 2.0, 156.0 * s));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_meta_card(ui.painter(), &theme, s, true, compare, "", "云端存档",
+                    &[("上次修改时间", stamp.to_owned()), ("总大小", "425 KiB".to_owned())], theme.accent);
+            });
+            out.textures_delta.clear();
+            let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == stamp => Some(text),
+                _ => None,
+            }).expect("timestamp painted");
+            assert!(!text.galley.elided, "timestamp must fit the measured value column");
+            assert!(compare.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+        }
+    }
 
     fn sample_report(include_remote: bool) -> CloudReport {
         let conflicts = vec![

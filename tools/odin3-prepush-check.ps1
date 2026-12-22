@@ -355,7 +355,13 @@ try {
         Invoke-PythonSource $staticCheck $staticArgs
     }
     Run-Gate '2 i18n' { Invoke-Program 'cargo' $i18nArgs }
-    Run-Gate '3 Decky host' { Invoke-Program 'cargo' $deckArgs }
+    Run-Gate '3 Decky host' {
+        Set-LocalEnv 'HOST_CHECK_ROOT' $root
+        Set-LocalEnv 'HOST_CHECK_LAUNCHER' (Join-Path $root 'packaging\odin3\decky\start-host')
+        Set-LocalEnv 'HOST_CHECK_BRIDGE' (Join-Path $root 'packaging\odin3\decky\bridge.py')
+        Set-LocalEnv 'HOST_CHECK_JS' (Join-Path $root 'packaging\odin3\decky\dist\host.js')
+        Invoke-Program 'cargo' $deckArgs
+    }
     Run-Gate '4a synthetic resume (compile)' { Invoke-PythonSource $resumeCheck @($root,$target) }
     if ($ResumeWslDistro) {
         Run-Gate '4b Linux loopback resume' { Invoke-Program 'wsl.exe' @('--distribution',$ResumeWslDistro,'--cd',$root,'--exec','python3','-B','tools/test_odin3_resume.py') }

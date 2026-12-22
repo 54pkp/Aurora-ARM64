@@ -46,7 +46,7 @@ pub(crate) struct QamRailSlot<T> {
 ///   panel occupies `screen.top() + header_h .. screen.bottom()`.
 /// - In-game (`is_ingame_drawer == true`): `screen` is the full game
 ///   surface, so the panel occupies
-///   `screen.top() + header_h .. screen.bottom() - footer_h`, leaving the bottom
+///   `screen.top() .. screen.bottom() - footer_h`, leaving the bottom
 ///   strip to the single global `chrome::draw_footer_bar`.
 ///
 /// `extent` is the slide-in fraction (`0` = fully off the right edge,
@@ -67,7 +67,7 @@ pub(crate) fn compute_qam_layout(
     };
     let (top, bottom) = if is_ingame_drawer {
         (
-            screen.top() + chrome::header_height(screen, s),
+            screen.top(),
             screen.bottom() - chrome::footer_height(screen, s),
         )
     } else {
@@ -442,7 +442,9 @@ mod tests {
         assert_eq!(layout.header_rect.height(), 64.0);
         assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
         let ingame = compute_qam_layout(screen, 1.0, 1.0, true);
-        assert_eq!(ingame.panel_rect, layout.panel_rect);
+        assert_eq!(ingame.panel_rect.top(), screen.top());
+        assert_eq!(ingame.panel_rect.x_range(), layout.panel_rect.x_range());
+        assert_eq!(ingame.panel_rect.bottom(), layout.panel_rect.bottom());
         assert_eq!(ingame.rail_rect.bottom(), 680.0);
 
         let tabs = keys();
@@ -470,6 +472,25 @@ mod tests {
     }
 
 
+    #[test]
+    fn layer_bounds_cover_top_origin_without_masking_footer() {
+        let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1280.0, 800.0));
+        for s in [0.85, 1.0, 1.6] {
+            let bottom = screen.bottom() - chrome::footer_height(screen, s);
+            let launcher = Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
+            for e in [0.0, 0.5, 1.0] {
+                let layer = compute_qam_layout(screen, s, e, true);
+                let page = compute_qam_layout(launcher, s, e, false);
+                for r in [layer.bounds, layer.panel_rect, layer.rail_rect, layer.content_pane] {
+                    assert_eq!(r.top(), screen.top());
+                    assert_eq!(r.bottom(), bottom);
+                }
+                assert_eq!(page.bounds.top(), screen.top() + chrome::header_height(screen, s));
+                assert_eq!(page.bounds.bottom(), bottom);
+            }
+        }
+    }
+
     fn close_px(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
     }
@@ -492,7 +513,7 @@ mod tests {
             close_px(qam.content_pane.width(), 570.0);
             assert_eq!(qam.rail_rect.right(), qam.content_pane.left());
             assert_eq!(qam.header_rect.x_range(), qam.viewport.x_range());
-            close_px(qam.panel_rect.top(), chrome_top);
+            close_px(qam.panel_rect.top(), if is_ingame { full.top() } else { chrome_top });
             close_px(qam.panel_rect.bottom(), chrome_bottom);
             assert_eq!(qam.header_rect.bottom(), qam.viewport.top());
         }
@@ -548,12 +569,13 @@ mod tests {
         let launcher = Rect::from_min_max(full.min, pos2(full.right(), bottom));
         for (screen, in_game) in [(launcher, false), (full, true)] {
             let layout = compute_qam_layout(screen, s, 1.0, in_game);
-            close_px(layout.panel_rect.top(), 59.8);
+            let shift = if in_game { chrome::header_height(full, s) } else { 0.0 };
+            close_px(layout.panel_rect.top(), 59.8 - shift);
             close_px(layout.panel_rect.bottom(), bottom);
             close_px(layout.rail_rect.top(), layout.panel_rect.top());
-            close_px(layout.header_rect.top(), 76.0);
-            close_px(layout.header_rect.bottom(), 197.6);
-            close_px(layout.viewport.top(), 197.6);
+            close_px(layout.header_rect.top(), 76.0 - shift);
+            close_px(layout.header_rect.bottom(), 197.6 - shift);
+            close_px(layout.viewport.top(), 197.6 - shift);
             close_px(layout.content_pane.left(), 1350.0);
         }
     }
@@ -589,13 +611,14 @@ mod tests {
         assert_eq!(slots.iter().map(|slot| slot.tab).collect::<Vec<_>>(), tabs);
         assert_eq!(ordinary.len(), 5);
         assert_eq!(&slots[..5], ordinary.as_slice());
+        let center_shift = chrome::header_height(screen, s) / 2.0;
         for (i, (top, bottom)) in [(177.0, 299.0), (298.0, 420.0),
             (420.0, 542.0), (542.0, 664.0), (785.0, 906.0)].into_iter().enumerate()
         {
-            assert!((slots[i].rect.top() - top).abs() <= 3.0, "stock slot {i} top: {:?}", slots[i].rect);
-            assert!((slots[i].rect.bottom() - bottom).abs() <= 3.0, "stock slot {i} bottom: {:?}", slots[i].rect);
+            assert!((slots[i].rect.top() - (top - center_shift)).abs() <= 3.0, "stock slot {i} top: {:?}", slots[i].rect);
+            assert!((slots[i].rect.bottom() - (bottom - center_shift)).abs() <= 3.0, "stock slot {i} bottom: {:?}", slots[i].rect);
         }
-        let gap = pos2(qam.rail_rect.center().x, 724.0);
+        let gap = pos2(qam.rail_rect.center().x, 724.0 - center_shift);
         assert!(slots.iter().all(|slot| !slot.rect.contains(gap)));
         assert_eq!(slots[5], compute_qam_rail_slots(qam.rail_rect, &tabs, s, true)[5]);
     }
@@ -625,13 +648,13 @@ mod tests {
         };
         close(layout.panel_rect.left(), 1260.0);
         close(layout.rail_rect.right(), 1350.0);
-        close(layout.panel_rect.top(), 76.0);
-        close(layout.header_rect.bottom(), 197.0);
+        close(layout.panel_rect.top(), full.top());
+        close(layout.header_rect.bottom(), 197.0 - chrome::header_height(full, s));
         let tabs = [0, 1, 2, 3, 4, 5];
         let slots = compute_qam_rail_slots(layout.rail_rect, &tabs, s, false);
-        close(slots[0].rect.top(), 177.0);
+        close(slots[0].rect.top(), 177.0 - chrome::header_height(full, s) / 2.0);
         close(slots[0].rect.height(), 122.0);
-        close(slots[5].rect.bottom(), 906.0);
+        close(slots[5].rect.bottom(), 906.0 - chrome::header_height(full, s) / 2.0);
         assert!((slots[0].rect.top() - layout.rail_rect.top()
             - (layout.rail_rect.bottom() - slots[5].rect.bottom())).abs() < 0.01);
         assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() == pair[1].rect.top()));

@@ -585,6 +585,7 @@ impl Drawer {
                 let alive = Arc::new(AtomicBool::new(true));
                 let next: Arc<Mutex<Option<Instant>>> = Arc::default();
                 let (active, wake, target) = (Arc::clone(&alive), Arc::clone(&next), main.clone());
+                let logic = crate::odin_layer::Wake::new(main);
                 ctx.set_request_repaint_callback(move |request| {
                     if !active.load(Ordering::Acquire) {
                         return;
@@ -593,9 +594,16 @@ impl Drawer {
                         return;
                     };
                     let mut pending = wake.lock().unwrap_or_else(|e| e.into_inner());
-                    if pending.is_none_or(|old| at < old) {
+                    let earlier = pending.is_none_or(|old| at < old);
+                    if earlier {
                         *pending = Some(at);
-                        drop(pending);
+                    }
+                    drop(pending);
+                    if request.delay.is_zero() {
+                        // A control readback can finish while ROOT is occluded.
+                        // Wake logic even if a previously scheduled frame is overdue.
+                        logic.request();
+                    } else if earlier {
                         target.request_repaint_after_for(request.delay, ViewportId::ROOT);
                     }
                 });
@@ -2030,6 +2038,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
                     eprintln!("aurora-layer: drawer opened kind={key:?} bridge={from_bridge}");
+                    if key == Press::QuickAccess && let Some(rt) = drawer.runtime.as_ref() {
+                        // Prime the shared monitor before waiting for the first layer buffer.
+                        bp.system.prime_drawer_levels(&rt.ctx);
+                    }
                     drawer.bridge_capture = capture;
                     if let Some(tl) = &mut layer.toast_layer
                         && !tl.closing

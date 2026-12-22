@@ -50,7 +50,10 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             let Some(v) = View::from(node) else { valid = false; return };
             if v == game {
                 target = super::owned_role(node, &own.process, self.launcher) == Some(role)
-                    && node["fullscreen_mode"] == 0;
+                    && node["fullscreen_mode"] == 0
+                    // Revalidate focus and tiling after debounce, not only in the event.
+                    // Initial promotion and the small floating launcher retain their own policy.
+                    && (!own.self_unset_pending || (!self.launcher_focused && super::focused_tile(node)));
             } else if v.pid == self.launcher {
                 valid &= eligible_known_launcher(node) && node["shell"] == "xdg_shell"
                     && node["app_id"] == self.launcher_app_id();

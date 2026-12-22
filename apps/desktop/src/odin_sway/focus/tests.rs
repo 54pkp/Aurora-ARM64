@@ -1171,3 +1171,116 @@ fn w9a_same_label_never_authorizes_a_foreign_or_mismatched_launch() {
     assert_eq!(steam_app_id(&json!({"shell":"xwayland","window_properties":{"class":"steam_app_551730"}})), Some(551730));
     assert_eq!(steam_app_id(&json!({"shell":"xdg_shell","app_id":"steam_app_4294967296"})), None);
 }
+
+// Reproduce a client-initiated exit rather than a user returning from Home.
+// Time advances in the synthetic event stream; these tests do not sleep.
+mod self_unset {
+    use super::*;
+
+    fn tracked(now: Instant) -> (Watch<impl Fn(u32) -> Option<Process>>, Value) {
+        let mut watch = Watch::new(APP, |pid| (pid == MAIN.pid).then(|| Process {
+            scope: format!("app.slice/app-aurora-game70300-{APP}.scope"),
+            started: 9,
+            console: false,
+        }));
+        let tile = json!({"id":MAIN.id,"pid":MAIN.pid,"shell":"xwayland","type":"con",
+            "window_properties":{"class":"steam_app_70300","window_type":"normal","transient_for":null},
+            "floating":"auto_off","focused":true,"visible":true,"fullscreen_mode":0,
+            "rect":{"x":960,"y":0,"width":960,"height":1080},
+            "geometry":{"width":1920,"height":1080}});
+        let first = watch.event(&json!({"change":"new","container":tile}), now).unwrap();
+        assert_eq!(first, Reason::PromoteGameFullscreen { game: MAIN });
+        watch.consume(first);
+        set_fullscreen(&mut watch, &tile, now);
+        (watch, tile)
+    }
+
+    fn set_fullscreen<F: Fn(u32) -> Option<Process>>(w: &mut Watch<F>, tile: &Value, now: Instant) {
+        let mut full = tile.clone();
+        full["fullscreen_mode"] = json!(1);
+        assert_eq!(w.event(&json!({"change":"fullscreen_mode","container":full}), now), None);
+    }
+
+    fn leave(tile: &Value) -> Value {
+        json!({"change":"fullscreen_mode","container":tile})
+    }
+
+    fn split(tile: &Value) -> Value {
+        let home = json!({"id":7,"pid":APP,"shell":"xdg_shell","app_id":"SteamInRust","type":"con",
+            "focused":false,"visible":true,"fullscreen_mode":0,"rect":{"x":0,"y":0,"width":960,"height":1080}});
+        json!({"type":"workspace","output":"DSI-1","rect":{"width":1920,"height":1080},
+            "nodes":[home,tile],"floating_nodes":[]})
+    }
+
+    #[test]
+    fn vvvvvv_five_seconds_after_first_fullscreen_repromotes_a_focused_half_screen_tile() {
+        let now = Instant::now();
+        let (mut w, tile) = tracked(now);
+        let later = now + Duration::from_secs(5);
+        let why = w.event(&leave(&tile), later).unwrap();
+        assert_eq!(why, Reason::PromoteGameFullscreen { game: MAIN });
+        assert_eq!(w.select(&split(&tile), why, later), Some(MAIN));
+        assert_eq!(w.event(&leave(&tile), later), None, "duplicate zero is not another edge");
+        assert_eq!(w.mapped[&MAIN.id].repromote_count, 1);
+        for changed in [
+            ("type", json!("floating_con")), ("floating", json!("auto_on")),
+            ("floating", json!("user_on")), ("focused", json!(false))
+        ] {
+            let mut changed_tile = tile.clone();
+            changed_tile[changed.0] = changed.1;
+            assert_eq!(w.select(&split(&changed_tile), why, later), None, "{}", changed.0);
+        }
+    }
+
+    #[test]
+    fn self_unset_budget_survives_acknowledgments_and_event_socket_reconnect() {
+        let now = Instant::now();
+        let (mut w, tile) = tracked(now);
+        for n in 1..=MAX_SELF_UNSET_REPROMOTES {
+            let why = w.event(&leave(&tile), now).unwrap();
+            assert_eq!(w.select(&split(&tile), why, now), Some(MAIN));
+            w.consume(why);
+            set_fullscreen(&mut w, &tile, now);
+            assert_eq!(w.mapped[&MAIN.id].repromote_count, n);
+        }
+        let mut full = tile.clone();
+        full["fullscreen_mode"] = json!(1);
+        w.seed_reconnect(&split(&full), now);
+        assert_eq!(w.event(&leave(&tile), now), None);
+        assert_eq!(w.mapped[&MAIN.id].repromote_count, MAX_SELF_UNSET_REPROMOTES);
+    }
+
+    #[test]
+    fn restore_home_revokes_a_pending_self_unset_and_never_repromotes() {
+        let now = Instant::now();
+        let (mut w, tile) = tracked(now);
+        let stale = w.event(&leave(&tile), now).unwrap();
+        let home = event("focus", View { id: 7, pid: APP }, 0);
+        w.event(&home, now);
+        assert_eq!(w.select(&split(&tile), stale, now), None);
+
+        let (mut w, tile) = tracked(now);
+        w.event(&home, now);
+        assert_eq!(w.event(&leave(&tile), now), None);
+        assert_eq!(w.mapped[&MAIN.id].repromote_count, 0);
+    }
+
+    #[test]
+    fn floating_windows_never_spend_the_self_unset_budget() {
+        let now = Instant::now();
+        for (kind, floating, wh) in [
+            ("floating_con", "user_on", (344, 372)), // The Witness setup-window shape
+            ("floating_con", "auto_off", (1920, 1080)),
+            ("con", "auto_on", (1920, 1080)),
+            ("con", "user_on", (1920, 1080)),
+        ] {
+            let (mut w, mut tile) = tracked(now);
+            tile["type"] = json!(kind);
+            tile["floating"] = json!(floating);
+            tile["rect"] = json!({"width":wh.0,"height":wh.1});
+            tile["geometry"] = tile["rect"].clone();
+            assert_ne!(w.event(&leave(&tile), now), Some(Reason::PromoteGameFullscreen { game: MAIN }));
+            assert_eq!(w.mapped[&MAIN.id].repromote_count, 0);
+        }
+    }
+}

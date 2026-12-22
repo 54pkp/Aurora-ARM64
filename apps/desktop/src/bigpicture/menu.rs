@@ -7,7 +7,8 @@ use super::steam_skin_switch::ActiveSkin;
 use super::steam_ui;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
-    effective_availability,
+    effective_availability, ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction,
+    managed_desktop_switch_target, request_managed_desktop_switch,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
@@ -68,6 +69,7 @@ enum View {
     SystemPower,
     ConfirmLeave { from_power: bool },
     ConfirmQuit,
+    ConfirmDesktop,
     ConfirmStop(AppId),
     ConfirmSignOut,
     ConfirmSystem(PowerAction),
@@ -79,7 +81,7 @@ impl View {
             Self::Main => None,
             Self::RunningGame(_) | Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
             Self::ConfirmLeave { from_power: true } => Some(Self::Power),
-            Self::ConfirmQuit | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
+            Self::ConfirmQuit | Self::ConfirmDesktop | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
             Self::ConfirmSystem(_) => Some(Self::SystemPower),
         }
     }
@@ -88,6 +90,7 @@ impl View {
         Some(match self {
             Self::ConfirmLeave { from_power } => Id::unique(("bp-leave", from_power)),
             Self::ConfirmQuit => menu_id("confirm-quit"),
+            Self::ConfirmDesktop => menu_id("confirm-desktop"),
             Self::ConfirmSignOut => menu_id("confirm-signout"),
             Self::ConfirmStop(id) => Id::unique(("bp-stop", id)),
             Self::ConfirmSystem(action) => Id::unique(("bp-system", action)),
@@ -143,7 +146,7 @@ fn active_download_count(state: &client::State) -> usize {
 
 fn confirmation_download(view: View, state: &client::State) -> (Option<AppId>, usize) {
     match view {
-        View::ConfirmQuit | View::ConfirmSignOut => (quit_download(state), active_download_count(state)),
+        View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => (quit_download(state), active_download_count(state)),
         // Locking the session does not interrupt a download, so it neither
         // warns nor binds the confirmation to download state.
         View::ConfirmSystem(action) if action != PowerAction::Lock => {
@@ -265,7 +268,54 @@ enum SteamPowerOrigin {
     Status(PowerAction),
 }
 
+
+type DesktopTarget = (std::path::PathBuf, std::path::PathBuf);
+
+struct DesktopSwitchReview {
+    target: DesktopTarget,
+    downloads: Vec<(AppId, bool)>,
+    game_revision: u64,
+    modal: ConfirmModal,
+}
+
+impl DesktopSwitchReview {
+    fn downloads(state: &client::State) -> Vec<(AppId, bool)> {
+        // A swap can leave both the minimum ID and total unchanged. Keep exact
+        // active and queued membership; byte progress alone does not revoke.
+        let mut ids: Vec<_> = active_downloads(state).map(|d| (d.app_id, true))
+            .chain(state.download_queue.iter().map(|id| (*id, false))).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn new(target: DesktopTarget, state: &client::State) -> Self {
+        Self { target, downloads: Self::downloads(state), game_revision: state.playing_revision,
+            modal: ConfirmModal::open(DestructiveAction::SwitchDesktop) }
+    }
+
+    fn permits(&self, target: Option<&DesktopTarget>, state: &client::State) -> bool {
+        target == Some(&self.target) && state.playing.is_none() && self.game_revision == state.playing_revision
+            && self.downloads == Self::downloads(state)
+    }
+
+    fn context(state: &client::State) -> ConfirmContext {
+        ConfirmContext { account: state.steam_id, active_download: quit_download(state),
+            playing: state.playing, power_availability: None }
+    }
+
+    fn confirm(mut self, target: Option<&DesktopTarget>, state: &client::State) -> Option<DesktopTarget> {
+        if !self.permits(target, state) { return None; }
+        // The skin supplies this intent only for a reviewed, deliberate
+        // activation of the confirm button, never on opening/Cancel.
+        self.modal.set_focus(ConfirmFocus::Confirm);
+        (self.modal.try_confirm(Self::context(state)) == Some(DestructiveAction::SwitchDesktop))
+            .then_some(self.target)
+    }
+}
+
 pub struct Menu {
+    desktop_switch: Option<DesktopSwitchReview>,
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
     key_requested: bool,
@@ -313,6 +363,7 @@ impl Menu {
             key_down: None,
             key_requested: false,
             reviewed: None,
+            desktop_switch: None,
             steam_power_origin: SteamPowerOrigin::None,
             power_focus_touched: false,
             cancelled: false,
@@ -357,6 +408,7 @@ impl Menu {
         self.key_down = None;
         self.key_requested = false;
         self.reviewed = None;
+        self.desktop_switch = None;
         if !matches!(self.steam_power_origin, SteamPowerOrigin::Status(_))
             || !matches!(view, View::SystemPower | View::ConfirmSystem(_))
         {
@@ -767,7 +819,22 @@ pub(super) fn show_with_picture_scale(
         power = bp.power.snapshot();
     }
     let (review_state, download) = review_snapshot(menu.view, &f.app.state, &power);
-    let ready = menu.review(review_state, bp.in_game());
+    // Probe only while the switch could be visible/reviewed. Never execute from discovery.
+    let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
+        && !bp.in_game() && f.app.state.playing.is_none())
+        .then(managed_desktop_switch_target).flatten();
+    let mut ready = menu.review(review_state, bp.in_game());
+    if menu.view == View::ConfirmDesktop {
+        if let Some(guard) = menu.desktop_switch.as_mut()
+            && guard.permits(desktop_target.as_ref(), &f.app.state)
+        {
+            let modal_ready = guard.modal.review(DesktopSwitchReview::context(&f.app.state));
+            ready &= modal_ready;
+        } else {
+            menu.blur();
+            ready = false;
+        }
+    }
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -787,7 +854,7 @@ pub(super) fn show_with_picture_scale(
             menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model, idle_grid)
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
-            show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power)
+            show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power, desktop_target.is_some())
         }
     } else {
         let (panel, outside) = drawer_panel_on_edge(ui, &t, screen, width, s, e, "bp-menu", DrawerEdge::Left);
@@ -828,7 +895,7 @@ pub(super) fn show_with_picture_scale(
         };
         let mut action = match menu.view {
             View::Main => main_rows(&mut rows, &f.app.state),
-            View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power),
+            View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power, desktop_target.is_some()),
             View::SystemPower => system_power_rows(&mut rows, &power),
             view => confirm_rows(
                 &mut rows,
@@ -883,7 +950,7 @@ pub(super) fn show_with_picture_scale(
     }
     match action.filter(|_| active) {
         Some(MenuAction::View(view)) => {
-            if matches!(view, View::ConfirmLeave { .. })
+            if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop)
                 && gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs())
             {
                 ui.ctx().request_repaint();
@@ -898,7 +965,11 @@ pub(super) fn show_with_picture_scale(
                 bp.power.clear_outcome();
             }
             // Cancel/blur/stale paths derive the restored row from the view.
+            if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
             menu.open_action_view(view, steam_skin);
+            if view == View::ConfirmDesktop {
+                menu.desktop_switch = desktop_target.map(|target| DesktopSwitchReview::new(target, &f.app.state));
+            }
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Cancel) => {
@@ -1002,6 +1073,25 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
             return;
         }
+        Some(MenuAction::ManagedDesktop) => {
+            if !ready || bp.in_game() || gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs()) {
+                return;
+            }
+            let target = menu.desktop_switch.take()
+                .and_then(|guard| guard.confirm(desktop_target.as_ref(), &f.app.state));
+            if let Some((launcher, handoff)) = target
+                && request_managed_desktop_switch(&launcher, &handoff).is_ok()
+            {
+                // Use the ordinary viewport-close path only AFTER the existing
+                // wrapper acknowledged and we verified the published intent.
+                f.app.exiting = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            f.actions.push(Action::Toast(format!("{}: {}", t!("Switch to Desktop"), t!("Unavailable"))));
+            menu.leave_to_parent();
+            ui.ctx().request_repaint();
+        }
         Some(MenuAction::Quit) => {
             // If an active or queued download is running, delegate to SteamApp's
             // unified exit-confirmation guard (Contract D / L08.14) instead of
@@ -1047,6 +1137,7 @@ enum MenuAction {
     QuickAccess,
     Fullscreen,
     Leave,
+    ManagedDesktop,
     Stop(AppId),
     SignOut,
     Quit,
@@ -1207,7 +1298,7 @@ fn failure_reason(failure: Failure) -> &'static str {
     }
 }
 
-fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus) -> Option<MenuAction> {
+fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus, managed: bool) -> Option<MenuAction> {
     rows.heading(t!("Power"));
     if in_game {
         // The overlay owns no desktop window or login session.
@@ -1218,6 +1309,9 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         return rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
     }
     let mut action = None;
+    if managed && rows.button(menu_id("managed-desktop"), icons::DESKTOP, t!("Switch to Desktop"), "", false) {
+        action = Some(MenuAction::View(View::ConfirmDesktop));
+    }
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
     for (key, icon, label, danger, result) in [
         ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::View(View::ConfirmLeave { from_power: true })),
@@ -1329,6 +1423,7 @@ fn confirm_rows(
     power: &PowerStatus,
 ) -> Option<MenuAction> {
     let (title, label, icon, action) = match view {
+        View::ConfirmDesktop => (t!("Switch to Desktop"), t!("Switch to Desktop"), icons::DESKTOP, MenuAction::ManagedDesktop),
         View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
         View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
@@ -1341,6 +1436,7 @@ fn confirm_rows(
     };
     rows.heading(title);
     match (view, download) {
+        (View::ConfirmDesktop, Some(_)) => rows.note(t!("A download is in progress. It may be interrupted.")),
         (View::ConfirmQuit, Some(id)) => {
             let game = game_name(&f.app.state, id);
             rows.note(&t!(
@@ -1766,6 +1862,7 @@ fn show_steam_modal(
     download: Option<AppId>,
     ready: bool,
     power: &PowerStatus,
+    managed: bool,
 ) -> Option<MenuAction> {
     use steam_ui::modals::{
         PowerModalItemAction, SpConfirmModalSpec, SystemPowerModalModel,
@@ -1813,6 +1910,10 @@ fn show_steam_modal(
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
                 PowerModalItemAction::ConfirmSystem(action) => Some(MenuAction::View(View::ConfirmSystem(action))),
+                PowerModalItemAction::SwitchToDesktop if managed => Some(MenuAction::View(View::ConfirmDesktop)),
+                // Preserve the pre-existing Big Picture UI action in unmanaged sessions.
+                // It must never dispatch the managed executable.
+                PowerModalItemAction::SwitchToDesktop if std::env::var_os("AURORA_SESSION_HANDOFF").is_some() => None,
                 PowerModalItemAction::SwitchToDesktop | PowerModalItemAction::ExitBigPicture => {
                     Some(MenuAction::View(View::ConfirmLeave { from_power: true }))
                 }
@@ -1919,6 +2020,8 @@ fn show_steam_modal(
         }
         view => {
             let (title, label, icon, confirm_action) = match view {
+                View::ConfirmDesktop => (t!("Switch to Desktop"), t!("Switch to Desktop"),
+                    icons::DESKTOP, MenuAction::ManagedDesktop),
                 View::ConfirmLeave { .. } => {
                     (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave)
                 }
@@ -1945,6 +2048,9 @@ fn show_steam_modal(
             let mut body_lines: Vec<String> = Vec::new();
             let mut warning_callout: Option<String> = None;
             match (view, download) {
+                (View::ConfirmDesktop, Some(_)) => {
+                    warning_callout = Some(t!("A download is in progress. It may be interrupted.").to_owned());
+                }
                 (View::ConfirmQuit, Some(id)) => {
                     let game = game_name(&f.app.state, id);
                     warning_callout = Some(t!(
@@ -2543,7 +2649,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 };
                 let picked = match menu.view {
                     View::Main => main_rows(&mut rows, state),
-                    View::Power => power_rows(&mut rows, false, false, &power),
+                    View::Power => power_rows(&mut rows, false, false, &power, false),
                     _ => panic!("unexpected confirmation"),
                 };
                 if let Some(picked) = picked {
@@ -3319,6 +3425,7 @@ mod power_tests {
 
         for (view, expected_parent) in [
             (View::ConfirmQuit, View::Power),
+            (View::ConfirmDesktop, View::Power),
             (View::ConfirmSignOut, View::Power),
             (View::ConfirmSystem(PowerAction::Sleep), View::SystemPower),
             (View::ConfirmSystem(PowerAction::Restart), View::SystemPower),
@@ -3488,6 +3595,32 @@ mod power_tests {
                 layout.bounds.height()
             );
         }
+    }
+
+    #[test]
+    fn managed_desktop_requires_fresh_target_and_exact_reviewed_downloads() {
+        let target: DesktopTarget = ("bundle/launch-aurora".into(), "session/A".into());
+        let other: DesktopTarget = ("bundle/launch-aurora".into(), "session/B".into());
+        let mut state = client::State::default();
+        state.download_queue = vec![11, 12];
+        let make = |s: &client::State| DesktopSwitchReview::new(target.clone(), s);
+        assert_eq!(View::ConfirmDesktop.default_item(), menu_id("cancel"));
+        assert_eq!(View::ConfirmDesktop.parent(), Some(View::Power));
+        assert!(!make(&state).permits(None, &state));
+        assert!(make(&state).confirm(Some(&target), &state).is_none());
+        let mut guard = make(&state);
+        assert!(!guard.modal.review(DesktopSwitchReview::context(&state)));
+        assert!(!guard.permits(Some(&other), &state));
+        assert!(guard.confirm(Some(&target), &state).is_some());
+        let guard = make(&state);
+        state.download_queue[1] = 19; // Same minimum and count, different reviewed queue.
+        assert!(!guard.permits(Some(&target), &state));
+        state.download_queue[1] = 12;
+        state.playing = Some(730);
+        assert!(!guard.permits(Some(&target), &state));
+        state.playing = None;
+        state.playing_revision += 1;
+        assert!(!guard.permits(Some(&target), &state));
     }
 
     #[test]

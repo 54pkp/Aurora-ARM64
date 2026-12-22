@@ -51,6 +51,19 @@ impl DownloadSettings {
         self.connections = self.connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
     }
 
+    fn throttle_policy(&self, auto_updates: bool) -> client::download::ThrottlePolicy {
+        use client::download::{ScheduleWindow, ThrottlePolicy};
+        // The UI defines equal hours as closed for NEW automatic transfers.
+        let closed = self.schedule && (self.schedule_from >= 24 || self.schedule_to >= 24 || self.schedule_from == self.schedule_to);
+        ThrottlePolicy {
+            auto_updates_enabled: auto_updates && !closed,
+            allow_while_playing: self.while_playing,
+            allowed_window: (self.schedule && !closed).then(|| ScheduleWindow::from_hours(self.schedule_from, self.schedule_to)),
+            limit_bandwidth: self.limit_bandwidth,
+            limit_kib_per_sec: self.limit_kbps.clamp(MIN_LIMIT_KBPS, MAX_LIMIT_KBPS),
+        }
+    }
+
     /// Effective `(limit_kbps, concurrency)` sent to the transfer engine.
     fn effective_limits(&self) -> (u64, u32) {
         let limit_kbps = if self.limit_bandwidth {
@@ -79,150 +92,6 @@ impl Default for DownloadSettings {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Default)]
-struct PlayPolicy {
-    owner: u64,
-    games: Vec<model::AppId>,
-    bound: Option<u64>,
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-impl PlayPolicy {
-    // Bind once per worker. Repeated progress must respect a manual resume.
-    fn sync(&mut self, worker: Option<u64>, allow: bool, edge: Option<(model::AppId, bool)>, mut send: impl FnMut(u64, model::AppId, bool)) {
-        let next = worker.filter(|_| !allow);
-        let changed = self.bound != next;
-        if changed && self.bound.is_some() && self.bound == worker {
-            // Permission changed on the same worker. Never resume a replacement.
-            if let Some(job) = worker {
-                for &game in &self.games { send(job, game, false); }
-            }
-        }
-        if let Some((game, started)) = edge {
-            if game != 0 && self.games.contains(&game) != started {
-                if started { self.games.push(game); } else { self.games.retain(|&id| id != game); }
-                if !changed {
-                    if let Some(job) = next { send(job, game, started); }
-                }
-            }
-        }
-        if changed {
-            self.bound = next;
-            if let Some(job) = next {
-                for &game in &self.games { send(job, game, true); }
-            }
-        }
-    }
-}
-
-#[test]
-fn play_policy_tracks_late_workers_and_live_settings() {
-    let mut policy = PlayPolicy::default();
-    let mut events = Vec::new();
-    let mut send = |job, game, playing| events.push((job, game, playing));
-    policy.sync(None, false, Some((10, true)), &mut send);
-    policy.sync(Some(1), false, None, &mut send);
-    policy.sync(Some(1), false, Some((10, true)), &mut send);
-    policy.sync(Some(1), false, Some((11, true)), &mut send);
-    policy.sync(Some(2), false, None, &mut send);
-    policy.sync(Some(2), true, None, &mut send);
-    policy.sync(Some(2), true, Some((10, false)), &mut send);
-    policy.sync(Some(2), false, None, &mut send);
-    policy.sync(Some(2), false, Some((11, false)), &mut send);
-    assert_eq!(events, [(1,10,true), (1,11,true), (2,10,true), (2,11,true),
-                        (2,10,false), (2,11,false), (2,11,true), (2,11,false)]);
-}
-
-#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
-#[derive(Default)]
-struct DesktopPlayGuard {
-    running_games: Vec<model::AppId>,
-    // One decision per transfer while a game is running. Keep pre-paused
-    // or manually resumed rows visible without claiming their pause.
-    seen: std::collections::HashSet<model::AppId>,
-    auto_paused: std::collections::HashMap<model::AppId, bool>,
-    blocking: bool,
-}
-
-#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
-impl DesktopPlayGuard {
-    fn clear(&mut self) {
-        self.running_games.clear();
-        self.seen.clear();
-        self.auto_paused.clear();
-        self.blocking = false;
-    }
-
-    /// Pause active downloads on entering gameplay (or toggling `while_playing` off)
-    /// and resume only still-paused auto-paused transfers once all games exit or
-    /// `while_playing` is turned back on. Respects manual resumes/cancellations.
-    fn sync(
-        &mut self,
-        downloads: &std::collections::HashMap<model::AppId, model::DownloadStatus>,
-        allow_while_playing: bool,
-        edge: Option<(model::AppId, bool)>,
-        mut send: impl FnMut(client::Command),
-    ) -> bool {
-        if let Some((game, started)) = edge
-            && game != 0
-        {
-            if started {
-                if !self.running_games.contains(&game) {
-                    self.running_games.push(game);
-                }
-            } else {
-                self.running_games.retain(|&id| id != game);
-            }
-        }
-
-        let eligible = |d: &model::DownloadStatus| {
-            d.error.is_none() && matches!(d.phase,
-                model::DownloadPhase::Preparing | model::DownloadPhase::Checking | model::DownloadPhase::Downloading)
-        };
-        let now_blocking = !allow_while_playing && !self.running_games.is_empty();
-        if now_blocking {
-            self.blocking = true;
-            self.seen.retain(|id| downloads.get(id).is_some_and(&eligible));
-            self.auto_paused.retain(|id, observed_pause| {
-                let Some(d) = downloads.get(id).filter(|d| eligible(d)) else { return false };
-                if d.paused { *observed_pause = true; }
-                // After acknowledgement, an unpaused sample is a manual
-                // resume. Do not claim any subsequent manual pause.
-                d.paused || !*observed_pause
-            });
-            let mut new = downloads.iter()
-                .filter(|(_, d)| eligible(d))
-                .map(|(&id, d)| (id, d.paused))
-                .collect::<Vec<_>>();
-            new.sort_unstable_by_key(|&(id, _)| id);
-            let mut paused_any = false;
-            for (id, was_paused) in new {
-                if self.seen.insert(id) && !was_paused {
-                    self.auto_paused.insert(id, false);
-                    send(client::Command::PauseDownload { app_id: id });
-                    paused_any = true;
-                }
-            }
-            return paused_any;
-        }
-        if self.blocking {
-            self.blocking = false;
-            self.seen.clear();
-            let mut owned = self.auto_paused.drain().collect::<Vec<_>>();
-            owned.sort_unstable_by_key(|&(id, _)| id);
-            for (id, acknowledged) in owned {
-                // Commands are FIFO. If the game exits before the first
-                // paused sample, release our pending pause on this job.
-                if downloads.get(&id).is_some_and(|d| eligible(d) && (d.paused || !acknowledged)) {
-                    send(client::Command::ResumeDownload { app_id: id });
-                }
-            }
-        }
-        false
-    }
-}
-
 #[derive(Default)]
 struct PageListCache {
     fingerprint: Option<u64>,
@@ -232,7 +101,7 @@ struct PageListCache {
 
 pub struct Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    play: PlayPolicy,
+    queue_owner: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     queue_revision: u64,
     flags: super::settings::SharedFlags,
@@ -243,9 +112,6 @@ pub struct Downloads {
     settings: DownloadSettings,
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    /// Gameplay pause/resume guard tracking running games and auto-paused downloads.
-    play_guard: DesktopPlayGuard,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
@@ -719,10 +585,8 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            play_guard: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            play: Default::default(),
+            queue_owner: 0,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_revision: 0,
             history: Default::default(), last_sample: None, cancel_review: None, dragging: None, pending_order: None,
@@ -837,20 +701,14 @@ impl Extension for Downloads {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            if self.play.owner != ctx.state.steam_id {
-                self.play = PlayPolicy { owner: ctx.state.steam_id, ..Default::default() };
+            if self.queue_owner != ctx.state.steam_id {
+                self.queue_owner = ctx.state.steam_id;
                 self.invalidate_queue();
                 self.history.clear();
                 self.last_sample = None;
             } else if matches!(event, client::Event::DownloadQueue(_)) {
                 self.invalidate_queue();
             }
-            let edge = match event {
-                client::Event::GameStarted { app_id } => Some((*app_id, true)),
-                client::Event::GameStopped { app_id } => Some((*app_id, false)),
-                _ => None,
-            };
-            self.sync_play(ctx, edge);
         }
         match event {
             client::Event::LoggedIn { .. }
@@ -865,8 +723,6 @@ impl Extension for Downloads {
                 self.last_sample = None;
                 self.pending_order = None;
                 self.dragging = None;
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                self.play_guard.clear();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::DownloadQueue(_) => {
@@ -877,22 +733,7 @@ impl Extension for Downloads {
                 self.regions = region_online(ctx.state).then(|| list.clone());
                 self.probing = false;
             }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            client::Event::GameStarted { app_id } => {
-                self.sync_desktop_play(ctx, Some((*app_id, true)));
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            client::Event::GameStopped { app_id } => {
-                self.sync_desktop_play(ctx, Some((*app_id, false)));
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            client::Event::DownloadFinished { app_id, .. } => {
-                self.play_guard.seen.remove(app_id);
-                self.play_guard.auto_paused.remove(app_id);
-            }
             client::Event::Download(_) => {
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                self.sync_desktop_play(ctx, None);
                 self.sample(ctx);
             }
             _ => {}
@@ -973,10 +814,7 @@ impl Extension for Downloads {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.flags.lock().unwrap().auto_window = self.settings.auto_window();
-            self.sync_play(ctx, None);
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        self.sync_desktop_play(ctx, None);
         true
     }
 
@@ -985,12 +823,14 @@ impl Extension for Downloads {
     }
 
     fn save(&self) -> Option<String> {
+        self.sync_policy();
         serde_json::to_string(&self.settings).ok()
     }
 
     fn load(&mut self, data: &str) {
         self.settings = serde_json::from_str(data).unwrap_or_default();
         self.settings.sanitize();
+        self.sync_policy();
         self.sent = None;
         self.region_sent = false;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1010,15 +850,7 @@ impl Downloads {
         let moved = s.region != self.settings.region;
         self.settings = s;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.sync_play(ctx, None);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            let _ = self.play_guard.sync(&ctx.state.downloads, self.settings.while_playing, None, |cmd| {
-                ctx.send(cmd);
-            });
-        }
         if moved { self.region_sent = false; }
         self.sync_limits(ctx);
     }
@@ -1038,24 +870,16 @@ impl Downloads {
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn sync_play(&mut self, ctx: &Ctx, edge: Option<(model::AppId, bool)>) {
-        let worker = ctx.state.held.worker().map(|(_, job)| job);
-        self.play.sync(worker, self.settings.while_playing, edge, |job, game, playing| {
-            ctx.send(client::Command::GameDownloadPause { job, game, playing });
-        });
-    }
-
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    fn sync_desktop_play(&mut self, ctx: &mut Ctx, edge: Option<(model::AppId, bool)>) {
-        if self.play_guard.sync(&ctx.state.downloads, self.settings.while_playing, edge, |cmd| {
-            ctx.send(cmd);
-        }) {
-            ctx.toast(t!("Downloads paused while you play"));
+    fn sync_policy(&self) {
+        let enabled = self.flags.lock().map(|f| f.auto_updates).unwrap_or(false);
+        let policy = self.settings.throttle_policy(enabled);
+        if client::download::active_throttle_policy() != policy {
+            client::download::set_throttle_policy(policy);
         }
     }
 
     fn sync_limits(&mut self, ctx: &Ctx) {
+        self.sync_policy();
         if !self.region_sent && region_online(ctx.state) {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
@@ -2437,113 +2261,17 @@ mod download_policy_tests {
     }
 
     #[test]
-    fn play_policy_ignores_zero_app_id_and_desktop_play_guard_tracks_multi_game_and_manual_overrides() {
-        use model::{DownloadPhase as P, DownloadStatus};
-
-        // PlayPolicy ignores app_id 0.
-        let mut policy = PlayPolicy::default();
-        let mut arm_events = Vec::new();
-        policy.sync(Some(1), false, Some((0, true)), |j, g, p| arm_events.push((j, g, p)));
-        assert!(arm_events.is_empty());
-
-        // DesktopPlayGuard: pauses Preparing/Checking/Downloading, never touches Finishing/Verifying/manually paused.
-        let mut guard = DesktopPlayGuard::default();
-        let mut downloads = std::collections::HashMap::new();
-        downloads.insert(1, DownloadStatus { app_id: 1, phase: P::Downloading, paused: false, ..Default::default() });
-        downloads.insert(2, DownloadStatus { app_id: 2, phase: P::Downloading, paused: true, ..Default::default() });
-        downloads.insert(3, DownloadStatus { app_id: 3, phase: P::Finishing, paused: false, ..Default::default() });
-        downloads.insert(4, DownloadStatus { app_id: 4, phase: P::Verifying, paused: false, ..Default::default() });
-        downloads.insert(5, DownloadStatus { app_id: 5, phase: P::Preparing, paused: false, ..Default::default() });
-
-        let run = |guard: &mut DesktopPlayGuard,
-                   downloads: &std::collections::HashMap<model::AppId, model::DownloadStatus>,
-                   allow: bool,
-                   edge: Option<(model::AppId, bool)>| {
-            let mut cmds = Vec::new();
-            let toast = guard.sync(downloads, allow, edge, |cmd| match cmd {
-                client::Command::PauseDownload { app_id } => cmds.push(("pause", app_id)),
-                client::Command::ResumeDownload { app_id } => cmds.push(("resume", app_id)),
-                _ => {}
-            });
-            (toast, cmds)
-        };
-
-        // Zero app id ignored.
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((0, true)));
-        assert!(!toast && cmds.is_empty());
-
-        // First game starts: pauses 1 and 5 only.
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((100, true)));
-        assert!(toast);
-        assert_eq!(cmds, vec![("pause", 1), ("pause", 5)]);
-        downloads.get_mut(&1).unwrap().paused = true;
-        downloads.get_mut(&5).unwrap().paused = true;
-
-        // Second game starts, then first game stops: still playing game 200 -> do NOT resume yet.
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((200, true)));
-        assert!(!toast && cmds.is_empty());
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((100, false)));
-        assert!(!toast && cmds.is_empty());
-
-        // User cancels app 5 and manually resumes app 1 while game 200 is still running.
-        downloads.remove(&5);
-        downloads.get_mut(&1).unwrap().paused = false;
-        let (toast, cmds) = run(&mut guard, &downloads, false, None);
-        assert!(!toast && cmds.is_empty(), "manual resume must not be re-paused during gameplay");
-
-        // Last game stops: app 1 already resumed, app 5 cancelled, app 2 was manually paused -> no spurious resumes.
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((200, false)));
-        assert!(!toast && cmds.is_empty());
-
-        // Live toggle of while_playing while a game is running pauses and resumes cleanly.
-        let (toast, cmds) = run(&mut guard, &downloads, true, Some((300, true)));
-        assert!(!toast && cmds.is_empty());
-        let (toast, cmds) = run(&mut guard, &downloads, false, None);
-        assert!(toast);
-        assert_eq!(cmds, vec![("pause", 1)]);
-        downloads.get_mut(&1).unwrap().paused = true;
-        let (toast, cmds) = run(&mut guard, &downloads, true, None);
-        assert!(!toast);
-        assert_eq!(cmds, vec![("resume", 1)]);
-
-        // Logout clears tracked games and auto-paused state so nothing resumes on a fresh session.
-        downloads.get_mut(&1).unwrap().paused = false;
-        let (toast, _) = run(&mut guard, &downloads, false, Some((301, true)));
-        assert!(toast);
-        downloads.get_mut(&1).unwrap().paused = true;
-        guard.clear();
-        let (toast, cmds) = run(&mut guard, &downloads, false, Some((301, false)));
-        assert!(!toast && cmds.is_empty());
-    }
-
-    #[test]
-    fn wave9_game_already_running_pauses_late_job_once_without_stealing_a_manual_pause() {
-        use model::{DownloadPhase as P, DownloadStatus as D};
-        let mut guard = DesktopPlayGuard::default();
-        let mut rows = std::collections::HashMap::new();
-        let mut sent = Vec::new();
-        let mut sync = |guard: &mut DesktopPlayGuard, rows: &_, edge| {
-            sent.clear();
-            guard.sync(rows, false, edge, |cmd| match cmd {
-                client::Command::PauseDownload { app_id } => sent.push((app_id, true)),
-                client::Command::ResumeDownload { app_id } => sent.push((app_id, false)),
-                _ => panic!("unexpected command"),
-            });
-            sent.clone()
-        };
-        assert!(sync(&mut guard, &rows, Some((30, true))).is_empty());
-        rows.insert(9, D { app_id: 9, phase: P::Downloading, ..Default::default() });
-        rows.insert(8, D { app_id: 8, phase: P::Downloading, paused: true, ..Default::default() });
-        assert_eq!(sync(&mut guard, &rows, None), [(9, true)]);
-        assert!(sync(&mut guard, &rows, None).is_empty());
-        rows.get_mut(&9).unwrap().paused = true;
-        assert!(sync(&mut guard, &rows, None).is_empty());
-        rows.get_mut(&9).unwrap().paused = false; // manually resumed
-        assert!(sync(&mut guard, &rows, None).is_empty());
-        rows.get_mut(&9).unwrap().paused = true; // user's pause
-        rows.insert(11, D { app_id: 11, phase: P::Preparing, ..Default::default() });
-        assert_eq!(sync(&mut guard, &rows, None), [(11, true)]);
-        assert_eq!(sync(&mut guard, &rows, Some((30, false))), [(11, false)]);
+    fn settings_publish_the_complete_policy_and_closed_window_fails_closed() {
+        let mut s = DownloadSettings { limit_bandwidth: true, limit_kbps: 712,
+            while_playing: true, schedule: true, schedule_from: 23, schedule_to: 6, ..Default::default() };
+        let p = s.throttle_policy(true);
+        assert_eq!(p.effective_limit_kbps(), 712);
+        assert!(p.allow_while_playing && p.auto_updates_enabled);
+        assert_eq!(p.allowed_window, Some(client::download::ScheduleWindow::from_hours(23, 6)));
+        s.schedule_to = 23;
+        assert!(!s.throttle_policy(true).auto_updates_enabled);
+        s.schedule = false;
+        assert!(s.throttle_policy(true).allowed_window.is_none());
     }
 
     #[test]

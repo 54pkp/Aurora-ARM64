@@ -3184,6 +3184,17 @@ fn system_rows(
     false
 }
 
+fn level_readout(current: Option<u8>) -> String {
+    current.map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"))
+}
+
+#[test]
+fn missing_host_level_is_not_a_zero_sample() {
+    assert_eq!(level_readout(None), "—");
+    assert_eq!(level_readout(Some(0)), "0%");
+    assert_eq!(level_readout(Some(57)), "57%");
+}
+
 fn level(
     rows: &mut DrawerRows<'_>,
     step: Step,
@@ -3195,13 +3206,14 @@ fn level(
     writable: bool,
 ) -> Option<u8> {
     let s = rows.s;
+    let writable = writable && current.is_some();
     let steam_skin = is_steam_skin(rows.ui.ctx());
     let rect = if steam_skin { steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
     if writable {
         rows.focus.mark_steppable(item);
     }
-    let value = current.map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
+    let value = level_readout(current);
     let (hit, bar) = if steam_skin {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
@@ -5349,7 +5361,7 @@ fn w18_qam_title_galley_scales_locally_and_right_reaches_the_visible_first_row()
         let (title, clip) = titles[0];
         let ink = Rect::from_min_size(title.pos, title.galley.size());
         assert!((title.galley.job.sections[0].format.font_id.size - 41.8).abs() < 0.01);
-        assert!((ink.center().y - 136.8).abs() < 0.01);
+        assert!((ink.center().y - (136.8 - super::steam_ui::chrome::header_height(screen, s))).abs() < 0.01);
         assert!(clip.intersect(qam.header_rect).contains_rect(ink));
         assert_eq!(focus.current, Some(if dir.is_some() { readout } else { gear.tab_id() }));
     }
