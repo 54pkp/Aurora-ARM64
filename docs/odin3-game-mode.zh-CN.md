@@ -899,3 +899,8 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`N07.08` 场景仍 FAIL（手续费仍不可用，parsed fee rules=0，无出售/写账户）；仅「诊断」子项 PASS**：临时脱敏 `RUST_LOG=client::market=debug` 在只读库存出售预览同一笔报价路径 4 次取得相同固定 `reason_code=wallet.assignment_unavailable`（19 个候选之一）；`market full quote authenticated=true` 后即被拒，无 `market parsed fee rules` 行（count 0）。只按「重试」，未上架/未确认/未出售、0 账户写入。不写 N07.08 已修复或 SSoT 通过，场景状态仍失败、计数不变。
 - **QA 事件（已解决，非产品失败）**：两次 W40B-02 导航探针 exit 1 为测试脚本焦点断言（焦点在 Play、随后 DOWN 直接到属性行，未写配置），恢复原生路径后成功。
 - **红线与末态**：DPU/LUT/enc35 增量 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；Sway PID 61791 全程未变（未重启），仅重启 `agy-qa-aurora.service` 热换；最终进程 215730 运行 `aurora.wave42d`（SHA-256 同上），末态 Home、`running_game=null`、`modal=null`、TUNIC 进程 0；临时 RUST_LOG 已逐字节还原（runner `baf9dc2b…`，mode 755，RUST_LOG 0），`553420.json` 已删回 ABSENT，正式包与默认开机项 0 改动。
+
+## Wave 42E 合入待验（P08 扩围）
+
+- 范围：slot-04 `0445f585` 的 P08 Tech Collections 原生审核与原子成员替换实现已合入（merge `5b22b0c5`）；i18n 集成修正 `ca1fd04f` 为 es/fr/ru/zh-CN 补齐 3 个键（`Create local collection` / `Before` / `After`），共 7 个允许文件 + 4 个 locale 文件。CI [51162892009](https://github.com/54pkp/Aurora-ARM64/actions/runs/51162892009)（head `ca1fd04f`）的 `linux-arm64-tests` 与 `linux-arm64` 双 Job 全绿；`aurora.wave42e`（86,370,256 B，SHA-256 `2fe40c1ebae5d7eea3da3ecda2c02177dabb9d9fff90f330af0f5594861d95be`）已原子热推到 `.aurora-qa-fast/`，保留 `42b/42d/42e` 三版。
+- **待实机 QA；不改任何 SSoT 状态与计数**：本轮只记录合入、制品与部署红线，不宣布 `P08` PASS；`P08` 及其子项状态维持原样。部署前后快照一致：DPU/LUT/enc35 计数 0；VDF 704、userdata 4085、正式包 84、boot 10 的摘要不变；Sway PID 61791 未变，活进程 215730 仍为 `aurora.wave42d`，未重启、未动正式包与默认开机项。实机验证后再按 QA 证据回填。
