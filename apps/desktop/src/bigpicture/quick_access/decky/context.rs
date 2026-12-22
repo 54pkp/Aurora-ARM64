@@ -471,6 +471,11 @@ pub(super) fn publish_standard_context(data: &mut Value) {
         .unwrap_or_else(|| i18n::language().steam_name());
     let locale = locale_for_language(language);
     let main_app = main_running_app_from_snapshot(data);
+    let lifetime = main_app.as_ref()
+        .and_then(|app| app.get("appid")?.as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .map(|id| app_lifetime_event(id, true))
+        .unwrap_or(Value::Null);
     let running_apps = match &main_app {
         Some(app) => json!([app]),
         None => json!([]),
@@ -484,6 +489,7 @@ pub(super) fn publish_standard_context(data: &mut Value) {
         obj.insert("locale".to_owned(), json!(locale));
         obj.insert("MainRunningApp".to_owned(), main_app.unwrap_or(Value::Null));
         obj.insert("RunningApps".to_owned(), running_apps);
+        obj.insert("appLifetime".to_owned(), lifetime);
         if let Some(store) = login_store {
             obj.insert("loginStore".to_owned(), store);
         } else {
@@ -661,16 +667,58 @@ pub(super) fn settings_snapshot(prefs: &crate::app::Prefs) -> Value {
     })
 }
 
-pub(super) fn perf_state_snapshot(prefs: &crate::app::Prefs) -> Value {
+// A requested frame cap, config default and last game override are not a measured
+// display mode. Unknown/ambiguous rates must be absent, not zero or a guess.
+fn insert_measured_refresh(out: &mut Value, mhz: Option<u32>) {
+    if let Some(mhz) = mhz.filter(|&v| (1_000..=1_000_000).contains(&v)) {
+        out["nRefreshRateHz"] = if mhz % 1000 == 0 {
+            json!(mhz / 1000)
+        } else {
+            json!(f64::from(mhz) / 1000.0)
+        };
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn measured_refresh(f: &Frame<'_>) -> Option<u32> {
+    use crate::odin_sway::feedback::Request;
+    // The existing read-only, bounded GET_OUTPUTS verifies the compositor peer.
+    // Never block the UI, request a mode change, or report virtual/dual output.
+    if client::store::preview_root().is_some() { return None; }
+    let request = Request::detect(false)?;
+    type Cache = (Option<Instant>, Option<(Instant, u32)>);
+    static CACHE: Mutex<Cache> = Mutex::new((None, None));
+    let now = Instant::now();
+    let mut cache = CACHE.try_lock().ok()?;
+    if cache.0.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2)) {
+        cache.0 = Some(now);
+        drop(f.app._rt.spawn(async move {
+            let rate = request.read_summary().await.and_then(|s| {
+                if !s.virtual_active && s.internal_active != s.external_active { s.refresh_mhz } else { None }
+            });
+            if let Ok(mut state) = CACHE.lock() && state.0 == Some(now) {
+                state.1 = rate.map(|mhz| (now, mhz));
+            }
+        }));
+    }
+    cache.1.filter(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(4)).map(|(_, mhz)| mhz)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn measured_refresh(_: &Frame<'_>) -> Option<u32> { None }
+
+pub(super) fn perf_state_snapshot(prefs: &crate::app::Prefs, refresh_mhz: Option<u32>) -> Value {
     let overlay_level: u8 = match prefs.fps_counter {
         crate::builtin::settings::FpsCorner::Off => 0,
         _ => 1,
     };
-    json!({
+    let mut out = json!({
         "bFpsLimitEnabled": prefs.cap_fps,
         "nOverlayLevel": overlay_level,
         "bAllowTearing": false,
-    })
+    });
+    insert_measured_refresh(&mut out, refresh_mhz);
+    out
 }
 
 pub(super) fn audio_state_snapshot(prefs: &crate::app::Prefs) -> Value {
@@ -680,7 +728,7 @@ pub(super) fn audio_state_snapshot(prefs: &crate::app::Prefs) -> Value {
     })
 }
 
-pub(super) fn display_state_snapshot(screen_val: &Value, brightness: Option<f32>) -> Value {
+pub(super) fn display_state_snapshot(screen_val: &Value, brightness: Option<f32>, refresh_mhz: Option<u32>) -> Value {
     let mut out = json!({
         "uiScale": screen_val.get("uiScale").cloned().unwrap_or_else(|| json!(1.0)),
     });
@@ -693,6 +741,7 @@ pub(super) fn display_state_snapshot(screen_val: &Value, brightness: Option<f32>
     if let Some(fl) = brightness {
         out["flBrightness"] = json!(fl);
     }
+    insert_measured_refresh(&mut out, refresh_mhz);
     out
 }
 
@@ -747,6 +796,7 @@ pub(super) fn live_playback(f: &mut Frame<'_>) -> Playback {
 
 fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
     let (battery, brightness) = cached_sysfs_telemetry();
+    let refresh_mhz = measured_refresh(f);
     let (downloads, downloads_paused) = downloads_snapshot(&f.app.state);
     let plugins = plugins_snapshot(&super::cached_active_plugin_names());
     if let Some(obj) = data.as_object_mut() {
@@ -755,23 +805,14 @@ fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
         obj.insert("networkState".to_owned(), network_state_snapshot(&f.app.state.link));
         obj.insert(
             "displayState".to_owned(),
-            display_state_snapshot(screen_val, brightness),
+            display_state_snapshot(screen_val, brightness, refresh_mhz),
         );
         obj.insert("audioState".to_owned(), audio_state_snapshot(&f.app.prefs));
-        obj.insert("perfState".to_owned(), perf_state_snapshot(&f.app.prefs));
+        obj.insert("perfState".to_owned(), perf_state_snapshot(&f.app.prefs, refresh_mhz));
         obj.insert("systemInfo".to_owned(), system_info_snapshot());
         obj.insert("downloads".to_owned(), downloads);
         obj.insert("downloadsPaused".to_owned(), Value::Bool(downloads_paused));
         obj.insert("settings".to_owned(), settings_snapshot(&f.app.prefs));
-        if let Some(appid) = obj
-            .get("game")
-            .and_then(|g| g.get("appid"))
-            .and_then(Value::as_u64)
-            .and_then(|id| u32::try_from(id).ok())
-            .filter(|&id| id != 0)
-        {
-            obj.insert("appLifetime".to_owned(), app_lifetime_event(appid, true));
-        }
     }
 }
 
@@ -825,10 +866,6 @@ pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback) -> 
 /// telemetry or target-game fields between `prev` and `next`.
 pub(super) fn telemetry_diff(prev: &Value, next: &Value) -> Option<serde_json::Map<String, Value>> {
     const KEYS: &[&str] = &[
-        "game",
-        "runtime",
-        "MainRunningApp",
-        "RunningApps",
         "plugins",
         "batteryState",
         "networkState",
@@ -850,23 +887,21 @@ pub(super) fn telemetry_diff(prev: &Value, next: &Value) -> Option<serde_json::M
             diff.insert(key.to_owned(), val.clone());
         }
     }
-    let old_appid = prev
-        .get("game")
-        .and_then(|g| g.get("appid"))
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-        .filter(|&id| id != 0);
-    let new_appid = next
-        .get("game")
-        .and_then(|g| g.get("appid"))
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-        .filter(|&id| id != 0);
-    if old_appid != new_appid {
-        if let Some(id) = new_appid {
-            diff.insert("appLifetime".to_owned(), app_lifetime_event(id, true));
-        } else if let Some(id) = old_appid {
-            diff.insert("appLifetime".to_owned(), app_lifetime_event(id, false));
+    // Patch consumers merge shallowly. Sending changed keys independently can
+    // retain an old target on ambiguous/unknown playback when runtime is absent.
+    let targets = ["game", "runtime", "MainRunningApp", "RunningApps"];
+    if targets.iter().any(|&k| prev.get(k) != next.get(k)) {
+        let old_id = RunningGameContext::from_snapshot(prev).map(|g| g.app_id);
+        let next_id = RunningGameContext::from_snapshot(next).map(|g| g.app_id);
+        let main = main_running_app_from_snapshot(next);
+        diff.insert("game".into(), if main.is_some() { next["game"].clone() } else { Value::Null });
+        diff.insert("runtime".into(), next.get("runtime").cloned().unwrap_or(Value::Null));
+        diff.insert("RunningApps".into(), main.as_ref().map_or_else(|| json!([]), |m| json!([m])));
+        diff.insert("MainRunningApp".into(), main.unwrap_or(Value::Null));
+        if old_id != next_id {
+            let event = next_id.map(|id| app_lifetime_event(id, true))
+                .or_else(|| old_id.map(|id| app_lifetime_event(id, false)));
+            diff.insert("appLifetime".into(), event.unwrap_or(Value::Null));
         }
     }
     (!diff.is_empty()).then_some(diff)
@@ -2432,6 +2467,46 @@ mod tests {
     }
 
     #[test]
+    fn wave12b_actual_output_rate_only_and_same_value_on_both_surfaces() {
+        let prefs = crate::app::Prefs::default();
+        for (mhz, expected) in [
+            (None, None), (Some(0), None), (Some(u32::MAX), None),
+            (Some(59_940), Some(json!(59.94))), (Some(120_000), Some(json!(120))),
+        ] {
+            for v in [display_state_snapshot(&json!({}), None, mhz), perf_state_snapshot(&prefs, mhz)] {
+                assert_eq!(v.get("nRefreshRateHz"), expected.as_ref());
+            }
+        }
+    }
+
+    #[test]
+    fn wave12b_target_patch_replaces_all_projections_and_reports_exit() {
+        fn shot(game: Value, running: Option<bool>) -> Value {
+            let mut v = json!({"readOnly": true, "game": game});
+            if let Some(r) = running { v["runtime"] = json!({"running": r}); }
+            publish_standard_context(&mut v);
+            v
+        }
+        let steam = shot(json!({"appid": 21, "display_name": "Steam", "app_type": GAME}), Some(true));
+        let shortcut = shot(json!({"appid": 41, "display_name": "Shortcut", "app_type": SHORTCUT}), Some(true));
+        let idle = shot(Value::Null, Some(false));
+        let ambiguous = shot(Value::Null, None);
+        for (from, to, id, running) in [
+            (&idle, &steam, 21, true), (&steam, &shortcut, 41, true),
+            (&shortcut, &idle, 41, false), (&shortcut, &ambiguous, 41, false),
+        ] {
+            let patch = telemetry_diff(from, to).unwrap();
+            for key in ["game", "runtime", "MainRunningApp", "RunningApps"] {
+                assert_eq!(patch.get(key), Some(&to[key]));
+            }
+            assert_eq!(patch["appLifetime"], app_lifetime_event(id, running));
+            assert!(telemetry_diff(to, to).is_none());
+        }
+        assert!(idle["appLifetime"].is_null());
+        assert!(ambiguous["MainRunningApp"].is_null());
+    }
+
+    #[test]
     fn live_telemetry_helpers_populate_plugins_network_downloads_settings_and_diffs() {
         let plugins = plugins_snapshot(&[
             "Vela".into(),
@@ -2500,6 +2575,7 @@ mod tests {
             "plugins": [{"name": "Vela"}],
         });
         let next = json!({
+            "readOnly": true,
             "game": {"appid": 70300, "display_name": "VVVVVV"},
             "runtime": {"running": true},
             "batteryState": {"bHasBattery": true, "percent": 79},

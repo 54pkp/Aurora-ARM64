@@ -1,0 +1,373 @@
+//! Linux display-only recording. No capture request is issued during discovery.
+//! Each user-enabled capture owns one connection, one bounded SHM allocation
+//! and one encoder. Empty/locked/unsupported outputs fail rather than trying
+//! PipeWire, a camera, another session or a different screen mid-recording.
+use super::{RecordingQuality, VideoEncoder, RING_SEGMENT_SECS, media_command};
+use std::{fs::File, io::{self, Write}, os::{fd::{AsFd, AsRawFd, RawFd}, unix::fs::FileExt},
+    path::{Path, PathBuf}, process::{Child, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
+    thread::{self, JoinHandle}, time::{Duration, Instant}};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool}};
+use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as frame,
+    zwlr_screencopy_manager_v1 as manager};
+
+const FPS: u32 = 30;
+const TICK: Duration = Duration::from_millis(20);
+const TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_FRAME: usize = 128 * 1024 * 1024;
+type Result<T> = io::Result<T>;
+
+pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, usize) }
+
+/// Probe with synthetic pixels, not a capture. An encoder in `-encoders` (notably
+/// V4L2) can be compiled in without a usable device. Fall through in that case.
+pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
+    let list = tempfile::tempfile().ok()?;
+    let mut query = media_command(path);
+    query.args(["-hide_banner", "-encoders"]).stdin(Stdio::null())
+        .stdout(list.try_clone().ok()?).stderr(Stdio::null());
+    if !finish_child(&mut query.spawn().ok()?, TIMEOUT) { return None; }
+    let size = list.metadata().ok()?.len().min(1024*1024) as usize;
+    let mut bytes = vec![0u8; size]; list.read_exact_at(&mut bytes, 0).ok()?;
+    let list = String::from_utf8_lossy(&bytes);
+    VideoEncoder::candidates(&list).find(|e| {
+        let mut cmd = media_command(path);
+        cmd.args(["-hide_banner", "-v", "error", "-nostdin", "-f", "rawvideo",
+            "-pix_fmt", "yuv420p", "-s", "64x64", "-i", "pipe:0", "-frames:v", "1",
+            "-c:v", e.name(), "-f", "null", "-"]);
+        let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            else { return false; };
+        let written = child.stdin.take().is_some_and(|mut s| {
+            set_nonblock(s.as_raw_fd()).and_then(|_| send(&mut s, &[128; 6144], &AtomicBool::new(false))).is_ok()
+        });
+        let ok = finish_child(&mut child, TIMEOUT);
+        written && ok
+    })
+}
+
+fn finish_child(child: &mut Child, wait: Duration) -> bool {
+    drop(child.stdin.take());
+    let until = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if Instant::now() < until => thread::sleep(TICK),
+            _ => { let _ = child.kill(); let _ = child.wait(); return false; }
+        }
+    }
+}
+
+pub(super) struct Capture { stop: Arc<AtomicBool>, worker: Option<JoinHandle<Result<()>>> }
+impl Capture {
+    pub(super) fn start(path: &Path, encoder: VideoEncoder, quality: RecordingQuality, target: Target) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false)); let flag = stop.clone();
+        let (ready, rx) = mpsc::sync_channel(1); let bin=path.to_owned();
+        let worker = thread::Builder::new().name("aurora-rec-screencopy".into())
+            .spawn(move || record(&flag, &bin, encoder, quality, target, ready))?;
+        let mut handle = Self { stop, worker: Some(worker) };
+        // Do not acknowledge capture until the compositor granted a frame and FFmpeg accepted it.
+        if rx.recv_timeout(TIMEOUT + TICK).is_err() {
+            handle.finish(); return Err(io::Error::other("native recording unavailable"));
+        }
+        Ok(handle)
+    }
+    pub(super) fn running(&self) -> bool { self.worker.as_ref().is_some_and(|h| !h.is_finished()) }
+    pub(super) fn finish(&mut self) -> bool {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().is_none_or(|h| h.join().is_ok_and(|s| s.is_ok()))
+    }
+}
+impl Drop for Capture { fn drop(&mut self) { self.finish(); } }
+
+fn cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, "recording stopped") }
+fn check(stop: &AtomicBool, deadline: Instant) -> Result<()> {
+    if stop.load(Ordering::Acquire) { Err(cancelled()) }
+    else if Instant::now() >= deadline { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+}
+fn set_nonblock(fd: RawFd) -> Result<()> {
+    // SAFETY: an owned, live descriptor; only its status flags are modified.
+    let old = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if old < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, old | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+fn poll(fd: RawFd, events: i16) -> Result<i16> {
+    let mut p = libc::pollfd { fd, events, revents: 0 };
+    // SAFETY: one valid mutable pollfd; bounded waits keep stop responsive.
+    if unsafe { libc::poll(&mut p, 1, TICK.as_millis() as i32) } < 0 {
+        let e=io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted { return Err(e); }
+        return Ok(0);
+    }
+    if p.revents & (libc::POLLERR|libc::POLLHUP|libc::POLLNVAL) != 0 {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    Ok(p.revents)
+}
+fn send(out: &mut std::process::ChildStdin, mut src: &[u8], stop: &AtomicBool) -> Result<()> {
+    let until=Instant::now()+TIMEOUT;
+    while !src.is_empty() {
+        check(stop, until)?;
+        match out.write(src) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => src=&src[n..],
+            Err(e) if e.kind()==io::ErrorKind::Interrupted => {},
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock => { poll(out.as_raw_fd(),libc::POLLOUT)?; },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Spec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
+impl Spec {
+    fn pix_fmt(self) -> Result<&'static str> {
+        if !cfg!(target_endian = "little") { return Err(io::Error::other("unsupported endianness")); }
+        match self.format { wl_shm::Format::Argb8888 => Ok("bgra"), wl_shm::Format::Xrgb8888 => Ok("bgr0"),
+            wl_shm::Format::Abgr8888 => Ok("rgba"), wl_shm::Format::Xbgr8888 => Ok("rgb0"),
+            _ => Err(io::Error::other("unsupported screencopy format")) }
+    }
+    fn size(self) -> Result<usize> {
+        if self.width == 0 || self.height == 0 || self.width>16384 || self.height>16384
+            || self.stride<self.width*4 { return Err(io::Error::other("invalid screencopy geometry")); }
+        (self.stride as usize).checked_mul(self.height as usize).filter(|&n| n <= MAX_FRAME)
+            .ok_or_else(|| io::Error::other("invalid screencopy stride"))
+    }
+}
+#[derive(Default)]
+struct Output { global: u32, object: Option<wl_output::WlOutput>, name: String, current: bool }
+#[derive(Default)]
+struct State {
+    outputs: Vec<Output>, selected: Option<u32>, shm: Option<wl_shm::WlShm>,
+    manager: Option<manager::ZwlrScreencopyManagerV1>, syncs: u32,
+    spec: Option<Spec>, invert: bool, ready: bool, failed: bool,
+}
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
+        match e {
+            wl_registry::Event::Global { name, interface, version } if version>=1 => match interface.as_str() {
+                "wl_shm" if s.shm.is_none() => s.shm=Some(r.bind(name,1,q,())),
+                // v1 offers exactly one shared-memory layout and uses ready/failed as the copy fence.
+                "zwlr_screencopy_manager_v1" if s.manager.is_none() => s.manager=Some(r.bind(name,1,q,())),
+                "wl_output" => {
+                    let o=r.bind(name,version.min(4),q,name);
+                    s.outputs.push(Output{ global:name,object:Some(o),..Default::default() });
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if s.selected==Some(name) { s.failed=true; }
+                s.outputs.retain(|o| o.global!=name);
+            },
+            _=>{}
+        }
+    }
+}
+impl Dispatch<wl_output::WlOutput,u32> for State {
+    fn event(s:&mut Self,_:&wl_output::WlOutput,e:wl_output::Event,id:&u32,_:&Connection,_:&QueueHandle<Self>) {
+        let Some(o)=s.outputs.iter_mut().find(|o|o.global==*id) else {return;};
+        match e {
+            wl_output::Event::Name{name} => o.name=name,
+            wl_output::Event::Mode{flags:WEnum::Value(f),..} if f.contains(wl_output::Mode::Current) => o.current=true,
+            _=>{}
+        }
+    }
+}
+impl Dispatch<wl_callback::WlCallback,()> for State {
+    fn event(s:&mut Self,_:&wl_callback::WlCallback,_:wl_callback::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {s.syncs+=1;}
+}
+wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(State: ignore manager::ZwlrScreencopyManagerV1);
+impl Dispatch<frame::ZwlrScreencopyFrameV1,()> for State {
+    fn event(s:&mut Self,_:&frame::ZwlrScreencopyFrameV1,e:frame::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+        match e {
+            frame::Event::Buffer{format:WEnum::Value(format),width,height,stride} => {
+                s.spec=Some(Spec{format,width,height,stride});
+            }
+            frame::Event::Flags{flags} => s.invert=match flags {
+                WEnum::Value(f)=>f.contains(frame::Flags::YInvert),WEnum::Unknown(n)=>n&1!=0},
+            frame::Event::Ready{..}=>s.ready=true,
+            frame::Event::Failed=>s.failed=true,
+            _=>{}
+        }
+    }
+}
+
+fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool,
+        done:impl Fn(&State)->bool) -> Result<()> {
+    use wayland_client::backend::WaylandError;
+    let deadline=Instant::now()+TIMEOUT;
+    loop {
+        check(stop,deadline)?;
+        q.dispatch_pending(s).map_err(io::Error::other)?;
+        if s.failed {return Err(io::Error::other("display denied or interrupted capture"));}
+        if done(s) { return Ok(()); }
+        let mut interest=libc::POLLIN;
+        match conn.flush() {
+            Ok(())=>{},
+            Err(WaylandError::Io(e)) if e.kind()==io::ErrorKind::WouldBlock=>interest|=libc::POLLOUT,
+            Err(e)=>return Err(io::Error::other(e)),
+        }
+        let Some(read)=q.prepare_read() else { continue; };
+        if poll(conn.as_fd().as_raw_fd(),interest)? & libc::POLLIN !=0 {
+            match read.read() {
+                Ok(_)=>{},
+                Err(WaylandError::Io(e)) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
+                Err(e)=>return Err(io::Error::other(e)),
+            }
+        }
+    }
+}
+struct Shared {
+    spec: Spec, file: File, pool: wl_shm_pool::WlShmPool, buffer: wl_buffer::WlBuffer, pixels: Vec<u8>
+}
+impl Shared {
+    fn new(shm:&wl_shm::WlShm,q:&QueueHandle<State>,spec:Spec)->Result<Self>{
+        let n=spec.size()?; spec.pix_fmt()?;
+        let file=tempfile::tempfile()?;
+        file.set_len(n as u64)?;
+        let pool=shm.create_pool(file.as_fd(),n as i32,q,());
+        let buffer=pool.create_buffer(0,spec.width as i32,spec.height as i32,spec.stride as i32,spec.format,q,());
+        Ok(Self{spec,file,pool,buffer,pixels:vec![0;n]})
+    }
+    fn feed(&mut self,out:&mut std::process::ChildStdin,stop:&AtomicBool)->Result<()> {
+        self.file.read_exact_at(&mut self.pixels,0)?;
+        let row=self.spec.width as usize*4;
+        if self.spec.stride as usize==row { return send(out,&self.pixels,stop); }
+        for bytes in self.pixels.chunks_exact(self.spec.stride as usize){send(out,&bytes[..row],stop)?;}
+        Ok(())
+    }
+}
+impl Drop for Shared {fn drop(&mut self){self.buffer.destroy();self.pool.destroy();}}
+
+fn ffmpeg_args(spec:Spec,invert:bool,encoder:VideoEncoder,quality:RecordingQuality,target:&Target)
+    -> Result<Vec<std::ffi::OsString>> {
+    let mut args=Vec::<std::ffi::OsString>::new();
+    let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
+    add(&["-hide_banner","-loglevel","error","-nostdin","-y","-protocol_whitelist","pipe",
+        "-f","rawvideo","-pix_fmt",spec.pix_fmt()?,"-video_size",&format!("{}x{}",spec.width,spec.height),
+        "-framerate",&FPS.to_string(),"-use_wallclock_as_timestamps","1","-i","pipe:0","-an","-map","0:v:0"]);
+    // Leave orientation alone unless advertised by the compositor. Subsampled
+    // encoders require even dimensions; pad rather than crop the last row.
+    if invert {add(&["-vf","vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2"]); }
+    else {add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2"]); }
+    add(&["-c:v",encoder.name(),"-pix_fmt","yuv420p","-r",&FPS.to_string()]);
+    match encoder {
+        VideoEncoder::X264=>add(&["-preset","ultrafast","-crf",quality.crf()]),
+        _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
+    }
+    let out = match target {
+        Target::Manual(out)=>{add(&["-f","matroska"]);out}
+        Target::Ring(out,limit)=>{
+            add(&["-force_key_frames",&format!("expr:gte(t,n_forced*{RING_SEGMENT_SECS})"),
+                "-g",&(FPS*RING_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",
+                &RING_SEGMENT_SECS.to_string(),"-segment_wrap",&limit.max(&1).to_string(),
+                "-segment_format","mpegts","-reset_timestamps","1"]);out
+        }
+    };
+    args.push(out.as_os_str().to_owned());
+    Ok(args)
+}
+
+struct Encoder { child: Child }
+impl Encoder {
+    fn start(path:&Path,spec:Spec,invert:bool,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
+        let args=ffmpeg_args(spec,invert,e,quality,t)?;
+        let mut child=media_command(path).args(args).stdin(Stdio::piped())
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        if let Err(e)=child.stdin.as_ref().ok_or_else(|| io::Error::other("missing pipe"))
+            .and_then(|s|set_nonblock(s.as_raw_fd())) {
+            let _=child.kill();let _=child.wait();return Err(e);
+        }
+        Ok(Self{child})
+    }
+}
+impl Drop for Encoder { fn drop(&mut self){finish_child(&mut self.child,TIMEOUT);} }
+
+fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQuality,target:Target,
+          ready:mpsc::SyncSender<()>) -> Result<()> {
+    let conn=Connection::connect_to_env().map_err(io::Error::other)?;
+    let mut q=conn.new_event_queue::<State>();let qh=q.handle();let mut s=State::default();
+    let display=conn.display(); let _registry=display.get_registry(&qh,());
+    // Two bounded barriers: discover globals, then receive output names/modes.
+    for seq in 1..=2 {display.sync(&qh,());pump(&conn,&mut q,&mut s,stop,|s|s.syncs>=seq)?;}
+    let scoped=s.outputs.iter().filter(|o|o.current);
+    let output=scoped.clone().find(|o|o.name=="DSI-1").or_else(||scoped.into_iter().next())
+        .ok_or_else(||io::Error::other("no active output"))?;
+    let object=output.object.clone().ok_or_else(||io::Error::other("lost output"))?;
+    s.selected=Some(output.global);
+    let mgr=s.manager.take().ok_or_else(||io::Error::other("no compositor screencopy grant"))?;
+    let shm=s.shm.take().ok_or_else(||io::Error::other("no shared-memory protocol"))?;
+    let mut shared:Option<Shared>=None;
+    let mut encoder:Option<(Encoder,bool)>=None;
+    let mut ready=Some(ready);
+    let result=(|| {
+        while !stop.load(Ordering::Acquire) {
+            let next=Instant::now()+Duration::from_nanos(1_000_000_000/FPS as u64);
+            s.spec=None;s.ready=false;s.invert=false;
+            let frame=mgr.capture_output(0,&object,&qh,());
+            pump(&conn,&mut q,&mut s,stop,|s|s.spec.is_some())?;
+            let spec=s.spec.ok_or_else(||io::Error::other("missing shared-memory format"))?;
+            if shared.is_none(){shared=Some(Shared::new(&shm,&qh,spec)?);}
+            let bytes=shared.as_mut().ok_or_else(||io::Error::other("no frame storage"))?;
+            if bytes.spec!=spec{return Err(io::Error::other("capture output changed layout"));}
+            frame.copy(&bytes.buffer);
+            pump(&conn,&mut q,&mut s,stop,|s|s.ready)?;
+            // Protocol v1 ready is the read fence. Finish reading/feeding all
+            // bytes before requesting the next frame on the very same storage.
+            frame.destroy();
+            if encoder.is_none(){encoder=Some((Encoder::start(path,spec,s.invert,codec,quality,&target)?, s.invert));}
+            let (enc,flip)=encoder.as_mut().ok_or_else(||io::Error::other("no encoder"))?;
+            if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
+            let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
+            bytes.feed(out,stop)?;
+            if enc.child.try_wait()?.is_some(){return Err(io::Error::other("encoder stopped"));}
+            if let Some(ack)=ready.take(){ack.send(()).map_err(io::Error::other)?;}
+            if let Some(delay)=next.checked_duration_since(Instant::now()) {thread::sleep(delay);}
+        }
+        Ok(())
+    })();
+    let stopped=result.as_ref().is_err_and(|e|e.kind()==io::ErrorKind::Interrupted)
+        && stop.load(Ordering::Acquire);
+    let flushed=encoder.as_mut().is_some_and(|(enc,_)|finish_child(&mut enc.child,TIMEOUT));
+    if !stopped {result?;}
+    if !flushed{return Err(io::Error::other("encoder did not finalize video"));}
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn spec(format:wl_shm::Format)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
+    #[test] fn geometry_pixel_order_flip_and_bounded_mux() {
+        for (fmt,name) in [(wl_shm::Format::Argb8888,"bgra"),(wl_shm::Format::Abgr8888,"rgba"),
+            (wl_shm::Format::Xrgb8888,"bgr0"),(wl_shm::Format::Xbgr8888,"rgb0")] {
+            let desc=spec(fmt);assert_eq!(desc.pix_fmt().unwrap(),name);
+            assert_eq!(desc.size().unwrap(),(640*4+8)*480);
+            for flip in [false,true] {
+                let args=ffmpeg_args(desc,flip,VideoEncoder::X264,RecordingQuality::Medium,
+                    &Target::Ring("ring_%06d.ts".into(),8)).unwrap();
+                let args:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
+                assert!(args.windows(2).any(|p|p==["-pix_fmt",name]));
+                assert!(args.windows(2).any(|p|p==["-segment_time","15"]));
+                assert!(args.windows(2).any(|p|p==["-segment_wrap","8"]));
+                assert_eq!(args.iter().any(|s|s.starts_with("vflip")),flip);
+            }
+        }
+        assert!(Spec{stride:200,..spec(wl_shm::Format::Argb8888)}.size().is_err());
+        assert!(Spec{stride:u32::MAX,..spec(wl_shm::Format::Argb8888)}.size().is_err());
+    }
+    #[test] fn encoder_eof_flush_and_stalled_encoder_are_both_reaped() {
+        let sh=Path::new("/bin/sh");
+        let mut flush=media_command(sh).args(["-c","read unused || exit 0"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        assert!(finish_child(&mut flush,TIMEOUT));assert!(flush.try_wait().unwrap().is_some());
+        let mut stuck=media_command(sh).args(["-c","exec sleep 30"]).spawn().unwrap();
+        assert!(!finish_child(&mut stuck,Duration::from_millis(1)));
+        assert!(stuck.try_wait().unwrap().is_some());
+    }
+}

@@ -440,6 +440,22 @@ mod tests {
     }
 
     #[test]
+    fn narrow_full_battery_hero_keeps_external_input_and_temperature_visible() {
+        let ctx = egui::Context::default();
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(155.0, 70.0));
+        let pair = "4.9\u{00a0}W · 32.0\u{00a0}°C";
+        let detail = format!("100% · {} · {pair}", t!("Fully charged"));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
+            draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
+                percent: Some(100), full: true, charging: false, fault: false,
+                detail: &detail, compact_detail: Some(pair),
+            });
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|item| has_full_visible_text(&item.shape, item.clip_rect, pair)));
+    }
+
+    #[test]
     fn m4_performance_uses_injected_thermal_status_without_registering_an_action() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let rect = Rect::from_min_size(Pos2::new(320.0, 100.0), vec2(252.0, 66.0));

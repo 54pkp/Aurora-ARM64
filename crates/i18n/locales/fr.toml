@@ -5106,3 +5106,6 @@
 "Trust plugin for session" = "Faire confiance à l’extension pour cette session"
 "Only reviewed plugin actions are trusted until this view closes." = "Seules les actions vérifiées de l’extension sont approuvées jusqu’à la fermeture de cette vue."
 "Power changes require confirmation" = "Les changements de réglage d’alimentation nécessitent une confirmation"
+
+# Wave 12B slot-01 i18n keys
+"Turnip change could not be verified. Check the setting before retrying." = "La modification de Turnip n’a pas pu être vérifiée. Vérifiez le réglage avant de réessayer."

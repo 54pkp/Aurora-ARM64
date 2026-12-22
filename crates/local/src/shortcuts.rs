@@ -63,6 +63,449 @@ pub fn refresh_plugin_metadata<T>(
     view.extend(snapshot.into_iter().filter(|(_, origin)| origin.owned_by(plugin)));
 }
 
+/// Subscriber and publisher use identical path and argument validation; this
+/// is metadata validation only, not permission to run a program.
+pub mod plugin_fields {
+    pub const MAX_PATH_BYTES: usize = 1024;
+    pub const MAX_ARGS_BYTES: usize = 1024;
+    pub const MAX_ARGS_TOKENS: usize = 64;
+
+    const FORBIDDEN_ROOTS: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
+    const FORBIDDEN_BINARIES: &[&str] = &[
+        "/bin/su",
+        "/bin/sh",
+        "/bin/bash",
+        "/bin/dash",
+        "/bin/zsh",
+        "/usr/bin/su",
+        "/usr/bin/sudo",
+        "/usr/bin/pkexec",
+        "/usr/bin/doas",
+        "/usr/bin/env",
+        "/usr/bin/sh",
+        "/usr/bin/bash",
+        "/usr/bin/dash",
+        "/usr/bin/zsh",
+    ];
+    const ALLOWED_ICON_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "ico"];
+
+    pub fn has_invisible(s: &str) -> bool {
+        s.chars().any(|c| {
+            c.is_control()
+                || (c.is_whitespace() && c != ' ')
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+    }
+
+    fn validate_posix_path(raw: &str, allow_trailing_slash: bool) -> Option<String> {
+        if raw.is_empty()
+            || raw.len() > MAX_PATH_BYTES
+            || raw.contains('\0')
+            || raw.trim() != raw
+            || has_invisible(raw)
+        {
+            return None;
+        }
+        if raw
+            .chars()
+            .any(|c| {
+                matches!(
+                    c,
+                    '\\' | '"' | '\'' | '`' | ';' | '|' | '&' | '$' | '<' | '>' | '*' | '?' | '%' | '{' | '}' | '!' | '#'
+                )
+            })
+        {
+            return None;
+        }
+        if !raw.starts_with('/') {
+            return None;
+        }
+        let path = if allow_trailing_slash && raw.len() > 1 && raw.ends_with('/') {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
+        };
+        if path == "/" || path.ends_with('/') {
+            return None;
+        }
+        let mut segments = path[1..].split('/');
+        let first = segments.next()?;
+        if first.is_empty() || matches!(first, "." | "..") {
+            return None;
+        }
+        for seg in segments {
+            if seg.is_empty() || matches!(seg, "." | "..") {
+                return None;
+            }
+        }
+        if FORBIDDEN_ROOTS
+            .iter()
+            .any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
+        {
+            return None;
+        }
+        Some(path.to_owned())
+    }
+
+    pub fn validate_exe(raw: &str) -> Option<String> {
+        let path = validate_posix_path(raw, false)?;
+        if FORBIDDEN_BINARIES.contains(&path.as_str()) {
+            return None;
+        }
+        Some(path)
+    }
+
+    pub fn validate_start_dir(raw: &str) -> Option<String> {
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        validate_posix_path(raw, true)
+    }
+
+    pub fn validate_icon(raw: &str) -> Option<String> {
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        let path = validate_posix_path(raw, false)?;
+        let file_name = path.rsplit('/').next()?;
+        let (stem, ext) = file_name.rsplit_once('.')?;
+        if stem.is_empty() || !ALLOWED_ICON_EXTS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
+            return None;
+        }
+        Some(path)
+    }
+
+    pub fn validate_desktop_entry(raw: &str) -> Option<String> {
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        if raw.len() > MAX_PATH_BYTES || raw.contains('\0') || raw.trim() != raw || has_invisible(raw) {
+            return None;
+        }
+        if raw.starts_with('/') {
+            let path = validate_posix_path(raw, false)?;
+            let file_name = path.rsplit('/').next()?;
+            let (stem, ext) = file_name.rsplit_once('.')?;
+            if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
+                return None;
+            }
+            return Some(path);
+        }
+        if raw.contains("..")
+            || !raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        let (stem, ext) = raw.rsplit_once('.')?;
+        if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
+            return None;
+        }
+        Some(raw.to_owned())
+    }
+
+    fn has_traversal_segment(s: &str) -> bool {
+        s.split(['/', '\\']).any(|seg| seg == "..")
+    }
+
+    fn valid_launch_token(token: &str) -> bool {
+        if token.to_ascii_lowercase().contains("%command%") || has_traversal_segment(token) {
+            return false;
+        }
+        if let Some((key, val)) = token.split_once('=')
+            && (has_traversal_segment(key) || has_traversal_segment(val))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn validate_launch_options(raw: &str) -> Option<String> {
+        if raw.len() > MAX_ARGS_BYTES || raw.contains('\0') || has_invisible(raw) {
+            return None;
+        }
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        if raw.contains('`')
+            || raw.contains('$')
+            || raw.contains('\\')
+            || raw.to_ascii_lowercase().contains("%command%")
+        {
+            return None;
+        }
+        let mut quote: Option<char> = None;
+        let mut token = String::new();
+        let mut has_token = false;
+        let mut tokens = 0usize;
+        for c in raw.chars().chain(std::iter::once(' ')) {
+            match quote {
+                Some(q) if c == q => {
+                    quote = None;
+                    has_token = true;
+                }
+                Some(_) => {
+                    token.push(c);
+                    has_token = true;
+                }
+                None if c == '"' || c == '\'' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                None
+                    if matches!(
+                        c,
+                        ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '!' | '#' | '*' | '?' | '~'
+                    ) =>
+                {
+                    return None;
+                }
+                None if c.is_whitespace() => {
+                    if has_token {
+                        tokens += 1;
+                        if tokens > MAX_ARGS_TOKENS || !valid_launch_token(&token) {
+                            return None;
+                        }
+                        token.clear();
+                        has_token = false;
+                    }
+                }
+                None => {
+                    token.push(c);
+                    has_token = true;
+                }
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        Some(raw.trim().to_owned())
+    }
+}
+
+/// Bounds and filename are shared with the Aurora-private Decky metadata writer.
+pub const MAX_PLUGIN_FILE_BYTES: u64 = 512 * 1024;
+
+pub fn plugin_shortcut_owner_tag(owner: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"aurora.decky.shortcuts.owner.v1\0");
+    hash.update(owner.to_le_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+/// Return existing user-owned desktop metadata only, never its contents or
+/// permission to launch it. Unsupported platforms return None (Decky is Linux).
+pub fn validate_user_desktop_entry(home: &Path, desktop_entry: &str) -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    { private_plugin_store::desktop(home, desktop_entry) }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    { let _ = (home, desktop_entry); None }
+}
+
+/// Read one account's private, metadata-only projection. No VDF discovery, no
+/// account enumeration, no store creation, no fallback to another account.
+pub fn load_plugin_shortcuts(config_root: &Path, owner_steam_id: u64) -> Vec<(Shortcut, ShortcutOrigin)> {
+    let dirs = directories::BaseDirs::new();
+    try_load_plugin_shortcuts(config_root, owner_steam_id, dirs.as_ref().map(|d| d.home_dir()))
+        .unwrap_or_default()
+}
+
+/// Fallible variant for a host that must distinguish an empty snapshot from
+/// broken storage. The home directory is supplied by the host, never an RPC.
+pub fn try_load_plugin_shortcuts(
+    config_root: &Path, owner_steam_id: u64, home: Option<&Path>,
+) -> std::io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    { private_plugin_store::load(config_root, owner_steam_id, home) }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    { let _ = (config_root, owner_steam_id, home); Err(std::io::ErrorKind::Unsupported.into()) }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod private_plugin_store {
+    use super::*;
+    use serde::Deserialize;
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    unsafe extern "C" { fn geteuid() -> u32; }
+    fn uid() -> u32 { unsafe { geteuid() } }
+    fn bad() -> io::Error { io::ErrorKind::InvalidData.into() }
+
+    #[derive(Clone, Copy)]
+    enum Kind { Directory, Metadata }
+
+    // Every untrusted component is a single basename, relative to a pinned
+    // directory. The metadata-only open never reads a .desktop file or device.
+    #[cfg(target_arch = "aarch64")]
+    fn child(dir: &File, name: &OsStr, kind: Kind) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | match kind {
+            Kind::Directory => OFlags::PATH | OFlags::DIRECTORY,
+            Kind::Metadata => OFlags::PATH,
+        };
+        openat(dir, name, flags, Mode::empty()).map(File::from).map_err(Into::into)
+    }
+
+    // The local crate links rustix on ARM64 only. On Linux x86_64 use its
+    // native openat ABI directly. Do not use these ABI values on other targets.
+    #[cfg(target_arch = "x86_64")]
+    fn child(dir: &File, name: &OsStr, kind: Kind) -> io::Result<File> {
+        use std::ffi::{CString, c_char, c_int};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" { fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int; }
+        let name = CString::new(name.as_bytes()).map_err(|_| bad())?;
+        const NOFOLLOW: c_int = 0o400000;
+        const CLOEXEC: c_int = 0o2000000;
+        const PATH: c_int = 0o10000000;
+        const DIRECTORY: c_int = 0o200000;
+        let flags = NOFOLLOW | CLOEXEC | match kind {
+            Kind::Directory => PATH | DIRECTORY, Kind::Metadata => PATH,
+        };
+        let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
+    }
+
+    fn pin_dir(path: &Path) -> io::Result<File> {
+        if !path.is_absolute() || path.parent().is_none() { return Err(bad()); }
+        let mut dir = File::open("/")?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => (),
+                Component::Normal(name) => dir = child(&dir, name, Kind::Directory)?,
+                _ => return Err(bad()),
+            }
+        }
+        Ok(dir)
+    }
+
+    fn verify_dir(dir: &File, forbidden_mode: u32) -> io::Result<()> {
+        let m = dir.metadata()?;
+        if !m.is_dir() || m.uid() != uid() || m.mode() & forbidden_mode != 0 { return Err(bad()); }
+        Ok(())
+    }
+
+    pub(super) fn desktop(home: &Path, entry: &str) -> Option<PathBuf> {
+        if entry.is_empty() || entry.len() > plugin_fields::MAX_PATH_BYTES || entry.contains("..")
+            || entry.split('/').any(|p| p == ".") || entry.contains("//")
+            || ["/proc","/dev","/sys","/boot","/etc","/root"].iter().any(|p| home.starts_with(p))
+        { return None; }
+        let applications = home.join(".local/share/applications");
+        let raw = Path::new(entry);
+        let name = raw.file_name()?.to_str()?;
+        if entry != name && !raw.is_absolute() { return None; }
+        if raw.is_absolute() && raw != applications.join(name) { return None; }
+        if raw.as_os_str().as_encoded_bytes().ends_with(b"/") { return None; }
+        if !name.strip_suffix(".desktop").is_some_and(|stem| !stem.is_empty()
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        { return None; }
+        let mut dir = pin_dir(home).ok()?;
+        verify_dir(&dir, 0o022).ok()?;
+        for segment in [".local", "share", "applications"] {
+            dir = child(&dir, segment.as_ref(), Kind::Directory).ok()?;
+            verify_dir(&dir, 0o022).ok()?;
+        }
+        let m = child(&dir, name.as_ref(), Kind::Metadata).ok()?.metadata().ok()?;
+        (m.is_file() && m.nlink() == 1 && m.uid() == uid() && m.mode() & 0o022 == 0)
+            .then(|| applications.join(name))
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Store { format: u32, owner_tag: String, records: Vec<Row> }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Row {
+        appid: u32, plugin: String, #[serde(default)] source_plugin: String, name: String,
+        exe: String, start_dir: String, launch_options: String, icon: String,
+        #[serde(default)] desktop_entry: String,
+    }
+
+    fn data(root: &Path, tag: &str) -> io::Result<Vec<u8>> {
+        let root = pin_dir(root)?;
+        verify_dir(&root, 0o077)?;
+        let dir = child(&root, "decky-shortcuts".as_ref(), Kind::Directory)?;
+        verify_dir(&dir, 0o077)?;
+        let name = format!("{tag}.json");
+        let entry = child(&dir, name.as_ref(), Kind::Metadata)?;
+        let m = entry.metadata()?;
+        if !m.is_file() || m.uid() != uid() || m.nlink() != 1 || m.mode() & 0o077 != 0
+            || m.len() > MAX_PLUGIN_FILE_BYTES { return Err(bad()); }
+        use std::os::fd::AsRawFd;
+        // Only the trusted procfs handle for our pinned, verified regular file
+        // is reopened for reading; no RPC/path component enters this string.
+        let file = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        let actual = file.metadata()?;
+        if actual.dev() != m.dev() || actual.ino() != m.ino() || actual.uid() != uid()
+            || actual.nlink() != 1 || actual.mode() & 0o077 != 0 || !actual.is_file()
+            || actual.len() != m.len() { return Err(bad()); }
+        let mut bytes = Vec::new();
+        file.take(MAX_PLUGIN_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != m.len() { return Err(bad()); }
+        Ok(bytes)
+    }
+
+    pub(super) fn load(root: &Path, owner: u64, home: Option<&Path>) -> io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
+        if owner == 0 { return Err(bad()); }
+        let tag = plugin_shortcut_owner_tag(owner);
+        let bytes = match data(root, &tag) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            result => result?,
+        };
+        let rows: Store = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if rows.format != 1 || rows.owner_tag != tag || rows.records.len() > 1024 { return Err(bad()); }
+        let mut ids = HashSet::new();
+        let mut entries = HashSet::new();
+        let mut counts = HashMap::new();
+        let mut projected = Vec::new();
+        for r in rows.records {
+            if r.appid <= 0x8000_0000 || !ids.insert(r.appid) || r.plugin.is_empty()
+                || (!r.source_plugin.is_empty() && r.source_plugin != r.plugin)
+                || r.plugin.len() > 192 || r.plugin.trim() != r.plugin || plugin_fields::has_invisible(&r.plugin)
+            { return Err(bad()); }
+            let count = counts.entry(r.plugin.clone()).or_insert(0usize);
+            *count += 1;
+            if *count > 256 { return Err(bad()); }
+            if !matches!(r.plugin.as_str(), "Armada Emulation" | "Armada Store")
+                || r.source_plugin.is_empty() { continue; }
+            if r.name.trim().is_empty() || r.name.trim() != r.name || r.name.len() > 256
+                || plugin_fields::has_invisible(&r.name)
+                || plugin_fields::validate_exe(&r.exe).as_deref() != Some(r.exe.as_str())
+                || plugin_fields::validate_start_dir(&r.start_dir).as_deref() != Some(r.start_dir.as_str())
+                || plugin_fields::validate_icon(&r.icon).as_deref() != Some(r.icon.as_str())
+                || plugin_fields::validate_launch_options(&r.launch_options).as_deref() != Some(r.launch_options.as_str())
+            { return Err(bad()); }
+            let desktop_entry = if r.desktop_entry.is_empty() { String::new() } else {
+                // A stale/uninstalled desktop file is not currently projectable.
+                let Some(path) = home.and_then(|h| desktop(h, &r.desktop_entry)) else { continue };
+                let name = path.file_name().and_then(OsStr::to_str).ok_or_else(bad)?.to_owned();
+                if !entries.insert((r.plugin.clone(), name.clone())) { return Err(bad()); }
+                name
+            };
+            projected.push((Shortcut { name: r.name, exe: r.exe, start_dir: r.start_dir,
+                launch_options: r.launch_options, icon: r.icon, hidden: false, app_id: r.appid },
+                ShortcutOrigin::Plugin { source_plugin: r.source_plugin, desktop_entry }));
+        }
+        Ok(projected)
+    }
+}
+
 /// One non-Steam game from Steam's list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shortcut {

@@ -144,6 +144,29 @@ fn floating_field(
     (field.is_finite() && field.is_positive()).then_some(field)
 }
 
+// Reserve the actual candidate-aware keyboard height first. If a large IME
+// leaves less room than the normal draft bar, shrink only the bar; if even
+// one usable line won't fit, leave the field visible instead of covering it.
+fn draft_band(screen: Rect, keyboard: f32, desired: f32, top: bool,
+              avoid: Option<Rect>, scale: f32) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !keyboard.is_finite()
+        || !desired.is_finite() || !scale.is_finite() || scale <= 0.0 { return None; }
+    let keyboard = keyboard.clamp(0.0, screen.height());
+    let field = avoid.map(|r| r.intersect(screen)).filter(|r| r.is_finite() && r.is_positive());
+    let (start, end) = if top {
+        let start = screen.top() + keyboard;
+        let limit = field.map_or(screen.bottom(), |r| r.top() - 4.0 * scale);
+        (start, (start + desired).min(limit).min(screen.bottom()))
+    } else {
+        let end = screen.bottom() - keyboard;
+        let limit = field.map_or(screen.top(), |r| r.bottom() + 4.0 * scale);
+        ((end - desired).max(limit).max(screen.top()), end)
+    };
+    (end - start >= 40.0 * scale).then(|| Rect::from_min_max(
+        pos2(screen.left(), start), pos2(screen.right(), end),
+    ))
+}
+
 fn xwayland_fallback_allowed() -> bool {
     std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
         // The fallback is a Wayland virtual keyboard, never an X11 injector.
@@ -565,7 +588,15 @@ impl Editor {
     }
 
     pub(super) fn change(&mut self, status: Status) {
-        if self.status == status {
+        if self.status == status || self.closed && !self.submit {
+            return;
+        }
+        if status == Status::Lost {
+            // A terminal owner/worker loss may race a pending RT submit.
+            // Keep the original callback identity for one cancellation, never
+            // redirect the draft to a replacement field or virtual keyboard.
+            self.cancel();
+            self.status = status;
             return;
         }
         self.wait_started = Instant::now();
@@ -824,6 +855,7 @@ impl Editor {
 
     pub(super) fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, keys: &mut Vec<Press>) {
         if self.closed {
+            keys.clear();
             return;
         }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
@@ -908,107 +940,101 @@ impl Editor {
         // If neither side fits (large IME or centered field), choose the
         // larger free region instead of reverting to a fixed obscuring side.
         let dock_top = osk::dock_at_top(&self.osk, screen);
-        let box_ = if dock_top {
-            let y0 = (screen.top() + osk_h).min(screen.bottom() - box_h).max(screen.top());
-            Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + box_h).min(screen.bottom())))
-        } else {
-            let top = (screen.bottom() - osk_h).clamp(screen.top(), screen.bottom());
-            Rect::from_min_max(
-                pos2(screen.left(), (top - box_h).max(screen.top())),
-                pos2(screen.right(), top),
-            )
-        };
-        p.rect_filled(box_, 0.0, skin.bar_bg);
-        if let Some(seam) = skin.bar_seam {
-            let stroke = Stroke::new(1.0, seam);
-            p.hline(box_.x_range(), box_.top(), stroke);
-            p.hline(box_.x_range(), box_.bottom(), stroke);
-        }
-        let custom_desc = self
-            .steamworks
-            .as_ref()
-            .map(|sw| sw.session.description())
-            .filter(|d| !d.is_empty());
-        let header = if self.too_long {
-            t!("Text too long")
-        } else if let Some(desc) = custom_desc {
-            desc
-        } else {
-            t!("Game keyboard")
-        };
-        let caption_y = if multiline { box_.top() + 34.0 * s } else { box_.center().y };
-        let caption = paint::line(
-            p,
-            pos2(box_.left() + 30.0 * s, caption_y),
-            Align2::LEFT_CENTER,
-            header,
-            w::font_semibold(24.0 * s),
-            skin.header_text,
-            box_.width() * 0.30,
-        );
-        if multiline {
-            paint::line(
+        if let Some(box_) = draft_band(screen, osk_h, box_h, dock_top, self.osk.avoid_rect, s) {
+            let clipped = p.with_clip_rect(p.clip_rect().intersect(box_));
+            let p = &clipped;
+            p.rect_filled(box_, 0.0, skin.bar_bg);
+            if let Some(seam) = skin.bar_seam {
+                let stroke = Stroke::new(1.0, seam);
+                p.hline(box_.x_range(), box_.top(), stroke);
+                p.hline(box_.x_range(), box_.bottom(), stroke);
+            }
+            let custom_desc = self
+                .steamworks
+                .as_ref()
+                .map(|sw| sw.session.description())
+                .filter(|d| !d.is_empty());
+            let header = if self.too_long {
+                t!("Text too long")
+            } else if let Some(desc) = custom_desc {
+                desc
+            } else {
+                t!("Game keyboard")
+            };
+            let caption_y = if multiline { box_.top() + 34.0 * s } else { box_.center().y };
+            let caption = paint::line(
                 p,
-                pos2(box_.left() + 30.0 * s, caption.bottom() + 18.0 * s),
+                pos2(box_.left() + 30.0 * s, caption_y),
                 Align2::LEFT_CENTER,
-                t!("Shift + Enter: new line"),
-                w::font(16.0 * s),
-                skin.hint_text,
+                header,
+                w::font_semibold(24.0 * s),
+                skin.header_text,
                 box_.width() * 0.30,
             );
-        }
-        let field_left = if multiline {
-            (caption.right() + 25.0 * s).max(box_.left() + box_.width() * 0.30 + 48.0 * s)
-        } else {
-            caption.right() + 25.0 * s
-        };
-        let field = Rect::from_min_max(
-            pos2(field_left, box_.top() + 14.0 * s),
-            pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
-        );
-        let field_r = paint::radius(skin.field_radius * s);
-        p.rect_filled(field, field_r, skin.field_bg);
-        if let Some(border) = skin.field_border {
-            p.rect_stroke(field, field_r, Stroke::new(1.5, border), StrokeKind::Inside);
-        }
-        let field_theme = skin.field_theme(t);
-        let masked_draft: String;
-        let visible_draft = if self.is_password() {
-            masked_draft = self
-                .draft
-                .chars()
-                .map(|c| if c == '\n' { '\n' } else { '•' })
-                .collect();
-            masked_draft.as_str()
-        } else {
-            self.draft.as_str()
-        };
-        if multiline {
-            paint_multiline_field(
-                p,
-                field.shrink2(vec2(18.0 * s, 10.0 * s)),
-                visible_draft,
-                t!("Enter text to insert into the game"),
-                w::font(22.0 * s),
-                &field_theme,
-                now,
-                true,
-                self.osk.caret,
-                self.osk.selected_all,
+            if multiline {
+                paint::line(
+                    p,
+                    pos2(box_.left() + 30.0 * s, caption.bottom() + 18.0 * s),
+                    Align2::LEFT_CENTER,
+                    t!("Shift + Enter: new line"),
+                    w::font(16.0 * s),
+                    skin.hint_text,
+                    box_.width() * 0.30,
+                );
+            }
+            let field_left = if multiline {
+                (caption.right() + 25.0 * s).max(box_.left() + box_.width() * 0.30 + 48.0 * s)
+            } else {
+                caption.right() + 25.0 * s
+            };
+            let field = Rect::from_min_max(
+                pos2(field_left, box_.top() + 14.0 * s),
+                pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
             );
-        } else {
-            osk::paint_single_line_field(
-                p,
-                field.shrink2(vec2(18.0 * s, 2.0 * s)),
-                visible_draft,
-                t!("Enter text to insert into the game"),
-                w::font(23.0 * s),
-                &field_theme,
-                now,
-                true,
-                self.osk.caret,
-                self.osk.selected_all,
-            );
+            let field_r = paint::radius(skin.field_radius * s);
+            p.rect_filled(field, field_r, skin.field_bg);
+            if let Some(border) = skin.field_border {
+                p.rect_stroke(field, field_r, Stroke::new(1.5, border), StrokeKind::Inside);
+            }
+            let field_theme = skin.field_theme(t);
+            let masked_draft: String;
+            let visible_draft = if self.is_password() {
+                masked_draft = self
+                    .draft
+                    .chars()
+                    .map(|c| if c == '\n' { '\n' } else { '•' })
+                    .collect();
+                masked_draft.as_str()
+            } else {
+                self.draft.as_str()
+            };
+            if multiline {
+                paint_multiline_field(
+                    p,
+                    field.shrink2(vec2(18.0 * s, 10.0 * s)),
+                    visible_draft,
+                    t!("Enter text to insert into the game"),
+                    w::font(22.0 * s),
+                    &field_theme,
+                    now,
+                    true,
+                    self.osk.caret,
+                    self.osk.selected_all,
+                );
+            } else {
+                osk::paint_single_line_field(
+                    p,
+                    field.shrink2(vec2(18.0 * s, 2.0 * s)),
+                    visible_draft,
+                    t!("Enter text to insert into the game"),
+                    w::font(23.0 * s),
+                    &field_theme,
+                    now,
+                    true,
+                    self.osk.caret,
+                    self.osk.selected_all,
+                );
+            }
         }
         let spelling = self.osk.draft_spelling();
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
@@ -1680,6 +1706,50 @@ mod tests {
         let float_reply = float_sub.steamworks_reply.expect("floating dismiss reply");
         assert!(float_reply.floating);
         assert_eq!(float_reply.key.request_id, 44);
+    }
+
+    #[test]
+    fn w12_candidate_expansion_reserves_game_field_on_both_docks() {
+        let screen = Rect::from_min_size(pos2(40.0, 20.0), vec2(1920.0, 1080.0));
+        for top in [false, true] {
+            let field = if top {
+                Rect::from_min_size(pos2(100.0, 628.0), vec2(150.0, 60.0))
+            } else {
+                Rect::from_min_size(pos2(100.0, 428.0), vec2(150.0, 60.0))
+            };
+            for panel in [500.0, 544.0] {
+                let bar = draft_band(screen, panel, 168.0, top, Some(field), 1.0).unwrap();
+                assert!(screen.contains_rect(bar));
+                assert!(if top { bar.bottom() <= field.top() - 4.0 } else { bar.top() >= field.bottom() + 4.0 });
+            }
+            assert!(draft_band(screen, 600.0, 168.0, top, Some(field), 1.0).is_none());
+        }
+    }
+
+    #[test]
+    fn w12_late_target_loss_cancels_exact_pending_reply_without_retrying_input() {
+        use osk::OverlayAction::{Char, Submit};
+        for floating in [false, true] {
+            let req = SteamworksTextInputRequest {
+                app_id: 7, pid: 11, request_id: 37, token: "fixture".into(),
+                floating, password: false, multiline: false, description: String::new(),
+                char_max: 64, existing_text: "Original".into(), rect: None,
+            };
+            let key = req.key();
+            let mut e = Editor::for_steamworks(req);
+            e.change(Status::Active);
+            assert!(e.apply_actions(&[Char('!'), Submit]));
+            e.change(Status::Lost);
+            e.change(Status::Active); // late worker notification must not reopen a retired request
+            let sub = e.take_submission().unwrap();
+            assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+            let reply = sub.steamworks_reply.unwrap();
+            assert_eq!(reply.key, key);
+            assert_eq!(reply.floating, floating);
+            assert!(!reply.submitted);
+            assert_eq!(reply.text, if floating { "" } else { "Original" });
+            assert!(e.take_submission().is_none() && e.cancel_steamworks_reply().is_none());
+        }
     }
 
     #[test]

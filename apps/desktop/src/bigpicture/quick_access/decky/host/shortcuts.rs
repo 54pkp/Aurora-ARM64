@@ -11,18 +11,26 @@
 use super::super::context::title;
 use super::super::grants::is_npu_plugin;
 use super::super::inventory::{Plugin, Status, displayable};
-use local::shortcuts::{ShortcutOrigin, refresh_plugin_metadata, retain_after_plugin_removal};
+use local::shortcuts::{
+    ShortcutOrigin, plugin_shortcut_owner_tag as owner_hash, refresh_plugin_metadata,
+    retain_after_plugin_removal, try_load_plugin_shortcuts, validate_user_desktop_entry,
+    MAX_PLUGIN_FILE_BYTES as MAX_FILE_BYTES,
+};
+use local::shortcuts::plugin_fields::{
+    has_invisible, validate_desktop_entry, validate_exe, validate_icon, validate_launch_options, validate_start_dir,
+};
+#[cfg(test)]
+use local::shortcuts::plugin_fields::{MAX_PATH_BYTES, MAX_ARGS_BYTES, MAX_ARGS_TOKENS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fs::{self, DirBuilder};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,36 +39,12 @@ const FORMAT_VERSION: u32 = 1;
 const SHORTCUT_ID_BIT: u32 = 0x8000_0000;
 const MAX_SHORTCUTS_PER_PLUGIN: usize = 256;
 const MAX_SHORTCUTS_TOTAL: usize = 1024;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_NAME_BYTES: usize = 256;
-const MAX_PATH_BYTES: usize = 1024;
-const MAX_ARGS_BYTES: usize = 1024;
-const MAX_ARGS_TOKENS: usize = 64;
 #[cfg(test)]
 const NPU: &str = "Odin3 NPU Power";
 
 const SHORTCUTS_DIR: &CStr = c"decky-shortcuts";
-const OWNER_DOMAIN: &[u8] = b"aurora.decky.shortcuts.owner.v1\0";
 const APPID_DOMAIN: &[u8] = b"aurora.decky.shortcuts.appid.v1\0";
-
-const FORBIDDEN_ROOTS: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
-const FORBIDDEN_BINARIES: &[&str] = &[
-    "/bin/su",
-    "/bin/sh",
-    "/bin/bash",
-    "/bin/dash",
-    "/bin/zsh",
-    "/usr/bin/su",
-    "/usr/bin/sudo",
-    "/usr/bin/pkexec",
-    "/usr/bin/doas",
-    "/usr/bin/env",
-    "/usr/bin/sh",
-    "/usr/bin/bash",
-    "/usr/bin/dash",
-    "/usr/bin/zsh",
-];
-const ALLOWED_ICON_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "ico"];
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -133,6 +117,7 @@ struct StoredFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     List,
+    Reload,
     Add {
         name: String,
         exe: String,
@@ -177,12 +162,13 @@ pub(super) enum Operation {
 
 impl Operation {
     pub(super) fn is_mutating(&self) -> bool {
-        !matches!(self, Self::List)
+        !matches!(self, Self::List | Self::Reload)
     }
 
     pub(super) fn grant_method(&self) -> &'static str {
         match self {
             Self::List => "aurora_shortcut_list",
+            Self::Reload => "aurora_shortcut_reload",
             Self::Add { .. } => "aurora_shortcut_add",
             Self::Update { .. } => "aurora_shortcut_update",
             Self::SetName { .. } => "aurora_shortcut_set_name",
@@ -196,7 +182,7 @@ impl Operation {
 
     pub(super) fn canonical_args(&self) -> Vec<Value> {
         match self {
-            Self::List => Vec::new(),
+            Self::List | Self::Reload => Vec::new(),
             Self::Add {
                 name,
                 exe,
@@ -290,6 +276,7 @@ fn canonical_object(mut entries: Vec<(&str, Value)>) -> Value {
 #[derive(Clone, Debug)]
 pub(super) struct Context {
     config_root: PathBuf,
+    user_home: Option<PathBuf>,
     check_preview: bool,
     owner: u64,
     plugin_name: String,
@@ -321,6 +308,7 @@ impl Context {
         }
         Some(Self {
             config_root: client::store::config_dir(),
+            user_home: directories::BaseDirs::new().map(|d| d.home_dir().to_owned()),
             check_preview: true,
             owner,
             plugin_name: plugin.name.clone(),
@@ -331,7 +319,7 @@ impl Context {
         self.check_preview && client::store::preview_root().is_some()
     }
 
-    pub(super) fn execute(&self, op: Operation) -> Result<Value, Error> {
+    pub(super) fn execute(&self, mut op: Operation) -> Result<Value, Error> {
         if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || is_npu_plugin(&self.plugin_name) {
             return Err(Error::Unavailable);
         }
@@ -340,13 +328,32 @@ impl Context {
         if !operation_is_valid(&op) {
             return Err(Error::Invalid);
         }
+        // Resolve metadata references at execution time, after any approval delay.
+        // Persist one spelling for a desktop ID and its exact absolute equivalent.
+        let entry = match &mut op {
+            Operation::Add { desktop_entry, .. } => Some(desktop_entry),
+            Operation::Update { desktop_entry, .. } => desktop_entry.as_mut(),
+            _ => None,
+        };
+        if let Some(entry) = entry
+            && !entry.is_empty()
+        {
+            let verified = validate_user_desktop_entry(self.user_home.as_deref().ok_or(Error::Invalid)?, entry)
+                .ok_or(Error::Invalid)?;
+            *entry = verified.file_name().and_then(|n| n.to_str()).ok_or(Error::Invalid)?.to_owned();
+        }
+        // Existing clients already call list_plugin_shortcuts after a refresh.
+        let reviewed = matches!(self.plugin_name.as_str(), "Armada Emulation" | "Armada Store");
+        if matches!(&op, Operation::Reload) || (reviewed && matches!(&op, Operation::List)) {
+            return self.reload_owned();
+        }
         // list_owned takes the same store lock. Never nest it under the writer lock.
         if matches!(&op, Operation::List) {
             return serde_json::to_value(self.list_owned()?).map_err(|_| Error::Storage);
         }
         let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
         match op {
-            Operation::List => unreachable!("read handled above"),
+            Operation::List | Operation::Reload => unreachable!("read handled above"),
             Operation::Add {
                 name,
                 exe,
@@ -374,6 +381,7 @@ impl Context {
                     &start_dir,
                     &launch_options,
                     &desktop_entry,
+                    self.user_home.as_deref(),
                 ) {
                     let appid = existing.appid;
                     let changed = existing.name != name
@@ -439,7 +447,7 @@ impl Context {
                     && file
                         .records
                         .iter()
-                        .any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name) && r.desktop_entry == *de)
+                        .any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name) && same_desktop_reference(&r.desktop_entry, de, self.user_home.as_deref()))
                 {
                     return Err(Error::Invalid);
                 }
@@ -502,6 +510,31 @@ impl Context {
                 Ok(Value::Bool(true))
             }
         }
+    }
+
+    // A reload is a replacement projection, not permission to launch, mutate, or
+    // consume a client-provided set of rows. Never return the account-wide snapshot.
+    fn reload_owned(&self) -> Result<Value, Error> {
+        if !matches!(self.plugin_name.as_str(), "Armada Emulation" | "Armada Store") {
+            return Err(Error::Unavailable);
+        }
+        let snapshot = try_load_plugin_shortcuts(&self.config_root, self.owner, self.user_home.as_deref())
+            .map_err(|_| Error::Storage)?;
+        let mut owned = Vec::new();
+        refresh_plugin_metadata(&mut owned, &self.plugin_name, snapshot);
+        if owned.iter().any(|(row, _)| validate_name(&row.name).as_deref() != Some(row.name.as_str())) {
+            return Err(Error::Storage);
+        }
+        owned.sort_by(|(a, _), (b, _)| a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)).then_with(|| a.app_id.cmp(&b.app_id)));
+        Ok(Value::Array(owned.into_iter().filter_map(|(row, origin)| {
+            let ShortcutOrigin::Plugin { source_plugin, desktop_entry } = origin else { return None };
+            Some(json!({
+                "appid": row.app_id, "name": row.name, "exe": row.exe, "start_dir": row.start_dir,
+                "launch_options": row.launch_options, "icon": row.icon, "plugin": &source_plugin,
+                "source_plugin": &source_plugin, "desktop_entry": desktop_entry
+            }))
+        }).collect()))
     }
 
     /// List all shortcuts owned by this plugin as typed records with verified
@@ -579,6 +612,13 @@ impl Context {
     }
 }
 
+fn same_desktop_reference(stored: &str, requested: &str, home: Option<&Path>) -> bool {
+    stored == requested || (!stored.is_empty() && !requested.is_empty()
+        && home.and_then(|h| validate_user_desktop_entry(h, stored))
+            .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            .as_deref() == Some(requested))
+}
+
 fn find_idempotent_match_mut<'a>(
     records: &'a mut [PluginShortcut],
     plugin: &str,
@@ -587,11 +627,12 @@ fn find_idempotent_match_mut<'a>(
     start_dir: &str,
     launch_options: &str,
     desktop_entry: &str,
+    home: Option<&Path>,
 ) -> Option<&'a mut PluginShortcut> {
     if !desktop_entry.is_empty()
         && let Some(idx) = records
             .iter()
-            .position(|r| r.is_owned_by(plugin) && r.desktop_entry == desktop_entry)
+            .position(|r| r.is_owned_by(plugin) && same_desktop_reference(&r.desktop_entry, desktop_entry, home))
     {
         return Some(&mut records[idx]);
     }
@@ -608,6 +649,7 @@ fn find_idempotent_match_mut<'a>(
 pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
     match method {
         "list_plugin_shortcuts"
+        | "reload_plugin_shortcuts"
         | "add_shortcut"
         | "update_shortcut"
         | "set_shortcut_name"
@@ -623,6 +665,7 @@ pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
 pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Error> {
     let obj = args.as_object().ok_or(Error::Invalid)?;
     match method {
+        "reload_plugin_shortcuts" if obj.is_empty() => Ok(Operation::Reload),
         "list_plugin_shortcuts" => {
             if !obj.is_empty() {
                 return Err(Error::Invalid);
@@ -811,7 +854,7 @@ fn optional_canonical(value: &Option<String>, validate: fn(&str) -> Option<Strin
 
 fn operation_is_valid(op: &Operation) -> bool {
     match op {
-        Operation::List => true,
+        Operation::List | Operation::Reload => true,
         Operation::Add {
             name,
             exe,
@@ -869,23 +912,6 @@ fn operation_is_valid(op: &Operation) -> bool {
     }
 }
 
-fn has_invisible(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || (c.is_whitespace() && c != ' ')
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{061c}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{feff}'
-            )
-    })
-}
-
 fn validate_name(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_NAME_BYTES || raw.contains('\0') || has_invisible(raw) {
         return None;
@@ -899,209 +925,6 @@ fn validate_name(raw: &str) -> Option<String> {
         return None;
     }
     Some(clean.to_owned())
-}
-
-fn validate_posix_path(raw: &str, allow_trailing_slash: bool) -> Option<String> {
-    if raw.is_empty()
-        || raw.len() > MAX_PATH_BYTES
-        || raw.contains('\0')
-        || raw.trim() != raw
-        || has_invisible(raw)
-    {
-        return None;
-    }
-    if raw
-        .chars()
-        .any(|c| {
-            matches!(
-                c,
-                '\\' | '"' | '\'' | '`' | ';' | '|' | '&' | '$' | '<' | '>' | '*' | '?' | '%' | '{' | '}' | '!' | '#'
-            )
-        })
-    {
-        return None;
-    }
-    if !raw.starts_with('/') {
-        return None;
-    }
-    let path = if allow_trailing_slash && raw.len() > 1 && raw.ends_with('/') {
-        &raw[..raw.len() - 1]
-    } else {
-        raw
-    };
-    if path == "/" || path.ends_with('/') {
-        return None;
-    }
-    let mut segments = path[1..].split('/');
-    let first = segments.next()?;
-    if first.is_empty() || matches!(first, "." | "..") {
-        return None;
-    }
-    for seg in segments {
-        if seg.is_empty() || matches!(seg, "." | "..") {
-            return None;
-        }
-    }
-    if FORBIDDEN_ROOTS
-        .iter()
-        .any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
-    {
-        return None;
-    }
-    Some(path.to_owned())
-}
-
-fn validate_exe(raw: &str) -> Option<String> {
-    let path = validate_posix_path(raw, false)?;
-    if FORBIDDEN_BINARIES.contains(&path.as_str()) {
-        return None;
-    }
-    Some(path)
-}
-
-fn validate_start_dir(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return Some(String::new());
-    }
-    validate_posix_path(raw, true)
-}
-
-fn validate_icon(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return Some(String::new());
-    }
-    let path = validate_posix_path(raw, false)?;
-    let file_name = path.rsplit('/').next()?;
-    let (stem, ext) = file_name.rsplit_once('.')?;
-    if stem.is_empty() || !ALLOWED_ICON_EXTS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
-        return None;
-    }
-    Some(path)
-}
-
-fn validate_desktop_entry(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return Some(String::new());
-    }
-    if raw.len() > MAX_PATH_BYTES || raw.contains('\0') || raw.trim() != raw || has_invisible(raw) {
-        return None;
-    }
-    if raw.starts_with('/') {
-        let path = validate_posix_path(raw, false)?;
-        let file_name = path.rsplit('/').next()?;
-        let (stem, ext) = file_name.rsplit_once('.')?;
-        if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
-            return None;
-        }
-        return Some(path);
-    }
-    if raw.contains("..")
-        || !raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return None;
-    }
-    let (stem, ext) = raw.rsplit_once('.')?;
-    if stem.is_empty() || !ext.eq_ignore_ascii_case("desktop") {
-        return None;
-    }
-    Some(raw.to_owned())
-}
-
-fn has_traversal_segment(s: &str) -> bool {
-    s.split(['/', '\\']).any(|seg| seg == "..")
-}
-
-fn valid_launch_token(token: &str) -> bool {
-    if token.to_ascii_lowercase().contains("%command%") || has_traversal_segment(token) {
-        return false;
-    }
-    if let Some((key, val)) = token.split_once('=')
-        && (has_traversal_segment(key) || has_traversal_segment(val))
-    {
-        return false;
-    }
-    true
-}
-
-fn validate_launch_options(raw: &str) -> Option<String> {
-    if raw.len() > MAX_ARGS_BYTES || raw.contains('\0') || has_invisible(raw) {
-        return None;
-    }
-    if raw.is_empty() {
-        return Some(String::new());
-    }
-    if raw.contains('`')
-        || raw.contains('$')
-        || raw.contains('\\')
-        || raw.to_ascii_lowercase().contains("%command%")
-    {
-        return None;
-    }
-    let mut quote: Option<char> = None;
-    let mut token = String::new();
-    let mut has_token = false;
-    let mut tokens = 0usize;
-    for c in raw.chars().chain(std::iter::once(' ')) {
-        match quote {
-            Some(q) if c == q => {
-                quote = None;
-                has_token = true;
-            }
-            Some(_) => {
-                token.push(c);
-                has_token = true;
-            }
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                has_token = true;
-            }
-            None
-                if matches!(
-                    c,
-                    ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '!' | '#' | '*' | '?' | '~'
-                ) =>
-            {
-                return None;
-            }
-            None if c.is_whitespace() => {
-                if has_token {
-                    tokens += 1;
-                    if tokens > MAX_ARGS_TOKENS || !valid_launch_token(&token) {
-                        return None;
-                    }
-                    token.clear();
-                    has_token = false;
-                }
-            }
-            None => {
-                token.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    Some(raw.trim().to_owned())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn owner_hash(owner: u64) -> String {
-    let mut h = Sha256::new();
-    h.update(OWNER_DOMAIN);
-    h.update(owner.to_le_bytes());
-    hex_lower(&h.finalize())
 }
 
 fn owner_file_cstr(owner: u64) -> Result<CString, ()> {
@@ -1230,27 +1053,39 @@ fn is_private_file(st: &libc::stat) -> bool {
         && (st.st_size as u64) <= MAX_FILE_BYTES
 }
 
-fn open_private_dir(path: &Path) -> Result<Option<OwnedFd>, ()> {
-    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| ())?;
-    let raw = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return if last_errno() == Some(libc::ENOENT) {
-            Ok(None)
-        } else {
-            Err(())
+/// The trusted root name comes from Aurora, but no path component is a grant
+/// to follow a redirect. Create a missing directory only below a safe, owned
+/// parent and always reopen it relative to the same pinned descriptor.
+fn private_root_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, ()> {
+    use std::path::Component;
+    if !path.is_absolute() || path.parent().is_none() { return Err(()); }
+    let mut parent: OwnedFd = fs::File::open("/").map_err(|_| ())?.into();
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(n) => CString::new(n.as_bytes()).map_err(|_| ())?,
+            _ => return Err(()),
         };
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let open = || unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        let mut raw = open();
+        if raw < 0 && last_errno() == Some(libc::ENOENT) {
+            if !create { return Ok(None); }
+            let anchor = fstat_fd(&parent)?;
+            if anchor.st_uid != current_uid() || anchor.st_mode & 0o022 != 0 { return Err(()); }
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0
+                && last_errno() != Some(libc::EEXIST) { return Err(()); }
+            raw = open();
+        }
+        if raw < 0 { return Err(()); }
+        parent = unsafe { OwnedFd::from_raw_fd(raw) };
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let st = fstat_fd(&fd)?;
-    if !is_private_dir(&st) {
-        return Err(());
-    }
-    Ok(Some(fd))
+    if !is_private_dir(&fstat_fd(&parent)?) { return Err(()); }
+    Ok(Some(parent))
+}
+
+fn open_private_dir(path: &Path) -> Result<Option<OwnedFd>, ()> {
+    private_root_fd(path, false)
 }
 
 fn open_private_subdir(parent: &OwnedFd, name: &CStr) -> Result<Option<(OwnedFd, libc::stat)>, ()> {
@@ -1277,21 +1112,7 @@ fn open_private_subdir(parent: &OwnedFd, name: &CStr) -> Result<Option<(OwnedFd,
 }
 
 fn ensure_private_root(root: &Path) -> Result<OwnedFd, ()> {
-    if let Some(fd) = open_private_dir(root)? {
-        return Ok(fd);
-    }
-    if let Some(parent) = root.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|_| ())?;
-    }
-    match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(()),
-    }
-    open_private_dir(root)?.ok_or(())
+    private_root_fd(root, true)?.ok_or(())
 }
 
 fn flock_fd(fd: &OwnedFd, exclusive: bool) -> Result<(), ()> {
@@ -1432,6 +1253,7 @@ mod tests {
     fn test_ctx(root: &Path, owner: u64, plugin: &str) -> Context {
         Context {
             config_root: root.to_path_buf(),
+            user_home: Some(root.to_path_buf()),
             check_preview: false,
             owner,
             plugin_name: plugin.to_owned(),
@@ -1452,6 +1274,12 @@ mod tests {
     fn private_root() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let entries = dir.path().join(".local/share/applications");
+        fs::create_dir_all(&entries).unwrap();
+        for name in ["org.libretro.RetroArch.desktop", "armada-indie.desktop", "armada-app.desktop",
+            "armada-emu-1.desktop", "armada-emu-2.desktop", "armada-store-1.desktop"] {
+            fs::write(entries.join(name), b"[Desktop Entry]\nName=fixture\n").unwrap();
+        }
         dir
     }
 
@@ -2314,7 +2142,7 @@ mod tests {
             &json!({
                 "name": "Armada Indie",
                 "exe": "/home/deck/Games/indie/run.sh",
-                "desktop_entry": "/home/deck/.local/share/applications/armada-indie.desktop"
+                "desktop_entry": tmp.path().join(".local/share/applications/armada-indie.desktop")
             }),
         )
         .unwrap();
@@ -2334,7 +2162,7 @@ mod tests {
         assert_eq!(store_owned[0].source_plugin, "Armada Store");
         assert_eq!(
             store_owned[0].desktop_entry,
-            "/home/deck/.local/share/applications/armada-indie.desktop"
+            "armada-indie.desktop"
         );
 
         // Tampering source_plugin on disk to disagree with plugin must fail closed.
@@ -2428,7 +2256,7 @@ mod tests {
             &json!({
                 "name": "Store App",
                 "exe": "/home/deck/Games/app/start.sh",
-                "desktop_entry": "/home/deck/.local/share/applications/armada-app.desktop",
+                "desktop_entry": tmp.path().join(".local/share/applications/armada-app.desktop"),
                 "icon": "/home/deck/icons/v1.png"
             }),
         )
@@ -2441,7 +2269,7 @@ mod tests {
             &json!({
                 "name": "Store App (Updated)",
                 "exe": "/home/deck/Games/app/start.sh",
-                "desktop_entry": "/home/deck/.local/share/applications/armada-app.desktop",
+                "desktop_entry": tmp.path().join(".local/share/applications/armada-app.desktop"),
                 "icon": "/home/deck/icons/v2.png"
             }),
         )
@@ -2580,5 +2408,76 @@ mod tests {
         assert_eq!(vdf_after, vdf_bytes);
         assert_eq!(Sha256::digest(&vdf_after).as_slice(), vdf_hash_before.as_slice());
         assert_eq!(local::shortcuts::load(&steam_root, Some(101)), user_shortcuts);
+    }
+
+    #[test]
+    fn reload_projects_only_owned_rows_after_add_retry_update_and_remove() {
+        let tmp = private_root();
+        let emu = test_ctx(tmp.path(), 42, "Armada Emulation");
+        let store = test_ctx(tmp.path(), 42, "Armada Store");
+        let other = test_ctx(tmp.path(), 43, "Armada Emulation");
+        let npu = test_ctx(tmp.path(), 42, NPU);
+        assert_eq!(parse_request("reload_plugin_shortcuts", &json!({})), Ok(Operation::Reload));
+        assert!(parse_request("reload_plugin_shortcuts", &json!({"plugin":"Armada Store"})).is_err());
+        assert_eq!(npu.execute(Operation::Reload), Err(Error::Unavailable));
+        let args = r#"run org.libretro.RetroArch "/games/a b.rom""#;
+        let add = |ctx: &Context, name: &str, entry: &str| {
+            ctx.execute(parse_request("add_shortcut", &json!({"name":name, "exe":"/usr/bin/flatpak",
+                "desktop_entry": entry, "launch_options":args})).unwrap())
+        };
+        let id = add(&emu, "A", "armada-emu-1.desktop").unwrap();
+        let abs = tmp.path().join(".local/share/applications/armada-emu-1.desktop");
+        assert_eq!(add(&emu, "A", abs.to_str().unwrap()).unwrap(), id);
+        let peer = add(&store, "B", "armada-store-1.desktop").unwrap();
+        let before = store.execute(Operation::Reload).unwrap();
+        assert_eq!(before[0]["appid"], peer);
+        let listed = emu.execute(Operation::Reload).unwrap();
+        assert_eq!(listed, emu.execute(Operation::List).unwrap());
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["launch_options"], args);
+        assert_eq!(other.execute(Operation::Reload), Ok(json!([])));
+        let snapshot = try_load_plugin_shortcuts(tmp.path(), 42, Some(tmp.path())).unwrap();
+        let user = (local::shortcuts::Shortcut { name:"User A".into(), ..Default::default() }, ShortcutOrigin::UserCreated);
+        let sibling = snapshot.iter().find(|(_, tag)| tag.owned_by("Armada Store")).unwrap().clone();
+        let mut mixed = vec![user.clone(), sibling.clone()];
+        for _ in 0..2 { refresh_plugin_metadata(&mut mixed, "Armada Emulation", snapshot.clone()); }
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(&mixed[..2], &[user.clone(), sibling.clone()]);
+        let op = parse_request("update_shortcut", &json!({"appid":id, "desktop_entry":"missing.desktop"})).unwrap();
+        assert_eq!(emu.execute(op), Err(Error::Invalid));
+        assert_eq!(emu.remove_all_owned(), Ok(1));
+        assert_eq!(emu.execute(Operation::Reload), Ok(json!([])));
+        assert_eq!(store.execute(Operation::Reload).unwrap(), before);
+        refresh_plugin_metadata(&mut mixed, "Armada Emulation", std::iter::empty());
+        assert_eq!(mixed, vec![user, sibling]);
+    }
+
+    #[test]
+    fn desktop_and_projection_do_not_follow_redirects_or_read_sibling_accounts() {
+        let tmp = private_root();
+        let home = tmp.path();
+        let apps = home.join(".local/share/applications");
+        let regular = apps.join("armada-store-1.desktop");
+        assert_eq!(validate_user_desktop_entry(home, "armada-store-1.desktop"), Some(regular.clone()));
+        for bad in ["../elsewhere.desktop", "/etc/example.desktop", "missing.desktop", "other/file.desktop"] {
+            assert!(validate_user_desktop_entry(home, bad).is_none());
+        }
+        let outside = home.join("outside.desktop");
+        fs::write(&outside, b"[Desktop Entry]").unwrap();
+        symlink(&outside, apps.join("redirect.desktop")).unwrap();
+        assert!(validate_user_desktop_entry(home, "redirect.desktop").is_none());
+        fs::hard_link(&outside, apps.join("alias.desktop")).unwrap();
+        assert!(validate_user_desktop_entry(home, "alias.desktop").is_none());
+        let dir_alias = home.join("alias-home");
+        symlink(home, &dir_alias).unwrap();
+        assert!(validate_user_desktop_entry(&dir_alias, "armada-store-1.desktop").is_none());
+        let ctx = test_ctx(home, 7, "Armada Store");
+        let add = parse_request("add_shortcut", &json!({"name":"safe", "exe":"/usr/bin/flatpak"})).unwrap();
+        ctx.execute(add).unwrap();
+        let source = home.join("decky-shortcuts").join(format!("{}.json", owner_hash(7)));
+        let mistaken = home.join("decky-shortcuts").join(format!("{}.json", owner_hash(8)));
+        symlink(&source, &mistaken).unwrap();
+        assert!(try_load_plugin_shortcuts(home, 8, Some(home)).is_err());
+        assert!(try_load_plugin_shortcuts(&dir_alias, 7, Some(home)).is_err());
     }
 }

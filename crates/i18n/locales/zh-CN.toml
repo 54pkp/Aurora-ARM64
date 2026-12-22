@@ -5077,3 +5077,6 @@
 "Trust plugin for session" = "本次会话信任此插件"
 "Only reviewed plugin actions are trusted until this view closes." = "仅信任已审核的插件操作，关闭此视图后失效。"
 "Power changes require confirmation" = "更改功耗设置需要确认"
+
+# Wave 12B slot-01 i18n keys
+"Turnip change could not be verified. Check the setting before retrying." = "无法验证 Turnip 更改。重试前请检查设置。"

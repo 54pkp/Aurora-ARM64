@@ -68,7 +68,7 @@ impl ChargeState {
             "charging" => Self::Charging,
             "discharging" => Self::Discharging,
             "full" => Self::Full,
-            "not charging" => Self::NotCharging,
+            "not charging" | "stopped" => Self::NotCharging,
             _ => Self::Unknown,
         }
     }
@@ -80,6 +80,8 @@ pub(super) struct BatteryTelemetry {
     pub state: ChargeState,
     /// Instantaneous power at the battery terminals, not charger or whole-system input.
     pub power_mw: Option<u32>,
+    /// Metered online external input, never added to battery-terminal power.
+    pub ac_input_mw: Option<u32>,
     /// Directional time estimate in seconds (to empty when discharging, to full when charging).
     pub remaining_secs: Option<u32>,
     /// Battery pack temperature in tenths of °C (e.g. 342 = 34.2 °C).
@@ -95,6 +97,16 @@ impl BatteryTelemetry {
             _ => None,
         };
         PackReadout::new(self.power_mw.filter(|_| !self.fault), self.temp_tenths_c, charging, None)
+            .with_ac_input(self.ac_input_mw.filter(|_| !self.fault), matches!(self.state, ChargeState::Full | ChargeState::NotCharging))
+    }
+
+    fn detail_readout(&self) -> PackReadout {
+        let mut pack = self.pack_readout();
+        if self.power_mw.is_some_and(|mw| mw >= 50) {
+            // QAM describes the battery; prefer a meaningful terminal measurement.
+            pack.system_power_watts = None;
+        }
+        pack
     }
 }
 
@@ -629,7 +641,7 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
         .and_then(|v| v.parse::<i16>().ok())
         .filter(|v| (-600..=1500).contains(v));
     // Averages remain valid for ETA estimation, never for the instantaneous readout.
-    let power_mw = super::super::perf_hud_layout::instant_pack_mw(|key| uevent_field(uevent, key));
+    let power_mw = super::super::perf_hud_layout::instant_supply_mw(|key| uevent_field(uevent, key));
     let remaining_secs = if fault {
         None
     } else {
@@ -643,6 +655,7 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
             percent,
             state,
             power_mw,
+            ac_input_mw: None,
             remaining_secs,
             temp_tenths_c,
             fault,
@@ -653,7 +666,9 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
 #[cfg(any(test, target_os = "linux"))]
 fn select_system_battery<'a>(samples: impl IntoIterator<Item = &'a str>) -> BatteryTelemetry {
     let mut best: Option<((bool, bool, bool, bool), BatteryTelemetry)> = None;
+    let mut external = super::super::perf_hud_layout::ExternalInput::default();
     for sample in samples {
+        external.observe(|key| uevent_field(sample, key));
         let Some((rank, telemetry)) = parse_system_battery_candidate(sample) else {
             continue;
         };
@@ -661,7 +676,10 @@ fn select_system_battery<'a>(samples: impl IntoIterator<Item = &'a str>) -> Batt
             best = Some((rank, telemetry));
         }
     }
-    best.map_or_default(|(_, telemetry)| telemetry)
+    best.map_or_default(|(_, mut telemetry)| {
+        telemetry.ac_input_mw = external.mw();
+        telemetry
+    })
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1195,7 +1213,7 @@ pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
     if let Some(label) = state_label {
         parts.push(label.to_owned());
     }
-    if let Some(metrics) = battery.pack_readout().text() {
+    if let Some(metrics) = battery.detail_readout().text() {
         parts.push(metrics);
     }
     if battery.fault {
@@ -1524,6 +1542,16 @@ fn collect_linux_battery() -> BatteryTelemetry {
             }
             rows.push(super::super::system::SystemStatus::supplement_odin_pack_row(&row).into_owned());
             continue;
+        }
+        use super::super::perf_hud_layout::ExternalInput;
+        if let Some(dir) = path.parent() {
+            let field = |key: &str| read_sysfs_readonly(&dir.join(key), 64);
+            let kind = content.as_deref().and_then(|s| uevent_field(s, "TYPE")).map(str::to_owned)
+                .or_else(|| field("type"));
+            if let Some(kind) = kind && ExternalInput::needs_fields(&kind, content.as_deref().unwrap_or_default()) {
+                if let Some(row) = ExternalInput::fallback_row(name, kind.trim(), field) { rows.push(row); }
+                continue;
+            }
         }
         if let Some(content) = content {
             rows.push(format!("POWER_SUPPLY_NAME={name}\n{content}"));
@@ -2195,7 +2223,7 @@ fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, de
     if let Some(response) = hit.response {
         let _ = response.on_hover_text(detail);
     }
-    let metrics = battery.pack_readout().text();
+    let metrics = battery.detail_readout().text();
     draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &BatteryHero {
         percent: battery.percent,
         full: battery.state == ChargeState::Full,
@@ -2436,6 +2464,28 @@ POWER_SUPPLY_TEMP=342";
         assert!(text.contains("78%"), "{text}");
         assert!(text.contains("8.4\u{00a0}W"), "{text}");
         assert!(text.contains("2h"), "{text}");
+    }
+
+    #[test]
+    fn qam_full_pack_uses_online_input_only_when_terminal_power_is_negligible() {
+        let pack = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=100\nPOWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_VOLTAGE_NOW=4300000\nPOWER_SUPPLY_CURRENT_NOW=-3662\nPOWER_SUPPLY_TEMP=320";
+        let usb = "POWER_SUPPLY_NAME=qcom-battmgr-usb\nPOWER_SUPPLY_TYPE=USB\nPOWER_SUPPLY_ONLINE=1\nPOWER_SUPPLY_CURRENT_NOW=559000\nPOWER_SUPPLY_VOLTAGE_NOW=8682000";
+        for state in ["Full", "Not charging"] {
+            let pack = pack.replace("Full", state);
+            let battery = select_system_battery([pack.as_str(), usb]);
+            assert_eq!(battery.ac_input_mw, Some(4853));
+            assert_eq!(battery.power_mw, None);
+            assert!(format_battery_summary(&battery).contains("4.9\u{00a0}W"));
+            let real = select_system_battery([&pack.replace("-3662", "300000"), usb]);
+            assert_eq!(real.pack_readout().system_power_watts, Some(4.853));
+            assert!(format_battery_summary(&real).contains("1.3\u{00a0}W"));
+        }
+        let offline = usb.replace("ONLINE=1", "ONLINE=0");
+        let telemetry = select_system_battery([pack, &offline]);
+        assert_eq!(telemetry.ac_input_mw, None);
+        assert!(!format_battery_summary(&telemetry).contains("4.9"));
+        let charging = select_system_battery([&pack.replace("Full", "Charging"), usb]);
+        assert_eq!(charging.pack_readout().system_power_watts, None);
     }
 
     #[test]
@@ -3577,6 +3627,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
                 percent: Some(82),
                 state: ChargeState::Discharging,
                 power_mw: Some(12_400),
+                ac_input_mw: None,
                 remaining_secs: Some(5_400),
                 temp_tenths_c: Some(350),
                 fault: false,
@@ -3623,6 +3674,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
             percent: Some(50),
             state: ChargeState::Charging,
             power_mw: Some(15_000),
+            ac_input_mw: None,
             remaining_secs: Some(2700),
             temp_tenths_c: None,
             fault: false,

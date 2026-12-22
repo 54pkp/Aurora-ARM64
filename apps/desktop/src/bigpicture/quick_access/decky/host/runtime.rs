@@ -107,6 +107,22 @@ fn lsfg_panel_args(args: &[Value], current: Option<u32>) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnipIntent { Read, Auto, Sysmem, Gmem }
 
+impl TurnipIntent {
+    fn label(self) -> &'static str {
+        match self { Self::Read => "read", Self::Auto => "auto", Self::Sysmem => "sysmem", Self::Gmem => "gmem" }
+    }
+}
+
+// Empty read operations have no app id in their payload: bind reads as well as
+// writes to the game on the native sheet, independently of the context fence.
+fn confirmed_turnip(req: &Request, approval: &Approval, source: &str, current: Option<u32>) -> Option<(u32, TurnipIntent)> {
+    let RequestTarget::CrossPlugin { target_plugin, legacy, turnip_game: Some(appid) } = &req.target else { return None };
+    if req.method != "patch_tweaks" || !matches!(approval, Approval::Confirmed(_)) || current != Some(*appid) {
+        return None;
+    }
+    Some((*appid, turnip_intent(source, target_plugin, *legacy, current, &req.args)?))
+}
+
 /// Only the pinned host identity and *current* game may enter this adapter.
 /// The positional protocol is patch_tweaks([op]); all other knobs are rejected.
 fn turnip_intent(source: &str, target: &str, legacy: bool, game: Option<u32>, args: &[Value]) -> Option<TurnipIntent> {
@@ -124,8 +140,13 @@ fn turnip_intent(source: &str, target: &str, legacy: bool, game: Option<u32>, ar
         return None;
     }
     let mut chosen = None;
+    let mut noubwc = false;
     for flag in raw.split([',', ' ']).filter(|v| !v.is_empty()) {
-        if flag.eq_ignore_ascii_case("noubwc") { continue; }
+        if flag.eq_ignore_ascii_case("noubwc") {
+            if noubwc { return None; }
+            noubwc = true;
+            continue;
+        }
         let next = match flag {
             "sysmem" => TurnipIntent::Sysmem,
             "gmem" => TurnipIntent::Gmem,
@@ -134,7 +155,35 @@ fn turnip_intent(source: &str, target: &str, legacy: bool, game: Option<u32>, ar
         };
         if chosen.replace(next).is_some() { return None; }
     }
+    if !raw.is_empty() && chosen.is_none() && !noubwc { return None; }
     Some(chosen.unwrap_or(TurnipIntent::Auto))
+}
+
+// A successful Loader exchange may still contain a backend failure, or a full
+// Armada configuration. Check the acknowledged leaf and project only selector data.
+fn turnip_write_ack(appid: u32, expected: Option<&Value>, ack: &Value) -> Option<Value> {
+    let object = ack.as_object()?;
+    if ["success", "ok"].iter().any(|k| object.get(*k).is_some_and(|v| v != &Value::Bool(true)))
+        || object.get("error").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    let tweaks = object.get("tweaks")?.as_object()?;
+    let games = tweaks.get("games")?.as_object()?;
+    let game = games.get(&appid.to_string()).unwrap_or(&Value::Null);
+    if !game.is_null() && !game.is_object() { return None; }
+    let own = match game.get("env") {
+        Some(env) => env.as_object()?.get("TU_DEBUG"),
+        None => None,
+    };
+    if own != expected { return None; }
+    let global = match tweaks.get("global") {
+        Some(g) => match g.as_object()?.get("env") {
+            Some(e) => e.as_object()?.get("TU_DEBUG"),
+            None => None,
+        },
+        None => None,
+    };
+    armada_selector(appid, global, game)
 }
 
 fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&'static str>>) -> Value {
@@ -234,6 +283,11 @@ fn read_armada_selector(appid: u32) -> Option<Value> {
         }
     }
     if !found { return None; }
+    armada_selector(appid, global.as_ref(), &game)
+}
+
+// Never expose the complete patch_tweaks reply/configuration to the caller.
+fn armada_selector(appid: u32, global: Option<&Value>, game: &Value) -> Option<Value> {
     let game = if game.is_null() { None } else { Some(game.as_object()?) };
     let disabled = match game.and_then(|m| m.get("enabled")) {
         Some(Value::Bool(enabled)) => !enabled, None => false, _ => return None,
@@ -267,7 +321,7 @@ fn read_armada_selector(appid: u32) -> Option<Value> {
     if game.is_some() {
         games.insert(appid.to_string(), json!({"enabled":!disabled, "env":project(own)?}));
     }
-    Some(json!({"read_only":true, "selector_only":true, "tweaks":{"global":{"env":project(global.as_ref())?},"games":games}}))
+    Some(json!({"read_only":true, "selector_only":true, "tweaks":{"global":{"env":project(global)?},"games":games}}))
 }
 
 const REVIEW: Duration = Duration::from_secs(17);
@@ -890,7 +944,7 @@ pub(super) fn clear_plugin_recovery(plugin_name: &str) {
 enum RequestTarget {
     Loader,
     LoaderLegacy,
-    CrossPlugin { target_plugin: String, legacy: bool },
+    CrossPlugin { target_plugin: String, legacy: bool, turnip_game: Option<u32> },
     HostService { service_method: String, service_args: Value },
     Shortcut(shortcuts::Operation),
 }
@@ -1329,19 +1383,25 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
             (id, result)
         });
     }
-    if let RequestTarget::CrossPlugin { target_plugin, legacy } = &req.target
+    if let RequestTarget::CrossPlugin { target_plugin, .. } = &req.target
         && (source == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN || req.method == "patch_tweaks"
             || (target_plugin == LSFG_PLUGIN && req.method == "get_panel_state"))
     {
-        let intent = (req.method == "patch_tweaks" && matches!(approval, Approval::Confirmed(_)))
-            .then(|| turnip_intent(source, target_plugin, *legacy, current, &req.args)).flatten();
+        let intent = confirmed_turnip(&req, &approval, source, current);
         return Box::pin(async move {
-            let result = match (current, intent) {
-                (Some(appid), Some(TurnipIntent::Read)) => tokio::task::spawn_blocking(move || {
+            let result = match intent {
+                Some((appid, TurnipIntent::Read)) => tokio::task::spawn_blocking(move || {
                     read_armada_selector(appid)
                 }).await.ok().flatten().ok_or(CallError::Service(t!("Aurora service unavailable"))),
-                (_, Some(_)) => Err(CallError::Service(t!("Armada does not support atomic Turnip edits. Nothing was changed."))),
-                _ => Err(CallError::Service(t!("Permission denied"))),
+                Some((appid, TurnipIntent::Auto | TurnipIntent::Sysmem | TurnipIntent::Gmem)) => {
+                    // Exactly one fixed RPC. Never replay it or issue a compensating write.
+                    let expected = req.args[0][0].get("value").cloned();
+                    session.call_plugin(ARMADA_PLUGIN, "patch_tweaks", req.args, false, approval).await
+                        .map_err(CallError::Loader)
+                        .and_then(|ack| turnip_write_ack(appid, expected.as_ref(), &ack)
+                            .ok_or(CallError::Service(t!("Turnip change could not be verified. Check the setting before retrying."))))
+                }
+                None => Err(CallError::Service(t!("Permission denied"))),
             };
             (id, result)
         });
@@ -1358,7 +1418,7 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
                     .await
                     .map_err(CallError::Loader)
             }
-            RequestTarget::CrossPlugin { target_plugin, legacy } => session
+            RequestTarget::CrossPlugin { target_plugin, legacy, .. } => session
                 .call_plugin(&target_plugin, &method, args, legacy, approval)
                 .await
                 .map_err(CallError::Loader),
@@ -1460,6 +1520,12 @@ fn per_request_power(name: &str, req: &Request, session: &Session) -> bool {
 fn power_confirm_route(req: &Request, writer: bool, audited: impl FnOnce() -> bool,
     access: impl FnOnce() -> Access) -> bool {
     matches!(req.target, RequestTarget::Loader) && writer && audited() && access() == Access::Confirm
+}
+
+fn explicit_power_decision(action: &Action, req: &Request, power_view: bool, checked: impl FnOnce() -> bool) -> bool {
+    matches!(action, Action::Decide(id, true) if *id == req.id)
+        && matches!(req.target, RequestTarget::Loader)
+        && power_view && checked()
 }
 
 fn power_view_attested(name: &str, session: &Session) -> bool {
@@ -2559,7 +2625,7 @@ async fn serve<'a>(
                         sanitize_page_action(&mut value);
                         send(write,value).await?;
                     }
-                    Some(Action::Decide(id,allow))=>{
+                    Some(native @ Action::Decide(id,allow))=>{
                         if client.events.is_closed(){return Ok(())}
                         if id == local_bridge::REVIEW_ID {
                             if let Some(tx)=&bridge_cmd { let _=tx.try_send(BridgeCommand::Decide{allow}); }
@@ -2576,6 +2642,10 @@ async fn serve<'a>(
                                     if ready {
                                         // Allow once means exactly this request, never a
                                         // session grant and never a batch of similar requests.
+                                        let a = if explicit_power_decision(&native, &req, power_view,
+                                            || session.is_some_and(|s| per_request_power(plugin_name, &req, s))) {
+                                            Approval::ExplicitConfirm(seq)
+                                        } else { a };
                                         approvals.start(req.id,seq,req,a);
                                     }else{
                                         approvals.skip(seq);
@@ -3537,26 +3607,21 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            // Treat this capability as closed, not as a generic Loader proxy.
-                            if plugin_name == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN
+                            // Only a native, non-persistent review may issue this scoped capability.
+                            let turnip = if plugin_name == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN
                                 || target_method == "patch_tweaks"
                                 || (target_plugin == LSFG_PLUGIN && target_method == "get_panel_state")
                             {
                                 let strict_envelope = obj.keys().all(|k| matches!(k.as_str(), "plugin" | "method" | "args" | "legacy"))
                                     && obj.get("legacy").is_none_or(|v| v == &Value::Bool(false));
-                                let intent = (target_method == "patch_tweaks" && strict_envelope && fence.owner.is_some())
-                                    .then(|| turnip_intent(plugin_name,target_plugin,legacy,scoped_game(&info),&call_args)).flatten();
-                                match intent {
-                                    Some(TurnipIntent::Read) => {} // Still gets a one-time native review below.
-                                    Some(_) => {
-                                        // The deployed plugin has no CAS / staged commit API. A second
-                                        // compensating RPC can overwrite another writer. Never send the first.
-                                        reply(write,id,Err(t!("Armada does not support atomic Turnip edits. Nothing was changed."))).await?;
-                                        continue;
-                                    }
-                                    None => { reply(write,id,Err(t!("Permission denied"))).await?; continue; }
-                                }
-                            }
+                                let reviewed_game = scoped_game(&info);
+                                let Some((game, intent)) = reviewed_game.and_then(|game| {
+                                    (target_method == "patch_tweaks" && strict_envelope && fence.owner.is_some())
+                                        .then(|| turnip_intent(plugin_name, target_plugin, legacy, Some(game), &call_args))
+                                        .flatten().map(|intent| (game, intent))
+                                }) else { reply(write,id,Err(t!("Permission denied"))).await?; continue; };
+                                Some((game, intent))
+                            } else { None };
                             let active_game_pid = info
                                 .get("runtime")
                                 .and_then(|r| r.get("pid"))
@@ -3583,9 +3648,8 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Cannot review this request"))).await?;
                                 continue;
                             }
-                            let pretty = if plugin_name == LSFG_PLUGIN && target_plugin == ARMADA_PLUGIN && target_method == "patch_tweaks" {
-                                let Some(game) = scoped_game(&info) else { reply(write,id,Err(t!("Permission denied"))).await?; continue; };
-                                format!("{target_plugin}\ngames/{game}/env/TU_DEBUG\n{args_pretty}")
+                            let pretty = if let Some((game, intent)) = turnip {
+                                format!("{target_plugin}\ngames/{game}/env/TU_DEBUG\n{}\n{args_pretty}", intent.label())
                             } else { format!("{target_plugin}\n{args_pretty}") };
                             let req = Request {
                                 id,
@@ -3594,6 +3658,7 @@ async fn serve<'a>(
                                 target: RequestTarget::CrossPlugin {
                                     target_plugin: target_plugin.to_owned(),
                                     legacy,
+                                    turnip_game: turnip.map(|(game, _)| game),
                                 },
                             };
                             if let Some(review) = requests.ask_checked(req, pretty, Instant::now(), false, None) {
@@ -4271,7 +4336,7 @@ mod tests {
             let mut req = req(id);
             req.method = method.into();
             req.args.clear();
-            if id == 4 { req.target = RequestTarget::CrossPlugin { target_plugin: "Other".into(), legacy: false }; }
+            if id == 4 { req.target = RequestTarget::CrossPlugin { target_plugin: "Other".into(), legacy: false, turnip_game: None }; }
             queue.ask(req, now).unwrap();
         }
         queue.pending.get_mut(&5).unwrap().context_gen = 0;
@@ -5194,6 +5259,74 @@ mod tests {
     }
 
     #[test]
+    fn wave12_turnip_review_is_single_use_and_scoped_for_every_intent() {
+        let now = Instant::now();
+        for (input, want) in [
+            (json!([]), TurnipIntent::Read),
+            (json!([{"path":["games","17","env","TU_DEBUG"],"remove":true}]), TurnipIntent::Auto),
+            (json!([{"path":["games","17","env","TU_DEBUG"],"value":"auto"}]), TurnipIntent::Auto),
+            (json!([{"path":["games","17","env","TU_DEBUG"],"value":"sysmem,noubwc"}]), TurnipIntent::Sysmem),
+            (json!([{"path":["games","17","env","TU_DEBUG"],"value":"gmem"}]), TurnipIntent::Gmem),
+        ] {
+            let mut q = Queue::default();
+            let mut r = req(1);
+            r.method = "patch_tweaks".into();
+            r.args = vec![input];
+            r.target = RequestTarget::CrossPlugin {
+                target_plugin: ARMADA_PLUGIN.to_owned(), legacy: false, turnip_game: Some(17),
+            };
+            let pretty = format!("{ARMADA_PLUGIN}\ngames/17/env/TU_DEBUG\n{}", want.label());
+            let review = q.ask_checked(r, pretty, now, false, None).unwrap();
+            assert!(!review.persistent && matches!(review.kind, ReviewKind::Request));
+            assert!(q.session_candidates(|_| true).is_empty());
+            let Some((r, Some(a))) = q.decide(1, true, now) else { panic!("fresh Allow decision") };
+            assert_eq!(confirmed_turnip(&r, &a, LSFG_PLUGIN, Some(17)), Some((17, want)));
+            for game in [None, Some(18)] { assert!(confirmed_turnip(&r, &a, LSFG_PLUGIN, game).is_none()); }
+            assert!(confirmed_turnip(&r, &Approval::Automatic, LSFG_PLUGIN, Some(17)).is_none());
+            assert!(confirmed_turnip(&r, &a, "Another plugin", Some(17)).is_none());
+            assert!(q.decide(1, true, now).is_none());
+        }
+    }
+
+    #[test]
+    fn wave12_only_exact_native_allow_once_is_power_eligible() {
+        let mut r = req(7);
+        for action in [Action::Decide(7, false), Action::Decide(8, true),
+                       Action::Remember(7), Action::TrustSession(7), Action::Page(json!({"allow":true}))] {
+            assert!(!explicit_power_decision(&action, &r, true, || panic!("not a native Allow")));
+        }
+        let native = Action::Decide(7, true);
+        assert!(explicit_power_decision(&native, &r, true, || true));
+        assert!(!explicit_power_decision(&native, &r, true, || false));
+        assert!(!explicit_power_decision(&native, &r, false, || panic!("not a power view")));
+        for t in [RequestTarget::LoaderLegacy, RequestTarget::CrossPlugin {
+            target_plugin: ARMADA_PLUGIN.to_owned(), legacy: false, turnip_game: Some(17),
+        }] {
+            r.target = t;
+            assert!(!explicit_power_decision(&native, &r, true, || panic!("not an own Loader call")));
+        }
+    }
+
+    #[test]
+    fn wave12_turnip_write_ack_is_typed_and_never_returns_other_game_or_keys() {
+        let expected = json!("noubwc,sysmem");
+        let ack = json!({"tweaks":{"global":{"env":{"PRIVATE":"private-marker","TU_DEBUG":"gmem"}},
+            "games":{"17":{"env":{"TU_DEBUG":expected.clone(),"SECRET":"private-marker"}},
+                     "42":{"env":{"TU_DEBUG":"private-marker"}}}}});
+        let projected = turnip_write_ack(17, Some(&expected), &ack).unwrap();
+        assert_eq!(projected["tweaks"]["games"]["17"]["env"]["TU_DEBUG"], "sysmem");
+        assert!(!projected.to_string().contains("private-marker"));
+        assert!(projected["tweaks"]["games"].get("42").is_none());
+        assert!(turnip_write_ack(17, Some(&json!("auto")), &ack).is_none());
+        assert!(turnip_write_ack(17, None, &ack).is_none());
+        for bad in [Value::Null, json!({"error":"failed","tweaks":{"games":{}}}),
+                    json!({"success":false,"tweaks":{"games":{}}}), json!({"tweaks":{}})] {
+            assert!(turnip_write_ack(17, None, &bad).is_none());
+        }
+        assert!(turnip_write_ack(17, None, &json!({"tweaks":{"games":{}}})).is_some());
+    }
+
+    #[test]
     fn wave9b_scoped_turnip_identity_path_flags_and_empty_transaction() {
         let patch = |v: Value| vec![json!([{"path":["games","17","env","TU_DEBUG"],"value":v}])];
         let test = |v: &[Value]| turnip_intent(LSFG_PLUGIN, ARMADA_PLUGIN, false, Some(17), v);
@@ -5201,7 +5334,7 @@ mod tests {
         assert_eq!(test(&patch(json!("NOUBWC,sysmem"))), Some(TurnipIntent::Sysmem));
         assert_eq!(test(&patch(json!("gmem"))), Some(TurnipIntent::Gmem));
         assert_eq!(test(&patch(json!("auto"))), Some(TurnipIntent::Auto));
-        for bad in [json!("sysmem,gmem"), json!("unknown"), json!(1)] { assert_eq!(test(&patch(bad)), None); }
+        for bad in [json!("sysmem,gmem"), json!("unknown"), json!("NOUBWC,noubwc"), json!(" , "), json!(1)] { assert_eq!(test(&patch(bad)), None); }
         for bad in [json!([{"path":["games","18","env","TU_DEBUG"],"value":"gmem"}]),
             json!([{"path":["global","env","TU_DEBUG"],"value":"sysmem"}]),
             json!([{"path":["games","17","env","ANOTHER"],"value":"auto"}]),

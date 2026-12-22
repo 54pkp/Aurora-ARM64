@@ -734,7 +734,12 @@ impl Host {
                     self.warning = true;
                 }
                 Notice::SaveFailed(id) => self.save_failed = Some(id),
-                Notice::Bridge(status) => self.bridge = Some(status),
+                Notice::Bridge(status) => {
+                    if matches!(status, BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved) {
+                        self.socket_warning = false;
+                    }
+                    self.bridge = Some(status);
+                }
                 Notice::Keyboard(v) => self.keyboard_request(v),
                 Notice::AlwaysRender(flag) => self.always_render = flag,
             }
@@ -1499,6 +1504,26 @@ mod tests {
     }
 
     #[test]
+    fn wave12_socket_warning_clears_only_on_bridge_authorization() {
+        for (status, should_clear) in [
+            (BridgeStatus::AuthorizedOnce, true), (BridgeStatus::AuthorizedSaved, true),
+            (BridgeStatus::Denied, false), (BridgeStatus::Revoked, false),
+            (BridgeStatus::Disconnected, false), (BridgeStatus::BackendUnavailable, false),
+        ] {
+            let (mut host, events, _actions) = harness();
+            let ctx = egui::Context::default();
+            assert!(events.try_send(Notice::Warning(true)).is_ok());
+            let _ = host.update(&ctx);
+            assert!(host.socket_warning);
+            assert!(events.try_send(Notice::Bridge(status)).is_ok());
+            let _ = host.update(&ctx);
+            assert_eq!(host.socket_warning, !should_clear);
+            assert!(host.warning); // A bridge status cannot clear unrelated warnings.
+            assert_eq!(host.bridge, Some(status));
+        }
+    }
+
+    #[test]
     fn local_bridge_review_is_read_only_and_defaults_to_deny() {
         let (mut h, events, mut input) = harness();
         let ctx = egui::Context::default();
@@ -1601,9 +1626,6 @@ mod tests {
 
         draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
         assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
-
-        draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
-        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
 
         draw(&mut h, &mut focus, &mut scroll, Some(Dir::Down), false, vec![]);
         assert_eq!(focus.current, Some(qa_id("decky-remember").with(1_u64)));
@@ -1713,9 +1735,7 @@ mod tests {
         step(&mut h, &mut focus, Some(Dir::Down));
         assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
         step(&mut h, &mut focus, Some(Dir::Down));
-        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
-        step(&mut h, &mut focus, Some(Dir::Down));
-        assert_eq!(focus.current, Some(qa_id("decky-trust-session").with(1_u64)));
+        assert_eq!(focus.current, Some(qa_id("decky-allow").with(1_u64)));
 
         // Notice::SaveFailed(id) marks that request failed without failing the host
         // and renders a visible note for it.

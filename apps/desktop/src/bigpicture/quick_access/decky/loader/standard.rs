@@ -701,6 +701,25 @@ impl NpuChange {
         Self::from_rpc(&identity.name, method, args)
     }
 
+    /// Rebuild Odin arguments only from the typed value; never forward renderer JSON.
+    /// This describes the requested operation, not a capability to execute it.
+    fn canonical_loader_args(&self) -> Option<(&'static str, Vec<Value>)> {
+        match *self {
+            Self::Profile { preset, core, bus, sleep, power } => {
+                let mut opts = serde_json::Map::new();
+                if let Some(x) = core { opts.insert("core_max".into(), Value::from(x)); }
+                if let Some(x) = bus { opts.insert("bus_max".into(), Value::from(x)); }
+                if let Some(x) = sleep { opts.insert("sleep_enable".into(), Value::from(x)); }
+                if let Some(x) = power { opts.insert("power_mode".into(), Value::from(x)); }
+                let mut args = vec![Value::from(preset)];
+                if !opts.is_empty() { args.push(Value::Object(opts)); }
+                Some(("set_npu_profile", args))
+            }
+            Self::Service(enabled) => Some(("set_vela_service_enabled", vec![Value::Bool(enabled)])),
+            Self::Mode { .. } => None, // Vela uses its fixed native endpoint.
+        }
+    }
+
     fn from_rpc(name: &str, method: &str, args: &[Value]) -> Option<Self> {
         fn token(v: &Value, allowed: &[&'static str]) -> Option<&'static str> {
             let value = v.as_str()?;
@@ -764,7 +783,10 @@ struct NpuWriter {
     write: fn(&Identity, NpuChange) -> Result<Value, Failure>,
 }
 
-type NativeNpuAdapter = (fn(&str) -> Result<(),std::io::ErrorKind>, fn() -> bool);
+type NativeNpuAdapter = (
+    fn(&str) -> Result<(), std::io::ErrorKind>,
+    fn() -> Result<[u8; 128], std::io::ErrorKind>,
+);
 
 /// The standalone memory-only host checker has no board adapter. The full
 /// product provides an inherent board binding in system/armada_power.rs.
@@ -806,7 +828,11 @@ static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
                 // as authorization to execute arbitrary installed Python as root.
                 // There is no identity-pinned root handler or exact field/rollback
                 // contract in this build. No generic PluginLoader fallback.
-                if !read_governor() { return Err(Failure::Invalid); }
+                let _observed = read_governor().map_err(|e| match e {
+                    std::io::ErrorKind::NotFound => Failure::Unavailable,
+                    std::io::ErrorKind::InvalidData => Failure::Invalid,
+                    _ => Failure::Interrupted,
+                })?;
                 Err(Failure::Unavailable)
             }
         }
@@ -1132,6 +1158,17 @@ impl Session {
         if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq { return Err(Failure::Rejected); }
         let writer = writer.ok_or(Failure::Unavailable)?;
         if !(writer.attest)(&self.identity, change) { return Err(Failure::Rejected); }
+        let (method, args) = if let Some((target, canonical)) = change.canonical_loader_args() {
+            if !self.identity.root || self.identity.name != NPU || target != method
+                || HostSafetyPolicy::has_forbidden_npu_path_arg(&args)
+                || NpuChange::parse(&self.identity, target, &canonical) != Some(change)
+            {
+                return Err(Failure::Rejected);
+            }
+            (target, canonical)
+        } else {
+            (method, args)
+        };
         let req = NpuRequest { method: method.into(), args, change, writer };
         self.dispatch(request_id(), Dispatch::Npu(req), limit).await
     }
@@ -1416,6 +1453,76 @@ mod tests;
 #[cfg(test)]
 mod wave11b_npu_tests {
     use super::*;
+    #[test]
+    fn governor_loader_arguments_are_typed_canonical_and_not_a_receipt() {
+        let identity = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
+        let parse = |method, args: &[Value]| NpuChange::parse(&identity, method, args).unwrap();
+        for (method, input, expected) in [
+            ("set_npu_profile", vec![json!(2), Value::Null], vec![json!("balanced")]),
+            ("set_npu_profile", vec![json!("custom"), json!({})], vec![json!("custom")]),
+            ("set_npu_profile", vec![json!(6), json!({"bus_max":16,"sleep_enable":false,"power_mode":29})],
+                vec![json!("custom"), json!({"bus_max":16,"sleep_enable":false,"power_mode":29})]),
+            ("set_vela_service_enabled", vec![json!(false)], vec![json!(false)]),
+        ] {
+            let change = parse(method, &input);
+            let (canonical_method, canonical) = change.canonical_loader_args().unwrap();
+            assert_eq!((canonical_method, &canonical), (method, &expected));
+            assert_eq!(parse(canonical_method, &canonical), change);
+        }
+        let change = NpuChange::Mode { mode: "eco", auto_eco: None };
+        assert_eq!(change.canonical_loader_args(), None);
+        // Offline host-check has no device adapter, including for a matching root manifest.
+        let profile = parse("set_npu_profile", &[json!(2)]);
+        assert_eq!((SYSTEM_NPU_WRITER.write)(&identity, profile), Err(Failure::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn root_inventory_and_consent_alone_do_not_emit_a_governor_write() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        // Ephemeral mock peer, no local Loader discovery, secrets or device access.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()), listener.accept()
+        );
+        let client = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+        let mut peer = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+        let identity = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
+        async fn allow() -> Result<(), Failure> { Ok(()) }
+        async fn read_text(peer: &mut Socket) -> Value {
+            let Some(Ok(Message::Text(text))) = peer.next().await else { panic!("expected test frame") };
+            serde_json::from_str(&text).unwrap()
+        }
+        async fn inventory(peer: &mut Socket) {
+            for (route, result) in [
+                ("loader/get_plugins", json!([{"name": NPU, "version": "0.1.1", "disabled": false, "load_type": 1}])),
+                ("utilities/settings/get", json!([])),
+            ] {
+                let call = read_text(peer).await;
+                assert_eq!(call["route"], route);
+                let id = call["id"].as_u64().unwrap();
+                peer.send(Message::Text(json!({"type":1, "id":id, "result":result}).to_string().into())).await.unwrap();
+                assert_eq!(read_text(peer).await, acknowledge(id));
+            }
+        }
+
+        let lease = CONNECTION.lock().await;
+        let (session, ()) = tokio::join!(
+            start(identity, client, lease, allow, std::future::pending()), inventory(&mut peer)
+        );
+        let session = session.unwrap();
+        let (result, ()) = tokio::join!(
+            session.call_npu("set_npu_profile", vec![json!(2)], Approval::ExplicitConfirm(1),
+                             CALL_TIME, Some(&SYSTEM_NPU_WRITER)),
+            inventory(&mut peer)
+        );
+        assert_eq!(result, Err(Failure::Unavailable));
+        // No mutation message can appear between inventory and the close frame.
+        assert!(matches!(timeout(CALL_TIME, peer.next()).await, Ok(Some(Ok(Message::Close(_)))) | Ok(None)));
+        session.close().await;
+    }
+
     #[test]
     fn reviewed_shapes_do_not_mint_authority() {
         let accepts = |name, method, args| HostSafetyPolicy::is_audited_npu_write(name, method, &args);

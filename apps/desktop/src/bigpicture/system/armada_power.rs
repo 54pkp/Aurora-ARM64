@@ -163,16 +163,26 @@ pub(crate) mod npu_mode {
             }
         }
 
-        pub(super) fn governor_snapshot() -> Result<[u32;32], Error> {
+        pub(super) fn governor_snapshot() -> Result<[u8; 128], Error> {
             // This binary is root:root; never elevate, open writable or accept
             // an RPC-supplied path. A valid magic alone is not a mutation receipt.
             let t = Target::open_pinned(Path::new(ODIN), None, libc::O_RDONLY).map_err(|_| Error::NoVerifiedEndpoint)?;
-            let m = t.file.metadata().map_err(|_| Error::Unverified)?;
-            if m.uid() != 0 || m.gid() != 0 || m.mode() & 0o022 != 0 { return Err(Error::Unverified); }
-            let raw = t.bytes::<129>()?;
-            let words = super::governor_words(&raw).ok_or(Error::Unverified)?;
-            if t.bytes::<129>()? != raw { return Err(Error::Stale); }
-            Ok(words)
+            let verify_owner = || {
+                let m = t.file.metadata().map_err(|_| Error::Unverified)?;
+                if m.uid() != 0 || m.gid() != 0 || m.mode() & 0o022 != 0 || m.nlink() != 1 {
+                    return Err(Error::Unverified);
+                }
+                t.named()
+            };
+            let read = || -> Result<[u8; 128], Error> {
+                t.bytes::<129>()?.try_into().map_err(|_| Error::Unverified)
+            };
+            verify_owner()?;
+            let first = read()?;
+            let second = read()?;
+            verify_owner()?;
+            if super::verify_governor_readback(&first, &second)? { return Err(Error::Stale); }
+            Ok(second)
         }
 
         fn candidates() -> Vec<(PathBuf, Option<u32>)> {
@@ -282,6 +292,15 @@ pub(crate) mod npu_mode {
         (words[0] == 0x4F4E5055).then_some(words)
     }
 
+    /// Validate both envelopes, then compare all bytes, including reserved words.
+    /// A difference is an observation, not a successful profile/service receipt.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn verify_governor_readback(before: &[u8; 128], after: &[u8; 128]) -> Result<bool, Error> {
+        governor_words(before).ok_or(Error::Unverified)?;
+        governor_words(after).ok_or(Error::Unverified)?;
+        Ok(before != after)
+    }
+
     /// Called only by the native adapter after explicit per-call approval.
     /// This production action retains a verified success; diagnostic Review
     /// retains its original ApplyAndRestore semantics.
@@ -304,14 +323,21 @@ pub(crate) mod npu_mode {
     // in the product; the Loader's fallback never opens a file or a connection.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
     impl crate::bigpicture::system::process_guard::ProcessContext {
-        pub(crate) fn native_npu_adapter() -> Option<(fn(&str) -> Result<(),std::io::ErrorKind>, fn() -> bool)> {
+        pub(crate) fn native_npu_adapter() -> Option<(
+            fn(&str) -> Result<(), std::io::ErrorKind>,
+            fn() -> Result<[u8; 128], std::io::ErrorKind>,
+        )> {
             use std::io::ErrorKind;
-            Some((|mode| set_confirmed(mode).map_err(|e| match e {
-                Error::NoVerifiedEndpoint => ErrorKind::NotFound,
-                Error::Cancelled | Error::Stale => ErrorKind::WouldBlock,
-                Error::Unverified => ErrorKind::InvalidData,
-                Error::RestoreUnverified => ErrorKind::Other,
-            }), || system_endpoint::governor_snapshot().is_ok()))
+            fn error_kind(error: Error) -> ErrorKind {
+                match error {
+                    Error::NoVerifiedEndpoint => ErrorKind::NotFound,
+                    Error::Cancelled | Error::Stale => ErrorKind::WouldBlock,
+                    Error::Unverified => ErrorKind::InvalidData,
+                    Error::RestoreUnverified => ErrorKind::Other,
+                }
+            }
+            Some((|mode| set_confirmed(mode).map_err(error_kind),
+                  || system_endpoint::governor_snapshot().map_err(error_kind)))
         }
     }
 
@@ -465,6 +491,20 @@ pub(crate) mod npu_mode {
             assert!(governor_words(&[0;129]).is_none());
             data[..4].reverse();
             assert!(governor_words(&data).is_none());
+        }
+
+        #[test]
+        fn governor_readback_rejects_either_bad_header_and_observes_opaque_bytes() {
+            let mut before = [0u8; 128];
+            before[..4].copy_from_slice(b"UPNO");
+            let mut after = before;
+            assert_eq!(verify_governor_readback(&before, &after), Ok(false));
+            after[127] = 1; // an unrelated change is observable, not a receipt
+            assert_eq!(verify_governor_readback(&before, &after), Ok(true));
+            let mut bad = after;
+            bad[..4].reverse();
+            assert_eq!(verify_governor_readback(&bad, &after), Err(Error::Unverified));
+            assert_eq!(verify_governor_readback(&before, &bad), Err(Error::Unverified));
         }
 
         #[test]

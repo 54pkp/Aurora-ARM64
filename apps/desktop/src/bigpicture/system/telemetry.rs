@@ -1,6 +1,6 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
-use super::super::perf_hud_layout::{PackReadout, instant_pack_mw};
+use super::super::perf_hud_layout::{ExternalInput, PackReadout, instant_supply_mw};
 use i18n::t;
 use std::io::Read;
 use std::path::Path;
@@ -33,19 +33,20 @@ impl Charge {
             "charging" => Self::Charging,
             "full" => Self::Full,
             "discharging" => Self::Discharging,
-            "not charging" => Self::Stopped,
+            "not charging" | "stopped" => Self::Stopped,
             _ => Self::Unknown,
         }
     }
 }
 
-/// Optional fields from the selected power_supply uevent only. Absence
+/// Battery fields come from the selected pack; input comes from an online supply. Absence
 /// never changes the refresh policy or implies a healthy battery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Details {
     seconds: Option<u32>,
     tenths: Option<i16>,
     power_mw: Option<u32>,
+    ac_input_mw: Option<u32>,
     // Some only for a complete, consistent /run/vpower reading.
     vpower_ac: Option<bool>,
     fault: bool,
@@ -58,7 +59,7 @@ pub(crate) struct Details {
 /// driver sentinels.
 fn parse_power_mw<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
     // Status describes direction, not whether the instrument can be read.
-    instant_pack_mw(get)
+    instant_supply_mw(get)
 }
 
 impl Details {
@@ -89,6 +90,13 @@ impl Details {
             .into_iter()
             .find_map(|key| get(key)?.parse::<u32>().ok().filter(|&s| (1..=604800).contains(&s) && s != 65535));
         Self { seconds, tenths, power_mw, fault, low, ..Self::default() }
+    }
+
+    fn display_mw(self, charge: Charge) -> Option<u32> {
+        if matches!(charge, Charge::Full | Charge::Stopped) && self.vpower_ac != Some(false)
+            && self.power_mw.is_none_or(|mw| mw < 50) {
+            self.ac_input_mw.or(self.power_mw)
+        } else { self.power_mw }
     }
 
     fn common(&mut self, other: Self) {
@@ -281,7 +289,7 @@ impl SystemStatus {
                     }
                 }
                 if !details.fault
-                    && let Some(mw) = details.power_mw
+                    && let Some(mw) = details.display_mw(charge)
                 {
                     text.push_str(&format!(" · {:.1} W", mw as f32 / 1000.0));
                 }
@@ -731,6 +739,8 @@ impl Battery {
             _ => None,
         };
         PackReadout::new(details.power_mw.filter(|_| !details.fault), details.tenths, charging, details.vpower_ac)
+            .with_ac_input(details.ac_input_mw.filter(|_| !details.fault && details.vpower_ac != Some(false)),
+                matches!(charge, Charge::Full | Charge::Stopped))
     }
 }
 
@@ -780,6 +790,7 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
     if ac != ac_after || Charge::parse(&get("battery_status")?) != charge { return None; }
     let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
     if !same_charge { details.power_mw = None; }
+    if !same_charge || !ac { details.ac_input_mw = None; }
     details.seconds = seconds.or(if same_charge { details.seconds } else { None });
     details.vpower_ac = Some(ac);
     Some(Battery::Present { percent: Some(percent), charge, details })
@@ -868,6 +879,7 @@ fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Bat
     let mut fallback = Battery::Absent;
     let mut best = None;
     let mut ambiguous = false;
+    let mut external = ExternalInput::default();
     let mut details = Details::default();
     for sample in samples {
         let Some(row) = sample else {
@@ -893,6 +905,7 @@ fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Bat
             continue;
         }
         if !kind.eq_ignore_ascii_case("battery") {
+            external.observe(&get);
             continue;
         }
         let system = match get("SCOPE") {
@@ -946,6 +959,7 @@ fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Bat
     if ambiguous {
         return Battery::Unknown;
     }
+    details.ac_input_mw = external.mw();
     best.map_or(fallback, |(_, (percent, charge))| Battery::Present { percent, charge, details })
 }
 
@@ -1264,6 +1278,48 @@ mod pack_power_tests {
         let charging_ac = PackReadout::new(Some(7400), None, Some(true), Some(true));
         assert_eq!(charging_ac.system_power_watts, None);
         assert_eq!(PackReadout::new(Some(7400), None, Some(false), Some(false)).system_power_watts, Some(7.4));
+    }
+
+    const ODIN_FULL: &str = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\nPOWER_SUPPLY_VOLTAGE_NOW=4300000\nPOWER_SUPPLY_CURRENT_NOW=-3662\nPOWER_SUPPLY_TEMP=320";
+    const ODIN_USB: &str = "POWER_SUPPLY_NAME=qcom-battmgr-usb\nPOWER_SUPPLY_TYPE=USB_PD\nPOWER_SUPPLY_ONLINE=1\nPOWER_SUPPLY_VOLTAGE_NOW=8682000\nPOWER_SUPPLY_CURRENT_NOW=559000";
+
+    #[test]
+    fn full_pack_displays_online_input_and_never_sums_aliases() {
+        let other = "POWER_SUPPLY_NAME=usb\nPOWER_SUPPLY_TYPE=USB\nPOWER_SUPPLY_ONLINE=1\nPOWER_SUPPLY_POWER_NOW=9000000";
+        for rows in [[ODIN_FULL, other, ODIN_USB], [ODIN_USB, other, ODIN_FULL]] {
+            let sample = sysfs_supplies(rows.map(Some));
+            let Battery::Present { charge, details, .. } = sample else { panic!("missing pack"); };
+            assert_eq!(details.power_mw, None); // only a 16 mW residual at the terminals
+            assert_eq!(details.display_mw(charge), Some(4853));
+            let pack = sample.pack_readout();
+            assert_eq!(pack.ac_input_watts, Some(4.853));
+            assert_eq!(pack.system_power_watts, Some(4.853));
+            assert!(pack.text().unwrap().contains("4.9\u{00a0}W"));
+        }
+        for (from, to) in [("ONLINE=1", "ONLINE=0"), ("TYPE=USB_PD", "TYPE=Wireless"),
+            ("CURRENT_NOW=559000", "CURRENT_NOW=4294967295"), ("ONLINE=1", "ONLINE=1\nPOWER_SUPPLY_SCOPE=Device")] {
+            let row = ODIN_USB.replace(from, to);
+            assert_eq!(sysfs_supplies([Some(ODIN_FULL), Some(&row)]).pack_readout().system_power_watts, None);
+        }
+        for state in ["Charging", "Discharging", "Unknown"] {
+            let pack = ODIN_FULL.replace("STATUS=Full", &format!("STATUS={state}"));
+            let sample = sysfs_supplies([Some(pack.as_str()), Some(ODIN_USB)]).pack_readout();
+            assert_eq!(sample.system_power_watts, None);
+        }
+    }
+
+    #[test]
+    fn fallback_supply_rechecks_online_and_does_not_use_advertised_limits() {
+        let mut reads = 0;
+        let sample = |key: &str| match key {
+            "online" => Some("1"), "voltage_now" => Some("8682000"), "current_now" => Some("559000"), _ => None
+        }.map(str::to_owned);
+        let row = ExternalInput::fallback_row("qcom-battmgr-usb", "USB_C", sample).unwrap();
+        assert_eq!(sysfs_supplies([Some(ODIN_FULL), Some(&row)]).pack_readout().system_power_watts, Some(4.853));
+        assert!(ExternalInput::fallback_row("usb", "USB", |key| {
+            if key == "online" { reads += 1; if reads > 1 { return Some("0".into()); } }
+            sample(key)
+        }).is_none());
     }
 
     #[test]

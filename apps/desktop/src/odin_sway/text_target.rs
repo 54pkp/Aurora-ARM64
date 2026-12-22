@@ -2,8 +2,6 @@
 //! Validate focus, ownership and compositor peer before acting. No titles
 //! or process environments leave the worker.
 use super::{Result, focus, ipc};
-#[cfg(target_os = "linux")]
-pub(crate) use super::focus::restore_game_focus_via_sway;
 use serde_json::Value;
 use std::{
     env, fs,
@@ -38,48 +36,50 @@ struct View {
 }
 
 fn focused(tree: &Value, demo: bool) -> Option<View> {
-    fn walk(node: &Value, views: &mut Vec<View>, demo: bool) {
-        let shell = match node["shell"].as_str() {
-            Some("xdg_shell") => Some(TargetShell::Wayland),
-            Some("xwayland") if !demo => Some(TargetShell::XWayland),
-            _ => None,
-        };
-        let valid_type = if demo {
-            node["type"] == "con"
-        } else {
-            matches!(node["type"].as_str(), Some("con" | "floating_con"))
-        };
-        let valid_fs = if demo {
-            matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
-        } else {
-            matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1 | 2))
-        };
-        if node["focused"] == true
-            && valid_type
-            && let Some(shell) = shell
-            && valid_fs
-            && node["app_id"] != "SteamInRust"
-            && (!demo || node["app_id"] == "org.aurora.Odin3Present")
-            && let Some(con) = node["id"].as_u64().filter(|&id| id > 0)
-            && let Some(pid) = node["pid"]
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .filter(|&id| id > 1)
-        {
-            views.push(View { con, pid, shell });
+    focused_app(tree, demo, None)
+}
+
+fn keyboard_view(node: &Value, demo: bool, app: Option<u32>) -> Option<View> {
+    let shell = match node["shell"].as_str()? {
+        "xdg_shell" => TargetShell::Wayland,
+        "xwayland" if !demo => TargetShell::XWayland,
+        _ => return None,
+    };
+    if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+        || !matches!(node["fullscreen_mode"].as_u64(), Some(0..=2))
+        || node["visible"] == false || node["sticky"] == true
+        || node["scratchpad_state"].as_str().is_some_and(|v| v != "none")
+        || [node["app_id"].as_str(), node["window_properties"]["class"].as_str()]
+            .into_iter().flatten().any(|s| s.eq_ignore_ascii_case("SteamInRust"))
+        || node["window_properties"]["window_type"].as_str().is_some_and(|v|
+            matches!(v, "dock" | "desktop" | "notification" | "tooltip" | "popup_menu"))
+        || app.zip(focus::steam_app_id(node)).is_some_and(|(wanted, actual)| wanted != actual)
+        || (demo && (node["type"] != "con" || node["fullscreen_mode"] == 0
+            || node["app_id"] != "org.aurora.Odin3Present"))
+    {
+        return None;
+    }
+    Some(View {
+        con: node["id"].as_u64().filter(|&id| id > 0)?,
+        pid: u32::try_from(node["pid"].as_u64()?).ok().filter(|&pid| pid > 1)?,
+        shell,
+    })
+}
+
+fn focused_app(tree: &Value, demo: bool, app: Option<u32>) -> Option<View> {
+    // An invalid second focused client makes the seat ambiguous too.
+    let mut leaves = Vec::new();
+    let mut nodes = vec![tree];
+    while let Some(node) = nodes.pop() {
+        if node["focused"] == true && (node["shell"].is_string() || node["pid"].is_number()) {
+            leaves.push(keyboard_view(node, demo, app));
+            if leaves.len() > 1 { return None; }
         }
         for list in ["nodes", "floating_nodes"] {
-            for child in node[list].as_array().into_iter().flatten() {
-                walk(child, views, demo);
-            }
+            nodes.extend(node[list].as_array().into_iter().flatten());
         }
     }
-    let mut views = Vec::new();
-    walk(tree, &mut views, demo);
-    match views.as_slice() {
-        [v] => Some(*v),
-        _ => None,
-    }
+    leaves.pop().flatten()
 }
 
 /// Layer configure units relative to the output actually entered by the surface.
@@ -318,27 +318,23 @@ impl Session {
         Ok(s)
     }
 
-    async fn view(&self) -> Result<View> {
+    async fn view(&self) -> Result<OwnedWindow> {
         let mut socket = self.connect(&self.path).await?;
         let tree = ipc::window_tree(&mut socket).await?;
-        let v = focused(&tree, matches!(self.owner, Owner::Demo)).ok_or("no focused game window")?;
+        let app = match self.owner { Owner::Game(id) => Some(id), _ => None };
+        let v = focused_app(&tree, matches!(self.owner, Owner::Demo), app)
+            .ok_or("no unique focused game window")?;
+        let started = process_start(v.pid).ok_or("unavailable input process")?;
         let valid = match self.owner {
             Owner::Demo => fs::read_link(format!("/proc/{}/exe", v.pid))? == Path::new("/app/odin3-present"),
-            Owner::Game(id) => {
-                let in_scope = fs::read_to_string(format!("/proc/{}/cgroup", v.pid))
-                    .ok()
-                    .is_some_and(|cg| in_game_scope(&cg, id, std::process::id()));
-                // Proton/Wine or Steam-handoff helpers may live outside the
-                // launcher's transient systemd scope; accept same-UID live
-                // non-launcher processes when an active game session owns the focus.
-                in_scope || same_uid_non_launcher(v.pid)
-            }
+            Owner::Game(id) => owned_window_start(v.pid, id) == Some(started),
             Owner::Shortcut => same_uid_non_launcher(v.pid),
         };
         if !valid {
             return Err("wrong input owner".into());
         }
-        Ok(v)
+        if process_start(v.pid) != Some(started) { return Err("input process changed".into()); }
+        Ok(OwnedWindow { view: v, started })
     }
 }
 
@@ -453,27 +449,20 @@ fn owned_window_switch(
 
 }
 
+fn process_start(pid: u32) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (comm, tail) = raw.rsplit_once(") ")?;
+    let comm = comm.split_once(" (")?.1;
+    if ["conhost.exe", "wineconsole.exe", "winedbg"].iter().any(|name| comm.eq_ignore_ascii_case(name))
+        || tail.starts_with("Z ") || tail.starts_with("X ") { return None; }
+    tail.split_ascii_whitespace().nth(19)?.parse::<u64>().ok().filter(|&v| v != 0)
+}
+
 fn owned_window_start(pid: u32, app_id: u32) -> Option<u64> {
-    // Unlike IME focus fallback, switching requires exact launch ownership.
-    // A same-UID helper, title match or arbitrary compositor window is not enough.
-    if !same_uid_non_launcher(pid) {
-        return None;
-    }
-    let proc = format!("/proc/{pid}");
-    let stamp = || {
-        let raw = fs::read_to_string(format!("{proc}/stat")).ok()?;
-        let (comm, tail) = raw.rsplit_once(") ")?;
-        let comm = comm.split_once(" (")?.1;
-        if ["conhost.exe", "wineconsole.exe", "winedbg"].iter().any(|name| comm.eq_ignore_ascii_case(name))
-            || tail.starts_with("Z ") || tail.starts_with("X ")
-        {
-            return None;
-        }
-        tail.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
-    };
-    let before = stamp()?;
-    let group = fs::read_to_string(format!("{proc}/cgroup")).ok()?;
-    (in_game_scope(&group, app_id, std::process::id()) && stamp() == Some(before)).then_some(before)
+    if !same_uid_non_launcher(pid) { return None; }
+    let before = process_start(pid)?;
+    let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    (in_game_scope(&group, app_id, std::process::id()) && process_start(pid) == Some(before)).then_some(before)
 }
 
 /// Run only on the menu's worker; caller shows the row only for a proven pair.
@@ -532,7 +521,8 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
 pub(crate) struct Guard {
     rt: Runtime,
     session: Session,
-    initial: View,
+    initial: OwnedWindow,
+    ticket: u64,
 }
 
 impl Guard {
@@ -555,21 +545,28 @@ impl Guard {
         })??;
         socket.set_nonblocking(false)?;
         let conn = Connection::from_socket(socket)?;
-        Ok((initial.map(|initial| Self { rt, session, initial }), conn))
+        let ticket = match owner {
+            Owner::Game(app) => remember_focus(app, session.compositor, initial),
+            _ => 0,
+        };
+        eprintln!("aurora-osk: target={}", match initial.map(|w| w.view.shell) {
+            Some(TargetShell::Wayland) => "wayland", Some(TargetShell::XWayland) => "xwayland", None => "unverified",
+        });
+        Ok((initial.map(|initial| Self { rt, session, initial, ticket }), conn))
     }
 
     pub(crate) fn can_locate_floating(&self, pid: u32) -> bool {
         matches!(self.session.owner, Owner::Game(_))
-            && self.initial.pid == pid
+            && self.initial.view.pid == pid
     }
 
     /// Rendering metadata only; this does not grant permission to deliver input.
     pub(crate) fn floating_is_xwayland(&self) -> bool {
-        self.initial.shell == TargetShell::XWayland
+        self.initial.view.shell == TargetShell::XWayland
     }
 
     pub(crate) fn floating_placement(&self, pid: u32, layer_output: &str) -> Option<FloatingPlacement> {
-        if !self.can_locate_floating(pid) {
+        if !self.can_locate_floating(pid) || process_start(pid) != Some(self.initial.started) {
             return None;
         }
         self.rt.block_on(async {
@@ -579,7 +576,7 @@ impl Guard {
                 let tree = ipc::window_tree(&mut socket).await?;
                 let after = ipc::outputs(&mut socket).await?;
                 Ok::<_, Box<dyn std::error::Error>>(floating_placement_from_tree(
-                    self.initial, pid, layer_output, &tree, &before, &after,
+                    self.initial.view, pid, layer_output, &tree, &before, &after,
                 ))
             })
             .await
@@ -593,6 +590,114 @@ impl Guard {
             matches!(timeout(Duration::from_millis(300),self.session.view()).await,Ok(Ok(v)) if v==self.initial)
         })
     }
+}
+
+// OSK layers are keyboard-interactivity=None: when the original client still
+// owns the seat, restoration is deliberately a no-op. Do not select some other
+// game window by app id when that client disappears or the user changes focus.
+#[derive(Clone, Copy)]
+struct ReturnFocus {
+    ticket: u64, app: u32, compositor: i32, original: Option<OwnedWindow>,
+    retired: Option<std::time::Instant>,
+}
+static RETURN_FOCUS: std::sync::Mutex<Option<ReturnFocus>> = std::sync::Mutex::new(None);
+
+fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    *RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReturnFocus {
+        ticket, app, compositor, original,
+        retired: original.is_none().then(std::time::Instant::now),
+    });
+    ticket
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(r) = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && self.ticket != 0 && r.ticket == self.ticket {
+            r.retired = Some(std::time::Instant::now());
+        }
+    }
+}
+
+// Only our own foreground launcher, on the original workspace, may hand the
+// seat back. Never focus through somebody else's active client, even one from
+// the same game process. Neither the window title nor any text is consulted.
+fn may_return_from_home(tree: &Value, original: View, app: u32, launcher: u32) -> bool {
+    let mut targets = Vec::new();
+    let mut active = Vec::new();
+    let mut nodes = vec![(tree, None)];
+    while let Some((n, parent_ws)) = nodes.pop() {
+        let ws = if n["type"] == "workspace" { n["id"].as_u64().filter(|&id| id != 0) } else { parent_ws };
+        if n["focused"] == true && (n["shell"].is_string() || n["pid"].is_number()) {
+            let own_home = n["pid"].as_u64() == Some(u64::from(launcher))
+                && n["shell"] == "xdg_shell" && n["app_id"] == "SteamInRust";
+            active.push(ws.filter(|_| own_home));
+        }
+        if n["id"].as_u64() == Some(original.con) {
+            targets.push(ws.filter(|_| keyboard_view(n, false, Some(app)) == Some(original)));
+        }
+        for key in ["nodes", "floating_nodes"] {
+            nodes.extend(n[key].as_array().into_iter().flatten().map(|child| (child, ws)));
+        }
+    }
+    matches!((active.as_slice(), targets.as_slice()), ([Some(a)], [Some(t)]) if a == t)
+}
+
+async fn focus_exact(socket: &mut UnixStream, view: View) -> Result<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A focus-only I3 RunCommand. The existing presentation operation also
+    // changes borders, and is not appropriate when merely closing an IME.
+    let cmd = format!("[con_id={} pid={}] focus", view.con, view.pid);
+    let mut msg = b"i3-ipc".to_vec();
+    msg.extend_from_slice(&(cmd.len() as u32).to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    msg.extend_from_slice(cmd.as_bytes());
+    socket.write_all(&msg).await?;
+    let mut header = [0u8; 14];
+    socket.read_exact(&mut header).await?;
+    if &header[..6] != b"i3-ipc" || header[10..] != [0u8; 4] { return Ok(false); }
+    let len = u32::from_ne_bytes(header[6..10].try_into()?) as usize;
+    if !(1..=8192).contains(&len) { return Ok(false); }
+    let mut buf = vec![0; len];
+    socket.read_exact(&mut buf).await?;
+    let reply: Value = serde_json::from_slice(&buf)?;
+    Ok(reply.as_array().is_some_and(|rows| rows.len() == 1 && rows[0]["success"] == true))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
+    let keyboard = {
+        let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|r| r.retired.is_some_and(|t| t.elapsed() > Duration::from_secs(3))) {
+            *slot = None;
+        }
+        if slot.as_ref().is_some_and(|r| Some(r.app) == app_id) { slot.take() } else { None }
+    };
+    let Some(r) = keyboard else { return focus::restore_game_focus_via_sway(app_id); };
+    let Some(original) = r.original else { return false; };
+    // The host may call from its Tokio context. The bounded worker does not
+    // nest block_on, emit keystrokes, promote windows or claim keyboard focus.
+    let restored = std::thread::spawn(move || {
+        let Ok(session) = Session::current(Owner::Game(r.app)) else { return false; };
+        if session.compositor != r.compositor { return false; }
+        let Ok(rt) = Builder::new_current_thread().enable_io().enable_time().build() else { return false; };
+        rt.block_on(async {
+            timeout(Duration::from_millis(250), async {
+                if session.view().await.is_ok_and(|now| now == original) { return Ok(true); }
+                let mut s = session.connect(&session.path).await?;
+                let tree = ipc::window_tree(&mut s).await?;
+                if !may_return_from_home(&tree, original.view, r.app, std::process::id())
+                    || owned_window_start(original.view.pid, r.app) != Some(original.started)
+                    || !focus_exact(&mut s, original.view).await? { return Ok(false); }
+                Ok::<_, Box<dyn std::error::Error>>(session.view().await.is_ok_and(|now| now == original))
+            }).await.is_ok_and(|r| r.unwrap_or(false))
+        })
+    }).join().unwrap_or(false);
+    eprintln!("aurora-osk: focus_return={}", if restored { "original" } else { "left-unchanged" });
+    restored
 }
 
 #[cfg(test)]
@@ -836,6 +941,39 @@ mod tests {
                 shell: TargetShell::XWayland,
             })
         );
+    }
+
+    #[test]
+    fn w12_only_one_authorized_client_may_be_the_focused_text_target() {
+        for (shell, kind, fs) in [("xdg_shell", "con", 2), ("xwayland", "floating_con", 0)] {
+            let mut v = json!({"id":42,"pid":123,"focused":true,"visible":true,"shell":shell,
+                "type":kind,"fullscreen_mode":fs,"app_id":"steam_app_7",
+                "window_properties":{"class":"steam_app_7"}});
+            assert!(focused_app(&v, false, Some(7)).is_some());
+            assert!(focused_app(&v, false, Some(8)).is_none());
+            let invalid = json!({"id":44,"pid":77,"focused":true,"type":"con","shell":"layer"});
+            assert!(focused_app(&json!({"nodes":[v.clone(), invalid]}), false, Some(7)).is_none());
+            v["visible"] = false.into();
+            assert!(focused_app(&v, false, Some(7)).is_none());
+        }
+    }
+
+    #[test]
+    fn w12_restore_is_exact_only_from_our_home_on_the_same_workspace() {
+        let target = View { con: 42, pid: 123, shell: TargetShell::XWayland };
+        let game = json!({"id":42,"pid":123,"type":"floating_con","shell":"xwayland",
+            "fullscreen_mode":0,"window_properties":{"class":"steam_app_7"}});
+        let home = json!({"id":4,"pid":58,"focused":true,"shell":"xdg_shell","app_id":"SteamInRust"});
+        let ws = |id, nodes| json!({"type":"workspace","id":id,"nodes":nodes});
+        let tree = |nodes| json!({"type":"root","nodes":nodes});
+        let make = |game: Value| tree(vec![ws(10, vec![home.clone(), game])]);
+        assert!(may_return_from_home(&make(game.clone()), target, 7, 58));
+        assert!(!may_return_from_home(&make(game.clone()), target, 8, 58));
+        assert!(!may_return_from_home(&make(game.clone()), target, 7, 99));
+        assert!(!may_return_from_home(&tree(vec![ws(10,vec![home.clone()]),ws(20,vec![game.clone()])]), target, 7, 58));
+        let mut other = game.clone();
+        other["id"] = 43.into(); other["focused"] = true.into();
+        assert!(!may_return_from_home(&tree(vec![ws(10, vec![home, game, other])]), target, 7, 58));
     }
 
     #[test]

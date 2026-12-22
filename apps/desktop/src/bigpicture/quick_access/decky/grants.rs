@@ -204,7 +204,10 @@ impl Scope {
     /// grants created by older versions of the host.
     fn reusable(&self, method: &str, args: &[serde_json::Value]) -> bool {
         use super::loader::standard::HostSafetyPolicy;
-        !HostSafetyPolicy::is_forbidden_npu_write(method, args)
+        // These plugins get at most an explicitly selected, view-scoped grant.
+        // Past per-call records (including setters) cannot outlive that decision.
+        !matches!(self.name.as_str(), "Armada Emulation" | "Vela" | "Decky Clash ARM64")
+            && !HostSafetyPolicy::is_forbidden_npu_write(method, args)
             && !HostSafetyPolicy::is_sensitive_method(method)
             && !HostSafetyPolicy::is_non_readonly_getter(&self.name, method)
             && ((!self.root && !matches!(self.name.as_str(), "Armada Control" | "Armada Store"))
@@ -711,8 +714,8 @@ pub(super) fn is_npu_plugin(name: &str) -> bool {
 
 fn is_benign_npu_read_method(method: &str) -> bool {
     // These are explicitly known Vela update/status names. This exception
-    // only permits ordinary review; it does not grant hardware access or
-    // session reuse. No general get_/check_ exception for NPU identifiers.
+    // classifies the spelling, not permission. Only exact, separately reviewed
+    // zero-argument polls may use a session; no hardware or updater access.
     matches!(method, "check_npu_update" | "npu_update_status" | "get_npu_update_status")
 }
 
@@ -738,7 +741,10 @@ const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
         "get_about_config", "get_fans_state", "get_sleep_logs_status",
     ]),
     ("Armada Store", "0.2.0", &["get_catalog", "get_status"]),
-    ("Vela", "0.25.1", &["get_settings"]),
+    ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"]),
+    ("Vela", "0.25.1", &["get_settings", "get_npu_update_status", "npu_update_status"]),
+    // No Clash result projection exists in the Loader reply route. Raw config,
+    // lists and IP lookups cannot be made safe by log redaction or empty args.
 ];
 
 /// Coarse lookup for the runtime only. This predicate alone never grants.
@@ -756,23 +762,8 @@ fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]
         })
 }
 
-// Slot-05 supplies inherent methods with this exact interface. Until it is present,
-// the independently applicable UI patch recognizes only existing audited read polls,
-// and never attests a production NPU operation by itself.
-#[allow(dead_code)]
-trait CompanionPolicy {
-    fn is_session_trust_eligible(name: &str, method: &str, args: &serde_json::Value) -> bool;
-    fn is_audited_npu_write(name: &str, method: &str, args: &serde_json::Value) -> bool;
-}
-impl CompanionPolicy for super::loader::standard::HostSafetyPolicy {
-    fn is_session_trust_eligible(name: &str, method: &str, args: &serde_json::Value) -> bool {
-        args.as_array().is_some_and(Vec::is_empty)
-            && REVIEWED_SESSION_READS.iter().any(|(n, _, reads)| *n == name && reads.contains(&method))
-    }
-
-    fn is_audited_npu_write(_: &str, _: &str, _: &serde_json::Value) -> bool { false }
-}
-
+// Require the production policy from the Wave 11 baseline; no permissive
+// fallback may shadow a missing method during integration.
 pub(super) fn audited_npu_write(name: &str, method: &str, args: &[serde_json::Value]) -> bool {
     use super::loader::standard::HostSafetyPolicy as Policy;
     matches!((name, method), ("Odin3 NPU Power", "set_npu_profile" | "set_vela_service_enabled")
@@ -787,7 +778,7 @@ impl Scope {
         // The Armada companion setter forwards a PIN/resume-related screen-lock
         // change to its privileged backend. Never replay it as an ordinary read,
         // regardless of the value or a more permissive downstream classifier.
-        self.api_version == 1 && !is_npu_plugin(&self.name) && self.name != "Vela"
+        self.api_version == 1 && !is_npu_plugin(&self.name)
             && method != "set_companion_locked" && reviewed_session_read(self, method, args)
             && !Policy::is_sensitive_method(method) && !Policy::is_forbidden_npu_write(method, args)
             && !Policy::is_non_readonly_getter(&self.name, method)
@@ -813,7 +804,6 @@ impl SessionGrants {
     fn plugin_session_binding(scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
         !scope.preview_blocked() && !is_owner_tainted(scope.owner)
             && scope.api_version == api_version && api_version == 1
-            && scope.name != "Vela"
             && REVIEWED_SESSION_READS.iter().any(|&(name, version, _)| name == scope.name && version == scope.version)
             && plugin.status == Status::Loaded && plugin.loaded_version.as_deref() == Some(scope.version.as_str())
             && scope.matches_binding(scope.owner, plugin, code)
@@ -834,7 +824,7 @@ impl SessionGrants {
         scope: &Scope, owner: u64, plugin: &Plugin, code: &str,
         method: &str, args: &[serde_json::Value],
     ) -> Option<String> {
-        if !reviewed_session_read(scope, method, args)
+        if !scope.session_eligible(method, args)
             || scope.preview_blocked() || is_owner_tainted(owner)
             || plugin.status != Status::Loaded
             || plugin.loaded_version.as_deref() != Some(scope.version.as_str())
@@ -1993,7 +1983,7 @@ mod tests {
         assert!(!is_forbidden_npu_method("check_npu_update"));
         assert!(!is_forbidden_npu_method("npu_update_status"));
         assert!(!is_forbidden_npu_method("get_npu_update_status"));
-        assert!(s_vela.bindable("get_npu_update_status", &[json!(1)]));
+        assert!(!s_vela.bindable("get_npu_update_status", &[json!(1)]));
         assert!(!s_vela.bindable("set_npu_power_mode", &[json!("max")]));
         assert!(!s_vela.bindable("set_npu_profile", &[json!("perf")]));
         assert!(!s_vela.bindable("set_vela_service_enabled", &[json!(true)]));
@@ -2529,6 +2519,49 @@ mod tests {
     }
 
     #[test]
+    fn wave12b_only_reviewed_zero_argument_polls_can_be_trusted_for_this_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = 76561198000012004;
+        for (name, version, methods) in [
+            ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"][..]),
+            ("Vela", "0.25.1", &["get_settings", "get_npu_update_status", "npu_update_status"][..]),
+        ] {
+            let p = plugin(name, Some(version), true);
+            let s = scope_at(dir.path(), owner, &p, &code_a());
+            let mut grants = SessionGrants::new();
+            assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+            assert!(grants.approve_plugin_session(&s, &p, &code_a(), 1));
+            for &m in methods {
+                assert!(s.session_eligible(m, &[]), "{name}:{m}");
+                assert!(!s.session_eligible(m, &[json!(false)]));
+                assert!(!s.bindable(m, &[]));
+                assert!(grants.approve_read_poll(&s, owner, &p, &code_a(), m, &[]));
+                assert!(grants.allowed_verified(&s, owner, &p, &code_a(), m, &[]));
+            }
+            for m in ["set_npu_power_mode", "set_preference", "update_state", "upgrade_core",
+                "send_diagnostics", "get_initial_config", "set_companion_locked", "get_unknown"] {
+                assert!(!s.session_eligible(m, &[]), "{name}:{m}");
+                assert!(!s.bindable(m, &[]));
+                assert!(!grants.approve_read_poll(&s, owner, &p, &code_a(), m, &[]));
+            }
+            let newer = plugin(name, Some("99.0.0"), true);
+            let changed = scope_at(dir.path(), owner, &newer, &code_a());
+            assert!(!changed.session_eligible(methods[0], &[]));
+            assert!(!grants.is_plugin_session_trusted(&s, &p, &code_b(), 1));
+            grants.clear();
+            assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
+        }
+        let clash = plugin("Decky Clash ARM64", Some("1.3.4"), false);
+        let s = scope_at(dir.path(), owner, &clash, &code_a());
+        for m in ["get_config", "get_subscription_list", "get_dashboard_list", "get_ip",
+            "set_external_status", "upgrade_core", "get_webdav"] {
+            assert!(!s.session_eligible(m, &[]));
+            assert!(!s.bindable(m, &[]));
+        }
+        assert!(!SessionGrants::new().approve_plugin_session(&s, &clash, &code_a(), 1));
+    }
+
+    #[test]
     fn wave9b_unknown_getters_and_privileged_calls_never_enter_a_session() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("config");
@@ -2591,8 +2624,8 @@ mod tests {
                 "{method} must never receive a session grant"
             );
         }
-        // Benign status polling remains allowed.
-        assert!(scope.bindable("update_state", &[]));
+        // Native one-shot review remains available; these grants never persist.
+        assert!(!scope.bindable("update_state", &[]));
     }
 
     #[test]

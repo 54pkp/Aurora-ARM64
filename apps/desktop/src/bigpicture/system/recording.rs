@@ -1,11 +1,15 @@
 //! Steam Game Recording backend (SGM-08).
 //!
 //! Provides local-only manual and background ring-buffer game clip recording on
-//! Linux Wayland/Sway (`wl-screenrec` or `wf-recorder`) and local
+//! Linux Wayland/Sway (external recorders or native wlroots screencopy) and local
 //! `ffmpeg` clip trimming. All configuration lives under
 //! `$XDG_CONFIG_HOME/aurora/recording.json` and all media clips live strictly
 //! under `$XDG_DATA_HOME/aurora/recordings/`. Never reads or mutates any Steam
 //! directory or VDF file.
+
+#[cfg(target_os = "linux")]
+#[path = "recording_screencopy.rs"]
+mod screencopy;
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -180,6 +184,29 @@ enum RecorderBackend {
     WfRecorder(PathBuf),
     #[cfg(any(target_os = "linux", test))]
     WlScreenrec(PathBuf),
+    #[cfg(any(target_os = "linux", test))]
+    NativeScreencopyFfmpeg { ffmpeg: PathBuf, encoder: VideoEncoder },
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum VideoEncoder { X264, V4l2, OpenH264, Mpeg4 }
+
+#[cfg(any(target_os = "linux", test))]
+impl VideoEncoder {
+    fn name(self) -> &'static str {
+        match self { Self::X264 => "libx264", Self::V4l2 => "h264_v4l2m2m",
+            Self::OpenH264 => "libopenh264", Self::Mpeg4 => "mpeg4" }
+    }
+    fn candidates(list: &str) -> impl Iterator<Item = Self> + '_ {
+        [Self::X264, Self::V4l2, Self::OpenH264, Self::Mpeg4].into_iter().filter(move |e| {
+            list.lines().any(|l| {
+                let mut fields = l.split_whitespace();
+                fields.next().is_some_and(|f| f.len() == 6 && f.starts_with('V'))
+                    && fields.next() == Some(e.name())
+            })
+        })
+    }
 }
 
 /// Specific reason why local screen recording is unavailable.
@@ -250,6 +277,28 @@ struct AsyncSaveStatus {
 }
 
 #[cfg(target_os = "linux")]
+enum Capture {
+    External(std::process::Child),
+    Native(screencopy::Capture),
+}
+
+#[cfg(target_os = "linux")]
+impl Capture {
+    fn running(&mut self) -> bool {
+        match self {
+            Self::External(child) => matches!(child.try_wait(), Ok(None)),
+            Self::Native(worker) => worker.running(),
+        }
+    }
+    fn finish(&mut self) -> bool {
+        match self {
+            Self::External(child) => { stop_child_gracefully(child); true }
+            Self::Native(worker) => worker.finish(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
@@ -257,21 +306,21 @@ struct RingCapture {
     started_unix_secs: u64,
     worker: Option<std::thread::JoinHandle<()>>,
     directory: Arc<tempfile::TempDir>,
-    children: Arc<Mutex<Vec<std::process::Child>>>,
+    children: Arc<Mutex<Vec<Capture>>>,
 }
 
 #[cfg(target_os = "linux")]
 impl RingCapture {
     fn healthy(&self) -> bool {
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        !children.is_empty() && children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None)))
+        !children.is_empty() && children.iter_mut().all(Capture::running)
     }
 }
 
 #[cfg(target_os = "linux")]
-fn finish_capture_set(children: &Mutex<Vec<std::process::Child>>) {
+fn finish_capture_set(children: &Mutex<Vec<Capture>>) {
     let mut guard = children.lock().unwrap_or_else(|e| e.into_inner());
-    for mut child in guard.drain(..) { stop_child_gracefully(&mut child); }
+    for mut child in guard.drain(..) { child.finish(); }
 }
 
 #[cfg(target_os = "linux")]
@@ -395,6 +444,7 @@ fn detect_backends_sync() -> BackendCaps {
         detect_backends_with(
             find_executable_in_path,
             gst_inspect_has_element,
+            screencopy::probe_encoder,
             wayland_display,
             is_wlroots,
             is_non_wlroots_wayland,
@@ -417,9 +467,10 @@ fn is_non_wlroots_desktop(xdg_current_desktop: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn detect_backends_with<F, G>(
+fn detect_backends_with<F, G, E>(
     mut find_bin: F,
     mut has_gst_element: G,
+    mut encoder_for: E,
     wayland_display: bool,
     is_wlroots: bool,
     is_non_wlroots_wayland: bool,
@@ -427,6 +478,7 @@ fn detect_backends_with<F, G>(
 where
     F: FnMut(&str) -> Option<PathBuf>,
     G: FnMut(&Path, &str) -> bool,
+    E: FnMut(&Path) -> Option<VideoEncoder>,
 {
     let ffmpeg = find_bin("ffmpeg");
     let allow_wlroots = wayland_display && (is_wlroots || !is_non_wlroots_wayland);
@@ -448,6 +500,15 @@ where
                 unavailable_reason: BackendUnavailableReason::Generic,
             };
         }
+    }
+
+    // Never use the native path to bypass non-wlroots portal selection.
+    if wayland_display && is_wlroots && !is_non_wlroots_wayland
+        && let Some(bin) = ffmpeg.as_ref()
+        && let Some(encoder) = encoder_for(bin)
+    {
+        return BackendCaps { recorder: Some(RecorderBackend::NativeScreencopyFfmpeg {
+            ffmpeg: bin.clone(), encoder }), ffmpeg, unavailable_reason: BackendUnavailableReason::Generic };
     }
 
     let skipped_wlroots_bin =
@@ -951,7 +1012,7 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
-    child: Mutex<Option<std::process::Child>>,
+    child: Mutex<Option<Capture>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -962,7 +1023,7 @@ extern "C" fn shutdown_recording() {
     let Ok(mut mgr) = global.try_lock() else { return; };
     mgr.stop_ring_capture();
     let child = mgr.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(mut child) = child { stop_child_gracefully(&mut child); }
+    if let Some(mut child) = child { child.finish(); }
     if let (Some(part), Some(out)) = (mgr.active_staging.take(), mgr.active_output.take())
         && is_valid_non_empty_file(&part) {
         let _ = fs::hard_link(part, out.with_extension("mkv"));
@@ -1216,7 +1277,7 @@ impl RecordingManager {
                 {
                     let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(child) = child_guard.as_mut()
-                        && !matches!(child.try_wait(), Ok(None))
+                        && !child.running()
                     {
                         return RecordingState::Unavailable {
                             reason: capture_exited_reason(),
@@ -1245,7 +1306,7 @@ impl RecordingManager {
                 let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
                 let exited = child_guard
                     .as_mut()
-                    .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+                    .is_some_and(|c| !c.running());
                 if exited {
                     *child_guard = None;
                 }
@@ -1478,7 +1539,7 @@ impl RecordingManager {
                 guard.in_flight = guard.in_flight.saturating_sub(1);
                 #[cfg(target_os = "linux")]
                 if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    stop_child_gracefully(&mut child);
+                    child.finish();
                 }
                 guard.last_error = Some("Failed to spawn recording save worker");
                 guard.in_flight
@@ -1625,7 +1686,7 @@ impl Drop for RecordingManager {
         self.stop_ring_capture();
         #[cfg(target_os = "linux")]
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            stop_child_gracefully(&mut child);
+            child.finish();
         }
     }
 }
@@ -1668,7 +1729,7 @@ fn is_valid_non_empty_file(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn finalize_manual_recording_worker(
-    mut child: Option<std::process::Child>,
+    mut child: Option<Capture>,
     staging: Option<PathBuf>,
     output: Option<PathBuf>,
     recordings_dir: Option<PathBuf>,
@@ -1676,8 +1737,8 @@ fn finalize_manual_recording_worker(
     ffmpeg: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, &'static str> {
     let had_child = child.is_some();
-    if let Some(ref mut proc) = child {
-        stop_child_gracefully(proc);
+    if let Some(proc) = child.as_mut() && !proc.finish() {
+        return Err("Recording encoder could not finalize the stream");
     }
 
     let final_path = match (staging, output, ffmpeg) {
@@ -1834,7 +1895,7 @@ fn spawn_ring_pruner(
     stop_flag: Arc<AtomicBool>,
     directory: Arc<tempfile::TempDir>,
     limits: Arc<Mutex<(usize, u64)>>,
-    children: Arc<Mutex<Vec<std::process::Child>>>,
+    children: Arc<Mutex<Vec<Capture>>>,
     report: Arc<Mutex<AsyncSaveStatus>>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("aurora-rec-ring-prune".into()).spawn(move || {
@@ -1869,7 +1930,7 @@ fn spawn_ring_pruner(
             })();
             let stopped = {
                 let mut group = children.lock().unwrap_or_else(|e| e.into_inner());
-                group.is_empty() || group.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None)))
+                group.is_empty() || group.iter_mut().any(|c| !c.running())
             };
             if usage.is_err() || stopped {
                 finish_capture_set(&children);
@@ -1911,9 +1972,14 @@ fn spawn_linux_ring_recorder(
     ring_dir: &Path,
     quality: RecordingQuality,
     max_segments: usize,
-) -> Result<Vec<std::process::Child>, &'static str> {
+) -> Result<Vec<Capture>, &'static str> {
     let seg_pattern = ring_dir.join(format!("ring_{}_%06d.ts", now_unix_secs()));
     let mut source = match recorder {
+        RecorderBackend::NativeScreencopyFfmpeg { ffmpeg, encoder } => {
+            let target = screencopy::Target::Ring(seg_pattern, max_segments);
+            return screencopy::Capture::start(ffmpeg, *encoder, quality, target)
+                .map(|h| vec![Capture::Native(h)]).map_err(|_| unavailable_reason());
+        }
         RecorderBackend::WfRecorder(bin) => {
             let mut c = media_command(bin);
             c.args(["-c", "libx264", "-p", &format!("crf={}", quality.crf()),
@@ -1942,7 +2008,7 @@ fn spawn_linux_ring_recorder(
         .stdin(std::process::Stdio::from(output)).stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     match mux.spawn() {
-        Ok(child) => Ok(vec![capture, child]),
+        Ok(child) => Ok(vec![Capture::External(capture), Capture::External(child)]),
         Err(_) => { stop_child_gracefully(&mut capture); Err(unavailable_reason()) }
     }
 }
@@ -1952,12 +2018,15 @@ fn spawn_linux_recorder(
     recorder: &RecorderBackend,
     output: &Path,
     quality: RecordingQuality,
-) -> Result<std::process::Child, &'static str> {
+) -> Result<Capture, &'static str> {
     let is_mkv = output
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
     let mut cmd = match recorder {
+        RecorderBackend::NativeScreencopyFfmpeg { ffmpeg, encoder } =>
+            return screencopy::Capture::start(ffmpeg, *encoder, quality, screencopy::Target::Manual(output.to_owned()))
+                .map(Capture::Native).map_err(|_| unavailable_reason()),
         RecorderBackend::WfRecorder(bin) => {
             let mut c = media_command(bin);
             c.arg("-f")
@@ -1976,7 +2045,7 @@ fn spawn_linux_recorder(
     };
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null()).spawn()
+        .stderr(std::process::Stdio::null()).spawn().map(Capture::External)
         .map_err(|_| unavailable_reason())
 }
 
@@ -2418,6 +2487,7 @@ mod tests {
                 probed.push(elem.to_string());
                 matches!(elem, "videoconvert" | "x264enc" | "matroskamux" | "mp4mux" | "filesink")
             },
+            |_| None,
             true,
             false,
             true,
@@ -2464,6 +2534,7 @@ mod tests {
                 inspect_called = true;
                 true
             },
+            |_| None,
             true,
             false,
             true,
@@ -2488,6 +2559,7 @@ mod tests {
                     "pipewiresrc" | "videoconvert" | "x264enc" | "matroskamux" | "filesink"
                 )
             },
+            |_| None,
             true,
             false,
             true,
@@ -2510,6 +2582,7 @@ mod tests {
                     "pipewiresrc" | "videoconvert" | "x264enc" | "mp4mux" | "filesink"
                 )
             },
+            |_| None,
             true,
             false,
             true,
@@ -2534,6 +2607,7 @@ mod tests {
                 _ => None,
             },
             |_, _| false,
+            |_| None,
             true,
             true,
             false,
@@ -2553,6 +2627,7 @@ mod tests {
                 _ => None,
             },
             |_, _| false,
+            |_| None,
             true,
             false,
             true,
@@ -2565,6 +2640,22 @@ mod tests {
     }
 
     #[test]
+    fn native_is_last_wlroots_option_and_must_have_an_encoder() {
+        let probe = |wl, sway, non_wlroots, verified| detect_backends_with(
+            |bin| (bin == "ffmpeg").then(|| PathBuf::from("/usr/bin/ffmpeg")), |_, _| false,
+            |_| verified, wl, sway, non_wlroots);
+        assert!(matches!(probe(true, true, false, Some(VideoEncoder::Mpeg4)).recorder,
+            Some(RecorderBackend::NativeScreencopyFfmpeg { encoder: VideoEncoder::Mpeg4, .. })));
+        for (wl, sway, other) in [(false, true, false), (true, false, true), (true, false, false)] {
+            assert_eq!(probe(wl, sway, other, Some(VideoEncoder::Mpeg4)).recorder, None);
+        }
+        assert_eq!(probe(true, true, false, None).recorder, None);
+        let list = " A..... libx264 not video\n V..... mpeg4 desc libx264\n V..... libopenh264\n V....D h264_v4l2m2m";
+        assert_eq!(VideoEncoder::candidates(list).collect::<Vec<_>>(),
+            vec![VideoEncoder::V4l2, VideoEncoder::OpenH264, VideoEncoder::Mpeg4]);
+    }
+
+    #[test]
     fn detect_backends_wl_screenrec_sway_fallback_when_wf_recorder_absent() {
         let caps = detect_backends_with(
             |bin| match bin {
@@ -2572,6 +2663,7 @@ mod tests {
                 _ => None,
             },
             |_, _| false,
+            |_| None,
             true,
             true,
             false,
@@ -2662,7 +2754,7 @@ mod tests {
         mgr.active_staging = Some(staging_path);
         {
             let mut guard = mgr.child.lock().unwrap();
-            *guard = Some(child);
+            *guard = Some(Capture::External(child));
         }
 
         // Wait up to 1s for `/bin/true` to finish exiting before checking state.
@@ -2711,7 +2803,7 @@ mod tests {
             .spawn()
             .expect("spawn /bin/true");
         let res_missing = finalize_manual_recording_worker(
-            Some(child_missing),
+            Some(Capture::External(child_missing)),
             None,
             Some(missing_out),
             Some(rec_dir.clone()),
@@ -2729,7 +2821,7 @@ mod tests {
             .spawn()
             .expect("spawn /bin/true");
         let res_empty = finalize_manual_recording_worker(
-            Some(child_empty),
+            Some(Capture::External(child_empty)),
             None,
             Some(empty_out),
             Some(rec_dir),

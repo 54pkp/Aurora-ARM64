@@ -246,10 +246,16 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
     y - top + 24.0 * f.s
 }
 
-pub(super) fn heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) {
+fn heading_text_top(y: &mut f32, s: f32) -> f32 {
+    let text_top = *y + 4.0 * s;
+    *y += 58.0 * s;
+    text_top
+}
+
+pub(super) fn heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) -> Rect {
     let color = if is_steam_skin(ui.ctx()) { Color32::WHITE } else { f.t.text };
-    ui.painter().text(pos2(f.view.left() + f.pad, *y), Align2::LEFT_TOP, title, w::font_bold(30.0 * f.s), color);
-    *y += 54.0 * f.s;
+    ui.painter().text(pos2(f.view.left() + f.pad, heading_text_top(y, f.s)),
+        Align2::LEFT_TOP, title, w::font_bold(30.0 * f.s), color)
 }
 
 /// A shelf of `n` tiles that scrolls sideways to follow the focus. Returns
@@ -8420,9 +8426,43 @@ impl DownloadThroughputHistory {
     }
 }
 
+const DOWNLOADS_INSET: f32 = 24.0;
+
+// Keep the section heading and its first control together. If they cannot both
+// fit, leave the ordinary page reveal in charge of keeping the button usable.
+fn update_section_target(target: f32, heading_top: f32, button_bottom: f32, height: f32, s: f32) -> f32 {
+    let inset = (4.0 * s).max(4.0);
+    let min = (button_bottom + inset - height).max(0.0);
+    let max = (heading_top - inset).max(0.0);
+    if min <= max { target.clamp(min, max) } else { target }
+}
+
+fn reveal_first_update(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, page_top: f32, heading: Rect, button: Rect, id: Id,
+) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let manual = bp.focus.by_pointer || f.stick_scroll != 0.0
+        || (ui.input(|i| i.smooth_scroll_delta.y != 0.0) && ui.rect_contains_pointer(f.view));
+    let enabled = ui.is_enabled();
+    let key = ui.scope_id().with("downloads-heading-follow");
+    let follow = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<(u64, Id, bool)>(key);
+        let follow = enabled && !manual && (bp.focus.moved || previous.is_none_or(|(last, old, tracking)| {
+            old != id || frame.saturating_sub(last) > 1 || tracking
+        }));
+        d.insert_temp(key, (frame, id, follow));
+        follow
+    });
+    if follow {
+        let sc = bp.scroller("page");
+        sc.target = update_section_target(sc.target, heading.top() - page_top,
+            button.bottom() - page_top, f.view.height(), f.s);
+    }
+}
+
 fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
-    let mut y = top + 16.0 * s;
+    let mut y = top + DOWNLOADS_INSET * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = is_steam_skin(ui.ctx());
@@ -8924,8 +8964,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
     // Available game updates (matching desktop Downloads).
     if !updates.is_empty() {
-        y += 18.0 * s;
-        heading(ui, f, &mut y, &t!("Updates available ({n})", n = updates.len()));
+        y += DOWNLOADS_INSET * s;
+        let update_heading = heading(ui, f, &mut y, &t!("Updates available ({n})", n = updates.len()));
+        let updates_first = active.is_empty() && queue.is_empty();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (view, armed) = crate::builtin::library::Library::update_controls(
             ui.ctx(), &f.app.state,
@@ -8940,7 +8981,10 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let all_id = view.with("all");
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let all_id = Id::unique("bp-dl-update-all");
-            let (_, all_hit) = button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
+            let (all_rect, all_hit) = button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
+            if updates_first && all_hit.focused {
+                reveal_first_update(bp, ui, f, top, update_heading, all_rect, all_id);
+            }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let may_send = true;
             if all_hit.activated && may_send {
@@ -8953,7 +8997,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             y += 88.0 * s;
         }
-        for (uid, name, size, lib_path, required) in &updates {
+        for (n, (uid, name, size, lib_path, required)) in updates.iter().enumerate() {
             let row = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
             if steam_skin {
                 let rr = paint::radius(4.0 * s);
@@ -8981,7 +9025,10 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let row_id = view.with((*uid, lib_path));
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let (row_id, may_send) = (Id::unique(("bp-upd-go", *uid, lib_path)), true);
-            let (_, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            let (button_rect, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            if updates_first && n == 0 && hit.focused {
+                reveal_first_update(bp, ui, f, top, update_heading, button_rect, row_id);
+            }
             if hit.activated && may_send {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { may_send = false; }

@@ -258,7 +258,9 @@ fn prepare_for(
     };
     let launcher = bundle.file_sha256(&["main.py"]);
     let backend = bundle.file_sha256(declaration.backend_path);
-    if declaration::match_static(declaration, plugin, &bundle.sha256, launcher.as_deref(), backend.as_deref()).is_err() {
+    if let Err(kind) = declaration::match_static(declaration, plugin, &bundle.sha256, launcher.as_deref(), backend.as_deref()) {
+        // Mismatch is a closed enum of unit variants. No digests or identity fields.
+        tracing::warn!(mismatch = ?kind, "declared local bridge identity did not match");
         return Prepared::Unavailable;
     }
     let plugin_dir = bundle.plugin_dir();
@@ -1396,6 +1398,13 @@ fn page_message(id: u64, data: &str) -> Value {
 // process tree and process image. Used before every connect and every
 // RequestState; a changed content hash, pid or inode fails closed.
 async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
+    verify_backend_inner(config, expected).await.inspect_err(|kind| {
+        // VerifyError carries only unit variants, never procfs data or hashes.
+        tracing::warn!(reason = ?kind, "declared local backend verification failed");
+    })
+}
+
+async fn verify_backend_inner(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
     let BridgeMode::Declared(declaration) = config.mode else {
         return Err(VerifyError::Unreadable);
     };

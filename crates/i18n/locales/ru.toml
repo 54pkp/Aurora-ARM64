@@ -5215,3 +5215,6 @@
 "Trust plugin for session" = "Доверять плагину в этом сеансе"
 "Only reviewed plugin actions are trusted until this view closes." = "До закрытия этого окна доверие действует только для проверенных действий плагина."
 "Power changes require confirmation" = "Изменения настроек питания требуют подтверждения"
+
+# Wave 12B slot-01 i18n keys
+"Turnip change could not be verified. Check the setting before retrying." = "Не удалось проверить изменение Turnip. Проверьте настройку перед повторной попыткой."

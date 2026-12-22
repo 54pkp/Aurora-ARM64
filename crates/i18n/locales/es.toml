@@ -5106,3 +5106,6 @@
 "Trust plugin for session" = "Confiar en el complemento durante esta sesión"
 "Only reviewed plugin actions are trusted until this view closes." = "Solo se confía en las acciones revisadas del complemento hasta que se cierre esta vista."
 "Power changes require confirmation" = "Los cambios de energía requieren confirmación"
+
+# Wave 12B slot-01 i18n keys
+"Turnip change could not be verified. Check the setting before retrying." = "No se pudo verificar el cambio de Turnip. Comprueba el ajuste antes de volver a intentarlo."

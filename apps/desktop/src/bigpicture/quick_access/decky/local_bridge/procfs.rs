@@ -164,7 +164,9 @@ fn parse_uid(status: &str) -> Option<u32> {
     // Uid: real effective saved fs
     let real = fields.get(1)?.parse::<u32>().ok()?;
     let effective = fields.get(2)?.parse::<u32>().ok()?;
-    (real == effective).then_some(real)
+    let saved = fields.get(3)?.parse::<u32>().ok()?;
+    let fsuid = fields.get(4)?.parse::<u32>().ok()?;
+    (fields.len() == 5 && real == effective && real == saved && real == fsuid).then_some(real)
 }
 
 struct Proc {
@@ -299,7 +301,76 @@ fn loader_anchor(view: &ProcView, proc: &Proc) -> bool {
         return false;
     }
     view.read_string(&format!("{}/cmdline", proc.pid))
-        .is_ok_and(|cmdline| cmdline.contains("PluginLoader") || cmdline.contains("Decky Loader"))
+        .is_ok_and(|cmdline| !cmdline.contains("multiprocessing.forkserver")
+            && (cmdline.contains("PluginLoader") || cmdline.contains("Decky Loader")))
+}
+
+// Helpers are not anchors. Only a kernel-reported all-root process with the
+// Python forkserver module entry is eligible for the bounded intermediate hop.
+fn root_forkserver(view: &ProcView, p: &Proc) -> bool {
+    if p.uid != Some(0) {
+        return false;
+    }
+    let Ok(raw) = view.read_string(&format!("{}/cmdline", p.pid)) else { return false };
+    let mut args = raw.split('\0').peekable();
+    while let Some(arg) = args.next() {
+        if (arg == "-m" && args.peek() == Some(&"multiprocessing.forkserver"))
+            || (arg == "-c" && args.peek().is_some_and(|code|
+                code.starts_with("from multiprocessing.forkserver import main;")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The executable backing an alternate launcher title must be the image of
+// the anchored Loader, not just a string in the process environment. Comparing
+// proc magic links by dev/inode also avoids looking up a replaced pathname.
+fn shares_loader_image(view: &ProcView, a: u32, b: u32, canonical: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(plugins) = canonical.parent() else { return false };
+    if plugins.file_name().and_then(|name| name.to_str()) != Some("plugins") {
+        return false;
+    }
+    let Some(homebrew) = plugins.parent() else { return false };
+    let service_path = homebrew.join("services/PluginLoader");
+    let Ok(service) = fs::symlink_metadata(&service_path) else { return false };
+    if !service.is_file() || service.mode() & 0o022 != 0 {
+        return false;
+    }
+    [a, b].into_iter().all(|pid| {
+        let exe = view.root.join(format!("{pid}/exe"));
+        fs::read_link(&exe).is_ok_and(|target| same_path(&target, &service_path))
+            && fs::metadata(exe).is_ok_and(|m| m.is_file() && m.dev() == service.dev() && m.ino() == service.ino())
+    })
+}
+
+// An installed, root-owned system Python running the exact main.py as script
+// is also admissible, but only when it still holds the verified script inode.
+// -c, arbitrary script arguments and mutable process titles are not proof.
+fn python_script_image(view: &ProcView, p: &Proc, raw: &str, main: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let path = view.root.join(format!("{}/exe", p.pid));
+    let Ok(image) = fs::metadata(&path) else { return false };
+    let Ok(system) = fs::metadata("/usr/bin/python3") else { return false };
+    if !image.is_file() || image.uid() != 0 || image.mode() & 0o022 != 0
+        || image.dev() != system.dev() || image.ino() != system.ino() {
+        return false;
+    }
+    let mut args = raw.strip_suffix('\0').unwrap_or(raw).split('\0');
+    let Some(argv0) = args.next() else { return false };
+    if !Path::new(argv0).is_absolute() || !same_path(Path::new(argv0), Path::new("/usr/bin/python3"))
+        || !args.next().is_some_and(|arg| Path::new(arg).is_absolute() && same_path(Path::new(arg), main))
+        || args.next().is_some() {
+        return false;
+    }
+    let Ok(script) = fs::metadata(main) else { return false };
+    let fd_dir = view.root.join(format!("{}/fd", p.pid));
+    fs::read_dir(&fd_dir).is_ok_and(|mut fds| fds.by_ref().take(1024).any(|fd| {
+        fd.ok().and_then(|fd| fs::metadata(fd.path()).ok())
+            .is_some_and(|m| m.is_file() && m.dev() == script.dev() && m.ino() == script.ino())
+    }))
 }
 
 // `/proc/<pid>/maps` escapes space, tab, newline and backslash in pathnames.
@@ -340,11 +411,9 @@ fn process_runs(view: &ProcView, pid: u32, backend_path: &Path) -> bool {
     if !fex_image(view, pid) {
         return false;
     }
-    if let Ok(raw) = view.read(&format!("{pid}/cmdline"))
-        && raw.split(|b| *b == 0).nth(1).and_then(|arg| std::str::from_utf8(arg).ok())
-            .is_some_and(|arg| same_path(Path::new(arg), backend_path))
-    {
-        return true;
+    // Visible argv must match completely; maps cannot excuse unexpected args.
+    if let Ok(raw) = view.read(&format!("{pid}/cmdline")) {
+        return fex_guest_args(&raw, backend_path);
     }
     if let Ok(maps) = view.read_string(&format!("{pid}/maps")) {
         for line in maps.lines() {
@@ -357,6 +426,35 @@ fn process_runs(view: &ProcView, pid: u32, backend_path: &Path) -> bool {
         }
     }
     false
+}
+
+// FEX may repeat the exact canonical guest once. Refuse flags, empty or
+// malformed fields, relative paths and arbitrary trailing arguments.
+fn fex_guest_args(raw: &[u8], guest: &Path) -> bool {
+    let mut args = raw.strip_suffix(&[0]).unwrap_or(raw).split(|b| *b == 0);
+    let matches_guest = |arg: &[u8]| {
+        std::str::from_utf8(arg).ok().map(Path::new)
+            .is_some_and(|path| path.is_absolute() && same_path(path, guest))
+    };
+    args.next() == Some(b"/usr/bin/FEX".as_slice())
+        && args.next().is_some_and(matches_guest)
+        && args.next().is_none_or(matches_guest)
+        && args.next().is_none()
+}
+
+// Accept the actual installed spelling as well as the canonical path. Only
+// the OS-confirmed /home -> /var/home alias is derived when the caller
+// supplied a canonical bundle directory. Never resolve arbitrary argv paths.
+fn launcher_cmdline(raw: &str, plugin_dir: &Path, canonical: &Path) -> bool {
+    let main = canonical.join("main.py");
+    if cmdline_has_path(raw, &main) {
+        return true;
+    }
+    let matches = |dir: &Path| dir.is_absolute()
+        && fs::canonicalize(dir).is_ok_and(|d| d == canonical)
+        && same_path(&dir.join("main.py"), &main)
+        && cmdline_has_path(raw, &dir.join("main.py"));
+    matches(plugin_dir) || canonical.strip_prefix("/var/home").is_ok_and(|tail| matches(&Path::new("/home").join(tail)))
 }
 
 // Never skip an arbitrary same-UID process. A supported wrapper must be the
@@ -373,10 +471,7 @@ fn fex_wrapper(
         return false;
     }
     let Ok(raw) = view.read(&format!("{}/cmdline", p.pid)) else { return false };
-    let mut args = raw.strip_suffix(&[0]).unwrap_or(&raw).split(|b| *b == 0);
-    args.next() == Some(b"/usr/bin/FEX".as_slice())
-        && args.next().and_then(|a| std::str::from_utf8(a).ok()).is_some_and(|s| Path::new(s) == guest)
-        && args.next().is_none()
+    fex_guest_args(&raw, guest)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +556,7 @@ fn verify_with(
     let main = plugin_canonical.join("main.py");
     let mut launcher_seen = false;
     let mut wrappers = 0usize;
+    let mut root_helpers = 0usize;
     for (index, node) in trace.iter().enumerate().skip(1) {
         if loader_anchor(view, node) {
             if !launcher_seen {
@@ -472,7 +568,7 @@ fn verify_with(
         // Between launcher and listener only an exact FEX invocation of the
         // backend is allowed; between launcher and loader only its main.py.
         let guest = if launcher_seen { main.as_path() } else { backend_path };
-        if fex_wrapper(view, node, name, &plugin_canonical, guest) {
+        if root_helpers == 0 && fex_wrapper(view, node, name, &plugin_canonical, guest) {
             wrappers += 1;
             if wrappers > 4 {
                 return Err(VerifyError::NotLoaderOwned);
@@ -480,21 +576,32 @@ fn verify_with(
             continue;
         }
         if launcher_seen {
+            if root_helpers < 2 && root_forkserver(view, node) {
+                root_helpers += 1;
+                continue;
+            }
             return Err(VerifyError::NotLoaderOwned);
         }
         let command = view.read_string(&format!("{}/cmdline", node.pid)).map_err(|_| VerifyError::Unreadable)?;
         // FEX is never itself evidence of the approved plugin launcher.
         if node.uid != Some(euid()) || fex_image(view, node.pid)
-            || !cmdline_has_path(&command, &main)
-            || (node.comm.trim() != name && !command.starts_with(&format!("{name} (")))
+            || !launcher_cmdline(&command, plugin_dir, &plugin_canonical)
         {
             return Err(VerifyError::WrongOwner);
         }
-        match environ_plugin(view, node.pid) {
-            Ok((None, None)) | Err(VerifyError::Unreadable) => {}
+        let titled = node.comm.trim() == name || command.starts_with(&format!("{name} ("));
+        let env_ok = match environ_plugin(view, node.pid) {
+            Ok((None, None)) | Err(VerifyError::Unreadable) if titled => false,
             Ok((plugin, directory)) if plugin.as_deref() == Some(name)
-                && dir_matches(directory.as_deref(), &plugin_canonical) => {}
+                && dir_matches(directory.as_deref(), &plugin_canonical) => true,
             _ => return Err(VerifyError::WrongOwner),
+        };
+        if !titled {
+            let anchored = trace.last().is_some_and(|root| loader_anchor(view, root)
+                && shares_loader_image(view, node.pid, root.pid, &plugin_canonical));
+            if !env_ok || !(anchored || python_script_image(view, node, &command, &main)) {
+                return Err(VerifyError::WrongOwner);
+            }
         }
         launcher_seen = true;
     }
@@ -721,7 +828,7 @@ mod tests {
             fs::create_dir_all(root.join("net")).unwrap();
             // The real install folder can contain a space; exercise that in
             // every test (and the maps \040 escaping below).
-            let plugin_dir = tmp.path().join("homebrew/plugins/Wine Cellar");
+            let plugin_dir = tmp.path().join("var/home/armada/homebrew/plugins/Wine Cellar");
             fs::create_dir_all(plugin_dir.join("bin")).unwrap();
             let backend_path = plugin_dir.join("bin/backend");
             fs::write(&backend_path, b"backend-elf").unwrap();
@@ -1001,6 +1108,104 @@ mod tests {
         assert_eq!(verify_default(&f), Err(VerifyError::NotLoaderOwned));
     }
 
+    // Device-shaped procfs fixture; every file, inode and PID below is local
+    // test data. The /home symlink is relative to this fixture, not the host.
+    fn odin_forkserver_tree(f: &Fixture) -> PathBuf {
+        let tmp = f._tmp.path();
+        symlink(tmp.join("var/home"), tmp.join("home")).unwrap();
+        let alias = tmp.join("home/armada/homebrew/plugins/Wine Cellar");
+        fs::write(f.plugin_dir.join("main.py"), b"# fixture\n").unwrap();
+        let loader = tmp.join("var/home/armada/homebrew/services/PluginLoader");
+        fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        fs::write(&loader, b"fixture loader image").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&loader, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [("DECKY_PLUGIN_NAME", "Wine Cellar"), ("DECKY_PLUGIN_DIR", alias.to_str().unwrap())];
+        f.tcp(&[("0100007F", TCP_PORT_HEX, euid(), 4242)]);
+        f.tcp6(&[]);
+        f.process(2192, 2144, "FEX", Some(&env));
+        f.runs_exe(2192, Path::new("/usr/bin/FEX"));
+        f.cmdline(2192, &format!("/usr/bin/FEX\0{}\0{}\0",
+            f.backend_path.display(), alias.join("bin/backend").display()));
+        f.hold(2192, 4242);
+        f.process(2144, 2106, "python3", Some(&env));
+        f.runs_exe(2144, &loader);
+        f.cmdline(2144, &format!("{}\0", alias.join("main.py").display()));
+        f.process_opaque(2106, 2065, "PluginLoader", 0);
+        f.cmdline(2106, "/usr/bin/python3\0-c\0from multiprocessing.forkserver import main; main(3, 4, [])\0");
+        f.process_opaque(2065, 2014, "Decky Loader", 0);
+        f.runs_exe(2065, &loader);
+        f.cmdline(2065, "Decky Loader v3.3.1\0");
+        f.process_opaque(2014, 1, "PluginLoader", 0);
+        f.runs_exe(2014, &loader);
+        f.cmdline(2014, "/opt/services/PluginLoader\0");
+        alias
+    }
+
+    fn verify_odin(f: &Fixture, alias: &Path) -> Result<BackendIdentity, VerifyError> {
+        verify(&ProcView::at(f.proc_root.clone()), &declaration(), alias, &f.backend_path, None)
+    }
+
+    #[test]
+    fn odin_forkserver_home_alias_and_duplicate_guest_reach_a_real_root_anchor() {
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        let id = verify_odin(&f, &alias).unwrap();
+        // 2065 is already a root Loader anchor, so its parent is not required.
+        assert_eq!(id.lineage.iter().map(|p| p.0).collect::<Vec<_>>(), [2192, 2144, 2106, 2065]);
+        // A second helper is allowed; its Loader-looking name is not an anchor.
+        f.cmdline(2065, "/opt/PluginLoader\0-m\0multiprocessing.forkserver\0");
+        let id = verify_odin(&f, &alias).unwrap();
+        assert_eq!(id.lineage.iter().map(|p| p.0).collect::<Vec<_>>(), [2192, 2144, 2106, 2065, 2014]);
+        // A third helper is rejected even with an otherwise valid anchor above it.
+        f.process_opaque(2014, 1800, "PluginLoader", 0);
+        f.cmdline(2014, "/opt/PluginLoader\0-m\0multiprocessing.forkserver\0");
+        f.process_opaque(1800, 1, "PluginLoader", 0);
+        f.runs_exe(1800, &f._tmp.path().join("var/home/armada/homebrew/services/PluginLoader"));
+        f.cmdline(1800, "/opt/services/PluginLoader\0");
+        assert_eq!(verify_odin(&f, &alias), Err(VerifyError::NotLoaderOwned));
+    }
+
+    #[test]
+    fn odin_forkserver_requires_root_audited_paths_and_live_launcher_image() {
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        let d = alias.to_str().unwrap();
+        let env = [("DECKY_PLUGIN_NAME", "Wine Cellar"), ("DECKY_PLUGIN_DIR", d)];
+        let guest = f.backend_path.display();
+        f.process_opaque(2106, 2065, "PluginLoader", 1001);
+        assert_eq!(verify_odin(&f, &alias), Err(VerifyError::NotLoaderOwned));
+        f.process_opaque(2106, 2065, "PluginLoader", 0);
+        f.cmdline(2192, &format!("/usr/bin/FEX\0{guest}\0{guest}\0extra\0"));
+        assert_eq!(verify_odin(&f, &alias), Err(VerifyError::ContentUnverified));
+        f.cmdline(2192, &format!("/usr/bin/FEX\0{guest}\0"));
+        f.process(2144, 2106, "python3", Some(&[("DECKY_PLUGIN_NAME","Wine Cellar"),
+            ("DECKY_PLUGIN_DIR", f._tmp.path().to_str().unwrap())]));
+        assert_eq!(verify_odin(&f, &alias), Err(VerifyError::WrongOwner));
+        f.process(2144, 2106, "python3", Some(&env));
+        fs::remove_file(f.proc_root.join("2144/exe")).unwrap();
+        assert_eq!(verify_odin(&f, &alias), Err(VerifyError::WrongOwner));
+    }
+
+    #[test]
+    fn fex_wrapper_guest_shape_accepts_identical_alias_not_extras() {
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        let view = ProcView::at(f.proc_root.clone());
+        let p = process(&view, 2192).unwrap();
+        let good = |raw: &str| {
+            f.cmdline(2192, raw);
+            fex_wrapper(&view, &p, "Wine Cellar", &f.plugin_dir, &f.backend_path)
+        };
+        let g = f.backend_path.display();
+        let a = alias.join("bin/backend");
+        assert!(good(&format!("/usr/bin/FEX\0{g}\0")));
+        assert!(good(&format!("/usr/bin/FEX\0{g}\0{}\0", a.display())));
+        assert!(!good(&format!("/usr/bin/FEX\0{g}\0{}\0", alias.join("main.py").display())));
+        assert!(!good(&format!("/usr/bin/FEX\0{g}\0{g}\0tail\0")));
+        assert!(!good(&format!("/usr/bin/FEX\0{g}\0\0")));
+    }
+
     #[test]
     fn multiple_or_missing_socket_holders_fail_closed() {
         let f = Fixture::new();
@@ -1145,10 +1350,13 @@ mod tests {
         f.write("2000/maps", "7f000000-7f001000 r-xp 00000000 08:01 12345 /usr/lib/libc.so.6\n");
         assert!(verify_default(&f).is_ok());
 
-        // maps alone (exe is the FEX interpreter; cmdline has no backend).
+        // Maps can prove the guest when cmdline is unreadable, but do not
+        // override a readable invocation with unexpected arguments.
         let f = Fixture::new();
         f.default_tree("Wine Cellar", &f.plugin_dir, "PluginLoader");
         f.cmdline(2000, "/usr/bin/FEX\0--\0");
+        assert_eq!(verify_default(&f), Err(VerifyError::ContentUnverified));
+        fs::remove_file(f.proc_root.join("2000/cmdline")).unwrap();
         assert!(verify_default(&f).is_ok());
 
         // No proof that P runs the installed backend path: reject.

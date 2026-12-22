@@ -298,10 +298,11 @@ impl FrametimeRing {
     }
 }
 
-/// One fresh sample at the system battery terminals, not an AC-input power meter.
+/// Battery terminals and online external input are separate instruments.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PackReadout {
     pub terminal_watts: Option<f32>,
+    pub ac_input_watts: Option<f32>,
     // A battery-side estimate of system draw is meaningful only with verified AC offline.
     pub system_power_watts: Option<f32>,
     pub temp_tenths_c: Option<i16>,
@@ -313,7 +314,17 @@ impl PackReadout {
     pub(crate) fn new(mw: Option<u32>, temp_tenths_c: Option<i16>, charging: Option<bool>, ac: Option<bool>) -> Self {
         let terminal_watts = mw.map(|mw| mw as f32 / 1000.0);
         let system_power_watts = if charging == Some(false) && ac == Some(false) { terminal_watts } else { None };
-        Self { terminal_watts, system_power_watts, temp_tenths_c, charging }
+        Self { terminal_watts, ac_input_watts: None, system_power_watts, temp_tenths_c, charging }
+    }
+
+    /// A measured input is a proxy for device power only while the pack is at rest.
+    /// Do not promote charger power while a battery is charging, discharging or unknown.
+    pub(crate) fn with_ac_input(mut self, mw: Option<u32>, at_rest: bool) -> Self {
+        self.ac_input_watts = mw.filter(|&v| (50..=250_000).contains(&v)).map(|v| v as f32 / 1000.0);
+        if at_rest && self.charging.is_none() {
+            self.system_power_watts = self.ac_input_watts;
+        }
+        self
     }
 
     pub(crate) fn text(self) -> Option<String> {
@@ -334,10 +345,12 @@ impl PackReadout {
 /// Normalize instantaneous Linux power-supply units at the snapshot boundary.
 /// POWER_NOW is µW; µV × µA / 1e12 is W. Never present a moving average as live power.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn instant_pack_mw<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
+pub(crate) fn instant_supply_mw<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
     const MAX_UW: u64 = 250_000_000;
+    // USB PD EPR can report up to 48 V; keep the original pack sanity range.
+    let max_uv = if get("TYPE").is_some_and(ExternalInput::is_external) { 50_000_000 } else { 30_000_000 };
     let voltage = get("VOLTAGE_NOW").and_then(|v| v.parse::<u64>().ok())
-        .filter(|uv| (1_000_000..=30_000_000).contains(uv));
+        .filter(|uv| (1_000_000..=max_uv).contains(uv));
     let current = get("CURRENT_NOW").and_then(|v| v.parse::<i64>().ok())
         .map(i64::unsigned_abs).filter(|ua| *ua <= 30_000_000);
     let vi = voltage.zip(current).map(|(uv, ua)| uv * ua / 1_000_000)
@@ -359,6 +372,77 @@ pub(crate) fn instant_pack_mw<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Opti
     } else { primary };
     if uw != 0 && uw < 50_000 { return None; }
     u32::try_from((uw + 500) / 1000).ok()
+}
+
+/// Select one online supply, never sum charger aliases. Equal-rank disagreement is
+/// unknown rather than dependent on sysfs iteration order.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct ExternalInput {
+    best: Option<(u8, Option<u32>)>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ExternalInput {
+    pub(crate) fn is_external(kind: &str) -> bool {
+        ["USB", "USB_PD", "USB_C", "Mains"].iter().any(|k| kind.eq_ignore_ascii_case(k))
+    }
+
+    pub(crate) fn observe<'a>(&mut self, get: impl Fn(&str) -> Option<&'a str>) {
+        if get("ONLINE") != Some("1") || !get("TYPE").is_some_and(Self::is_external)
+            || get("SCOPE").is_some_and(|s| !s.eq_ignore_ascii_case("System") && !s.eq_ignore_ascii_case("Unknown")) {
+            return;
+        }
+        let Some(name) = get("NAME").filter(|s| !s.is_empty()) else { return; };
+        let rank = if name.eq_ignore_ascii_case("qcom-battmgr-usb") { 3 }
+            else if ["usb", "ac", "mains"].iter().any(|n| name.eq_ignore_ascii_case(n)) { 2 }
+            else { 1 };
+        let Some(mw) = instant_supply_mw(get).filter(|&v| v >= 50) else { return; };
+        match self.best {
+            Some((r, _)) if r > rank => {}
+            Some((r, prev)) if r == rank && prev != Some(mw) => self.best = Some((r, None)),
+            _ => self.best = Some((rank, Some(mw))),
+        }
+    }
+
+    pub(crate) fn mw(&self) -> Option<u32> { self.best.and_then(|(_, v)| v) }
+
+    pub(crate) fn needs_fields(kind: &str, row: &str) -> bool {
+        if !Self::is_external(kind.trim()) { return false; }
+        let field = |key: &str| row.lines().find_map(|line| {
+            let (k, v) = line.strip_prefix("POWER_SUPPLY_")?.split_once('=')?;
+            (k == key).then_some(v.trim())
+        });
+        match field("ONLINE") {
+            None => true,
+            Some("1") => matches!(field("POWER_NOW"), None | Some("0"))
+                && (field("CURRENT_NOW").is_none() || field("VOLTAGE_NOW").is_none()),
+            _ => false,
+        }
+    }
+
+    /// Fixed attributes only. Recheck ONLINE so unplugging mid-read cannot publish
+    /// stale input. This is a replacement sample, never a mix with an earlier row.
+    pub(crate) fn fallback_row(name: &str, kind: &str, mut read: impl FnMut(&str) -> Option<String>) -> Option<String> {
+        if !Self::is_external(kind) { return None; }
+        let mut row = format!("POWER_SUPPLY_NAME={name}\nPOWER_SUPPLY_TYPE={kind}\n");
+        let online = read("online")?;
+        match online.trim() {
+            "0" => { row.push_str("POWER_SUPPLY_ONLINE=0\n"); return Some(row); }
+            "1" => {}
+            _ => return None,
+        }
+        for key in ["scope", "voltage_now", "current_now", "power_now"] {
+            if let Some(raw) = read(key) {
+                let v = raw.trim();
+                if v.is_empty() || v.len() > 32 || v.contains(['\r', '\n']) { return None; }
+                row.push_str(&format!("POWER_SUPPLY_{}={v}\n", key.to_ascii_uppercase()));
+            }
+        }
+        if read("online")?.trim() != "1" { return None; }
+        row.push_str("POWER_SUPPLY_ONLINE=1\n");
+        Some(row)
+    }
 }
 
 /// Telemetry snapshot consumed by the Performance Overlay HUD.

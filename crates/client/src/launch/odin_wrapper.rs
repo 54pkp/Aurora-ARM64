@@ -468,7 +468,7 @@ fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
     Ok(())
 }
 
-pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<(), WrapperConflict> {
+fn user_prefix_signals(env: &[(String, String)], wrapper: &[String]) -> FrameGenSignals {
     let pairs = env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -486,7 +486,11 @@ pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String])
             }
         }
     }
-    check_internal_signals(sig)
+    sig
+}
+
+pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<(), WrapperConflict> {
+    check_internal_signals(user_prefix_signals(env, wrapper))
 }
 
 fn quote_word(word: &str) -> String {
@@ -831,8 +835,15 @@ pub(super) fn checked_composition(
 ) -> Result<UserOptions, String> {
     let parsed = UserOptions::parse(user);
     let n = known_prefix(&parsed.wrapper);
-    detect_user_conflict(&parsed.env, &parsed.wrapper[..n])
-        .map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
+    // Report a concrete conflict before checking local wrapper availability.
+    // Never consider game argv or an opaque player's program as plugin policy.
+    let mut signals = user_prefix_signals(&parsed.env, &parsed.wrapper[..n]);
+    match plugins.framegen {
+        FrameGenPlugin::LsfgVk => signals.lsfg_on = true,
+        FrameGenPlugin::Vela => signals.vela_on = true,
+        FrameGenPlugin::None => {}
+    }
+    check_internal_signals(signals).map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
     if player_shortcut && n < parsed.wrapper.len() {
         // Player-saved opaque targets are not plugin requests. Never append
         // new requests to them, and never treat their arguments as wrappers.
@@ -1345,6 +1356,50 @@ mod tests {
                 r#"arg with "quotes""#,
             ]
         );
+    }
+
+    #[test]
+    fn framegen_conflict_precedes_probe_and_never_rewrites_options() {
+        for shortcut in [false, true] {
+            for (text, framegen) in [
+                ("ENABLE_LSFG_VK=1 %command% -x", FrameGenPlugin::Vela),
+                ("/usr/bin/env ENABLE_VELA=1 %command%", FrameGenPlugin::LsfgVk),
+                ("lsfg-vk %command%", FrameGenPlugin::Vela),
+                ("vela-launch %command%", FrameGenPlugin::LsfgVk),
+            ] {
+                let saved = text.to_owned();
+                let spec = PluginLaunchSpec { framegen, ..Default::default() };
+                let err = checked_composition(&saved, &spec, shortcut, false,
+                    |_| panic!("detect conflict before system probe"), || false).unwrap_err();
+                assert_eq!(err, WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen).to_string());
+                assert_eq!(saved, text);
+            }
+            let keep = checked_composition("%command% ENABLE_LSFG_VK=1", &PluginLaunchSpec {
+                framegen: FrameGenPlugin::Vela, ..Default::default()
+            }, shortcut, false, |_| true, || false).unwrap();
+            assert_eq!(keep.args, ["ENABLE_LSFG_VK=1"]); // a game operand is not an environment variable
+        }
+    }
+
+    #[test]
+    fn framegen_child_scopes_clear_all_plugin_keys_and_restore_baseline() {
+        let base = BTreeMap::from([("DXVK_HDR".to_owned(), "0".to_owned()), ("ARMADA_BASE".into(), "keep".into())]);
+        let mut scope = LaunchEnvState::new(base.clone());
+        let a = compose_steam_launch("LSFG_MULTIPLIER=2 ARMADA_PROFILE=A DXVK_HDR=1 %command%",
+            &PluginLaunchSpec { framegen: FrameGenPlugin::LsfgVk, ..Default::default() }, false).unwrap();
+        let b = compose_shortcut_launch("VELA_FRAMEGEN=1 ARMADA_PROFILE=B %command%",
+            &PluginLaunchSpec { framegen: FrameGenPlugin::Vela, ..Default::default() }, false).unwrap();
+        scope.enter_game("steam:A", &a, false);
+        assert_eq!(scope.current_env()["LSFG_MULTIPLIER"], "2");
+        assert_eq!(scope.current_env()["DXVK_HDR"], "1");
+        scope.enter_game("shortcut:B", &b, false);
+        assert!(!scope.current_env().contains_key("LSFG_MULTIPLIER"));
+        assert_eq!(scope.current_env()["ARMADA_PROFILE"], "B");
+        assert_eq!(scope.current_env()["DXVK_HDR"], "0");
+        assert_eq!(scope.current_env()["VELA_FRAMEGEN"], "1");
+        scope.exit_game();
+        assert_eq!(scope.current_env(), &base);
+        assert!(scope.active_wrappers().is_empty());
     }
 
     #[test]

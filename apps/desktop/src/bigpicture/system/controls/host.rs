@@ -1271,16 +1271,24 @@ impl<E: Executor> Backend for Host<E> {
 // for the whole uevent when a single property is temporarily unavailable.
 // Keep fallback reads to a fixed set of single-line sysfs attributes.
 fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
+    use crate::bigpicture::perf_hud_layout::ExternalInput;
     let mut read = |field: &str| exec.read_power_supply_field(name, field);
     if let Some(row) = read("uevent")
         && row.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))
     {
+        if let Some(kind) = row.lines().find_map(|l| l.strip_prefix("POWER_SUPPLY_TYPE="))
+            && ExternalInput::needs_fields(kind, &row) {
+            return ExternalInput::fallback_row(name, kind.trim(), read);
+        }
         return Some(format!("POWER_SUPPLY_NAME={name}\n{row}"));
     }
     let kind = read("type")?;
     let kind = kind.trim();
     if kind.is_empty() || kind.contains(['\n', '\r']) {
         return None;
+    }
+    if ExternalInput::is_external(kind) {
+        return ExternalInput::fallback_row(name, kind, read);
     }
     let mut row = format!("POWER_SUPPLY_NAME={name}\nPOWER_SUPPLY_TYPE={kind}\n");
     if kind.eq_ignore_ascii_case("Battery") {

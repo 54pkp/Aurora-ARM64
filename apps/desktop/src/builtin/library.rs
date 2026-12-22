@@ -37,12 +37,138 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use ui::{Theme, icons, widgets as w};
 
+/// Aurora-owned launch preferences, not executable names or raw environment.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PluginWrapperChoices {
+    armada_control: bool,
+    lsfg_vk: bool,
+    vela: bool,
+    mangohud: bool,
+    mangohud_dlsym: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PluginWrapperChoices {
+    fn empty(&self) -> bool { *self == Self::default() }
+
+    fn attach(self, args: client::LaunchArgs) -> client::LaunchArgs {
+        let mut approved = args.plugin_wrappers().clone();
+        approved.armada_control = self.armada_control;
+        approved.lsfg_vk = self.lsfg_vk;
+        approved.vela = self.vela;
+        approved.mangohud = self.mangohud;
+        approved.mangohud_dlsym = self.mangohud_dlsym;
+        args.with_plugin_wrappers(approved)
+    }
+
+    fn edit(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.armada_control, "Armada Control");
+        if ui.checkbox(&mut self.lsfg_vk, "LSFG-VK + SGSR").changed() && self.lsfg_vk {
+            self.vela = false;
+        }
+        if ui.checkbox(&mut self.vela, "Vela").changed() && self.vela {
+            self.lsfg_vk = false;
+        }
+        if ui.checkbox(&mut self.mangohud, "MangoHud").changed() && !self.mangohud {
+            self.mangohud_dlsym = false;
+        }
+        ui.add_enabled_ui(self.mangohud, |ui| {
+            ui.checkbox(&mut self.mangohud_dlsym, "MangoHud --dlsym");
+        });
+    }
+}
+
+/// Separate private store: never serialize wrapper authority in generic extension state,
+/// remote launch arguments, Steam settings or shortcut VDFs. Keys disclose no launch text.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrapperFile {
+    aurora_wrapper_format: u8,
+    games: BTreeMap<AppId, PluginWrapperChoices>,
+    shortcuts: BTreeMap<String, PluginWrapperChoices>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl WrapperFile {
+    const LIMIT: u64 = 1024 * 1024;
+
+    fn shortcut_key(g: &CustomGame) -> String {
+        use sha2::{Digest, Sha256};
+        let mut key = Sha256::new();
+        key.update(b"aurora.launch-wrappers.shortcut.v1\0");
+        key.update(serde_json::to_vec(&(g.owner_account_id, &g.exe, &g.args, &g.start_dir, g.steam_app_id))
+            .expect("serializing strings and integer IDs into a vector is infallible"));
+        format!("{:x}", key.finalize())
+    }
+
+    fn capture(lib: &Library) -> Self {
+        Self {
+            aurora_wrapper_format: 1,
+            games: lib.games.iter().filter(|(_, g)| !g.plugin_wrappers.empty()).map(|(&id, g)| (id, g.plugin_wrappers)).collect(),
+            shortcuts: lib.custom.iter().filter(|g| !g.plugin_wrappers.empty()).map(|g| (Self::shortcut_key(g), g.plugin_wrappers)).collect(),
+        }
+    }
+
+    fn restore(self, lib: &mut Library) {
+        for (id, prefs) in self.games {
+            lib.games.entry(id).or_default().plugin_wrappers = prefs;
+        }
+        for g in &mut lib.custom {
+            g.plugin_wrappers = self.shortcuts.get(&Self::shortcut_key(g)).copied().unwrap_or_default();
+        }
+    }
+
+    fn read(dir: &std::path::Path) -> std::io::Result<Option<Self>> {
+        use std::{fs, io::{self, Read}, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+        let meta = fs::symlink_metadata(dir)?;
+        let uid = unsafe { libc::geteuid() };
+        if !dir.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let file = match fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(dir.join("games.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > Self::LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(Self::LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let data: Self = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        if data.aurora_wrapper_format != 1 { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(Some(data))
+    }
+
+    fn write(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        use std::io::{self, Write};
+        // Refuse to replace an unrelated, unrecognized, or redirected games.json.
+        Self::read(dir)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| io::ErrorKind::InvalidData)?;
+        if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join("games.json")).map_err(|err| err.error)?;
+        Ok(())
+    }
+}
+
 /// Per-game options the user can change.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct GameSettings {
     /// Extra launch arguments.
     args: String,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(default, skip)] // Stored only in Aurora's private games.json, not extension state.
+    plugin_wrappers: PluginWrapperChoices,
     /// DLC the user turned off.
     disabled_dlc: BTreeSet<AppId>,
     /// DLC the user turned on after installing (added on the next update).
@@ -100,6 +226,8 @@ impl Default for GameSettings {
     fn default() -> Self {
         Self {
             args: String::new(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            plugin_wrappers: Default::default(),
             disabled_dlc: BTreeSet::new(),
             enabled_dlc: BTreeSet::new(),
             branch: String::new(),
@@ -191,6 +319,10 @@ struct CustomGame {
     name: String,
     exe: String,
     args: String,
+    /// Kept on this account's Aurora shortcut, never indexed by a colliding numeric app ID.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(default, skip)] // Stored only in Aurora's private games.json, not extension state.
+    plugin_wrappers: PluginWrapperChoices,
     /// Steam's StartDir can differ from the program directory, especially for shared launchers.
     start_dir: String,
     /// Steam shortcut app id (when imported from `shortcuts.vdf`), so Linux
@@ -732,6 +864,8 @@ pub struct Library {
     sort: Sort,
     tile: f32,
     games: HashMap<AppId, GameSettings>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wrappers_dirty: std::sync::atomic::AtomicBool,
     dialog: Option<Dialog>,
     /// Games being uninstalled in the background: (name, progress, result).
     uninstalling: HashMap<AppId, Uninstalling>,
@@ -1282,6 +1416,14 @@ impl Extension for Library {
     }
 
     fn save(&self) -> Option<String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        if self.wrappers_dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            let dir = client::store::config_dir();
+            match WrapperFile::capture(self).write(&dir) {
+                Ok(()) => self.wrappers_dirty.store(false, std::sync::atomic::Ordering::Relaxed),
+                Err(err) => tracing::warn!(kind = ?err.kind(), "Could not save private game wrapper choices"),
+            }
+        }
         let saved = Saved {
             tile: self.tile,
             games: self.games.clone(),
@@ -1338,6 +1480,12 @@ impl Extension for Library {
         self.favorites = saved.favorites;
         self.hidden = saved.hidden;
         self.custom = saved.custom;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        match WrapperFile::read(&client::store::config_dir()) {
+            Ok(Some(prefs)) => prefs.restore(self),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(kind = ?err.kind(), "Could not load private game wrapper choices"),
+        }
         self.adding = None;
         self.editing_shortcut = None;
         self.custom_selected = None;
@@ -1848,6 +1996,14 @@ impl Library {
                     #[cfg(not(windows))]
                     if ctx.local.games.iter().find(|g| g.app_id == id).and_then(|g| local::compat::prefix_dir(&g.install_dir, id)).is_some() {
                         item(ui, icons::FOLDER, t!("Browse Proton prefix"), MenuAct::BrowsePrefix);
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        let before = self.game_plugin_wrappers(id);
+                        let mut choice = before;
+                        let plugins = w::submenu_item(ui, t, icons::PLUGS, t!("Plugins"));
+                        SubMenu::new().show(ui, &plugins, |ui| choice.edit(ui));
+                        if choice != before { self.set_game_plugin_wrappers(id, choice); }
                     }
                     item(ui, icons::SHIELD, t!("Verify game files"), MenuAct::Verify);
                     item(ui, icons::DRIVES, t!("Move install folder…"), MenuAct::Move);
@@ -2832,6 +2988,8 @@ impl Library {
             ui.label(w::text_medium(t!("Launch options"), 12.5, t.text_dim));
             ui.add(egui::TextEdit::singleline(&mut g.args).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(6.0);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            ui.collapsing(t!("Plugins"), |ui| g.plugin_wrappers.edit(ui));
             ui.label(w::text_medium(t!("Custom cover"), 12.5, t.text_dim));
             ui.horizontal(|ui| {
                 let mut cover_buf = g.custom_cover.clone().unwrap_or_default();
@@ -2957,6 +3115,8 @@ impl Library {
                 name: s.display_name(),
                 exe: s.exe,
                 args: s.launch_options,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                plugin_wrappers: Default::default(),
                 start_dir: s.start_dir,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
                 prefix_owner: owner.filter(|_| client::STANDALONE_ARM && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
@@ -3428,6 +3588,8 @@ impl Library {
         }
         for game in &mut self.custom {
             if game.owner_account_id.is_none() {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !game.plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
                 game.owner_account_id = game
                     .visible_import_owner
                     .or(game.prefix_owner)
@@ -3482,9 +3644,15 @@ impl Library {
                 }
                 game.visible_import_owner = None;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !previous.plugin_wrappers.empty() || !game.plugin_wrappers.empty() {
+                self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             *previous = game;
             Ok(index)
         } else {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !game.plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
             self.custom.push(game);
             Ok(self.custom.len() - 1)
         }
@@ -3667,7 +3835,12 @@ impl Library {
         if self.running_shortcuts.lock().unwrap().contains_key(&key) {
             return Err(t!("Running").to_string());
         }
-        let Some(child) = client::spawn_non_steam(&game.exe, &game.args, game.steam_app_id, &game.start_dir)? else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let child = game.plugin_wrappers.attach(client::LaunchArgs::user(&game.args))
+            .start_non_steam_with_wrappers(&game.exe, game.steam_app_id, &game.start_dir)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let child = client::spawn_non_steam(&game.exe, &game.args, game.steam_app_id, &game.start_dir)?;
+        let Some(child) = child else {
             return Ok(()); // Windows shell launches can have no process handle.
         };
         let launch = RunningShortcut {
@@ -3750,6 +3923,8 @@ impl Library {
         });
         if remove {
             if self.custom.get(i).is_some_and(|g| self.shortcut_belongs_to_active_account(g)) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !self.custom[i].plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
                 self.custom.remove(i);
             }
             self.custom_selected = None;
@@ -5314,8 +5489,11 @@ impl Library {
 
     pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
         let s = self.games.get(&id);
-        client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
-            .with_controller(s.map(|x| x.controller).unwrap_or(0))
+        let args = client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
+            .with_controller(s.map(|x| x.controller).unwrap_or(0));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let args = self.game_plugin_wrappers(id).attach(args);
+        args
     }
 
     fn sync_controller_overrides(&self) {
@@ -7201,7 +7379,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         });
 
         if let Some((id, dir)) = launch {
-            let args = client::LaunchArgs::user(self.games.get(&id).map(|s| s.args.clone()).unwrap_or_default());
+            let args = self.launch_args_for(id);
             self.launch_or_notice(ctx, id, dir, args);
         } else if let Some((id, preparing)) = stop {
             ctx.send(if preparing { Command::cancel_launch(id) } else { Command::StopGame { app_id: id } });
@@ -8566,6 +8744,42 @@ mod themed_library_tests {
         assert!(lib.pending.is_none());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn private_wrapper_choices_round_trip_without_shortcut_or_remote_cross_talk() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut lib = Library::default();
+        let chosen = PluginWrapperChoices { vela: true, ..Default::default() };
+        lib.set_game_plugin_wrappers(42, chosen);
+        let other = PluginWrapperChoices { lsfg_vk: true, ..Default::default() };
+        lib.custom.push(CustomGame { exe: "/games/p".into(), owner_account_id: Some(1),
+            steam_app_id: Some(42), plugin_wrappers: other, ..Default::default() });
+        lib.custom.push(CustomGame { exe: "/games/p".into(), owner_account_id: Some(2),
+            steam_app_id: Some(42), ..Default::default() });
+        let args = lib.launch_args_for(42);
+        assert!(args.plugin_wrappers().vela);
+        assert!(args.clone().without_automatic_cloud().plugin_wrappers().vela);
+        assert_eq!(args.plugin_wrappers(), args.clone().plugin_wrappers());
+        assert!(serde_json::to_value(&args).unwrap().get("plugin_wrappers").is_none());
+        assert!(!lib.save().unwrap().contains("plugin_wrappers")); // never duplicated in extension prefs
+        assert!(WrapperFile::read(tmp.path()).unwrap().is_none());
+        WrapperFile::capture(&lib).write(tmp.path()).unwrap();
+        let mut restored = Library::default();
+        restored.custom = lib.custom.clone();
+        for g in &mut restored.custom { g.plugin_wrappers = Default::default(); }
+        WrapperFile::read(tmp.path()).unwrap().unwrap().restore(&mut restored);
+        assert_eq!(restored.game_plugin_wrappers(42), chosen);
+        assert_eq!(restored.custom[0].plugin_wrappers, other);
+        assert!(restored.custom[1].plugin_wrappers.empty());
+        // Preserve unrelated old state rather than overwrite or implicitly import it.
+        let file = tmp.path().join("games.json");
+        std::fs::write(&file, b"{}").unwrap();
+        assert!(WrapperFile::capture(&lib).write(tmp.path()).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"{}");
+    }
+
     #[test]
     fn launch_args_for_carries_controller_override() {
         let mut lib = Library::default();
@@ -8947,6 +9161,19 @@ impl Library {
     pub(crate) fn set_game_overlay(&mut self, id: AppId, enabled: bool) {
         self.games.entry(id).or_default().overlay_on = enabled;
         client::set_app_overlay(id, enabled);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn game_plugin_wrappers(&self, id: AppId) -> PluginWrapperChoices {
+        self.games.get(&id).map(|x| x.plugin_wrappers).unwrap_or_default()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn set_game_plugin_wrappers(&mut self, id: AppId, wrappers: PluginWrapperChoices) {
+        if self.game_plugin_wrappers(id) != wrappers {
+            self.games.entry(id).or_default().plugin_wrappers = wrappers;
+            self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn game_launch_options(&self, id: AppId) -> &str {

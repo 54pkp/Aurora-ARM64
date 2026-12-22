@@ -889,6 +889,20 @@ impl LaunchArgs {
         self
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn plugin_wrappers(&self) -> &GamePluginWrappers {
+        &self.plugin_wrappers
+    }
+
+    /// Start a player-selected shortcut with the same checked choices as a library launch.
+    /// No remote connect arguments are accepted through the shortcut route.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn start_non_steam_with_wrappers(
+        &self, exe: &str, steam_app_id: Option<u32>, start_dir: &str,
+    ) -> Result<Option<Child>, String> {
+        spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, &self.plugin_wrappers)
+    }
+
     fn prepared_options(&self) -> Result<UserOptions, String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1319,6 +1333,16 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// batch files and programs that need admin rights start through the shell,
 /// which gives no process to wait for (`None`).
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str) -> Result<Option<Child>, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir, &GamePluginWrappers::default()) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir) }
+}
+
+fn spawn_non_steam_inner(
+    exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] wrappers: &GamePluginWrappers,
+) -> Result<Option<Child>, String> {
     let trimmed = exe.trim().trim_matches('"');
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -1339,7 +1363,7 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
     // The existing player-approved launch options carry this shortcut's
     // choices. Plugin metadata does not grant permission to start an exe.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let opts = odin_wrapper::prepare(args, &odin_wrapper::PluginLaunchSpec::default(), true)?;
+    let opts = odin_wrapper::prepare(args, &wrappers.spec()?, true)?;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]

@@ -575,6 +575,42 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_heading_and_first_button_fit_above_and_below_the_clip() {
+        use super::super::{DOWNLOADS_INSET, heading_text_top, update_section_target};
+
+        for (height, s) in [(1080.0, 0.5), (1080.0, 1.0), (1080.0, 1.5), (720.0, 0.75), (900.0, 2.0)] {
+            let clip_top = 98.0 * s;
+            let visible_height = height - clip_top - 70.0 * s;
+            // Plain page and page with a preceding throughput graph.
+            for lead in [DOWNLOADS_INSET * s, 400.0 * s] {
+                let section_top = lead + DOWNLOADS_INSET * s;
+                let mut cursor = section_top;
+                let heading = heading_text_top(&mut cursor, s);
+                assert_eq!(heading, section_top + 4.0 * s);
+                assert_eq!(cursor, section_top + 58.0 * s);
+                // Update all, a lone game's button, first game after Update all.
+                for offset in [0.0, 18.0, 106.0] {
+                    let button_bottom = cursor + (offset + 72.0) * s;
+                    for initial in [0.0, heading, heading + 900.0] {
+                        let scroll = update_section_target(initial, heading, button_bottom, visible_height, s);
+                        let title_screen_top = clip_top + heading - scroll;
+                        assert!(title_screen_top >= clip_top + 4.0);
+                        assert!(clip_top + button_bottom - scroll <= clip_top + visible_height);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_heading_reveal_does_not_move_an_already_visible_or_unfittable_group() {
+        use super::super::update_section_target;
+        assert_eq!(update_section_target(200.0, 300.0, 510.0, 400.0, 1.0), 200.0);
+        assert_eq!(update_section_target(480.0, 300.0, 510.0, 120.0, 1.0), 480.0);
+    }
+
     use model::DownloadPhase as Phase;
 
     #[test]

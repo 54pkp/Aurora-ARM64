@@ -878,7 +878,22 @@ impl Album {
     /// Exact local path of the currently selected media item when still anchored
     /// to this open album, for display, playback, trimming, and locate/copy actions.
     fn current_local_path(&self) -> Option<PathBuf> {
-        self.backup_path()
+        use std::os::unix::fs::MetadataExt;
+        let (dir_fd, dir_path) = self.entry_dir(self.at)?;
+        let opened = dir_fd.metadata().ok()?;
+        let current = std::fs::symlink_metadata(dir_path).ok()?;
+        if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return None;
+        }
+        let name = self.names.get(self.at)?;
+        let meta = std::fs::symlink_metadata(fd(dir_fd).join(name)).ok()?;
+        let live = entry_stamp(name.as_os_str(), &meta)?;
+        if let Some(inspected) = self.inspected
+            && inspected != live
+        {
+            return None;
+        }
+        Some(dir_path.join(name))
     }
 
     fn current_kind(&self) -> Option<MediaKind> {
