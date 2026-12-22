@@ -11,7 +11,7 @@ use std::{
         fd::{AsFd, AsRawFd},
         unix::net::UnixStream,
     },
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender, SyncSender}},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -84,6 +84,8 @@ pub(crate) enum Message {
     /// None restores virtual controller focus when there is no keyboard.
     KeyboardFocus(Option<bool>),
     Text(text::Status),
+    /// The compositor acknowledged the submitted requests; not an application text readback.
+    CommitSent,
     NotInserted,
     /// Layer surface and EGLSurface were unmapped/destroyed while EGLContext,
     /// GLES3 shaders, and font atlas remain warm for instant reopen.
@@ -100,9 +102,22 @@ enum Work {
     Hide,
 }
 
+// Each non-pooled keyboard host accepts at most one outstanding commit. The
+// terminal worker path also resolves the latch, including work abandoned before
+// dispatch by a socket error, compositor shutdown or a hide in the same burst.
+#[derive(Default)]
+struct CommitLatch(AtomicBool);
+impl CommitLatch {
+    fn begin(&self) -> bool { !self.0.swap(true, Ordering::AcqRel) }
+    fn finish(&self, ok: bool) -> Option<Message> {
+        self.0.swap(false, Ordering::AcqRel).then_some(if ok { Message::CommitSent } else { Message::NotInserted })
+    }
+}
+
 pub(crate) struct Host {
     pub events: Receiver<Message>,
     frames: SyncSender<Work>,
+    commit_latch: Arc<CommitLatch>,
     wake: UnixStream,
     track_pages: bool,
     drew_pages: bool,
@@ -145,7 +160,9 @@ impl Host {
         wake.set_nonblocking(true)?;
         // Bounded queue preserves every textures_delta (including frees) while
         // leaving headroom for Hide/Show lifecycle commands.
+        let commit_latch = Arc::new(CommitLatch::default());
         let state = State {
+            commit_latch: Arc::clone(&commit_latch),
             trace,
             sender,
             repaint: Wake::new(&repaint),
@@ -173,10 +190,11 @@ impl Host {
                     eprintln!("aurora-layer: {e}");
                 }
             }
+            state.finish_commit(false);
             state.send(Message::Closed);
         })?;
         Ok(Self {
-            events, frames, wake,
+            events, frames, wake, commit_latch,
             track_pages: warm && !passive && crate::odin_session::is_drm_session(),
             drew_pages: false,
         })
@@ -184,6 +202,10 @@ impl Host {
 
     fn enqueue(&mut self, work: Work) -> bool {
         if self.frames.try_send(work).is_err() { return false; }
+        self.signal()
+    }
+
+    fn signal(&mut self) -> bool {
         loop {
             match self.wake.write(&[1]) {
                 Ok(1) => return true,
@@ -219,12 +241,24 @@ impl Host {
         self.enqueue(Work::Render(frame))
     }
 
+    fn enqueue_commit(&mut self, work: Work) -> bool {
+        if !self.commit_latch.begin() { return false; }
+        if self.frames.try_send(work).is_err() {
+            let _ = self.commit_latch.finish(false);
+            return false; // a full/disconnected channel did not accept the text
+        }
+        // After try_send, only the worker knows whether it sent anything. Even
+        // a failed wake closes the socket and reaches its terminal receipt.
+        let _ = self.signal();
+        true
+    }
+
     pub fn commit_text(&mut self, text: String) -> bool {
-        self.enqueue(Work::Commit(text))
+        self.enqueue_commit(Work::Commit(text))
     }
 
     pub fn commit_fallback_text(&mut self, text: String) -> bool {
-        self.enqueue(Work::CommitFallback(text))
+        self.enqueue_commit(Work::CommitFallback(text))
     }
 
     // Keep the receiver alive until the worker has released the EGL surface,
@@ -252,6 +286,7 @@ struct State {
     // A signed-out, synthetic menu can report phase names, never input.
     trace: bool,
     sender: Sender<Message>,
+    commit_latch: Arc<CommitLatch>,
     repaint: Wake,
     phase: WorkerPhase,
     surface_epoch: u64,
@@ -269,6 +304,10 @@ struct State {
 }
 
 impl State {
+    fn finish_commit(&self, ok: bool) {
+        if let Some(result) = self.commit_latch.finish(ok) { self.send(result); }
+    }
+
     fn send(&self, message: Message) {
         if self.sender.send(message).is_ok() {
             self.repaint.request();
@@ -521,6 +560,40 @@ impl FloatingRefresh {
     }
 }
 
+// After a native commit, bound the display.sync receipt without resending the
+// text. This acknowledges transport, not whether a game consumed the string.
+struct CommitAck(Arc<AtomicBool>);
+impl Dispatch<wl_callback::WlCallback, CommitAck> for State {
+    fn event(_: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event,
+             ack: &CommitAck, _: &Connection, _: &QueueHandle<Self>) {
+        ack.0.store(true, Ordering::Release);
+    }
+}
+
+fn commit_acknowledged(
+    conn: &Connection, queue: &mut wayland_client::EventQueue<State>, state: &mut State, wake: &UnixStream,
+) -> bool {
+    let ack = Arc::new(AtomicBool::new(false));
+    conn.display().sync(&queue.handle(), CommitAck(Arc::clone(&ack)));
+    if queue.flush().is_err() { return false; }
+    let until = Instant::now() + Duration::from_millis(320);
+    loop {
+        if queue.dispatch_pending(state).is_err() || state.closed { return false; }
+        if ack.load(Ordering::Acquire) { return true; }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return false; }
+        let Some(guard) = queue.prepare_read() else { continue; };
+        let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+            fd, events: libc::POLLIN, revents: 0,
+        });
+        // SAFETY: poll writes only the revents fields of these two live descriptors.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, left.as_millis().max(1) as i32) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+        if ready <= 0 || fds[1].revents != 0 || fds[0].revents != libc::POLLIN { return false; }
+        if guard.read().is_err() { return false; }
+    }
+}
+
 fn worker(
     state: &mut State,
     mut wake: UnixStream,
@@ -762,20 +835,19 @@ fn worker(
                             // A compositor that stops dispatching must not keep
                             // the pad captured. The barrier monitors cancellation
                             // and never waits indefinitely for a display.sync.
-                            if target.as_ref().is_some_and(Guard::unchanged)
-                                && text::synchronize(&conn, &mut queue, state, &wake)?
+                            let ok = target.as_ref().is_some_and(Guard::unchanged)
+                                && text::synchronize(&conn, &mut queue, state, &wake).unwrap_or(false)
                                 && !state.closed
-                                && state.text.as_mut().is_some_and(|t| t.commit(value))
-                            {
-                                conn.flush()?;
-                            } else {
-                                state.send(Message::NotInserted);
-                            }
+                                && target.as_ref().and_then(|guard| guard.with_current_focus(|| {
+                                    state.text.as_mut().is_some_and(|t| t.commit(value))
+                                })) == Some(true)
+                                && commit_acknowledged(&conn, &mut queue, state, &wake);
+                            state.finish_commit(ok);
                             shutdown = true;
                             break 'active Ok(());
                         }
                         Work::CommitFallback(value) => {
-                            if !text::commit_fallback(
+                            let ok = text::commit_fallback(
                                 &conn,
                                 &mut queue,
                                 &globals,
@@ -783,9 +855,8 @@ fn worker(
                                 state,
                                 target.as_ref(),
                                 value,
-                            ) {
-                                state.send(Message::NotInserted);
-                            }
+                            );
+                            state.finish_commit(ok);
                             shutdown = true;
                             break 'active Ok(());
                         }
@@ -1146,6 +1217,30 @@ mod tests {
             textures: egui::TexturesDelta::default(),
             probe_label: None,
         }
+    }
+
+    #[test]
+    fn w36b_commit_latch_resolves_once_even_on_worker_exit() {
+        let latch = CommitLatch::default();
+        assert!(latch.finish(false).is_none());
+        assert!(latch.begin() && !latch.begin());
+        assert!(matches!(latch.finish(false), Some(Message::NotInserted)));
+        assert!(latch.finish(false).is_none());
+        assert!(latch.begin());
+        assert!(matches!(latch.finish(true), Some(Message::CommitSent)));
+        assert!(latch.finish(false).is_none());
+    }
+
+    #[test]
+    fn w36b_disconnected_worker_rejects_both_enqueue_routes() {
+        let (frames, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let (_, events) = mpsc::channel();
+        let (wake, _peer) = UnixStream::pair().unwrap();
+        let mut host = Host { frames, events, wake, commit_latch: Default::default(), track_pages: false, drew_pages: false };
+        assert!(!host.commit_text("test".into()));
+        assert!(!host.commit_fallback_text("test".into()));
+        assert!(host.commit_latch.finish(false).is_none());
     }
 
     #[test]

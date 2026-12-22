@@ -63,6 +63,7 @@ pub(super) struct SteamworksTextReply {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Submission {
+    pub is_password: bool,
     pub wayland_commit: Option<String>,
     pub virtual_keyboard_commit: Option<String>,
     pub steamworks_reply: Option<SteamworksTextReply>,
@@ -365,10 +366,22 @@ pub(super) struct Editor {
     submit: bool,
     too_long: bool,
     delivery_rejected: bool,
+    recovered: bool,
     steamworks: Option<SteamworksSession>,
     // Only advanced by the fixed demo destination in a virtual session.
     exercise: Option<u8>,
     budget: u8,
+}
+
+/// The buffers retained between interactions are scrubbed, not just truncated.
+pub(super) fn wipe_draft(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_mut_slice());
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) { wipe_draft(&mut self.draft); }
 }
 
 impl Editor {
@@ -384,10 +397,21 @@ impl Editor {
             submit: false,
             too_long: false,
             delivery_rejected: false,
+            recovered: false,
             steamworks: None,
             exercise: None,
             budget: 0,
         }
+    }
+
+    /// Only a fresh Guide+X can present a failed submission for manual review.
+    pub(super) fn with_recovered_draft(draft: String) -> Self {
+        let mut editor = Self::new();
+        editor.osk.caret = draft.chars().count();
+        editor.draft = draft;
+        editor.delivery_rejected = true;
+        editor.recovered = true;
+        editor
     }
 
     pub(super) fn for_steamworks(req: SteamworksTextInputRequest) -> Self {
@@ -421,6 +445,7 @@ impl Editor {
             submit: false,
             too_long: false,
             delivery_rejected: false,
+            recovered: false,
             steamworks: Some(SteamworksSession {
                 key,
                 rect: req.rect,
@@ -565,7 +590,8 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
-        self.draft = String::new();
+        wipe_draft(&mut self.draft);
+        self.recovered = false;
         self.osk = OskState::game_draft();
         self.osk.discard_presses();
         self.prefs_cache.last_applied = None;
@@ -598,6 +624,11 @@ impl Editor {
     pub(super) fn change(&mut self, status: Status) {
         if self.status == status || self.closed && !self.submit {
             return;
+        }
+        // A prefilled draft is waiting for its first field. A protected/busy
+        // field cannot inherit it even if no Active notification preceded it.
+        if self.delivery_rejected && matches!(status, Status::Protected | Status::Busy) {
+            self.discard_draft();
         }
         let field_closed = self.status == Status::Active && status != Status::Active;
         if status == Status::Lost || (field_closed && (self.submit || self.is_steamworks_modal())) {
@@ -667,6 +698,7 @@ impl Editor {
         if !self.closed {
             return None;
         }
+        let is_password = self.is_password() || self.status == Status::Protected;
         if let Some(mut sw) = self.steamworks.take() {
             if !sw.session.is_floating() {
                 let res = if self.submit && !self.too_long && !self.osk.composing() {
@@ -679,6 +711,7 @@ impl Editor {
                     sw.session.cancel()
                 };
                 return Some(Submission {
+                    is_password,
                     wayland_commit: None,
                     virtual_keyboard_commit: None,
                     steamworks_reply: Some(SteamworksTextReply {
@@ -695,6 +728,7 @@ impl Editor {
                 None => (None, None),
             };
             return Some(Submission {
+                is_password,
                 wayland_commit,
                 virtual_keyboard_commit,
                 steamworks_reply: Some(SteamworksTextReply {
@@ -711,7 +745,7 @@ impl Editor {
         } else {
             (Some(text), None)
         };
-        Some(Submission { wayland_commit, virtual_keyboard_commit, steamworks_reply: None })
+        Some(Submission { is_password, wayland_commit, virtual_keyboard_commit, steamworks_reply: None })
     }
 
     fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
@@ -782,6 +816,7 @@ impl Editor {
                     .unwrap_or(self.draft.len());
                 self.draft.insert(byte_idx, '\n');
                 self.osk.caret = char_idx + 1;
+                self.delivery_rejected = false;
                 self.osk.shift = false;
                 self.osk.alt = false;
                 self.too_long = false;
@@ -885,8 +920,8 @@ impl Editor {
         // B dismisses the game-owned request, even during preedit, opening
         // animation or a transient empty layer configure. Do this before
         // candidate selection (RT may arrive in the same controller batch).
-        // Non-Steamworks draft keyboards retain their normal B/preedit policy.
-        if self.steamworks.is_some() && keys.iter().any(|key| matches!(key, Press::B)) {
+        // Recovered drafts also discard on B. Fresh local drafts keep their preedit policy.
+        if (self.steamworks.is_some() || self.recovered) && keys.iter().any(|key| matches!(key, Press::B)) {
             keys.clear();
             self.cancel();
             return;
@@ -1310,6 +1345,51 @@ mod tests {
         assert!(!format!("{reply:?}").contains(original));
         assert!(editor.draft.is_empty() && !editor.osk.composing());
         assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+    }
+
+    #[test]
+    fn w36b_recovery_is_review_only_edit_or_cancel() {
+        use osk::OverlayAction::{Backspace, Escape, Hide, Submit};
+        for cancel in [Escape, Hide] {
+            let mut e = Editor::with_recovered_draft("A\u{754c}".into());
+            assert_eq!(e.osk.caret, 2);
+            e.change(Status::Active);
+            assert!(e.delivery_rejected && e.take_submission().is_none());
+            e.apply_actions(&[Backspace]);
+            assert_eq!(e.draft, "A");
+            assert!(!e.delivery_rejected);
+            e.apply_actions(&[cancel]);
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
+        let mut e = Editor::with_recovered_draft("reviewed".into());
+        e.change(Status::Active);
+        e.apply_actions(&[Submit]);
+        let s = e.take_submission().unwrap();
+        assert!(!s.is_password && !format!("{s:?}").contains("reviewed"));
+        assert_eq!(s.wayland_commit.as_deref(), Some("reviewed"));
+        assert!(e.take_submission().is_none());
+        let mut e = Editor::with_recovered_draft("private".into());
+        e.change(Status::Protected);
+        assert!(e.draft.is_empty() && e.take_submission().is_none());
+    }
+
+    #[test]
+    fn w36b_b_discards_recovered_text_and_secret_submission_is_redacted() {
+        let mut e = Editor::with_recovered_draft("changed".into());
+        e.change(Status::Active);
+        e.apply_actions(&[osk::OverlayAction::Backspace]);
+        let _ = w07_g11_draw(&egui::Context::default(), &mut e,
+            Rect::from_min_size(pos2(0., 0.), vec2(1280., 720.)), 1., vec![Press::B, Press::Rt]);
+        assert!(e.closed && e.draft.is_empty() && e.take_submission().is_none());
+        let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 1, token: "fake".into(), pid: 1, request_id: 42, floating: false,
+            password: true, multiline: false, description: String::new(), char_max: 32,
+            existing_text: "sensitive placeholder".into(), rect: None,
+        });
+        e.apply_actions(&[osk::OverlayAction::Submit]);
+        let s = e.take_submission().unwrap();
+        assert!(s.is_password && s.wayland_commit.is_none() && s.virtual_keyboard_commit.is_none());
+        assert!(!format!("{s:?}").contains("sensitive placeholder"));
     }
 
     #[test]

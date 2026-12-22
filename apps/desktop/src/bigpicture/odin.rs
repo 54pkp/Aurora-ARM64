@@ -121,6 +121,42 @@ fn should_apply_game_virtual_target(
     desired != baseline
 }
 
+type KeyboardOwner = (model::SteamId, bool, u64);
+const DRAFT_TTL: Duration = Duration::from_secs(60);
+const MAX_RECOVERY_BYTES: usize = 4000;
+
+struct RecoverableGameDraft {
+    owner: KeyboardOwner,
+    expires: Instant,
+    text: String,
+}
+
+impl RecoverableGameDraft {
+    fn capture(owner: Option<KeyboardOwner>, text: &str, is_password: bool, now: Instant) -> Option<Self> {
+        if is_password || text.is_empty() || text.len() > MAX_RECOVERY_BYTES { return None; }
+        Some(Self { owner: owner?, expires: now + DRAFT_TTL, text: text.to_owned() })
+    }
+
+    fn live(&self, owner: KeyboardOwner, now: Instant) -> bool {
+        self.owner == owner && now < self.expires
+    }
+
+    fn consume(slot: &mut Option<Self>, owner: KeyboardOwner, now: Instant) -> Option<String> {
+        let mut draft = slot.take()?;
+        draft.live(owner, now).then(|| std::mem::take(&mut draft.text))
+    }
+}
+
+impl std::fmt::Debug for RecoverableGameDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoverableGameDraft").finish_non_exhaustive()
+    }
+}
+
+impl Drop for RecoverableGameDraft {
+    fn drop(&mut self) { game_keyboard::wipe_draft(&mut self.text); }
+}
+
 #[derive(Default)]
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<ProbeEvent>>,
@@ -141,9 +177,26 @@ pub(super) struct GameMenu {
     overlay_debounce: ChordDebouncer,
     toast_retry: BridgeRetry,
     pending_text_replies: Vec<game_keyboard::SteamworksTextReply>,
+    failed_draft: Option<RecoverableGameDraft>,
 }
 
 impl GameMenu {
+    // An old worker keeps its private event channel while it tears down. Revoke
+    // that drawer's latch as well, so a delayed negative ACK cannot refill us.
+    fn clear_recovery(&mut self) {
+        self.failed_draft = None;
+        if let Some(drawer) = &mut self.drawer { drawer.clear_commit(); }
+    }
+
+    fn recover_hotkey(&mut self, drawer: &mut Drawer) {
+        if let Some(owner) = drawer.keyboard_owner
+            && drawer.editor.is_some()
+            && let Some(text) = RecoverableGameDraft::consume(&mut self.failed_draft, owner, Instant::now())
+        {
+            drawer.editor = Some(game_keyboard::Editor::with_recovered_draft(text));
+        }
+    }
+
     pub(super) fn switch_managed_desktop(
         &mut self, rt: &tokio::runtime::Runtime, launcher: &std::path::Path, handoff: &std::path::Path,
     ) -> bool {
@@ -168,6 +221,7 @@ impl GameMenu {
     }
 
     pub(super) fn close_for_account_change(&mut self) {
+        self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
         self.handoff_login.retire();
         self.warm = None;
@@ -191,6 +245,7 @@ impl GameMenu {
     }
 
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
         self.paused = preparing;
         if preparing {
@@ -344,7 +399,11 @@ struct Drawer {
     switched_window_revision: Option<u64>,
     // Fence text drafts to the same account *and* game launch, even on a
     // rapid restart with the same AppID and window title.
-    keyboard_owner: Option<(model::SteamId, bool, u64)>,
+    keyboard_owner: Option<KeyboardOwner>,
+    // Single-flight, on this drawer's private non-pooled keyboard worker.
+    pending_commit_draft: Option<RecoverableGameDraft>,
+    commit_waiting: bool,
+    commit_refused: bool,
     focus_returned_on_dismiss: bool,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
@@ -533,6 +592,35 @@ impl Drawer {
         Ok(Some(keyboard))
     }
 
+    fn clear_commit(&mut self) {
+        self.pending_commit_draft = None;
+        self.commit_waiting = false;
+        self.commit_refused = false;
+    }
+
+    fn resolve_commit(&mut self, sent: bool) {
+        if !std::mem::take(&mut self.commit_waiting) { return; }
+        if sent { self.pending_commit_draft = None; } else { self.commit_refused = true; }
+    }
+
+    // Outer None = no new failure; inner None = show the existing notice but
+    // never retain a password, protected field, oversized or expired payload.
+    fn take_refusal(&mut self, owner: KeyboardOwner, now: Instant) -> Option<Option<RecoverableGameDraft>> {
+        if !std::mem::take(&mut self.commit_refused) { return None; }
+        let draft = self.pending_commit_draft.take();
+        (self.keyboard_owner == Some(owner)).then(|| draft.filter(|d| d.live(owner, now)))
+    }
+
+    fn publish_refusal(&mut self, cache: &mut Option<RecoverableGameDraft>, main: &Context, app: &mut SteamApp) {
+        let Some(draft) = self.take_refusal(Self::keyboard_epoch(app), Instant::now()) else { return; };
+        *cache = draft;
+        if let Some(d) = cache {
+            main.request_repaint_after_for(d.expires.saturating_duration_since(Instant::now()), ViewportId::ROOT);
+        }
+        app.toast(main.input(|i| i.time), i18n::t!("Game keyboard"),
+            i18n::t!("No text was inserted. Check the active field and try again."));
+    }
+
     #[must_use]
     fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
@@ -546,30 +634,32 @@ impl Drawer {
         }
         self.revoke_input();
         reset_drawer_sheet_on_close(&mut self.sheet);
-        let (wayland_commit, vkbd_commit, reply) = match submission {
-            Some(s) => (s.wayland_commit, s.virtual_keyboard_commit, s.steamworks_reply),
-            None => (None, None, None),
+        self.clear_commit();
+        let (wayland_commit, vkbd_commit, reply, is_password) = match submission {
+            Some(s) => (s.wayland_commit, s.virtual_keyboard_commit, s.steamworks_reply, s.is_password),
+            None => (None, None, None, false),
         };
         let reply = reply.or_else(|| self.editor.as_mut().and_then(game_keyboard::Editor::cancel_steamworks_reply));
         self.editor = None;
         self.closing = true;
+        if let Some((text, fallback)) = wayland_commit.map(|text| (text, false))
+            .or_else(|| vkbd_commit.map(|text| (text, true)))
+        {
+            self.warm = false;
+            self.pending_commit_draft = RecoverableGameDraft::capture(self.keyboard_owner, &text, is_password, Instant::now());
+            self.commit_waiting = true;
+            let queued = self.runtime.as_mut().is_some_and(|rt| if fallback {
+                rt.host.commit_fallback_text(text)
+            } else {
+                rt.host.commit_text(text)
+            });
+            if !queued {
+                self.resolve_commit(false);
+                if let Some(rt) = &self.runtime { rt.host.close(); }
+            }
+            return reply;
+        }
         if let Some(rt) = &mut self.runtime {
-            if let Some(text) = wayland_commit {
-                self.warm = false;
-                if rt.host.commit_text(text) {
-                    return reply;
-                }
-                rt.host.close();
-                return reply;
-            }
-            if let Some(text) = vkbd_commit {
-                self.warm = false;
-                if rt.host.commit_fallback_text(text) {
-                    return reply;
-                }
-                rt.host.close();
-                return reply;
-            }
             if self.warm && rt.host.hide() {
                 return reply;
             }
@@ -727,6 +817,9 @@ impl Drawer {
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,
             keyboard_owner: keyboard.map(|_| Self::keyboard_epoch(app)),
+            pending_commit_draft: None,
+            commit_waiting: false,
+            commit_refused: false,
             focus_returned_on_dismiss: false,
             ime: Default::default(),
             trace,
@@ -752,15 +845,17 @@ impl Drawer {
         loop {
             let msg = match self.runtime.as_mut() {
                 Some(rt) => rt.host.events.try_recv(),
-                None => return false,
+                None => { self.resolve_commit(false); return false; }
             };
             match msg {
                 Ok(Message::Hidden) => {
+                    self.resolve_commit(false);
                     eprintln!("aurora-layer: drawer closed reason=hidden");
                     self.parked = self.warm;
                     return false;
                 }
                 Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.resolve_commit(false);
                     eprintln!("aurora-layer: drawer closed reason=closed_or_disconnected");
                     self.parked = false;
                     return false;
@@ -786,13 +881,8 @@ impl Drawer {
                         eprintln!("aurora-layer: drawer mapped");
                     }
                 }
-                Ok(Message::NotInserted) => {
-                    app.toast(
-                        main.input(|i| i.time),
-                        i18n::t!("Game keyboard"),
-                        i18n::t!("No text was inserted. Check the active field and try again."),
-                    );
-                }
+                Ok(Message::NotInserted) => self.resolve_commit(false),
+                Ok(Message::CommitSent) => self.resolve_commit(true),
                 Ok(Message::FloatingPlacement { request, placement }) => {
                     if self.editor.as_mut().is_some_and(|editor| editor.set_floating_placement(&request, placement)) {
                         self.damage.reset();
@@ -800,6 +890,7 @@ impl Drawer {
                     }
                 }
                 Ok(Message::Text(status)) => {
+                    if status == odin_layer::text::Status::Protected { self.pending_commit_draft = None; }
                     if let Some(editor) = &mut self.editor {
                         editor.change(status);
                         // A suspended output may never grant another frame to retire the keyboard.
@@ -1630,7 +1721,7 @@ impl ToastOverlay {
                     self.slot = true;
                 }
                 Ok(Message::Input(_) | Message::KeyboardFocus(_) | Message::Text(_)
-                    | Message::FloatingPlacement { .. } | Message::NotInserted) => {}
+                    | Message::FloatingPlacement { .. } | Message::NotInserted | Message::CommitSent) => {}
             }
         }
     }
@@ -1774,10 +1865,13 @@ pub(crate) fn open_game_keyboard_for_request(
     );
     let bridge_owned = app.bigpicture.odin.controller.is_some();
     let epoch = Drawer::keyboard_epoch(app);
+    if app.bigpicture.odin.drawer.as_ref().is_some_and(|prev| {
+        prev.has_open_text_request(&req.key()) && prev.keyboard_owner == Some(epoch)
+    }) {
+        return true; // Retransmission of this exact callback is not a new field.
+    }
+    app.bigpicture.odin.clear_recovery();
     if let Some(prev) = &mut app.bigpicture.odin.drawer {
-        if prev.has_open_text_request(&req.key()) && prev.keyboard_owner == Some(epoch) {
-            return true; // Retransmission: retain the draft; do not reacquire.
-        }
         // A new field supersedes the previous session. Never turn an old
         // locally queued confirmation into input for the new destination.
         if let Some(reply) = prev.close(None) {
@@ -1911,7 +2005,20 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         odin_session,
         toast_suppressed_for_scanout,
     );
+    let current_owner = Drawer::keyboard_epoch(app);
     let mut state = &mut app.bigpicture.odin;
+    let now = Instant::now();
+    if playing == Playback::Idle || (!active && !probe) {
+        state.clear_recovery();
+    } else {
+        if state.failed_draft.as_ref().is_some_and(|d| !d.live(current_owner, now)) {
+            state.failed_draft = None;
+        }
+        if let Some(drawer) = &mut state.drawer
+            && drawer.pending_commit_draft.as_ref().is_some_and(|d| !d.live(current_owner, now)) {
+            drawer.pending_commit_draft = None;
+        }
+    }
     let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
     let mut start_bridge = false;
@@ -2063,6 +2170,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     if failed {
+        state.clear_recovery();
         // Drop input from the failed bridge. Sway ticks have their own
         // authenticated source and must still be drained on this wake.
         buttons.retain(|(_, from_bridge, _)| !*from_bridge);
@@ -2225,6 +2333,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         // Both cold and pooled runtimes arrive here, before the first layer buffer.
                         drawer.levels_primed_on_open = prime_qam_open(key, || bp.system.prime_drawer_levels(&rt.ctx));
                     }
+                    if key == Press::ToggleOsk { layer.recover_hotkey(&mut drawer); }
                     drawer.bridge_capture = capture;
                     if let Some(tl) = &mut layer.toast_layer
                         && !tl.closing
@@ -2274,7 +2383,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 send_steamworks_text_reply(&app.client, reply);
             }
         }
-        if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
+        let live = drawer.draw(main, &mut bp, app, &mut actions, probe);
+        drawer.publish_refusal(&mut layer.failed_draft, main, app);
+        if !live {
             let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");
             if let Some(reply) = retired
                 .editor
@@ -2292,7 +2403,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             match retired.finish(&mut bp, can_open_overlay && !layer.paused && capture_current, |owner, owned| {
                 Drawer::open(main, app, Press::ToggleOsk, Some(KeyboardTarget { owner, floating: None }), probe, owned, &mut layer.warm)
             }) {
-                Ok(next) => layer.drawer = next,
+                Ok(mut next) => {
+                    if let Some(keyboard) = &mut next { layer.recover_hotkey(keyboard); }
+                    layer.drawer = next;
+                }
                 Err(e) => eprintln!("aurora-layer: failed to switch from menu to keyboard: {e}"),
             }
             // A successful handoff keeps the existing game overlay activation
@@ -2955,6 +3069,9 @@ mod tests {
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,
             keyboard_owner: None,
+            pending_commit_draft: None,
+            commit_waiting: false,
+            commit_refused: false,
             focus_returned_on_dismiss: false,
             ime: Default::default(),
             editor,
@@ -2964,6 +3081,74 @@ mod tests {
             drawer_opened_at: None,
             last_label: None,
             damage: damage::Damage::default(),
+        }
+    }
+
+    #[test]
+    fn w36b_cache_identity_bound_expiring_redacted_once() {
+        let now = Instant::now();
+        let owner = (7, true, 22);
+        let make = || RecoverableGameDraft::capture(Some(owner), "local review", false, now);
+        assert!(!format!("{:?}", make()).contains("local review"));
+        for mismatch in [(9, true, 22), (7, false, 22), (7, true, 23)] {
+            let mut slot = make();
+            assert!(RecoverableGameDraft::consume(&mut slot, mismatch, now).is_none());
+            assert!(slot.is_none());
+        }
+        let mut slot = make();
+        assert_eq!(RecoverableGameDraft::consume(&mut slot, owner, now + DRAFT_TTL - Duration::from_nanos(1)).as_deref(), Some("local review"));
+        assert!(RecoverableGameDraft::consume(&mut slot, owner, now).is_none());
+        assert!(RecoverableGameDraft::consume(&mut make(), owner, now + DRAFT_TTL).is_none());
+        for (text, secret) in [("", false), ("password", true), (&"x".repeat(MAX_RECOVERY_BYTES + 1), false)] {
+            assert!(RecoverableGameDraft::capture(Some(owner), text, secret, now).is_none());
+        }
+        assert!(RecoverableGameDraft::capture(None, "orphan", false, now).is_none());
+    }
+
+    #[test]
+    fn w36b_drawer_refusal_and_stale_receipts_are_one_shot() {
+        let owner = (11, true, 42);
+        let now = Instant::now();
+        let mut drawer = test_drawer(None);
+        drawer.keyboard_owner = Some(owner);
+        let start = |drawer: &mut Drawer| {
+            drawer.commit_waiting = true;
+            drawer.pending_commit_draft = RecoverableGameDraft::capture(Some(owner), "manual", false, now);
+        };
+        start(&mut drawer);
+        drawer.resolve_commit(true);
+        drawer.resolve_commit(false); // worker teardown after a positive receipt
+        assert!(drawer.take_refusal(owner, now).is_none() && drawer.pending_commit_draft.is_none());
+        start(&mut drawer);
+        drawer.resolve_commit(false);
+        assert_eq!(drawer.take_refusal(owner, now).unwrap().unwrap().text.as_str(), "manual");
+        assert!(drawer.take_refusal(owner, now).is_none());
+        start(&mut drawer);
+        drawer.clear_commit(); // switched account/input/new popup before receipt
+        drawer.resolve_commit(false);
+        assert!(drawer.take_refusal(owner, now).is_none());
+        start(&mut drawer);
+        drawer.resolve_commit(false);
+        assert!(drawer.take_refusal((12, true, 42), now).is_none());
+        assert!(drawer.pending_commit_draft.is_none());
+    }
+
+    #[test]
+    fn w36b_enqueue_failure_uses_same_receipt_and_excludes_passwords() {
+        let owner = (11, true, 42);
+        for fallback in [false, true] {
+            for is_password in [false, true] {
+                let mut drawer = test_drawer(None); // no host: enqueue refuses synchronously
+                drawer.keyboard_owner = Some(owner);
+                let submission = game_keyboard::Submission {
+                    is_password, wayland_commit: (!fallback).then(|| "typed".into()),
+                    virtual_keyboard_commit: fallback.then(|| "typed".into()), steamworks_reply: None,
+                };
+                assert!(drawer.close(Some(submission)).is_none());
+                let draft = drawer.take_refusal(owner, Instant::now()).expect("show refusal once");
+                assert_eq!(draft.is_some(), !is_password);
+                assert!(drawer.take_refusal(owner, Instant::now()).is_none());
+            }
         }
     }
 
