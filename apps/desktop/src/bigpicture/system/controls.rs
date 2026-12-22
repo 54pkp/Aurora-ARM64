@@ -16,6 +16,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
+// The Odin repaint policy needs a borrowed route, not an allocated page copy.
+impl super::super::BigPicture {
+    pub(crate) fn passive_client_route(&self) -> bool {
+        use super::super::{Page, Tab};
+        self.active && match self.stack.last() {
+            None => self.tab != Tab::Friends,
+            Some(Page::Tab(Tab::Friends) | Page::Friend(_) | Page::Chat(_) | Page::Group(_)
+                | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileBadges(_)
+                | Page::ProfileCards(..) | Page::ProfileReviews(_) | Page::ProfileGroups(_)
+                | Page::ProfileEdit) => false,
+            Some(_) => true,
+        }
+    }
+}
+
 const RADIO_JOB_DEADLINE: Duration = Duration::from_secs(5);
 const WIFI_JOB_DEADLINE: Duration = Duration::from_secs(20);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
@@ -305,6 +320,11 @@ struct Job {
 }
 
 impl Job {
+    fn passive_read(&self) -> bool {
+        self.audio.is_none() && self.light.is_none() && self.radio.is_none()
+            && self.mixer.is_none() && self.wifi.is_none()
+    }
+
     fn empty(&self) -> bool {
         !self.read_clock
             && !self.read_levels
@@ -1607,6 +1627,35 @@ impl State {
          self.report.audio.as_ref().map(|a| (a.volume, a.muted)))
     }
 
+    /// Compare projections inside the completion lock, not the age/generation of probes.
+    /// An active write always publishes so an interaction can settle immediately.
+    fn before_passive(&self, job: &Job) -> Option<(SystemStatus, Option<u64>)> {
+        (job.passive_read() && !self.wake.is_empty()).then(|| {
+            let wall = minute().map(|(epoch, _)| epoch);
+            (self.visible_snapshot(wall), wall)
+        })
+    }
+
+    fn visible_snapshot(&self, wall: Option<u64>) -> SystemStatus {
+        let mut status = self.cached();
+        status.clock = self.report.clock.as_ref().filter(|(epoch, _)| Some(*epoch) == wall)
+            .map_or_else(|| "--:--".into(), |(_, text)| text.clone());
+        status
+    }
+
+    fn completion_wakes(&mut self, before: Option<(SystemStatus, Option<u64>)>) -> Vec<egui::Context> {
+        let changed = before.is_none_or(|(old, wall)| old != self.visible_snapshot(wall));
+        let idle = self.queued.empty() && self.active.empty() && self.active_fast.empty();
+        if idle {
+            let ctx = std::mem::take(&mut self.wake);
+            if changed { ctx } else { Vec::new() }
+        } else if changed {
+            self.wake.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn cached(&self) -> SystemStatus {
         let mut status = SystemStatus::default();
         self.report.health.apply(&mut status);
@@ -1704,10 +1753,12 @@ fn run_with<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &J
             if state.shutdown {
                 return;
             }
+            let before = state.before_passive(&job);
             state.complete(result);
-            if state.queued.empty() { std::mem::take(&mut state.wake) } else { state.wake.clone() }
+            state.completion_wakes(before)
         };
         for c in ctx {
+            crate::perf_trace::wake(crate::perf_trace::Wake::Controls);
             c.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -1732,16 +1783,14 @@ fn run_fast<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &J
             if state.shutdown {
                 return;
             }
+            let before = state.before_passive(&job);
             state.complete_fast(result);
             // A bounded levels probe may have requested an ordinary route refresh.
             if state.has_slow_work() { cv.notify_all(); }
-            if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
-                std::mem::take(&mut state.wake)
-            } else {
-                state.wake.clone()
-            }
+            state.completion_wakes(before)
         };
         for c in ctx {
+            crate::perf_trace::wake(crate::perf_trace::Wake::Controls);
             c.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -1766,16 +1815,14 @@ fn run_slow<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &J
             if state.shutdown {
                 return;
             }
+            let before = state.before_passive(&job);
             state.complete_slow(result, audio_gen, light_gen);
             // A passive unplug can enqueue a safety write on the other lane.
             if state.has_fast_work() { cv.notify_all(); }
-            if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
-                std::mem::take(&mut state.wake)
-            } else {
-                state.wake.clone()
-            }
+            state.completion_wakes(before)
         };
         for c in ctx {
+            crate::perf_trace::wake(crate::perf_trace::Wake::Controls);
             c.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -2886,6 +2933,25 @@ mod drawer_level_tests {
         fn set_light(&mut self, _: &Backlight, _: u32) -> bool { panic!("fixture must not write") }
         fn radios(&mut self) -> Radios { panic!("must not poll radios") }
         fn mixer_snapshot(&mut self) -> MixerSnapshot { panic!("must not scan mixer") }
+    }
+
+    #[test]
+    fn w36b_passive_clock_wakes_only_on_changed_text() {
+        let mut s = State::default();
+        let ctx = egui::Context::default();
+        let job = Job { read_clock: true, ..Default::default() };
+        s.report.clock = Some((7, "12:30".into()));
+        for (previous, stamp, text, expected) in [(7, 7, "12:30", false), (7, 7, "12:31", true), (6, 7, "12:31", true)] {
+            s.report.clock.as_mut().unwrap().0 = previous;
+            s.wake.push(ctx.clone());
+            assert!(job.passive_read());
+            let before = Some((s.visible_snapshot(Some(7)), Some(7)));
+            s.report.clock = Some((stamp, text.into()));
+            assert_eq!(!s.completion_wakes(before).is_empty(), expected);
+            assert!(s.wake.is_empty());
+        }
+        s.wake.push(ctx);
+        assert_eq!(s.completion_wakes(None).len(), 1); // interaction, not a read
     }
 
     #[test]

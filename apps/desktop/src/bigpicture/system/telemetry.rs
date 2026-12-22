@@ -1281,12 +1281,13 @@ impl ChargingEtaCache {
         }
     }
 
-    fn finish(&mut self, ticket: u64, now: Instant, value: Option<u32>) {
+    fn finish(&mut self, ticket: u64, now: Instant, value: Option<u32>) -> bool {
         self.in_flight = false;
-        if self.epoch == ticket {
-            self.eta_secs = value;
-            self.last_probe = Some(now);
+        if self.epoch != ticket {
+            return false;
         }
+        self.last_probe = Some(now);
+        std::mem::replace(&mut self.eta_secs, value) != value
     }
 
     // Called only while rendering. No idle timer and no UI-thread filesystem probes.
@@ -1378,17 +1379,20 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
             .name("armada-charging-eta".into())
             .spawn(move || {
                 let result = run_charging_eta_helper_blocking();
-                if let Some(lock) = CHARGING_ETA_CACHE.get() {
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.finish(epoch, Instant::now(), result);
-                }
-                if let Some(c) = wake_ctx {
-                    c.request_repaint();
+                let changed = lock.lock().unwrap_or_else(|e| e.into_inner())
+                    .finish(epoch, Instant::now(), result);
+                if changed && let Some(c) = wake_ctx {
+                    crate::perf_trace::wake(crate::perf_trace::Wake::Eta);
+                    c.request_repaint_of(egui::ViewportId::ROOT);
                 }
             });
         if spawned.is_err() {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.finish(epoch, Instant::now(), None);
+            let changed = lock.lock().unwrap_or_else(|e| e.into_inner())
+                .finish(epoch, Instant::now(), None);
+            if changed && let Some(c) = ctx {
+                crate::perf_trace::wake(crate::perf_trace::Wake::Eta);
+                c.request_repaint_of(egui::ViewportId::ROOT);
+            }
         }
     }
     cached
@@ -1551,6 +1555,18 @@ mod charging_eta_tests {
         cache.in_flight = false;
         cache.last_probe = Some(t + Duration::from_secs(51));
         assert!(cache.claim_probe(t + Duration::from_secs(111), false)); // long wake gap
+    }
+
+    #[test]
+    fn w36b_eta_wakes_on_changed_publication_only() {
+        let now = Instant::now();
+        let mut cache = ChargingEtaCache::default();
+        assert!(!cache.finish(0, now, None));
+        assert!(cache.finish(0, now, Some(99)));
+        assert!(!cache.finish(0, now, Some(99)));
+        assert!(!cache.finish(9, now, None));
+        assert!(cache.finish(0, now, None));
+        assert!(!cache.finish(0, now, None));
     }
 
     #[test]

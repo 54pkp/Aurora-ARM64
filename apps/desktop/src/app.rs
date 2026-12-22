@@ -17,6 +17,87 @@ mod odin_boot_net;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_boot_media;
 
+/// Only the notification is coalesced. Every payload is still sent through the
+/// normal FIFO. A real frame can consume a pending timer early, so it releases
+/// the reservation before draining without moving the original deadline.
+#[derive(Default)]
+struct PassiveDeadline(std::sync::atomic::AtomicU64);
+impl PassiveDeadline {
+    const ARMED: u64 = 1 << 63;
+    const PERIOD: u64 = 2_000;
+
+    fn reserve(&self, now_ms: u64) -> Option<std::time::Duration> {
+        use std::sync::atomic::Ordering::AcqRel;
+        let mut old = self.0.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if old & Self::ARMED != 0 { return None; }
+            let due = if old > now_ms { old } else { now_ms.saturating_add(Self::PERIOD).min(Self::ARMED - 1) };
+            match self.0.compare_exchange_weak(old, due | Self::ARMED, AcqRel, std::sync::atomic::Ordering::Acquire) {
+                Ok(_) => return Some(std::time::Duration::from_millis(due.saturating_sub(now_ms))),
+                Err(seen) => old = seen,
+            }
+        }
+    }
+
+    fn draining(&self) {
+        self.0.fetch_and(!Self::ARMED, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+struct ClientWakeRoutes {
+    friends_open: Arc<std::sync::atomic::AtomicBool>,
+    passive_root: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Arc<PassiveDeadline>,
+    since: std::time::Instant,
+}
+impl Default for ClientWakeRoutes {
+    fn default() -> Self {
+        Self { friends_open: Default::default(), passive_root: Default::default(),
+            deadline: Default::default(), since: std::time::Instant::now() }
+    }
+}
+
+fn background_client_event(e: &Event) -> bool {
+    // This client does not emit News/PlayerCount/FriendsPlaying packets.
+    // Unrecognized events, including new interactive variants, stay immediate.
+    matches!(e, Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
+        | Event::AchievementProgress(_) | Event::Achievements { .. })
+}
+
+#[cfg(test)]
+mod w36b_client_wake_tests {
+    use super::*;
+    #[test]
+    fn passive_burst_preserves_deadline_even_after_unrelated_frame() {
+        let d = PassiveDeadline::default();
+        assert_eq!(d.reserve(5).unwrap().as_millis(), 2000);
+        assert_eq!(d.reserve(6), None);
+        d.draining(); // e.g. user input rendered and drained the FIFO
+        assert_eq!(d.reserve(505).unwrap().as_millis(), 1500);
+        assert_eq!(d.reserve(2004), None);
+        d.draining();
+        assert_eq!(d.reserve(2005).unwrap().as_millis(), 2000);
+    }
+    #[test]
+    fn concurrent_producers_reserve_a_single_passive_timer() {
+        let deadline = PassiveDeadline::default();
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..12).map(|_| s.spawn(|| deadline.reserve(100))).collect();
+            assert_eq!(workers.into_iter().filter_map(|w| w.join().unwrap()).count(), 1);
+        });
+    }
+    #[test]
+    fn interactive_replies_are_not_presence_refreshes() {
+        assert!(background_client_event(&Event::Personas(vec![])));
+        assert!(background_client_event(&Event::AppNames(vec![])));
+        assert!(!background_client_event(&Event::GameStarted { app_id: 7 }));
+        assert!(!background_client_event(&Event::Typing { from: 7 }));
+        assert!(!background_client_event(&Event::GameAchievementsUnlocked { app_id: 7, achievements: vec![] }));
+        assert!(!ClientWakeRoutes::default().friends_open.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
 /// Shared theme manager state between `SteamApp` and `Settings → Appearance`.
 pub struct ThemeState {
     pub manager: themes::ThemeManager,
@@ -1142,6 +1223,7 @@ pub struct SteamApp {
     taskbar: crate::taskbar::Taskbar,
     flags: crate::builtin::settings::SharedFlags,
     pub friends_window: crate::friends_window::FriendsWindow,
+    client_wakes: ClientWakeRoutes,
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub(crate) launch_progress: crate::launch_popup::LaunchProgress,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
@@ -1335,11 +1417,15 @@ impl SteamApp {
         let quiet_client = drm_root_quiet.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let logic_wake = eframe::LogicWake::for_context(&repaint);
+        let client_wakes = ClientWakeRoutes::default();
+        let worker_wakes = client_wakes.clone();
         let sink: client::Sink = Arc::new(move |e| {
+            use std::sync::atomic::Ordering::Acquire;
+            let passive = background_client_event(&e) && worker_wakes.passive_root.load(Acquire);
             // A drained FIFO can be older than it looks after suspension.
             // Stamp the existing family receipt at enqueue, not on display.
             let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
-            let _ = tx.send((e, family_received));
+            if tx.send((e, family_received)).is_err() { return; }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if quiet_client.load(std::sync::atomic::Ordering::Acquire)
                 && logic_wake.as_ref().is_some_and(eframe::LogicWake::request)
@@ -1347,8 +1433,18 @@ impl SteamApp {
                 // Drain state/launch events without queueing a ROOT buffer.
                 return;
             }
-            repaint.request_repaint_of(egui::ViewportId::ROOT);
-            repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
+            if !passive {
+                // Urgent input/consent/messages bypass any pending passive deadline.
+                crate::perf_trace::wake(crate::perf_trace::Wake::ClientNow);
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            } else if let Some(delay) = worker_wakes.deadline.reserve(worker_wakes.since.elapsed().as_millis() as u64) {
+                crate::perf_trace::wake(crate::perf_trace::Wake::ClientDeferred);
+                repaint.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+            }
+            if worker_wakes.friends_open.load(Acquire) {
+                crate::perf_trace::wake(crate::perf_trace::Wake::Friends);
+                repaint.request_repaint_of(egui::ViewportId::from_hash_of("friends-window"));
+            }
         });
         let client = if demo {
             crate::demo::spawn(rt.handle(), &local, sink)
@@ -1526,6 +1622,7 @@ impl SteamApp {
             taskbar: crate::taskbar::Taskbar::new(cc),
             flags,
             friends_window: Default::default(),
+            client_wakes,
             links: if client::store::preview_root().is_some() {
                 std::sync::mpsc::channel().1
             } else {
@@ -1586,11 +1683,19 @@ impl SteamApp {
             }
             app.overlay.open = true;
         }
+        app.sync_client_wake_routes();
         app.reload_saved_async(&cc.egui_ctx);
         if !no_local {
             app.reload_local_async(&cc.egui_ctx);
         }
         app
+    }
+
+    fn sync_client_wake_routes(&self) {
+        use std::sync::atomic::Ordering::Release;
+        self.client_wakes.friends_open.store(self.friends_window.open, Release);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.client_wakes.passive_root.store(self.bigpicture.passive_client_route(), Release);
     }
 
     pub fn toast(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>) {
@@ -1881,6 +1986,7 @@ impl SteamApp {
             crate::launch_popup::expire_progress(self, now);
         }
         self.toasts.retain(|t| t.until > now);
+        self.client_wakes.deadline.draining();
         while let Ok((e, family_received)) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
             let cancelling = self.login.cancelling;
@@ -4584,10 +4690,13 @@ impl eframe::App for SteamApp {
         self.tick_power_and_battery_policies(ctx);
         self.publish_standalone_hud_launch(ctx);
         crate::overlay::logic(self, ctx);
+        self.sync_client_wake_routes();
         self.drained_in_logic = true;
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Includes viewport close, shell/tray toggles, navigation and early UI returns.
+        self.sync_client_wake_routes();
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
         if self.startup_scheduler.mark_first_frame_painted(now_ms) {
             // Wake once after the Phase 2 stagger offset so deferred theme sync runs

@@ -9,6 +9,67 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Compare only fields rendered by the social UI. Transport bookkeeping such
+/// as last_logoff is still saved on the session even without notifying the UI.
+fn same_visible_persona(a: &Persona, b: &Persona) -> bool {
+    a.name == b.name && a.nickname == b.nickname && a.state == b.state
+        && a.game_app_id == b.game_app_id && a.game_name == b.game_name
+        && a.rich_status == b.rich_status && a.connect == b.connect
+        && a.server == b.server && a.lobby == b.lobby
+        && a.broadcasting == b.broadcasting && a.avatar_hash == b.avatar_hash
+}
+
+fn publish_visible_personas(changed: Vec<Persona>, sink: &Sink) {
+    if !changed.is_empty() {
+        sink(Event::Personas(changed));
+    }
+}
+
+#[cfg(test)]
+mod w36b_persona_wake_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_or_duplicate_is_not_a_visible_persona_delta() {
+        let a = Persona::default();
+        let mut b = a.clone();
+        b.last_logoff = Some(37);
+        assert!(same_visible_persona(&a, &b));
+        macro_rules! changed {
+            ($field:ident, $value:expr) => {{
+                let mut b = a.clone();
+                b.$field = $value;
+                assert!(!same_visible_persona(&a, &b), stringify!($field));
+            }};
+        }
+        changed!(name, "user".into());
+        changed!(nickname, Some("friend".into()));
+        changed!(state, PersonaState::from_u32(1));
+        changed!(game_app_id, Some(7));
+        changed!(game_name, Some("Game".into()));
+        changed!(rich_status, Some("In game".into()));
+        changed!(connect, Some("join".into()));
+        changed!(server, Some("example.net".into()));
+        changed!(lobby, Some(8));
+        changed!(broadcasting, true);
+        changed!(avatar_hash, Some("abc".into()));
+    }
+
+    #[test]
+    fn empty_persona_list_does_not_hit_sink() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = called.clone();
+        let sink: Sink = std::sync::Arc::new(move |e| {
+            assert!(matches!(e, Event::Personas(v) if v.len() == 1));
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        publish_visible_personas(Vec::new(), &sink);
+        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed), 0);
+        publish_visible_personas(vec![Persona::default()], &sink);
+        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
 const PROTOCOL_VERSION: u32 = 65580;
 const OS_TYPE_WIN11: u32 = 20;
 /// Status | PlayerName | Presence | LastSeen | GameExtraInfo | RichPresence
@@ -5535,22 +5596,31 @@ impl Online {
             emsg::CLIENT_PLAYER_NICKNAME_LIST => {
                 let list: CMsgClientPlayerNicknameList = p.body()?;
                 let removal = list.removal();
-                if !list.incremental() && !removal {
-                    self.nicknames.clear();
-                }
-                let mut changed = Vec::new();
+                // A replacement list also clears nicknames omitted by Steam.
+                let mut touched: std::collections::BTreeSet<SteamId> = if !list.incremental() && !removal {
+                    std::mem::take(&mut self.nicknames).into_keys().collect()
+                } else {
+                    Default::default()
+                };
                 for n in list.nicknames {
                     let id = n.steamid();
+                    touched.insert(id);
                     if removal || n.nickname().is_empty() {
                         self.nicknames.remove(&id);
                     } else {
                         self.nicknames.insert(id, n.nickname().to_string());
                     }
-                    let entry = self.personas.entry(id).or_insert_with(|| Persona { steam_id: id, ..Default::default() });
-                    entry.nickname = self.nicknames.get(&id).cloned();
-                    changed.push(entry.clone());
                 }
-                sink(Event::Personas(changed));
+                let mut changed = Vec::new();
+                for id in touched {
+                    let nick = self.nicknames.get(&id);
+                    if self.personas.get(&id).and_then(|p| p.nickname.as_ref()) != nick {
+                        let entry = self.personas.entry(id).or_insert_with(|| Persona { steam_id: id, ..Default::default() });
+                        entry.nickname = nick.cloned();
+                        changed.push(entry.clone());
+                    }
+                }
+                publish_visible_personas(changed, sink);
             }
             emsg::CLIENT_PERSONA_STATE => {
                 let msg: CMsgClientPersonaState = p.body()?;
@@ -5562,6 +5632,7 @@ impl Online {
                         .personas
                         .entry(id)
                         .or_insert_with(|| Persona { steam_id: id, ..Default::default() });
+                    let previous = entry.clone();
                     if let Some(n) = f.player_name {
                         entry.name = n;
                     }
@@ -5632,9 +5703,11 @@ impl Online {
                             a.avatar_hash = avatar.or(a.avatar_hash.take());
                         });
                     }
-                    changed.push(entry.clone());
+                    if !same_visible_persona(&previous, entry) {
+                        changed.push(entry.clone());
+                    }
                 }
-                sink(Event::Personas(changed));
+                publish_visible_personas(changed, sink);
                 self.cache_dirty = true;
                 // Names for games friends play that aren't in our library.
                 if !unknown_games.is_empty() {

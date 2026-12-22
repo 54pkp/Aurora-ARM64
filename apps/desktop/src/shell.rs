@@ -1769,6 +1769,22 @@ impl ToastVisuals {
     }
 }
 
+/// The oldest hidden preview cannot affect the four cards actually painted.
+fn toast_expiry_delay(visible: impl Iterator<Item = f64>, now: f64) -> Option<std::time::Duration> {
+    visible.filter(|until| *until > now).min_by(f64::total_cmp)
+        .map(|until| std::time::Duration::from_secs_f64((until - now).clamp(0.016, 60.0)))
+}
+
+#[cfg(test)]
+#[test]
+fn w36b_visible_toast_timer_chooses_one_deadline_and_clamps() {
+    use std::time::Duration;
+    assert_eq!(toast_expiry_delay([0.0, -1.0].into_iter(), 1.0), None);
+    assert_eq!(toast_expiry_delay([3.0, 4.0, 7.0].into_iter(), 1.0), Some(Duration::from_secs(2)));
+    assert_eq!(toast_expiry_delay([1.001].into_iter(), 1.0), Some(Duration::from_millis(16)));
+    assert_eq!(toast_expiry_delay([101.].into_iter(), 1.0), Some(Duration::from_secs(60)));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_toasts(
     toasts: &mut Vec<crate::app::Toast>,
@@ -1831,7 +1847,10 @@ fn render_toasts(
                 ui.add_space(v.card_gap);
             }
         });
-    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(4).map(|toast| toast.until), now) {
+        crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
+        ctx.request_repaint_after(delay);
+    }
 }
 
 /// Dialogs opened from a friend's menu.

@@ -2,7 +2,7 @@
 use std::{
     cell::RefCell,
     fmt,
-    sync::OnceLock,
+    sync::{OnceLock, atomic::{AtomicU32, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -10,6 +10,43 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 const CAP: usize = 1024;
 const WINDOW: Duration = Duration::from_secs(2);
 thread_local! { static WINDOW_STATE: RefCell<Option<Samples>> = const { RefCell::new(None) }; }
+
+// A fixed counter bank shared by producer threads; never store payloads/IDs.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Wake { ClientNow, ClientDeferred, Friends, Toast, Controls, Eta }
+
+const WAKE_KEYS: [(Wake, &str); 6] = [
+    (Wake::ClientNow, "client_now"), (Wake::ClientDeferred, "client_deferred"),
+    (Wake::Friends, "friends"), (Wake::Toast, "toast_deadline"),
+    (Wake::Controls, "controls"), (Wake::Eta, "eta"),
+];
+static WAKE_COUNTS: [AtomicU32; WAKE_KEYS.len()] = [const { AtomicU32::new(0) }; WAKE_KEYS.len()];
+
+#[inline]
+fn enabled() -> bool {
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AURORA_PERF_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[inline]
+pub(crate) fn wake(cause: Wake) {
+    if enabled() {
+        let _ = WAKE_COUNTS[cause as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+    }
+}
+
+struct WakeCauses([u32; WAKE_KEYS.len()]);
+impl fmt::Display for WakeCauses {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, &(cause, key)) in WAKE_KEYS.iter().enumerate() {
+            if i != 0 { f.write_str(",")?; }
+            write!(f, "{}:{}", key, self.0[cause as usize])?;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct Frame {
     start: Instant,
@@ -22,10 +59,7 @@ pub(crate) fn begin_frame(
     ctx: &egui::Context,
     label: impl FnOnce() -> &'static str,
 ) -> Option<Frame> {
-    let enabled = *ENABLED.get_or_init(|| {
-        std::env::var_os("AURORA_PERF_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
-    });
-    when_enabled(enabled, || Frame {
+    when_enabled(enabled(), || Frame {
         start: Instant::now(),
         ctx: ctx.clone(),
         screen: label(),
@@ -145,7 +179,7 @@ fn end_frame(frame: &Frame) {
         // Geometry is a snapshot of the reporting frame, not an additional rendering pass.
         let (shapes, vertices) = geometry(&frame.ctx);
         eprintln!(
-            "{}",
+            "{} wake_causes={}",
             Metrics(
                 w.frames as f64 / span.as_secs_f64(),
                 w.sum / w.frames as f64,
@@ -153,7 +187,8 @@ fn end_frame(frame: &Frame) {
                 shapes,
                 vertices,
                 frame.screen
-            )
+            ),
+            WakeCauses(std::array::from_fn(|i| WAKE_COUNTS[i].swap(0, Ordering::Relaxed)))
         );
         w.since = now;
         w.frames = 0;
@@ -175,6 +210,15 @@ mod tests {
         let mut v: Vec<_> = (1..=100).rev().map(f64::from).collect();
         assert_eq!(p95(&mut v), 95.0);
     }
+    #[test]
+    fn w36b_wake_suffix_is_bounded_and_keeps_original_prefix() {
+        let metrics = Metrics(60., 2., 3., 1, 4, "bigpicture");
+        let line = format!("{metrics} wake_causes={}", WakeCauses([0, 1, 2, 3, 4, u32::MAX]));
+        assert!(line.starts_with(&format!("{metrics} wake_causes=client_now:0,client_deferred:1,")));
+        assert!(line.ends_with("controls:4,eta:4294967295"));
+        assert!(line.len() < 220);
+    }
+
     #[test]
     fn parseable_line() {
         assert_eq!(
