@@ -19,9 +19,23 @@ pub fn settings_title() -> &'static str {
     t!("Remote Play")
 }
 
+// Both the settings card and the library filter distinguish metadata from
+// a streaming capability. Until a locale gets the shared key, retain its
+// already-translated context-specific notice rather than replacing it with English.
+const TAGS_ONLY: &str = "Steam Store feature tags only. Standalone Aurora does not support full Remote Play streaming and will not start the official Steam client.";
+
+fn tags_only_notice(previous: &'static str) -> &'static str {
+    let shared = t!("Steam Store feature tags only. Standalone Aurora does not support full Remote Play streaming and will not start the official Steam client.");
+    if i18n::language() != i18n::Lang::English && shared == TAGS_ONLY {
+        previous
+    } else {
+        shared
+    }
+}
+
 /// Compact read-only status for Big Picture Settings.
 pub fn settings_short_status() -> &'static str {
-    t!("Standalone Aurora does not support full Remote Play or Remote Play Together streaming.")
+    tags_only_notice(t!("Standalone Aurora does not support full Remote Play or Remote Play Together streaming."))
 }
 
 /// Detailed notice for Desktop Settings and Game Properties.
@@ -31,7 +45,7 @@ pub fn settings_detail() -> &'static str {
 
 /// Localized notice for callers that render the feature filter at runtime.
 pub fn filter_notice_text() -> &'static str {
-    t!("This filter uses Steam Store feature tags only. Standalone Aurora does not support full Remote Play or Remote Play Together streaming and will not silently start the official Steam client.")
+    tags_only_notice(t!("This filter uses Steam Store feature tags only. Standalone Aurora does not support full Remote Play or Remote Play Together streaming and will not silently start the official Steam client."))
 }
 
 /// Returns `true` if `cat` is any Steam Remote Play / Remote Play Together category ID.
@@ -45,14 +59,30 @@ pub const fn is_remote_play_category(cat: u32) -> bool {
     )
 }
 
-/// Returns `true` if the game's Steam store categories include any Remote Play tag.
-pub fn has_remote_play(categories: &[u32]) -> bool {
-    categories.iter().copied().any(is_remote_play_category)
+// A store tag is metadata, never a runtime streaming capability. Resolve it
+// identically for the game notice, the filter and the offline invite surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreTag { Streaming, Together }
+
+fn store_tag(categories: impl IntoIterator<Item = u32>) -> Option<StoreTag> {
+    let mut tag = None;
+    for category in categories {
+        if category == CAT_REMOTE_PLAY_TOGETHER {
+            return Some(StoreTag::Together);
+        }
+        if is_remote_play_category(category) {
+            tag = Some(StoreTag::Streaming);
+        }
+    }
+    tag
 }
 
-/// Returns `true` if the game's Steam store categories include Remote Play Together.
+pub fn has_remote_play(categories: &[u32]) -> bool {
+    store_tag(categories.iter().copied()).is_some()
+}
+
 pub fn has_remote_play_together(categories: &[u32]) -> bool {
-    categories.contains(&CAT_REMOTE_PLAY_TOGETHER)
+    store_tag(categories.iter().copied()) == Some(StoreTag::Together)
 }
 
 /// Localized notice for a game's properties / manage screen,
@@ -70,11 +100,7 @@ pub fn game_notice(categories: &[u32]) -> Option<&'static str> {
 /// Localized notice when any Remote Play filter tag is active
 /// in the library feature filter panel.
 pub fn filter_notice(selected_features: &BTreeSet<u32>) -> Option<&'static str> {
-    selected_features
-        .iter()
-        .copied()
-        .any(is_remote_play_category)
-        .then(filter_notice_text)
+    store_tag(selected_features.iter().copied()).map(|_| filter_notice_text())
 }
 
 /// Localized notice on the friend invite screen when the user
@@ -128,6 +154,16 @@ mod tests {
     }
 
     #[test]
+    fn mixed_cached_tags_have_one_consistent_read_only_scope() {
+        for tags in [[99, 44, 41, 41], [41, 41, 44, 99]] {
+            assert!(has_remote_play(&tags) && has_remote_play_together(&tags));
+            assert_eq!(game_notice(&tags), game_notice(&[44]));
+            assert_eq!(filter_notice(&tags.into_iter().collect()), Some(filter_notice_text()));
+            assert_eq!(friend_invite_notice(Some(&tags)), friend_invite_notice(Some(&[44])));
+        }
+    }
+
+    #[test]
     fn friend_invite_notice_triggers_only_for_remote_play_together_games() {
         assert_eq!(friend_invite_notice(None), None);
         assert_eq!(friend_invite_notice(Some(&[1, 2, 28])), None);
@@ -168,6 +204,7 @@ mod tests {
         let english = all();
         assert!(english.iter().all(|s| s.is_ascii()));
         assert_eq!(english[0], "Remote Play");
+        assert_eq!(english[1], english[3]);
         assert!(english[1].contains("does not support"));
         assert!(english[2].contains("cannot send invitations"));
         assert!(english[3].contains("feature tags only"));
@@ -178,7 +215,14 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Spanish, i18n::Lang::French, i18n::Lang::Russian] {
             i18n::set_language(lang);
             let localized = all();
-            for (key, actual) in english.into_iter().zip(localized) {
+            for (index, (mut key, actual)) in english.into_iter().zip(localized).enumerate() {
+                if key == TAGS_ONLY && i18n::tr(TAGS_ONLY) == TAGS_ONLY {
+                    key = if index == 1 {
+                        "Standalone Aurora does not support full Remote Play or Remote Play Together streaming."
+                    } else {
+                        "This filter uses Steam Store feature tags only. Standalone Aurora does not support full Remote Play or Remote Play Together streaming and will not silently start the official Steam client."
+                    };
+                }
                 // When a key is not yet in the shared catalog, the documented
                 // fallback is the English key, never a hardcoded Chinese notice.
                 assert_eq!(actual, i18n::tr(key), "{lang:?}: {key}");

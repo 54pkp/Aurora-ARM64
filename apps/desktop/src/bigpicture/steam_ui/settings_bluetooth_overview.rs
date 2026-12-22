@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Id, Rangef, Rect, Ui, pos2};
+use egui::{Id, Rangef, Rect, Ui, pos2};
 use i18n::t;
 use ui::{icons, widgets as w};
 
@@ -115,6 +115,9 @@ pub(super) fn draw(
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
+    let active = active && ui.is_enabled();
+    let mut passive = Focus::default();
+    let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
     let row = |y: f32, height: f32| {
@@ -151,7 +154,13 @@ pub(super) fn draw(
             overview.unknown,
         ),
     ] {
-        let rect = row(y, 61.0);
+        let width = (span.max - span.min - 24.0 * s).max(1.0);
+        let text = value.map(|n| n.to_string()).unwrap_or_else(|| t!("Unknown").to_owned());
+        let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
+        let value_font = w::font(SpTypography::ACTIVITY_META * s);
+        let value_top = 11.0 * s + super::network_details::wrapped_height(&p, label, label_font.clone(), width);
+        let value_h = super::network_details::wrapped_height(&p, &text, value_font.clone(), width);
+        let rect = row(y, 61.0_f32.max((value_top + value_h) / s + 7.0));
         y = rect.bottom();
         let hit = focus.item(ui, info_id(key), rect, hit_clip, place);
         let visible = rect.intersect(clip);
@@ -168,28 +177,10 @@ pub(super) fn draw(
             );
         }
         let left = rect.left() + 12.0 * s;
-        let width = (rect.width() - 24.0 * s).max(1.0);
-        paint::line(
-            &painter,
-            pos2(left, rect.top() + 7.0 * s),
-            Align2::LEFT_TOP,
-            label,
-            w::font_medium(SpTypography::FIELD_LABEL * s),
-            SpPalette::FIELD_LABEL,
-            width,
-        );
-        let text = value
-            .map(|count| count.to_string())
-            .unwrap_or_else(|| t!("Unknown").to_owned());
-        paint::line(
-            &painter,
-            pos2(left, rect.top() + 28.0 * s),
-            Align2::LEFT_TOP,
-            &text,
-            w::font(SpTypography::ACTIVITY_META * s),
-            SpPalette::HIGH_EMPHASIS,
-            width,
-        );
+        paint::wrapped(&painter, pos2(left, rect.top() + 7.0 * s),
+            label, label_font, SpPalette::FIELD_LABEL, width, 2);
+        paint::wrapped(&painter, pos2(left, rect.top() + value_top),
+            &text, value_font, SpPalette::HIGH_EMPHASIS, width, 2);
     }
     BodyResult { next_y: y, action }
 }
@@ -303,6 +294,7 @@ mod tests {
             (back_id(), true, Some(OverviewAction::Back)),
         ] {
             let mut result = None;
+            let mut back_registered = false;
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -322,9 +314,11 @@ mod tests {
                         Place::Page,
                         &overview,
                     ));
+                    back_registered = focus.exists(back_id());
                 },
             );
             let result = result.unwrap();
+            assert_eq!(back_registered, active, "covered Steam child must leave the owner focus registry alone");
             assert_eq!(result.action, expected);
             assert!(result.next_y > 50.0 && result.next_y < screen.bottom());
             let mut anonymous_values = 0;

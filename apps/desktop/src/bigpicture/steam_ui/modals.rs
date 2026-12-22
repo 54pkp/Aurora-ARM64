@@ -1977,8 +1977,16 @@ mod tests {
                 assert_eq!(intent.cancel_activated, active && pressed);
             });
             out.textures_delta.clear();
+            // Wave 26 disables the child Ui when !active for Uninstall as well,
+            // which dims GREYNEUTRAL_2 via egui's disabled opacity; active frames
+            // still paint the exact GREYNEUTRAL_2 shell.
             assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
-                if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - CONFIRM_CARD_WIDTH).abs() < 1.0)));
+                if (rect.rect.width() - CONFIRM_CARD_WIDTH).abs() < 1.0
+                    && if active {
+                        rect.fill == SpPalette::GREYNEUTRAL_2
+                    } else {
+                        rect.fill != Color32::TRANSPARENT && rect.fill != SpPalette::GREYNEUTRAL_2
+                    })));
         }
     }
 

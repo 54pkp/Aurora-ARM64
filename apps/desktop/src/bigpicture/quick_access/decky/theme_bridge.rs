@@ -242,6 +242,13 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          \x20\x20--dfl-border: {border_color};\n\
          \x20\x20--dfl-focus-ring: {focus_ring};\n\
          \x20\x20--dfl-focus-ink: {focus_ink};\n\
+         \x20\x20--dfl-surface-hover: var(--decky-surface-hover);\n\
+         \x20\x20--dfl-accent-hi: var(--decky-accent-hi);\n\
+         \x20\x20--dfl-focus-outline-width: var(--gpFocus-Outline-Width);\n\
+         \x20\x20--dfl-focus-outline-offset: var(--gpFocus-Outline-Offset);\n\
+         \x20\x20--decky-ui-scale: var(--aurora-ui-scale);\n\
+         \x20\x20--dfl-active-skin: var(--decky-active-skin);\n\
+         \x20\x20--dfl-contrast: var(--decky-contrast);\n\
          \x20\x20--aurora-surface-hover: {surface_hover};\n\
          \x20\x20--aurora-border-subtle: {border_color};\n\
          \x20\x20--decky-active-skin: {skin_token};\n\
@@ -705,6 +712,22 @@ mod tests {
         assert!(high_css.contains("--aurora-ui-scale-pct: 150%;"));
         assert!(high_css.contains("--aurora-ui-scale: 1.50;"));
         assert!(high_css.contains("font-size: 150%;"));
+    }
+
+    #[test]
+    fn live_aliases_have_one_canonical_source_in_each_skin() {
+        for skin in [DeckySkinTheme::SteamGameMode, DeckySkinTheme::AuroraDefault] {
+            let css = DeckyVisualPrefs::new(skin, true, true, 125).render_css_variables();
+            for (alias, target) in [
+                ("--dfl-surface-hover", "--decky-surface-hover"), ("--dfl-accent-hi", "--decky-accent-hi"),
+                ("--dfl-contrast", "--decky-contrast"), ("--dfl-active-skin", "--decky-active-skin"),
+                ("--decky-ui-scale", "--aurora-ui-scale"), ("--dfl-focus-outline-width", "--gpFocus-Outline-Width"),
+                ("--dfl-focus-outline-offset", "--gpFocus-Outline-Offset"),
+            ] {
+                assert_eq!(css.matches(&format!("{alias}: var({target});")[..]).count(), 1);
+                assert_eq!(css.matches(&format!("{target}: ")[..]).count(), 1);
+            }
+        }
     }
 
     #[test]

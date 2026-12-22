@@ -193,6 +193,7 @@ pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: Stea
         None => crate::http().get(&url).send().await,
     };
     let body = match resp {
+        Ok(r) if !r.status().is_success() => Err(format!("Steam answered {}", r.status())),
         Ok(r) => r.text().await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
@@ -221,6 +222,11 @@ fn code(v: &Value) -> Option<i32> {
 fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
     let raw = body.split_once("g_rgWalletInfo")?.1.trim_start().strip_prefix('=')?.trim_start();
     let v = serde_json::Deserializer::from_str(raw).into_iter::<Value>().next()?.ok()?;
+    // Old pages omit this flag. If present, never invent fee rules
+    // from a disabled or malformed wallet even if stale rates are present.
+    if let Some(flag) = v.get("wallet_fee") {
+        if flag.as_bool() != Some(true) && code(flag) != Some(1) { return None; }
+    }
     let currency = code(v.get("wallet_currency")?).filter(|c| known_currency(*c))?;
     let rate = |k: &str| {
         let x = v.get(k)?;
@@ -2086,4 +2092,19 @@ pub async fn page(web: &Web, url: &str) -> Result<String, String> {
         return Err(format!("Steam answered {status}"));
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod w27b_fee {
+    use super::*;
+    #[test]
+    fn reject_disabled_or_malformed_wallet_even_with_plausible_rates() {
+        let body = |flag: &str| format!(r#"g_rgWalletInfo = {{"wallet_fee":{flag},"wallet_currency":1,"wallet_fee_minimum":1,"wallet_fee_percent":0.05,"wallet_fee_base":0,"wallet_publisher_fee_percent_default":0.1}};"#);
+        for invalid in ["false", "0", "\"0\"", "2", "null", "\"unknown\""] {
+            assert!(wallet_rates(&body(invalid)).is_none());
+        }
+        for valid in ["true", "1", "\"1\""] {
+            assert!(wallet_rates(&body(valid)).is_some());
+        }
+    }
 }

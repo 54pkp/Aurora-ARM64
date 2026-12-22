@@ -126,14 +126,19 @@ pub(crate) fn paint_modal_shell(
     extent: f32,
     palette: &SteamModalPalette,
 ) {
-    if !rect_is_finite(screen) || !rect_is_finite(card_rect) {
+    if !rect_is_finite(screen) || !screen.is_positive() || !rect_is_finite(card_rect) || !card_rect.is_positive() {
         return;
     }
     let s = sanitize_scale(scale);
     let ext = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
     let scrim = palette.backdrop.gamma_multiply(ext);
     painter.rect_filled(screen, CornerRadius::ZERO, scrim);
-    let card_r = corner_radius(8.0 * s);
+    // Keep partially animated cards inside the same viewport as their scrim.
+    // Clip, do not resize: layout and pointer coordinates keep their original origin.
+    let clip = painter.clip_rect().intersect(screen);
+    if !card_rect.intersect(clip).is_positive() { return; }
+    let painter = painter.with_clip_rect(clip);
+    let card_r = corner_radius((8.0 * s).min(card_rect.width().min(card_rect.height()) * 0.5));
     painter.rect_filled(card_rect, card_r, palette.card_surface);
     painter.rect_stroke(
         card_rect,
@@ -216,6 +221,29 @@ fn paint_download_warning_banner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w27_modal_shell_clips_without_moving_card_or_restyling_aurora() {
+        let base = ui::Theme::daylight();
+        let original = base.clone();
+        assert_ne!(steam_surface_theme(&base).surface, base.surface);
+        assert_eq!(base, original);
+        for s in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let host = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+            let screen = host.shrink(20.0);
+            let card = Rect::from_min_size(screen.min - egui::vec2(30.0, 0.0), egui::vec2(400.0, 220.0));
+            let pal = SteamModalPalette::default();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(host), ..Default::default() }, |ui| {
+                paint_modal_shell(ui.painter(), screen, card, s, 1.0, &pal);
+            });
+            let fills: Vec<_> = out.shapes.iter().filter(|c| matches!(&c.shape,
+                egui::Shape::Rect(r) if r.rect == card && r.fill == pal.card_surface)).collect();
+            assert_eq!(fills.len(), 1);
+            assert!(screen.contains_rect(fills[0].clip_rect));
+        }
+    }
+
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
 
     #[test]

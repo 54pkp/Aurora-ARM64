@@ -332,7 +332,7 @@ impl Iterator for NormalizedChars<'_> {
             self.lower = None;
         }
         for raw_ch in self.chars.by_ref() {
-            let ch = fold_fullwidth(raw_ch);
+            let ch = fold_keyboard_char(raw_ch);
             if ch.is_whitespace() {
                 if self.emitted_any {
                     self.pending_space = true;
@@ -409,7 +409,7 @@ fn normalize_into(text: &str, out: &mut String) {
     }
     let mut pending_space = false;
     for raw_ch in text.chars() {
-        let ch = fold_fullwidth(raw_ch);
+        let ch = fold_keyboard_char(raw_ch);
         if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
@@ -427,8 +427,11 @@ fn normalize_into(text: &str, out: &mut String) {
 }
 
 #[inline]
-fn fold_fullwidth(ch: char) -> char {
+pub(crate) fn fold_keyboard_char(ch: char) -> char {
     match ch {
+        // Common keyboard/IME variants should share exact/prefix tiers.
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{2010}' | '\u{2011}' => '-',
         '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
         _ => ch,
     }
@@ -450,7 +453,7 @@ fn extract_words_into(raw: &str, words: &mut WordScratch) {
     let mut prev_kind: Option<CharKind> = None;
 
     for raw_ch in raw.chars() {
-        let ch = fold_fullwidth(raw_ch);
+        let ch = fold_keyboard_char(raw_ch);
         if !ch.is_alphanumeric() {
             let end = words.chars.len() as u32;
             if end > word_start {
@@ -920,5 +923,18 @@ mod tests {
         assert_eq!(scratch.norm_title.capacity(), norm_cap);
         assert_eq!(scratch.words.chars.capacity(), words_cap);
         assert_eq!(scratch.words.ranges.capacity(), ranges_cap);
+    }
+}
+
+#[cfg(test)]
+mod w27b_search {
+    use super::*;
+    #[test]
+    fn ime_apostrophes_and_hyphens_rank_like_keyboard_forms() {
+        let mut scratch = SearchScratch::default();
+        let title = "龙’s Half‑Life";
+        assert_eq!(CompiledQuery::new("龙's half-life").match_candidate(title, None, &mut scratch),
+                   Some(MatchTier::Exact));
+        assert_eq!(cmp_normalized(title, "龙's Half-Life"), Ordering::Equal);
     }
 }

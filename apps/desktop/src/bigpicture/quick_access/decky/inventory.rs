@@ -150,9 +150,6 @@ pub(super) fn sanitize_saved_order(saved_order: &[String]) -> Vec<String> {
 /// alphabetical order. Does not mutate Decky Loader's own `settings.json`.
 pub(super) fn apply_saved_order<T>(items: &mut [T], saved_order: &[String], name_of: impl Fn(&T) -> &str) {
     let clean = sanitize_saved_order(saved_order);
-    if clean.is_empty() {
-        return;
-    }
     let rank: std::collections::HashMap<&str, usize> = clean
         .iter()
         .enumerate()
@@ -161,8 +158,8 @@ pub(super) fn apply_saved_order<T>(items: &mut [T], saved_order: &[String], name
     items.sort_by_cached_key(|item| {
         let name = name_of(item);
         match rank.get(name) {
-            Some(&pos) => (0u8, pos, String::new()),
-            None => (1u8, usize::MAX, name.to_lowercase()),
+            Some(&pos) => (0u8, pos, String::new(), String::new()),
+            None => (1u8, usize::MAX, name.to_lowercase(), name.to_owned()),
         }
     });
 }
@@ -235,6 +232,9 @@ impl Inventory {
             result.unavailable = true;
             return result;
         };
+        // read_dir order is not stable across filesystems. Bound memory while
+        // retaining the same directory sample regardless of enumeration order.
+        let mut dirs = std::collections::BTreeSet::new();
         for entry in entries {
             let Ok(entry) = entry else {
                 result.unreadable += 1;
@@ -251,21 +251,40 @@ impl Inventory {
                 result.unreadable += usize::from(kind.is_symlink());
                 continue;
             }
-            if result.plugins.len() == MAX_PLUGINS {
+            dirs.insert(entry.path());
+            if dirs.len() > MAX_SAVED_ORDER {
+                dirs.pop_last();
                 result.truncated = true;
-                break;
-            }
-            match Plugin::from_dir(&entry.path()) {
-                Some((plugin, author)) if !result.plugins.iter().any(|p| p.name == plugin.name) => {
-                    if let Some(author) = author {
-                        result.authors.insert(plugin.name.clone(), author);
-                    }
-                    result.plugins.push(plugin);
-                }
-                _ => result.unreadable += 1,
             }
         }
-        result.plugins.sort_by_cached_key(|p| p.name.to_lowercase());
+        // Never pair one directory's credit with another's runtime identity.
+        // Ambiguous names are hidden, not resolved by whichever entry won a race.
+        let mut parsed = std::collections::BTreeMap::new();
+        for dir in dirs {
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                result.unreadable += 1;
+                continue;
+            }
+            let Some((plugin, author)) = Plugin::from_dir(&dir) else {
+                result.unreadable += 1;
+                continue;
+            };
+            use std::collections::btree_map::Entry;
+            match parsed.entry(plugin.name.clone()) {
+                Entry::Vacant(e) => { e.insert(Some((plugin, author))); }
+                Entry::Occupied(mut e) => {
+                    result.unreadable += 1 + usize::from(e.get().is_some());
+                    e.insert(None);
+                }
+            }
+        }
+        let mut valid: Vec<_> = parsed.into_values().flatten().collect();
+        valid.sort_by_cached_key(|(p, _)| (p.name.to_lowercase(), p.name.clone()));
+        result.truncated |= valid.len() > MAX_PLUGINS;
+        for (plugin, author) in valid.into_iter().take(MAX_PLUGINS) {
+            if let Some(author) = author { result.authors.insert(plugin.name.clone(), author); }
+            result.plugins.push(plugin);
+        }
         result
     }
 
@@ -288,6 +307,34 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_order_is_total_even_without_a_saved_order() {
+        for mut names in [vec!["z", "alpha", "Alpha"], vec!["Alpha", "z", "alpha"]] {
+            apply_saved_order(&mut names, &[], |name| name);
+            assert_eq!(names, ["Alpha", "alpha", "z"]);
+            apply_saved_order(&mut names, &["z".to_owned()], |name| name);
+            assert_eq!(names, ["z", "Alpha", "alpha"]);
+        }
+    }
+
+    #[test]
+    fn broken_and_ambiguous_manifests_do_not_hide_other_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("homebrew/plugins");
+        for (dir, bytes) in [("a", r#"{"name":"Okay"}"#), ("b", "{"),
+            ("c", r#"{"name":"Conflict","author":"One"}"#),
+            ("d", r#"{"name":"Conflict","author":"Two"}"#)] {
+            let p = root.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("plugin.json"), bytes).unwrap();
+        }
+        let inv = Inventory::scan_at(tmp.path());
+        assert_eq!(inv.plugins.len(), 1);
+        assert_eq!(inv.plugins[0].name, "Okay");
+        assert_eq!(inv.unreadable, 3);
+        assert!(!inv.authors.contains_key("Conflict"));
+    }
 
     #[test]
     fn authors_are_optional_untrusted_plain_text() {

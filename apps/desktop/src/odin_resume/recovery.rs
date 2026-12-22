@@ -797,42 +797,44 @@ fn assign_pad_slots(
     previous: &[PadSlotBinding],
     observed: &[PadDeviceSnapshot],
 ) -> Vec<PadSlotBinding> {
-    let mut connected: Vec<&PadDeviceSnapshot> = Vec::new();
-    for pad in observed {
-        if pad.connected && !connected.iter().any(|p| p.device_id == pad.device_id) {
-            connected.push(pad);
+    reconcile_slots(previous, observed, false)
+}
+
+// Preserve already assigned identities first; a new pad must not temporarily
+// take the slot of a sleeping USB/BT pad that has not yet re-enumerated.
+fn reconcile_slots(
+    previous: &[PadSlotBinding],
+    observed: &[PadDeviceSnapshot],
+    reserve_missing: bool,
+) -> Vec<PadSlotBinding> {
+    let mut used = [false; 256];
+    let mut bindings = Vec::new();
+    for prev in previous {
+        if used[usize::from(prev.slot)] { continue; }
+        if let Some(pad) = observed.iter().find(|p| p.connected && !p.device_id.trim().is_empty()
+            && p.device_id == prev.device_id)
+        {
+            used[usize::from(prev.slot)] = true;
+            bindings.push(PadSlotBinding { slot: prev.slot, device_id: pad.device_id.clone(), transport: pad.transport });
+        } else if reserve_missing {
+            used[usize::from(prev.slot)] = true;
         }
     }
-    let mut bindings: Vec<PadSlotBinding> = Vec::new();
-    let mut unmatched: Vec<&PadDeviceSnapshot> = Vec::new();
-    for pad in connected {
-        if let Some(prev) = previous.iter().find(|b| b.device_id == pad.device_id) {
-            bindings.push(PadSlotBinding {
-                slot: prev.slot,
-                device_id: pad.device_id.clone(),
-                transport: pad.transport,
-            });
-        } else {
-            unmatched.push(pad);
-        }
+    let mut free = used.iter().enumerate().filter(|(_, occupied)| !**occupied).map(|(n, _)| n as u8);
+    for pad in observed.iter().filter(|p| p.connected && !p.device_id.trim().is_empty()) {
+        if bindings.iter().any(|b| b.device_id == pad.device_id) { continue; }
+        let Some(slot) = free.next() else { break; };
+        bindings.push(PadSlotBinding { slot, device_id: pad.device_id.clone(), transport: pad.transport });
     }
-    for pad in unmatched {
-        let slot = (0u8..=u8::MAX)
-            .find(|candidate| !bindings.iter().any(|b| b.slot == *candidate))
-            .unwrap_or(u8::MAX);
-        bindings.push(PadSlotBinding {
-            slot,
-            device_id: pad.device_id.clone(),
-            transport: pad.transport,
-        });
-    }
-    bindings.sort_by_key(|b| b.slot);
+    bindings.sort_unstable_by_key(|b| b.slot);
     bindings
 }
 
 #[derive(Clone, Debug)]
 struct PadRebindReconciler {
     pre_sleep_bindings: Vec<PadSlotBinding>,
+    reservations: Vec<PadSlotBinding>,
+    last_refresh_at: Option<Instant>,
     last_bindings: Vec<PadSlotBinding>,
     deadline: Instant,
     next_probe_at: Instant,
@@ -852,6 +854,8 @@ impl PadRebindReconciler {
 
     fn new(now: Instant, pre_sleep_bindings: Vec<PadSlotBinding>) -> Self {
         Self {
+            reservations: pre_sleep_bindings.clone(),
+            last_refresh_at: None,
             pre_sleep_bindings,
             last_bindings: Vec::new(),
             deadline: now + PAD_REBIND_BUDGET,
@@ -884,7 +888,13 @@ impl PadRebindReconciler {
         let sample = observed();
         self.probes += 1;
         self.next_probe_at = now + fast_then_steady_interval(self.probes, PAD_POLL_INTERVAL);
-        let bindings = assign_pad_slots(&self.pre_sleep_bindings, &sample);
+        let bindings = reconcile_slots(&self.reservations, &sample, true);
+        for pad in &bindings {
+            if !self.reservations.iter().any(|r| r.device_id == pad.device_id) {
+                self.reservations.push(pad.clone());
+            }
+        }
+        let changed = self.last_bindings != bindings;
         self.last_bindings = bindings.clone();
 
         let all_expected_present = self
@@ -907,7 +917,16 @@ impl PadRebindReconciler {
             .next_probe_at
             .min(self.deadline)
             .saturating_duration_since(now);
-        if self.attempts < MAX_PAD_RESCAN_ATTEMPTS {
+        // Fast probes observe a single re-enumeration; don't repeatedly tear
+        // down the SDL subsystem while the same devices are coming online.
+        let repeated = !changed && self.last_refresh_at.is_some();
+        let due = !repeated || self.last_refresh_at.is_some_and(|at|
+            now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if due && self.attempts < MAX_PAD_RESCAN_ATTEMPTS {
+            let refresh = if repeated && refresh == PadRefreshAction::FullRescan {
+                PadRefreshAction::LiveResyncOnly
+            } else { refresh };
+            self.last_refresh_at = Some(now);
             self.attempts += 1;
             PadRebindStep::Rebind {
                 refresh,
@@ -918,6 +937,23 @@ impl PadRebindReconciler {
             PadRebindStep::Wait(next_wait)
         }
     }
+}
+
+// The wake path and per-game switcher use one portable ownership decision.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetWrite { Unchanged, Write, Superseded }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn target_write_plan(apply: bool, owned: Option<&[String]>, ids: &[String],
+    current: &[String], requested: &[String]) -> TargetWrite {
+    // IDs are sorted owner/path/type triples, not merely advertised capabilities.
+    if !apply && owned != Some(ids) { return TargetWrite::Superseded; }
+    let mut current: Vec<_> = current.iter().collect();
+    let mut desired: Vec<_> = requested.iter().collect();
+    current.sort_unstable();
+    desired.sort_unstable();
+    if current == desired { TargetWrite::Unchanged } else { TargetWrite::Write }
 }
 
 /// Read-only post-wake InputPlumber `CompositeDevice0` D-Bus health snapshot.
@@ -937,9 +973,13 @@ impl ControllerDbusHealth {
     pub(crate) fn is_healthy(&self) -> bool {
         self.enabled
             && self.intercept_mode == 0
-            && self.target_devices.iter().any(|path| {
-                path.contains("/target/gamepad") || path.contains("gamepad")
-            })
+            && self.target_devices.len() <= 16
+            && self.target_devices.iter().enumerate().all(|(i, p)| !self.target_devices[..i].contains(p)
+                && p.strip_prefix("/org/shadowblip/InputPlumber/devices/target/")
+                    .is_some_and(|leaf| !leaf.is_empty() && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+            && self.target_devices.iter().any(|path| path
+                .strip_prefix("/org/shadowblip/InputPlumber/devices/target/gamepad")
+                .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
     }
 }
 
@@ -1319,6 +1359,10 @@ async fn check_inputplumber_wake_health_only() -> Option<ControllerDbusHealth> {
             .await
             .ok()??;
         let target_devices = Vec::<String>::try_from(targets_val).ok()?;
+        // A reply from the old unique name can outlive a daemon replacement.
+        let after: String = dbus.call_with_flags("GetNameOwner", MethodFlags::NoAutoStart.into(), &(BUS,))
+            .await.ok()??;
+        if after != owner { return None; }
         Some(ControllerDbusHealth {
             enabled,
             intercept_mode,
@@ -1466,7 +1510,7 @@ impl Recovery {
     /// Record currently connected controller inventory while awake so post-wake
     /// reconnection preserves slot bindings cleanly.
     pub(crate) fn observe_connected_pads(&mut self, pads: &[PadDeviceSnapshot]) {
-        if self.phase != Phase::Sleeping {
+        if self.phase != Phase::Sleeping && self.pad_rebind.is_none() {
             self.pad_bindings = assign_pad_slots(&self.pad_bindings, pads);
         }
     }
@@ -2655,6 +2699,57 @@ mod tests {
     }
 
     #[test]
+    fn w27_wake_reserves_late_usb_and_bt_slots_and_deduplicates_physical_arrivals() {
+        let now = Instant::now();
+        let pad = |id: &str, transport| PadDeviceSnapshot { device_id: id.into(), transport, connected: true };
+        let bt = pad("bt-a", PadTransport::Bluetooth);
+        let usb = pad("usb-b", PadTransport::Usb);
+        let new = pad("new-c", PadTransport::Usb);
+        let old = assign_pad_slots(&[], &[bt.clone(), usb.clone()]);
+        let mut wake = PadRebindReconciler::new(now, old);
+        let first = wake.step(now, false, false, || vec![usb.clone(), new.clone(), new.clone()]);
+        assert!(matches!(first, PadRebindStep::Rebind { bindings, .. }
+            if bindings.iter().map(|b| b.slot).collect::<Vec<_>>() == [1, 2]));
+        assert!(matches!(wake.step(now + FAST_PROBE_INTERVAL, false, false, || vec![new.clone(), usb.clone()]),
+            PadRebindStep::Wait(_)));
+        assert!(matches!(wake.step(now + Duration::from_secs(1), false, false, || vec![usb.clone(), new.clone()]),
+            PadRebindStep::Rebind { refresh: PadRefreshAction::LiveResyncOnly, .. }));
+        let PadRebindStep::Settled { bindings } = wake.step(now + Duration::from_secs(2), true, false,
+            || vec![new.clone(), bt.clone(), usb.clone(), bt.clone()]) else { panic!("not settled") };
+        assert_eq!(bindings.iter().map(|b| b.device_id.as_str()).collect::<Vec<_>>(), ["bt-a", "usb-b", "new-c"]);
+        let mut next = PadRebindReconciler::new(now + Duration::from_secs(3), bindings.clone());
+        assert_eq!(next.step(now + Duration::from_secs(3), true, false, || vec![new, usb, bt]),
+            PadRebindStep::Settled { bindings });
+    }
+
+    #[test]
+    fn w27_target_writes_are_idempotent_and_only_restore_the_owned_face() {
+        let kinds = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let deck = kinds(&["deck-uhid", "keyboard", "mouse", "xb360"]);
+        let ds5 = kinds(&["ds5", "keyboard", "mouse", "xb360"]);
+        let xb = kinds(&["xb360", "keyboard", "mouse", "touchpad"]);
+        let ids = kinds(&[":1.4 gp2 ds5", ":1.4 gp3 xb360"]);
+        let foreign = kinds(&[":1.5 gp2 ds5", ":1.5 gp3 xb360"]);
+        let mut permuted = ds5.clone();
+        permuted.reverse();
+        assert_eq!(target_write_plan(true, None, &ids, &permuted, &ds5), TargetWrite::Unchanged);
+        assert_eq!(target_write_plan(true, None, &ids, &deck, &ds5), TargetWrite::Write);
+        assert_eq!(target_write_plan(false, Some(&ids), &ids, &ds5, &xb), TargetWrite::Write);
+        assert_eq!(target_write_plan(false, Some(&ids), &foreign, &ds5, &xb), TargetWrite::Superseded);
+        assert_eq!(target_write_plan(false, None, &ids, &ds5, &deck), TargetWrite::Superseded);
+    }
+
+    #[test]
+    fn w27_slot_capacity_never_aliases_the_last_slot_or_binds_an_empty_id() {
+        let mut pads: Vec<_> = (0..260).map(|n| PadDeviceSnapshot { device_id: n.to_string(),
+            transport: PadTransport::Usb, connected: true }).collect();
+        pads.insert(0, PadDeviceSnapshot { device_id: "  ".into(), transport: PadTransport::Usb, connected: true });
+        let bindings = assign_pad_slots(&[], &pads);
+        assert_eq!(bindings.len(), 256);
+        assert!(bindings.iter().enumerate().all(|(i, b)| usize::from(b.slot) == i && b.device_id == i.to_string()));
+    }
+
+    #[test]
     fn resume_probes_run_immediately_at_t0_then_100ms_x3_before_stepping_to_250ms() {
         let start = Instant::now();
         let mut recovery = Recovery::default();
@@ -2780,6 +2875,11 @@ mod tests {
             ],
         };
         assert!(healthy.is_healthy());
+        let gp = healthy.target_devices[0].clone();
+        for paths in [vec![gp.clone(), gp.clone()], vec![gp.clone(), "/foreign/keyboard0".into()],
+            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad".into()]] {
+            assert!(!ControllerDbusHealth { target_devices: paths, ..healthy.clone() }.is_healthy());
+        }
 
         let stuck_intercept = ControllerDbusHealth {
             enabled: true,

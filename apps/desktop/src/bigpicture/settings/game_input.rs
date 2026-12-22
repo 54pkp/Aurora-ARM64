@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 // the setter's return. Keep one bounded, game-scoped visible failure receipt;
 // do not claim that an uncommitted mapping is active.
 thread_local! {
+    static LAYOUT_SAVE_FAILURE: std::cell::Cell<Option<Visit>> = const { std::cell::Cell::new(None) };
     static GAME_SAVE_FAILURE: std::cell::Cell<Option<model::AppId>> = const { std::cell::Cell::new(None) };
 }
 
@@ -37,6 +38,10 @@ fn game_save_receipt<T>(id: model::AppId, result: std::io::Result<T>) -> Option<
 
 fn game_save_failed(id: model::AppId) -> bool {
     GAME_SAVE_FAILURE.get() == Some(id)
+}
+
+pub(in crate::bigpicture) fn layout_save_failed_for(visit: Visit) -> bool {
+    LAYOUT_SAVE_FAILURE.get() == Some(visit)
 }
 
 /// Per-game virtual controller target preference stored strictly in Aurora JSON.
@@ -300,7 +305,7 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
     let value = format!("{} · {}", format_target_row_value(override_target, global_target),
         target_capability_summary(override_target.unwrap_or(global_target)));
     if game_save_failed(app_id) {
-        format!("{} · {value}", t!("Could not save controller settings."))
+        format!("{} · {value}", t!("Could not save the controller setting. The previous mapping is still active."))
     } else {
         value
     }
@@ -624,6 +629,15 @@ impl Selection {
     // Keep the catalog number visible all the way through confirmation.
     // Neither the ordinal nor the translated title participates in a save.
     pub(in crate::bigpicture) fn describe_choice(&self, choice: &BindingChoice) -> String {
+        let value = self.choice_caption(choice);
+        if self.visit.is_some_and(layout_save_failed_for) {
+            format!("{} · {value}", t!("Could not save; the previous binding is unchanged."))
+        } else {
+            value
+        }
+    }
+
+    fn choice_caption(&self, choice: &BindingChoice) -> String {
         let Some((index, entry)) = self.items.iter().enumerate().find(|(_, item)| &item.choice == choice) else {
             return source(choice).to_string();
         };
@@ -657,7 +671,11 @@ impl Selection {
             return false;
         }
         if !write(&item.choice) {
+            LAYOUT_SAVE_FAILURE.set(Some(visit));
             return false;
+        }
+        if LAYOUT_SAVE_FAILURE.get() == Some(visit) {
+            LAYOUT_SAVE_FAILURE.set(None);
         }
         self.undo = (!restoring && !matches!(self.saved, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_)))
             .then(|| self.saved.clone());
@@ -733,7 +751,11 @@ mod tests {
         assert!(!state.commit(visit, &BindingChoice::Community(9), |_| unreachable!()));
         assert!(!state.commit(visit, &old, |_| false));
         assert!(state.undo.is_none());
+        assert_eq!(state.saved, old);
+        let failure = t!("Could not save; the previous binding is unchanged.");
+        assert!(state.describe_choice(&BindingChoice::Auto).starts_with(failure));
         assert!(state.commit(visit, &old, |choice| *choice == BindingChoice::Auto));
+        assert!(!state.describe_choice(&BindingChoice::Auto).starts_with(failure));
         assert!(state.select_previous());
         assert!(state.commit(visit, &BindingChoice::Auto, |choice| *choice == old));
         assert!(!state.select_previous() && state.saved == old);

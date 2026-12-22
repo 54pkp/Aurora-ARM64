@@ -33,10 +33,10 @@ impl View {
     }
 
     fn article(app: AppId, gid: u64, news: &News) -> Self {
-        let doc = rich::parse(&news.contents);
+        let doc = rich::parse(bounded(&news.contents, 32 * 1024));
         let (text, spoilers) = body(&doc.blocks, false);
         let alternate = spoilers.then(|| Arc::from(body(&doc.blocks, true).0));
-        Self::Article { app, gid, title: news.title.trim().into(), text: text.into(), alternate, revealed: false }
+        Self::Article { app, gid, title: article_title(&news.title).into(), text: text.into(), alternate, revealed: false }
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -162,12 +162,37 @@ fn headline_empty_state(
         return Some((offline_title(link), t!("This page needs a connection to Steam."), false));
     }
     match cached {
+        Some(Err(err)) if regional_error(err) => Some((t!("Article unavailable"), t!("Steam reports that this content is restricted in your region."), false)),
         None | Some(Err(_)) => Some((t!("Couldn't load news"), t!("Check back later."), true)),
         Some(Ok(list)) if list.is_empty() => {
             Some((t!("No news yet"), t!("This game hasn't posted any news."), true))
         }
         Some(Ok(_)) => Some((t!("Article unavailable"), t!("Check back later."), true)),
     }
+}
+
+// Bound parsing work before passing untrusted news markup to the text-only renderer.
+fn bounded(raw: &str, max_bytes: usize) -> &str {
+    let mut end = raw.len().min(max_bytes);
+    while !raw.is_char_boundary(end) { end -= 1; }
+    &raw[..end]
+}
+
+fn regional_error(error: &str) -> bool {
+    let message = bounded(error, 512).to_ascii_lowercase();
+    ["not available in your region", "not available in your country", "region restricted", "region-restricted",
+        "restrictedcountry", "unavailable for legal reasons"].iter().any(|marker| message.contains(*marker))
+}
+
+fn article_title(raw: &str) -> String {
+    let src = bounded(raw, 1024);
+    if !src.contains(['<', '[']) { return sanitize_title(src); }
+    sanitize_title(&body(&rich::parse(src).blocks, false).0)
+}
+
+fn safe_body_char(c: char) -> bool {
+    (matches!(c, '\n' | '\t') || !c.is_control())
+        && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn sanitize_title(raw: &str) -> String {
@@ -229,7 +254,7 @@ fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
                 let mut hidden = false;
                 for span in spans {
                     if reveal || !span.style.spoiler {
-                        result.push_str(&span.text);
+                        result.extend(span.text.chars().filter(|&c| safe_body_char(c)));
                     } else if !hidden {
                         spoilers = true;
                         result.push_str(&format!("[{}]", t!("Spoiler")));
@@ -237,7 +262,7 @@ fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
                     hidden = span.style.spoiler;
                 }
             }
-            Block::Code(text) => result.push_str(text),
+            Block::Code(text) => result.extend(text.chars().filter(|&c| safe_body_char(c))),
             Block::Quote(nested) => {
                 stack.extend(nested.iter().rev());
                 continue;
@@ -327,7 +352,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         (f.t.text, f.t.text_dim)
     };
     let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let height = f.view.height();
     let mut y = top + 20.0 * s;
     let active = bp.active
@@ -347,6 +372,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         y = paint::wrapped(ui.painter(), pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
             .bottom()
             + 24.0 * s;
+        if !online {
+            y = paint::wrapped(ui.painter(), pos2(left, y), t!("Offline. Showing cached news only."),
+                w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 10.0 * s;
+        }
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
         y = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(22.0 * s), c_dim, width, usize::MAX)
             .bottom();
@@ -440,7 +469,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         if y == first && bp.preferred.is_none() {
             bp.preferred = Some(id);
         }
-        let row_h = (62.0 * s).max(44.0);
+        let date_width = if value.is_empty() { 0.0 } else {
+            paint::text_width(ui.painter(), value, w::font_semibold(15.0 * s)).min(width * 0.35) + 24.0 * s
+        };
+        let label_width = (width - 64.0 * s - date_width).max(1.0);
+        let wrap_title = f.is_steam_skin()
+            && paint::text_width(ui.painter(), title, w::font_semibold(18.0 * s)) > label_width;
+        let row_h = ((if wrap_title { 74.0 } else { 62.0 }) * s).max(44.0);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let hit = if f.is_steam_skin() {
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
@@ -459,10 +494,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 w::font(19.0 * s),
                 icon_color,
             );
-            let val_w = if value.is_empty() {
-                0.0
-            } else {
-                let vw = paint::text_width(p, value, w::font_semibold(15.0 * s));
+            if !value.is_empty() {
                 paint::line(
                     p,
                     pos2(rect.right() - 16.0 * s, cy),
@@ -472,18 +504,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     sub_ink,
                     (rect.width() * 0.35).max(1.0),
                 );
-                vw + 24.0 * s
-            };
+            }
             let text_x = icon_x + 30.0 * s;
-            paint::line(
-                p,
-                pos2(text_x, cy),
-                Align2::LEFT_CENTER,
-                title,
-                w::font_semibold(18.0 * s),
-                ink,
-                (rect.right() - text_x - val_w - 16.0 * s).max(1.0),
-            );
+            if wrap_title {
+                let lane = p.with_clip_rect(p.clip_rect().intersect(rect));
+                paint::wrapped(&lane, pos2(text_x, rect.top() + 11.0 * s), title,
+                    w::font_semibold(18.0 * s), ink, label_width, 2);
+            } else {
+                paint::line(p, pos2(text_x, cy), Align2::LEFT_CENTER, title,
+                    w::font_semibold(18.0 * s), ink, label_width);
+            }
             hit
         } else {
             compact_row(bp, ui, f, id, rect, icons::NOTE, title, value)
@@ -554,7 +584,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     }
                     for (gid, post) in items(list) {
                         has_valid = true;
-                        let title = if post.title.trim().is_empty() { t!("News") } else { post.title.trim() };
+                        let clean_title = article_title(&post.title);
+                        let title = if clean_title.is_empty() { t!("News") } else { &clean_title };
                         let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
                         let (focused, activated) =
                             row(bp, post_row_id(owner, app, gid), title, &date, reveal_return);
@@ -719,6 +750,18 @@ mod tests {
         assert_eq!(session.observe(8, true), SessionTransition { purge_all: true, purge_errors: true });
         assert!(session.in_flight.is_none());
         assert!(!session.allows_wait(8, 730));
+    }
+
+    #[test]
+    fn w27_news_projects_markup_as_bounded_noninteractive_text() {
+        assert_eq!(article_title("<p>[b]News[/b]\u{202e}</p>"), "News");
+        assert!(!article_title("Safe <script>not a headline</script>").contains("not a headline"));
+        assert_eq!(bounded("ab水z", 4), "ab");
+        assert!(!safe_body_char('\u{2066}'));
+        assert!(safe_body_char('\n'));
+        assert!(regional_error("HTTP 451 Unavailable For Legal Reasons"));
+        assert!(!regional_error("403 Forbidden"));
+        assert!(!regional_error("timeout"));
     }
 
     #[test]

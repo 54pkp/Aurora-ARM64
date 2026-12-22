@@ -2301,7 +2301,10 @@ mod tests {
         let (mut manager, mut out, mut old, mut fresh) =
             manager_with_inert_verified_endpoints(confirmed_fixture_result);
         manager.event(ConnEvent::Closed(1)).await;
-        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(p)) if p["id"] == 1 && p["event"] == "close"));
+        // Wave 25 defers page_close while a Connecting declared handle is queued
+        // in pending_open for non-blocking backoff retry.
+        assert!(manager.pending_open.contains_key(&1));
+        assert!(!manager.handles.contains_key(&1));
         assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::BackendUnavailable))));
         assert!(manager.health.is_retryable());
         assert!(out.try_recv().is_err());

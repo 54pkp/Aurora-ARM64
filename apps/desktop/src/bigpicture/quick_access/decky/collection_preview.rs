@@ -48,14 +48,7 @@ fn is_npu_plugin_name(name: &str) -> bool {
 /// Canonical case-folded, whitespace-collapsed key for duplicate collection detection.
 
 pub(super) fn normalize_collection_name(name: &str) -> String {
-    let mut out = String::new();
-    for part in name.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&part.to_lowercase());
-    }
-    out
+    crate::bigpicture::collections::normalized_shelf_name(name)
 }
 
 fn candidate_id(normalized_name: &str) -> String {
@@ -234,6 +227,12 @@ impl ReviewChange {
         let mut matching = live.iter().filter(|row| normalize_collection_name(&row.name) == norm);
         if owner != self.owner || owner == 0 || matching.next() != Some(&self.before) || matching.next().is_some()
             || !self.before.appids.is_subset(visible) || !self.after.is_subset(visible) { return None; }
+        // The evidence shown to the user must agree with the requested operation.
+        match self.kind {
+            ChangeKind::Delete if !self.after.is_empty() => return None,
+            ChangeKind::Remove if !self.after.is_subset(&self.before.appids) => return None,
+            _ => {}
+        }
         let added: Vec<_> = self.after.difference(&self.before.appids).copied().collect();
         let removed: Vec<_> = self.before.appids.difference(&self.after).copied().collect();
         let state = match self.kind {
@@ -648,6 +647,11 @@ impl ManualPreview {
         if self.state != PreviewState::Active {
             return false;
         }
+        // Ignore stale activation events after a filter change. Preserve the
+        // explicit selection of other rows; unchecking remains possible.
+        if checked && !self.filtered_candidates().iter().any(|row| row.id == id) {
+            return false;
+        }
         let Some(candidate) = self.candidates.iter_mut().find(|c| c.id == id) else {
             return false;
         };
@@ -1050,6 +1054,29 @@ mod tests {
         assert_eq!(view.selected_count(),0);
         view.installed = None;
         assert!(view.filtered_candidates().is_empty());
+    }
+
+    #[test]
+    fn hidden_stale_activation_does_not_select_or_commit() {
+        let row = CandidateInput { name: "Vulkan".into(), category: None, appids: vec![7] };
+        let mut view = ManualPreview::new(41, Some(41), "Tech", &BTreeSet::from([7]), &[], &[row]).unwrap();
+        let id = view.candidates()[0].id.clone();
+        view.set_filter(PreviewFilter { query: "other".into(), ..Default::default() });
+        assert!(!view.toggle(&id));
+        assert_eq!(view.commit_plan(41, &[]), Err(PreviewError::NothingSelected));
+        view.set_filter(PreviewFilter::default());
+        assert!(view.toggle(&id));
+        assert_eq!(view.commit_plan(41, &[]).unwrap().target, ImportTarget::AuroraLocalOnly);
+    }
+
+    #[test]
+    fn inconsistent_delete_or_remove_review_is_not_shown() {
+        let before = ExistingCollection { name: "Test".into(), appids: BTreeSet::from([7]) };
+        let visible = BTreeSet::from([7, 8]);
+        for kind in [ChangeKind::Delete, ChangeKind::Remove] {
+            let review = ReviewChange { owner: 41, id: 3, before: before.clone(), kind, after: BTreeSet::from([8]) };
+            assert!(review.candidate(41, &visible, std::slice::from_ref(&before)).is_none());
+        }
     }
 
     #[test]

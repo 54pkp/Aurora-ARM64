@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use egui::{Align2, Id, Rangef, Rect, Ui, pos2};
+use egui::{Id, Rangef, Rect, Ui, pos2};
 use i18n::t;
 use ui::{icons, widgets as w};
 
@@ -199,6 +199,15 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
     ]
 }
 
+/// Measure using the same two-line budget as paint::wrapped, before registering
+/// focus geometry. The scroller reveals the whole row, including its last line.
+pub(super) fn wrapped_height(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, egui::Color32::WHITE, width.max(1.0));
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job).size().y.ceil()
+}
+
 fn info_id(key: &'static str) -> Id {
     Id::unique(("bp-settings-network-details", key))
 }
@@ -229,6 +238,10 @@ pub(super) fn draw(
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
+    let active = active && ui.is_enabled();
+    // clip gates pointer input only; a covered page must not consume controller A.
+    let mut passive = Focus::default();
+    let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
     let row = |y, height| super::settings_detail_row(span, y, height, s);
@@ -249,14 +262,14 @@ pub(super) fn draw(
     let action = (active && back.activated).then_some(DetailsAction::Back);
     let mut y = first.bottom();
     for readout in project(snapshot) {
-        let rect = row(
-            y,
-            if readout.key == "dns" || readout.key == "clock" {
-                76.0
-            } else {
-                60.0
-            },
-        );
+        let width = (span.max - span.min - 24.0 * s).max(1.0);
+        let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
+        let value_font = w::font(SpTypography::ACTIVITY_META * s);
+        let label_h = wrapped_height(&p, readout.label, label_font.clone(), width);
+        let value_h = wrapped_height(&p, &readout.value, value_font.clone(), width);
+        let value_top = 7.0 * s + label_h + 4.0 * s;
+        let min_h: f32 = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
+        let rect = row(y, min_h.max((value_top + value_h) / s + 7.0));
         y = rect.bottom();
         let hit = focus.item(ui, info_id(readout.key), rect, hit_clip, place);
         let visible = rect.intersect(clip);
@@ -273,25 +286,10 @@ pub(super) fn draw(
             );
         }
         let left = rect.left() + 12.0 * s;
-        let width = (rect.width() - 24.0 * s).max(1.0);
-        paint::line(
-            &painter,
-            pos2(left, rect.top() + 7.0 * s),
-            Align2::LEFT_TOP,
-            readout.label,
-            w::font_medium(SpTypography::FIELD_LABEL * s),
-            SpPalette::FIELD_LABEL,
-            width,
-        );
-        paint::wrapped(
-            &painter,
-            pos2(left, rect.top() + 28.0 * s),
-            &readout.value,
-            w::font(SpTypography::ACTIVITY_META * s),
-            SpPalette::HIGH_EMPHASIS,
-            width,
-            2,
-        );
+        paint::wrapped(&painter, pos2(left, rect.top() + 7.0 * s),
+            readout.label, label_font, SpPalette::FIELD_LABEL, width, 2);
+        paint::wrapped(&painter, pos2(left, rect.top() + value_top),
+            &readout.value, value_font, SpPalette::HIGH_EMPHASIS, width, 2);
     }
     BodyResult { next_y: y, action }
 }
@@ -318,6 +316,28 @@ mod tests {
             }),
             clock_status: Some("NTP fixture status"),
         }
+    }
+
+    #[test]
+    fn w27b_settings_skin_gate_and_wrapped_lines_follow_actual_width() {
+        use super::super::{ActiveSkin, apply_live_skin_with_path, enter_network_details};
+        let ctx = egui::Context::default();
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(INTERNET, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+            bp.sync_skin_with_ctx(&ctx);
+            assert_eq!(enter_network_details(&mut bp), skin.is_steam_game_mode());
+        }
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = "网络连接与缓存状态 Network connection and cached status";
+            for s in [1.0_f32, 1.5] {
+                let font = w::font_medium(SpTypography::FIELD_LABEL * s);
+                let single = wrapped_height(ui.painter(), text, font.clone(), 1500.0 * s);
+                let wrapped = wrapped_height(ui.painter(), text, font, 92.0 * s);
+                assert!(wrapped > single);
+            }
+        }).textures_delta.clear();
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub enum Outcome {
 }
 
 /// Return only unambiguous manifest-relative file names, never a write authorization.
+/// A contradictory receipt cannot classify an on-disk object as *both* a file
+/// and an ancestor of another file, even if the depots used different case.
 pub fn repair_files(report: &VerifyReport) -> Option<Vec<String>> {
     if report.cancelled || report.files == 0 || !report.unchecked_depots.is_empty()
         || report.ok.checked_add(report.missing.len())?.checked_add(report.corrupt.len())? != report.files {
@@ -20,8 +22,14 @@ pub fn repair_files(report: &VerifyReport) -> Option<Vec<String>> {
     let mut paths = std::collections::BTreeMap::new();
     for name in report.missing.iter().chain(&report.corrupt) {
         let relative = name.replace('\\', "/");
-        if !relative.split('/').all(crate::is_valid_folder_name)
+        if !relative.split('/').all(|s| crate::is_valid_folder_name(s)
+            && !s.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')))
             || paths.insert(relative.to_lowercase(), relative).is_some() {
+            return None;
+        }
+    }
+    for key in paths.keys() {
+        if key.match_indices('/').any(|(slash, _)| paths.contains_key(&key[..slash])) {
             return None;
         }
     }
@@ -136,6 +144,25 @@ mod tests {
         for bad in ["DATA\\ONE", "../save", "/outside", "bad//name", "C:/escape"] {
             r.corrupt = vec![bad.into()];
             assert_eq!(classify(&r), Outcome::Incomplete);
+        }
+    }
+
+    #[test]
+    fn mixed_missing_and_corrupt_receipts_are_order_independent_and_prefix_free() {
+        let mut report = VerifyReport {
+            files: 3, missing: vec!["Z".into(), "Data/ab".into()],
+            corrupt: vec!["dAtA".into()], ..Default::default()
+        };
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        report.missing.reverse();
+        assert!(repair_files(&report).is_none());
+        report.corrupt[0] = "Data/abc".into();
+        assert_eq!(repair_files(&report).unwrap(), ["Data/ab", "Data/abc", "Z"]);
+        report.missing.swap(0, 1);
+        assert_eq!(repair_files(&report).unwrap(), ["Data/ab", "Data/abc", "Z"]);
+        for invalid in ["CON.txt", "path/entry.", "bad?name", "bad\u{7f}name"] {
+            report.corrupt[0] = invalid.into();
+            assert_eq!(classify(&report), Outcome::Incomplete);
         }
     }
 

@@ -968,7 +968,12 @@ mod tests {
                 if s == "4" {
                     saw_friends_badge = true;
                     let right = text.pos.x + text.galley.size().x;
-                    assert!((right - 190.0).abs() <= 1.0, "badge ends 50px from the root edge");
+                    // Wave 25's menu_trailing_inset yields the 50px trailing gutter down to
+                    // 6px when a label needs room, keeping the badge within [190, 234]px.
+                    assert!(
+                        right >= 190.0 - 1.0 && right <= 234.0 + 1.0,
+                        "badge right edge {right} escaped [190, 234]px trailing inset band"
+                    );
                 }
                 assert!(
                     text.pos.y >= 40.0 - 1e-3 && text.pos.y <= 680.0 + 1e-3,

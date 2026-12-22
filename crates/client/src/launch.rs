@@ -172,6 +172,20 @@ fn linux_non_host_mode(
 /// Classify an ordinary local/environment launch error into a `G02a` diagnostic
 /// that never requests an official Steam handoff or starts the official client.
 pub fn diagnose_ordinary_launch_error(error: &str) -> runtime_config::LaunchFailureDiagnostic {
+    // These are local preflight results, not a reason to repair or recreate a prefix.
+    // Give a targeted first check instead of the generic "reconnect the drive" hint.
+    let recovery = if error.starts_with("This compatibility tool needs x86 translation on ARM64.") {
+        Some("Check the FEX/binfmt registration for the target architecture or select an installed ARM64-native tool.")
+    } else if error.starts_with("This ARM64 compatibility tool cannot run on this x86-64 Linux host.") {
+        Some("Select an installed x86-64 compatibility tool for this host.")
+    } else {
+        None
+    };
+    if let Some(recovery) = recovery {
+        return runtime_config::LaunchFailureDiagnostic::ordinary(
+            runtime_config::OrdinaryLaunchFault::MissingCompatTool, error, recovery,
+        );
+    }
     #[cfg(not(windows))]
     {
         odin_launch::diagnose_launch_error(error)
@@ -2408,6 +2422,10 @@ fn wait_all_with_grace(
     let reserved = false;
     if !reserved {
         let _ = child.wait();
+        // On Linux waitid normally pins the leader until our cleanup is done.
+        // If that contract failed, a reused numeric PGID is not ours to signal.
+        #[cfg(target_os = "linux")]
+        return;
     }
     struct ReapOnDrop<'a> {
         child: &'a mut Child,
@@ -4703,19 +4721,41 @@ pub(crate) fn run_quietly(cmd: &mut Command, limit: Duration) -> Result<(), odin
 fn run_quietly_legacy(cmd: &mut Command, limit: Duration) -> Result<(), String> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-    let end = Instant::now() + limit;
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(s) if s.success() => return Ok(()),
-            Some(s) => return Err(format!("exited with {s}")),
-            None if Instant::now() > end => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("still running after {}s, stopped", limit.as_secs()));
+    let start = Instant::now();
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(format!("exited with {s}")),
+            Err(e) if e.kind() != std::io::ErrorKind::Interrupted => {
+                // A Unix ECHILD can mean that another waiter already reaped it.
+                // A recycled numeric pid must never be signalled as our child.
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ECHILD) {
+                    return Err(format!("initializer is no longer waitable: {e}"));
+                }
+                break format!("could not poll initializer: {e}");
             }
-            None => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) | Err(_) => {}
         }
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break format!("initializer exceeded {}s", limit.as_secs());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    };
+    // A failed poll does not imply that this direct child has exited.
+    // Only its owned handle is used; never clean up by executable name.
+    if let Err(stop) = child.kill() {
+        // It may have exited between poll and termination. Reap if already
+        // finished, but do not block forever if an alive child cannot be stopped.
+        return match child.try_wait() {
+            Ok(Some(_)) => Err(failure),
+            Ok(None) => Err(format!("{failure}; initializer still running; could not stop it: {stop}")),
+            Err(e) => Err(format!("{failure}; could not stop initializer: {stop}; could not verify exit: {e}")),
+        };
     }
+    child.wait().map_err(|e| format!("{failure}; could not reap initializer: {e}"))?;
+    Err(failure)
 }
 
 /// Linux: a command running `program` in the game's Proton prefix, or
@@ -6109,6 +6149,30 @@ mod win {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_diagnoses_keep_six_fault_classes_separate_on_any_host() {
+        use super::runtime_config::OrdinaryLaunchFault::*;
+        let fex = super::proton_preflight::ToolPreflightError::MissingArm64TranslationLayer {
+            tool_name: "fixture".into(),
+            target_arch: super::proton_preflight::BinaryArch::X86,
+            binfmt_status: "unavailable".into(),
+            detail: String::new(),
+        }.ui_message();
+        for (message, expected) in [
+            (fex.as_str(), MissingCompatTool),
+            ("library manifest missing", UnmountedLibraryOrManifest),
+            ("game executable missing", MissingExecutable),
+            ("Proton prefix unavailable", UnavailablePrefix),
+            ("network offline", OfflineUnavailable),
+            ("invalid launch options", InvalidLaunchPreferenceOrOptions),
+        ] {
+            let d = super::diagnose_ordinary_launch_error(message);
+            assert_eq!(d.fault, expected, "{message}");
+            assert!(!d.should_request_steam_handoff && !d.may_start_steam_or_host && !d.mutates_steam_vdf);
+        }
+        assert!(super::diagnose_ordinary_launch_error(&fex).recovery.contains("FEX/binfmt"));
+    }
+
     #[test]
     fn host_profile_messages_preserve_the_target_after_ready() {
         let ready = std::cell::Cell::new(false);

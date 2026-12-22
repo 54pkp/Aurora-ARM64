@@ -66,10 +66,7 @@ impl Failure {
     pub(crate) fn is_transient_network(&self) -> bool {
         matches!(
             self.kind,
-            FailureKind::CdnAuth
-                | FailureKind::Network
-                | FailureKind::NoEligibleServers
-                | FailureKind::ManifestRequestCodeDenied
+            FailureKind::Network | FailureKind::NoEligibleServers
         )
     }
 
@@ -124,6 +121,9 @@ impl From<StorageError> for Failure {
 fn storage_reason(error: &io::Error) -> Option<StorageError> {
     if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<StorageError>()) {
         return Some(*reason);
+    }
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return Some(StorageError::PermissionDenied);
     }
     match error.raw_os_error()? {
         libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
@@ -206,6 +206,16 @@ impl From<io::Error> for Failure {
     }
 }
 
+// A transport failure is not the same as a successfully delivered permanent HTTP rejection.
+fn http_failure_kind(status: Option<u16>, transport: bool) -> FailureKind {
+    match status {
+        Some(401 | 403) => FailureKind::CdnAuth,
+        Some(408 | 425 | 429 | 500 | 502 | 503 | 504) => FailureKind::Network,
+        None if transport => FailureKind::Network,
+        _ => FailureKind::Other,
+    }
+}
+
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
         if error.is_auth_forbidden() {
@@ -246,7 +256,8 @@ impl From<depot::Error> for Failure {
             depot::Error::Cancelled => (FailureKind::Cancelled, None),
             depot::Error::NoEligibleServers { .. } => (FailureKind::NoEligibleServers, None),
             depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::ManifestRequestCodeDenied, None),
-            depot::Error::Http(_) | depot::Error::NoServers => (FailureKind::Network, None),
+            depot::Error::Http(e) => (http_failure_kind(e.status().map(|s| s.as_u16()), e.is_timeout() || e.is_connect() || e.is_body()), None),
+            depot::Error::NoServers => (FailureKind::Network, None),
             depot::Error::Io(io_err) => {
                 let reason = storage_reason(io_err);
                 (
@@ -263,7 +274,8 @@ impl From<depot::Error> for Failure {
             depot::Error::Cancelled => FailureKind::Cancelled,
             depot::Error::NoEligibleServers { .. } => FailureKind::NoEligibleServers,
             depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::ManifestRequestCodeDenied,
-            depot::Error::Http(_) | depot::Error::NoServers => FailureKind::Network,
+            depot::Error::Http(e) => http_failure_kind(e.status().map(|s| s.as_u16()), e.is_timeout() || e.is_connect() || e.is_body()),
+            depot::Error::NoServers => FailureKind::Network,
             depot::Error::Io(io_err) => {
                 io_failure_kind(is_storage_io_error(io_err), io_err.kind())
             }
@@ -277,6 +289,9 @@ impl From<depot::Error> for Failure {
                     "Download failed due to a network or server error.".into()
                 } else if kind == FailureKind::InterruptedTransfer {
                     super::PAUSED_FAILURE_NOTICE.into()
+                } else if matches!(&error, depot::Error::Http(_)) {
+                    // Never persist a URL or credential from a rejected request.
+                    "The download request was rejected or invalid.".into()
                 } else { error.to_string() }
             }),
             kind,
@@ -359,6 +374,22 @@ mod classification_tests {
     }
 
     #[test]
+    fn permanent_denials_are_not_automatic_network_retries() {
+        for status in [401, 403] {
+            assert_eq!(http_failure_kind(Some(status), true), FailureKind::CdnAuth);
+        }
+        for status in [400, 404, 410, 422, 501, 505] {
+            assert_eq!(http_failure_kind(Some(status), true), FailureKind::Other);
+        }
+        for status in [408, 425, 429, 503] {
+            assert_eq!(http_failure_kind(Some(status), false), FailureKind::Network);
+        }
+        assert_eq!(http_failure_kind(None, false), FailureKind::Other);
+        assert_eq!(http_failure_kind(None, true), FailureKind::Network);
+        assert!(Failure::from(io::Error::from(io::ErrorKind::PermissionDenied)).is_storage());
+    }
+
+    #[test]
     fn classifies_storage_network_and_cancel_failures_deterministically() {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let storage_err = Failure::from(depot::Error::Io(io::Error::other(StorageError::Full)));
@@ -406,6 +437,7 @@ mod classification_tests {
         });
         assert_eq!(mrc_denied.kind, FailureKind::ManifestRequestCodeDenied);
         assert!(mrc_denied.is_resumable_hold());
+        assert!(!mrc_denied.is_transient_network());
         assert!(mrc_denied.message.contains("denied manifest access"));
         assert!(mrc_denied.message.contains("EResult 15"));
         assert!(!mrc_denied.message.contains("Retrying on another server"));

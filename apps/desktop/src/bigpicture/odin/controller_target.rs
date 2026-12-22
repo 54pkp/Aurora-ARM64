@@ -616,6 +616,23 @@ fn xbox_trial_source(types: &[String]) -> bool {
         "xb360" | "mouse" | "keyboard" | "touchpad")) && seen.contains("xb360")
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn diagnostic_target_paths(raw: &str) -> Option<Vec<&str>> {
+    let mut words = raw.split_ascii_whitespace();
+    if !matches!(words.next(), Some("ao" | "as")) { return None; }
+    let count: usize = words.next()?.parse().ok()?;
+    if !(1..=8).contains(&count) { return None; }
+    let mut paths = Vec::with_capacity(count);
+    for word in words {
+        let path = word.strip_prefix('"')?.strip_suffix('"')?;
+        let leaf = path.strip_prefix("/org/shadowblip/InputPlumber/devices/target/")?;
+        if leaf.is_empty() || !leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || paths.len() >= count || paths.contains(&path) { return None; }
+        paths.push(path);
+    }
+    (paths.len() == count).then_some(paths)
+}
+
 // TargetDevices is an inventory, not a stable enumeration order. Retain the
 // original order in Status (trial restore needs it) but ignore permutations
 // when deciding whether the UI needs another hardware sample.
@@ -669,6 +686,8 @@ pub(crate) mod diagnostics {
         sampled: Option<Instant>,
         pending: bool,
         superseded: bool,
+        endpoints: Option<Vec<String>>,
+        wake_epoch: u64,
         status: Status,
     }
     fn cache() -> &'static Mutex<Cache> {
@@ -683,49 +702,73 @@ pub(crate) mod diagnostics {
         (out.status.success() && out.stdout.len() <= 4096).then(|| String::from_utf8(out.stdout).ok())?
     }
     fn scalar(raw: &str) -> Option<&str> { raw.trim().strip_prefix("s \"")?.strip_suffix('"') }
-    fn targets() -> Option<Vec<String>> {
-        let response = read(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS])?;
+    pub(crate) struct TargetSnapshot {
+        pub(crate) owner: String,
+        pub(crate) types: Vec<String>,
+        pub(crate) endpoints: Vec<String>,
+    }
+    pub(crate) fn live_targets() -> Option<TargetSnapshot> {
+        let lookup_owner = || read(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS]);
+        let response = lookup_owner()?;
         let owner = scalar(&response)?;
         if !owner.starts_with(':') { return None; }
         let property = |path: &str, iface: &str, key: &str| read(&["get-property", owner, path, iface, key]);
         if scalar(&property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "Name")?)? != "AYN Odin 3" { return None; }
-        let raw = property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "TargetDevices")?;
-        let mut words = raw.split_ascii_whitespace();
-        if !matches!(words.next(), Some("ao" | "as")) { return None; }
-        let n: usize = words.next()?.parse().ok()?;
-        if !(1..=8).contains(&n) { return None; }
-        let mut seen = std::collections::HashSet::new();
-        let mut types = Vec::new();
-        for token in words {
-            let path = token.strip_prefix('"')?.strip_suffix('"')?;
-            if !path.starts_with("/org/shadowblip/InputPlumber/") || !seen.insert(path) || seen.len() > n { return None; }
+        let inventory = || property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "TargetDevices");
+        let raw = inventory()?;
+        let mut paths = diagnostic_target_paths(&raw)?;
+        let mut types = Vec::with_capacity(paths.len());
+        let mut endpoints = Vec::with_capacity(paths.len());
+        for &path in &paths {
             let entry = property(path, "org.shadowblip.Input.Target", "DeviceType")?;
             let kind = scalar(&entry)?;
             if kind.is_empty() || kind.len() > 32 || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
             types.push(kind.to_owned());
+            endpoints.push(format!("{owner} {path} {kind}"));
         }
-        (types.len() == n).then_some(types)
+        // A target can be recreated with the same type while these reads are in flight.
+        let end = inventory()?;
+        let mut end_paths = diagnostic_target_paths(&end)?;
+        paths.sort_unstable();
+        end_paths.sort_unstable();
+        if paths != end_paths || scalar(&lookup_owner()?)? != owner { return None; }
+        endpoints.sort_unstable();
+        Some(TargetSnapshot { owner: owner.to_owned(), types, endpoints })
     }
     pub(crate) fn status(ctx: &egui::Context) -> Status {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = crate::odin_resume::recovery::global_wake_epoch();
+        if c.wake_epoch != epoch {
+            c.wake_epoch = epoch;
+            c.sampled = None;
+            c.superseded = c.pending;
+            note_target_change(c.endpoints.as_deref(), None, &TARGET_GENERATION);
+            c.endpoints = None;
+            c.status = Status::default();
+        }
         // No bus, sysfs or service check on the frame thread.
         if !c.pending && c.sampled.is_none_or(|t| t.elapsed() >= INVENTORY_TTL) {
             c.pending = true;
             let ctx = ctx.clone();
             if std::thread::Builder::new().name("odin-diag-inventory".into()).spawn(move || {
-                let status = Status { targets: targets(), sources: client::pads::odin_source_paths(),
+                let (types, endpoints) = match live_targets() {
+                    Some(live) => (Some(live.types), Some(live.endpoints)),
+                    None => (None, None),
+                };
+                let status = Status { targets: types, sources: client::pads::odin_source_paths(),
                     ssc: read(&["get-property", "org.freedesktop.systemd1",
                         "/org/freedesktop/systemd1/unit/armada_2dssc_2eservice", "org.freedesktop.systemd1.Unit", "ActiveState"])
                         .as_deref().and_then(scalar).map(|s| s == "active") };
                 let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
                 c.pending = false;
-                if std::mem::take(&mut c.superseded) {
+                if std::mem::take(&mut c.superseded) || epoch != crate::odin_resume::recovery::global_wake_epoch() {
                     // A hotplug or explicit action arrived while this sample
                     // was in flight. Its completion must not renew the TTL.
                     c.sampled = None;
                 } else {
-                    note_target_change(c.status.targets.as_deref(), status.targets.as_deref(), &TARGET_GENERATION);
+                    note_target_change(c.endpoints.as_deref(), endpoints.as_deref(), &TARGET_GENERATION);
+                    c.endpoints = endpoints;
                     c.status = status;
                     c.sampled = Some(Instant::now());
                 }
@@ -734,7 +777,8 @@ pub(crate) mod diagnostics {
             }).is_err() {
                 c.pending = false;
                 c.sampled = Some(Instant::now());
-                note_target_change(c.status.targets.as_deref(), None, &TARGET_GENERATION);
+                note_target_change(c.endpoints.as_deref(), None, &TARGET_GENERATION);
+                c.endpoints = None;
                 c.status = Status::default();
             }
         }
@@ -749,6 +793,7 @@ pub(crate) mod diagnostics {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         c.sampled = None;
         c.superseded = c.pending;
+        c.status = Status::default();
     }
 
     // A scheduled convergence tick may request a fresh sample, but must not
@@ -771,7 +816,8 @@ pub(crate) mod diagnostics {
         if bp.odin.target_guard.as_ref().is_some_and(|g| g.trial.is_none()) { return false; }
         let original = {
             let c = cache().lock().unwrap_or_else(|e| e.into_inner());
-            if c.pending || c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) { return false; }
+            if c.wake_epoch != crate::odin_resume::recovery::global_wake_epoch() || c.pending
+                || c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) { return false; }
             let Some(types) = c.status.targets.as_ref().filter(|v| xbox_trial_source(v)) else { return false; };
             types.clone()
         };
@@ -824,6 +870,32 @@ mod tests {
         note_target_change(Some(&ds5), None, &generation);
         note_target_change(None, None, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn w27_diagnostic_inventory_checks_endpoints_not_only_advertised_types() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let generation = AtomicU64::new(0);
+        let a = [":1.3 gamepad0 ds5".to_owned(), ":1.3 mouse0 mouse".to_owned()];
+        let mut b = a.clone();
+        b.swap(0, 1);
+        note_target_change(Some(&a), Some(&b), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        b[1] = ":1.3 gamepad1 ds5".into();
+        note_target_change(Some(&a), Some(&b), &generation);
+        let c = [":1.4 mouse0 mouse".to_owned(), ":1.4 gamepad1 ds5".to_owned()];
+        note_target_change(Some(&b), Some(&c), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+
+        let gp = "/org/shadowblip/InputPlumber/devices/target/gamepad0";
+        let aux = "/org/shadowblip/InputPlumber/devices/target/mouse0";
+        let valid = format!("ao 2 \"{gp}\" \"{aux}\"");
+        assert_eq!(diagnostic_target_paths(&valid), Some(vec![gp, aux]));
+        for bad in [format!("ao 2 \"{gp}\" \"{gp}\""), format!("ao 2 \"{gp}\""),
+            format!("ao 1 \"{gp}\" \"{aux}\""), format!("ao 9 \"{gp}\""),
+            format!("ao 1 \"{gp}/child\""), "ao 1 \"/outside/gamepad0\"".to_owned()] {
+            assert!(diagnostic_target_paths(&bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

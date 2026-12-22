@@ -304,13 +304,26 @@ fn draw_active(
     let armed = ui.ctx().cumulative_frame_nr() > view.opened_frame
         && ui.ctx().current_pass_index() == 0 && ui.is_enabled()
         && owner_is_foreground(bp) && handoff::focused(ui.ctx());
+    let Some((left, width)) = super::controller_templates_preview::preview_column(left, width, ui.clip_rect()) else {
+        return Some(0.0);
+    };
+    let visit = view.origin.visit;
+    let notice_height = if crate::bigpicture::settings::game_input::layout_save_failed_for(
+        crate::bigpicture::settings::game_input::Visit { owner: visit.owner, game: visit.game, opened: visit.opened },
+    ) {
+        let s = crate::bigpicture::steam_ui::primitives::sanitize_scale(scale);
+        let notice = paint::wrapped(ui.painter(), egui::pos2(left, top),
+            i18n::t!("Could not save; the previous binding is unchanged."),
+            w::font(18.0 * s), ui.visuals().text_color(), width, usize::MAX);
+        notice.height() + 8.0 * s
+    } else { 0.0 };
     let (height, intent) = view_only::draw(
-        ui, &mut bp.focus, left, top, width, scale, scope, &view.snapshot, choice, false, armed,
+        ui, &mut bp.focus, left, top + notice_height, width, scale, scope, &view.snapshot, choice, false, armed,
     );
     if intent == Some(ViewLayoutIntent::Back) {
         close(bp);
     }
-    Some(height + 24.0 * scale)
+    Some(notice_height + height + 24.0 * scale)
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppId) -> Option<f32> {

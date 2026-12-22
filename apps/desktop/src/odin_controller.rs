@@ -135,7 +135,6 @@ async fn reconcile_after_event(
     watch: &Watch,
     session: &mut Session<'_>,
     reason: &str,
-    clear_intercept: bool,
 ) {
     let Ok(Ok(Some(current))) = timeout(
         Duration::from_secs(3),
@@ -161,9 +160,6 @@ async fn reconcile_after_event(
                     eprintln!("aurora-pad: re-applied xb360 target after {reason}");
                     session.original = current;
                     session.activation = Activation::Confirmed(confirmed);
-                    if clear_intercept {
-                        let _ = timeout(Duration::from_secs(2), session.original.ensure_intercept_clear()).await;
-                    }
                 }
             }
         }
@@ -175,9 +171,12 @@ async fn reconcile_after_event(
             session.activation = Activation::Observed(current);
         }
         ReconcilePlan::NoOp => {
-            if clear_intercept && matches!(&session.activation, Activation::Confirmed(active)
-                if active.owner == current.owner && active.same_bindings(&current)) {
-                let _ = timeout(Duration::from_secs(2), current.ensure_intercept_clear()).await;
+            // Do not acquire or release the menu worker's InterceptMode here:
+            // we own a companion target, not the capture lease. Once a complete
+            // external switch is observed, do not reclaim even if its paths
+            // later get reused by another Deck/DS5/xb360 target.
+            if session.original.superseded_by(confirmed, &current) {
+                session.activation = Activation::Superseded;
             }
         }
     }
@@ -186,7 +185,7 @@ async fn reconcile_after_event(
 /// Multiplex parent-exit `pidfd` + signal `signalfd` with system D-Bus
 /// `PrepareForSleep(false)` and `NameOwnerChanged(org.shadowblip.InputPlumber)`
 /// so waking from `s2idle` or restarting `inputplumber.service` immediately
-/// re-applies healthy `AUGMENTED` (`xb360`) targets and clears stuck intercept state.
+/// re-applies only the owned `xb360` companion; only the menu lease may release its intercept.
 async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result<()> {
     // SAFETY: `watch.parent` and `watch.signals` are valid open `OwnedFd`s borrowed for
     // the entire lifetime of `parent_fd` and `signal_fd`.
@@ -256,7 +255,7 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                 _ = parent_fd.readable() => return Ok(()),
                 _ = signal_fd.readable() => return Ok(()),
                 _ = health.tick() => {
-                    reconcile_after_event(watch, session, "companion check", false).await;
+                    reconcile_after_event(watch, session, "companion check").await;
                 }
                 change = owner_changes.next() => {
                     let Some(sig) = change else {
@@ -267,7 +266,7 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                         body.deserialize::<(String, String, String)>()
                         && !new_owner.is_empty()
                     {
-                        reconcile_after_event(watch, session, "InputPlumber restart", true).await;
+                        reconcile_after_event(watch, session, "InputPlumber restart").await;
                     }
                 }
                 sleep_ev = async {
@@ -281,7 +280,7 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                         continue;
                     };
                     if let Ok(false) = sig.body().deserialize::<bool>() {
-                        reconcile_after_event(watch, session, "PrepareForSleep(false)", false).await;
+                        reconcile_after_event(watch, session, "PrepareForSleep(false)").await;
                     }
                 }
             }
@@ -377,12 +376,17 @@ impl Controller {
         // zbus defaults to a lazy property cache. Its first get_property()
         // subscribes to changes and reads GetAll, including unrelated values.
         // Ask the pinned owner for the named property only. No subscriptions.
-        Self::snapshot(&owner, async |path, interface, key| {
+        let sample = Self::snapshot(&owner, async |path, interface, key| {
             let proxy = Proxy::new(&bus, owner.as_str(), path, "org.freedesktop.DBus.Properties").await?;
             Ok(proxy.call_with_flags::<_, _, OwnedValue>(
                 "Get", MethodFlags::NoAutoStart.into(), &(interface, key),
             ).await?.ok_or("missing controller property reply")?)
-        }).await
+        }).await?;
+        let end = dbus.call_with_flags::<_, _, String>(
+            "GetNameOwner", MethodFlags::NoAutoStart.into(), &(SERVICE,),
+        ).await?.ok_or("missing InputPlumber owner readback")?;
+        if end != owner { return Err("InputPlumber changed while reading controller targets".into()); }
+        Ok(sample)
     }
 
     async fn snapshot(owner: &str, get: impl AsyncFn(&str, &str, &str) -> Result<OwnedValue>) -> Result<Self> {
@@ -441,6 +445,23 @@ impl Controller {
     fn same_bindings(&self, other: &Self) -> bool {
         self.paths.len() == other.paths.len()
             && self.paths.iter().zip(&self.targets).all(|pair| other.paths.iter().zip(&other.targets).any(|p| p == pair))
+    }
+
+    fn same_snapshot(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.name == other.name
+            && self.valid_paths() && other.valid_paths() && self.same_bindings(other)
+    }
+
+    fn superseded_by(&self, confirmed: &Self, current: &Self) -> bool {
+        // A partial inventory after suspend is not evidence of an explicit switch.
+        if current.name != self.name { return true; }
+        if !current.valid_paths() || current.targets.len() < ORIGINAL.len()
+            || confirmed.same_snapshot(current) { return false; }
+        if confirmed.owner == current.owner && current.paths.len() < confirmed.paths.len()
+            && current.paths.iter().zip(&current.targets).all(|p| confirmed.paths.iter().zip(&confirmed.targets).any(|c| c == p)) {
+            return false; // One of the unchanged auxiliaries can still be enumerating.
+        }
+        !dropped_owned_companion(confirmed, current)
     }
 
     fn settling(&self, current: &Self) -> bool {
@@ -527,6 +548,11 @@ impl Controller {
     }
 
     async fn set(&self, targets: &[String]) -> Result<()> {
+        // A trial, hotplug or restart may have replaced the sampled target
+        // while the caller awaited D-Bus. Never apply or restore against it.
+        if !self.same_snapshot(&Self::read().await?) {
+            return Err("controller inventory changed before target write".into());
+        }
         let bus = Connection::system().await?;
         let pad = Proxy::new(&bus, self.owner.as_str(), DEVICE, COMPOSITE).await?;
         pad.call_with_flags::<_, _, ()>(
@@ -539,16 +565,6 @@ impl Controller {
         let mut targets = self.targets.clone();
         targets.push("xb360".into());
         self.set(&targets).await
-    }
-
-    async fn ensure_intercept_clear(&self) -> Result<()> {
-        let bus = Connection::system().await?;
-        let pad = Proxy::new(&bus, self.owner.as_str(), DEVICE, COMPOSITE).await?;
-        let mode: u32 = pad.get_property("InterceptMode").await?;
-        if mode != 0 {
-            pad.set_property("InterceptMode", 0u32).await?;
-        }
-        Ok(())
     }
 }
 
@@ -617,7 +633,8 @@ impl Session<'_> {
                 observed = Some(current);
             }
             attempts += 1;
-            match self.original.set(&self.original.targets).await {
+            let active = confirmed.or(observed.as_ref()).ok_or("missing confirmed target bindings")?;
+            match active.set(&self.original.targets).await {
                 Err(_) if attempts < 4 && remaining != 0 => continue,
                 other => other?,
             }
@@ -975,6 +992,30 @@ mod tests {
             .block_on(original.confirm_with(&[0, 1], || Ok(true), || async { Ok(odin(&AUGMENTED)) }))
             .unwrap();
         assert!(matches!(act, Activation::Pending));
+    }
+
+    #[test]
+    fn hot_switch_or_restart_cannot_reuse_an_old_companion_receipt() {
+        let base = odin(&ORIGINAL);
+        let active = odin(&AUGMENTED);
+        let mut reordered = odin(&AUGMENTED);
+        reordered.targets.reverse();
+        reordered.paths.reverse();
+        assert!(active.same_snapshot(&reordered));
+        assert!(!base.superseded_by(&active, &reordered));
+        assert!(!base.superseded_by(&active, &odin(&["keyboard"])));
+        assert!(!base.superseded_by(&active, &odin(&["deck-uhid", "keyboard", "xb360"])));
+        for next in [odin(&DS5_BASE), odin(&DS5_WITH_COMPANION),
+            odin(&["keyboard", "mouse", "touchpad", "xb360"])] {
+            assert!(!active.same_snapshot(&next));
+            assert!(base.superseded_by(&active, &next));
+        }
+        let mut replaced = odin(&AUGMENTED);
+        replaced.paths[0] = "/mock/reused0".into();
+        assert!(!active.same_snapshot(&replaced));
+        assert!(base.superseded_by(&active, &replaced));
+        reordered.owner = ":1.42".into();
+        assert!(!active.same_snapshot(&reordered));
     }
 
     #[test]

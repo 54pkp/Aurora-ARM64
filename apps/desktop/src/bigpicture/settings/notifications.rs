@@ -373,16 +373,6 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
         .notif_policy
         .rule_for(notif_rules::NotificationCategory::DownloadComplete);
     let mut rows = Vec::new();
-    let (read, write_failed) = NOTIF_FILE_STATE.get();
-    if let Some(message) = read.message() {
-        rows.push(Row::Info { label: t!("Notifications").into(), value: message.into() });
-    }
-    if write_failed {
-        rows.push(Row::Info {
-            label: t!("Notifications").into(),
-            value: t!("Not saved. The previous notification settings are still active for this session.").into(),
-        });
-    }
     rows.extend([
         toggle(
             "notif-quiet",
@@ -461,6 +451,18 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
         },
     ]);
+    // Diagnostics are non-selectable. Appending them keeps existing controls
+    // at the same indices on first load, a failed save, and a later retry.
+    let (read, write_failed) = NOTIF_FILE_STATE.get();
+    if let Some(message) = read.message() {
+        rows.push(Row::Info { label: t!("Notifications").into(), value: message.into() });
+    }
+    if write_failed {
+        rows.push(Row::Info {
+            label: t!("Notifications").into(),
+            value: t!("Not saved. The previous notification settings are still active for this session.").into(),
+        });
+    }
     rows
 }
 
@@ -914,6 +916,28 @@ mod notif_persist_tests {
             assert_eq!(policy.corner, expected);
             assert_eq!(load_notif_policy_from_path(&path).unwrap(), policy);
         }
+    }
+
+    #[test]
+    fn w27_category_save_failure_keeps_last_committed_rules_and_corner() {
+        let category = notif_rules::NotificationCategory::DownloadComplete;
+        let mut current = notif_rules::NotificationPolicy::default();
+        let original = current.clone();
+        let edit = |next: &mut notif_rules::NotificationPolicy| {
+            let mut rule = next.rule_for(category);
+            rule.show_toast = !rule.show_toast;
+            next.rules.insert(category, rule);
+        };
+        let fail = apply_notif_change(&mut current, edit, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(matches!(fail, Some(Action::Toast(_))));
+        assert_eq!(current, original);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        assert!(apply_notif_change(&mut current, edit, |p| save_notif_policy_to_path(&path, p)).is_none());
+        assert_eq!(current.corner, original.corner);
+        assert_ne!(current.rule_for(category).show_toast, original.rule_for(category).show_toast);
+        assert_eq!(load_notif_policy_from_path(&path).unwrap(), current);
+        assert!(!NOTIF_FILE_STATE.get().1);
     }
 
     #[test]

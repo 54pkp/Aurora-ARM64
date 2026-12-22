@@ -3,7 +3,8 @@
 
 use egui::{Id, Rect, Ui};
 use i18n::t;
-use ui::icons;
+use ui::{icons, widgets as w};
+use crate::bigpicture::paint;
 
 use super::super::super::focus::{Focus, Place};
 use super::super::super::steam_skin_panels::{self, SteamSkinPalette};
@@ -82,6 +83,11 @@ impl QuickSettingsNavigation {
     }
 }
 
+// Prefer text over decorative bookends when the measured label cannot fit.
+fn compact_navigation(width: f32, label_width: f32, value_width: f32, s: f32) -> bool {
+    width < label_width + value_width + (32.0 + 28.0 + 8.0) * s
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_navigation(
     ui: &Ui,
@@ -107,17 +113,31 @@ pub(crate) fn draw_navigation(
     } // The QAM row owns the focused surface.
     let visible = clip.intersect(rect);
     if visible.is_positive() {
-        steam_skin_panels::paint_qam_action_row(
-            &ui.painter().with_clip_rect(visible),
-            rect,
-            icon,
-            label,
-            icons::CARET_RIGHT,
-            focused,
-            false,
-            primitives::sanitize_scale(scale),
-            &SteamSkinPalette::steam_deck_dark(),
-        );
+        let p = ui.painter().with_clip_rect(visible);
+        let s = primitives::sanitize_scale(scale);
+        let font = w::font_medium(15.0 * s);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        if compact_navigation(rect.width(), paint::text_width(&p, label, font.clone()),
+            paint::text_width(&p, icons::CARET_RIGHT, w::font_medium(14.0 * s)), s)
+        {
+            steam_skin_panels::paint_qam_field_surface(&p, rect, focused, s);
+            let inset = (8.0 * s).min(rect.width() * 0.1);
+            let width = (rect.width() - 2.0 * inset).max(1.0);
+            let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), palette.text_primary, width);
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+            let height = p.layout_job(job).size().y;
+            if height <= rect.height() {
+                paint::wrapped(&p, egui::pos2(rect.left() + inset, rect.center().y - height * 0.5),
+                    label, font, palette.text_primary, width, 2);
+            } else {
+                paint::line(&p, egui::pos2(rect.left() + inset, rect.center().y),
+                    egui::Align2::LEFT_CENTER, label, font, palette.text_primary, width);
+            }
+        } else {
+            steam_skin_panels::paint_qam_action_row(&p, rect, icon, label, icons::CARET_RIGHT,
+                focused, false, s, &palette);
+        }
     }
     hit.is_some_and(|h| h.activated).then_some(target)
 }
@@ -127,6 +147,14 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn w27b_qam_navigation_changes_decoration_on_content_pressure_not_resolution() {
+        for s in [0.8_f32, 1.0, 1.5, 2.0] {
+            assert!(compact_navigation(140.0 * s, 105.0 * s, 10.0 * s, s));
+            assert!(!compact_navigation(140.0 * s, 42.0 * s, 10.0 * s, s));
+        }
+    }
 
     #[test]
     fn m4_quick_settings_dnd_intent_respects_active_focus_and_confirm() {

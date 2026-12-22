@@ -261,14 +261,28 @@ pub(crate) fn paint_qam_rail_slot(
 
 /// Flat body fields do not use the rail's white focus or Aurora's bordered cards.
 pub fn paint_qam_field_surface(p: &Painter, rect: Rect, focused: bool, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() { return; }
     if focused {
-        p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_8);
+        p.rect_filled(rect, paint::radius((4.0 * sanitize_scale(scale)).min(rect.height() * 0.5)), SpPalette::GREYNEUTRAL_8);
     }
     let stroke = Stroke::new(sanitize_scale(scale), SpPalette::FIELD_SEPARATOR);
     p.line_segment(
         [pos2(rect.left(), rect.bottom() - stroke.width * 0.5), pos2(rect.right(), rect.bottom() - stroke.width * 0.5)],
         stroke,
     );
+}
+
+// Budget the optional glyph and badge from the inner width, not the whole row.
+fn action_columns(row: Rect, scale: f32, has_icon: bool, value_width: f32) -> [Rect; 3] {
+    let pad = (16.0 * scale).min(row.width() * 0.1);
+    let left = row.left() + pad;
+    let right = row.right() - pad;
+    let width = (right - left).max(0.0);
+    let icon_w = if has_icon { (28.0 * scale).min(width * 0.23) } else { 0.0 };
+    let val_w = value_width.max(0.0).min((width - icon_w) * 0.47);
+    let gap = if val_w > 0.0 { (8.0 * scale).min(width * 0.05) } else { 0.0 };
+    let col = |a, b| Rect::from_min_max(pos2(a, row.top()), pos2(b, row.bottom()));
+    [col(left, left + icon_w), col(left + icon_w, right - val_w - gap), col(right - val_w, right)]
 }
 
 /// Paints a Steam Game Mode QAM action/navigation row with crisp `#ffffff`/`#0e141b`
@@ -286,8 +300,15 @@ pub fn paint_qam_action_row(
     palette: &SteamSkinPalette,
 ) {
     let s = sanitize_scale(scale);
-    paint_qam_field_surface(painter, row_rect, focused, s);
-    let pad_x = 16.0 * s;
+    if !rect_is_finite(row_rect) || !row_rect.is_positive() { return; }
+    if focused {
+        // An action has a single filled capsule. Do not paint a field outline
+        // or the row separator through its rounded ends.
+        let radius = paint::radius(row_rect.width().min(row_rect.height()) * 0.5);
+        painter.rect_filled(row_rect, radius, SpPalette::GREYNEUTRAL_8);
+    } else {
+        paint_qam_field_surface(painter, row_rect, false, s);
+    }
     let fg = if focused {
         if danger { Color32::from_rgb(0xff, 0x9f, 0x96) } else { palette.text_primary }
     } else if danger {
@@ -296,39 +317,41 @@ pub fn paint_qam_action_row(
         palette.text_primary
     };
     let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
-    painter.text(pos2(row_rect.left() + pad_x, row_rect.center().y), Align2::LEFT_CENTER, icon, w::font(19.0 * s), fg);
-    let value_w = if value.is_empty() {
-        0.0
-    } else {
-        paint::text_width(painter, value, w::font_medium(14.0 * s)).min(row_rect.width() * 0.42)
-    };
-    let text_x = row_rect.left() + pad_x + 28.0 * s;
-    let label_w = (row_rect.right() - pad_x - value_w - text_x - if value_w > 0.0 { 8.0 * s } else { 0.0 }).max(1.0);
-    paint::line(
-        painter,
-        pos2(text_x, row_rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        w::font_medium(15.0 * s),
-        fg,
-        label_w,
-    );
-    if !value.is_empty() {
-        paint::line(
-            painter,
-            pos2(row_rect.right() - pad_x, row_rect.center().y),
-            Align2::RIGHT_CENTER,
-            value,
-            w::font_medium(14.0 * s),
-            val_fg,
-            value_w,
-        );
+    let cols = action_columns(row_rect, s, !icon.is_empty(), paint::text_width(painter, value, w::font_medium(14.0 * s)));
+    for (col, text, font, color, align) in [
+        (cols[0], icon, w::font(19.0 * s), fg, Align2::LEFT_CENTER),
+        (cols[1], label, w::font_medium(15.0 * s), fg, Align2::LEFT_CENTER),
+        (cols[2], value, w::font_medium(14.0 * s), val_fg, Align2::RIGHT_CENTER),
+    ] {
+        if text.is_empty() || col.width() < 1.0 { continue; }
+        let p = painter.with_clip_rect(col.intersect(painter.clip_rect()));
+        let x = if align == Align2::RIGHT_CENTER { col.right() } else { col.left() };
+        paint::line(&p, pos2(x, col.center().y), align, text, font, color, col.width());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w27_action_columns_stay_disjoint_for_long_values_and_missing_icons() {
+        for width in [12.0, 90.0, 280.0, 510.0] {
+            let row = Rect::from_min_size(pos2(42.0, 20.0), vec2(width, 44.0));
+            for s in [1.0, 1.5] {
+                for icon in [false, true] {
+                    for value in [0.0, 1200.0] {
+                        let [glyph, label, badge] = action_columns(row, s, icon, value);
+                        assert!(row.contains_rect(label) && label.width() > 0.0);
+                        assert!(glyph.right() <= label.left() && label.right() <= badge.left());
+                        assert_eq!(glyph.width() > 0.0, icon);
+                        assert_eq!(badge.width() > 0.0, value > 0.0);
+                    }
+                }
+            }
+        }
+    }
+
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
 
     fn rects_strictly_overlap(a: Rect, b: Rect) -> bool {

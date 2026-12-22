@@ -121,6 +121,10 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+fn stack_badge(width: f32, label_px: f32, badge_px: f32, scale: f32) -> bool {
+    badge_px > 0.0 && width < label_px + badge_px + 92.0 * scale
+}
+
 fn support_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -151,6 +155,19 @@ fn support_row(
         w::font(19.0 * s),
         icon_color,
     );
+    // Use two text lanes when the measured caption and badge cannot share one.
+    // The entire original card remains one navigation target.
+    let label_width = paint::text_width(p, label, w::font_semibold(18.0 * s));
+    let badge_width = paint::text_width(p, badge, w::font_semibold(15.0 * s));
+    if stack_badge(rect.width(), label_width, badge_width, s) {
+        let x = (icon_x + 30.0 * s).min(rect.right());
+        let available = (rect.right() - x - 12.0 * s).max(1.0);
+        paint::line(p, pos2(x, cy - 10.0 * s), Align2::LEFT_CENTER,
+            label, w::font_semibold(18.0 * s), ink, available);
+        paint::line(p, pos2(x, cy + 12.0 * s), Align2::LEFT_CENTER,
+            badge, w::font_semibold(15.0 * s), sub_ink, available);
+        return hit;
+    }
     let badge_w = if badge.is_empty() {
         0.0
     } else {
@@ -216,7 +233,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     let s = f.s;
     let mut y = top + 18.0 * s;
     let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let row_h = (62.0 * s).max(44.0);
     let row_step = row_h + (12.0 * s).max(8.0);
     let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
@@ -324,6 +341,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         return 0.0;
     }
     y += row_step;
+    // A read-only explanation, not a promise that a purchase is eligible.
+    // Keep it before installation advice and never dispatch a financial action.
+    line(&mut y, t!("For refunds or order cancellations, check the purchase in Steam Support. Aurora cannot submit or verify a request."));
+    if !online {
+        line(&mut y, t!("You're offline"));
+    }
     let mut local_action = None;
     if let Some(id) = app {
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
@@ -393,11 +416,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         }
         y += row_step;
     }
-    if !online {
-        line(&mut y, t!("You're offline"));
-    } else if bp.in_game() {
+    if online && bp.in_game() {
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
-    } else {
+    } else if online {
         let request = support_row(
             bp,
             ui,
@@ -420,6 +441,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w27_support_layout_gives_long_badges_a_second_lane() {
+        assert!(stack_badge(300.0, 148.0, 125.0, 1.0));
+        assert!(!stack_badge(500.0, 148.0, 125.0, 1.0));
+        assert!(!stack_badge(90.0, 148.0, 0.0, 1.0));
+        assert!(stack_badge(450.0, 222.0, 187.5, 1.5));
+    }
 
     #[test]
     fn support_urls_only_take_numeric_games_or_the_account_topic() {

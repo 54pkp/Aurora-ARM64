@@ -243,12 +243,18 @@ struct Located<'a> {
 }
 
 fn locate_view<'a>(root: &'a Value, view: View) -> Option<Located<'a>> {
+    let mut found = None;
     for (workspace, node) in all_nodes(root) {
-        if is_view(node) && View::from(node) == Some(view) {
-            return Some(Located { workspace, view: node });
+        if node["id"].as_u64() == Some(view.id) {
+            // Commands address con_id alone. Duplicate ids in a stale snapshot
+            // are unsafe even when only one of the two pids still matches.
+            if found.is_some() || !is_view(node) || View::from(node) != Some(view) {
+                return None;
+            }
+            found = Some(Located { workspace, view: node });
         }
     }
-    None
+    found
 }
 
 struct WsLoc<'a> {
@@ -403,10 +409,12 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let launcher = native(ui)?;
         if native(target)? != game
             || matches!(target["floating"].as_str(), Some("user_on" | "auto_on"))
+            || matches!(ui["floating"].as_str(), Some("user_on" | "auto_on"))
             || game.pid == self.launcher
             || game.id == launcher.id
             || launcher.pid != self.launcher
-            || launcher.id == game.id
+            || locate_view(root, game).is_none()
+            || locate_view(root, launcher).is_none()
             || target["visible"] != true
             || ui["visible"] != true
             || ui["focused"] != false
@@ -418,7 +426,9 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         for node in floating {
             let view = dialog(node)?;
             let owned = self.still_owned(view)?;
-            if view.pid != game.pid || view.id == game.id || view.id == launcher.id || owned.process != w.process {
+            if view.pid != game.pid || view.id == game.id || view.id == launcher.id
+                || owned.process != w.process || locate_view(root, view).is_none()
+            {
                 return None;
             }
             dialogs.push(view);
@@ -943,6 +953,21 @@ mod tests {
     fn pair(now: Instant) -> Pair {
         let watch = ready(now);
         watch.split_pair(&split(Some(GAME), vec![]), GAME, now).unwrap()
+    }
+
+    #[test]
+    fn split_refuses_conflicting_launcher_state_and_reused_container_ids() {
+        let now = Instant::now();
+        let watch = ready(now);
+        let mut floating_ui = split(Some(GAME), vec![]);
+        floating_ui["nodes"][1]["nodes"][0]["nodes"][0]["floating"] = json!("auto_on");
+        assert!(watch.split_pair(&floating_ui, GAME, now).is_none());
+
+        let mut tree = split(Some(GAME), vec![]);
+        let stale = view(LAUNCHER.id, 501, "other", false, false, 0, 0);
+        tree["nodes"][1]["nodes"].as_array_mut().unwrap().push(workspace(81, "9", false, vec![stale], vec![]));
+        assert!(locate_view(&tree, LAUNCHER).is_none());
+        assert!(watch.split_pair(&tree, GAME, now).is_none());
     }
 
     #[test]

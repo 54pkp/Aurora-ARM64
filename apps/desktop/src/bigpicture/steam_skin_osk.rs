@@ -164,24 +164,30 @@ pub fn paint_osk_overlay_backdrop(
     dock_top: bool,
 ) {
     if !rect_is_finite(screen) || !rect_is_finite(panel) { return; }
-    let screen = screen.intersect(painter.clip_rect());
+    // A partial repaint must not manufacture a second dock edge on the clip boundary.
+    // Compute geometry in layout coordinates, then clip the finished primitives.
     let panel = panel.intersect(screen);
-    if !panel.is_positive() { return; }
+    let clip = screen.intersect(painter.clip_rect());
+    if !panel.is_positive() || !clip.is_positive() { return; }
+    let painter = painter.with_clip_rect(clip);
     let (fade, edge) = osk_backdrop_rects(screen, panel, scale, dock_top);
     let scrim_rgb = colors.key_idle;
     let transparent = Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 0);
     let opaque = Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 170);
-    if fade.is_positive() {
+    if fade.intersect(clip).is_positive() {
         let (top_col, bottom_col) = if dock_top {
             (opaque, transparent)
         } else {
             (transparent, opaque)
         };
-        w::gradient(painter, fade, top_col, bottom_col, false);
+        w::gradient(&painter, fade, top_col, bottom_col, false);
     }
+    if !panel.intersect(clip).is_positive() { return; }
     painter.rect_filled(panel, CornerRadius::ZERO, colors.shell_bg);
     let edge_col = if dock_top { colors.key_accent } else { colors.border_subtle };
-    painter.rect_filled(edge, CornerRadius::ZERO, edge_col);
+    if edge.intersect(clip).is_positive() {
+        painter.rect_filled(edge, CornerRadius::ZERO, edge_col);
+    }
 }
 
 /// Compute non-overlapping geometry for the inline `s_rgExtendedKeys` accented-character popup
@@ -381,6 +387,29 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn w27_partial_steam_repaint_does_not_reanchor_edge_or_change_fallback_popup() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let colors = OskSkinColors::default();
+        for top in [false, true] {
+            let panel = Rect::from_min_size(pos2(0.0, if top { 0.0 } else { 380.0 }), vec2(1280.0, 340.0));
+            let clip = panel.shrink(24.0);
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_osk_overlay_backdrop(&ui.painter().with_clip_rect(clip), screen, panel, 1.5, &colors, top);
+            });
+            assert!(out.shapes.iter().any(|c| matches!(&c.shape,
+                egui::Shape::Rect(r) if r.rect == panel && r.fill == colors.shell_bg) && c.clip_rect == clip));
+            let ink = if top { colors.key_accent } else { colors.border_subtle };
+            assert!(!out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == ink)));
+        }
+        // Aurora's separate extended-key painter retains its stock metrics.
+        let anchor = Rect::from_min_size(pos2(300.0, 400.0), vec2(54.0, 44.0));
+        let (popup, keys) = compute_extended_keys_popup_layout(screen, anchor, 3, 1.0, true);
+        assert_eq!(popup.size(), vec2(152.0, 72.0));
+        assert_eq!(keys[0].size(), vec2(44.0, 44.0));
     }
 
     #[test]

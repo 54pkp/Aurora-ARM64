@@ -488,14 +488,6 @@ impl Mailbox {
             Ok(_) => {}
             Err(_) => return false,
         }
-        match self.limiter.try_lock() {
-            Ok(mut limiter) => {
-                if !limiter.allow(cue, now) {
-                    return false;
-                }
-            }
-            Err(_) => return false,
-        }
         if let Ok(mut pending) = self.pending.try_lock() {
             // A destination page's automatic focus must not replace the pending
             // confirm/back sound from the action that opened it.
@@ -503,6 +495,14 @@ impl Mailbox {
                 *old != Cue::FocusMove && now.saturating_duration_since(*queued) <= MAX_QUEUE_AGE
             }) {
                 return false;
+            }
+            match self.limiter.try_lock() {
+                Ok(mut limiter) => {
+                    if !limiter.allow(cue, now) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
             }
             // Keep one pending cue; never build a backlog.
             *pending = Some((cue, now));
@@ -868,5 +868,19 @@ mod tests {
             allowed <= MAX_TOTAL_CUES_PER_WINDOW,
             "mixed 120 Hz spam emitted {allowed} cues in 500ms (cap {MAX_TOTAL_CUES_PER_WINDOW})"
         );
+    }
+}
+
+#[cfg(test)]
+mod w27b_nav {
+    use super::*;
+    #[test]
+    fn dropped_automatic_focus_does_not_silence_next_real_move() {
+        let mb = Mailbox::new();
+        let t = Instant::now();
+        assert!(mb.try_enqueue(Cue::Confirm, t));
+        assert!(!mb.try_enqueue(Cue::FocusMove, t + FOCUS_DEBOUNCE));
+        let _ = mb.pending.lock().unwrap().take();
+        assert!(mb.try_enqueue(Cue::FocusMove, t + FOCUS_DEBOUNCE + Duration::from_millis(1)));
     }
 }

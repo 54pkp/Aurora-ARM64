@@ -217,15 +217,14 @@ pub(super) fn check_tool_script(script: &Path, direct: bool) -> Result<(), &'sta
         direct_script(mode)?;
         #[cfg(target_os = "linux")]
         executable_for_user(script).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => MISSING_TOOL,
             std::io::ErrorKind::PermissionDenied => PROTON_PERMISSION,
-            _ => PROTON_ACCESS,
+            kind => tool_lookup_error(kind),
         })?;
         Ok(())
     } else {
         match mode {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
-            Err(_) | Ok(None) => Err(MISSING_TOOL),
+            Err(e) => Err(tool_lookup_error(e.kind())),
+            Ok(None) => Err(MISSING_TOOL),
             Ok(Some(_)) => Ok(()),
         }
     }
@@ -240,10 +239,19 @@ pub(super) fn executable_for_user(path: &Path) -> std::io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+// A stale or unreadable mount is not proof the tool has been uninstalled.
+// Keep metadata failures distinct from a missing entry and an unexecutable one.
+fn tool_lookup_error(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => MISSING_TOOL,
+        _ => PROTON_ACCESS,
+    }
+}
+
 fn direct_script(mode: std::io::Result<Option<u32>>) -> Result<(), &'static str> {
     match mode {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
-        Err(_) | Ok(None) => Err(MISSING_TOOL),
+        Err(e) => Err(tool_lookup_error(e.kind())),
+        Ok(None) => Err(MISSING_TOOL),
         Ok(Some(bits)) if bits & 0o111 == 0 => Err(PROTON_PERMISSION),
         Ok(Some(_)) => Ok(()),
     }
@@ -725,6 +733,16 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn metadata_errors_do_not_recommend_reinstalling_an_unreadable_tool() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::TimedOut] {
+            assert_eq!(direct_script(Err(kind.into())), Err(PROTON_ACCESS));
+        }
+        assert_eq!(direct_script(Err(ErrorKind::NotFound.into())), Err(MISSING_TOOL));
+        assert_eq!(direct_script(Ok(Some(0o600))), Err(PROTON_PERMISSION));
+    }
 
     fn native(executable: &str, working_dir: &str) -> LaunchOption {
         LaunchOption {

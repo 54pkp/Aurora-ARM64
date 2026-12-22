@@ -147,12 +147,15 @@ impl DriveStorageSummary {
         }
 
         let free_bytes = drive.available_bytes.min(drive.total_bytes);
-        let used_total = drive.total_bytes.saturating_sub(free_bytes);
-        let accounted = games_bytes
-            .saturating_add(shader_bytes)
-            .saturating_add(compat_bytes)
-            .saturating_add(workshop_bytes);
-        let other_bytes = used_total.saturating_sub(accounted);
+        // These are segments of one volume, not independent totals. Mixed
+        // age or overflowing catalogue sizes must not project more bytes
+        // than the measured volume can actually contain.
+        let mut remaining = drive.total_bytes - free_bytes;
+        for segment in [&mut games_bytes, &mut shader_bytes, &mut compat_bytes, &mut workshop_bytes] {
+            *segment = (*segment).min(remaining);
+            remaining -= *segment;
+        }
+        let other_bytes = remaining;
 
         Self {
             total_bytes: drive.total_bytes,
@@ -518,10 +521,12 @@ pub fn protected_repair_path(relative: &str) -> bool {
     while let Some(part) = parts.next() {
         if !crate::is_valid_folder_name(part) || part.chars().any(char::is_control)
             || matches!(part, "userdata" | "compatdata" | "saved" | "save" | "saves" | "savegames"
-                | "savegame" | "savedgames" | "profiles" | "remote" | "steamapps" | "config")
+                | "savegame" | "savedgames" | "saved games" | "my games" | "savedata" | "save data"
+                | "profiles" | "remote" | "steamapps" | "config")
             || part.starts_with("libraryfolders.vdf") || part.starts_with("appmanifest_") { return true; }
         if parts.peek().is_none() && (part.ends_with(".sav") || part.ends_with(".save") || part.ends_with(".savegame")
-            || part.ends_with(".acf") || part.ends_with(".vdf") || part.ends_with(".bak")) { return true; }
+            || part.ends_with(".acf") || part.ends_with(".vdf") || part.ends_with(".bak")
+            || part.ends_with(".srm") || part.ends_with(".sav.gz")) { return true; }
     }
     normalized.is_empty()
 }
@@ -532,6 +537,19 @@ pub fn selected_copy_reconciled(complete: bool, selected: (&Path, &Path), before
     after: &[(PathBuf, PathBuf)], manifest_present: bool, directory_present: bool) -> bool {
     if !complete || manifest_present || directory_present { return false; }
     let target = (selected.0.to_path_buf(), selected.1.to_path_buf());
+    // One ACF per app per library: duplicate rows with different install
+    // folders are ambiguous too. An exact multiset difference is then not
+    // enough to prove it was the selected manifest that disappeared.
+    let mut roots = std::collections::BTreeSet::new();
+    let mut installs = std::collections::BTreeSet::new();
+    for (root, install) in before {
+        let safe = |p: &Path| !p.as_os_str().is_empty()
+            && !p.components().any(|c| matches!(c, Component::ParentDir));
+        if !safe(root) || !safe(install) || install == root || !install.starts_with(root)
+            || !roots.insert(root.as_path()) || !installs.insert(install.as_path()) {
+            return false;
+        }
+    }
     let mut expected = before.to_vec();
     if expected.iter().filter(|p| *p == &target).count() != 1 { return false; }
     expected.retain(|p| p != &target);
@@ -1617,6 +1635,32 @@ mod wave24_storage_tests {
         }
         assert!(!protected_repair_path("assets/first.dat"));
     }
+    #[test]
+    fn stale_duplicate_manifests_cannot_confirm_removal_or_destroy_saves() {
+        let a = (PathBuf::from("internal"), PathBuf::from("internal/common/A"));
+        let second = (a.0.clone(), PathBuf::from("internal/common/B"));
+        assert!(!selected_copy_reconciled(true, (&a.0, &a.1), &[a.clone(), second.clone()],
+            std::slice::from_ref(&second), false, false));
+        for name in ["profile/Saved Games/slot.bin", "My Games/title/file.dat", "User/SaveData/file.dat",
+            "user/slot.srm", "slots/1.sav.gz"] {
+            assert!(protected_repair_path(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn volume_segments_cannot_overstate_the_measured_drive() {
+        let drive = StorageDriveInfo { id: "card".into(), label: String::new(),
+            mount_point: "/run/media/EG8Y7".into(), kind: StorageDriveKind::MicroSd,
+            total_bytes: 9, available_bytes: 3, writable: true, mounted: true, filesystem: String::new() };
+        let game = GameStorageEntry { app_id: 8, name: String::new(), drive_id: drive.id.clone(),
+            base_bytes: u64::MAX, dlc_bytes: u64::MAX, shader_cache_bytes: 4,
+            compatdata_bytes: 5, workshop_bytes: 7 };
+        let summary = DriveStorageSummary::compute(&drive, &[game]);
+        assert_eq!(summary.games_bytes, 6);
+        assert_eq!(summary.other_bytes + summary.shader_bytes + summary.compat_bytes + summary.workshop_bytes, 0);
+        assert_eq!(summary.free_bytes, 3);
+    }
+
     #[test]
     fn both_directions_of_dual_library_retirement_reconcile_only_the_selected_copy(){
         let a=(PathBuf::from("internal"),PathBuf::from("internal/common/game"));

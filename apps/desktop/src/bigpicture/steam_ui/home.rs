@@ -4674,7 +4674,10 @@ mod tests {
                     && t.pos.y >= layout.label_band_rect.top() => Some(clipped.clip_rect),
                 _ => None,
             }).expect("caption below art, not the empty-cover fallback");
-            assert_eq!(clip.left() < 40.0, expected);
+            // Wave 26 intersects the caption clip with [x, x + max_w], so the featured
+            // caption starts left of label_band_rect.left() (~41.5px vs 46px) while
+            // non-featured captions stay within label_band_rect.left().
+            assert_eq!(clip.left() < layout.label_band_rect.left(), expected);
             let real = bp.focus.focused().expect("live selected card").0;
             assert_eq!(real,layout.cards[0].rect);
             assert_eq!(action,Some(HomeAction::OpenGame(model.carousel[0].app_id)));

@@ -237,6 +237,18 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: 
     open_from_hit(bp, ui, origin, rect, hit.activated);
 }
 
+/// Use the intersection with the actual visible column, not the full
+/// requested width measured from a clamped origin. Both read-only pages
+/// must wrap their text and lay out focus targets against the same edges.
+pub(super) fn preview_column(left: f32, width: f32, clip: Rect) -> Option<(f32, f32)> {
+    if !left.is_finite() || !width.is_finite() || !clip.is_positive() {
+        return None;
+    }
+    let x = left.max(clip.left());
+    let w = (left + width).min(clip.right()) - x;
+    (w.is_finite() && w > 0.0).then_some((x, w))
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -257,8 +269,7 @@ fn draw(
     let clip = view.intersect(ui.clip_rect());
     let hit_clip = if armed && clip.is_positive() { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
-    let left = left.max(view.left());
-    let width = width.min(view.right() - left).max(1.0);
+    let Some((left, width)) = preview_column(left, width, clip) else { return Some(0.0) };
     let mut y = top + 12.0 * s;
     let mut put = |label: &str, font| {
         let drawn = paint::wrapped(&p, pos2(left, y), label, font, text_color, width, usize::MAX);
@@ -287,11 +298,12 @@ fn draw(
         Screen::Preview(template) => {
             let data = template.template();
             let title = format!("{} · #{}", data.name(locale), game);
-            let flags = format!("{}: {}  ·  {}: {}",
-                t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") },
-                t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") },
-            );
-            let mut lines = vec![title, data.description(locale).to_string(), flags];
+            // Separate capabilities into rows so a long Chinese description
+            // cannot push the second value out of the visible column.
+            let mut lines = vec![title, data.description(locale).to_string(),
+                format!("{}: {}", t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") }),
+                format!("{}: {}", t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") }),
+            ];
             for binding in &data.bindings {
                 // Show the exact published built-in mapping, not this game's actual or effective layout.
                 lines.push(format!("{} · {:?}", binding.source.label(locale), binding.mode));
@@ -324,6 +336,15 @@ mod tests {
     use crate::bigpicture::settings::apply_live_skin_with_path;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use egui::{Pos2, RawInput, Shape};
+
+    #[test]
+    fn preview_column_handles_narrow_clips_and_fully_hidden_rows() {
+        let clip = Rect::from_min_max(pos2(30., 3.), pos2(155., 480.));
+        assert_eq!(preview_column(10., 80., clip), Some((30., 60.)));
+        assert_eq!(preview_column(120., 200., clip), Some((120., 35.)));
+        assert_eq!(preview_column(155., 20., clip), None);
+        assert_eq!(preview_column(f32::NAN, 20., clip), None);
+    }
 
     fn origin(game: AppId) -> Origin {
         Origin { owner: 76561197960265789, game, opened: 11, root: "fixture-library".into(),

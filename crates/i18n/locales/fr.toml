@@ -5543,3 +5543,6 @@
 "Transition reason: {reason}" = "Motif du changement : {reason}"
 "Baseline power profile: {profile}" = "Profil d’alimentation de référence : {profile}"
 "Network" = "Réseau"
+"Steam reports that this content is restricted in your region." = "Steam indique que ce contenu est restreint dans votre région."
+"For refunds or order cancellations, check the purchase in Steam Support. Aurora cannot submit or verify a request." = "Pour un remboursement ou une annulation de commande, consultez votre achat dans le support Steam. Aurora ne peut ni envoyer ni vérifier de demande."
+"Steam Store feature tags only. Standalone Aurora does not support full Remote Play streaming and will not start the official Steam client." = "Il s’agit uniquement de tags de fonctionnalités du magasin Steam. Aurora autonome ne prend pas en charge la diffusion Remote Play complète et ne lancera pas le client Steam officiel."

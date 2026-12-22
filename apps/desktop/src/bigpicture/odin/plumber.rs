@@ -294,6 +294,25 @@ struct State {
     yaml: String,
 }
 
+fn numbered_target(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// RESYNC can already have adopted a replacement before its queued owner signal
+// arrives. Replaying that notification would discard the live capture receipt.
+fn redundant_owner_change(unique: &str, old: &str, new: &str, waiting: bool) -> bool {
+    if new.is_empty() { old != unique || waiting } else { new == unique && !waiting }
+}
+
+async fn verified_event_fence(d: &Proxy<'_>, unique: &str) -> Result<zbus::Message> {
+    let reply = d.call_method("GetNameOwner", &(BUS,)).await?;
+    if reply.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
+        || reply.body().deserialize::<String>()? != unique {
+        return Err("InputPlumber owner changed during event resync".into());
+    }
+    Ok(reply)
+}
+
 impl State {
     async fn read(p: &Proxy<'_>) -> Result<Self> {
         let (((mut targets, name), (dbus, mode)), (path, yaml)) = try_join(
@@ -330,8 +349,10 @@ impl State {
 
     fn usable_targets(&self) -> bool {
         !self.targets.is_empty() && self.targets.len() <= MAX_TARGETS
-            && self.targets.iter().all(|p| p.starts_with("/org/shadowblip/InputPlumber/devices/target/"))
-            && self.targets.iter().any(|p| p.starts_with("/org/shadowblip/InputPlumber/devices/target/gamepad"))
+            && self.targets.iter().enumerate().all(|(i, path)| !self.targets[..i].contains(path)
+                && path.strip_prefix("/org/shadowblip/InputPlumber/devices/target/")
+                    .is_some_and(|leaf| !leaf.is_empty() && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+            && self.targets.iter().any(|p| numbered_target(p, TARGET_PAD_PREFIX))
     }
 
     fn transitional(&self, active: &str, current: &Self) -> bool {
@@ -344,11 +365,8 @@ impl State {
             && self.mode == 0
             && self.path == PATH
             && self.dbus.len() == 1
-            && self.dbus[0].starts_with("/org/shadowblip/InputPlumber/devices/target/dbus")
-            && self
-                .targets
-                .iter()
-                .any(|d| d.starts_with("/org/shadowblip/InputPlumber/devices/target/gamepad"))
+            && numbered_target(&self.dbus[0], "/org/shadowblip/InputPlumber/devices/target/dbus")
+            && self.usable_targets()
             && digest(self.yaml.as_bytes()) == stock
     }
 }
@@ -541,7 +559,7 @@ fn plan_intercept_transition(
         return Err("input ownership changed".into());
     }
     let expected_prev = if want_on { 0 } else { ON };
-    if current_mode != expected_prev {
+    if current_mode != expected_prev || (!want_on && !owns_mode) {
         return Err("input ownership changed".into());
     }
     Ok(InterceptAction::Write(desired))
@@ -584,9 +602,16 @@ fn finish_target_change(result: std::io::Result<std::process::ExitStatus>, repro
     }
 }
 
-fn spawn_busctl_argv(argv: Vec<String>) {
+type TargetReceipt = std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>;
+
+fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
+    use super::controller_target::diagnostics;
+    use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
     let Some((program, args)) = argv.split_first() else { return; };
-    if program != "busctl" || args.is_empty() { return; }
+    if program != "busctl" || args.len() < 9 || args[0] != "--system" || args[1] != "call"
+        || args[2] != BUS || args[3] != DEVICE || args[4] != COMPOSITE
+        || args[5] != "SetTargetDevices" || args[6] != "as"
+        || args[7].parse::<usize>().ok() != Some(args.len() - 8) { return; }
     let worker = TARGET_WORKER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<TargetJob>();
         std::thread::Builder::new().name("odin-ip-target".into()).spawn(move || {
@@ -597,18 +622,49 @@ fn spawn_busctl_argv(argv: Vec<String>) {
         eprintln!("aurora-menu-input: target worker unavailable");
         return;
     };
-    let args = args.to_vec();
-    // One ordered worker for apply AND RAII restore across rapid game switches.
+    let mut args = args.to_vec();
+    // Apply and restore use the same FIFO. A rejected, unchanged, or externally
+    // superseded apply must never give its late Drop permission to replace a pad.
     if worker.send(Box::new(move || {
-        let result = std::process::Command::new("busctl")
-            .arg("--timeout=2s").arg("--auto-start=no").args(args)
+        let Some(live) = diagnostics::live_targets() else {
+            eprintln!("aurora-menu-input: no consistent live target inventory; skipping write");
+            return;
+        };
+        let wanted = args[8..].to_vec();
+        let owned = receipt.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match target_write_plan(apply, owned.as_deref(), &live.endpoints, &live.types, &wanted) {
+            TargetWrite::Unchanged => return, // avoid tearing down a healthy live input stream
+            TargetWrite::Superseded => {
+                eprintln!("aurora-menu-input: target restore no longer owned; leaving live endpoints alone");
+                return;
+            }
+            TargetWrite::Write => {}
+        }
+        args[2] = live.owner.clone();
+        let result = std::process::Command::new("/usr/bin/busctl")
+            .args(["--timeout=2s", "--auto-start=no", "--allow-interactive-authorization=no"]).args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        // Re-enumerate only after the target operation returned (also on restore).
-        // Do not reset live gamepads, replay any motor pulse or touch saved settings.
-        finish_target_change(result, client::pads::soft_reprobe_controllers);
+        finish_target_change(result, || {
+            // D-Bus acceptance precedes evdev enumeration. A different owner or
+            // unacknowledged target set cannot be used to authorize a later restore.
+            if apply {
+                for delay in [0, 35, 90] {
+                    if delay != 0 { std::thread::sleep(Duration::from_millis(delay)); }
+                    let Some(after) = diagnostics::live_targets() else { continue; };
+                    if after.owner != live.owner { break; }
+                    if target_write_plan(true, None, &after.endpoints, &after.types, &wanted) == TargetWrite::Unchanged {
+                        *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(after.endpoints);
+                        break;
+                    }
+                }
+            }
+            // Never replay a motor pulse or reset a live gamepad to refresh capabilities.
+            client::pads::soft_reprobe_controllers();
+            diagnostics::invalidate();
+        });
     })).is_err() {
         eprintln!("aurora-menu-input: target worker stopped");
     }
@@ -666,11 +722,13 @@ where
 pub(crate) fn apply_virtual_controller_target(
     target: ArmadaControllerTarget,
 ) -> TargetSwitchGuard {
+    let receipt = TargetReceipt::default();
+    let mut first = true;
     apply_virtual_controller_target_with(
         DEFAULT_COMPOSITE_DEVICE_PATH,
         std::path::Path::new(ARMADA_CONTROLLER_CONF_PATH),
         target,
-        spawn_busctl_argv,
+        move |args| spawn_busctl_argv(args, std::mem::take(&mut first), receipt.clone()),
     )
 }
 
@@ -984,7 +1042,7 @@ impl Lease {
         drop(p);
         if fresh.name != self.original.name
             || fresh.dbus.len() != 1
-            || !fresh.dbus[0].starts_with("/org/shadowblip/InputPlumber/devices/target/dbus")
+            || !numbered_target(&fresh.dbus[0], "/org/shadowblip/InputPlumber/devices/target/dbus")
         {
             return Err("controller identity changed after InputPlumber restart".into());
         }
@@ -995,7 +1053,7 @@ impl Lease {
             self.owns_mode = false;
             self.attempted = false;
             self.arm().await?;
-        } else if self.owns(&fresh) && fresh.mode == 0 && fresh.usable_targets() {
+        } else if new_owner == self.unique && self.owns(&fresh) && fresh.mode == 0 && fresh.usable_targets() {
             self.unique = new_owner;
             self.original.targets = fresh.targets;
             self.original.dbus = fresh.dbus;
@@ -1077,7 +1135,15 @@ impl Lease {
                         return Err("InputPlumber owner watch ended".into());
                     };
                     let body = sig.body();
-                    let (_name, _old_owner, new_owner): (&str, &str, &str) = body.deserialize()?;
+                    let (_name, old_owner, new_owner): (&str, &str, &str) = body.deserialize()?;
+                    if redundant_owner_change(&self.unique, old_owner, new_owner, needs_rebind) {
+                        continue;
+                    }
+                    if !new_owner.is_empty() && old_owner != self.unique && !needs_rebind {
+                        // Ignore a stale acquisition already superseded by RESYNC.
+                        if !matches!(timeout(Duration::from_secs(1), owner(&self.bus)).await,
+                            Ok(Ok(live)) if live == new_owner) { continue; }
+                    }
                     gate.invalidate();
                     target_pad = None;
                     shadow_retry = None;
@@ -1099,14 +1165,15 @@ impl Lease {
                                 EVENT,
                             )
                             .await?;
-                            Ok::<_, Box<dyn std::error::Error>>(
-                                fresh_device.receive_signal("InputEvent").await?,
-                            )
+                            let stream = fresh_device.receive_signal("InputEvent").await?;
+                            let fence = verified_event_fence(&d, &self.unique).await?.recv_position();
+                            Ok::<_, Box<dyn std::error::Error>>((stream, fence))
                         })
                         .await;
                         match rebind_res {
-                            Ok(Ok(fresh_events)) => {
+                            Ok(Ok((fresh_events, fence))) => {
                                 events = fresh_events;
+                                cutoff = Some(fence);
                                 needs_rebind = false;
                                 if !paused {
                                     target_pad = self.reopen_target_evdev(&mut gate).await;
@@ -1171,12 +1238,7 @@ impl Lease {
                                 }
                                 // The reply and InputEvent share one bus
                                 // sequence. Ignore signals queued before it.
-                                let reply = d.call_method("GetNameOwner", &(BUS,)).await?;
-                                if reply.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
-                                    || reply.body().deserialize::<String>()? != self.unique {
-                                    return Err("InputPlumber owner changed during resync".into());
-                                }
-                                cutoff = Some(reply.recv_position());
+                                cutoff = Some(verified_event_fence(&d, &self.unique).await?.recv_position());
                             }
                             channel.write_u8(INVALIDATED).await?;
                             Ok::<_, Box<dyn std::error::Error>>(())
@@ -1278,6 +1340,30 @@ impl Lease {
 }
 
 #[test]
+fn w27_replayed_owner_notifications_do_not_drop_a_newly_acquired_gate() {
+    let active = ":1.2";
+    assert!(redundant_owner_change(active, ":1.1", active, false));
+    assert!(redundant_owner_change(active, ":1.1", "", false));
+    assert!(redundant_owner_change(active, active, "", true));
+    assert!(!redundant_owner_change(active, active, "", false));
+    assert!(!redundant_owner_change(active, "", active, true));
+    assert!(!redundant_owner_change(active, active, ":1.3", false));
+}
+
+#[test]
+fn w27_rebind_rejects_duplicate_and_incomplete_gamepad_paths() {
+    let mut s = State { name: String::new(), targets: vec![format!("{TARGET_PAD_PREFIX}1")],
+        dbus: vec![], mode: 0, path: String::new(), yaml: String::new() };
+    assert!(s.usable_targets());
+    s.targets.push(s.targets[0].clone());
+    assert!(!s.usable_targets());
+    for suffix in ["", "stale", "1/old"] {
+        s.targets = vec![format!("{TARGET_PAD_PREFIX}{suffix}")];
+        assert!(!s.usable_targets());
+    }
+}
+
+#[test]
 fn transitional_profile_requires_a_known_half_of_the_requested_restore() {
     let original = State {
         name: "fixture".into(), targets: vec![], dbus: vec![], mode: 0,
@@ -1311,6 +1397,7 @@ fn intercept_transition_deduplicates_identical_writes_and_rejects_foreign_owners
     );
     // Never claim another interceptor's active ON mode.
     assert!(plan_intercept_transition(true, false, ON, true).is_err());
+    assert!(plan_intercept_transition(true, false, ON, false).is_err());
 
     // Normal release writes 0; redundant releases when already 0 are NoOp.
     assert_eq!(

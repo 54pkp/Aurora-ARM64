@@ -288,6 +288,20 @@ fn clear_deleted_filter(filter: &mut Option<super::LibraryFilter>, key: &str) {
 const MAX_LOCAL_SYNC_NAME_CHARS: usize = 128;
 const MAX_LOCAL_SYNC_APPIDS: usize = 4096;
 
+/// Same identity for local imports, native review, and replay checks.
+pub(super) fn normalized_shelf_name(name: &str) -> String {
+    name.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
+}
+
+fn matching_shelf(shelf: &Shelf, name: &str) -> Result<Option<usize>, Error> {
+    let wanted = normalized_shelf_name(name);
+    let mut hits = shelf.groups().iter().enumerate()
+        .filter(|(_, group)| normalized_shelf_name(&group.name) == wanted);
+    let first = hits.next().map(|(index, _)| index);
+    if hits.next().is_some() { return Err(Error::Duplicate); }
+    Ok(first)
+}
+
 fn validate_local_shelf_upsert<'a>(
     owner: SteamId,
     name: &'a str,
@@ -330,28 +344,17 @@ pub(crate) fn upsert_local_shelf_collection(
 ) -> Result<(String, usize), String> {
     let (trimmed, clean_appids) = validate_local_shelf_upsert(owner, name, appids)?;
     let mut shelf = Shelf::load(owner).map_err(|e| message(e).to_owned())?;
-    let wanted_lower = trimmed.to_lowercase();
-    let existing_key = shelf
-        .groups()
-        .iter()
-        .position(|g| g.name.to_lowercase() == wanted_lower)
-        .map(|idx| shelf.id(idx));
-    let batch: Vec<AppId> = clean_appids.iter().copied().collect();
-    if let Some(key) = existing_key {
-        if !batch.is_empty() {
-            shelf
-                .apply(owner, Edit::SetMany(key, batch))
-                .map_err(|e| message(e).to_owned())?;
+    if let Some(index) = matching_shelf(&shelf, trimmed).map_err(|e| message(e).to_owned())? {
+        let key = shelf.id(index);
+        let old = &shelf.groups()[index].games;
+        let additions: Vec<_> = clean_appids.difference(old).copied().collect();
+        if additions.is_empty() {
+            return Ok((key.to_string(), old.len()));
         }
-        let count = shelf
-            .groups()
-            .iter()
-            .enumerate()
-            .find(|(i, _)| shelf.id(*i) == key)
-            .map_or(clean_appids.len(), |(_, g)| g.games.len());
-        return Ok((key.to_string(), count));
+        shelf.apply(owner, Edit::SetMany(key, additions)).map_err(|e| message(e).to_owned())?;
+        return Ok((key.to_string(), shelf.groups()[index].games.len()));
     }
-
+    let batch: Vec<_> = clean_appids.into_iter().collect();
     if batch.is_empty() {
         return Err("Collection must include at least one valid game.".to_owned());
     }
@@ -762,6 +765,14 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_replay_requires_an_unambiguous_private_shelf() {
+        let shelf: Shelf = serde_json::from_str(r#"{"owner":41,"ids":[1,2],"groups":[{"name":"Tech  Test","games":[7]},{"name":"TECH TEST","games":[8]}]}"#).unwrap();
+        assert!(matches!(matching_shelf(&shelf, "tech test"), Err(Error::Duplicate)));
+        assert_eq!(matching_shelf(&shelf, "new").unwrap(), None);
+        assert_eq!(normalized_shelf_name("  TECH   Test "), "tech test");
+    }
 
     #[test]
     fn wave21_local_deletion_keeps_a_real_neighbor_or_back_if_empty() {

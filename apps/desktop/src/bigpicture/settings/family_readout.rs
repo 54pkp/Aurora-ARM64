@@ -28,7 +28,7 @@ impl FamilyReceiptStamp {
 #[derive(Default)]
 pub(super) struct FamilyReadout {
     receipt: Option<Receipt>,
-    last_refresh: Option<(SteamId, Instant)>,
+    last_refresh: Option<(SteamId, FamilyReceiptStamp)>,
 }
 
 struct Receipt {
@@ -55,6 +55,14 @@ struct Catalog {
     titles: Vec<(String, usize)>,
 }
 
+// Wall elapsed time accounts for suspend; a backward clock correction must
+// not defeat monotonic throttling or lock the retry action out indefinitely.
+fn wait_left(at: FamilyReceiptStamp, now: FamilyReceiptStamp, interval: Duration) -> Option<Duration> {
+    let elapsed = now.monotonic.saturating_duration_since(at.monotonic)
+        .max(now.wall.duration_since(at.wall).unwrap_or_default());
+    interval.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
 fn remaining(received: FamilyReceiptStamp, now: FamilyReceiptStamp) -> Option<Duration> {
     // The wall clock also sees suspension on platforms whose monotonic
     // clock pauses during sleep. Either clock can retire a receipt.
@@ -67,7 +75,7 @@ impl FamilyReadout {
     pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
         let (who, at) = self.last_refresh?;
         if who != owner { return None; }
-        MANUAL_RETRY.checked_sub(now.monotonic.saturating_duration_since(at)).filter(|d| !d.is_zero())
+        wait_left(at, now, MANUAL_RETRY)
     }
 
     /// Dispatch a real LoadFamily only for the same online, non-demo account.
@@ -76,10 +84,10 @@ impl FamilyReadout {
         let Some(owner) = active_account(state) else { return false };
         if !manual && self.current(state, now).is_some() { return false; }
         let interval = if manual { MANUAL_RETRY } else { MAX_AGE };
-        if self.last_refresh.is_some_and(|(who, at)| who == owner && now.monotonic.saturating_duration_since(at) < interval) {
+        if self.last_refresh.is_some_and(|(who, at)| who == owner && wait_left(at, now, interval).is_some()) {
             return false;
         }
-        self.last_refresh = Some((owner, now.monotonic));
+        self.last_refresh = Some((owner, now));
         true
     }
 
@@ -121,8 +129,7 @@ impl FamilyReadout {
         }
         if let Some((who, at)) = self.last_refresh
             && Some(who) == active_account(state)
-            && let Some(left) = MAX_AGE.checked_sub(now.monotonic.saturating_duration_since(at))
-            && !left.is_zero() {
+            && let Some(left) = wait_left(at, now, MAX_AGE) {
             ctx.request_repaint_after(left);
         }
         let status = if active_account(state).is_none() {
@@ -139,6 +146,7 @@ impl FamilyReadout {
         let fresh = self.receipt.as_ref().and_then(|r| {
             let live = state.family.as_ref()?.as_ref().ok()?;
             (active_account(state) == Some(r.owner)
+                && status_matches_viewer(r.owner, live)
                 && live.family.as_ref().map(|g| g.id) == r.snapshot.group_id())
                 .then(|| remaining(r.received, now))
                 .flatten()
@@ -444,6 +452,25 @@ mod tests {
         assert!(p.begin_refresh(&state, advance(now, Duration::from_secs(5)), true));
         state.apply(&login(8));
         assert!(p.begin_refresh(&state, advance(now, Duration::from_secs(6)), false));
+    }
+
+    #[test]
+    fn w27_family_retry_readout_and_dispatch_agree_after_sleep() {
+        let mut state = State::default();
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        let mut page = FamilyReadout::default();
+        let at = FamilyReceiptStamp::now();
+        assert!(page.begin_refresh(&state, at, false));
+        let woke = FamilyReceiptStamp { wall: at.wall + Duration::from_secs(30), ..at };
+        assert_eq!(page.manual_wait(7, woke), None);
+        assert!(page.begin_refresh(&state, woke, true));
+        assert!(!page.begin_refresh(&state, woke, true));
+        assert_eq!(page.manual_wait(8, woke), None);
+        state.apply(&Event::Link(Link::Offline));
+        assert!(!page.begin_refresh(&state, advance(woke, MAX_AGE), true));
+        let rollback = FamilyReceiptStamp { monotonic: woke.monotonic + MANUAL_RETRY, wall: at.wall };
+        assert_eq!(page.manual_wait(7, rollback), None);
     }
 
     #[test]

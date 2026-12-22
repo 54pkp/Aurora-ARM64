@@ -66,28 +66,39 @@ impl LibraryStorageBreakdown {
 /// Missing category folders count as `0` bytes. Symlinks and Windows reparse
 /// points are never followed, including at `<library>` or `<library>/steamapps`.
 pub fn library_storage_breakdown(library: &Path) -> LibraryStorageBreakdown {
-    let steamapps = library.join("steamapps");
-    let (games_bytes, soundtracks_bytes, shader_cache_bytes, compat_prefixes_bytes) =
-        if is_real_dir(library) && is_real_dir(&steamapps) {
-            (
-                dir_size_no_symlinks(&steamapps.join("common")),
-                dir_size_no_symlinks(&steamapps.join("music")),
-                dir_size_no_symlinks(&steamapps.join("shadercache")),
-                dir_size_no_symlinks(&steamapps.join("compatdata")),
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
-    let free_space_bytes = free_space_for_library(library);
+    read_library_snapshot(library, |apps| measured_breakdown(library, apps))
+        .unwrap_or_else(|| LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() })
+}
 
+fn measured_breakdown(library: &Path, apps: &Path) -> LibraryStorageBreakdown {
     LibraryStorageBreakdown {
-        library: library.to_path_buf(),
-        games_bytes,
-        soundtracks_bytes,
-        shader_cache_bytes,
-        compat_prefixes_bytes,
-        free_space_bytes,
+        library: library.to_owned(),
+        games_bytes: dir_size_no_symlinks(&apps.join("common")),
+        soundtracks_bytes: dir_size_no_symlinks(&apps.join("music")),
+        shader_cache_bytes: dir_size_no_symlinks(&apps.join("shadercache")),
+        compat_prefixes_bytes: dir_size_no_symlinks(&apps.join("compatdata")),
+        free_space_bytes: fs4::available_space(apps).ok(),
     }
+}
+
+// Never present the underlying internal volume as a removed card just because
+// an old steamapps directory remained on the mountpoint. Recheck after the
+// potentially long read as well. The launch probe is read-only (accepts ro).
+fn read_library_snapshot<T>(library: &Path, read: impl FnOnce(&Path) -> T) -> Option<T> {
+    let apps = library.join("steamapps");
+    if !is_real_dir(&apps) { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let expected = if crate::odin_storage::is_removable_path(library) {
+        Some(crate::odin_storage::LibraryId::for_launch(library).ok()?)
+    } else { None };
+    let value = read(&apps);
+    if !is_real_dir(&apps) { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(previous) = expected
+        && crate::odin_storage::LibraryId::for_launch(library).ok().as_ref() != Some(&previous) {
+        return None;
+    }
+    Some(value)
 }
 
 /// Compute storage breakdowns for a list of Steam libraries in order.
@@ -124,7 +135,7 @@ impl OrphanedStorageSummary {
 
     /// Total count of distinct orphaned directories across shadercache and compatdata.
     pub fn total_dirs(&self) -> usize {
-        self.orphaned_shader_apps.len() + self.orphaned_compat_apps.len()
+        self.orphaned_shader_apps.len().saturating_add(self.orphaned_compat_apps.len())
     }
 }
 
@@ -143,19 +154,18 @@ pub fn library_detailed_storage(
     library: &Path,
     installed_app_ids: &[AppId],
 ) -> LibraryDetailedStorage {
-    let breakdown = library_storage_breakdown(library);
+    read_library_snapshot(library, |apps| detailed_at(library, apps, installed_app_ids))
+        .unwrap_or_else(|| LibraryDetailedStorage {
+            breakdown: LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() },
+            ..Default::default()
+        })
+}
+
+fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) -> LibraryDetailedStorage {
+    let breakdown = measured_breakdown(library, steamapps);
     let mut per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown> =
         std::collections::BTreeMap::new();
     let mut orphaned = OrphanedStorageSummary::default();
-
-    let steamapps = library.join("steamapps");
-    if !is_real_dir(library) || !is_real_dir(&steamapps) {
-        return LibraryDetailedStorage {
-            breakdown,
-            per_game,
-            orphaned,
-        };
-    }
 
     let installed_set: std::collections::HashSet<AppId> =
         installed_app_ids.iter().copied().collect();
@@ -247,72 +257,64 @@ pub fn library_detailed_storage(
 /// or Windows reparse points, and with cycle/depth guards so symlink loops or
 /// bind-mount cycles can never recurse infinitely.
 pub fn dir_size_no_symlinks(root: &Path) -> u64 {
-    let Ok(root_meta) = fs::symlink_metadata(root) else {
-        return 0;
-    };
-    if crate::is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
-        return 0;
-    }
+    directory_measurement(root).0
+}
 
+// The display may show known bytes from accessible siblings. Move preflight
+// must distinguish that lower bound from a complete byte count (including
+// an honestly empty directory). No interrupted/denied scan estimates zero.
+fn directory_measurement(root: &Path) -> (u64, bool) {
+    if !is_real_dir(root) { return (0, false); }
+    let mut complete = true;
+    let mut total = 0u64;
     #[cfg(unix)]
-    let mut visited_dirs: HashSet<(u64, u64)> = {
-        use std::os::unix::fs::MetadataExt;
-        let mut set = HashSet::new();
-        set.insert((root_meta.dev(), root_meta.ino()));
-        set
-    };
-
-    let mut total: u64 = 0;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root.to_owned(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            // Fast pass: skip obvious symlinks from directory entry type without an extra lstat.
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-            }
+        // A queued directory may have been unplugged or replaced by a link.
+        if !is_real_dir(&dir) { complete = false; continue; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::symlink_metadata(&dir) else { complete = false; continue; };
+            if !visited.insert((meta.dev(), meta.ino())) { complete = false; continue; }
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { complete = false; continue; };
+        for entry in entries {
+            let Ok(entry) = entry else { complete = false; continue; };
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let Ok(meta) = fs::symlink_metadata(&path) else { complete = false; continue; };
             if crate::is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() && depth < MAX_DIR_WALK_DEPTH {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if !visited_dirs.insert((meta.dev(), meta.ino())) {
-                        continue;
-                    }
+                complete = false;
+            } else if meta.is_file() {
+                match total.checked_add(meta.len()) {
+                    Some(next) => total = next,
+                    None => { total = u64::MAX; complete = false; }
                 }
+            } else if meta.is_dir() && depth < MAX_DIR_WALK_DEPTH {
                 stack.push((path, depth + 1));
+            } else {
+                complete = false;
             }
         }
     }
-    total
+    (total, complete)
 }
 
 /// Query free space for `library` without walking up to a parent filesystem.
 fn free_space_for_library(library: &Path) -> Option<u64> {
-    if !is_real_dir(library) {
-        return None;
-    }
-    let steamapps = library.join("steamapps");
-    // An empty mountpoint left after removing an SD card is not that card.
-    // Never present the capacity of the underlying filesystem as library space.
-    if !is_real_dir(&steamapps) { return None; }
-    fs4::available_space(&steamapps).ok()
+    read_library_snapshot(library, |apps| fs4::available_space(apps).ok()).flatten()
 }
 
 fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_dir())
+    if path.as_os_str().is_empty() || path.components().any(|p| p == std::path::Component::ParentDir) {
+        return false;
+    }
+    // lstat(leaf) alone follows a junction or symlink anywhere above it.
+    let Ok(absolute) = std::path::absolute(path) else { return false; };
+    let chain: Vec<_> = absolute.ancestors().collect();
+    chain.into_iter().rev().all(|p| fs::symlink_metadata(p)
+        .is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_dir()))
 }
 
 /// Snapshot of a destination library's mount, writability, and free-space state.
@@ -369,7 +371,7 @@ pub fn probe_target_library(target_library: &Path) -> TargetLibraryProbe {
         }
         let writable = fs::metadata(&steamapps).is_ok_and(|m| !m.permissions().readonly())
             && fs::metadata(target_library).is_ok_and(|m| !m.permissions().readonly());
-        let free_space_bytes = fs4::available_space(&steamapps).ok();
+        let free_space_bytes = free_space_for_library(target_library);
         TargetLibraryProbe {
             mounted: true,
             writable,
@@ -397,6 +399,12 @@ pub enum MovePreflightError {
     ProtectedPrefix(PathBuf),
     #[error("cannot verify the Proton save path in library {}", .0.display())]
     UnverifiedPrefix(PathBuf),
+    #[error("cannot determine the complete move payload at {}", .0.display())]
+    SourceSizeUnknown(PathBuf),
+    #[error("destination already contains an install or manifest; nothing will be overwritten: {}", .0.display())]
+    DestinationOccupied(PathBuf),
+    #[error("cannot safely inspect the selected destination: {}", .0.display())]
+    DestinationUnverified(PathBuf),
     #[error("cannot determine available space on destination library ({})", .0.display())]
     FreeSpaceUnknown(PathBuf),
     #[error("required move size overflowed (game {game_bytes} + margin {margin_bytes})")]
@@ -454,7 +462,39 @@ pub fn preflight_move_game_at_selection(
     let report = preflight_requirement(game, target_library, running_apps, margin, probe, rename_reserve)?;
     check_move_source(&game.library, probe_target_library(&game.library))?;
     check_move_prefixes(game, target_library)?;
+    check_destination_vacant(game, target_library)?;
     Ok(report)
+}
+
+fn selected_move_folder(game: &InstalledGame) -> Result<&std::ffi::OsStr, MovePreflightError> {
+    let bad = || MovePreflightError::SourceUnavailable(game.library.clone());
+    if game.app_id == 0 || !game.library.is_absolute()
+        || game.library.components().any(|c| c == std::path::Component::ParentDir)
+        || game.install_dir.parent() != Some(game.library.join("steamapps/common").as_path()) {
+        return Err(bad());
+    }
+    game.install_dir.file_name().filter(|n| n.to_str().is_some_and(crate::is_valid_folder_name))
+        .ok_or_else(bad)
+}
+
+// Never merge a partial copy, an unregistered local game/save folder, or a
+// leftover ACF. The locked publisher independently rechecks before writing.
+fn check_destination_vacant(game: &InstalledGame, target: &Path) -> Result<(), MovePreflightError> {
+    let folder = selected_move_folder(game)?;
+    let apps = target.join("steamapps");
+    if !is_real_dir(&apps) { return Err(MovePreflightError::DestinationUnverified(apps)); }
+    let check_absent = |p: PathBuf| match fs::symlink_metadata(&p) {
+        Ok(_) => Err(MovePreflightError::DestinationOccupied(p)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(MovePreflightError::DestinationUnverified(p)),
+    };
+    check_absent(apps.join(format!("appmanifest_{}.acf", game.app_id)))?;
+    let common = apps.join("common");
+    match fs::symlink_metadata(&common) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.is_dir() && !crate::is_symlink_or_reparse(&m) => check_absent(common.join(folder)),
+        _ => Err(MovePreflightError::DestinationUnverified(common)),
+    }
 }
 
 fn check_move_source(root: &Path, probe: TargetLibraryProbe) -> Result<(), MovePreflightError> {
@@ -524,10 +564,16 @@ fn preflight_requirement(
         .free_space_bytes
         .ok_or_else(|| MovePreflightError::FreeSpaceUnknown(target_library.to_path_buf()))?;
 
+    // Validate the selected copy before inspecting a fallback path.
+    selected_move_folder(game)?;
     let game_bytes = if game.size_on_disk > 0 || rename_reserve.is_some() {
         game.size_on_disk
     } else {
-        dir_size_no_symlinks(&game.install_dir)
+        let (known_bytes, complete) = directory_measurement(&game.install_dir);
+        if !complete {
+            return Err(MovePreflightError::SourceSizeUnknown(game.install_dir.clone()));
+        }
+        known_bytes
     };
 
     let required_bytes = rename_reserve.or_else(|| game_bytes.checked_add(safety_margin_bytes)).ok_or(
@@ -571,14 +617,16 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "aurora-storage-breakdown-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp test dir");
-            Self { path }
+            let base = std::env::temp_dir().canonicalize().expect("resolve temporary directory");
+            loop {
+                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("aurora-storage-breakdown-{label}-{}-{seq}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create exclusive storage fixture: {e}"),
+                }
+            }
         }
 
         fn path(&self) -> &Path {
@@ -612,6 +660,101 @@ mod tests {
             playtime_minutes: None,
             state: InstallState::Installed,
         }
+    }
+
+    #[test]
+    fn missing_move_payload_is_not_a_successful_zero_byte_estimate() {
+        let tmp = TempDir::new("unknown-payload");
+        let source = tmp.path().join("internal");
+        let game = sample_game(&source, 13, 0);
+        let probe = TargetLibraryProbe { mounted: true, writable: true, free_space_bytes: Some(1) };
+        let review = || preflight_move_game_with_probe(&game, &tmp.path().join("card"), &[], 1, probe);
+        assert_eq!(review().unwrap_err(), MovePreflightError::SourceSizeUnknown(game.install_dir.clone()));
+        fs::create_dir_all(&game.install_dir).unwrap();
+        assert_eq!(review().unwrap().game_bytes, 0);
+    }
+
+    #[test]
+    fn both_directions_preserve_partial_destination_saves_and_exact_manifest() {
+        let tmp = TempDir::new("no-merge");
+        let roots = [tmp.path().join("internal"), tmp.path().join("EG8Y7")];
+        for root in &roots { fs::create_dir_all(root.join("steamapps/common")).unwrap(); }
+        for (source, target) in [(&roots[0], &roots[1]), (&roots[1], &roots[0])] {
+            let game = sample_game(source, 618, 8);
+            let name = target.join("steamapps/common/TestGame");
+            let save = name.join("slot.sav");
+            let manifest = target.join("steamapps/appmanifest_618.acf");
+            let neighbor = target.join("steamapps/appmanifest_6180.acf");
+            fs::write(&neighbor, b"keep sibling").unwrap();
+            assert!(check_destination_vacant(&game, target).is_ok());
+            fs::create_dir(&name).unwrap();
+            fs::write(&save, b"keep local edit").unwrap();
+            assert_eq!(check_destination_vacant(&game, target).unwrap_err(),
+                MovePreflightError::DestinationOccupied(name.clone()));
+            fs::write(&manifest, b"uncertain partial copy").unwrap();
+            assert_eq!(check_destination_vacant(&game, target).unwrap_err(),
+                MovePreflightError::DestinationOccupied(manifest.clone()));
+            assert_eq!(fs::read(save).unwrap(), b"keep local edit");
+            assert_eq!(fs::read(manifest).unwrap(), b"uncertain partial copy");
+            assert_eq!(fs::read(neighbor).unwrap(), b"keep sibling");
+        }
+    }
+
+    #[test]
+    fn cancelled_staged_copy_never_publishes_or_retires_local_saves() {
+        use crate::manage::{move_game_checked, MoveStep, Progress};
+        use std::cell::Cell;
+
+        let tmp = TempDir::new("interrupt");
+        for (case, from, to) in [("outbound", "internal", "EG8Y7"), ("return", "EG8Y7", "internal")] {
+            let src = tmp.path().join(case).join(from);
+            let dst = tmp.path().join(case).join(to);
+            let game = sample_game(&src, 618, 0);
+            let acf = br#""AppState" { "appid" "618" "name" "Fixture" "installdir" "TestGame" "StateFlags" "4" }"#;
+            let source_acf = src.join("steamapps/appmanifest_618.acf");
+            let save = game.install_dir.join("saves/slot.sav");
+            write_bytes(&save, 12);
+            fs::write(&source_acf, acf).unwrap();
+            let other = dst.join("steamapps/common/neighbor/saves/slot.sav");
+            write_bytes(&other, 7);
+            let progress = Progress::default();
+            let copying = Cell::new(false);
+            let interrupted = Cell::new(false);
+            let result = move_game_checked(&game, &dst, &progress, false, |step| {
+                match step {
+                    MoveStep::Copy(_) => copying.set(true),
+                    MoveStep::Prepare if copying.get() => {
+                        // Staging has completed; cancel before publishing or retiring source.
+                        interrupted.set(true);
+                        progress.cancel.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            assert!(interrupted.get() && result.is_err());
+            assert_eq!(fs::read(&save).unwrap(), vec![0xab; 12]);
+            assert_eq!(fs::read(&source_acf).unwrap(), acf.as_slice());
+            assert_eq!(fs::read(&other).unwrap(), vec![0xab; 7]);
+            assert!(check_destination_vacant(&game, &dst).is_ok());
+            assert_eq!(fs::read_dir(dst.join("steamapps/common")).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn reject_redirected_library_ancestor_for_free_space_and_all_categories() {
+        let tmp = TempDir::new("ancestor-link");
+        let outside = tmp.path().join("actual");
+        let alias = tmp.path().join("redirected");
+        let lib = alias.join("library");
+        write_bytes(&outside.join("library/steamapps/common/title/payload"), 927);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&outside, &alias).is_err() { return; }
+        assert_eq!(library_storage_breakdown(&lib).free_space_bytes, None);
+        assert_eq!(library_detailed_storage(&lib, &[17]).breakdown.used_bytes(), 0);
+        assert_eq!(directory_measurement(&lib), (0, false));
     }
 
     #[test]

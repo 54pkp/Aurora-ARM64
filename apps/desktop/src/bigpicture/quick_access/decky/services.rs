@@ -266,7 +266,6 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
     let id = app_id(row.get("appid")?)?;
     let name = title(row.get("display_name")?.as_str()?)?;
     let mut value = json!({"appid":id,"display_name":name});
-    if let Some(launcher)=super::context::launcher_class(row){value["launcher"]=json!(launcher);}
     if let Some(kind @ (GAME | DEMO | SHORTCUT)) = row.get("app_type").and_then(app_id) {
         value["app_type"] = json!(kind);
     }
@@ -287,6 +286,17 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
         && let Some(tool) = find_tool(snapshot.get(TOOLS), name)
     {
         value["compat_tool"] = json!(tool);
+    }
+    if let Some(launcher) = super::context::launcher_class(row) {
+        let launcher = if launcher == "steam_proton"
+            && value.get("compat_tool").is_none()
+            && row.get("global_compat_tools").and_then(Value::as_bool) != Some(true)
+        {
+            "steam"
+        } else {
+            launcher
+        };
+        value["launcher"] = json!(launcher);
     }
     Some(value)
 }
@@ -2281,7 +2291,7 @@ mod tests {
             answer(&ctx, "get_app_details", &json!({"appid":10})),
             Some(json!({
                 "appid":10,"app_type":GAME,"display_name":"游戏","installed":true,"launch_options":"",
-                "compat_tool":"proton_11-arm64"
+                "compat_tool":"proton_11-arm64","launcher":"steam_proton"
             }))
         );
         ctx["apps"][1]["launch_options"] = json!("--login=private");
@@ -2292,7 +2302,7 @@ mod tests {
         assert_eq!(
             answer(&ctx, "get_app_details", &json!({"appid":20})),
             Some(json!({
-                "appid":20,"app_type":GAME,"display_name":"Mixed","installed":true
+                "appid":20,"app_type":GAME,"display_name":"Mixed","installed":true,"launcher":"steam"
             }))
         );
         ctx["apps"][1]["display_name"] = json!("hidden/path");

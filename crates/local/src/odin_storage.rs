@@ -161,7 +161,9 @@ impl LibraryId {
     /// A pathname alone cannot establish that rename needs no cross-volume copy.
     /// On Btrfs, different steamapps subvolumes may even report the same mount ID.
     pub fn shares_rename_domain(&self, other: &Self) -> bool {
-        !self.boot.is_empty() && self.boot == other.boot && self.mount != 0
+        self.check_requested_location(&self.root).is_ok()
+            && other.check_requested_location(&other.root).is_ok()
+            && self.can_restore() && !self.boot.is_empty() && self.boot == other.boot && self.mount != 0
             && self.mount == other.mount && self.unique_mount.is_some() && self.unique_mount == other.unique_mount
             && self.mount_point == other.mount_point && self.device == other.device
             && self.apps_device.is_some() && self.apps_device == other.apps_device
@@ -170,7 +172,7 @@ impl LibraryId {
     /// Kernels without unique mount IDs can recycle a legacy mount ID.
     /// Require an explicit selection on restoring persisted jobs in that case.
     pub fn can_restore(&self) -> bool {
-        self.unique_mount.is_some()
+        self.unique_mount.is_some_and(|id| id != 0)
     }
 
     /// Only the originally displayed path and confirmed directory identities
@@ -184,7 +186,9 @@ impl LibraryId {
         if self.apps_device.is_none() || current.apps_device.is_none() {
             return Err(StorageError::ConfirmationRequired);
         }
-        if self.root != requested || self != current {
+        self.check_requested_location(requested)?;
+        current.check_requested_location(requested)?;
+        if self != current {
             return Err(StorageError::LibraryChanged);
         }
         Ok(())
@@ -212,6 +216,30 @@ fn rename_budget_and_language_target_require_the_reviewed_volume() {
     #[cfg(unix)]
     assert!(LibraryId { canonical: root.join("home/internal"), mount_point: root.into(), ..id }
         .check_requested_location(&lib).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn stale_or_invalid_mount_receipts_cannot_authorize_resume_or_rename() {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("run/media/EG8Y7");
+    let lib = root.join("Library");
+    let original = LibraryId { root: lib.clone(), canonical: lib.clone(), boot: "b".into(),
+        mount: 73, unique_mount: Some(190), session_only: false, mount_point: root.clone(),
+        device: 25, root_inode: 2, apps_inode: 7, apps_device: Some(25) };
+    let remounted = LibraryId { unique_mount: Some(191), ..original.clone() };
+    assert_eq!(original.check(&lib, &remounted), Err(StorageError::LibraryChanged));
+    assert!(!original.shares_rename_domain(&remounted));
+    assert!(remounted.check(&lib, &remounted).is_ok()); // new selection only
+    let invalid = LibraryId { unique_mount: Some(0), ..original.clone() };
+    assert!(!invalid.can_restore());
+    assert!(!invalid.shares_rename_domain(&invalid));
+    assert_eq!(invalid.check(&lib, &invalid), Err(StorageError::ConfirmationRequired));
+    #[cfg(target_os = "linux")]
+    {
+        let fallback = LibraryId { canonical: PathBuf::from("/home/internal"), mount_point: "/".into(), ..original };
+        assert_eq!(fallback.check(&lib, &fallback), Err(StorageError::LibraryChanged));
+        assert!(!fallback.shares_rename_domain(&fallback));
+    }
 }
 
 /// Caller must match an existing installation to its ACF (or the task's
@@ -275,8 +303,23 @@ pub fn uninstall_residue_selected(selection: &LibraryId, app_id: u32, game: &Pat
         return Err(StorageError::UnsafeDirectory);
     }
     let fd = |f: &std::fs::File| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
-    let residue = residue_at(&fd(pin.steamapps()), &fd(pin.common().ok_or(StorageError::Unavailable)?), app_id, folder)?;
-    recheck(library, Some(selection)).map(|_| residue)
+    let first_common = pin.common().ok_or(StorageError::Unavailable)?;
+    let residue = residue_at(&fd(pin.steamapps()), &fd(first_common), app_id, folder)?;
+    // The card can be remounted or steamapps/common replaced between the
+    // ACF lookup and directory lookup. Confirm on a second pinned view.
+    let now = recheck(library, Some(selection))?;
+    let now_common = now.common().ok_or(StorageError::Unavailable)?;
+    use std::os::unix::fs::MetadataExt;
+    let identity = |f: &std::fs::File| f.metadata().map(|m| (m.dev(), m.ino()))
+        .map_err(|_| StorageError::Unavailable);
+    if identity(first_common)? != identity(now_common)? {
+        return Err(StorageError::LibraryChanged);
+    }
+    let checked = residue_at(&fd(now.steamapps()), &fd(now_common), app_id, folder)?;
+    if residue != checked {
+        return Err(StorageError::LibraryChanged);
+    }
+    Ok(checked)
 }
 
 fn residue_at(apps: &Path, common: &Path, app_id: u32, folder: &std::ffi::OsStr) -> Result<UninstallResidue, StorageError> {

@@ -216,18 +216,9 @@ impl LibraryFilterState {
             }
         }
         if let Some(tag) = self.genre_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let matched = if tag.is_ascii() {
-                entry
-                    .genres_and_tags
-                    .iter()
-                    .any(|candidate| candidate.trim().eq_ignore_ascii_case(tag))
-            } else {
-                let needle = tag.to_lowercase();
-                entry
-                    .genres_and_tags
-                    .iter()
-                    .any(|candidate| candidate.trim().to_lowercase() == needle)
-            };
+            let matched = entry.genres_and_tags.iter().any(|candidate| {
+                crate::bigpicture::search_rank::cmp_normalized(candidate, tag) == Ordering::Equal
+            });
             if !matched {
                 return false;
             }
@@ -290,12 +281,18 @@ impl<T: Copy + Eq> GridAnchor<T> {
 
     // A user who already moved to another card or back to the toolbar owns that decision.
     pub(crate) fn replacement(&self, current: Option<T>, len: usize, id: impl Fn(usize) -> T) -> Option<T> {
-        if current != Some(self.id) || len == 0 || (0..len).any(|i| id(i) == self.id) {
-            return None;
+        if current != Some(self.id) || len == 0 { return None; }
+        // A refresh can reorder the grid as well as remove cards. Prefer a
+        // surviving previously adjacent card, without stealing toolbar focus.
+        let mut after = None;
+        let mut before = None;
+        for i in 0..len {
+            let candidate = id(i);
+            if candidate == self.id { return None; }
+            if self.after == Some(candidate) { after = Some(candidate); }
+            if self.before == Some(candidate) { before = Some(candidate); }
         }
-        [self.after, self.before].into_iter().flatten()
-            .find(|&neighbor| (0..len).any(|i| id(i) == neighbor))
-            .or_else(|| Some(id(self.index.min(len - 1))))
+        after.or(before).or_else(|| Some(id(self.index.min(len - 1))))
     }
 }
 
@@ -458,6 +455,7 @@ fn for_each_folded(text: &str, mut f: impl FnMut(char) -> bool) -> bool {
     // a bare "u", or turn arbitrary Latin accents into false title matches.
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
+        let ch = crate::bigpicture::search_rank::fold_keyboard_char(ch);
         if matches!(ch, 'u' | 'U' | 'ｕ' | 'Ｕ') && chars.peek() == Some(&'\u{0308}') {
             chars.next();
             if f('ü') { return true; }
@@ -1314,5 +1312,21 @@ mod w177_sort_checks {
         }
         let half = LibrarySortKey { title:"A", achievements:Some((10,20)), ..Default::default() };
         assert_eq!(LibrarySortMode::AchievementCompletion.cmp_entries(&known,&half),Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod w27b_filter {
+    use super::*;
+    #[test]
+    fn bilingual_tag_normalization_and_reordered_focus_agree() {
+        let filter = LibraryFilterState { genre_tag: Some("ＲＰＧ 动作".into()), ..Default::default() };
+        assert!(filter.matches(&LibraryFacetEntry { genres_and_tags: &["rpg  动作"], ..Default::default() }));
+        assert!(Query::new("dragon's half-life").matches("Dragon’s Half‑Life"));
+        let old = [1, 2, 3, 4];
+        let new = [4, 3, 1];
+        let anchor = GridAnchor::at(1, old.len(), |i| old[i]).unwrap();
+        assert_eq!(anchor.replacement(Some(2), new.len(), |i| new[i]), Some(3));
+        assert_eq!(anchor.replacement(None, new.len(), |i| new[i]), None);
     }
 }

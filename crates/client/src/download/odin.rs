@@ -63,7 +63,8 @@ impl Target {
         if library.canonical_root() != old.library.canonical_root() || library.mount_point() != old.library.mount_point() {
             return Err(StorageError::LibraryChanged);
         }
-        let candidate = Self { library, ..old.clone() };
+        // Reviewing storage is not permission to revive a previously dismissed release.
+        let candidate = Self { library, retry: None, ..old.clone() };
         candidate.check(request.app_id)?;
         Ok(candidate)
     }

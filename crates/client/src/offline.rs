@@ -478,100 +478,65 @@ fn play_session_sort_key(s: &PlaySession) -> (AppId, u64, bool, u64, bool) {
     (s.app_id, s.start, s.offline, s.seconds, s.reported)
 }
 
-fn merge_one_session(list: &mut Vec<PlaySession>, incoming: PlaySession) {
-    if incoming.app_id == 0 || incoming.seconds == 0 {
-        return;
-    }
-    if let Some(exact) = list.iter_mut().find(|x| {
-        x.app_id == incoming.app_id
-            && x.start == incoming.start
-            && x.seconds == incoming.seconds
-            && x.offline == incoming.offline
-    }) {
-        exact.reported |= incoming.reported;
-        return;
-    }
-    if incoming.start > 0 {
-        let reported_idx = list.iter().position(|x| {
-            x.reported
-                && x.app_id == incoming.app_id
-                && x.start == incoming.start
-                && x.offline == incoming.offline
-        });
-        let pending_idx = list.iter().position(|x| {
-            !x.reported
-                && x.app_id == incoming.app_id
-                && x.start == incoming.start
-                && x.offline == incoming.offline
-        });
+type PlaySpan = (u128, u128); // half-open; permits the second starting at u64::MAX
 
-        if !incoming.reported {
-            if let Some(r_idx) = reported_idx {
-                let covered = list[r_idx].seconds;
-                if incoming.seconds <= covered {
-                    return;
-                }
-                if let Some(delta_start) = incoming.start.checked_add(covered) {
-                    let delta = PlaySession {
-                        app_id: incoming.app_id,
-                        start: delta_start,
-                        seconds: incoming.seconds - covered,
-                        offline: incoming.offline,
-                        reported: false,
-                    };
-                    merge_one_session(list, delta);
-                }
-                return;
-            }
-            if let Some(p_idx) = pending_idx {
-                list[p_idx].seconds = list[p_idx].seconds.max(incoming.seconds);
-                return;
-            }
-        } else {
-            let covered = if let Some(r_idx) = reported_idx {
-                if incoming.seconds > list[r_idx].seconds {
-                    list[r_idx].seconds = incoming.seconds;
-                }
-                list[r_idx].seconds
-            } else {
-                incoming.seconds
-            };
-            if let Some(p_idx) = pending_idx {
-                let pending_secs = list[p_idx].seconds;
-                if reported_idx.is_some() {
-                    list.remove(p_idx);
-                } else {
-                    list[p_idx].seconds = covered;
-                    list[p_idx].reported = true;
-                }
-                if pending_secs > covered
-                    && let Some(delta_start) = incoming.start.checked_add(covered)
-                {
-                    let delta = PlaySession {
-                        app_id: incoming.app_id,
-                        start: delta_start,
-                        seconds: pending_secs - covered,
-                        offline: incoming.offline,
-                        reported: false,
-                    };
-                    merge_one_session(list, delta);
-                }
-                return;
-            }
-            if reported_idx.is_some() {
-                return;
-            }
-        }
-    }
-    list.push(incoming);
+fn play_span(s: &PlaySession) -> PlaySpan {
+    let start = u128::from(s.start);
+    (start, (start + u128::from(s.seconds)).min(u128::from(u64::MAX) + 1))
 }
 
-/// Deterministically merge offline playtime sessions without double-counting
-/// duplicates, checkpointed updates of the same session, or already-reported spans.
+fn union_spans(mut spans: Vec<PlaySpan>, join_adjacent: bool) -> Vec<PlaySpan> {
+    spans.sort_unstable();
+    let mut out: Vec<PlaySpan> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = out.last_mut()
+            && (lo < last.1 || (join_adjacent && lo == last.1))
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            // Keep separate unsent sessions; merge already-reported adjacent receipts.
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
+/// Normalize per app and connection mode. Report receipts own the seconds they
+/// cover even when a late checkpoint or earlier partial receipt has a different start.
 pub fn merge_play_sessions(existing: &[PlaySession], incoming: &[PlaySession]) -> Vec<PlaySession> {
-    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
-    for s in existing.iter().chain(incoming.iter()) {
-        merge_one_session(&mut merged, s.clone());
+    let mut spans: BTreeMap<(AppId, bool), (Vec<PlaySpan>, Vec<PlaySpan>)> = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    for s in existing.iter().chain(incoming) {
+        if s.app_id == 0 || s.seconds == 0 { continue; }
+        if s.start == 0 {
+            // Unknown start: only an exact legacy record can be reconciled.
+            *legacy.entry((s.app_id, s.offline, s.seconds)).or_insert(false) |= s.reported;
+        } else {
+            let (reported, pending) = spans.entry((s.app_id, s.offline)).or_default();
+            (if s.reported { reported } else { pending }).push(play_span(s));
+        }
+    }
+    let mut merged: Vec<_> = legacy.into_iter().map(|((app_id, offline, seconds), reported)|
+        PlaySession { app_id, start: 0, seconds, offline, reported }).collect();
+    for ((app_id, offline), (reported, pending)) in spans {
+        let mut emit = |lo: u128, hi: u128, reported: bool| {
+            if lo < hi {
+                // Real starts are >= 1, so each emitted start and duration fits u64.
+                merged.push(PlaySession { app_id, start: lo as u64, seconds: (hi - lo) as u64, offline, reported });
+            }
+        };
+        let reported = union_spans(reported, true);
+        for &(lo, hi) in &reported { emit(lo, hi, true); }
+        for (mut lo, hi) in union_spans(pending, false) {
+            let idx = reported.partition_point(|&(_, end)| end <= lo);
+            for &(ack_lo, ack_hi) in &reported[idx..] {
+                if ack_lo >= hi { break; }
+                emit(lo, ack_lo, false);
+                lo = lo.max(ack_hi);
+                if lo >= hi { break; }
+            }
+            emit(lo, hi, false);
+        }
     }
     merged.sort_by_key(play_session_sort_key);
     merged
@@ -633,47 +598,49 @@ fn mark_reported_at(path: &Path, sent: &[PlaySession]) {
     if raw.is_empty() {
         return;
     }
-    let mut updated = merge_play_sessions(&[], &raw);
-    for s in sent {
-        if s.app_id == 0 || s.seconds == 0 {
-            continue;
-        }
-        let has_match = updated.iter().any(|x| {
-            x.app_id == s.app_id
-                && x.start == s.start
-                && x.offline == s.offline
-                && (x.seconds == s.seconds || s.start > 0)
-        });
-        if has_match {
-            let mut reported = s.clone();
-            reported.reported = true;
-            merge_one_session(&mut updated, reported);
-        }
-    }
-    let normalized = merge_play_sessions(&[], &updated);
+    let normalized = reconcile_play_receipts(&raw, sent);
     if normalized != raw {
         write(path, &normalized);
     }
 }
 
-/// Per game: (seconds played while not connected, of those not on Steam yet).
-/// Deduplicates exact session records so replayed entries never double-count.
-pub fn playtime_totals(sessions: &[PlaySession]) -> Vec<(AppId, u64, u64)> {
-    let mut unique: BTreeMap<(AppId, u64, u64, bool), bool> = BTreeMap::new();
-    for s in sessions {
-        if s.app_id == 0 || s.seconds == 0 {
-            continue;
-        }
-        let entry = unique.entry((s.app_id, s.start, s.seconds, s.offline)).or_insert(false);
-        *entry |= s.reported;
+/// An acknowledgement can consume existing pending seconds, never manufacture new playtime.
+fn reconcile_play_receipts(recorded: &[PlaySession], sent: &[PlaySession]) -> Vec<PlaySession> {
+    let recorded = merge_play_sessions(&[], recorded);
+    let mut receipts = Vec::new();
+    let mut by_game: BTreeMap<(AppId, bool), Vec<&PlaySession>> = BTreeMap::new();
+    for ack in sent.iter().filter(|s| s.app_id != 0 && s.seconds != 0) {
+        by_game.entry((ack.app_id, ack.offline)).or_default().push(ack);
     }
-    let mut by_app: BTreeMap<AppId, (u64, u64)> = BTreeMap::new();
-    for ((app_id, _start, seconds, _offline), reported) in unique {
-        let e = by_app.entry(app_id).or_default();
-        e.0 = e.0.saturating_add(seconds);
-        if !reported {
-            e.1 = e.1.saturating_add(seconds);
+    for row in recorded.iter().filter(|s| !s.reported) {
+        let Some(acks) = by_game.get(&(row.app_id, row.offline)) else { continue };
+        for &ack in acks {
+            if row.start == 0 || ack.start == 0 {
+                if row.start == ack.start && row.seconds == ack.seconds {
+                    receipts.push(PlaySession { reported: true, ..row.clone() });
+                }
+                continue;
+            }
+            let (lo, hi) = play_span(row);
+            let (a, b) = play_span(ack);
+            let (lo, hi) = (lo.max(a), hi.min(b));
+            if lo < hi {
+                receipts.push(PlaySession { start: lo as u64, seconds: (hi - lo) as u64,
+                    reported: true, ..row.clone() });
+            }
         }
+    }
+    merge_play_sessions(&recorded, &receipts)
+}
+
+/// Per game: (seconds played while not connected, of those not on Steam yet).
+/// Use the same coverage as upload: checkpoints and late receipts must not inflate the UI.
+pub fn playtime_totals(sessions: &[PlaySession]) -> Vec<(AppId, u64, u64)> {
+    let mut by_app: BTreeMap<AppId, (u64, u64)> = BTreeMap::new();
+    for s in merge_play_sessions(&[], sessions) {
+        let e = by_app.entry(s.app_id).or_default();
+        e.0 = e.0.saturating_add(s.seconds);
+        if !s.reported { e.1 = e.1.saturating_add(s.seconds); }
     }
     by_app.into_iter().map(|(a, (total, pending))| (a, total, pending)).collect()
 }
@@ -742,9 +709,12 @@ pub(crate) enum Claim {
 }
 
 fn claim_in(list: &[PendingSave], owner: SteamId, app: AppId, dir: &Path) -> Result<Claim, &'static str> {
+    if owner == 0 || app == 0 || dir.as_os_str().is_empty() {
+        return Err(QUEUE_ERROR);
+    }
     let mut matching = list.iter().filter(|p| p.0 == app);
     let Some(row) = matching.next() else { return Ok(Claim::Absent) };
-    if row.1 != dir || matching.next().is_some() || owner == 0 || app == 0 {
+    if row.1 != dir || matching.next().is_some() {
         return Err(QUEUE_ERROR);
     }
     match &row.2 {
@@ -789,6 +759,7 @@ pub(crate) fn stage_pending(
 static CLOUD_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn pending_checked(steam_id: SteamId) -> std::io::Result<Vec<PendingSave>> {
+    if steam_id == 0 { return Err(std::io::ErrorKind::InvalidInput.into()); }
     match std::fs::read(cloud_path(steam_id)) {
         Ok(data) => decode_pending(steam_id, &data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -801,7 +772,7 @@ fn decode_pending(owner: SteamId, data: &[u8]) -> std::io::Result<Vec<PendingSav
     // The directory is keyed by the low 32 bits. Reject a foreign or
     // malformed queue before touching even a different game in that file.
     let mut seen = std::collections::HashSet::new();
-    if owner == 0 || list.iter().any(|p| p.0 == 0 || !seen.insert(p.0)
+    if owner == 0 || list.iter().any(|p| p.0 == 0 || p.1.as_os_str().is_empty() || !seen.insert(p.0)
         || p.2.as_ref().is_some_and(|v| !v.belongs(owner, p.0)))
     {
         return Err(std::io::ErrorKind::InvalidData.into());
@@ -861,16 +832,27 @@ pub(crate) fn complete_cloud_pending(steam_id: SteamId, app_id: AppId, dir: &Pat
     finish_pending(steam_id, app_id, Some((dir, claim)))
 }
 
+// A legacy caller can discard its unproven row; it cannot consume a newer
+// owned upload merely because both refer to the same app.
+fn completion_matches(list: &[PendingSave], owner: SteamId, app: AppId,
+    expected: Option<(&Path, &Claim)>) -> Result<bool, &'static str> {
+    if owner == 0 || app == 0 { return Err(QUEUE_ERROR); }
+    if let Some((dir, claim)) = expected {
+        if &claim_in(list, owner, app, dir)? != claim { return Err(PAUSED); }
+        // A successful explicit sync may clear an orphaned hold with an absent claim.
+        return Ok(true);
+    }
+    match list.iter().find(|p| p.0 == app) {
+        Some(row) if row.2.is_none() => Ok(true),
+        Some(_) => Err(PAUSED),
+        None => Ok(false),
+    }
+}
+
 fn finish_pending(steam_id: SteamId, app_id: AppId, expected: Option<(&Path, &Claim)>) -> Result<(), &'static str> {
     let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
     let mut list = pending_checked(steam_id).map_err(|_| QUEUE_ERROR)?;
-    if let Some((dir, claim)) = expected {
-        if &claim_in(&list, steam_id, app_id, dir)? != claim {
-            return Err(PAUSED);
-        }
-    } else if list.iter().any(|p| p.0 == app_id && p.2.as_ref().is_some_and(|v| !v.belongs(steam_id, app_id))) {
-        return Err(QUEUE_ERROR);
-    }
+    if !completion_matches(&list, steam_id, app_id, expected)? { return Ok(()); }
     let before = list.len();
     list.retain(|p| p.0 != app_id);
     if list.len() != before {
@@ -904,6 +886,15 @@ mod cloud_ownership {
     }
 
     #[test]
+    fn an_absent_queue_is_not_permission_for_an_unknown_owner_game_or_directory() {
+        for (owner, app, dir) in [(0, 7, "game"), (11, 0, "game"), (11, 7, "")] {
+            assert!(claim_in(&[], owner, app, Path::new(dir)).is_err());
+        }
+        assert!(matches!(claim_in(&[], 11, 7, Path::new("game")), Ok(Claim::Absent)));
+        assert!(decode_pending(11, br#"[[7,""]]"#).is_err());
+    }
+
+    #[test]
     fn an_aliased_owner_cannot_append_an_unrelated_game_to_someone_elses_queue() {
         let owner = (1u64 << 32) + 71;
         let foreign = (2u64 << 32) + 71;
@@ -911,6 +902,11 @@ mod cloud_ownership {
             "version": 1, "owner": owner, "app": 7, "scope": "a".repeat(40), "files": {}
         }]])).unwrap();
         let mut list = decode_pending(owner, &data).unwrap();
+        let path = Path::new("fixture");
+        let claim = claim_in(&list, owner, 7, path).unwrap();
+        assert_eq!(completion_matches(&list, owner, 7, Some((path, &claim))), Ok(true));
+        assert_eq!(completion_matches(&list, owner, 7, Some((path, &Claim::Absent))), Err(PAUSED));
+        assert_eq!(completion_matches(&list, owner, 7, None), Err(PAUSED));
         list.push(PendingSave(8, "fixture".into(), None));
         assert_eq!(pending_ids(owner, &list), (vec![7, 8], vec![7]));
         assert!(pending_ids(foreign, &list).1.is_empty());
@@ -1073,10 +1069,27 @@ mod tests {
     use crate::ipc::protocol::{Achievement, Stat};
 
     #[test]
+    fn late_receipt_covers_split_tail_without_inventing_seconds() {
+        let original = PlaySession { app_id: 17, start: 100, seconds: 120, offline: true, reported: false };
+        let receipt = |start, seconds| PlaySession { start, seconds, ..original.clone() };
+        let partial = reconcile_play_receipts(std::slice::from_ref(&original), &[receipt(100, 60)]);
+        assert_eq!(unsent_play_sessions(&partial), vec![receipt(160, 60)]);
+        let full = reconcile_play_receipts(&partial, &[receipt(100, 300)]);
+        assert_eq!(playtime_totals(&full), vec![(17, 120, 0)]);
+        assert_eq!(full, vec![PlaySession { reported: true, ..original.clone() }]);
+        assert!(unsent_play_sessions(&full).is_empty());
+        assert_eq!(reconcile_play_receipts(&full, &[receipt(120, 10)]), full);
+        assert_eq!(playtime_totals(&merge_play_sessions(&full, &[original.clone()])), vec![(17, 120, 0)]);
+        let middle = reconcile_play_receipts(std::slice::from_ref(&original), &[receipt(140, 20)]);
+        assert_eq!(unsent_play_sessions(&middle), vec![receipt(100, 40), receipt(160, 60)]);
+    }
+
+    #[test]
     fn totals_split_reported() {
         let s = |app, secs, reported| PlaySession { app_id: app, start: 1, seconds: secs, offline: true, reported };
         let t = playtime_totals(&[s(10, 60, true), s(10, 120, false), s(20, 30, false)]);
-        assert_eq!(t, vec![(10, 180, 120), (20, 30, 30)]);
+        // The two app-10 checkpoints start at the same instant: only the last 60s are unsent.
+        assert_eq!(t, vec![(10, 120, 60), (20, 30, 30)]);
     }
 
     #[test]

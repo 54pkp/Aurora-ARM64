@@ -56,7 +56,7 @@ impl ReadOnlyLibrarySelection {
     }
 }
 
-use egui::{Align2, Id, Rect, Ui, pos2};
+use egui::{Id, Rect, Ui, pos2};
 use i18n::t;
 use ui::{icons, widgets as w};
 
@@ -110,6 +110,17 @@ pub(super) struct BodyResult {
     pub back: bool,
 }
 
+/// Presentation only; never use this label as a selection key.
+fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
+    if fits { return full.to_owned(); }
+    let volume = path.strip_prefix("/run/media").ok()
+        .and_then(|rest| rest.iter().nth(1))
+        .or_else(|| path.file_name())
+        .and_then(|part| part.to_str())
+        .filter(|name| !name.is_empty() && *name != full);
+    volume.map_or_else(|| full.to_owned(), |name| format!("{name} ({full})"))
+}
+
 /// No actions are attached to cache rows. The only typed result is Back.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
@@ -119,6 +130,9 @@ pub(super) fn draw(
     let span = clip.x_range();
     let clip = clip.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
+    let active = active && ui.is_enabled();
+    let mut passive = Focus::default();
+    let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let mut y = origin;
     let row = |top, height| super::settings_detail_row(span, top, height, s);
@@ -127,16 +141,22 @@ pub(super) fn draw(
         ui, focus, back_id(), crumb, hit_clip, t!("Storage"), None, Some(icons::CARET_LEFT), false, s,
     );
     y = crumb.bottom();
-    let header = row(y, 70.0);
+    let width = (span.max - span.min - 28.0 * s).max(1.0);
+    let path = view.map_or_else(|| requested_root.display().to_string(), |v| v.library.clone());
+    let font = w::font_bold(SpTypography::FIELD_LABEL * s);
+    let path = compact_library_label(requested_root, &path,
+        paint::text_width(&painter, &path, font.clone()) <= width);
+    let path_h = super::network_details::wrapped_height(&painter, &path, font.clone(), width);
+    let meta = w::font(SpTypography::ACTIVITY_META * s);
+    let meta_h = view.map_or(0.0, |v| super::network_details::wrapped_height(&painter, &v.summary, meta.clone(), width));
+    let header = row(y, 70.0_f32.max((path_h + meta_h) / s + 26.0));
     y = header.bottom();
-    let path = view.map_or_else(|| requested_root.display().to_string(), |view| view.library.clone());
-    paint::line(&painter, pos2(header.left() + 14.0 * s, header.top() + 14.0 * s),
-        Align2::LEFT_TOP, &path, w::font_bold(SpTypography::FIELD_LABEL * s),
-        SpPalette::HIGH_EMPHASIS, (header.width() - 28.0 * s).max(1.0));
+    let left = header.left() + 14.0 * s;
+    paint::wrapped(&painter, pos2(left, header.top() + 10.0 * s), &path, font,
+        SpPalette::HIGH_EMPHASIS, width, 2);
     if let Some(view) = view {
-        paint::line(&painter, pos2(header.left() + 14.0 * s, header.bottom() - 14.0 * s),
-            Align2::LEFT_BOTTOM, &view.summary, w::font(SpTypography::ACTIVITY_META * s),
-            SpPalette::FIELD_LABEL, (header.width() - 28.0 * s).max(1.0));
+        paint::wrapped(&painter, pos2(left, header.top() + 16.0 * s + path_h), &view.summary,
+            meta, SpPalette::FIELD_LABEL, width, 2);
         if view.games.is_empty() {
             let rect = row(y, 56.0);
             primitives::sp_row_info(&painter, rect, t!("Installed games"), t!("None found"), s);
@@ -185,6 +205,16 @@ mod tests {
 
     fn root(lib: &Library) -> &Path {
         lib.path.as_path()
+    }
+
+    #[test]
+    fn w27b_compact_volume_keeps_mount_identity_before_any_ellipsis() {
+        let path = Path::new("/run/media/armada/EG8Y7/SteamLibrary");
+        let full = path.to_str().unwrap();
+        assert_eq!(compact_library_label(path, full, true), full);
+        assert_eq!(compact_library_label(path, full, false), format!("EG8Y7 ({full})"));
+        assert_eq!(compact_library_label(Path::new("/"), "/", false), "/");
+        assert!(compact_library_label(Path::new("/home/本地库"), "/home/本地库", false).starts_with("本地库 ("));
     }
 
     fn fixture() -> [Library; 2] {

@@ -65,11 +65,17 @@ impl Change {
     /// the current value first, and preserve unrelated changes in both scopes.
     /// Does not write configuration or hardware.
     pub fn restore_in_memory(&self, current: &Value, original: &Value) -> Result<Value> {
-        if Settings::from_tweaks(self.id, original)? != self.before
-            || !self.confirmed(&Settings::from_tweaks(self.id, current)?) {
+        if Settings::from_tweaks(self.id, original)? != self.before {
             return Err(Error::Invalid);
         }
+        let active = Settings::from_tweaks(self.id, current)?;
         let id = self.id.to_string();
+        if active != self.before && !self.confirmed(&active) {
+            return Err(Error::Invalid);
+        }
+        // If a previous restore already took effect, the same key-scoped
+        // cleanup below is idempotent and also removes any empty scaffolding.
+        // A conflicting per-game edit can never pass the equality/confirmation checks.
         let was_game = original.get("games").and_then(|g| g.get(&id));
         let was_env = was_game.and_then(|g| g.get("env"));
         let old_value = was_env.and_then(|env| env.get(TU));
@@ -268,12 +274,20 @@ impl Settings {
         if let Some(value) = self.effective() {
             let (mut sanitized, stripped) = sanitize_tu_debug_for_scanout(value);
             let ambiguous = self.mode().is_none();
-            if ambiguous {
-                // Do not choose a conflicting inherited mode by ordering. An
-                // explicit per-game override already returned above.
-                sanitized = flags(Some(&sanitized)).filter(|f| !matches!(*f, "sysmem" | "gmem"))
-                    .collect::<Vec<_>>().join(",");
-                eprintln!("aurora-turnip: conflicting inherited sysmem/gmem for app {}; choose one rendering mode", self.id);
+            // Apply at most one rendering selector. Never pick a winner from
+            // contradictory tokens and never rewrite unrelated debug flags.
+            let selectors = flags(Some(&sanitized)).filter(|f| matches!(*f, "sysmem" | "gmem")).count();
+            if selectors > 1 {
+                let mut kept_selector = false;
+                sanitized = flags(Some(&sanitized)).filter(|f| {
+                    if !matches!(*f, "sysmem" | "gmem") { return true; }
+                    if ambiguous || kept_selector { return false; }
+                    kept_selector = true;
+                    true
+                }).collect::<Vec<_>>().join(",");
+                if ambiguous {
+                    eprintln!("aurora-turnip: conflicting inherited sysmem/gmem for app {}; choose one rendering mode", self.id);
+                }
             }
             if stripped {
                 eprintln!("aurora-turnip: stripped TU_DEBUG=noubwc to preserve UBWC direct scanout for app {}", self.id);
@@ -529,6 +543,25 @@ mod tests {
             s.apply(&mut cmd);
             assert_eq!(cmd.get_envs().next().unwrap().1, val.map(AsRef::as_ref));
         }
+    }
+
+    #[test]
+    fn alternating_game_modes_leave_neither_duplicate_selectors_nor_rollback_residue() {
+        let original = json!({"global":{"env":{"TU_DEBUG":"perf,sysmem,sysmem"}},"games":{}});
+        let s = Settings::from_tweaks(42, &original).unwrap();
+        let to_gmem = s.change(Mode::Gmem).unwrap();
+        let staged = to_gmem.stage(&original).unwrap();
+        for (config, expected) in [(&original, "perf,sysmem"), (&staged, "perf,gmem"), (&original, "perf,sysmem")] {
+            let mut cmd = Command::new("not-run");
+            Settings::from_tweaks(42, config).unwrap().apply(&mut cmd);
+            assert_eq!(cmd.get_envs().collect::<Vec<_>>(), vec![(TU.as_ref(), Some(expected.as_ref()))]);
+        }
+        let restored = to_gmem.restore_in_memory(&staged, &original).unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(to_gmem.restore_in_memory(&restored, &original).unwrap(), original);
+        let mut unrelated = restored.clone();
+        unrelated["games"]["99"] = json!({"note":"keep"});
+        assert_eq!(to_gmem.restore_in_memory(&unrelated, &original).unwrap(), unrelated);
     }
 
     #[test]

@@ -5514,3 +5514,6 @@
 "Transition reason: {reason}" = "切换原因：{reason}"
 "Baseline power profile: {profile}" = "基准功耗档位：{profile}"
 "Network" = "网络"
+"Steam reports that this content is restricted in your region." = "Steam 报告此内容在你所在的地区受限。"
+"For refunds or order cancellations, check the purchase in Steam Support. Aurora cannot submit or verify a request." = "如需退款或取消订单，请在 Steam 客服中查看对应购买记录。Aurora 无法提交或核实申请。"
+"Steam Store feature tags only. Standalone Aurora does not support full Remote Play streaming and will not start the official Steam client." = "此处仅显示 Steam 商店的功能标签。独立版 Aurora 不支持完整的远程畅玩串流，也不会启动官方 Steam 客户端。"

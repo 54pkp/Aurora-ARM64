@@ -624,8 +624,9 @@ pub fn paint_settings_value_row(
     };
 
     if !value.is_empty() && value_max_w > 2.0 {
+        let column = Rect::from_min_max(pos2(inner_right - value_max_w, rect.top()), pos2(inner_right, rect.bottom()));
         paint::line(
-            painter,
+            &painter.with_clip_rect(column.intersect(painter.clip_rect())),
             pos2(inner_right, rect.center().y),
             Align2::RIGHT_CENTER,
             value,
@@ -635,12 +636,15 @@ pub fn paint_settings_value_row(
         );
     }
 
-    let label_gap = if value_max_w > 0.0 { 16.0 * s } else { 0.0 };
+    let label_gap = if value_max_w > 0.0 { (16.0 * s).min(inner_w * 0.12) } else { 0.0 };
     let label_max_w = (inner_w - value_max_w - label_gap).max(0.0);
     if label_max_w <= 4.0 {
         return;
     }
 
+    let column = Rect::from_min_max(pos2(inner_left, rect.top()), pos2(inner_left + label_max_w, rect.bottom()));
+    let clipped = painter.with_clip_rect(column.intersect(painter.clip_rect()));
+    let painter = &clipped;
     let label_font = if focused {
         w::font_semibold(16.0 * s)
     } else {
@@ -710,6 +714,27 @@ pub fn paint_storage_breakdown_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w27_long_value_and_description_use_separate_clips() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let row = Rect::from_min_size(pos2(40.0, 60.0), vec2(134.0, 52.0));
+        let label = "\u{957f}\u{6807}\u{9898}".repeat(12);
+        let value = "\u{53c2}\u{6570}".repeat(12);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_settings_value_row(ui.painter(), row, &label, Some("Description"), &value, true);
+        });
+        let find_clip = |text: &str| out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.job.text == text => Some(c.clip_rect),
+            _ => None,
+        }).unwrap();
+        let a = find_clip(&label);
+        let b = find_clip(&value);
+        assert!(row.contains_rect(a) && row.contains_rect(b) && a.right() < b.left());
+        assert_eq!(find_clip("Description"), a);
+    }
+
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
 
     #[test]

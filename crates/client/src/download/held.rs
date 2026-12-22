@@ -323,6 +323,17 @@ impl Queue {
             return false;
         }
         if let Some(target) = &mut req.target { target.release = now; }
+        // The worker now owns this install. A confirmation opened before dispatch
+        // cannot remove/requeue this job, even if the same page is still displayed.
+        for row in self.rows.iter_mut().filter(|r| r.request.app_id == req.app_id) {
+            row.step = Step::Idle;
+            row.ticket = ticket();
+        }
+        if let Some(mark) = self.dismissed.get_mut(&req.app_id) {
+            mark.prompt = None;
+            mark.ticket = ticket(); // Keep row_id: it identifies the manual retry receipt.
+        }
+        self.refresh_queue_revision();
         self.worker = Some(Worker { app_id: req.app_id, job: ticket(), games: Default::default(), pause_origin: None });
         true
     }
@@ -427,11 +438,16 @@ impl Queue {
     pub(crate) fn game_pause(&mut self, job: u64, game: AppId, playing: bool, paused: bool) -> bool {
         let Some(w) = self.worker.as_mut().filter(|w| w.job == job) else { return false };
         if playing {
-            if w.pause_origin.is_some_and(|origin| origin != PauseOrigin::GameplayPolicy)
-                || (paused && w.games.is_empty()) { return false; }
+            if game == 0 { return false; }
+            if w.pause_origin == Some(PauseOrigin::GameplayPolicy) {
+                // More games or a duplicate start while the worker pause ack is pending.
+                w.games.insert(game);
+                return false;
+            }
+            if paused || w.pause_origin.is_some() { return false; }
             w.pause_origin = Some(PauseOrigin::GameplayPolicy);
             w.games.insert(game);
-            !paused
+            true
         } else if w.pause_origin == Some(PauseOrigin::GameplayPolicy)
             && w.games.remove(&game) && w.games.is_empty() {
             w.pause_origin = None;
@@ -622,6 +638,9 @@ impl Queue {
             return false;
         }
         let Some(index) = self.rows.iter().position(|r| r.ticket == key) else { return false };
+        if matches!(action, Action::Review | Action::Confirm)
+            && self.worker.as_ref().is_some_and(|w| w.app_id == self.rows[index].request.app_id)
+        { return false; }
         let row = &mut self.rows[index];
         if row.prompt != visit {
             row.prompt = visit;
@@ -1134,12 +1153,38 @@ mod tests {
     }
 
     #[test]
+    fn successful_dispatch_expires_only_that_apps_held_confirmation() {
+        let mut q = live();
+        let mut req = request("public");
+        let mut other = req.clone();
+        other.app_id = 19;
+        q.hold(req.clone(), Reason::Paused);
+        q.hold(other, Reason::Paused);
+        let (old, other) = (q.rows[0].ticket, q.rows[1].ticket);
+        q.rows[0].step = Step::Review(req.target.clone().unwrap());
+        q.rows[1].step = Step::Removing;
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        assert_ne!(q.rows[0].ticket, old);
+        assert!(matches!(q.rows[0].step, Step::Idle));
+        assert_eq!(q.rows[1].ticket, other);
+        assert!(matches!(q.rows[1].step, Step::Removing));
+        let mut pending = VecDeque::new();
+        let (visit, new_ticket) = (q.visit(), q.rows[0].ticket);
+        assert!(!q.resolve(old, visit, Action::Confirm, true, &mut pending));
+        assert!(!q.resolve(new_ticket, visit, Action::Review, true, &mut pending));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn game_pause_is_scoped_to_the_original_worker_and_all_active_games() {
         let mut q = live();
         let mut req = request("public");
         assert!(q.dispatch(&mut req, &app("public", 13)));
         let (_, first) = q.worker().unwrap();
+        assert!(!q.game_pause(first, 0, true, false));
         assert!(q.game_pause(first, 10, true, false));
+        assert!(!q.game_pause(first, 10, true, false)); // same start before pause ack
+        assert!(!q.game_pause(first, 11, true, false)); // second game before pause ack
         assert!(!q.game_pause(first, 11, true, true));
         assert!(!q.game_pause(first, 10, false, true));
         assert!(q.game_pause(first, 11, false, true));
