@@ -642,10 +642,347 @@ impl std::fmt::Debug for WalletFieldTypes {
     }
 }
 
+// Diagnostic shadow scan only. It does not supply a wallet or participate in
+// the legacy extractor. The projection contains no slices or decoded values.
+const WALLET_PROBE_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const WALLET_PROBE_JSON_LIMIT: usize = 16 * 1024;
+const WALLET_PROBE_JSON_ATTEMPTS: usize = 64;
+const WALLET_PROBE_NAME: &[u8] = b"g_rgWalletInfo";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalletProbeShape {
+    NoKnownObject,
+    OnlyReferenceOrInert,
+    OtherDataShape,
+    ExactNameStaticObject,
+    Uncertain,
+}
+
+struct WalletHtmlStructure {
+    scan_complete: bool,
+    limit_reached: bool,
+    // NoCandidate implies zero literal candidates in the legacy scan.
+    legacy_candidates: u8,
+    script_tags: u32,
+    marker_in_body: bool,
+    marker_in_script: bool,
+    shape: WalletProbeShape,
+    wallet_keys_same_object: bool,
+}
+
+impl std::fmt::Debug for WalletHtmlStructure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletHtmlStructure")
+            .field("scan_complete", &self.scan_complete)
+            .field("limit_reached", &self.limit_reached)
+            .field("legacy_candidates", &self.legacy_candidates)
+            .field("script_tags", &self.script_tags)
+            .field("marker_in_body", &self.marker_in_body)
+            .field("marker_in_script", &self.marker_in_script)
+            .field("shape", &self.shape)
+            .field("wallet_keys_same_object", &self.wallet_keys_same_object)
+            .finish()
+    }
+}
+
+fn wallet_probe_contains(bytes: &[u8], marker: &[u8]) -> bool {
+    bytes.windows(marker.len()).any(|part| part == marker)
+}
+
+const WALLET_PROBE_FEE_KEYS: [&str; 4] = [
+    "wallet_fee_minimum", "wallet_fee_percent", "wallet_fee_base",
+    "wallet_publisher_fee_percent_default",
+];
+
+fn wallet_probe_has_known_keys(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            ((object.contains_key("wallet_currency") || object.contains_key("currencyid"))
+                && WALLET_PROBE_FEE_KEYS.iter().any(|key| object.contains_key(*key)))
+                || object.values().any(wallet_probe_has_known_keys)
+        }
+        Value::Array(array) => array.iter().any(wallet_probe_has_known_keys),
+        _ => false,
+    }
+}
+
+fn wallet_probe_relevant(bytes: &[u8]) -> bool {
+    wallet_probe_contains(bytes, WALLET_PROBE_NAME)
+        || WALLET_PROBE_FEE_KEYS.iter().any(|key| wallet_probe_contains(bytes, key.as_bytes()))
+}
+
+// Budget both the page scan and the sum of speculative JSON reads. Only the
+// shape of a complete static value is used, never strings encoding an object.
+fn wallet_probe_json(bytes: &[u8], budget: &mut usize) -> Result<(Value, usize), bool> {
+    if *budget == 0 { return Err(true); }
+    *budget -= 1;
+    let end = bytes.len().min(WALLET_PROBE_JSON_LIMIT);
+    let mut values = serde_json::Deserializer::from_slice(&bytes[..end]).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(value)) => Ok((value, values.byte_offset())),
+        Some(Err(error)) => Err(error.is_eof() && end < bytes.len()),
+        None => Err(false),
+    }
+}
+
+fn wallet_probe_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = 0;
+    for (offset, &byte) in bytes[from..].iter().enumerate() {
+        if quote != 0 {
+            if byte == quote { quote = 0; }
+        } else if matches!(byte, b'\'' | b'"') {
+            quote = byte;
+        } else if byte == b'>' {
+            return Some(from + offset + 1);
+        }
+    }
+    None
+}
+
+fn wallet_probe_name_end(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
+}
+
+fn wallet_probe_raw_end(bytes: &[u8], mut from: usize, name: &[u8]) -> Option<(usize, usize)> {
+    while let Some(at) = bytes[from..].iter().position(|&byte| byte == b'<') {
+        let at = from + at;
+        let name_at = at + 2;
+        let name_end = name_at + name.len();
+        if bytes.get(at + 1) == Some(&b'/')
+            && bytes.get(name_at..name_end).is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+            && bytes.get(name_end).is_some_and(|&byte| wallet_probe_name_end(byte)) {
+            return Some((at, wallet_probe_tag_end(bytes, name_end)?));
+        }
+        from = at + 1;
+    }
+    None
+}
+
+enum WalletProbeScript { Js, Json, Inert }
+
+fn wallet_probe_script_kind(mut attrs: &[u8]) -> WalletProbeScript {
+    let mut typ = None;
+    loop {
+        attrs = attrs.trim_ascii_start();
+        if attrs.is_empty() { break; }
+        let end = attrs.iter().position(|&c| c.is_ascii_whitespace() || matches!(c, b'=' | b'/'))
+            .unwrap_or(attrs.len());
+        if end == 0 { attrs = &attrs[1..]; continue; }
+        let name = &attrs[..end];
+        attrs = attrs[end..].trim_ascii_start();
+        if name.eq_ignore_ascii_case(b"src") { return WalletProbeScript::Inert; }
+        let mut value: &[u8] = b"";
+        if attrs.first() == Some(&b'=') {
+            attrs = attrs[1..].trim_ascii_start();
+            if let Some(quote @ (b'\'' | b'"')) = attrs.first().copied() {
+                let Some(end) = attrs[1..].iter().position(|&c| c == quote) else { return WalletProbeScript::Inert };
+                value = &attrs[1..end + 1];
+                attrs = &attrs[end + 2..];
+            } else {
+                let end = attrs.iter().position(u8::is_ascii_whitespace).unwrap_or(attrs.len());
+                value = &attrs[..end];
+                attrs = &attrs[end..];
+            }
+        }
+        if typ.is_none() && name.eq_ignore_ascii_case(b"type") { typ = Some(value); }
+    }
+    let typ = typ.unwrap_or_default().split(|&c| c == b';').next().unwrap_or_default().trim_ascii();
+    if [b"application/json".as_slice(), b"application/ld+json"].iter().any(|t| t.eq_ignore_ascii_case(typ)) {
+        WalletProbeScript::Json
+    } else if typ.is_empty() || [
+        b"module".as_slice(), b"text/javascript", b"application/javascript",
+        b"text/ecmascript", b"application/ecmascript",
+    ].iter().any(|t| t.eq_ignore_ascii_case(typ)) {
+        WalletProbeScript::Js
+    } else {
+        WalletProbeScript::Inert
+    }
+}
+
+fn wallet_probe_js_string(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let quote = bytes[i];
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == quote { return Some(i + 1); }
+        // Interpolated templates need a full JS lexer; no positive or negative
+        // object conclusion is made for this ambiguous script.
+        if quote == b'\x60' && bytes[i..].starts_with(b"\x24{") { return None; }
+        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    }
+    None
+}
+
+fn wallet_probe_identifier(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+}
+
+impl WalletHtmlStructure {
+    fn record_object(&mut self, value: &Value, exact_name: bool) {
+        let keys = wallet_probe_has_known_keys(value);
+        self.wallet_keys_same_object |= keys;
+        if exact_name {
+            self.shape = self.shape.max(WalletProbeShape::ExactNameStaticObject);
+        } else if keys {
+            self.shape = self.shape.max(WalletProbeShape::OtherDataShape);
+        }
+    }
+
+    fn scan_json(&mut self, bytes: &[u8], budget: &mut usize) {
+        let bytes = bytes.trim_ascii_start();
+        match wallet_probe_json(bytes, budget) {
+            Ok((value, end)) if bytes[end..].trim_ascii().is_empty() => self.record_object(&value, false),
+            Err(limited) => { self.limit_reached |= limited; self.scan_complete = false; }
+            _ => self.scan_complete = false,
+        }
+    }
+
+    fn scan_js(&mut self, bytes: &[u8], budget: &mut usize) {
+        let (mut i, mut statement, mut declaration, mut named) = (0, true, false, 0);
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte.is_ascii_whitespace() { i += 1; continue; }
+            if bytes[i..].starts_with(b"//") {
+                i += bytes[i..].iter().position(|&b| matches!(b, b'\r' | b'\n')).unwrap_or(bytes.len() - i);
+                continue;
+            }
+            if bytes[i..].starts_with(b"/*") {
+                let Some(end) = bytes[i + 2..].windows(2).position(|word| word == b"*/") else { break };
+                i += 4 + end;
+                continue;
+            }
+            if matches!(byte, b'\'' | b'"' | b'\x60') {
+                let Some(end) = wallet_probe_js_string(bytes, i) else { break };
+                i = end;
+            } else if byte == b'/' || bytes[i..].starts_with(b"<!--") || bytes[i..].starts_with(b"-->") {
+                // Regex/division and legacy script escapes are ambiguous here.
+                break;
+            } else if wallet_probe_identifier(byte) {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && wallet_probe_identifier(bytes[i]) { i += 1; }
+                let word = &bytes[start..i];
+                named = u8::from((statement || declaration) && word == WALLET_PROBE_NAME);
+                declaration = statement && matches!(word, b"var" | b"let" | b"const");
+                statement = false;
+                continue;
+            } else if byte == b'=' && named == 1 {
+                named = 2;
+                i += 1;
+                continue;
+            } else if byte == b'{' && (named == 2
+                || matches!(bytes[i + 1..].trim_ascii_start().first(), Some(b'"'))) {
+                match wallet_probe_json(&bytes[i..], budget) {
+                    Ok((value, end)) => {
+                        let tail = bytes[i + end..].trim_ascii_start();
+                        let exact = named == 2 && (tail.is_empty() || matches!(tail[0], b';' | b'}'));
+                        if named == 2 && !exact { self.scan_complete = false; }
+                        self.record_object(&value, exact);
+                        i += end;
+                    }
+                    Err(limited) => {
+                        self.limit_reached |= limited;
+                        if named == 2 || limited { self.scan_complete = false; }
+                        if limited { return; }
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            named = 0;
+            declaration = false;
+            statement = matches!(byte, b';' | b'{' | b'}');
+        }
+        if i < bytes.len() { self.scan_complete = false; }
+    }
+
+    fn scan_html(&mut self, bytes: &[u8], budget: &mut usize) -> Option<()> {
+        let (mut from, mut template_depth) = (0, 0usize);
+        while let Some(at) = bytes[from..].iter().position(|&byte| byte == b'<') {
+            let at = from + at;
+            let rest = &bytes[at..];
+            if rest.starts_with(b"<!--") {
+                from = at + 4 + rest[4..].windows(3).position(|word| word == b"-->")? + 3;
+                continue;
+            }
+            if rest.starts_with(b"<![CDATA[") {
+                from = at + 9 + rest[9..].windows(3).position(|word| word == b"]]>")? + 3;
+                continue;
+            }
+            let closing = rest.starts_with(b"</");
+            let name_at = at + if closing { 2 } else { 1 };
+            let Some(&first) = bytes.get(name_at) else { return None };
+            if first == b'!' || first == b'?' {
+                from = wallet_probe_tag_end(bytes, name_at + 1)?;
+                continue;
+            }
+            if !first.is_ascii_alphabetic() { from = at + 1; continue; }
+            let name_end = name_at + bytes[name_at..].iter().position(|&byte| wallet_probe_name_end(byte))?;
+            let name = &bytes[name_at..name_end];
+            let end = wallet_probe_tag_end(bytes, name_end)?;
+            from = end;
+            if name.eq_ignore_ascii_case(b"template") {
+                template_depth = if closing { template_depth.saturating_sub(1) } else { template_depth + 1 };
+            }
+            if closing { continue; }
+            if name.eq_ignore_ascii_case(b"plaintext") { return Some(()); }
+            let script = name.eq_ignore_ascii_case(b"script");
+            if !script && ![
+                b"title".as_slice(), b"textarea", b"style", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript",
+            ].iter().any(|tag| tag.eq_ignore_ascii_case(name)) { continue; }
+            if script { self.script_tags += 1; }
+            let (close, after) = wallet_probe_raw_end(bytes, end, name)?;
+            from = after;
+            if !script || template_depth != 0 { continue; }
+            let payload = &bytes[end..close];
+            // An HTML script escape can change which end tag the browser sees.
+            // Do not classify later bytes as ordinary markup across this boundary.
+            if wallet_probe_contains(payload, b"<!--") { return None; }
+            self.marker_in_script |= wallet_probe_contains(payload, WALLET_PROBE_NAME);
+            if wallet_probe_relevant(payload) {
+                let attrs = &bytes[name_end..end - 1];
+                match wallet_probe_script_kind(attrs) {
+                    WalletProbeScript::Js => self.scan_js(payload, budget),
+                    WalletProbeScript::Json => self.scan_json(payload, budget),
+                    WalletProbeScript::Inert => {}
+                }
+            }
+        }
+        (template_depth == 0).then_some(())
+    }
+}
+
+fn wallet_html_structure(body: &str) -> WalletHtmlStructure {
+    let bytes = &body.as_bytes()[..body.len().min(WALLET_PROBE_BODY_LIMIT)];
+    let limit_reached = bytes.len() < body.len();
+    let mut result = WalletHtmlStructure {
+        scan_complete: !limit_reached, limit_reached, legacy_candidates: 0, script_tags: 0,
+        marker_in_body: wallet_probe_contains(bytes, WALLET_PROBE_NAME), marker_in_script: false,
+        shape: WalletProbeShape::NoKnownObject, wallet_keys_same_object: false,
+    };
+    let mut budget = WALLET_PROBE_JSON_ATTEMPTS;
+    if bytes.trim_ascii_start().starts_with(b"<") {
+        if result.scan_html(bytes, &mut budget).is_none() { result.scan_complete = false; }
+    } else if wallet_probe_relevant(bytes) {
+        if matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[')) {
+            result.scan_json(bytes, &mut budget);
+        } else {
+            result.scan_complete = false;
+        }
+    }
+    if !result.scan_complete {
+        result.shape = WalletProbeShape::Uncertain;
+    } else if result.shape == WalletProbeShape::NoKnownObject && result.marker_in_body {
+        result.shape = WalletProbeShape::OnlyReferenceOrInert;
+    }
+    result
+}
+
 #[derive(Default)]
 struct WalletPageEvidence {
     http: [Option<WalletHttpEvidence>; 2],
     extraction: Option<WalletExtractStage>,
+    html_structure: Option<WalletHtmlStructure>,
     types: Option<WalletFieldTypes>,
     validation_code: Option<&'static str>,
 }
@@ -656,6 +993,9 @@ impl std::fmt::Debug for WalletPageEvidence {
         page.field("requests", &self.http);
         if let Some(stage) = self.extraction {
             page.field("extraction_stage", &stage.code());
+        }
+        if let Some(structure) = &self.html_structure {
+            page.field("html_structure", structure);
         }
         if let Some(types) = &self.types {
             page.field("types", types);
@@ -679,10 +1019,13 @@ impl WalletQuotePage {
 
     fn read_rates(&mut self, body: &str) -> Option<WalletRates> {
         // One outcome per document, never a record per candidate.
+        self.evidence.html_structure = None;
         let wallet = match wallet_assignment(body) {
             Ok(wallet) => wallet,
             Err(stage) => {
                 self.evidence.extraction = Some(stage);
+                self.evidence.html_structure = (stage == WalletExtractStage::NoCandidate)
+                    .then(|| wallet_html_structure(body));
                 return None;
             }
         };
@@ -1932,6 +2275,55 @@ mod tests {
     }
 
     #[test]
+    fn w42h_wallet_html_probe_distinguishes_shape_without_supplying_rates() {
+        use super::{WalletExtractStage::NoCandidate, WalletProbeShape::*};
+        let object = r#"{"wallet_currency":"CURRENCY-PRIVATE","wallet_fee_percent":"RATE-SECRET","unrelated":"COOKIE-TOKEN-ACCOUNT"}"#;
+        let named = format!(r#"<SCRIPT data-label="x > y">var g_rgWalletInfo = {object};</ScRiPt >"#);
+        let json = format!(r#"<ScRiPt TYPE='application/json'>{{"nested":{object}}}</SCRIPT>"#);
+        let renamed = format!(r#"<script>let another = {object};</script>"#);
+        let inert = format!(r#"<!-- <SCRIPT>var g_rgWalletInfo = {object};</SCRIPT> -->
+            <div data-a='g_rgWalletInfo = {object}; >'>no object</div>
+            <SCRIPT>/* var g_rgWalletInfo = {object}; */
+            const note = 'var g_rgWalletInfo = {object}';</SCRIPT>
+            <textarea><SCRIPT>var g_rgWalletInfo = {object};</SCRIPT></textarea>"#);
+        let separate_keys = r#"<script type="application/json">[{"wallet_currency":1},{"wallet_fee_percent":0.05}]</script>"#;
+        let truncated = format!("<SCRIPT>var g_rgWalletInfo = {object};");
+        let limited = format!("<p>{}你</p><SCRIPT>var g_rgWalletInfo = {object};</SCRIPT>",
+            "x".repeat(super::WALLET_PROBE_BODY_LIMIT - 4));
+        for (body, shape, complete, limit, tags, marker, script_marker, keys) in [
+            (&*named, ExactNameStaticObject, true, false, 1, true, true, true),
+            (&*json, OtherDataShape, true, false, 1, false, false, true),
+            (&*renamed, OtherDataShape, true, false, 1, false, false, true),
+            (&*inert, OnlyReferenceOrInert, true, false, 1, true, true, false),
+            (separate_keys, NoKnownObject, true, false, 1, false, false, false),
+            ("<html><p>empty shell</p></html>", NoKnownObject, true, false, 0, false, false, false),
+            (&*truncated, Uncertain, false, false, 1, true, false, false),
+            (&*limited, Uncertain, false, true, 0, false, false, false),
+        ] {
+            assert_eq!(super::wallet_assignment(body).err(), Some(NoCandidate));
+            assert_eq!(super::checked_wallet_rates(body).err(), Some(super::WalletFeeReject::WalletAssignmentUnavailable));
+            let mut page = super::WalletQuotePage::new(7);
+            assert!(page.read_rates(body).is_none());
+            assert_eq!(page.evidence.extraction, Some(NoCandidate));
+            let scan = page.evidence.html_structure.unwrap();
+            assert_eq!((scan.shape, scan.scan_complete, scan.limit_reached, scan.script_tags),
+                (shape, complete, limit, tags));
+            assert_eq!((scan.marker_in_body, scan.marker_in_script, scan.wallet_keys_same_object),
+                (marker, script_marker, keys));
+            assert_eq!(scan.legacy_candidates, 0);
+            let output = format!("{scan:?}");
+            for private in ["CURRENCY-PRIVATE", "RATE-SECRET", "COOKIE-TOKEN-ACCOUNT", "g_rgWalletInfo", "<SCRIPT>"] {
+                assert!(!output.contains(private));
+            }
+        }
+        // A different legacy rejection remains outside the shadow scan.
+        let mut page = super::WalletQuotePage::new(8);
+        assert!(page.read_rates("<script>g_rgWalletInfo = null;</script>").is_none());
+        assert_eq!(page.evidence.extraction, Some(super::WalletExtractStage::NonObjectRhs));
+        assert!(page.evidence.html_structure.is_none());
+    }
+
+    #[test]
     fn w42f_wallet_quote_events_correlate_pages_without_raw_data() {
         use std::{fmt, sync::{Arc, Mutex}};
         use tracing::{Event, Metadata, Subscriber, field::{Field, Visit}, span::{Attributes, Id, Record}};
@@ -2001,6 +2393,9 @@ mod tests {
         assert!(listing.contains("no_response"));
         assert!(listing.contains("login_redirect: false"));
         assert!(listing.contains("extraction_stage: \"no_candidate\""));
+        assert!(listing.contains("html_structure: WalletHtmlStructure"));
+        assert!(listing.contains("shape: NoKnownObject"));
+        assert!(!fallback.contains("html_structure:"));
         assert!(!listing.contains("wallet_currency: "));
         for field in [
             "extraction_stage: \"extracted\"", "wallet_fee: \"bool\"", "wallet_currency: \"string\"",
