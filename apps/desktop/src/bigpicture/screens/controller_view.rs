@@ -15,9 +15,6 @@ use ui::widgets as w;
 
 use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot};
 
-// Kept as an import for the independently owned view_only submodule.
-use crate::bigpicture::steam_skin_controller::legacy_catalog_label as label;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewVisit {
     owner: SteamId,

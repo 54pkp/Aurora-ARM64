@@ -1,10 +1,11 @@
 //! Reference layout for the per-game R5 key family and timing editor.
 //! All geometry is procedural. Keyboard keycaps are preview-only; the SDL R5 writer accepts pad outputs.
-use super::{R5Button, R5Edit, R5Page, R5Press, R5Program, r5_press_label, zh};
+use super::{R5Button, R5Edit, R5Page, R5Press, R5Program, r5_press_label};
 use crate::bigpicture::{
     focus::{Focus, Place},
     paint,
 };
+use i18n::t;
 use egui::{Align2, Color32, Id, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ui::widgets as w;
 
@@ -102,7 +103,7 @@ pub(super) fn keyboard(
         focus,
         id.with("pad"),
         tab,
-        zh("Gamepad", "手柄"),
+        t!("Gamepad"),
         u,
         false,
     ) {
@@ -114,7 +115,7 @@ pub(super) fn keyboard(
     ui.painter().text(
         right.center(),
         Align2::CENTER_CENTER,
-        zh("Keyboard preview", "键盘预览"),
+        t!("Keyboard preview"),
         w::font_medium(24. * u),
         Color32::WHITE,
     );
@@ -122,7 +123,7 @@ pub(super) fn keyboard(
     ui.painter().text(
         pos2(center, y),
         Align2::CENTER_CENTER,
-        zh("Preview a keyboard command for R5", "为 R5 预览键盘指令"),
+        t!("Preview a keyboard command for R5"),
         w::font_medium(32. * u),
         Color32::WHITE,
     );
@@ -141,7 +142,7 @@ pub(super) fn keyboard(
                 pos2(left + width * x1 - 3. * u, y + 96. * u),
             );
             let name = if *key == "Space" {
-                zh("Space", "空格键")
+                t!("Space")
             } else {
                 key
             };
@@ -166,13 +167,10 @@ pub(super) fn keyboard(
     let info = match selected {
         Some(k) => format!(
             "{}: {k} · {}",
-            zh("Preview", "预览"),
-            zh("Not bound or sent", "未绑定，也不发送按键")
+            t!("Preview"),
+            t!("Not bound or sent")
         ),
-        None => zh(
-            "Preview only. R5 currently sends gamepad commands, not keyboard output.",
-            "仅预览。R5 当前仅支持手柄指令，不会绑定或发送键盘按键。",
-        )
+        None => t!("Preview only. R5 currently sends gamepad commands, not keyboard output.")
         .to_owned(),
     };
     line(
@@ -312,7 +310,7 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
     painter.text(
         pos2(left, top - 5. * u),
         Align2::LEFT_BOTTOM,
-        zh("Down", "按下"),
+        t!("Down"),
         w::font(21. * u),
         DIM,
     );
@@ -324,7 +322,7 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
     painter.text(
         pos2(x(hold), top - 5. * u),
         up_align,
-        zh("Release", "松开"),
+        t!("Release"),
         w::font(21. * u),
         DIM,
     );
@@ -338,12 +336,12 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
     for (i, name) in names.iter().enumerate() {
         let y = top + (36. + 65. * i as f32) * u;
         let tag = if i == 0 {
-            zh("Main", "主")
+            t!("Main")
         } else {
-            zh("Sub", "子")
+            t!("Sub")
         };
         let caption = if *name == R5Button::Unbound {
-            zh("Unbound", "未绑定")
+            t!("Unbound")
         } else {
             name.label()
         };
@@ -463,7 +461,7 @@ pub(super) fn timeline(
         focus,
         id.with("back"),
         back,
-        zh("Back", "返回"),
+        t!("Back"),
         u,
         false,
     ) {
@@ -472,7 +470,7 @@ pub(super) fn timeline(
     line(
         ui.painter(),
         part(area, y, 70. * u),
-        zh("Multi-binding timing", "多重绑定时机"),
+        t!("Multi-binding timing"),
         41. * u,
         Color32::WHITE,
     );
@@ -482,18 +480,9 @@ pub(super) fn timeline(
         .filter(|b| *b != R5Button::Unbound)
         .count();
     let description = match count {
-        0 => zh(
-            "No bound commands. Select a primary or subcommand below.",
-            "尚未绑定指令。可在下方选择主指令或子指令。",
-        ),
-        1 => zh(
-            "One command is bound. Its delay and duration are shown below.",
-            "当前只绑定了一条指令。下方显示其延迟和持续时间。",
-        ),
-        _ => zh(
-            "Two commands share the same press. Each lane uses its own timing.",
-            "两条指令共享同一次按压，各自的时间在下方分轨显示。",
-        ),
+        0 => t!("No bound commands. Select a primary or subcommand below."),
+        1 => t!("One command is bound. Its delay and duration are shown below."),
+        _ => t!("Two commands share the same press. Each lane uses its own timing."),
     };
     line(
         ui.painter(),
@@ -506,32 +495,17 @@ pub(super) fn timeline(
     line(
         ui.painter(),
         part(area, y, 48. * u),
-        zh("Timeline", "时间轴"),
+        t!("Timeline"),
         31. * u,
         Color32::WHITE,
     );
     y += 52. * u;
     let hint = match p.press {
-        R5Press::Double => zh(
-            "Preview starts at the second press of a valid double press.",
-            "预览从有效双击的第二次按下开始。",
-        ),
-        R5Press::ChordLb => zh(
-            "Preview assumes LB is already held.",
-            "组合键预览假定 LB 已按住。",
-        ),
-        R5Press::Long => zh(
-            "Long press activates after 500 ms. Releasing first cancels it.",
-            "长按在 500 毫秒后触发；提前松开不触发。",
-        ),
-        R5Press::Release => zh(
-            "Release commands start at release, not at initial press.",
-            "释放指令从松开时起算，而非初次按下。",
-        ),
-        _ => zh(
-            "Each lane shows the actual command window in milliseconds.",
-            "每条横条显示对应指令的有效时间（毫秒）。",
-        ),
+        R5Press::Double => t!("Preview starts at the second press of a valid double press."),
+        R5Press::ChordLb => t!("Preview assumes LB is already held."),
+        R5Press::Long => t!("Long press activates after 500 ms. Releasing first cancels it."),
+        R5Press::Release => t!("Release commands start at release, not at initial press."),
+        _ => t!("Each lane shows the actual command window in milliseconds."),
     };
     line(ui.painter(), part(area, y, 40. * u), hint, 23. * u, DIM);
     y += 44. * u;
@@ -551,7 +525,7 @@ pub(super) fn timeline(
         focus,
         id.with("hold"),
         part(area, y, 76. * u),
-        zh("Simulated hold", "模拟按压时长"),
+        t!("Simulated hold"),
         demo.hold,
         50,
         2000,
@@ -575,7 +549,7 @@ pub(super) fn timeline(
     line(
         ui.painter(),
         part(area, y, 60. * u),
-        zh("Commands", "指令"),
+        t!("Commands"),
         30. * u,
         Color32::WHITE,
     );
@@ -592,12 +566,12 @@ pub(super) fn timeline(
         let label =
             Rect::from_min_max(row.min, pos2(row.left() + row.width() * 0.18, row.bottom()));
         let kind = if i == 0 {
-            zh("Main", "主指令")
+            t!("Main")
         } else {
-            zh("Sub", "子指令")
+            t!("Sub")
         };
         let name = if name == R5Button::Unbound {
-            zh("Unbound", "未绑定")
+            t!("Unbound")
         } else {
             name.label()
         };
@@ -627,7 +601,7 @@ pub(super) fn timeline(
             focus,
             id.with(("start", i)),
             a,
-            zh("Delay", "触发延迟"),
+            t!("Delay"),
             start,
             0,
             R5Program::MAX_MS,
@@ -645,7 +619,7 @@ pub(super) fn timeline(
             focus,
             id.with(("length", i)),
             b,
-            zh("Duration", "持续时长"),
+            t!("Duration"),
             duration,
             if i == 0 { 0 } else { 50 },
             R5Program::MAX_MS,
@@ -661,15 +635,9 @@ pub(super) fn timeline(
         y += 97. * u;
     }
     let footer = if failed {
-        zh(
-            "Not saved; reopen to review the current binding.",
-            "未保存。请重新查看当前绑定。",
-        )
+        t!("Not saved; reopen to review the current binding.")
     } else {
-        zh(
-            "Primary duration 0 follows the activator. Simulated hold never changes a binding.",
-            "主指令持续 0 表示沿用按压方式。模拟时长不会修改绑定。",
-        )
+        t!("Primary duration 0 follows the activator. Simulated hold never changes a binding.")
     };
     line(
         ui.painter(),

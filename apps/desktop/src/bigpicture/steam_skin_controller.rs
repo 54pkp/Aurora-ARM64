@@ -10,12 +10,6 @@ use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, St
 use i18n::{Lang, t};
 use ui::widgets as w;
 
-/// Temporary ABI adapter for separately owned R5/view submodules. Never uses
-/// the old Chinese argument: all languages (including Chinese) use i18n.
-pub(crate) fn legacy_catalog_label(key: &'static str, _: &str) -> &'static str {
-    i18n::tr(key)
-}
-
 // Current UI text uses t!; explicit-language const callers share the same
 // catalog resolver as the other Big Picture display and accessibility pages.
 use super::system::accessibility::fixed_label as explicit_catalog_label;

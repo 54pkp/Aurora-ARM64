@@ -898,7 +898,7 @@ fn appearance(
                 let _ = std::fs::create_dir_all(&themes_dir);
                 local::open_folder(&themes_dir);
             }
-            if w::button(ui, t, Some(icons::REFRESH), "Reload", w::Kind::Ghost, w::Size::Md).clicked() {
+            if w::button(ui, t, Some(icons::REFRESH), t!("Reload"), w::Kind::Ghost, w::Size::Md).clicked() {
                 ctx.act(Action::ReloadThemes);
                 ctx.toast("Themes reloaded");
             }
@@ -963,7 +963,7 @@ fn appearance(
                     ui.label(w::text("Aurora's built-in default interface and layout.", 12.5, t.text_dim));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !default_active && w::button(ui, t, Some(icons::CHECK), "Activate", w::Kind::Secondary, w::Size::Sm).clicked() {
+                    if !default_active && w::button(ui, t, Some(icons::CHECK), t!("Activate"), w::Kind::Secondary, w::Size::Sm).clicked() {
                         ctx.act(Action::ActivateTheme(None));
                     }
                 });
@@ -1036,22 +1036,22 @@ fn appearance(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if confirm_uninstall.as_deref() == Some(id.as_str()) {
-                                if w::button(ui, t, Some(icons::TRASH), "Confirm", w::Kind::Danger, w::Size::Sm).clicked() {
+                                if w::button(ui, t, Some(icons::TRASH), t!("Confirm"), w::Kind::Danger, w::Size::Sm).clicked() {
                                     uninstall_id = Some(id.clone());
                                     *confirm_uninstall = None;
                                 }
-                                if w::button(ui, t, None, "Cancel", w::Kind::Ghost, w::Size::Sm).clicked() {
+                                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                     *confirm_uninstall = None;
                                 }
                             } else {
-                                if w::button(ui, t, Some(icons::TRASH), "Uninstall", w::Kind::Ghost, w::Size::Sm).clicked() {
+                                if w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                     *confirm_uninstall = Some(id.clone());
                                 }
                                 if is_active {
                                     if w::button(ui, t, None, "Deactivate", w::Kind::Secondary, w::Size::Sm).clicked() {
                                         ctx.act(Action::ActivateTheme(None));
                                     }
-                                } else if w::button(ui, t, Some(icons::CHECK), "Activate", w::Kind::Primary, w::Size::Sm).clicked() {
+                                } else if w::button(ui, t, Some(icons::CHECK), t!("Activate"), w::Kind::Primary, w::Size::Sm).clicked() {
                                     ctx.act(Action::ActivateTheme(Some(id.clone())));
                                 }
                             }

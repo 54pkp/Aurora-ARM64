@@ -68,10 +68,10 @@ impl ViewLayoutSnapshot {
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
 
         out.section(t!("Steam Input"));
-        out.row(super::label("Saved layout. Runtime bindings not verified.", "已保存的布局，未核实游戏内实际绑定。"));
+        out.row(t!("Saved layout. Runtime bindings not verified."));
         out.row(match saved_choice {
             BindingChoice::Auto => t!("Automatic"),
-            BindingChoice::Workshop(_) => "Workshop",
+            BindingChoice::Workshop(_) => t!("Workshop"),
             BindingChoice::Community(_) => t!("Community"),
             BindingChoice::Custom(_) | BindingChoice::LocalFile(_) => t!("Local layouts"),
             BindingChoice::Template(_) => t!("Template"),

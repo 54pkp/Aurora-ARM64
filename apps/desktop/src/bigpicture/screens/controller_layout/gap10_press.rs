@@ -1,10 +1,11 @@
 //! Gap10: an R5 press submenu, not a keyboard picker or an input injector.
 use super::{GameControllerConfig, GameControllerConfigStore, R5Button, R5Press, R5Program};
-use super::{r5_effective, r5_press_label, save_r5_to, zh};
+use super::{r5_effective, r5_press_label, save_r5_to};
 use crate::bigpicture::{
     focus::{Focus, Place},
     paint,
 };
+use i18n::t;
 use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
 use model::AppId;
 use ui::{icons, widgets as w};
@@ -171,10 +172,10 @@ pub(super) fn draw(
     );
     let timing = format!("{} / {} ms", p.main_delay_ms, p.delay_ms);
     for (i, (label, value)) in [
-        (zh("R5 command", "R5 主指令"), p.main.label()),
-        (zh("Subcommand", "子指令"), p.sub.label()),
+        (t!("R5 command"), super::preset_action_label(p.main.label())),
+        (t!("Subcommand"), super::preset_action_label(p.sub.label())),
         (
-            zh("Primary / secondary start", "主指令 / 子指令开始时间"),
+            t!("Primary / secondary start"),
             timing.as_str(),
         ),
     ]
@@ -190,10 +191,7 @@ pub(super) fn draw(
         text(
             parent,
             back.top() - 0.45 * row,
-            zh(
-                "Not saved; the binding is unchanged.",
-                "未保存，原绑定未改变。",
-            ),
+            t!("Not saved; the binding is unchanged."),
             24.0,
             ink,
         );
@@ -220,7 +218,7 @@ pub(super) fn draw(
     text(
         back,
         back.center().y,
-        zh("Back to R5 commands", "返回 R5 指令"),
+        t!("Back to R5 commands"),
         29.0,
         if back_hit.focused { dark } else { ink },
     );

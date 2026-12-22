@@ -28,10 +28,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use ui::{icons, widgets as w};
 
-// Adjacent R5 editors still pass their old fallback argument; the shared
-// adapter ignores it and resolves the English key in the current catalog.
-use crate::bigpicture::steam_skin_controller::legacy_catalog_label as zh;
-
 #[path = "controller_gap9.rs"]
 mod gap9;
 
@@ -3278,6 +3274,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w36b_translates_controller_display_without_changing_saved_ids() {
+        let ids = [super::ACTION_SET_NAMES[0], super::PADDLE_ACTIONS[0],
+            super::PADDLE_ACTIONS[7], super::PADDLE_ACTIONS[8]];
+        for (lang, expected) in [
+            (i18n::Lang::French, ["Par défaut", "Non attribué", "Capture d'écran", "Accès rapide"]),
+            (i18n::Lang::Spanish, ["Predeterminado", "Sin asignar", "Captura", "Acceso rápido"]),
+            (i18n::Lang::Russian, ["По умолчанию", "Не назначено", "Скриншот", "Быстрый доступ"]),
+            (i18n::Lang::SimplifiedChinese, ["默认", "未绑定", "截图", "快速访问"]),
+        ] {
+            crate::builtin::with_language(lang, || {
+                assert_eq!(ids.map(super::preset_action_label), expected);
+                assert_eq!(ids, ["Default", "Unbound", "Screenshot", "Quick Access"]);
+                assert_eq!(super::preset_action_label("User-defined"), "User-defined");
+            });
+        }
+    }
+
     #[test]
     fn controller_save_notice_survives_failure_and_clears_only_on_success() {
         let mut picker = super::Picker::default();
