@@ -9,6 +9,7 @@
 //! - Only `deck-uhid` and `ds5` expose native HID gyro/motion; `xb360` and
 //!   `xbox-series` do not.
 
+use crate::bigpicture::system::accessibility::fixed_label;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
@@ -50,6 +51,16 @@ pub enum ArmadaControllerTarget {
     /// Sony DualSense virtual controller (motion/gyro capable).
     #[serde(rename = "ds5")]
     Ds5,
+}
+
+// Mark a literal for the t! coverage scanner without translating it into the
+// process language. The same key feeds the explicit and current-language paths.
+macro_rules! catalog_key {
+    (t!($key:literal)) => { $key };
+}
+
+fn current_or_fixed(lang: i18n::Lang, key: &'static str) -> &'static str {
+    if lang == i18n::language() { i18n::tr(key) } else { fixed_label(lang, key) }
 }
 
 impl ArmadaControllerTarget {
@@ -118,68 +129,64 @@ impl ArmadaControllerTarget {
     /// Native target capability, independent of sensor permission and runtime calibration.
     pub const fn supports_gyro(self) -> bool { self.is_motion_capable() }
 
-    /// Localized display name in Simplified Chinese (`zh-CN`).
+    const fn display_key(self) -> &'static str {
+        match self {
+            Self::DeckUhid => catalog_key!(t!("Steam Deck Controller (deck-uhid)")),
+            Self::XboxSeries => catalog_key!(t!("Xbox Series Controller (xbox-series)")),
+            Self::Xb360 => catalog_key!(t!("Xbox 360 Controller (xb360)")),
+            Self::Ds5 => catalog_key!(t!("DualSense Controller (ds5)")),
+        }
+    }
+
     pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::DeckUhid => "Steam Deck 手柄 (deck-uhid)",
-            Self::XboxSeries => "Xbox Series 手柄 (xbox-series)",
-            Self::Xb360 => "Xbox 360 手柄 (xb360)",
-            Self::Ds5 => "DualSense 手柄 (ds5)",
-        }
+        fixed_label(i18n::Lang::SimplifiedChinese, self.display_key())
     }
 
-    /// Localized display name in English (`en`).
     pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::DeckUhid => "Steam Deck Controller (deck-uhid)",
-            Self::XboxSeries => "Xbox Series Controller (xbox-series)",
-            Self::Xb360 => "Xbox 360 Controller (xb360)",
-            Self::Ds5 => "DualSense Controller (ds5)",
-        }
+        fixed_label(i18n::Lang::English, self.display_key())
     }
 
-    /// Display name for the given UI language (`zh-CN` or English fallback).
     pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
+        current_or_fixed(lang, self.display_key())
+    }
+
+    const fn warning_key(self) -> Option<&'static str> {
+        match self {
+            Self::DeckUhid | Self::Ds5 => None,
+            Self::Xb360 => Some(catalog_key!(t!("Xbox 360 virtual controller does not expose native gyro/motion; switch to Steam Deck (deck-uhid) or DualSense (ds5) for gyro input."))),
+            Self::XboxSeries => Some(catalog_key!(t!("Xbox Series virtual controller does not expose native gyro/motion; switch to Steam Deck (deck-uhid) or DualSense (ds5) for gyro input."))),
         }
     }
 
-    /// Gyro/motion warning in Simplified Chinese (`zh-CN`) when the target
-    /// cannot expose native motion sensors.
+    // A target with no full translation still needs an understandable warning.
+    const GYRO_SUMMARY: &'static str = catalog_key!(t!("No native gyro on this target"));
+
+    const fn needs_warning_summary(lang: i18n::Lang, key: &str, translated: &str) -> bool {
+        !matches!(lang, i18n::Lang::English) && translated.eq_ignore_ascii_case(key)
+    }
+
     pub const fn gyro_warning_zh_cn(self) -> Option<&'static str> {
-        match self {
-            Self::DeckUhid | Self::Ds5 => None,
-            Self::Xb360 => Some(
-                "Xbox 360 虚拟手柄不支持原生陀螺仪/体感；如需体感瞄准，请切换为 Steam Deck (deck-uhid) 或 DualSense (ds5)。",
-            ),
-            Self::XboxSeries => Some(
-                "Xbox Series 虚拟手柄不支持原生陀螺仪/体感；如需体感瞄准，请切换为 Steam Deck (deck-uhid) 或 DualSense (ds5)。",
-            ),
+        match self.warning_key() {
+            Some(key) => {
+                let lang = i18n::Lang::SimplifiedChinese;
+                let text = fixed_label(lang, key);
+                Some(if Self::needs_warning_summary(lang, key, text) {
+                    fixed_label(lang, Self::GYRO_SUMMARY)
+                } else { text })
+            }
+            None => None,
         }
     }
 
-    /// Gyro/motion warning in English (`en`) when the target cannot expose
-    /// native motion sensors.
-    pub const fn gyro_warning_en(self) -> Option<&'static str> {
-        match self {
-            Self::DeckUhid | Self::Ds5 => None,
-            Self::Xb360 => Some(
-                "Xbox 360 virtual controller does not expose native gyro/motion; switch to Steam Deck (deck-uhid) or DualSense (ds5) for gyro input.",
-            ),
-            Self::XboxSeries => Some(
-                "Xbox Series virtual controller does not expose native gyro/motion; switch to Steam Deck (deck-uhid) or DualSense (ds5) for gyro input.",
-            ),
-        }
-    }
+    pub const fn gyro_warning_en(self) -> Option<&'static str> { self.warning_key() }
 
-    /// Gyro/motion warning for the given UI language (`zh-CN` or English fallback).
     pub fn gyro_warning(self, lang: i18n::Lang) -> Option<&'static str> {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.gyro_warning_zh_cn(),
-            _ => self.gyro_warning_en(),
-        }
+        self.warning_key().map(|key| {
+            let text = current_or_fixed(lang, key);
+            if Self::needs_warning_summary(lang, key, text) {
+                current_or_fixed(lang, Self::GYRO_SUMMARY)
+            } else { text }
+        })
     }
 }
 
@@ -917,6 +924,19 @@ mod tests {
         for target in ArmadaControllerTarget::ALL {
             assert!(!target.display_name(i18n::Lang::SimplifiedChinese).is_empty());
             assert!(!target.display_name(i18n::Lang::English).is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_controller_labels_keep_ids_and_warning_capability_in_all_locales() {
+        for target in ArmadaControllerTarget::ALL {
+            assert_eq!(target.display_name(i18n::Lang::English), target.display_name_en());
+            assert_eq!(target.display_name(i18n::Lang::SimplifiedChinese), target.display_name_zh_cn());
+            assert_eq!(target.gyro_warning(i18n::Lang::SimplifiedChinese), target.gyro_warning_zh_cn());
+            for lang in i18n::Lang::ALL {
+                assert!(target.display_name(lang).contains(target.id_str()), "{lang:?}: {target}");
+                assert_eq!(target.gyro_warning(lang).is_none(), target.is_motion_capable());
+            }
         }
     }
 

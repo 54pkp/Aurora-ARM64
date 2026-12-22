@@ -861,25 +861,29 @@ impl ArmadaPowerProfile {
     }
 
     pub const fn label_en(self) -> &'static str {
-        match self {
-            Self::Eco => "Eco",
-            Self::Balanced => "Balanced",
-            Self::Performance => "Performance",
-        }
+        self.catalog_label(i18n::Lang::English)
     }
 
     pub const fn label_zh_cn(self) -> &'static str {
-        match self {
-            Self::Eco => "节能",
-            Self::Balanced => "平衡",
-            Self::Performance => "性能",
-        }
+        self.catalog_label(i18n::Lang::SimplifiedChinese)
     }
 
     pub const fn label(self, lang: i18n::Lang) -> &'static str {
         match lang {
+            i18n::Lang::English => self.label_en(),
             i18n::Lang::SimplifiedChinese => self.label_zh_cn(),
-            _ => self.label_en(),
+            other => self.catalog_label(other),
+        }
+    }
+
+    // The existing const_label adapter resolves fixed_label(lang, key) at
+    // compile time; render loops do not scan TOML or mutate the active locale.
+    const fn catalog_label(self, lang: i18n::Lang) -> &'static str {
+        use super::accessibility::const_label;
+        match self {
+            Self::Eco => const_label!(lang, t!("Eco")),
+            Self::Balanced => const_label!(lang, t!("Balanced|power_profile")),
+            Self::Performance => const_label!(lang, t!("Performance")),
         }
     }
 }
@@ -2226,18 +2230,33 @@ mod tests {
     }
 
     #[test]
-    fn bilingual_labels_and_serde_roundtrip() {
-        assert_eq!(ArmadaPowerProfile::Eco.label(i18n::Lang::English), "Eco");
-        assert_eq!(
-            ArmadaPowerProfile::Eco.label(i18n::Lang::SimplifiedChinese),
-            "节能"
-        );
+    fn five_language_profile_labels_governor_identifiers_and_serde_roundtrip() {
+        use i18n::Lang;
+        const BALANCED_EN: &str = ArmadaPowerProfile::Balanced.label(Lang::English);
+        assert_eq!(BALANCED_EN, "Balanced");
+        for active in Lang::ALL {
+            crate::builtin::with_language(active, || {
+                for (profile, key, en, zh) in [
+                    (ArmadaPowerProfile::Eco, "Eco", "Eco", "节能"),
+                    (ArmadaPowerProfile::Balanced, "Balanced|power_profile", "Balanced", "平衡"),
+                    (ArmadaPowerProfile::Performance, "Performance", "Performance", "性能"),
+                ] {
+                    assert_eq!(profile.label_en(), en);
+                    assert_eq!(profile.label_zh_cn(), zh, "missing or changed zh-CN key: {key}");
+                    assert_eq!(profile.label(Lang::SimplifiedChinese), zh);
+                    let value = profile.label(active);
+                    assert!(!value.is_empty() && !value.contains('|'));
+                    assert_eq!(value, i18n::tr(key), "{key}: {active:?}");
+                }
+                assert_eq!(i18n::language(), active);
+            });
+        }
         for (governor, kernel_name) in [
             (CpuGovernor::Conservative, "conservative"), (CpuGovernor::Ondemand, "ondemand"),
             (CpuGovernor::Userspace, "userspace"), (CpuGovernor::Performance, "performance"),
             (CpuGovernor::Schedutil, "schedutil"),
         ] {
-            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for lang in Lang::ALL {
                 assert_eq!(governor.label(lang), kernel_name);
                 assert_ne!(governor.label(lang), ArmadaPowerProfile::Performance.label(lang));
                 assert_ne!(governor.label(lang), ArmadaPowerProfile::Balanced.label(lang));

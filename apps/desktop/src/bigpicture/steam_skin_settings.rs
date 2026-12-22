@@ -7,6 +7,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::Lang;
+use crate::bigpicture::system::accessibility::fixed_label;
 use ui::{icons, widgets as w};
 
 use super::paint;
@@ -133,81 +134,56 @@ pub enum SteamSettingsCategory {
     Store,
 }
 
+// Mark a literal for the t! coverage scanner without translating it into the
+// process language. The same key feeds the explicit and current-language paths.
+macro_rules! catalog_key {
+    (t!($key:literal)) => { $key };
+}
+
 impl SteamSettingsCategory {
-    /// English title matching SteamOS Game Mode.
-    pub const fn title_en(self) -> &'static str {
+    const fn title_key(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::System => "System",
-            Self::Security => "Security",
-            Self::Internet => "Internet",
-            Self::Notifications => "Notifications",
-            Self::Display => "Display",
-            Self::Power => "Power",
-            Self::Audio => "Audio",
-            Self::Bluetooth => "Bluetooth",
-            Self::Controller => "Controller",
-            Self::Keyboard => "Keyboard",
-            Self::Customization => "Customization",
-            Self::Accessibility => "Accessibility",
-            Self::Downloads => "Downloads",
-            Self::Storage => "Storage",
-            Self::Library => "Library",
-            Self::Overlay => "In Game",
-            Self::Account => "Account",
+            Self::General => catalog_key!(t!("General")),
+            Self::System => catalog_key!(t!("System")),
+            Self::Security => catalog_key!(t!("Security|gap19-title")),
+            Self::Internet => catalog_key!(t!("Internet")),
+            Self::Notifications => catalog_key!(t!("Notifications")),
+            Self::Display => catalog_key!(t!("Display")),
+            Self::Power => catalog_key!(t!("Power")),
+            Self::Audio => catalog_key!(t!("Audio")),
+            Self::Bluetooth => catalog_key!(t!("Bluetooth")),
+            Self::Controller => catalog_key!(t!("Controller")),
+            Self::Keyboard => catalog_key!(t!("Keyboard")),
+            Self::Customization => catalog_key!(t!("Customization")),
+            Self::Accessibility => catalog_key!(t!("Accessibility")),
+            Self::Downloads => catalog_key!(t!("Downloads")),
+            Self::Storage => catalog_key!(t!("Storage")),
+            Self::Library => catalog_key!(t!("Library")),
+            Self::Overlay => catalog_key!(t!("In Game")),
+            Self::Account => catalog_key!(t!("Account")),
             #[cfg(target_os = "linux")]
-            Self::Compatibility => "Compatibility",
-            Self::GameRecording => "Game Recording",
-            Self::FriendsChat => "Friends & Chat",
-            Self::Home => "Home",
-            Self::Interface => "Interface",
-            Self::Cloud => "Cloud",
-            Self::Family => "Family",
-            Self::RemotePlay => "Remote Play",
-            Self::Store => "Store",
+            Self::Compatibility => catalog_key!(t!("Compatibility")),
+            Self::GameRecording => catalog_key!(t!("Game Recording")),
+            Self::FriendsChat => catalog_key!(t!("Friends & Chat")),
+            Self::Home => catalog_key!(t!("Home")),
+            Self::Interface => catalog_key!(t!("Interface")),
+            Self::Cloud => catalog_key!(t!("Cloud|settings_rail")),
+            Self::Family => catalog_key!(t!("Family")),
+            Self::RemotePlay => catalog_key!(t!("Remote Play")),
+            Self::Store => catalog_key!(t!("Store")),
         }
     }
 
-    /// Simplified Chinese (`zh-CN`) title matching SteamOS Game Mode.
-    pub const fn title_zh(self) -> &'static str {
-        match self {
-            Self::General => "通用",
-            Self::System => "系统",
-            Self::Security => "安全性",
-            Self::Internet => "互联网",
-            Self::Notifications => "通知",
-            Self::Display => "显示",
-            Self::Power => "电源",
-            Self::Audio => "音频",
-            Self::Bluetooth => "蓝牙",
-            Self::Controller => "控制器",
-            Self::Keyboard => "键盘",
-            Self::Customization => "自定义",
-            Self::Accessibility => "辅助功能",
-            Self::Downloads => "下载",
-            Self::Storage => "存储空间",
-            Self::Library => "库",
-            Self::Overlay => "游戏中",
-            Self::Account => "账号",
-            #[cfg(target_os = "linux")]
-            Self::Compatibility => "兼容性",
-            Self::GameRecording => "游戏录制",
-            Self::FriendsChat => "好友与聊天",
-            Self::Home => "主页",
-            Self::Interface => "界面",
-            Self::Cloud => "云",
-            Self::Family => "家庭",
-            Self::RemotePlay => "远程畅玩",
-            Self::Store => "商店",
-        }
-    }
+    /// English and Simplified Chinese compatibility accessors remain const.
+    pub const fn title_en(self) -> &'static str { self.title(Lang::English) }
+    pub const fn title_zh(self) -> &'static str { self.title(Lang::SimplifiedChinese) }
 
-    /// Localized category title (`zh-CN` for `Lang::SimplifiedChinese`, English otherwise).
-    pub const fn title(self, lang: Lang) -> &'static str {
-        match lang {
-            Lang::SimplifiedChinese => self.title_zh(),
-            _ => self.title_en(),
-        }
+    /// Resolve the requested locale without changing the application's language.
+    pub const fn title(self, lang: Lang) -> &'static str { fixed_label(lang, self.title_key()) }
+
+    /// The live rail uses the translator's indexed lookup, not a catalog scan per frame.
+    fn painted_title(self, lang: Lang) -> &'static str {
+        if lang == i18n::language() { i18n::tr(self.title_key()) } else { self.title(lang) }
     }
 
     /// Bundled Phosphor icon glyph from `ui::icons` (guaranteed zero-tofu PUA scalar).
@@ -437,7 +413,7 @@ pub(super) fn paint_settings_rail_row(
             painter,
             pos2(text_x, center_y),
             Align2::LEFT_CENTER,
-            category.title(lang),
+            category.painted_title(lang),
             font,
             text_color,
             max_text_w,
@@ -740,6 +716,22 @@ mod tests {
     fn account_category_uses_the_account_catalog_spelling() {
         assert_eq!(SteamSettingsCategory::Account.title(Lang::SimplifiedChinese), "账号");
         assert_eq!(SteamSettingsCategory::Account.title(Lang::English), "Account");
+    }
+
+    #[test]
+    fn rail_homographs_keep_their_context_without_showing_the_key_suffix() {
+        use SteamSettingsCategory::*;
+        assert_eq!(Security.title_key(), "Security|gap19-title");
+        assert_eq!(Cloud.title_key(), "Cloud|settings_rail");
+        assert_eq!(Overlay.title_en(), "In Game");
+        assert_eq!(Cloud.title_en(), "Cloud");
+        for lang in Lang::ALL {
+            for category in [Account, Security, Cloud, Overlay] {
+                let title = category.title(lang);
+                assert!(!title.is_empty() && !title.contains('|'));
+                assert_eq!(category.painted_title(lang), title);
+            }
+        }
     }
 
     #[test]

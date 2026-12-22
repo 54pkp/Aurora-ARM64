@@ -447,7 +447,9 @@ pub(super) fn controller_calibration_active(bp: &BigPicture) -> bool {
     controller_calibration_scope(bp) && bp.settings.controller_calibration_parent.is_some()
 }
 
-pub(super) fn panel_text(text: controller_wizard::Text) -> &'static str { i18n::tr(text.0) }
+// Guide cards and wizard steps already resolve the UI language. The Steam-skin
+// painter and the standard row builder both consume the same display value.
+pub(super) fn panel_text(text: controller_wizard::Text) -> &'static str { text }
 
 pub(super) fn panel_title(panel: ControllerPanel) -> &'static str {
     match panel {

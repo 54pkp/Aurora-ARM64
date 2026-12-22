@@ -1327,66 +1327,39 @@ fn rotation_degrees_label(rotation_mask: u64) -> Option<&'static str> {
 }
 
 pub(super) fn format_scanout_summary_for_lang(scanout: DirectScanoutStatus, lang: i18n::Lang) -> String {
-    let zh = lang == i18n::Lang::SimplifiedChinese;
+    use crate::bigpicture::system::{accessibility::label_for, hardware_info::telemetry_text};
     match scanout {
         DirectScanoutStatus::HardwareDirect {
             rotation_mask,
             buffer: [bw, bh],
             destination: [dw, dh],
         } => {
-            let label = t!("Hardware direct scanout");
+            let label = label_for!(lang, t!("Hardware direct scanout|DRM evidence"));
             match rotation_degrees_label(rotation_mask) {
                 Some(deg) => format!("{label} · {bw}×{bh} → {dw}×{dh} ({deg})"),
                 None => format!("{label} · {bw}×{bh} → {dw}×{dh}"),
             }
         }
         DirectScanoutStatus::GpuComposite { buffer: [bw, bh] } => {
-            format!("{} · {bw}×{bh}", t!("GPU composite"))
+            let label = label_for!(lang, t!("GPU composite|DRM evidence"));
+            format!("{label} · {bw}×{bh}")
         }
-        DirectScanoutStatus::VirtualOutput => {
-            if zh {
-                "虚拟输出（非硬件直出）".to_owned()
-            } else {
-                t!("Virtual output").to_owned()
-            }
-        }
+        DirectScanoutStatus::VirtualOutput => label_for!(lang, t!("Virtual output|scanout evidence")).to_owned(),
         DirectScanoutStatus::Active { confirmed, frames } => {
-            t!("Direct scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames)
+            telemetry_text!(lang, t!("Direct scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames))
         }
         DirectScanoutStatus::Partial { confirmed, frames } => {
-            t!("Partial scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames)
+            telemetry_text!(lang, t!("Partial scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames))
         }
         DirectScanoutStatus::Composited { frames } => {
-            t!("Composited (0/{frames})", frames = frames)
+            telemetry_text!(lang, t!("Composited (0/{frames})", frames = frames))
         }
-        DirectScanoutStatus::Unconfirmed => {
-            if zh {
-                "状态未知/无反馈（未确认）".to_owned()
-            } else {
-                t!("Scanout unconfirmed").to_owned()
-            }
-        }
-        DirectScanoutStatus::NoRecentFrames => {
-            if zh {
-                "状态未知/无反馈（近期无帧）".to_owned()
-            } else {
-                t!("No recent frames").to_owned()
-            }
-        }
+        DirectScanoutStatus::Unconfirmed => label_for!(lang, t!("Scanout unconfirmed|scanout evidence")).to_owned(),
+        DirectScanoutStatus::NoRecentFrames => label_for!(lang, t!("No recent frames|scanout evidence")).to_owned(),
         DirectScanoutStatus::Virtual(frames) => {
-            if zh {
-                format!("虚拟输出（{frames} 帧 · 非硬件直出）")
-            } else {
-                t!("Virtual ({frames} frames)", frames = frames)
-            }
+            telemetry_text!(lang, t!("Virtual ({frames} frames)|scanout evidence", frames = frames))
         }
-        DirectScanoutStatus::Unavailable => {
-            if zh {
-                "状态未知/无反馈".to_owned()
-            } else {
-                "Status unknown / no feedback".to_owned()
-            }
-        }
+        DirectScanoutStatus::Unavailable => label_for!(lang, t!("Status unknown / no feedback")).to_owned(),
     }
 }
 
@@ -3291,7 +3264,7 @@ POWER_SUPPLY_HEALTH=Good";
             }
         );
         let formatted = format_scanout_summary(direct);
-        assert!(formatted.contains(t!("Hardware direct scanout")), "{formatted}");
+        assert!(formatted.contains(t!("Hardware direct scanout|DRM evidence")), "{formatted}");
         assert!(formatted.contains("1920×1080"), "{formatted}");
         assert!(formatted.contains("1080×1920"), "{formatted}");
         assert!(formatted.contains("270°"), "{formatted}");
@@ -3314,7 +3287,7 @@ POWER_SUPPLY_HEALTH=Good";
         let composite = classify_drm_scanout_probe(ScanoutProbeInput::Json(composite_ndjson));
         assert_eq!(composite, DirectScanoutStatus::GpuComposite { buffer: [1080, 1920] });
         let formatted = format_scanout_summary(composite);
-        assert!(formatted.contains(t!("GPU composite")), "{formatted}");
+        assert!(formatted.contains(t!("GPU composite|DRM evidence")), "{formatted}");
         assert!(formatted.contains("1080×1920"), "{formatted}");
 
         // Active overlay plane on the same CRTC downgrades from single-plane direct scanout to GPU composite.
@@ -3365,7 +3338,7 @@ POWER_SUPPLY_HEALTH=Good";
             classify_drm_scanout_probe(ScanoutProbeInput::VirtualOutput),
             DirectScanoutStatus::VirtualOutput
         );
-        assert_eq!(format_scanout_summary(DirectScanoutStatus::VirtualOutput), t!("Virtual output"));
+        assert_eq!(format_scanout_summary(DirectScanoutStatus::VirtualOutput), t!("Virtual output|scanout evidence"));
         assert_eq!(
             classify_drm_scanout_probe(ScanoutProbeInput::TimedOut),
             DirectScanoutStatus::Unavailable
@@ -3572,6 +3545,35 @@ POWER_SUPPLY_POWER_NOW=72433729";
         );
         assert!(zh_virt_frames.contains("虚拟输出"), "{zh_virt_frames}");
         assert!(zh_virt_frames.contains("60"), "{zh_virt_frames}");
+    }
+
+    #[test]
+    fn explicit_locales_keep_scanout_evidence_separate() {
+        use i18n::Lang::*;
+        let cases = [
+            (English, "Status unknown / no feedback", "Virtual (17 frames)", "Hardware direct scanout", "GPU composite"),
+            (SimplifiedChinese, "状态未知/无反馈", "虚拟输出（17 帧 · 非硬件直出）", "硬件直接扫描输出", "GPU 合成"),
+            (Spanish, "Estado desconocido / sin información", "Salida virtual (fotogramas: 17; sin salida directa por hardware)", "Salida directa por hardware", "Composición por GPU"),
+            (French, "État inconnu / aucun retour", "Sortie virtuelle (images : 17 ; sans affichage direct matériel)", "Affichage direct matériel", "Composition par GPU"),
+            (Russian, "Состояние неизвестно / нет данных", "Виртуальный вывод (кадров: 17; без прямого аппаратного вывода)", "Прямой аппаратный вывод", "Композиция на GPU"),
+        ];
+        for (lang, missing, virtual_frames, direct, gpu) in cases {
+            use DirectScanoutStatus::*;
+            let line = |status| format_scanout_summary_for_lang(status, lang);
+            assert_eq!(line(Unavailable), missing);
+            assert_eq!(line(Virtual(17)), virtual_frames);
+            assert_ne!(line(Unconfirmed), line(NoRecentFrames));
+            assert_ne!(line(VirtualOutput), line(Unavailable));
+            let hw = HardwareDirect { rotation_mask: 8, buffer: [1920, 1080], destination: [1080, 1920] };
+            assert_eq!(line(hw), format!("{direct} · 1920×1080 → 1080×1920 (270°)"));
+            assert_eq!(line(GpuComposite { buffer: [640, 480] }), format!("{gpu} · 640×480"));
+            assert!(line(Active { confirmed: 7, frames: 7 }).contains("7/7"));
+            assert!(line(Partial { confirmed: 3, frames: 7 }).contains("3/7"));
+            assert!(line(Composited { frames: 7 }).contains("0/7"));
+            for state in [VirtualOutput, Virtual(17), Unavailable, Unconfirmed, NoRecentFrames] {
+                assert!(!state.is_hardware_direct());
+            }
+        }
     }
 
     #[test]

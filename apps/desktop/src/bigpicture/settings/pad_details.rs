@@ -1,6 +1,7 @@
 //! Controller detail pages, editable back paddles, ergonomics and slot ordering
 //! inside the existing controller settings list.
-use super::{ChoiceChange, Row, choice, keyed_menu_step, menu_step, step_act, step_index};
+use super::{Action, ChoiceChange, Row, choice, keyed_menu_step, menu_step, step_act, step_index};
+use super::system::report_settings_save;
 use client::pads::haptics::{
     ControllerErgonomicsProfile, StickResponseCurve,
 };
@@ -58,6 +59,16 @@ fn ergonomics_store() -> &'static Mutex<ControllerErgonomicsProfile> {
     STORE.get_or_init(|| Mutex::new(load_ergonomics_from_path(&ergonomics_path())))
 }
 
+#[test]
+fn controller_ergonomics_save_failure_warns_and_keeps_live_profile() {
+    let mut live = ControllerErgonomicsProfile::default();
+    live.rumble.intensity_pct = 70;
+    super::system::check_settings_save_receipt("controller ergonomics", |p| save_ergonomics_to_path(p, &live), |json| {
+        assert_eq!(ControllerErgonomicsProfile::from_json(json).unwrap().rumble.intensity_pct, 70);
+    });
+    assert_eq!(live.rumble.intensity_pct, 70);
+}
+
 pub(super) fn ergonomics_profile() -> ControllerErgonomicsProfile {
     ergonomics_store()
         .lock()
@@ -65,15 +76,22 @@ pub(super) fn ergonomics_profile() -> ControllerErgonomicsProfile {
         .clamped()
 }
 
+/// Apply the session change first, independently of whether it can be saved.
 pub(super) fn update_ergonomics(change: impl FnOnce(&mut ControllerErgonomicsProfile)) -> ControllerErgonomicsProfile {
     let mut guard = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
     change(&mut guard);
     *guard = guard.clamped();
     let snapshot = guard.clone();
     drop(guard);
-    let _ = save_ergonomics_to_path(&ergonomics_path(), &snapshot);
     client::pads::reload_ergonomics(snapshot.clone());
     snapshot
+}
+
+fn persist_ergonomics_change(
+    change: impl FnOnce(&mut ControllerErgonomicsProfile), emit: impl FnOnce(Action),
+) {
+    let live = update_ergonomics(change);
+    report_settings_save("controller ergonomics", save_ergonomics_to_path(&ergonomics_path(), &live), emit);
 }
 
 struct SlotState {
@@ -142,6 +160,8 @@ pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<Slo
     slots
 }
 
+/// Reorder the live slots only. The settings row persists this change and reports
+/// its receipt separately, so a failed write cannot undo the session order.
 pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool {
     let (moved, order) = {
         let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
@@ -150,9 +170,19 @@ pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool 
         (moved, order)
     };
     if let Some(order) = order {
-        let _ = client::pads::save_slot_order(&order);
+        // A failed write must not leave the controller runtime using the old order.
+        client::pads::reload_slot_order(order);
     }
     moved
+}
+
+fn persist_controller_order_after_move(
+    moved: bool, save: impl FnOnce(&[PhysicalDeviceKey]) -> std::io::Result<()>,
+    emit: impl FnOnce(Action),
+) {
+    if moved {
+        report_settings_save("controller order", save(&client::pads::slot_order()), emit);
+    }
 }
 
 /// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
@@ -182,8 +212,8 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
         current.label(is_zh()).to_owned(),
         idx == 0,
         idx + 1 >= StickResponseCurve::ALL.len(),
-        menu_step(StickResponseCurve::ALL.iter().map(|curve| curve.label(is_zh())), Some(idx), move |_, _, _, change| {
-            update_ergonomics(|p| {
+        menu_step(StickResponseCurve::ALL.iter().map(|curve| curve.label(is_zh())), Some(idx), move |_, f, _, change| {
+            persist_ergonomics_change(|p| {
                 let target = if left { &mut p.left_stick.curve } else { &mut p.right_stick.curve };
                 let cur = StickResponseCurve::ALL
                     .iter()
@@ -191,7 +221,7 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
                     .unwrap_or(0);
                 let next = change.index(StickResponseCurve::ALL.len(), cur);
                 *target = StickResponseCurve::ALL[next];
-            });
+            }, |action| f.actions.push(action));
         }),
     )
 }
@@ -229,9 +259,9 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
         format!("{}%", steps[idx]),
         idx == 0,
         idx + 1 >= steps.len(),
-        step_act(move |_, _, _, delta| {
+        step_act(move |_, f, _, delta| {
             let steps: &[u8] = if full_pull { &FULL_STEPS } else { &SOFT_STEPS };
-            update_ergonomics(|p| {
+            persist_ergonomics_change(|p| {
                 let raw = if full_pull {
                     (p.left_trigger.full_pull_threshold * 100.0).round() as u8
                 } else {
@@ -252,7 +282,7 @@ pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
                     p.left_trigger.soft_pull_threshold = val;
                     p.right_trigger.soft_pull_threshold = val;
                 }
-            });
+            }, |action| f.actions.push(action));
         }),
     )
 }
@@ -266,11 +296,11 @@ pub(super) fn ui_haptics_row() -> Row {
     let index = levels.iter().position(|level| *level == now).unwrap_or(0);
     choice("ctrl-ui-haptics", zh("Interface haptics", "界面触感"), "",
         now.label(is_zh()).to_owned(), index == 0, index + 1 == levels.len(),
-        menu_step(levels.map(|level| level.label(is_zh())), Some(index), move |_, _, _, change| {
-            update_ergonomics(|p| {
+        menu_step(levels.map(|level| level.label(is_zh())), Some(index), move |_, f, _, change| {
+            persist_ergonomics_change(|p| {
                 let index = levels.iter().position(|level| *level == p.rumble.ui_haptics).unwrap_or(0);
                 p.rumble.ui_haptics = levels[change.index(levels.len(), index)];
-            });
+            }, |action| f.actions.push(action));
         }))
 }
 
@@ -290,13 +320,13 @@ pub(super) fn rumble_intensity_row() -> Row {
         format!("{}%", step * 10),
         step == 0,
         step >= 10,
-        step_act(|_, _, _, delta| {
-            update_ergonomics(|p| {
+        step_act(|_, f, _, delta| {
+            persist_ergonomics_change(|p| {
                 let cur = (p.rumble.intensity_pct / 10).min(10) as usize;
                 let next = step_index(11, cur, delta, delta > 1);
                 p.rumble.intensity_pct = (next as u8) * 10;
                 p.rumble.enabled = p.rumble.intensity_pct > 0;
-            });
+            }, |action| f.actions.push(action));
         }),
     )
 }
@@ -327,12 +357,14 @@ pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) 
         slot.slot + 1 >= total,
         keyed_menu_step(slots.iter().map(|entry| (
             entry.physical_key.as_str().to_owned(), format!("P{} · {}", entry.slot + 1, entry.name)
-        )), Some(slot_index), move |_, _, _, change| {
+        )), Some(slot_index), move |_, f, _, change| {
             let target = match change {
                 ChoiceChange::Step(delta) => step_index(total, slot_index, delta, false),
                 ChoiceChange::Pick(i) => i,
             };
-            reorder_controller_slot(slot_index, target);
+            let moved = reorder_controller_slot(slot_index, target);
+            persist_controller_order_after_move(moved, client::pads::save_slot_order,
+                |action| f.actions.push(action));
         }),
     ))
 }
@@ -904,6 +936,21 @@ mod tests {
         assert_eq!(reordered[0].physical_key, second_key);
         assert_eq!(reordered[1].physical_key, first_key);
         assert_eq!(client::pads::slot_order().first(), Some(&second_key));
+
+        // Exercise the live reorder receipt using a real, isolated write error.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"unchanged").unwrap();
+        let mut actions = Vec::new();
+        persist_controller_order_after_move(true, |order| {
+            assert_eq!(order.first(), Some(&second_key));
+            std::fs::write(blocker.join("slots.json"), b"fixture")
+        }, |a| actions.push(a));
+        assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+            if message == t!("Settings applied for this session, but failed to save to disk.")));
+        assert_eq!(client::pads::slot_order().first(), Some(&second_key));
+        assert_eq!(std::fs::read(blocker).unwrap(), b"unchanged");
+        persist_controller_order_after_move(false, |_| panic!("no move must not write"), |_| panic!("no move must be quiet"));
         let Row::Choice { key, .. } = controller_order_row(&reordered, 0).expect("two physical pads") else {
             panic!("reorder uses the live Choice row");
         };

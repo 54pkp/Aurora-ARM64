@@ -18,9 +18,9 @@ const buttonNames = {
   start: "START", select: "SELECT",
 };
 export const padEvent = "aurora-gamepad";
-const selector = "button,input,textarea,select,[tabindex],a[href],[role=button]";
+const selector = "button,input,textarea,select,[tabindex],a[href],[role=button],[role=tab]";
 const layers = [];
-let editing, press, marked, virtualFocus = false;
+let editing, press, marked, focusAttempt, virtualFocus = false;
 const observed = new WeakSet();
 let panelTarget, returning = false, suspended, pendingTarget;
 const inRoute = () => globalThis.Router?.currentPath != null;
@@ -106,10 +106,12 @@ export function recoverRouteFocus(records) {
 
 // An offscreen WebKit page can have a DOM focus target without painting
 // :focus. Keep one explicit gamepad target, including across inactive windows.
-function mark(node, virtual = false) {
-  if (marked === node) return;
+function mark(node, virtual = false, blurPrevious = virtualFocus) {
+  if (marked === node) {
+    if (!virtual) virtualFocus = false;
+    return false;
+  }
   const previous = marked;
-  const wasVirtual = virtualFocus;
   previous?.removeAttribute("data-decky-focus");
   marked = node;
   rememberPanelTarget(node);
@@ -117,13 +119,13 @@ function mark(node, virtual = false) {
   node?.setAttribute("data-decky-focus", "");
   // Only supply gamepad callbacks when the window did not emit native focus.
   // Never synthesize text input, DOM blur commits or activation on navigation.
-  if (wasVirtual && previous) previous.dispatchEvent(new FocusEvent("aurora-blur", {
+  if (blurPrevious && previous) previous.dispatchEvent(new FocusEvent("aurora-blur", {
     bubbles: true, relatedTarget: node,
   }));
   if (virtual && node) node.dispatchEvent(new FocusEvent("aurora-focus", {
     bubbles: true, relatedTarget: previous,
   }));
-  dirty();
+  return true;
 }
 function currentFocus(root = scope()) {
   return marked && root?.contains(marked) && usable(marked) ? marked : document.activeElement;
@@ -139,8 +141,17 @@ export function focusWithin(element) {
 function observeFocus(root) {
   if (observed.has(root)) return;
   observed.add(root);
+  root.addEventListener("focusout", event => {
+    if (focusAttempt?.root === root && event.target === focusAttempt.previous) focusAttempt.nativeBlurred = true;
+    // The native handler will clear this control's React focus state.
+    if (event.target === marked) virtualFocus = false;
+  }, true);
   root.addEventListener("focusin", event => {
-    if (visible && scope() === root && usable(event.target)) mark(event.target);
+    if (!visible || scope() !== root || !usable(event.target)) return;
+    const attempt = focusAttempt?.root === root ? focusAttempt : null;
+    if (attempt?.node === event.target) attempt.nativeFocused = true;
+    const blurPrevious = attempt && attempt.previous === marked ? !attempt.nativeBlurred : virtualFocus;
+    if (mark(event.target, false, blurPrevious)) dirty();
   }, true);
 }
 
@@ -156,11 +167,18 @@ export function focus(node) {
   const root = scope();
   observeFocus(root);
   const previous = marked;
-  node.focus({preventScroll: true});
+  // A plugin can redirect or nest focus calls. Keep native delivery local
+  // to this attempt, and count blur only for the control we are leaving.
+  const outer = focusAttempt;
+  const attempt = {root, node, previous, nativeFocused: false, nativeBlurred: false};
+  focusAttempt = attempt;
+  try { node.focus({preventScroll: true}); }
+  finally { focusAttempt = outer; }
   // Respect a plugin that redirected focus in its own handler.
   if (marked !== previous && marked !== node) return false;
   if (!usable(node) || scope() !== root) return false;
-  mark(node, true);
+  const {nativeFocused, nativeBlurred} = attempt;
+  if (!nativeFocused && flushSync(() => mark(node, true, !nativeBlurred))) dirty();
   node.scrollIntoView({block: "nearest", inline: "nearest"});
   return true;
 }
@@ -184,7 +202,7 @@ export function focusFirst() {
       const child = candidates(active)[0];
       if (child) return takeFocus(active);
     }
-    mark(active);
+    if (active !== marked && flushSync(() => mark(active, true))) dirty();
     active.scrollIntoView({block: "nearest", inline: "nearest"});
     return true;
   }
@@ -264,7 +282,7 @@ export function setView(value) {
       node: new WeakRef(node),
       target: describeTarget(node, document.querySelector(".plugin-content")),
     };
-    mark(null);
+    if (mark(null)) dirty();
     for (const layer of layers.slice().reverse()) layer.dismiss();
   } else {
     const node = suspended?.node.deref();
@@ -381,6 +399,15 @@ export function back() {
   return true;
 }
 
+// Apply relaxed geometry only to direct siblings in an explicit horizontal flow.
+function horizontalFlow(from) {
+  const parent = from.parentElement;
+  if (!parent) return null;
+  if (parent.matches("[data-decky-flow=row],[data-decky-flow=horizontal],[role=tablist]")) return parent;
+  const {display, flexDirection} = getComputedStyle(parent);
+  return display === "flex" && (flexDirection === "row" || flexDirection === "row-reverse") ? parent : null;
+}
+
 // Compare facing edges first. Rows can contain controls of very different widths.
 function neighbor(root, from, key) {
   const horizontal = key === "left" || key === "right";
@@ -389,15 +416,24 @@ function neighbor(root, from, key) {
   const [start, end, low, high] = axis;
   const a = from.getBoundingClientRect();
   const field = !horizontal && from.closest(".dfl-field");
+  const flow = horizontal && horizontalFlow(from);
+  const fallback = [];
   let best, distance = Infinity;
   for (const node of candidates(root)) {
     if (node === from || node.contains(from) || from.contains(node)) continue;
     const b = node.getBoundingClientRect();
     const gap = positive ? b[start] - a[end] : a[start] - b[end];
-    if (gap < -2) continue;
     const cross = Math.max(a[low] - b[high], b[low] - a[high], 0);
-    if (horizontal && cross > 0) continue;
     const center = Math.abs(a[low] + a[high] - b[low] - b[high]) / 2;
+    const sameFlow = flow && node.parentElement === flow;
+    if (sameFlow) {
+      const step = (b.left + b.right - a.left - a.right) * (positive ? 0.5 : -0.5);
+      if (!(step > 0) || cross > 4) continue;
+      // Heavily overlapping controls need a center-ordered fallback, but
+      // never jump to another flex line or move backwards in a reversed row.
+      if (center <= Math.max(4, Math.min(a.height, b.height) / 2)) fallback.push({node, step});
+    }
+    if (gap < (sameFlow ? -6 : -2) || (horizontal && cross > (sameFlow ? 4 : 0))) continue;
     // In a vertical settings list, adjacent rows can align their controls
     // to opposite edges. Use lateral distance only to break same-row ties.
     const lateral = cross * 3 + center * 0.12;
@@ -409,7 +445,7 @@ function neighbor(root, from, key) {
       best = node;
     }
   }
-  return best;
+  return best ?? fallback.sort((x, y) => x.step - y.step)[0]?.node;
 }
 
 function scroll(node, delta) {

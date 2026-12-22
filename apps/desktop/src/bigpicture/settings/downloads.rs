@@ -1,5 +1,6 @@
 //! Download and storage settings.
 use super::*;
+use super::system::{report_settings_save, save_settings_json};
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     let snapshot = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx)));
@@ -333,11 +334,12 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 cur_label,
                 cur_def == 0,
                 cur_def + 1 >= count,
-                menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, _, _, change| {
+                menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, f, _, change| {
                     let next = change.index(lib_paths.len(), cur_def);
                     bp.settings.storage_prefs.default_library_path =
                         Some(lib_paths[next].clone());
-                    save_storage_prefs_to_disk(&bp.settings.storage_prefs);
+                    report_settings_save("storage", save_storage_prefs_to_disk(&bp.settings.storage_prefs),
+                        |action| f.actions.push(action));
                 }),
             ));
         }
@@ -558,11 +560,22 @@ pub(super) fn load_storage_prefs_from_disk() -> StorageUiPrefs {
         .unwrap_or_default()
 }
 
-pub(super) fn save_storage_prefs_to_disk(prefs: &StorageUiPrefs) {
-    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = save_json_atomic(&path, &json);
-    }
+fn save_storage_prefs_to_path(path: &std::path::Path, prefs: &StorageUiPrefs) -> std::io::Result<()> {
+    save_settings_json(path, serde_json::to_string_pretty(prefs))
+}
+
+pub(super) fn save_storage_prefs_to_disk(prefs: &StorageUiPrefs) -> std::io::Result<()> {
+    save_storage_prefs_to_path(&client::store::config_dir().join(STORAGE_PREFS_FILENAME), prefs)
+}
+
+#[test]
+fn default_drive_save_failure_warns_without_changing_session_drive() {
+    let prefs = StorageUiPrefs { default_library_path: Some("selected-library".into()) };
+    super::system::check_settings_save_receipt("storage", |p| save_storage_prefs_to_path(p, &prefs), |json| {
+        let saved: StorageUiPrefs = serde_json::from_str(json).unwrap();
+        assert_eq!(saved.default_library_path, prefs.default_library_path);
+    });
+    assert_eq!(prefs.default_library_path.as_deref(), Some("selected-library"));
 }
 
 pub(super) fn summarize_libraries(

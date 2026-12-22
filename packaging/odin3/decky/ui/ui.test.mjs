@@ -657,6 +657,89 @@ test("offscreen focus moves once without native focusin or animation frames", t 
   assert.deepEqual(events, ["leave", "enter", "activate"]);
 });
 
+test("offscreen no-ring DialogButtons publish horizontal focus before the next bridge call", t => {
+  const {api, h, mount, move, buttons, useState, document} = setup(t);
+  const events = [];
+  const offscreen = node => { if (node) node.focus = () => {}; };
+  function Tabs() {
+    const [chosen, choose] = useState("first");
+    return h(api.Focusable, {"flow-children": "horizontal", onButtonDown: event => {
+      if (["lb", "rb"].includes(event.detail.key)) events.push(event.detail.button);
+    }}, ["first", "second", "third"].map(id => h(api.DialogButton, {
+      key: id, id, role: "tab", noFocusRing: true, ref: offscreen, focusClassName: "highlight",
+      "aria-selected": chosen === id, onClick: () => { events.push("accept:" + id); choose(id); },
+      onGamepadFocus: () => events.push("in:" + id), onGamepadBlur: () => events.push("out:" + id),
+    }, id)));
+  }
+  mount(h(Tabs));
+  const row = buttons();
+  // Synthetic post-layout rectangles for margin-left:-4px and translateY(-1px).
+  row.forEach((node, i) => { node.position = [96 * i, i === 1 ? 19 : 20]; });
+  const assertFocus = id => {
+    assert.equal(document.activeElement, document.body);
+    assert.deepEqual(row.filter(n => n.hasAttribute("data-decky-focus")).map(n => n.textContent), [id]);
+    assert.deepEqual(row.filter(n => n.matches(".highlight") && n.matches(".gpfocus")).map(n => n.textContent), [id]);
+  };
+  assertFocus("first");
+  // Call move directly: an extra flushSync in the test would hide stale React state.
+  move("right"); assertFocus("second");
+  move("right"); assertFocus("third");
+  move("right"); assertFocus("third");
+  move("left"); assertFocus("second");
+  move("accept");
+  assert.equal(row[1].getAttribute("aria-selected"), "true");
+  move("lb"); move("rb"); assertFocus("second");
+  assert.deepEqual(events, ["in:first", "out:first", "in:second", "out:second", "in:third",
+    "out:third", "in:second", "accept:second", api.GamepadButton.BUMPER_LEFT, api.GamepadButton.BUMPER_RIGHT]);
+});
+
+for (const nativeOut of [false, true]) {
+  test("native-marked to offscreen transition supplies exactly the missing blur, nativeOut=" + nativeOut, t => {
+    const {api, h, mount, buttons, move, active, flushSync} = setup(t);
+    const events = [];
+    const ref = node => {
+      if (node) node.focus = () => {
+        if (nativeOut) active().dispatchEvent(new UIEvent("focusout", {relatedTarget: node}));
+      };
+    };
+    mount(h("div", {role: "tablist"},
+      h(api.DialogButton, {noFocusRing: true, onGamepadBlur: () => events.push("lost")}, "native"),
+      h(api.DialogButton, {noFocusRing: true, ref, onGamepadFocus: () => events.push("gained")}, "offscreen")));
+    const [first, second] = buttons();
+    flushSync(() => {}); // settle the initial, real focusin
+    assert.equal(active(), first);
+    second.position = [96, -1];
+    first.addEventListener("aurora-blur", () => events.push("synthetic"));
+    move("right");
+    assert.ok(!first.matches(".gpfocus") && second.matches(".gpfocus"));
+    assert.equal(events.filter(e => e === "synthetic").length, nativeOut ? 0 : 1);
+    assert.deepEqual(events.filter(e => e !== "synthetic"), ["lost", "gained"]);
+  });
+}
+
+test("focusFirst adopts a preselected offscreen element with synchronous React focus", t => {
+  const {api, h, mount, buttons} = setup(t);
+  let entered = 0;
+  mount(h(api.DialogButton, {noFocusRing: true, ref: node => {
+    if (node) node.ownerDocument.activeElement = node; // no native focusin
+  }, onGamepadFocus: () => entered++}, "preselected"));
+  assert.ok(buttons()[0].matches(".gpfocus"));
+  assert.equal(entered, 1);
+});
+
+test("visually ordered fallback skips disabled, wrapped and opposite-direction flex siblings", t => {
+  const {api, h, mount, move, buttons, active} = setup(t);
+  mount(h("div", {style: {display: "flex", flexDirection: "row-reverse"}},
+    ["right", "left", "middle", "disabled", "wrapped"].map(id =>
+      h(api.DialogButton, {key: id, disabled: id === "disabled"}, id))));
+  const row = buttons();
+  [[84, 20], [0, 20], [42, 19], [62, 20], [65, 53]].forEach((pos, i) => { row[i].position = pos; });
+  move("left"); assert.equal(active(), row[2]);
+  move("left"); assert.equal(active(), row[1]);
+  move("left"); assert.equal(active(), row[1]);
+  move("right"); assert.equal(active(), row[2]);
+});
+
 test("a delayed dropdown refresh cannot reopen a canceled menu", async t => {
   const {api, h, mount, key, active, document, cancel, useState, flushSync} = setup(t);
   let complete;

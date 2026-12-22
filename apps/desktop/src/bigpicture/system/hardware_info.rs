@@ -1,6 +1,6 @@
 //! SteamOS System Info, Storage Health, and Odin 3 ARM64 Hardware Telemetry models.
 //!
-//! Pure data models, safe sysfs/uevent parsers, and `en` / `zh-CN` formatting helpers
+//! Pure data models, safe sysfs/uevent parsers, and localized formatting helpers
 //! for Steam Game Mode `Settings -> System` parity on Odin 3 ARM64.
 //!
 //! # Safety & Read-Only Guarantees
@@ -9,6 +9,7 @@
 //!   with an enforced `writable == false` invariant; this module never writes to
 //!   `/run/vela-npu/power/` and never starts, stops, or toggles `vela-npu.service`.
 
+use crate::bigpicture::system::accessibility::{const_label, label_for};
 use i18n::Lang;
 
 /// Maximum plausible handheld battery power draw in microwatts (250 W).
@@ -65,14 +66,30 @@ pub(crate) enum DisplayLocale {
     #[default]
     En,
     ZhCn,
+    Es,
+    Fr,
+    Ru,
 }
 
 impl DisplayLocale {
     /// Convert from the workspace [`i18n::Lang`] enum.
     pub(crate) const fn from_lang(lang: Lang) -> Self {
         match lang {
+            Lang::English => Self::En,
             Lang::SimplifiedChinese => Self::ZhCn,
-            Lang::English | Lang::Russian | Lang::French | Lang::Spanish => Self::En,
+            Lang::Spanish => Self::Es,
+            Lang::French => Self::Fr,
+            Lang::Russian => Self::Ru,
+        }
+    }
+
+    const fn lang(self) -> Lang {
+        match self {
+            Self::En => Lang::English,
+            Self::ZhCn => Lang::SimplifiedChinese,
+            Self::Es => Lang::Spanish,
+            Self::Fr => Lang::French,
+            Self::Ru => Lang::Russian,
         }
     }
 
@@ -86,6 +103,44 @@ impl From<Lang> for DisplayLocale {
     fn from(lang: Lang) -> Self {
         Self::from_lang(lang)
     }
+}
+
+/// The active UI uses the normal catalog formatter. Explicit preview/test locales
+/// use the same keys without changing the process-wide language.
+macro_rules! telemetry_text {
+    ($lang:expr, t!($key:literal, $($name:ident = $value:expr),+ $(,)?)) => {{
+        let lang = $lang;
+        if lang == i18n::language() {
+            i18n::t!($key, $($name = $value),+)
+        } else {
+            let template = $crate::bigpicture::system::accessibility::fixed_label(lang, $key);
+            $crate::bigpicture::system::hardware_info::fill_telemetry_template(
+                template, &[$((stringify!($name), ($value).to_string())),+],
+            )
+        }
+    }};
+}
+pub(crate) use telemetry_text;
+
+/// Substitute each catalog slot once. Inserted preset names and filesystem
+/// strings are opaque data, even when they contain text such as "{state}".
+pub(crate) fn fill_telemetry_template(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut tail = template;
+    while let Some((prefix, after)) = tail.split_once('{') {
+        out.push_str(prefix);
+        if let Some((name, rest)) = after.split_once('}') {
+            if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+                out.push_str(value);
+                tail = rest;
+                continue;
+            }
+        }
+        out.push('{');
+        tail = after;
+    }
+    out.push_str(tail);
+    out
 }
 
 /// SteamOS / Aurora system update channel.
@@ -108,15 +163,12 @@ impl UpdateChannel {
         }
     }
 
-    /// Localized label in `en` or `zh-CN`.
+    /// Catalog label for the explicitly requested UI language.
     pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
-        match (self, locale) {
-            (Self::Stable, DisplayLocale::En) => "Stable",
-            (Self::Beta, DisplayLocale::En) => "Beta",
-            (Self::Preview, DisplayLocale::En) => "Preview",
-            (Self::Stable, DisplayLocale::ZhCn) => "稳定版",
-            (Self::Beta, DisplayLocale::ZhCn) => "测试版",
-            (Self::Preview, DisplayLocale::ZhCn) => "预览版",
+        match self {
+            Self::Stable => const_label!(locale.lang(), t!("Stable")),
+            Self::Beta => const_label!(locale.lang(), t!("Beta")),
+            Self::Preview => const_label!(locale.lang(), t!("Preview|update channel")),
         }
     }
 }
@@ -171,10 +223,8 @@ impl OdinSystemSummary {
 
     /// Format labeled rows suitable for the System Info settings section.
     pub(crate) fn format_rows(&self, locale: DisplayLocale) -> Vec<(&'static str, String)> {
-        let unknown = match locale {
-            DisplayLocale::En => "Unknown",
-            DisplayLocale::ZhCn => "未知",
-        };
+        let lang = locale.lang();
+        let unknown = label_for!(lang, t!("Unknown"));
         let value_or = |s: &str| {
             let trimmed = s.trim();
             if trimmed.is_empty() {
@@ -187,7 +237,7 @@ impl OdinSystemSummary {
         // A missing override and older snapshots containing the English display text
         // both use the existing live translation. An installed tool name is data.
         let proton = match self.proton_default.trim() {
-            "" | "Automatic" => i18n::t!("Automatic").to_owned(),
+            "" | "Automatic" => label_for!(lang, t!("Automatic")).to_owned(),
             name => name.to_owned(),
         };
         let os_display = match (self.os_name.trim().is_empty(), self.os_version.trim().is_empty()) {
@@ -197,28 +247,16 @@ impl OdinSystemSummary {
             (true, true) => unknown.to_owned(),
         };
 
-        match locale {
-            DisplayLocale::En => vec![
-                ("OS Version", os_display),
-                ("Kernel", value_or(&self.kernel_release)),
-                ("Compositor", value_or(&self.desktop_compositor)),
-                ("Mesa Driver", value_or(&self.mesa_driver)),
-                ("FEX-Emu", value_or(&self.fex_version)),
-                ("Default Proton", proton),
-                ("Aurora Build", value_or(&self.aurora_build)),
-                ("Update Channel", self.update_channel.label(locale).to_owned()),
-            ],
-            DisplayLocale::ZhCn => vec![
-                ("系统版本", os_display),
-                ("内核版本", value_or(&self.kernel_release)),
-                ("桌面合成器", value_or(&self.desktop_compositor)),
-                ("Mesa 驱动", value_or(&self.mesa_driver)),
-                ("FEX-Emu 版本", value_or(&self.fex_version)),
-                ("默认 Proton", proton),
-                ("Aurora 构建", value_or(&self.aurora_build)),
-                ("更新通道", self.update_channel.label(locale).to_owned()),
-            ],
-        }
+        vec![
+            (label_for!(lang, t!("OS Version")), os_display),
+            (label_for!(lang, t!("Kernel")), value_or(&self.kernel_release)),
+            (label_for!(lang, t!("Compositor|system info")), value_or(&self.desktop_compositor)),
+            (label_for!(lang, t!("Mesa Driver")), value_or(&self.mesa_driver)),
+            (label_for!(lang, t!("FEX-Emu|system info")), value_or(&self.fex_version)),
+            (label_for!(lang, t!("Default Proton")), proton),
+            (label_for!(lang, t!("Aurora Build")), value_or(&self.aurora_build)),
+            (label_for!(lang, t!("Update Channel")), self.update_channel.label(locale).to_owned()),
+        ]
     }
 }
 
@@ -250,27 +288,18 @@ impl BatteryStatus {
         }
     }
 
-    /// Localized label in `en` or `zh-CN`.
+    /// Catalog label for the explicitly requested UI language.
     pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
-        match (self, locale) {
+        match self {
             #[cfg(any(test, target_os = "linux"))]
-            (Self::Charging, DisplayLocale::En) => "Charging",
+            Self::Charging => const_label!(locale.lang(), t!("Charging")),
             #[cfg(any(test, target_os = "linux"))]
-            (Self::Discharging, DisplayLocale::En) => "Discharging",
+            Self::Discharging => const_label!(locale.lang(), t!("Discharging|battery status")),
             #[cfg(any(test, target_os = "linux"))]
-            (Self::Full, DisplayLocale::En) => "Full",
+            Self::Full => const_label!(locale.lang(), t!("Full|battery status")),
             #[cfg(any(test, target_os = "linux"))]
-            (Self::NotCharging, DisplayLocale::En) => "Not Charging",
-            (Self::Unknown, DisplayLocale::En) => "Unknown",
-            #[cfg(any(test, target_os = "linux"))]
-            (Self::Charging, DisplayLocale::ZhCn) => "充电中",
-            #[cfg(any(test, target_os = "linux"))]
-            (Self::Discharging, DisplayLocale::ZhCn) => "放电中",
-            #[cfg(any(test, target_os = "linux"))]
-            (Self::Full, DisplayLocale::ZhCn) => "已充满",
-            #[cfg(any(test, target_os = "linux"))]
-            (Self::NotCharging, DisplayLocale::ZhCn) => "未在充电",
-            (Self::Unknown, DisplayLocale::ZhCn) => "未知",
+            Self::NotCharging => const_label!(locale.lang(), t!("Not Charging")),
+            Self::Unknown => const_label!(locale.lang(), t!("Unknown")),
         }
     }
 }
@@ -328,24 +357,18 @@ impl BatteryHealthTelemetry {
         Some(f32::from(deci) / 10.0)
     }
 
-    /// Format a single-line human-readable battery health summary in `en` or `zh-CN`.
+    /// Format a single-line human-readable battery health summary in the requested UI language.
     pub(crate) fn format_summary(&self, locale: DisplayLocale) -> String {
         let mut parts: Vec<String> = vec![self.status.label(locale).to_owned()];
 
         if let Some(health) = self.health_percent() {
-            match locale {
-                DisplayLocale::En => parts.push(format!("Health {health}%")),
-                DisplayLocale::ZhCn => parts.push(format!("健康度 {health}%")),
-            }
+            parts.push(telemetry_text!(locale.lang(), t!("Health {health}%", health = health)));
         }
         if let Some(w) = self.watts() {
             parts.push(format!("{w:.1}\u{00a0}W"));
         }
         if let Some(cycles) = self.cycle_count {
-            match locale {
-                DisplayLocale::En => parts.push(format!("{cycles} cycles")),
-                DisplayLocale::ZhCn => parts.push(format!("{cycles} 次循环")),
-            }
+            parts.push(telemetry_text!(locale.lang(), t!("{cycles} cycles", cycles = cycles)));
         }
         if let Some(temp) = self.temperature_celsius() {
             parts.push(format!("{temp:.1}\u{00a0}°C"));
@@ -517,15 +540,12 @@ pub(crate) enum StorageKind {
 }
 
 impl StorageKind {
-    /// Localized label in `en` or `zh-CN`.
+    /// Catalog label for the explicitly requested UI language.
     pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
-        match (self, locale) {
-            (Self::InternalStorage, DisplayLocale::En) => "Internal Storage",
-            (Self::MicroSd, DisplayLocale::En) => "microSD Card",
-            (Self::ExternalUsb, DisplayLocale::En) => "External USB",
-            (Self::InternalStorage, DisplayLocale::ZhCn) => "内部存储",
-            (Self::MicroSd, DisplayLocale::ZhCn) => "microSD 卡",
-            (Self::ExternalUsb, DisplayLocale::ZhCn) => "外接 USB 存储",
+        match self {
+            Self::InternalStorage => const_label!(locale.lang(), t!("Internal Storage")),
+            Self::MicroSd => const_label!(locale.lang(), t!("microSD Card")),
+            Self::ExternalUsb => const_label!(locale.lang(), t!("External USB")),
         }
     }
 }
@@ -541,17 +561,13 @@ pub(crate) enum DriveHealthLevel {
 }
 
 impl DriveHealthLevel {
-    /// Localized status label in `en` or `zh-CN`.
+    /// Catalog label for the explicitly requested UI language.
     pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
-        match (self, locale) {
-            (Self::Healthy, DisplayLocale::En) => "Healthy",
-            (Self::HighUsage, DisplayLocale::En) => "High Usage",
-            (Self::LowSpace, DisplayLocale::En) => "Low Space",
-            (Self::Unavailable, DisplayLocale::En) => "Unavailable",
-            (Self::Healthy, DisplayLocale::ZhCn) => "健康",
-            (Self::HighUsage, DisplayLocale::ZhCn) => "空间紧张",
-            (Self::LowSpace, DisplayLocale::ZhCn) => "空间不足",
-            (Self::Unavailable, DisplayLocale::ZhCn) => "不可用",
+        match self {
+            Self::Healthy => const_label!(locale.lang(), t!("Healthy")),
+            Self::HighUsage => const_label!(locale.lang(), t!("High Usage")),
+            Self::LowSpace => const_label!(locale.lang(), t!("Low Space")),
+            Self::Unavailable => const_label!(locale.lang(), t!("Unavailable")),
         }
     }
 }
@@ -663,14 +679,9 @@ impl StorageMountSummary {
         } else {
             format!(" · {fs}")
         };
-        match locale {
-            DisplayLocale::En => {
-                format!("{status} · {kind}{fs_part} · {pct:.0}% used ({avail} free)")
-            }
-            DisplayLocale::ZhCn => {
-                format!("{status} · {kind}{fs_part} · 已用 {pct:.0}%（可用 {avail}）")
-            }
-        }
+        let pct = format!("{pct:.0}");
+        telemetry_text!(locale.lang(), t!("{status} · {kind}{fs_part} · {pct}% used ({avail} free)",
+            status = status, kind = kind, fs_part = fs_part, pct = pct, avail = avail))
     }
 }
 
@@ -772,19 +783,16 @@ impl ReadOnlyNpuSummary {
         !self.writable
     }
 
-    /// Format a read-only NPU status summary in `en` or `zh-CN`.
+    /// Format a read-only NPU status summary in the requested UI language.
     pub(crate) fn format_summary(&self, locale: DisplayLocale) -> String {
-        let state = match (self.active, locale) {
-            (true, DisplayLocale::En) => "Active",
-            (false, DisplayLocale::En) => "Inactive",
-            (true, DisplayLocale::ZhCn) => "运行中",
-            (false, DisplayLocale::ZhCn) => "未运行",
+        let lang = locale.lang();
+        let state = if self.active {
+            label_for!(lang, t!("Active|NPU service state"))
+        } else {
+            label_for!(lang, t!("Inactive|NPU service state"))
         };
         let preset = if self.preset_label.trim().is_empty() {
-            match locale {
-                DisplayLocale::En => "Unknown",
-                DisplayLocale::ZhCn => "未知",
-            }
+            label_for!(lang, t!("Unknown"))
         } else {
             self.preset_label.trim()
         };
@@ -806,14 +814,8 @@ impl ReadOnlyNpuSummary {
             format!(" · {}", temps.join(" / "))
         };
 
-        match locale {
-            DisplayLocale::En => {
-                format!("Odin3 NPU Power ({state}, {preset}, Read-Only){temps_suffix}")
-            }
-            DisplayLocale::ZhCn => {
-                format!("Odin3 NPU 功耗（{state}，{preset}，只读）{temps_suffix}")
-            }
-        }
+        telemetry_text!(lang, t!("Odin3 NPU Power ({state}, {preset}, Read-Only){temps_suffix}",
+            state = state, preset = preset, temps_suffix = temps_suffix))
     }
 }
 
@@ -956,5 +958,50 @@ POWER_SUPPLY_TEMP=345
         assert!(!npu.writable());
         assert!(npu.format_summary(DisplayLocale::En).contains("Read-Only"));
         assert!(npu.format_summary(DisplayLocale::ZhCn).contains("只读"));
+    }
+
+    #[test]
+    fn requested_locales_preserve_telemetry_and_raw_identifiers() {
+        let mut system = OdinSystemSummary::default();
+        let battery = BatteryHealthTelemetry {
+            design_capacity_uwh: Some(100), full_capacity_uwh: Some(92),
+            cycle_count: Some(37), status: BatteryStatus::Discharging, ..Default::default()
+        };
+        let mount = StorageMountSummary {
+            kind: StorageKind::MicroSd, total_bytes: 2_000_000_000,
+            available_bytes: 1_000_000_000, filesystem: "fs-{pct}".into(), ..Default::default()
+        };
+        let npu = ReadOnlyNpuSummary::new(true, "{state}/{temps_suffix}", Some(37.0), None, None);
+        let cases = [
+            (Lang::English, "OS Version", "Automatic", "Health 92%", "37 cycles", "microSD Card", "Read-Only"),
+            (Lang::SimplifiedChinese, "系统版本", "自动", "健康度 92%", "37 次循环", "microSD 卡", "只读"),
+            (Lang::Spanish, "Versión del sistema", "Automática", "Salud: 92%", "Ciclos: 37", "Tarjeta microSD", "solo lectura"),
+            (Lang::French, "Version du système", "Automatique", "État de santé : 92 %", "Cycles : 37", "Carte microSD", "lecture seule"),
+            (Lang::Russian, "Версия системы", "Автоматически", "Состояние: 92%", "Циклов: 37", "Карта microSD", "только чтение"),
+        ];
+        for (lang, os, automatic, health, cycles, sd, read_only) in cases {
+            let locale = DisplayLocale::from_lang(lang);
+            assert_eq!(locale.lang(), lang);
+            system.proton_default.clear();
+            let rows = system.format_rows(locale);
+            assert_eq!(rows.len(), 8);
+            assert_eq!(rows[0].0, os);
+            assert_eq!(rows[5].1, automatic);
+            system.proton_default = "GE-Proton-{name}".into();
+            assert_eq!(system.format_rows(locale)[5].1, "GE-Proton-{name}");
+
+            let line = battery.format_summary(locale);
+            assert!(line.contains(health) && line.contains(cycles), "{lang:?}: {line}");
+            let badge = mount.format_drive_health_badge(locale);
+            for part in [sd, "50", "1.0 GB", "fs-{pct}"] {
+                assert!(badge.contains(part), "{lang:?}: {badge}");
+            }
+            let summary = npu.format_summary(locale);
+            for part in [read_only, "{state}/{temps_suffix}", "HMX 37.0\u{00a0}°C"] {
+                assert!(summary.contains(part), "{lang:?}: {summary}");
+            }
+            assert!(!summary.contains("HVX") && !summary.contains("DDR"));
+            assert!(npu.is_read_only() && !npu.writable());
+        }
     }
 }

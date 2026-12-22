@@ -514,10 +514,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             t!("Auto-mute on unplug"),
             t!("Automatically mute built-in speakers when wired or Bluetooth headphones disconnect."),
             bp.settings.audio_prefs.auto_mute_on_unplug,
-            act(|bp, _, ctx| {
+            act(|bp, f, ctx| {
                 bp.settings.audio_prefs.auto_mute_on_unplug =
                     !bp.settings.audio_prefs.auto_mute_on_unplug;
-                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
+                    |action| f.actions.push(action));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -531,7 +532,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             format!("{safe_ceil}%"),
             safe_ceil_idx == 0,
             safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
-            step_act(|bp, _, ctx, delta| {
+            step_act(|bp, f, ctx, delta| {
                 let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
                 let idx = SAFE_VOLUME_STEPS_PCT
                     .iter()
@@ -543,7 +544,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
                 bp.settings.audio_prefs.max_safe_volume_pct = next;
                 bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
-                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
+                    |action| f.actions.push(action));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -558,7 +560,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             act(|bp, f, _| {
                 f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
                 bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
-                save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
+                    |action| f.actions.push(action));
             }),
         ),
     ]);
@@ -1089,11 +1092,70 @@ pub(super) fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
     audio_mixer::AudioUiPrefs::load_from_disk()
 }
 
-pub(super) fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
-    let path = audio_mixer::AudioUiPrefs::default_path();
-    if let Ok(json) = prefs.to_json_string() {
-        let _ = save_json_atomic(&path, &json);
+/// Shared by the settings rows that apply their live value before saving.
+pub(super) fn report_settings_save(
+    area: &'static str, result: std::io::Result<()>, emit: impl FnOnce(Action),
+) {
+    if let Err(err) = result {
+        tracing::warn!(area, kind = ?err.kind(), "failed to persist settings");
+        emit(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
     }
+}
+
+pub(super) fn save_settings_json(
+    path: &std::path::Path, json: serde_json::Result<String>,
+) -> std::io::Result<()> {
+    let json = json.map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    save_json_atomic(path, &json)
+}
+
+fn save_audio_prefs_to_path(
+    path: &std::path::Path, prefs: &audio_mixer::AudioUiPrefs,
+) -> std::io::Result<()> {
+    save_settings_json(path, prefs.to_json_string())
+}
+
+pub(super) fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) -> std::io::Result<()> {
+    save_audio_prefs_to_path(&audio_mixer::AudioUiPrefs::default_path(), prefs)
+}
+
+#[cfg(test)]
+pub(super) fn check_settings_save_receipt(
+    area: &'static str, save: impl Fn(&std::path::Path) -> std::io::Result<()>,
+    check_saved: impl FnOnce(&str),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file cannot host a child even under administrator/root.
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"unchanged").unwrap();
+    let mut actions = Vec::new();
+    report_settings_save(area, save(&blocker.join("prefs.json")), |a| actions.push(a));
+    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+        if message == t!("Settings applied for this session, but failed to save to disk.")));
+    assert_eq!(std::fs::read(blocker).unwrap(), b"unchanged");
+
+    let good = dir.path().join("prefs.json");
+    report_settings_save(area, save(&good), |_| panic!("successful save emitted a warning"));
+    check_saved(&std::fs::read_to_string(good).unwrap());
+}
+
+#[test]
+fn audio_save_failure_warns_without_rolling_back_the_session() {
+    let prefs = audio_mixer::AudioUiPrefs { max_safe_volume_pct: 80, ..Default::default() };
+    check_settings_save_receipt("audio", |p| save_audio_prefs_to_path(p, &prefs), |json| {
+        assert_eq!(audio_mixer::AudioUiPrefs::from_json_str(json).unwrap().max_safe_volume_pct, 80);
+    });
+    assert_eq!(prefs.max_safe_volume_pct, 80);
+}
+
+#[test]
+fn serialization_failure_returns_invalid_data_without_touching_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefs.json");
+    std::fs::write(&path, b"existing").unwrap();
+    let invalid = serde_json::from_str::<String>("{");
+    assert_eq!(save_settings_json(&path, invalid).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(path).unwrap(), b"existing");
 }
 
 pub(super) fn recording_slider_input_delta(

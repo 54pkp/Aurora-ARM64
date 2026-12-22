@@ -76,6 +76,7 @@ pub enum ToastCorner {
     BottomRight,
     TopRight,
     BottomLeft,
+    TopLeft,
 }
 
 /// Per-category notification presentation rule.
@@ -350,7 +351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.json");
         let mut cache = LivePolicyCache::default();
-        for corner in [ToastCorner::BottomLeft, ToastCorner::TopRight, ToastCorner::BottomRight] {
+        for corner in [ToastCorner::BottomRight, ToastCorner::TopRight, ToastCorner::BottomLeft, ToastCorner::TopLeft] {
             let policy = NotificationPolicy { corner, auto_dnd_in_game: true, hide_chat_previews: true,
                 ..Default::default() };
             std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();

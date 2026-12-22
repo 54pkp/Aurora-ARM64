@@ -13,6 +13,10 @@ use std::{
 };
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 
+pub(self) fn ui_language_code() -> &'static str {
+    "en"
+}
+
 // The offline host-check fixture never reads or writes local shortcuts.
 pub(super) mod shortcuts {
     use crate::inventory::Plugin;

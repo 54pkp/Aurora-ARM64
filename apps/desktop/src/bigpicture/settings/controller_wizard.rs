@@ -1,6 +1,8 @@
 //! Navigation shared by the Settings controller guide and calibration wizard.
 //! No settings or device writes occur when entering, advancing, or leaving a page.
 
+use crate::bigpicture::system::accessibility::label_for;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Step {
     LeftStick,
@@ -77,7 +79,7 @@ impl MotionCapture {
     }
 }
 
-pub(super) type Text = (&'static str, &'static str);
+pub(super) type Text = &'static str;
 
 pub(super) struct GuideCard {
     pub title: Text,
@@ -112,64 +114,36 @@ impl GuidePage {
             Review => 5,
         }
     }
-    pub fn card(self) -> GuideCard {
+    pub fn card(self) -> GuideCard { self.card_for(i18n::language()) }
+
+    fn card_for(self, lang: i18n::Lang) -> GuideCard {
         // The captured guide demonstrates input-to-command translation and a per-game binding
         // list. Examples below illustrate those concepts, not the attached controller's bindings.
         match self {
             Input => GuideCard {
-                title: (
-                    "From controller input to game action",
-                    "从手柄输入到游戏动作",
-                ),
-                body: (
-                    "Steam Input translates a physical input into a command that the game understands.",
-                    "Steam 输入会将手柄上的物理输入转换为游戏能识别的指令。",
-                ),
-                example: (
-                    "Press a face button → send a game command.",
-                    "按下手柄面键 → 发送游戏指令。",
-                ),
+                title: label_for!(lang, t!("From controller input to game action")),
+                body: label_for!(lang, t!("Steam Input translates a physical input into a command that the game understands.")),
+                example: label_for!(lang, t!("Press a face button → send a game command.")),
             },
             Commands => GuideCard {
-                title: ("What counts as a command?", "什么是指令？"),
-                body: (
-                    "A command can be a gamepad button, a keyboard key, or a mouse click.",
-                    "指令可以是手柄按键、键盘按键或鼠标点击。",
-                ),
-                example: (
-                    "B button · Enter key · left mouse click",
-                    "手柄 B 键 · 键盘回车键 · 鼠标左键",
-                ),
+                title: label_for!(lang, t!("What counts as a command?")),
+                body: label_for!(lang, t!("A command can be a gamepad button, a keyboard key, or a mouse click.")),
+                example: label_for!(lang, t!("B button · Enter key · left mouse click")),
             },
             Bindings => GuideCard {
-                title: ("Read a binding", "读懂按键映射"),
-                body: (
-                    "The left side is the control you press. The right side is the command the game receives.",
-                    "左边是你按下的手柄部件，右边是游戏收到的指令。",
-                ),
-                example: ("B → Start    X → Space", "B → 开始键    X → 空格键"),
+                title: label_for!(lang, t!("Read a binding")),
+                body: label_for!(lang, t!("The left side is the control you press. The right side is the command the game receives.")),
+                example: label_for!(lang, t!("B → Start    X → Space")),
             },
             PerGame => GuideCard {
-                title: ("Each game has its own layout", "每款游戏都有自己的布局"),
-                body: (
-                    "A layout lists physical controls and their assigned commands. The same button can do something different in another game.",
-                    "布局列出各个手柄部件及其指令。同一按键在不同游戏中的作用可以不同。",
-                ),
-                example: (
-                    "X → Space in one layout; X → gamepad X in another.",
-                    "一种布局：X → 空格键；另一种布局：X → 手柄 X 键。",
-                ),
+                title: label_for!(lang, t!("Each game has its own layout")),
+                body: label_for!(lang, t!("A layout lists physical controls and their assigned commands. The same button can do something different in another game.")),
+                example: label_for!(lang, t!("X → Space in one layout; X → gamepad X in another.")),
             },
             Review => GuideCard {
-                title: ("Choose a command the game supports", "选择游戏支持的指令"),
-                body: (
-                    "If a game expects a keyboard or mouse, use commands it recognizes. This guide has not changed your layout.",
-                    "即使游戏不支持手柄，也可以映射到游戏支持的键鼠指令。此指南没有改动你的布局。",
-                ),
-                example: (
-                    "Controller button → left mouse click → select in game",
-                    "手柄按键 → 鼠标左键 → 在游戏中选择",
-                ),
+                title: label_for!(lang, t!("Choose a command the game supports")),
+                body: label_for!(lang, t!("If a game expects a keyboard or mouse, use commands it recognizes. This guide has not changed your layout.")),
+                example: label_for!(lang, t!("Controller button → left mouse click → select in game")),
             },
         }
     }
@@ -184,12 +158,14 @@ impl Step {
             Haptics => 4,
         }
     }
-    pub fn title(self) -> Text {
+    pub fn title(self) -> Text { self.title_for(i18n::language()) }
+
+    fn title_for(self, lang: i18n::Lang) -> Text {
         match self {
-            LeftStick => ("Left stick deadzone", "左摇杆死区"),
-            RightStick => ("Right stick deadzone", "右摇杆死区"),
-            Gyro => ("Gyro calibration", "陀螺仪校准"),
-            Haptics => ("Haptic settings", "触感设置"),
+            LeftStick => label_for!(lang, t!("Left stick deadzone")),
+            RightStick => label_for!(lang, t!("Right stick deadzone")),
+            Gyro => label_for!(lang, t!("Gyro calibration")),
+            Haptics => label_for!(lang, t!("Haptic settings")),
         }
     }
 }
@@ -238,8 +214,8 @@ mod tests {
             let Some(panel @ Panel::Guide(page)) = next else { panic!("guide ended early") };
             assert_eq!((page.number(), page.illustration()), (idx + 1, expected));
             let card = page.card();
-            for (en, zh) in [card.title, card.body, card.example] {
-                assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            for text in [card.title, card.body, card.example] {
+                assert!(!text.trim().is_empty());
             }
             next = panel.next();
         }
@@ -253,9 +229,12 @@ mod tests {
         for n in 1..=5 {
             let Panel::Guide(g) = p else { panic!() };
             assert_eq!(g.number(), n);
-            let card = g.card();
-            for (en, zh) in [card.title, card.body, card.example] {
-                assert!(!en.is_empty() && !zh.is_empty() && en != zh);
+            let en = g.card_for(i18n::Lang::English);
+            for lang in i18n::Lang::ALL.into_iter().filter(|l| *l != i18n::Lang::English) {
+                let other = g.card_for(lang);
+                for (base, translated) in [(en.title, other.title), (en.body, other.body), (en.example, other.example)] {
+                    assert!(!translated.is_empty() && base != translated, "{lang:?}: {base}");
+                }
             }
             if n < 5 {
                 let next = p.next().unwrap();
@@ -264,7 +243,7 @@ mod tests {
             }
         }
         assert_eq!(p.next(), None);
-        assert!(Bindings.card().example.0.contains("X → Space"));
+        assert!(Bindings.card_for(i18n::Lang::English).example.contains("X → Space"));
     }
 
     #[test]
@@ -329,7 +308,12 @@ mod tests {
             assert_eq!(p, Panel::Calibration(step));
             assert_eq!(p.previous(), previous);
             assert_eq!(step.number(), i + 1);
-            assert!(!step.title().1.is_empty());
+            let en = step.title_for(i18n::Lang::English);
+            assert!(!step.title().is_empty());
+            for lang in i18n::Lang::ALL.into_iter().filter(|l| *l != i18n::Lang::English) {
+                let other = step.title_for(lang);
+                assert!(!other.is_empty() && other != en, "{lang:?}: {en}");
+            }
             previous = Some(p);
             current = p.next();
         }

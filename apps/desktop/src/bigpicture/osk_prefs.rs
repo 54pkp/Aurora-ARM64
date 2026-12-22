@@ -36,6 +36,33 @@ pub const OSK_PREFS_FILENAME: &str = "osk_prefs.json";
 /// Maximum size in bytes accepted when loading `osk_prefs.json`.
 const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
 
+/// Each key is declared once, literally, for both the translator and the
+/// coverage scanner. Explicit-language callers never change the active locale.
+macro_rules! osk_display_names {
+    ($($variant:ident => t!($key:literal)),+ $(,)?) => {
+        pub const fn display_name_en(self) -> &'static str {
+            match self { $(Self::$variant => $key),+ }
+        }
+
+        // Retain the existing const accessor, not a second translation table.
+        pub const fn display_name_zh_cn(self) -> &'static str {
+            crate::bigpicture::system::accessibility::fixed_label(
+                i18n::Lang::SimplifiedChinese, self.display_name_en(),
+            )
+        }
+
+        pub fn display_name(self, lang: i18n::Lang) -> &'static str {
+            if lang == i18n::language() {
+                match self { $(Self::$variant => i18n::t!($key)),+ }
+            } else if lang == i18n::Lang::SimplifiedChinese {
+                self.display_name_zh_cn()
+            } else {
+                crate::bigpicture::system::accessibility::fixed_label(lang, self.display_name_en())
+            }
+        }
+    };
+}
+
 /// Visual theme preset for the Big Picture on-screen keyboard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OskThemePreset {
@@ -54,29 +81,11 @@ impl OskThemePreset {
         Self::OdinDark,
     ];
 
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::SteamDeckDefault => "Steam Deck Default",
-            Self::NightShift => "Night Shift",
-            Self::HighContrast => "High Contrast",
-            Self::OdinDark => "Odin Dark",
-        }
-    }
-
-    pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::SteamDeckDefault => "Steam Deck 默认",
-            Self::NightShift => "夜间护眼",
-            Self::HighContrast => "高对比度",
-            Self::OdinDark => "Odin 深邃暗黑",
-        }
-    }
-
-    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
-        }
+    osk_display_names! {
+        SteamDeckDefault => t!("Steam Deck Default"),
+        NightShift => t!("Night Shift"),
+        HighContrast => t!("High Contrast"),
+        OdinDark => t!("Odin Dark"),
     }
 }
 
@@ -92,27 +101,10 @@ pub enum OskPositionMode {
 impl OskPositionMode {
     pub const ALL: [Self; 3] = [Self::AutoAvoidFocus, Self::DockBottom, Self::DockTop];
 
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::AutoAvoidFocus => "Auto (Avoid Focus)",
-            Self::DockBottom => "Dock Bottom",
-            Self::DockTop => "Dock Top",
-        }
-    }
-
-    pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::AutoAvoidFocus => "自动避让输入框",
-            Self::DockBottom => "固定底部",
-            Self::DockTop => "固定顶部",
-        }
-    }
-
-    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
-        }
+    osk_display_names! {
+        AutoAvoidFocus => t!("Auto (Avoid Focus)"),
+        DockBottom => t!("Dock Bottom"),
+        DockTop => t!("Dock Top"),
     }
 }
 
@@ -145,27 +137,10 @@ impl OskInputLanguage {
         }
     }
 
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::ZhCnPinyin => "Chinese (Pinyin)",
-            Self::EnUsQwerty => "English (US QWERTY)",
-            Self::RuRu => "Russian (ЙЦУКЕН)",
-        }
-    }
-
-    pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::ZhCnPinyin => "简体中文（拼音）",
-            Self::EnUsQwerty => "英语（美式 QWERTY）",
-            Self::RuRu => "俄语（ЙЦУКЕН）",
-        }
-    }
-
-    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
-        }
+    osk_display_names! {
+        ZhCnPinyin => t!("Chinese (Pinyin)"),
+        EnUsQwerty => t!("English (US QWERTY)"),
+        RuRu => t!("Russian (ЙЦУКЕН)"),
     }
 }
 
@@ -587,41 +562,40 @@ mod tests {
     }
 
     #[test]
-    fn all_variants_have_non_empty_en_and_zh_cn_display_names() {
-        for theme in OskThemePreset::ALL {
-            assert!(!theme.display_name_en().is_empty());
-            assert!(!theme.display_name_zh_cn().is_empty());
-            assert_eq!(
-                theme.display_name(i18n::Lang::English),
-                theme.display_name_en()
-            );
-            assert_eq!(
-                theme.display_name(i18n::Lang::SimplifiedChinese),
-                theme.display_name_zh_cn()
-            );
-        }
-        for pos in OskPositionMode::ALL {
-            assert!(!pos.display_name_en().is_empty());
-            assert!(!pos.display_name_zh_cn().is_empty());
-            assert_eq!(pos.display_name(i18n::Lang::English), pos.display_name_en());
-            assert_eq!(
-                pos.display_name(i18n::Lang::SimplifiedChinese),
-                pos.display_name_zh_cn()
-            );
-        }
-        for lang in OskInputLanguage::ALL {
-            assert!(!lang.bcp47().is_empty());
-            assert!(!lang.short_label().is_empty());
-            assert!(!lang.display_name_en().is_empty());
-            assert!(!lang.display_name_zh_cn().is_empty());
-            assert_eq!(
-                lang.display_name(i18n::Lang::English),
-                lang.display_name_en()
-            );
-            assert_eq!(
-                lang.display_name(i18n::Lang::SimplifiedChinese),
-                lang.display_name_zh_cn()
-            );
+    fn display_names_match_all_locales_and_preserve_the_original_chinese_labels() {
+        use crate::bigpicture::system::accessibility::fixed_label;
+        use i18n::Lang;
+
+        for active in Lang::ALL {
+            crate::builtin::with_language(active, || {
+                for requested in Lang::ALL {
+                    let check = |name: &str, key: &'static str, chinese: &str, expected_zh: &str| {
+                        assert!(!name.is_empty(), "{key}: {requested:?}");
+                        assert_eq!(name, fixed_label(requested, key), "{key}: {requested:?}");
+                        if active == requested {
+                            assert_eq!(name, i18n::tr(key));
+                        }
+                        if requested == Lang::English {
+                            assert_eq!(name, key);
+                        }
+                        if requested == Lang::SimplifiedChinese {
+                            assert_eq!(name, expected_zh, "missing or changed zh-CN key: {key}");
+                            assert_eq!(name, chinese);
+                        }
+                    };
+                    for (v, zh) in OskThemePreset::ALL.into_iter().zip(["Steam Deck 默认", "夜间护眼", "高对比度", "Odin 深邃暗黑"]) {
+                        check(v.display_name(requested), v.display_name_en(), v.display_name_zh_cn(), zh);
+                    }
+                    for (v, zh) in OskPositionMode::ALL.into_iter().zip(["自动避让输入框", "固定底部", "固定顶部"]) {
+                        check(v.display_name(requested), v.display_name_en(), v.display_name_zh_cn(), zh);
+                    }
+                    for (v, zh) in OskInputLanguage::ALL.into_iter().zip(["简体中文（拼音）", "英语（美式 QWERTY）", "俄语（ЙЦУКЕН）"]) {
+                        assert!(!v.bcp47().is_empty() && !v.short_label().is_empty());
+                        check(v.display_name(requested), v.display_name_en(), v.display_name_zh_cn(), zh);
+                    }
+                    assert_eq!(i18n::language(), active);
+                }
+            });
         }
     }
 }

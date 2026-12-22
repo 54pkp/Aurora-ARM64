@@ -823,6 +823,35 @@ fn governor_installation_requires_both_exact_file_pins() {
 }
 
 #[tokio::test]
+async fn wave17a_vela_settings_metadata_cannot_skip_native_review() {
+    let (commands, mut calls) = mpsc::channel(1);
+    let mut session = Session {
+        identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
+        reads: &[("Vela", "0.25.1", "get_settings"), ("Vela", "0.25.2", "get_settings")],
+        last_confirmation: AtomicU64::new(0), commands, events: EventRing::new(),
+        worker: tokio::spawn(std::future::pending()),
+    };
+    assert_eq!(session.access("get_settings", &[]), Access::Confirm);
+    assert_eq!(session.call("get_settings", vec![], Approval::Automatic).await, Err(Failure::Rejected));
+    assert!(matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    for (method, args) in [
+        ("get_settings", vec![json!(false)]), ("set_npu_power_mode", vec![json!("auto")]),
+        ("update_state", vec![]), ("update_state", vec![json!(true)]),
+        ("send_report", vec![]), ("update_check", vec![]),
+    ] {
+        assert_eq!(session.access_with_writer(method, &args, None), Access::Confirm, "{method}");
+    }
+    for (version, api_version, root) in [("0.25.1", 1, true), ("0.25.2", 1, false), ("0.25.1", 0, false)] {
+        let id = Arc::get_mut(&mut session.identity).unwrap();
+        id.version = version.into();
+        id.api_version = api_version;
+        id.root = root;
+        assert_eq!(session.access("get_settings", &[]), Access::Confirm);
+    }
+    session.close().await;
+}
+
+#[tokio::test]
 async fn vela_only_cached_update_state_is_an_automatic_positional_read() {
     let (commands, _calls) = mpsc::channel(1);
     let mut session = Session {

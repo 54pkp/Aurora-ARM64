@@ -951,6 +951,13 @@ impl Session {
                 _ => Access::Denied,
             };
         }
+        // The offline Vela snapshot projects cached settings, but this Session
+        // cannot attest that the running backend and imported modules match it.
+        // A method triple is not a code pin. Keep the ordinary native review
+        // (and the existing separately verified, user-approved grant path).
+        if plugin.name == "Vela" && method == "get_settings" {
+            return access;
+        }
         if access == Access::Confirm
             && !plugin.root
             && args.is_empty()

@@ -274,14 +274,30 @@ impl PinLockModal {
         self.persist_to_disk = true;
     }
 
-    fn persist_controller(&self, ctrl: &PinLockController) -> bool {
+    fn persist_controller(&self, ctrl: &PinLockController) -> Option<std::io::Result<()>> {
         if let Some(path) = &self.persist_path {
-            ctrl.save_to_path(path).is_ok()
+            Some(ctrl.save_to_path(path))
         } else if self.persist_to_disk {
-            ctrl.save_to_disk().is_ok()
+            Some(ctrl.save_to_disk())
         } else {
-            false
+            None
         }
+    }
+
+    /// Keep verification, cooldown and the current session independent of I/O.
+    /// The receipt carries only localized status; never log the record or error payload.
+    fn persist_with_notice(&mut self, ctrl: &PinLockController, success: Option<&'static str>) {
+        self.status_notice = match self.persist_controller(ctrl) {
+            Some(Err(err)) => {
+                tracing::warn!(kind = ?err.kind(), "failed to persist family PIN state");
+                match self.purpose {
+                    PinModalPurpose::ConfigureNew | PinModalPurpose::VerifyToDisable =>
+                        Some(t!("Settings applied for this session, but failed to save to disk.")),
+                    PinModalPurpose::Unlock => None,
+                }
+            }
+            Some(Ok(())) | None => success,
+        };
     }
 
     /// Queue controller/keyboard [`Press`] events captured by `BigPicture::frame`.
@@ -421,7 +437,7 @@ impl PinLockModal {
                 self.wipe_draft();
                 match ctrl.verify_pin(&code, now_secs) {
                     PinVerifyOutcome::Unlocked => {
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.feedback = None;
                         PinModalOutcome::Unlocked
                     }
@@ -433,14 +449,14 @@ impl PinLockModal {
                         attempts_until_cooldown,
                         ..
                     } => {
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.record_entry_error(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.record_entry_error(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
@@ -459,7 +475,7 @@ impl PinLockModal {
                 match ctrl.verify_pin(&code, now_secs) {
                     PinVerifyOutcome::Unlocked | PinVerifyOutcome::NotConfigured => {
                         ctrl.clear_pin();
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.feedback = None;
                         PinModalOutcome::Disabled
                     }
@@ -467,14 +483,14 @@ impl PinLockModal {
                         attempts_until_cooldown,
                         ..
                     } => {
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.record_entry_error(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
-                        let _ = self.persist_controller(ctrl);
+                        self.persist_with_notice(ctrl, None);
                         self.record_entry_error(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
@@ -501,8 +517,7 @@ impl PinLockModal {
                     let matched = *first_digits == self.digits;
                     if matched {
                         ctrl.set_pin(&code);
-                        let _ = self.persist_controller(ctrl);
-                        self.status_notice = Some(t!("PIN saved securely on this device"));
+                        self.persist_with_notice(ctrl, Some(t!("PIN saved securely on this device")));
                         self.wipe_draft();
                         self.feedback = None;
                         PinModalOutcome::Configured
@@ -678,7 +693,7 @@ impl PinLockModal {
                 Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
             }
             None if matches!(self.purpose, PinModalPurpose::ConfigureNew) => {
-                Some((t!("PIN saved securely on this device").to_owned(), body_fg))
+                Some((self.status_notice.unwrap_or_else(|| t!("Set Family View PIN")).to_owned(), body_fg))
             }
             None => None,
         }
@@ -730,6 +745,27 @@ impl PinLockModal {
     /// Render the fullscreen PIN modal, handle gamepad/keyboard/pointer input,
     /// and return the current [`PinModalOutcome`].
     pub(crate) fn show(
+        &mut self,
+        bp: &mut super::BigPicture,
+        ui: &mut Ui,
+        f: &Frame,
+        ctrl: &mut PinLockController,
+        now_secs: u64,
+    ) -> PinModalOutcome {
+        let outcome = self.show_inner(bp, ui, f, ctrl, now_secs);
+        // The host already consumes status_notice for ConfigureNew. Its Disabled
+        // branch uses a generic title, so deliver the failure via its toast queue.
+        self.queue_disabled_notice(outcome, &mut bp.pin_pending_toast);
+        outcome
+    }
+
+    fn queue_disabled_notice(&self, outcome: PinModalOutcome, pending: &mut Option<String>) {
+        if outcome == PinModalOutcome::Disabled && let Some(notice) = self.status_notice {
+            *pending = Some(notice.to_owned());
+        }
+    }
+
+    fn show_inner(
         &mut self,
         bp: &mut super::BigPicture,
         ui: &mut Ui,
@@ -1560,6 +1596,50 @@ mod tests {
         let (cancelled, _) = cancel_modal.apply_press(Press::R3, &mut ctrl, 1_020);
         assert_eq!(cancelled, PinModalOutcome::Cancelled);
         assert_eq!(cancel_modal.entered_len(), 0);
+    }
+
+    #[test]
+    fn unwritable_pin_path_reports_session_only_and_preserves_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"unchanged").unwrap();
+        let path = blocker.join("family_pin.json");
+        let warning = t!("Settings applied for this session, but failed to save to disk.");
+        let mut ctrl = PinLockController::unconfigured();
+        let mut setup = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
+        assert!(setup.persist_controller(&ctrl).is_none());
+        assert_ne!(setup.display_feedback(Color32::RED, Color32::WHITE, Color32::WHITE)
+            .unwrap().0, t!("PIN saved securely on this device"));
+        setup.set_persist_path(path.clone());
+
+        let enter = |modal: &mut PinLockModal, ctrl: &mut PinLockController, key: u8, now| {
+            for _ in 0..MIN_PIN_LEN { assert!(modal.push_digit(key, ctrl, now)); }
+            modal.submit(ctrl, now)
+        };
+        assert_eq!(enter(&mut setup, &mut ctrl, 1, 100), PinModalOutcome::Pending);
+        assert_eq!(enter(&mut setup, &mut ctrl, 1, 101), PinModalOutcome::Configured);
+        assert!(ctrl.is_configured());
+        assert_eq!(setup.status_notice(), Some(warning));
+        assert_eq!(setup.entered_len(), 0);
+
+        ctrl.lock();
+        let mut remove = PinLockModal::open(PinModalPurpose::VerifyToDisable, 102);
+        remove.set_persist_path(path);
+        assert_eq!(enter(&mut remove, &mut ctrl, 2, 102), PinModalOutcome::Pending);
+        assert!(ctrl.is_configured());
+        assert_eq!(ctrl.failed_attempts(), 1);
+        let mut pending = None;
+        remove.queue_disabled_notice(PinModalOutcome::Pending, &mut pending);
+        assert!(pending.is_none());
+
+        let outcome = enter(&mut remove, &mut ctrl, 1, 103);
+        assert_eq!(outcome, PinModalOutcome::Disabled);
+        assert!(!ctrl.is_configured());
+        assert_eq!(remove.entered_len(), 0);
+        assert_eq!(remove.status_notice(), Some(warning));
+        remove.queue_disabled_notice(outcome, &mut pending);
+        assert_eq!(pending.as_deref(), Some(warning));
+        assert_eq!(std::fs::read(blocker).unwrap(), b"unchanged");
     }
 
     #[test]

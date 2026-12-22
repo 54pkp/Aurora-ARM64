@@ -2419,7 +2419,7 @@ fn paint_ingame_toasts_refs(
     let body_font = ui::widgets::font(13.5);
     let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
     let mut cursor_y = match corner {
-        ToastCorner::TopRight => screen.top() + 20.0,
+        ToastCorner::TopRight | ToastCorner::TopLeft => screen.top() + 20.0,
         ToastCorner::BottomRight | ToastCorner::BottomLeft => screen.bottom() - bottom_margin,
     };
 
@@ -2430,7 +2430,7 @@ fn paint_ingame_toasts_refs(
         let body_h = body_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
         let card_h = (pad_y * 2.0 + title_galley.size().y + body_h).max(46.0);
         let (top_y, bottom_y) = match corner {
-            ToastCorner::TopRight => {
+            ToastCorner::TopRight | ToastCorner::TopLeft => {
                 let top = cursor_y;
                 let bottom = top + card_h;
                 if bottom > screen.bottom() - 16.0 {
@@ -2450,7 +2450,9 @@ fn paint_ingame_toasts_refs(
             }
         };
         let (left_x, right_x) = match corner {
-            ToastCorner::BottomLeft => (screen.left() + 20.0, screen.left() + 20.0 + card_w),
+            ToastCorner::BottomLeft | ToastCorner::TopLeft => {
+                (screen.left() + 20.0, screen.left() + 20.0 + card_w)
+            }
             ToastCorner::BottomRight | ToastCorner::TopRight => {
                 (screen.right() - 20.0 - card_w, screen.right() - 20.0)
             }
@@ -2484,6 +2486,38 @@ fn paint_ingame_toasts_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_left_ingame_toasts_stack_down_without_overlapping() {
+        use super::super::system::notif_rules::ToastCorner;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let t = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(640.0, 420.0));
+        let toasts = [
+            crate::app::Toast::feedback_for_test("One", "", 10.0),
+            crate::app::Toast::feedback_for_test("Two", "Extra text", 10.0),
+            crate::app::Toast::feedback_for_test("Three", "", 10.0),
+        ];
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft);
+        });
+        let fill = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
+        let cards: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0].top(), screen.top() + 20.0);
+        for card in &cards {
+            assert_eq!(card.left(), screen.left() + 20.0);
+            assert!(screen.contains_rect(*card));
+        }
+        for pair in cards.windows(2) {
+            assert_eq!(pair[1].top(), pair[0].bottom() + 10.0);
+            assert!(!pair[1].intersects(pair[0]));
+        }
+    }
 
     #[test]
     fn bridge_retry_enforces_cooldown_and_resets_after_recovery() {

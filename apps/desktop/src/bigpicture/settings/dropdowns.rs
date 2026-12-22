@@ -1192,11 +1192,18 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         }
         return true;
     }
-    draw_settings_dropdown_host(
+    // Only one picker runs. Apply its skin delta before returning so the OSK
+    // saver can send errors directly to this frame without borrowing it twice.
+    let mut skin_delta = None;
+    let handled = draw_settings_dropdown_host(
         bp, ui, screen, f.s, input, draw_cancel_footer,
-        |bp, ctx, delta| apply_interface_skin_step(bp, f, ctx, delta),
-        persist_osk_prefs,
-    )
+        |_, _, delta| skin_delta = Some(delta),
+        |prefs| persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a)),
+    );
+    if let Some(delta) = skin_delta {
+        apply_interface_skin_step(bp, f, ui.ctx(), delta);
+    }
+    handled
 }
 
 /// Share the actual full-screen presentation gate with the isolated test

@@ -15,6 +15,7 @@
 use super::BridgeStatus;
 use super::declaration::{self, Declaration};
 use super::protocol;
+use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
     CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_path,
@@ -385,25 +386,51 @@ pub(super) struct LocalizedToolError {
     pub message: String,
 }
 
+// Explicit-language rendering must not change the process locale. Only scan the
+// catalog template, never text inserted for a tool name (which may contain braces).
+fn fill_tool_notice(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        out.push_str(prefix);
+        let Some((name, next)) = tail.split_once('}') else {
+            out.push('{');
+            out.push_str(tail);
+            return out;
+        };
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    out
+}
+
+macro_rules! tool_notice {
+    ($lang:expr, t!($key:literal, $($arg:ident = $value:expr),+)) => {{
+        let lang = $lang;
+        if lang == i18n::language() {
+            t!($key, $($arg = $value),+)
+        } else {
+            fill_tool_notice(fixed_label(lang, $key), &[$((stringify!($arg), $value)),+])
+        }
+    }};
+}
+
 impl LocalizedToolError {
     /// Explicit actionable warning guiding the user to switch to a detected
     /// fallback tool or reinstall in Wine Cellar, without mutating Steam VDF.
     pub(super) fn actionable_warning_for(&self, lang: i18n::Lang) -> String {
         let safe_tool = sanitize_tool_label(&self.requested);
         let safe_fallback = self.fallback_tool.as_deref().map(sanitize_tool_label);
-        match (lang, safe_fallback) {
-            (i18n::Lang::SimplifiedChinese, Some(fallback)) => format!(
-                "兼容工具“{safe_tool}”已缺失或被移除，请改选“{fallback}”或在 Wine Cellar 中重新安装。原有 Steam 设置未被修改。"
-            ),
-            (i18n::Lang::SimplifiedChinese, None) => format!(
-                "兼容工具“{safe_tool}”已缺失或被移除，且未检测到可用回退工具，请在 Wine Cellar 中安装 Proton/Wine 工具。原有 Steam 设置未被修改。"
-            ),
-            (_, Some(fallback)) => format!(
-                "Compatibility tool '{safe_tool}' is missing or was removed. Switch to '{fallback}' or reinstall it in Wine Cellar. Original Steam settings were not changed."
-            ),
-            (_, None) => format!(
-                "Compatibility tool '{safe_tool}' is missing or was removed and no fallback tool is installed. Install a Proton/Wine tool in Wine Cellar. Original Steam settings were not changed."
-            ),
+        match safe_fallback.as_deref() {
+            Some(fallback) => tool_notice!(lang, t!("Compatibility tool '{tool}' is missing or was removed. Switch to '{fallback}' or reinstall it in Wine Cellar. Original Steam settings were not changed.", tool = safe_tool.as_str(), fallback = fallback)),
+            None => tool_notice!(lang, t!("Compatibility tool '{tool}' is missing or was removed and no fallback tool is installed. Install a Proton/Wine tool in Wine Cellar. Original Steam settings were not changed.", tool = safe_tool.as_str())),
         }
     }
 
@@ -1111,26 +1138,21 @@ pub(super) fn removal_protection_notice_for(
     blocked: &CompatToolRemovalBlocked,
     lang: i18n::Lang,
 ) -> String {
-    if lang != i18n::Lang::SimplifiedChinese {
-        return blocked.message.clone();
-    }
-    let tool = sanitize_tool_label(&blocked.tool);
+    // The cached message was produced in the locale of the validation call;
+    // the caller can request a different language later.
+    let safe = sanitize_tool_label(&blocked.tool);
+    let tool = safe.as_str();
     match blocked.reason {
-        RemovalBlockReason::InUseByRunningGame => {
-            format!("兼容工具“{tool}”正被运行中的游戏使用，无法卸载。")
-        }
-        RemovalBlockReason::AmbiguousActiveSession => {
-            format!("无法核实当前活动游戏会话，暂不允许卸载兼容工具“{tool}”。")
-        }
-        RemovalBlockReason::PinnedAsActive { .. } => {
-            format!("兼容工具“{tool}”已被固定为当前启用版本，无法卸载。")
-        }
-        RemovalBlockReason::ProtectedSystemTool => {
-            format!("无法卸载由系统或 Valve 管理的兼容工具“{tool}”。")
-        }
-        RemovalBlockReason::InvalidOrMissing => {
-            format!("兼容工具“{tool}”缺失或无效。原有 Steam 设置未被修改。")
-        }
+        RemovalBlockReason::InUseByRunningGame =>
+            tool_notice!(lang, t!("Cannot remove compatibility tool '{tool}' while it is used by a running game.", tool = tool)),
+        RemovalBlockReason::AmbiguousActiveSession =>
+            tool_notice!(lang, t!("Cannot remove compatibility tool '{tool}' while an active game session cannot be verified.", tool = tool)),
+        RemovalBlockReason::PinnedAsActive { .. } =>
+            tool_notice!(lang, t!("Cannot remove compatibility tool '{tool}' while it is pinned as active.", tool = tool)),
+        RemovalBlockReason::ProtectedSystemTool =>
+            tool_notice!(lang, t!("Cannot remove system-managed compatibility tool '{tool}'.", tool = tool)),
+        RemovalBlockReason::InvalidOrMissing =>
+            tool_notice!(lang, t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = tool)),
     }
 }
 
@@ -1270,10 +1292,11 @@ pub(super) fn validate_task(
             } = &action
                 && let Err(blocked) = can_remove_compat_tool(ctx, tool_name, dir_name)
             {
-                let reason = removal_protection_notice_for(&blocked, i18n::language());
-                return Err(TaskValidationError::Policy(
-                    CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
-                ));
+                // Freshly validated in the current locale; keep the original receipt.
+                return Err(TaskValidationError::Policy(CompatWriteError::ActiveToolInUse {
+                    tool: blocked.tool,
+                    reason: blocked.message,
+                }));
             }
             return Err(TaskValidationError::Policy(
                 CompatWriteError::ActiveToolInUse { tool, reason },
@@ -2300,6 +2323,48 @@ mod tests {
 
         // Steam config.vdf bytes remain 100% untouched.
         assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+    }
+
+    #[test]
+    fn explicit_wine_messages_cover_five_locales_and_each_distinct_protection_reason() {
+        use i18n::Lang::*;
+        fn messages(lang: i18n::Lang) -> Vec<String> {
+            let err = LocalizedToolError {
+                requested: "MissingTool".into(), fallback_tool: Some("FallbackTool".into()),
+                message: "not a translated message".into(),
+            };
+            let mut out = vec![err.actionable_warning_for(lang)];
+            out.push(LocalizedToolError { fallback_tool: None, ..err }.actionable_warning_for(lang));
+            for reason in [
+                RemovalBlockReason::InUseByRunningGame, RemovalBlockReason::AmbiguousActiveSession,
+                RemovalBlockReason::PinnedAsActive { affects_global_default: true, pinned_apps: vec![] },
+                RemovalBlockReason::ProtectedSystemTool, RemovalBlockReason::InvalidOrMissing,
+            ] {
+                let blocked = CompatToolRemovalBlocked {
+                    reason, tool: "MissingTool".into(), message: "stale cached locale".into(),
+                };
+                out.push(removal_protection_notice_for(&blocked, lang));
+            }
+            out
+        }
+        for (lang, warning, in_use) in [
+            (English, "Compatibility tool", "used by a running game"),
+            (SimplifiedChinese, "兼容工具", "正被运行中的游戏使用"),
+            (Spanish, "La herramienta de compatibilidad", "un juego en ejecución"),
+            (French, "L’outil de compatibilité", "jeu en cours"),
+            (Russian, "Инструмент совместимости", "запущенной игрой"),
+        ] {
+            let explicit = crate::builtin::with_language(English, || messages(lang));
+            let current = crate::builtin::with_language(lang, || messages(lang));
+            assert_eq!(explicit, current, "explicit and active {lang:?}");
+            assert!(explicit[0].starts_with(warning) && explicit[0].contains("FallbackTool"));
+            assert!(explicit[1].starts_with(warning) && !explicit[1].contains("FallbackTool"));
+            assert!(explicit[2].contains(in_use), "{}", explicit[2]);
+            assert_eq!(explicit[2..].iter().collect::<BTreeSet<_>>().len(), 5);
+            assert!(explicit.iter().all(|s| s.contains("MissingTool") && !s.contains("{tool}")));
+        }
+        assert_eq!(fill_tool_notice("{fallback} / {tool}", &[("tool", "{fallback}"), ("fallback", "GE")]),
+                   "GE / {fallback}");
     }
 
     #[test]

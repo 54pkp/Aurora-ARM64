@@ -135,7 +135,7 @@
   color: var(--dfl-focus-ink, var(--gpSystemDarkestGrey, #0e141b));
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-row) { padding: 4px 0; }
-:is(.plugin-content, .dfl-layer) :where(.dfl-field, .dfl-split, .dfl-footer, [data-decky-flow=row]) {
+:is(.plugin-content, .dfl-layer) :where(.dfl-field, .dfl-split, .dfl-footer, [data-decky-flow=row], [data-decky-flow=horizontal]) {
   display: flex;
   align-items: center;
   gap: 12px;

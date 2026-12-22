@@ -17,7 +17,7 @@ pub(super) const DEFAULT_THEME: &str = "theme-default";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailEntry {
     Live(usize),
-    Unavailable(&'static str, &'static str),
+    Unavailable(&'static str),
     Divider,
 }
 
@@ -49,7 +49,7 @@ const REMAINING: &[RailEntry] = &[
     Live(host::DOWNLOADS),
     Live(host::CLOUD_READOUT),
     Live(host::FAMILY_READOUT),
-    Unavailable("Remote Play", "远程畅玩"),
+    Unavailable("Remote Play"),
     Live(host::SETTINGS_HOME),
     Live(host::LIBRARY),
     Live(host::STORE_SETTINGS),
@@ -58,11 +58,11 @@ const REMAINING: &[RailEntry] = &[
     #[cfg(target_os = "linux")]
     Live(host::COMPATIBILITY),
     #[cfg(not(target_os = "linux"))]
-    Unavailable("Compatibility", "兼容性"),
+    Unavailable("Compatibility"),
     Live(host::INTERFACE),
-    Unavailable("Music", "音乐"),
-    Unavailable("Broadcast", "直播"),
-    Unavailable("Voice", "语音"),
+    Unavailable("Music"),
+    Unavailable("Broadcast"),
+    Unavailable("Voice"),
     Live(host::GAME_RECORDING),
 ];
 
@@ -74,19 +74,19 @@ impl RailEntry {
     /// A read-only rail caption, never a focusable action or a fabricated backend.
     pub(crate) fn unavailable_label(self) -> Option<&'static str> {
         Some(match self {
-            Self::Unavailable("Remote Play", _) => t!("Remote Play"),
-            Self::Unavailable("Music", _) => t!("Music"),
-            Self::Unavailable("Broadcast", _) => t!("Broadcast"),
-            Self::Unavailable("Voice", _) => t!("Voice"),
-            Self::Unavailable("Compatibility", _) => t!("Compatibility"),
-            Self::Unavailable(name, _) => i18n::tr(name),
+            Self::Unavailable("Remote Play") => t!("Remote Play"),
+            Self::Unavailable("Music") => t!("Music"),
+            Self::Unavailable("Broadcast") => t!("Broadcast"),
+            Self::Unavailable("Voice") => t!("Voice"),
+            Self::Unavailable("Compatibility") => t!("Compatibility"),
+            Self::Unavailable(name) => i18n::tr(name),
             _ => return None,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn unavailable_names(self) -> Option<(&'static str, &'static str)> {
-        if let Self::Unavailable(en, zh) = self { Some((en, zh)) } else { None }
+    pub(crate) fn unavailable_name(self) -> Option<&'static str> {
+        if let Self::Unavailable(name) = self { Some(name) } else { None }
     }
 }
 
@@ -218,8 +218,7 @@ mod tests {
         assert_eq!(by_section.last(), Some(&host::GAME_RECORDING));
         by_section.sort_unstable();
         assert_eq!(by_section, (0..host::sections().len()).collect::<Vec<_>>());
-        let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_names)
-            .map(|(en, _)| en).collect();
+        let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_name).collect();
         assert_eq!(gaps, [
             "Remote Play",
             #[cfg(not(target_os = "linux"))]
@@ -238,7 +237,7 @@ mod tests {
         assert!((76.0 + slots[5].top - 427.0).abs() < 1.0);
         assert_eq!(slots[3].entry.section(), Some(host::BLUETOOTH));
         assert_eq!(slots[4].entry.section(), None);
-        assert_eq!(slots[4].entry.unavailable_names(), None);
+        assert_eq!(slots[4].entry.unavailable_name(), None);
         assert_eq!(slots[5].entry.section(), Some(host::DISPLAY));
         assert!((76.0 + slots[11].top - 907.0).abs() < 1.0);
         assert!(slots[13].entry == Divider && slots[14].entry == Live(host::GENERAL));
@@ -263,12 +262,12 @@ mod tests {
         assert!(host::is_new_local_steam_category(host::CLOUD_READOUT));
         assert!(host::is_new_local_steam_category(host::FAMILY_READOUT));
         for name in ["Remote Play", "Music", "Broadcast", "Voice"] {
-            let row = all.iter().find(|row| row.unavailable_names().is_some_and(|(en, _)| en == name))
+            let row = all.iter().find(|row| row.unavailable_name() == Some(name))
                 .expect("explicit unsupported entry");
             assert_eq!(row.section(), None);
         }
-        assert!(all.iter().all(|row| !row.unavailable_names()
-            .is_some_and(|(name,_)| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud" | "Family"))));
+        assert!(all.iter().all(|row| !row.unavailable_name()
+            .is_some_and(|name| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud" | "Family"))));
     }
 
     #[test]

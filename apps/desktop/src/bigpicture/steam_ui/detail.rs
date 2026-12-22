@@ -2383,7 +2383,7 @@ fn draw_community_tab(
 
     if gap2 {
         if !store_shots.is_empty() {
-            let title = if i18n::language() == i18n::Lang::SimplifiedChinese { "商店截图" } else { "Store screenshots" };
+            let title = t!("Store screenshots");
             primitives::sp_section_header(ui.painter(), Rect::from_min_size(pos2(left, y),
                 vec2(width, header_h)), title, s);
             let gallery = Rect::from_min_size(pos2(left, y + header_h + 4.0*s), vec2(width, 1.0));
@@ -2750,6 +2750,43 @@ mod tests {
         for (i,r) in tiles.iter().enumerate() {
             assert!(r.is_positive());
             assert!(tiles[i+1..].iter().all(|other| !r.intersects(*other)));
+        }
+    }
+
+    #[test]
+    fn store_screenshot_header_uses_the_active_catalog() {
+        // Isolate the process-wide language setting from other UI tests.
+        const CHILD: &str = "AURORA_TEST_STORE_SCREENSHOT_HEADER_LOCALES";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().expect("named test thread");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name]).env(CHILD, "1").output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        let model = sample_game_model(DetailTab::Community);
+        let shots = [(0, String::new())];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for lang in i18n::Lang::ALL {
+            i18n::set_language(lang);
+            let expected = t!("Store screenshots");
+            assert!(!expected.trim().is_empty(), "{lang:?}: empty gallery title");
+            let mut bp = BigPicture::default();
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                // An empty card clip suppresses artwork requests; headers paint on the panel.
+                bp.focus.begin(ui, None, false);
+                let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots);
+            });
+            let header = expected.to_uppercase();
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+                matches!(shape, Shape::Text(text) if text.galley.text() == header.as_str())
+            ), "{lang:?}: missing gallery header {expected:?}");
         }
     }
 

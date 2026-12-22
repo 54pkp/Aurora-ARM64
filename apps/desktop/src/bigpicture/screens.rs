@@ -11185,10 +11185,15 @@ mod steam_skin_screens_tests {
 
     #[test]
     fn detect_missing_compat_tool_sanitizes_and_ignores_unrelated_errors() {
-        let missing = client::LaunchMode::NoSteam {
+        let padded = client::LaunchMode::NoSteam {
+            reason: client::format_missing_compat_tool("  Proton 9.0  "),
+        };
+        assert_eq!(detect_missing_compat_tool(Some(&padded)).as_deref(), Some("Proton 9.0"));
+
+        let with_ctrl = client::LaunchMode::NoSteam {
             reason: client::format_missing_compat_tool("Proton 9.0\n\x07"),
         };
-        assert_eq!(detect_missing_compat_tool(Some(&missing)).as_deref(), Some("Proton 9.0"));
+        assert_eq!(detect_missing_compat_tool(Some(&with_ctrl)), None);
 
         let unrelated = client::LaunchMode::NoSteam { reason: "generic io error".into() };
         assert_eq!(detect_missing_compat_tool(Some(&unrelated)), None);

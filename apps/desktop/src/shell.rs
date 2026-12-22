@@ -1678,6 +1678,7 @@ impl ToastVisuals {
             (ToastCorner::BottomRight, Some(inset)) => (Align2::RIGHT_TOP, -20.0 * ts, inset),
             (ToastCorner::BottomRight, None) => (Align2::RIGHT_BOTTOM, -20.0 * ts, -(48.0 * ts).max(bottom_inset)),
             (ToastCorner::TopRight, _) => (Align2::RIGHT_TOP, -20.0 * ts, (48.0 * ts).max(20.0 * ts)),
+            (ToastCorner::TopLeft, _) => (Align2::LEFT_TOP, 20.0 * ts, (48.0 * ts).max(20.0 * ts)),
             (ToastCorner::BottomLeft, _) => (Align2::LEFT_BOTTOM, 20.0 * ts, -(48.0 * ts).max(bottom_inset)),
         };
         let margin = Margin {
@@ -2296,7 +2297,7 @@ mod tests {
 
     #[test]
     fn default_settings_toast_clears_bottom_controls_and_respects_custom_corners() {
-        use crate::bigpicture::system::notif_rules::ToastCorner::{BottomLeft, BottomRight, TopRight};
+        use crate::bigpicture::system::notif_rules::ToastCorner::{BottomLeft, BottomRight, TopLeft, TopRight};
         let theme = Theme::default();
         for (width, height, scale) in [(800.0, 600.0, 1.0), (1920.0, 1080.0, 2.0)] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
@@ -2314,7 +2315,7 @@ mod tests {
             assert!(!toast.intersects(slider));
             assert_eq!(layout(true, BottomRight, None).anchor, Align2::RIGHT_BOTTOM);
             assert_eq!(layout(false, BottomRight, Some(inset)).anchor, Align2::RIGHT_BOTTOM);
-            for corner in [TopRight, BottomLeft] {
+            for corner in [TopRight, BottomLeft, TopLeft] {
                 let custom = layout(true, corner, Some(inset));
                 let original = layout(true, corner, None);
                 assert_eq!((custom.anchor, custom.anchor_offset), (original.anchor, original.anchor_offset));
@@ -2364,11 +2365,17 @@ mod tests {
         assert!((clamped_high.scale - 2.2).abs() < 1e-4);
         assert!(clamped_high.width <= 400.0 - 40.0 * 2.2 + 1e-3);
 
-        // Corner mapping checks for TopRight and BottomLeft.
+        // Custom corners keep their explicit anchor, independent of the default.
         let top_right = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::TopRight, None);
         assert_eq!(top_right.anchor, Align2::RIGHT_TOP);
         assert!(top_right.anchor_offset.x < 0.0);
         assert!(top_right.anchor_offset.y > 0.0);
+
+        for steam in [false, true] {
+            let top_left = ToastVisuals::compute(&theme, 1280.0, 180.0, 2.0, steam, ToastCorner::TopLeft, Some(200.0));
+            assert_eq!(top_left.anchor, Align2::LEFT_TOP);
+            assert_eq!(top_left.anchor_offset, vec2(40.0, 96.0));
+        }
 
         let bottom_left = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomLeft, None);
         assert_eq!(bottom_left.anchor, Align2::LEFT_BOTTOM);

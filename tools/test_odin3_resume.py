@@ -42,10 +42,64 @@ edition = "2024"
 """
 
 STUB_I18N_LIB = """\
+use std::sync::atomic::{AtomicU8, Ordering};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     English,
     SimplifiedChinese,
+    Spanish,
+    French,
+    Russian,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [
+        Lang::English,
+        Lang::SimplifiedChinese,
+        Lang::Spanish,
+        Lang::French,
+        Lang::Russian,
+    ];
+}
+
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+
+pub fn language() -> Lang {
+    match ACTIVE.load(Ordering::Relaxed) {
+        1 => Lang::SimplifiedChinese,
+        2 => Lang::Spanish,
+        3 => Lang::French,
+        4 => Lang::Russian,
+        _ => Lang::English,
+    }
+}
+
+pub fn set_language(lang: Lang) {
+    let code = match lang {
+        Lang::English => 0,
+        Lang::SimplifiedChinese => 1,
+        Lang::Spanish => 2,
+        Lang::French => 3,
+        Lang::Russian => 4,
+    };
+    ACTIVE.store(code, Ordering::Relaxed);
+}
+
+pub const fn fixed_label(lang: Lang, key: &'static str) -> &'static str {
+    match (lang, key.as_bytes()) {
+        (Lang::SimplifiedChinese, b"Eco") => "节能",
+        (Lang::SimplifiedChinese, b"Balanced|power_profile") => "平衡",
+        (Lang::SimplifiedChinese, b"Performance") => "性能",
+        (_, b"Eco") => "Eco",
+        (_, b"Balanced|power_profile") => "Balanced",
+        (_, b"Performance") => "Performance",
+        _ => key,
+    }
+}
+
+pub fn tr(key: &'static str) -> &'static str {
+    fixed_label(language(), key)
 }
 
 #[macro_export]
@@ -139,11 +193,28 @@ pub mod perf_profile {
 
 PROBE = r"""
 #![allow(dead_code)]
+mod builtin {
+    pub(crate) fn with_language<R>(lang: i18n::Lang, f: impl FnOnce() -> R) -> R {
+        let prev = i18n::language();
+        i18n::set_language(lang);
+        let out = f();
+        i18n::set_language(prev);
+        out
+    }
+}
 mod bigpicture {
     pub(crate) mod color_pass {
         pub(crate) fn live_output_hdr_active() -> bool { false }
     }
     pub(crate) mod system {
+        pub(crate) mod accessibility {
+            macro_rules! const_label {
+                ($lang:expr, t!($key:literal)) => {
+                    i18n::fixed_label($lang, $key)
+                };
+            }
+            pub(crate) use const_label;
+        }
         pub(crate) mod armada_power;
         pub(crate) mod display_ergonomics;
         pub(crate) mod panel_refresh;

@@ -1,5 +1,6 @@
 //! Display, resolution, and color settings.
 use super::*;
+use super::system::{report_settings_save, save_settings_json};
 
 fn color_preset_label(preset: color_pass::ColorPreset) -> &'static str {
     use color_pass::ColorPreset;
@@ -729,11 +730,24 @@ pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConf
         .unwrap_or_default()
 }
 
-pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) {
-    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
-    if let Ok(json) = cfg.to_json_pretty() {
-        let _ = save_json_atomic(&path, &json);
-    }
+fn save_accessibility_to_path(
+    path: &std::path::Path, cfg: &accessibility::AccessibilityConfig,
+) -> std::io::Result<()> {
+    save_settings_json(path, cfg.to_json_pretty())
+}
+
+pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) -> std::io::Result<()> {
+    save_accessibility_to_path(&client::store::config_dir().join(ACCESSIBILITY_FILENAME), cfg)
+}
+
+#[test]
+fn accessibility_save_failure_warns_without_rolling_back_scale() {
+    let mut cfg = accessibility::AccessibilityConfig::default();
+    cfg.set_ui_text_scale_pct(125);
+    super::system::check_settings_save_receipt("accessibility", |p| save_accessibility_to_path(p, &cfg), |json| {
+        assert_eq!(accessibility::AccessibilityConfig::from_json(json).unwrap().ui_text_scale_pct, 125);
+    });
+    assert_eq!(cfg.ui_text_scale_pct, 125);
 }
 
 pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
@@ -867,7 +881,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                 bp.settings.accessibility_cfg.set_ui_text_scale_pct(next);
                 f.app.prefs.bigpicture_scale =
                     clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
+                    |action| f.actions.push(action));
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -895,7 +910,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             act(|bp, f, ctx| {
                 bp.settings.accessibility_cfg.high_contrast =
                     !bp.settings.accessibility_cfg.high_contrast;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
+                    |action| f.actions.push(action));
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -913,7 +929,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                 f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
                 bp.settings.accessibility_cfg.reduced_motion =
                     f.app.prefs.bigpicture_instant_menus;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
+                    |action| f.actions.push(action));
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -938,7 +955,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                 let next = accessibility::ColorblindFilterMode::ALL
                     [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
                 bp.settings.accessibility_cfg.colorblind_mode = next;
-                save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                report_settings_save("accessibility", save_accessibility_to_disk(&bp.settings.accessibility_cfg),
+                    |action| f.actions.push(action));
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,

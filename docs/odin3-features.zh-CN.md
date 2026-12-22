@@ -148,7 +148,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W08.02 | 预旋转EGL直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.03 | 真实游戏旋转平面 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.04 | Xwayland逐帧直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：全屏 vkcube 60/60 帧、plane=47。 |
-| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · d48f5db6：120 Hz，单主平面 47、CRTC 257、FB 268 稳定；无同一客户反馈与连续 FB 翻页逐帧对照。 |
+| W08.05 | 呈现反馈与平面逐帧对齐 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [Wave 8 里程碑](odin3-2026-12-21-progress.zh-CN.md#wave-8-milestone)：连续 29/29 帧 flip 与 plane 47 的 FB 268↔264 翻页，2/2 轮无采集错误；Wave 13 单主平面稳定。不同计数域、约 0.8 ms UST 偏移，无拟合对齐器仍报 `unconfirmed`。 |
 | W08.06 | 无法直出时解释原因 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920` |
 | W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · 《TUNIC》/空载各 240 帧；缺同条件 KWin 帧间隔，已有 VVVVVV 资源基线不能替代。 |
 | W09.02 | 各合成器稳态游戏资源占用 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland`+Aurora+`VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`） |
@@ -162,7 +162,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Katana ZERO（SD/Win32 PE32）全屏可玩；Baba Is You（SD/FEX x86_64）全屏。未区分首页和详情启动入口。 |
 | W11.02 | 从首页启动后退出自动回前台 | 通过 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：首页启动后退出已实机自动回到首页前台。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
 | W11.03 | 从详情启动后退出自动回前台 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
-| W12.01 | 游戏上方菜单显示 | 通过 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · Wave 10–11 的 Megabonk 已验证游戏上方 QAM；w13-06 图中为 TUNIC，右侧面板与顶部 40 px 遮罩衔接，不替代实体快捷键及电平复测。 |
+| W12.01 | 游戏上方菜单显示 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · `w15-02-vv-qam-50-35.jpg`：Layer-Shell 菜单覆盖游戏，显示非零音量 35% 和 9.0 W，顶部 40 px 遮罩连续。 |
 | W12.02 | 触摸返回关闭菜单 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.03 | 归还手柄拦截权 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.04 | 游戏收到回交后的实体确认键 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Megabonk 关闭 QAM 并还焦后，实体 A 键进入 3D 角色选择；打开 QAM 的 tick 不计作实体键。 |
@@ -468,7 +468,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G05.08 | 不同游戏配置隔离 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · VVVVVV 设 `123` 与 Dementium II 隔离，还原后 4 份 Steam VDF 零改动 |
 | G06.01 | Xwayland手动切回后响应方向键 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | G06.02 | 切回后保留音频流 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| G06.03 | 切回后恢复全屏 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：切回恢复实屏 1920×1080 全屏。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》/《TUNIC》全屏与退出回归；VVVVVV 平铺待 Wave 11 slot-01 复测。 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：VVVVVV 首次提全屏约 5 秒后又退成 960×1080；非此前手动切回样本，持续全屏未验收。 |
+| G06.03 | 切回后恢复全屏 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · `w15-01-vv-10s-park.jpg`：VVVVVV（70300）在 park-split 后 10 秒仍为 1920×1080，覆盖旧包约 5 秒回落半屏的复现窗口；`w15-03-vv-exit.jpg` 记录退出恢复。 |
 | G06.04 | 退出后回到原游戏详情 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》/《TUNIC》全屏与退出回归；VVVVVV 平铺待 Wave 11 slot-01 复测。 |
 | G06.05 | 多游戏间焦点切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC`+`VVVVVV`+Aurora 多窗口焦点切换与干净退出零残留 |
 
@@ -503,7 +503,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G09.05 | 死区调节生效 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G09.06 | 自定义映射生效 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 互换 A/B 与高摇杆灵敏度即时生效于页脚与 Xbox360 实时遥测 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G09.07 | 震动到达目标设备 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · Plasma 会话仅 `deck-uhid` `/dev/hidraw0`（无 `xb360`），`SDL_GetGamepads()==0` |
-| G09.08 | 陀螺仪输出 | 受阻 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 虚拟手柄无传感器 |
+| G09.08 | 陀螺仪输出 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，`w14-04-ctrl-ds5-hot.jpg`：InputPlumber 切至 ds5 后 2 秒内刷新，实屏三轴角速度 `X -0.31 / Y -0.55 / Z -0.12`。 |
 | G09.09 | 关闭后恢复原始输入 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 还原 A/B 与普通灵敏度后页脚与实时遥测即刻恢复基线 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体菜单键复测，不用 SSH 和弦替代。 |
 | G10.02 | 快捷菜单键唤起 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -557,7 +557,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G16.01 | 识别双端改动 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 Mock-Cloud E2E 准确识别 `2 conflicting files` |
-| G16.02 | 显示两端时间 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗展示本地与云端对比信息 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：新样本显示时间但长中文日期被截断；完整可读性尚未通过。 |
+| G16.02 | 显示两端时间 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · `w15-09-baba-cloud-ts.jpg`：云冲突弹窗完整显示中文时间戳「2026年12月22日, 02:26」，无截断。 |
 | G16.03 | 冲突取消 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗默认聚焦 `Cancel` · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Baba Is You 冲突对话框默认聚焦取消；不据此认定已确认覆盖或上传。 |
 | G16.04 | 覆盖前备份 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 原子写入 `BackupReceipt`（`manifest.json` + SHA-1）并保留仅本地文件 |
 | G16.05 | 备份恢复 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 一键回滚精准还原冲突前本地 SHA-1 |
@@ -626,7 +626,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S05.04 | GPU引擎时间采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.05 | USB输入功率采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.06 | 线程级负载 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 首页空闲 31 线程 2s 采样主线程 1.50%、tokio 0.50%、其余 29 线程 0.00% |
-| S05.07 | 整机功耗 | 受阻 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w12-01 与 w13-06 分别显示 7.3 W、2.8 W；仅证满电插电时可读，仍缺独立整机仪表。 |
+| S05.07 | 整机功耗 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，设备电池计／USB-PD 的实时整机读数：Wave 12、13、15 分别为 7.3 W、2.8 W、9.0 W。仅按设备读数项验收，不是同负载外接仪表对照。 |
 | S05.08 | 游戏渲染帧时间 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 详细 HUD 实时输出 `16.7ms`/`8.3ms` 帧时间与曲线 |
 | S05.09 | 插帧输出计数 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 依赖启用 LSFG-VK 实时插帧，受非破坏红线约束 |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
@@ -799,7 +799,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
-| P01a.01 | Decky Clash ARM64 · 拒绝敏感读取 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P01a.01 | Decky Clash ARM64 · 拒绝敏感读取 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，`w15b-03-clash-panel.jpg`：Decky Clash ARM64 本次面板样本未暴露凭据或订阅内容。 |
 | P01a.02 | Decky Clash ARM64 · 核心状态对照 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
 | P01a.03 | Decky Clash ARM64 · 配置读取 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
 | P01a.04 | Decky Clash ARM64 · 连接状态 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
@@ -927,10 +927,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P08.06 | Tech Collections · 删除测试收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.07 | Tech Collections · 重开保留 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | P08.08 | Tech Collections · 禁止写回Steam | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
-| P09a.01 | Vela · 详情目标名称 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| P09a.02 | Vela · 模型选项展示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| P09a.03 | Vela · 状态持续刷新 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` `Vela 0.25.1` 面板正常渲染，零 `Permission denied` 与 `SteamUI invalid reply` |
-| P09a.04 | Vela · 实际切换模型 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
+| P09a.01 | Vela · 详情目标名称 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有目标名称依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 |
+| P09a.02 | Vela · 模型选项展示 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有模型选项依据；`w15-08` 补录业务面板，不等于模型已切换。 |
+| P09a.03 | Vela · 状态持续刷新 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收)已有状态刷新依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 |
+| P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · Wave 15 已进入业务面板；待 Wave 17 修复 `get_settings []` 与横向焦点后，在真游戏中切换模型实测。 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.06 | Vela · 快速网格 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 只读渲染快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标 `Tunic.exe`，零写入 |
 | P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

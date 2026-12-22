@@ -23,6 +23,10 @@ use std::{
 use tokio::sync::mpsc;
 use ui::{Theme, icons, widgets as w};
 
+fn ui_language_code() -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { "zh" } else { "en" }
+}
+
 enum Action {
     Page(Value),
     Decide(u64, bool),

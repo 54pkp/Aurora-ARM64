@@ -462,14 +462,14 @@ fn w200_gap1a_same_semantics_without_reference_geometry() {
         (true, true, true), (true, false, false), (false, true, false), (false, false, false),
     ] {
         assert_eq!(has_semantic_rows(steam_skin, launcher), live);
-        let slot = reference_slot(RailEntry::Unavailable("Remote Play", ""), live);
+        let slot = reference_slot(RailEntry::Unavailable("Remote Play"), live);
         assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
     }
     assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
 }
 
 pub(super) fn reference_slot(entry: RailEntry, enabled: bool) -> RailEntry {
-    if enabled && matches!(entry, RailEntry::Unavailable("Remote Play", _)) {
+    if enabled && matches!(entry, RailEntry::Unavailable("Remote Play")) {
         RailEntry::Live(REMOTE_READOUT)
     } else {
         entry
@@ -542,10 +542,10 @@ mod tests {
 
     #[test]
     fn w194_gap1a_remote_slot_is_conditional_and_has_no_streaming_action() {
-        let off = RailEntry::Unavailable("Remote Play", "远程畅玩");
+        let off = RailEntry::Unavailable("Remote Play");
         assert_eq!(reference_slot(off, false), off);
         assert_eq!(reference_slot(off, true), RailEntry::Live(REMOTE_READOUT));
-        let other = RailEntry::Unavailable("Music", "音乐");
+        let other = RailEntry::Unavailable("Music");
         assert_eq!(reference_slot(other, true), other);
         assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
         let open = Group::Remote.project(remote_rows(), false);

@@ -117,11 +117,13 @@ pub(super) fn persist_osk_prefs_or_toast(prefs: &OskPreferences, emit: impl FnOn
     report_osk_save(prefs.save_to_disk(), emit);
 }
 
-// Signature shared with the full-screen dropdown host and its offscreen tests.
+// Keep the legacy one-argument saver available to offline test hosts.
+#[cfg(test)]
 pub(super) fn persist_osk_prefs(prefs: &OskPreferences) {
     persist_osk_prefs_or_toast(prefs, defer_osk_dropdown_feedback);
 }
 
+#[cfg(test)]
 fn defer_osk_dropdown_feedback(action: Action) {
     if let Action::Toast(message) = action {
         OSK_DROPDOWN_FEEDBACK.set(Some(message));
@@ -317,6 +319,22 @@ pub(super) fn appearance_reload_theme_row() -> Row {
     }
 }
 
+const TOAST_CORNERS: [notif_rules::ToastCorner; 4] = [
+    notif_rules::ToastCorner::BottomRight,
+    notif_rules::ToastCorner::TopRight,
+    notif_rules::ToastCorner::BottomLeft,
+    notif_rules::ToastCorner::TopLeft,
+];
+
+fn toast_corner_label(corner: notif_rules::ToastCorner) -> &'static str {
+    match corner {
+        notif_rules::ToastCorner::BottomRight => t!("Bottom right"),
+        notif_rules::ToastCorner::TopRight => t!("Top right"),
+        notif_rules::ToastCorner::BottomLeft => t!("Bottom left"),
+        notif_rules::ToastCorner::TopLeft => t!("Top left"),
+    }
+}
+
 pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row> {
     let [chat_popup, chat_preview] = local_chat_notification_rows(
         flags.toast_messages, flags.hide_chat_previews,
@@ -328,18 +346,8 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
         bp.settings.notif_policy = policy;
         NOTIF_READ_WARNING.set(warning);
     }
-    const TOAST_CORNERS: [notif_rules::ToastCorner; 3] = [
-        notif_rules::ToastCorner::BottomRight,
-        notif_rules::ToastCorner::TopRight,
-        notif_rules::ToastCorner::BottomLeft,
-    ];
     let corner = bp.settings.notif_policy.corner;
     let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
-    let corner_label = match corner {
-        notif_rules::ToastCorner::BottomRight => t!("Bottom right"),
-        notif_rules::ToastCorner::TopRight => t!("Top right"),
-        notif_rules::ToastCorner::BottomLeft => t!("Bottom left"),
-    };
     let ach_rule = bp
         .settings
         .notif_policy
@@ -378,13 +386,12 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             "notif-toast-corner",
             t!("Notification corner"),
             t!("Choose which screen corner displays Game Mode notification toasts."),
-            corner_label.to_string(),
+            toast_corner_label(corner).to_string(),
             corner_idx == 0,
             corner_idx + 1 >= TOAST_CORNERS.len(),
-            menu_step([t!("Bottom right"), t!("Top right"), t!("Bottom left")], Some(corner_idx), |bp, f, _, change| {
+            menu_step(TOAST_CORNERS.map(toast_corner_label), Some(corner_idx), |bp, f, _, change| {
                 f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
-                    let idx = TOAST_CORNERS.iter().position(|c| *c == next.corner).unwrap_or(0);
-                    next.corner = TOAST_CORNERS[change.index(TOAST_CORNERS.len(), idx)];
+                    next.corner = change.item(&TOAST_CORNERS, next.corner);
                 }, save_notif_policy_to_disk));
             }),
         ),
@@ -828,6 +835,8 @@ mod notif_persist_tests {
 
     #[test]
     fn osk_save_failure_keeps_live_choice_and_success_really_persists() {
+        // Type-check the legacy callback without touching real preferences.
+        let _: fn(&OskPreferences) = persist_osk_prefs;
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("not-a-directory");
         std::fs::write(&blocker, b"existing file").unwrap();
@@ -855,6 +864,33 @@ mod notif_persist_tests {
         publish_osk_prefs(&ctx, &prefs);
         assert!(receipt().is_none());
         assert_eq!(OskPreferences::load_from_path(&good), prefs);
+    }
+
+    #[test]
+    fn toast_corner_menu_steps_and_picks_persist_all_four_corners() {
+        use notif_rules::ToastCorner::{BottomLeft, BottomRight, TopLeft, TopRight};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("corner.json");
+        let mut policy = notif_rules::NotificationPolicy::default();
+        assert_eq!(policy.corner, BottomRight);
+        assert_eq!(TOAST_CORNERS, [BottomRight, TopRight, BottomLeft, TopLeft]);
+        assert_eq!(toast_corner_label(TopLeft), t!("Top left"));
+
+        for (change, expected) in [
+            (ChoiceChange::Step(1), TopRight),
+            (ChoiceChange::Step(1), BottomLeft),
+            (ChoiceChange::Step(1), TopLeft),
+            (ChoiceChange::Step(1), TopLeft), // End of the row, no wrap.
+            (ChoiceChange::Step(-1), BottomLeft),
+            (ChoiceChange::Pick(3), TopLeft),
+            (ChoiceChange::Pick(0), BottomRight),
+        ] {
+            assert!(apply_notif_change(&mut policy, |next| {
+                next.corner = change.item(&TOAST_CORNERS, next.corner);
+            }, |next| save_notif_policy_to_path(&path, next)).is_none());
+            assert_eq!(policy.corner, expected);
+            assert_eq!(load_notif_policy_from_path(&path).unwrap(), policy);
+        }
     }
 
     #[test]

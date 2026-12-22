@@ -15,6 +15,7 @@
 //! - The `egui` paint helper always uses `Area::interactable(false)` so the HUD never steals
 //!   gamepad, keyboard, or pointer input from games or Big Picture UI.
 
+use crate::bigpicture::system::accessibility::{const_label, label_for};
 use crate::builtin::settings::FpsCorner;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::Lang;
@@ -75,17 +76,13 @@ impl PerfOverlayLevel {
     }
 
     pub(crate) const fn label(self, locale: HudLocale) -> &'static str {
-        match (self, locale) {
-            (Self::Off, HudLocale::ZhCn) => "关闭",
-            (Self::FpsOnly, HudLocale::ZhCn) => "1 级 · 仅帧率",
-            (Self::HorizontalBar, HudLocale::ZhCn) => "2 级 · 顶部横条",
-            (Self::DetailVertical, HudLocale::ZhCn) => "3 级 · 详细纵览",
-            (Self::FullVertical, HudLocale::ZhCn) => "4 级 · 完整遥测",
-            (Self::Off, HudLocale::En) => "Off",
-            (Self::FpsOnly, HudLocale::En) => "Level 1 · FPS Only",
-            (Self::HorizontalBar, HudLocale::En) => "Level 2 · Top Bar",
-            (Self::DetailVertical, HudLocale::En) => "Level 3 · Detailed",
-            (Self::FullVertical, HudLocale::En) => "Level 4 · Full",
+        let lang = locale.lang();
+        match self {
+            Self::Off => const_label!(lang, t!("Off")),
+            Self::FpsOnly => const_label!(lang, t!("Level 1 · FPS Only")),
+            Self::HorizontalBar => const_label!(lang, t!("Level 2 · Top Bar")),
+            Self::DetailVertical => const_label!(lang, t!("Level 3 · Detailed")),
+            Self::FullVertical => const_label!(lang, t!("Level 4 · Full")),
         }
     }
 }
@@ -113,19 +110,35 @@ impl HudCorner {
     }
 }
 
-/// Explicit locale selector for HUD labels (bilingual zh-CN / en).
+/// Explicit locale selector for HUD labels, independent of the active UI language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum HudLocale {
     #[default]
     En,
     ZhCn,
+    Es,
+    Fr,
+    Ru,
 }
 
 impl HudLocale {
     pub(crate) const fn from_lang(lang: Lang) -> Self {
         match lang {
+            Lang::English => Self::En,
             Lang::SimplifiedChinese => Self::ZhCn,
-            _ => Self::En,
+            Lang::Spanish => Self::Es,
+            Lang::French => Self::Fr,
+            Lang::Russian => Self::Ru,
+        }
+    }
+
+    const fn lang(self) -> Lang {
+        match self {
+            Self::En => Lang::English,
+            Self::ZhCn => Lang::SimplifiedChinese,
+            Self::Es => Lang::Spanish,
+            Self::Fr => Lang::French,
+            Self::Ru => Lang::Russian,
         }
     }
 
@@ -624,11 +637,14 @@ pub(crate) fn format_eta(mins: Option<u32>, locale: HudLocale) -> String {
     };
     let hours = total_mins / 60;
     let rem = total_mins % 60;
-    match (hours, locale) {
-        (0, HudLocale::ZhCn) => format!("{rem}分"),
-        (0, HudLocale::En) => format!("{rem}m"),
-        (h, HudLocale::ZhCn) => format!("{h}小时{rem:02}分"),
-        (h, HudLocale::En) => format!("{h}h{rem:02}m"),
+    let lang = locale.lang();
+    if hours == 0 {
+        label_for!(lang, t!("{mins}m|hud eta")).replace("{mins}", &rem.to_string())
+    } else {
+        // Inputs are decimal numbers: neither replacement can introduce another token.
+        label_for!(lang, t!("{hours}h{mins}m|hud eta"))
+            .replace("{hours}", &hours.to_string())
+            .replace("{mins}", &format!("{rem:02}"))
     }
 }
 
@@ -686,31 +702,18 @@ struct Labels {
 }
 
 const fn labels_for(locale: HudLocale) -> Labels {
-    match locale {
-        HudLocale::ZhCn => Labels {
-            native_fps: "原生 FPS",
-            framegen_fps: "插帧输出",
-            frametime: "帧时",
-            ft_range: "帧时范围",
-            cpu: "CPU",
-            gpu: "GPU",
-            ram: "RAM",
-            vram: "VRAM",
-            battery: "电池",
-            scanout: "扫描输出",
-        },
-        HudLocale::En => Labels {
-            native_fps: "Native FPS",
-            framegen_fps: "FrameGen Out",
-            frametime: "FT",
-            ft_range: "FT Range",
-            cpu: "CPU",
-            gpu: "GPU",
-            ram: "RAM",
-            vram: "VRAM",
-            battery: "BAT",
-            scanout: "Scanout",
-        },
+    let lang = locale.lang();
+    Labels {
+        native_fps: const_label!(lang, t!("Native FPS|hud")),
+        framegen_fps: const_label!(lang, t!("FrameGen Out|hud")),
+        frametime: const_label!(lang, t!("FT|hud")),
+        ft_range: const_label!(lang, t!("FT Range|hud")),
+        cpu: "CPU",
+        gpu: "GPU",
+        ram: "RAM",
+        vram: "VRAM",
+        battery: const_label!(lang, t!("BAT|hud")),
+        scanout: const_label!(lang, t!("Scanout|hud")),
     }
 }
 
@@ -1268,6 +1271,39 @@ mod tests {
                 let text = output.as_ref().map(flat_text).unwrap_or_default();
                 assert_eq!(text.contains("↑7.4\u{00a0}W · 32.1\u{00a0}°C"), level >= PerfOverlayLevel::HorizontalBar);
             }
+        }
+    }
+
+    #[test]
+    fn all_hud_locales_keep_native_and_generated_readings_separate() {
+        use i18n::Lang::*;
+        for (lang, native, generated, level2, short, long) in [
+            (English, "Native FPS", "FrameGen Out", "Level 2 · Top Bar", "5m", "1h05m"),
+            (SimplifiedChinese, "原生 FPS", "插帧输出", "2 级 · 顶部横条", "5分", "1小时05分"),
+            (Spanish, "FPS nativos", "Salida con interpolación", "Nivel 2 · Barra superior", "5 min", "1 h 05 min"),
+            (French, "FPS natifs", "Sortie après interpolation", "Niveau 2 · Barre supérieure", "5 min", "1 h 05 min"),
+            (Russian, "Исходные FPS", "Выходные FPS с генерацией", "Уровень 2 · Верхняя панель", "5 мин", "1 ч 05 мин"),
+        ] {
+            let locale = HudLocale::from_lang(lang);
+            assert_eq!(locale.lang(), lang);
+            crate::builtin::with_language(lang, || assert_eq!(HudLocale::current(), locale));
+            assert_eq!(PerfOverlayLevel::HorizontalBar.label(locale), level2);
+            assert_eq!(format_eta(None, locale), MISSING_METRIC);
+            assert_eq!(format_eta(Some(5), locale), short);
+            assert_eq!(format_eta(Some(65), locale), long);
+            let mut snap = sample_snapshot();
+            snap.native_fps = Some(42.0);
+            snap.framegen_output_fps = Some(84.0);
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|lvl| lvl.is_visible()) {
+                let layout = compute_perf_hud_layout(level, &snap, viewport_1080p(), HudCorner::TopLeft, locale).unwrap();
+                let text = flat_text(&layout);
+                assert!(text.contains(&format!("{native} 42")) && text.contains(&format!("{generated} 84")), "{text}");
+            }
+            snap.native_fps = None;
+            let layout = compute_perf_hud_layout(PerfOverlayLevel::FullVertical, &snap, viewport_1080p(), HudCorner::TopLeft, locale).unwrap();
+            let text = flat_text(&layout);
+            assert!(text.contains(&format!("{native} --")) && text.contains(&format!("{generated} 84")), "{text}");
+            assert!(!text.contains(&format!("{native} 84")));
         }
     }
 

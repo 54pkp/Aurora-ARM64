@@ -189,9 +189,38 @@ fn turnip_write_ack(appid: u32, expected: Option<&Value>, ack: &Value) -> Option
 fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&'static str>>) -> Value {
     // Installed manifests alone imply neither active layers nor an output rate.
     // No raw backend payload, file paths, old reports or multiplier estimates.
-    json!({"app_id": appid, "read_only": true, "partial": true,
-        "runtime":{"installed_layer_manifests":installed, "active_layers":null},
-        "telemetry":{"native_fps":fps[0], "output_fps":fps[1]}})
+    // The isolated page unconditionally dereferences these objects. Capability
+    // defaults describe the partial view, not live backend settings.
+    let profile = json!({
+        "fg_enabled": false, "fg_backend": "odin", "odin_model": "r38_h1",
+        "passthrough_only": false, "multiplier": 2, "flow_scale": 0.75,
+        "fp16_enabled": false, "sgsr_enabled": false, "sgsr_sharpness": 1.0,
+        "scale_mode": "auto", "pipeline_order": "post_fg", "sgsr_edge_dir": false,
+        "vela_override_sgsr": false, "cpu_boost_enabled": false, "steam_tamer_enabled": false,
+        "thermal_target_c": null
+    });
+    let language = super::ui_language_code();
+    json!({
+        "app_id": appid, "app_name": "", "ui_language": language,
+        "read_only": true, "partial": true, "has_app_override": false, "override_details": [],
+        "profile": profile, "global_profile": profile,
+        "section_overrides": {"lsfg": false, "sgsr": false, "opt": false},
+        "runtime": {"ready": false, "installed_layer_manifests": installed, "active_layers": null},
+        "telemetry": {"native_fps": fps[0], "output_fps": fps[1]},
+        "panel": {
+            "supported": false, "measured_hz": null, "is_calibrated": false,
+            "live": {"frame_len_120": null}, "saved": {"frame_len_120": null},
+            "defaults": {"frame_len_120": null}
+        },
+        "dll": {"found": false, "filename": null},
+        "vela": {"active_for_game": false, "vela_installed": false, "model": null},
+        "cpu_boost": {"active": false, "supported": false, "boosted_threads": []},
+        "thermal": {"supported": false},
+        "system_opt": {
+            "memory": {"total_mb": 0, "avail_mb": 0, "cached_mb": 0, "used_pct": 0},
+            "tamed_thread_count": 0, "last_cleanup": null
+        }
+    })
 }
 
 fn clock_ms() -> u64 {
@@ -5567,6 +5596,43 @@ mod tests {
         assert_eq!(turnip_intent(LSFG_PLUGIN, "Vela", false, Some(17), &args), None);
         assert_eq!(turnip_intent(LSFG_PLUGIN, ARMADA_PLUGIN, true, Some(17), &args), None);
         assert_eq!(test(&[json!([{"path":["games","17","env","TU_DEBUG"],"remove":true}])]), Some(TurnipIntent::Auto));
+    }
+
+    #[test]
+    fn wave17a_lsfg_partial_panel_matches_isolated_page_shape() {
+        let fixtures: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../../tools/odin3-decky-preview/fixtures.json"
+        ))).unwrap();
+        let mut expected = fixtures[LSFG_PLUGIN]["get_panel_state"].clone();
+        let view = bounded_lsfg_panel(7, [Some(31.5), None], Some(vec![ODIN_LAYER_FILES[0]]));
+        // Locale is process-wide: assert the two valid tags without changing it
+        // (other tests may be running concurrently).
+        assert!(matches!(view["ui_language"].as_str(), Some("zh" | "en")));
+        expected["ui_language"] = view["ui_language"].clone();
+        expected["app_id"] = json!(7);
+        expected["read_only"] = json!(true);
+        expected["partial"] = json!(true);
+        expected["runtime"]["installed_layer_manifests"] = json!([ODIN_LAYER_FILES[0]]);
+        expected["runtime"]["active_layers"] = Value::Null;
+        expected["telemetry"] = json!({"native_fps": 31.5, "output_fps": null});
+        expected["dll"]["filename"] = Value::Null;
+        expected["vela"]["model"] = Value::Null;
+        assert_eq!(view, expected);
+        assert_eq!(view["vela"]["active_for_game"], false);
+        assert_eq!(view["profile"]["fg_enabled"], false);
+        assert_eq!(view["global_profile"]["sgsr_enabled"], false);
+    }
+
+    #[test]
+    fn wave17a_lsfg_partial_panel_keeps_unknown_observations_distinct() {
+        let absent = bounded_lsfg_panel(7, [None, None], None);
+        assert_eq!(absent["runtime"], json!({
+            "installed_layer_manifests": null, "active_layers": null, "ready": false
+        }));
+        assert_eq!(absent["telemetry"], json!({"native_fps": null, "output_fps": null}));
+        let empty = bounded_lsfg_panel(7, [None, Some(58.0)], Some(vec![]));
+        assert_eq!(empty["runtime"]["installed_layer_manifests"], json!([]));
+        assert_eq!(empty["telemetry"], json!({"native_fps": null, "output_fps": 58.0}));
     }
 
     #[test]
