@@ -150,13 +150,26 @@ impl Spec {
             .ok_or_else(|| io::Error::other("invalid screencopy stride"))
     }
 }
-#[derive(Default)]
-struct Output { global: u32, object: Option<wl_output::WlOutput>, name: String, current: bool }
+struct Output {
+    global: u32, object: Option<wl_output::WlOutput>, name: String, current: bool,
+    transform: wl_output::Transform,
+}
+impl Default for Output {
+    fn default() -> Self {
+        Self { global: 0, object: None, name: String::new(), current: false,
+            transform: wl_output::Transform::Normal }
+    }
+}
+impl Output {
+    fn set_transform(&mut self, transform: wl_output::Transform) -> bool {
+        std::mem::replace(&mut self.transform, transform) != transform
+    }
+}
 #[derive(Default)]
 struct State {
     outputs: Vec<Output>, selected: Option<u32>, shm: Option<wl_shm::WlShm>,
     manager: Option<manager::ZwlrScreencopyManagerV1>, syncs: u32,
-    spec: Option<Spec>, invert: bool, ready: bool, failed: bool, selected_removed: bool,
+    spec: Option<Spec>, invert: bool, ready: bool, failed: bool, selected_removed: bool, transform_changed: bool,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
@@ -183,6 +196,11 @@ impl Dispatch<wl_output::WlOutput,u32> for State {
     fn event(s:&mut Self,_:&wl_output::WlOutput,e:wl_output::Event,id:&u32,_:&Connection,_:&QueueHandle<Self>) {
         let Some(o)=s.outputs.iter_mut().find(|o|o.global==*id) else {return;};
         match e {
+            wl_output::Event::Geometry{transform:WEnum::Value(t),..} => {
+                // Latch even if another geometry event restores the old value in
+                // this dispatch batch: intermediate buffers may already be in flight.
+                s.transform_changed |= o.set_transform(t) && s.selected == Some(*id);
+            }
             wl_output::Event::Name{name} => o.name=name,
             wl_output::Event::Mode{flags:WEnum::Value(f),..} if f.contains(wl_output::Mode::Current) => o.current=true,
             _=>{}
@@ -218,6 +236,7 @@ fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool,
     loop {
         check(stop,deadline)?;
         q.dispatch_pending(s).map_err(io::Error::other)?;
+        if s.transform_changed { return Err(cancelled()); }
         if s.failed {return Err(io::Error::other("display denied or interrupted capture"));}
         if s.selected_removed { return Err(cancelled()); }
         if done(s) { return Ok(()); }
@@ -259,17 +278,27 @@ impl Shared {
 }
 impl Drop for Shared {fn drop(&mut self){self.buffer.destroy();self.pool.destroy();}}
 
-fn ffmpeg_args(spec:Spec,invert:bool,encoder:VideoEncoder,quality:RecordingQuality,target:&Target)
+// Screencopy flags describe raw buffer rows; wl_output geometry is a
+// separate transform. Apply the raw vflip before orienting, then pad.
+fn capture_filter(invert: bool, transform: wl_output::Transform) -> Result<String> {
+    use wl_output::Transform::*;
+    let orient = match transform {
+        Normal => "", _90 => "transpose=2,", _180 => "hflip,vflip,", _270 => "transpose=1,",
+        Flipped => "hflip,", Flipped90 => "hflip,transpose=2,",
+        Flipped180 => "vflip,", Flipped270 => "hflip,transpose=1,",
+        _ => return Err(io::Error::other("unsupported output transform")),
+    };
+    Ok(format!("{}{orient}pad=ceil(iw/2)*2:ceil(ih/2)*2", if invert { "vflip," } else { "" }))
+}
+
+fn ffmpeg_args(spec:Spec,invert:bool,transform:wl_output::Transform,encoder:VideoEncoder,quality:RecordingQuality,target:&Target)
     -> Result<Vec<std::ffi::OsString>> {
     let mut args=Vec::<std::ffi::OsString>::new();
     let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
     add(&["-hide_banner","-loglevel","error","-nostdin","-y","-protocol_whitelist","pipe",
         "-f","rawvideo","-pix_fmt",spec.pix_fmt()?,"-video_size",&format!("{}x{}",spec.width,spec.height),
         "-framerate",&FPS.to_string(),"-use_wallclock_as_timestamps","1","-i","pipe:0","-an","-map","0:v:0"]);
-    // Leave orientation alone unless advertised by the compositor. Subsampled
-    // encoders require even dimensions; pad rather than crop the last row.
-    if invert {add(&["-vf","vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2"]); }
-    else {add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2"]); }
+    add(&["-vf", &capture_filter(invert, transform)?]);
     add(&["-c:v",encoder.name(),"-pix_fmt","yuv420p","-r",&FPS.to_string()]);
     match encoder {
         VideoEncoder::X264=>add(&["-preset","ultrafast","-crf",quality.crf()]),
@@ -290,8 +319,8 @@ fn ffmpeg_args(spec:Spec,invert:bool,encoder:VideoEncoder,quality:RecordingQuali
 
 struct Encoder { child: Child, finalized: Option<bool> }
 impl Encoder {
-    fn start(path:&Path,spec:Spec,invert:bool,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
-        let args=ffmpeg_args(spec,invert,e,quality,t)?;
+    fn start(path:&Path,spec:Spec,invert:bool,transform:wl_output::Transform,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
+        let args=ffmpeg_args(spec,invert,transform,e,quality,t)?;
         let mut child=media_command(path).args(args).stdin(Stdio::piped())
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         if let Err(e)=child.stdin.as_ref().ok_or_else(|| io::Error::other("missing pipe"))
@@ -317,6 +346,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     let output=scoped.clone().find(|o|o.name=="DSI-1").or_else(||scoped.into_iter().next())
         .ok_or_else(||io::Error::other("no active output"))?;
     let object=output.object.clone().ok_or_else(||io::Error::other("lost output"))?;
+    let transform=output.transform;
     s.selected=Some(output.global);
     let mgr=s.manager.take().ok_or_else(||io::Error::other("no compositor screencopy grant"))?;
     let shm=s.shm.take().ok_or_else(||io::Error::other("no shared-memory protocol"))?;
@@ -340,7 +370,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
             // Protocol v1 ready is the read fence. Finish reading/feeding all
             // bytes before requesting the next frame on the very same storage.
             frame.destroy();
-            if encoder.is_none(){encoder=Some((Encoder::start(path,spec,s.invert,codec,quality,&target)?, s.invert));}
+            if encoder.is_none(){encoder=Some((Encoder::start(path,spec,s.invert,transform,codec,quality,&target)?, s.invert));}
             let (enc,flip)=encoder.as_mut().ok_or_else(||io::Error::other("no encoder"))?;
             if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
             let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
@@ -353,7 +383,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
         Ok(())
     })();
     let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
-    let end = capture_end(result, stop.load(Ordering::Acquire), s.selected_removed, ready.is_none(), flushed);
+    let end = capture_end(result, stop.load(Ordering::Acquire), s.selected_removed || s.transform_changed, ready.is_none(), flushed);
     if let Err(err) = &end {
         tracing::warn!(codec = codec.name(), frames, elapsed_ms = ?started.elapsed().as_millis(),
             kind = ?err.kind(), finalized = flushed, "native recording interrupted");
@@ -361,11 +391,11 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     end
 }
 
-// Output removal ends the current capture; never switch to another screen.
+// Output removal or transform change ends this segment; never mix orientations or outputs.
 // A missing first frame, capture denial or failed muxer is not a success.
-fn capture_end(result: Result<()>, stop: bool, selected_removed: bool, first_frame: bool, flushed: bool) -> Result<()> {
+fn capture_end(result: Result<()>, stop: bool, output_ended: bool, first_frame: bool, flushed: bool) -> Result<()> {
     let expected = result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
-        && (stop || selected_removed);
+        && (stop || output_ended);
     if !expected { result?; }
     if !first_frame || !flushed { return Err(io::Error::other("encoder did not finalize video")); }
     Ok(())
@@ -381,7 +411,7 @@ mod tests {
             let desc=spec(fmt);assert_eq!(desc.pix_fmt().unwrap(),name);
             assert_eq!(desc.size().unwrap(),(640*4+8)*480);
             for flip in [false,true] {
-                let args=ffmpeg_args(desc,flip,VideoEncoder::X264,RecordingQuality::Medium,
+                let args=ffmpeg_args(desc,flip,wl_output::Transform::Normal,VideoEncoder::X264,RecordingQuality::Medium,
                     &Target::Ring("ring_%06d.ts".into(),8)).unwrap();
                 let args:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
                 assert!(args.windows(2).any(|p|p==["-pix_fmt",name]));
@@ -393,6 +423,39 @@ mod tests {
         assert!(Spec{stride:200,..spec(wl_shm::Format::Argb8888)}.size().is_err());
         assert!(Spec{stride:u32::MAX,..spec(wl_shm::Format::Argb8888)}.size().is_err());
     }
+    #[test]
+    fn geometry_transition_only_ends_a_finalizable_segment() {
+        use wl_output::Transform::{Normal, _90};
+        let mut out = Output::default();
+        assert!(!out.set_transform(Normal));
+        assert!(out.set_transform(_90));
+        assert!(!out.set_transform(_90));
+        assert_eq!(out.transform, _90);
+        let changed = out.set_transform(Normal);
+        assert!(capture_end(Err(cancelled()), false, changed, true, true).is_ok());
+        assert!(capture_end(Err(cancelled()), false, changed, false, true).is_err());
+        assert!(capture_end(Err(cancelled()), false, changed, true, false).is_err());
+    }
+
+    #[test]
+    fn portrait_frame_args_all_transforms_and_raw_row_orders() {
+        use wl_output::Transform::*;
+        let desc = Spec {format: wl_shm::Format::Xrgb8888, width:1080, height:1920, stride:4320};
+        for (t, chain) in [(Normal,""), (_90,"transpose=2,"), (_180,"hflip,vflip,"),
+            (_270,"transpose=1,"), (Flipped,"hflip,"), (Flipped90,"hflip,transpose=2,"),
+            (Flipped180,"vflip,"), (Flipped270,"hflip,transpose=1,")] {
+            for invert in [false,true] {
+                let args=ffmpeg_args(desc,invert,t,VideoEncoder::X264,RecordingQuality::Medium,
+                    &Target::Manual("synthetic.mkv".into())).unwrap();
+                let strings:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
+                assert!(strings.windows(2).any(|p|p==["-video_size","1080x1920"]));
+                let vf=strings.windows(2).find(|p|p[0]=="-vf").unwrap()[1];
+                let rows=if invert {"vflip,"} else {""};
+                assert_eq!(vf,format!("{rows}{chain}pad=ceil(iw/2)*2:ceil(ih/2)*2"));
+            }
+        }
+    }
+
     #[test]
     fn removal_or_stop_only_accepts_finalized_recording_with_a_frame() {
         assert!(capture_end(Err(cancelled()), false, true, true, true).is_ok());
