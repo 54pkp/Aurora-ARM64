@@ -909,3 +909,17 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 
 - 范围：slot-05 `8f5ff910` 的 N07.08 钱包提取诊断 v2 已合入（merge `11c79594`），仅 `crates/client/src/market.rs`（+359/−41）；按同次报价的进程内 ordinal 关联 listing / market_home，只输出脱敏聚合（HTTP/认证/币种匹配、提取阶段、字段类型与既有 validation/result code），不输出原值/URL/账号/Token；解析、请求、手续费与交易行为不变。CI [51166014850](https://github.com/54pkp/Aurora-ARM64/actions/runs/51166014850)（head `11c79594`）的 `linux-arm64-tests` 与 `linux-arm64` 双 Job 全绿；`aurora.wave42f`（86,108,072 B，SHA-256 `1bb4c849e3a335437b910fc0f6cb613e08210b53d88f3b7c66f9f287954c5183`）已原子热推到 `.aurora-qa-fast/`，保留 `42d/42e/42f` 三版。
 - **待实机 QA；不改任何 SSoT 状态与计数**：`N07.08` 仍 FAIL（不因诊断 v2 转 PASS），其他状态不动。部署前后快照一致：DPU/LUT/enc35 计数 0；VDF 704、userdata 4085、正式包 84、boot 10 的摘要不变；Sway PID 61791 未变；部署时活进程 228177 仍为 `aurora.wave42e`，未重启、未动正式包与默认开机项。实机验证后再按 QA 证据回填。
+
+## Wave 42E 实机回填（DSH QA）
+
+- 范围：qa-dsh6 基于 `aurora.wave42e`（SHA-256 `2fe40c1ebae5d7eea3da3ecda2c02177dabb9d9fff90f330af0f5594861d95be`，86,370,256 B，04:43–05:02）只测 `P08.04`、`P08.05`、`P08.06`；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh6\`（`00-session-summary.json` + `manifest/P08.04.json`、`P08.05.json`、`P08.06.json`）。commit `ca1fd04f`（P08 merge `5b22b0c5`，特性 `0445f585`）。本轮 0 新 PASS，三项均 BLOCKED。
+- **`P08.04` / `P08.05` / `P08.06` 均 BLOCKED（入口输入归属缺陷，另修中）**：临时显露 Tech Collections 并允许本次打开后，UI 确实渲染「审核本地收藏夹」（`p08-open`），但手柄 UP 焦点不动、A 落到旧插件「预览游戏库」（只读预览 12,251 项），指针 hover 高亮（`focused_id 0x680d7446d2b1f405`，`focused_label` 仍为预览游戏库）后单击/连击/双击均无跳转，DOWN/UP 后焦点卡住——原生 review 面板打不开，因此未做任何导入/修改/删除（`P08.04` 混合改、`P08.05` 重复导入幂等、`P08.06` 删除回执均未执行）。收藏 shelf 字节不变（SHA-256 `e16a0927a4bfaf358cf34ef3c5e4a72da5e12b1299980159b704e244d37e5708`，`groups=[]`、`generation=5`），未尝试绕过。
+- **红线与清理**：DPU/LUT/enc35 增量 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`hiddenPlugins` 已还原 `["Tech Collections"]`（loader.json SHA 与基线一致 `5bceaa98…`），runner 还原为 `aurora.wave42d`（`baf9dc2b…`，mode 755，末进程 239044），Sway PID 61791 全程未变、未重启；末态 Home、`modal=null`、`decky_plugin=null`，app-config 553420 ABSENT，旧 `app.ron` 条目未变。
+- **QA 事件（已解决，非产品缺陷）**：WS settings 首用 id=1 撞上 Decky WSRouter 全局回复缓存（重跑用微秒 epoch id 成功，loader.json 已还原）；新 uinput 手柄首击被吞（1.5s 预热后 DOWN×2+A 选中 Allow）。
+
+## Wave 42F 实机回填（DSH QA）
+
+- 范围：qa-dsh7 基于 `aurora.wave42f`（SHA-256 `1bb4c849e3a335437b910fc0f6cb613e08210b53d88f3b7c66f9f287954c5183`，86,108,072 B，05:02–05:06）只测 `N07.08` 诊断 v2；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh7\`（`00-session-summary.json` + `manifest/N07.08.json`）。commit `11c79594`（特性 `8f5ff910`，其后 `ff6754a1` 为 docs-only）。本轮 0 新场景 PASS。
+- **`N07.08` 场景仍 FAIL（手续费仍不可用，根因未定位）；仅「诊断 v2」子项 PASS**：只读 TF2 库存出售预览（「曼恩公司供应箱钥匙」）点 1 次「重试」，新日志给出同一笔报价固定标签证据：`authenticated=true source="market_home"`，listing 与 market_home 的 requests 均为 `[Some(response { http_status: 200, login_redirect: false }), None]`，两页 `extraction_stage` 均为 `no_candidate`，`reason_code="wallet.assignment_unavailable"`；parsed fee rules=0。未提交出售/上架/确认，0 账户与市场写入；**未放宽或改解析**，`stage=no_candidate` 说明两页均无候选，根因仍未定位。
+- **日志与清理**：临时 `RUST_LOG=client::market=debug` 仅在 QA fast runner，已逐字节还原（runner `ec84a024…`，mode 755，536 B，0 RUST_LOG）；新日志 9 行 / 2398 B（`05b-aurora-market.log`），4 次拒绝事件、0 条 parsed fee rules，脱敏检查无 URL/账号/Token/原值；Sway PID 61791 全程未变，仅重启 `agy-qa-aurora.service`，末进程 242069 为 `aurora.wave42f`，末态 Home。
+- **备注（非 QA 编辑）**：qa-dsh7 期间运行中的 app 于 05:05:39 自行持久化 `app.ron`（`be1ebdf2…` → `93234751…`，+103 B），legacy `odin_display_per_app:{553420:xwayland,658780:xwayland}` 条目未变；`553420.json` 仍 ABSENT（app-config 目录 hash `581f33e7…`）；DPU/LUT/enc35 0，VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`。

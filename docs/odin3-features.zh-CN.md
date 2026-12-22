@@ -743,7 +743,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.06 | 我的挂单加载 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「在售」加载正常，零 404 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.08 | 费用确认预览 | 失败 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 已进入 TF2「曼恩公司供应箱钥匙」库存出售预览，只有「重试」无「上架出售」；重试后界面与截图逐字节相同（A83865C1…）；debug 显示钱包字段类型 string、HTTP 200/authenticated=true 但无 parsed fee rules（count 0），手续费仍解析失败；未提交出售、0 写入；[Wave 42D DSH QA](odin3-game-mode.zh-CN.md#wave-42d-实机回填dsh-qa) 复核仍 FAIL：手续费仍不可用、parsed fee rules=0、无出售/写账户；仅「诊断」子项 PASS，4 次相同固定 reason_code=wallet.assignment_unavailable（19 个候选之一） |
+| N07.08 | 费用确认预览 | 失败 | [Wave 42A 二轮 DSH QA](odin3-game-mode.zh-CN.md#wave-42a-二轮实机回填dsh-qa) · 已进入 TF2「曼恩公司供应箱钥匙」库存出售预览，只有「重试」无「上架出售」；重试后界面与截图逐字节相同（A83865C1…）；debug 显示钱包字段类型 string、HTTP 200/authenticated=true 但无 parsed fee rules（count 0），手续费仍解析失败；未提交出售、0 写入；[Wave 42D DSH QA](odin3-game-mode.zh-CN.md#wave-42d-实机回填dsh-qa) 复核仍 FAIL：手续费仍不可用、parsed fee rules=0、无出售/写账户；仅「诊断」子项 PASS，4 次相同固定 reason_code=wallet.assignment_unavailable（19 个候选之一）；[Wave 42F DSH QA](odin3-game-mode.zh-CN.md#wave-42f-实机回填dsh-qa) 诊断 v2 仍 FAIL：仅「诊断 v2」子项 PASS（listing 与 market_home 均 HTTP 200/login_redirect=false，extraction_stage=no_candidate 两页均无候选，source=market_home，reason_code=wallet.assignment_unavailable，parsed fee rules=0），无出售/账户写，根因未定位、未改解析 |
 | N07.09 | 求购管理 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「求购订单」加载正常，零 404 |
 | N07.10 | 交易历史 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「市场历史记录」真实成交加载正常，零 404 |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -924,9 +924,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P08.01 | Tech Collections · 已登录账号预览匹配项 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在 `管理插件` 临时显露 `Tech Collections 0.1.3` 后实屏只读预览 12,295 项库匹配分类（`升频技术: 236`、`DLSS SR: 192`、`FSR 1–4`、`XeSS SR: 65`）并干净还原隐藏（零写 Steam VDF、`"records":[]`）；[Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) 复验取消隐藏 + 授权 + 扫描 12,251 项本地库预览分类（`P08.04–.06` 离线态同步报错未标绿） |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
-| P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
-| P08.05 | Tech Collections · 重复导入幂等 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
-| P08.06 | Tech Collections · 删除测试收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻；[Wave 42E DSH QA](odin3-game-mode.zh-CN.md#wave-42e-实机回填dsh-qa) 仍 BLOCKED：入口输入归属缺陷（「审核本地收藏夹」p08-open 可见，手柄/指针均打不开原生 review 面板，另修中），未写入，shelf `e16a0927…` 不变 |
+| P08.05 | Tech Collections · 重复导入幂等 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻；[Wave 42E DSH QA](odin3-game-mode.zh-CN.md#wave-42e-实机回填dsh-qa) 仍 BLOCKED：同一入口输入归属缺陷，未执行任何导入，shelf `e16a0927…` 不变 |
+| P08.06 | Tech Collections · 删除测试收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻；[Wave 42E DSH QA](odin3-game-mode.zh-CN.md#wave-42e-实机回填dsh-qa) 仍 BLOCKED：同一入口输入归属缺陷，未创建测试 shelf，未测删除回执 |
 | P08.07 | Tech Collections · 重开保留 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | P08.08 | Tech Collections · 禁止写回Steam | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | P09a.01 | Vela · 详情目标名称 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有目标名称依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：新截图为无游戏状态，详情目标名称仍以前述历史实测为准。 |
