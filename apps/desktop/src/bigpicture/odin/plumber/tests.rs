@@ -262,7 +262,7 @@ async fn rescue_preserves_the_controllers_restored_by_the_session_guard() {
     lease.arm().await.unwrap();
     lease.capture(true, None).await.unwrap();
     let mut receipt = lease.receipt(TAG).unwrap();
-    receipt.original.targets.push(format!("{PAD}-previous-xb360"));
+    receipt.original.targets.push(format!("{PAD}_previous_xb360"));
     assert!(receipt.update(TAKING));
     receipt
         .recover(lease.bus.clone(), &digest(MOCK_MAP.as_bytes()))

@@ -31,6 +31,20 @@ fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationS
     }
 }
 
+fn hdr_readout(guard: color_pass::HdrColorGuard, sampled: Option<bool>) -> Row {
+    // A disabled software guard does not establish the scanout's color mode.
+    let value = hdr_guard_notice(guard).unwrap_or_else(|| match sampled {
+        Some(true) => t!("HDR on"),
+        Some(false) => t!("SDR"),
+        None => t!("Unknown"),
+    });
+    Row::Info { label: t!("HDR Color Guard").into(), value: value.into() }
+}
+
+fn night_preview_active(cfg: display_ergonomics::NightModeConfig, minute: impl FnOnce() -> Option<u16>) -> bool {
+    cfg.enabled && (!cfg.use_schedule || minute().is_some_and(|m| cfg.schedule.is_active_at(m)))
+}
+
 fn refresh_rate_label(rate: panel_refresh::OdinRefreshRate) -> String {
     t!("{hz} Hz", hz = rate.as_hz())
 }
@@ -49,11 +63,7 @@ fn dock_plan_summary(plan: &dock_profile::ActiveOutputPlan) -> String {
         dock_profile::DockMode::Handheld => (
             t!("Handheld"),
             plan.connector_id.as_str(),
-            if plan.auto_hdr_preserved {
-                t!("Auto-HDR")
-            } else {
-                t!("SDR")
-            },
+            plan.audio_sink.as_str(),
         ),
         dock_profile::DockMode::Docked { connector_id, .. } => (
             t!("Docked External"),
@@ -139,6 +149,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let repaint_ctx = ctx.clone();
                 let _ = f.app._rt.spawn(async move {
                     let summary = request.read_summary().await;
+                    if current_wake_epoch() != wake_epoch { return; }
+                    let sample = summary.as_ref().and_then(|s| s.hdr);
+                    repaint_ctx.data_mut(|d| d.insert_temp(Id::unique("display-hdr-sample"), (wake_epoch, sample)));
                     color_pass::set_live_output_hdr_active(
                         summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
                     );
@@ -197,7 +210,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
         .map(|(i, _)| i)
         .unwrap_or(2);
-    let preview_night_strength = if night_cfg.enabled {
+    let night_active = night_preview_active(night_cfg, || {
+        let (hm, _) = crate::bigpicture::system::local_clock_hm();
+        crate::bigpicture::system::parse_hm_to_minute_of_day(&hm)
+    });
+    let preview_night_strength = if night_active {
         let k = f32::from(night_cfg.clamped_kelvin());
         let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
         ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
@@ -207,14 +224,17 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let preview_params = bp
         .settings
         .color_engine
-        .to_pass_params(night_cfg.enabled, preview_night_strength)
+        .to_pass_params(night_active, preview_night_strength)
         .with_colorblind(
             bp.settings.accessibility_cfg.colorblind_mode,
             bp.settings.accessibility_cfg.colorblind_strength,
         );
-    let guard_message = hdr_notice.unwrap_or_else(|| {
-        t!("SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.")
-    });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let sampled_hdr = ctx.data(|d| d.get_temp::<(u64, Option<bool>)>(Id::unique("display-hdr-sample")))
+        .filter(|(epoch, _)| *epoch == current_wake_epoch())
+        .and_then(|(_, hdr)| hdr);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let sampled_hdr = None;
     if let Some(rx) = &bp.settings.dock_rx {
         match rx.try_recv() {
             Ok((revision, persisted, _probes)) => {
@@ -268,12 +288,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let dock_summary = dock_plan_summary(&plan);
     #[cfg(target_os = "linux")]
     panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
-    let refresh_rate = panel_refresh::PanelRefreshStore::global()
-        .lock()
-        .map(|s| s.baseline())
-        .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
-    bp.settings.panel_refresh_rate = Some(refresh_rate);
-    let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
+    let saved_rate = panel_refresh::PanelRefreshStore::global().lock().ok().map(|s| s.baseline());
+    bp.settings.panel_refresh_rate = saved_rate;
+    let is_120hz = saved_rate == Some(panel_refresh::OdinRefreshRate::Hz120);
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
@@ -285,8 +302,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         choice(
             "disp-refresh-rate",
             t!("Refresh rate"),
-            cal_status_text,
-            refresh_rate_label(refresh_rate),
+            &format!("{} · {}", t!("Saved settings"), cal_status_text),
+            saved_rate.map(refresh_rate_label).unwrap_or_else(|| t!("Unknown").to_owned()),
             !is_120hz,
             is_120hz,
             menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
@@ -380,12 +397,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         toggle(
             "disp-night-mode",
             t!("Night mode"),
-            &format!(
-                "{} ({}, {}K)",
-                t!("Reduce blue light with a warm tint"),
-                night_cfg.schedule.format_window(),
-                night_cfg.color_temp_kelvin,
-            ),
+            &if night_cfg.use_schedule {
+                format!("{} ({}, {}K)", t!("Reduce blue light with a warm tint"),
+                    night_cfg.schedule.format_window(), night_cfg.clamped_kelvin())
+            } else {
+                format!("{} ({}K)", t!("Reduce blue light with a warm tint"), night_cfg.clamped_kelvin())
+            },
             night_cfg.enabled,
             act(|bp, f, ctx| {
                 bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
@@ -477,10 +494,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false));
     }
     out.extend([
-        Row::Info {
-            label: t!("HDR Color Guard").into(),
-            value: guard_message.to_owned(),
-        },
+        hdr_readout(bp.settings.color_engine.hdr_guard, sampled_hdr),
         Row::Info {
             label: t!("Dock & External Display Profile").into(),
             value: dock_summary,
@@ -1076,6 +1090,35 @@ mod refresh_subtitle_tests {
         assert_eq!(hdr_guard_notice(HdrColorGuard::HDR_ACTIVE), Some(hdr));
         assert_eq!(hdr_guard_notice(HdrColorGuard::AUTO_HDR_ACTIVE), Some(auto));
         assert_eq!(hdr_guard_notice(HdrColorGuard { hdr_active: true, auto_hdr_active: true }), Some(hdr));
+    }
+
+    #[test]
+    fn preview_respects_midnight_window_and_missing_clock() {
+        let mut cfg = display_ergonomics::NightModeConfig {
+            enabled: true, use_schedule: true,
+            schedule: display_ergonomics::NightModeSchedule::new(22 * 60, 6 * 60),
+            ..Default::default()
+        };
+        for (minute, active) in [(None, false), (Some(21 * 60), false), (Some(22 * 60), true),
+            (Some(0), true), (Some(6 * 60), false)] {
+            assert_eq!(night_preview_active(cfg, || minute), active);
+        }
+        cfg.use_schedule = false;
+        assert!(night_preview_active(cfg, || panic!("manual mode does not need a clock")));
+    }
+
+    #[test]
+    fn both_skin_overviews_keep_unknown_and_confirmed_output_read_only() {
+        for sampled in [None, Some(false), Some(true)] {
+            let expected = match sampled { None => t!("Unknown"), Some(false) => t!("SDR"), Some(true) => t!("HDR on") };
+            let make = || hdr_readout(color_pass::HdrColorGuard::SDR, sampled);
+            let default = vec![make()];
+            let steam = steam_display_rows(vec![make()], Row::Info { label: String::new(), value: String::new() });
+            for rows in [default, steam_display_with_color_disclosure(steam, false)] {
+                assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
+                    if label == t!("HDR Color Guard") && value == expected)));
+            }
+        }
     }
 
     #[test]

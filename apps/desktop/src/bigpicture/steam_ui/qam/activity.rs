@@ -142,6 +142,14 @@ struct Preview<'a> {
     unread_count: usize,
 }
 
+// Independent paint clips keep glyph overhang out of thumbnails, unread badges and metadata.
+fn preview_text_bands(visible: Rect, left: f32, right: f32, split: f32) -> (Rect, Rect) {
+    let column = Rect::from_min_max(pos2(left, visible.top()), pos2(right, visible.bottom()))
+        .intersect(visible);
+    (Rect::from_min_max(column.min, pos2(column.right(), split.min(column.bottom()))),
+     Rect::from_min_max(pos2(column.left(), split.max(column.top())), column.max))
+}
+
 struct Rows<'a> {
     ui: &'a Ui,
     focus: &'a mut Focus,
@@ -313,45 +321,48 @@ impl Rows<'_> {
                 } else {
                     right - 9.0 * s
                 };
-                let title_w = (label_right - left).max(1.0);
-                if friend {
-                    // A single-line name keeps arbitrarily long nicknames
-                    // out of the status/readout line at the compact pitch.
-                    paint::line(
-                        &p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
-                        text.title, w::font_medium(profile.map_or(SpTypography::FIELD_LABEL * s, |g| g.px(24.0))),
-                        SpPalette::HIGH_EMPHASIS, title_w,
-                    );
-                    paint::line(
-                        &p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
-                        text.meta, w::font(profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0))),
-                        text.status_color, title_w,
-                    );
-                } else {
-                    let title = paint::wrapped(
-                        &p,
-                        pos2(left, rect.top() + if timeline { 13.0 * s } else { 7.0 * s }),
-                        text.title,
-                        w::font_medium(SpTypography::FIELD_LABEL * s),
-                        SpPalette::HIGH_EMPHASIS,
-                        title_w,
-                        2,
-                    );
-                    let bottom = rect.bottom() - 7.0 * s;
-                    let age_y = if timeline {
-                        (rect.top() + 67.0 * s).max(title.bottom() + 22.0 * s).min(bottom)
+                let split = if friend { rect.center().y } else {
+                    rect.bottom() - (7.0 + SpTypography::ACTIVITY_META + 4.0) * s
+                };
+                let (title_clip, meta_clip) = preview_text_bands(visible, left, label_right, split);
+                if title_clip.is_positive() && meta_clip.is_positive() {
+                    let title_p = p.with_clip_rect(title_clip);
+                    let meta_p = p.with_clip_rect(meta_clip);
+                    let title_w = (label_right - left).max(1.0);
+                    if friend {
+                        // A single-line name keeps arbitrarily long nicknames
+                        // out of the status/readout line at the compact pitch.
+                        paint::line(
+                            &title_p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
+                            text.title, w::font_medium(profile.map_or(SpTypography::FIELD_LABEL * s, |g| g.px(24.0))),
+                            SpPalette::HIGH_EMPHASIS, title_w,
+                        );
+                        paint::line(
+                            &meta_p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
+                            text.meta, w::font(profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0))),
+                            text.status_color, title_w,
+                        );
                     } else {
-                        bottom
-                    };
-                    paint::line(
-                        &p,
-                        pos2(left, age_y),
-                        Align2::LEFT_BOTTOM,
-                        text.meta,
-                        w::font(SpTypography::ACTIVITY_META * s),
-                        text.status_color,
-                        title_w,
-                    );
+                        paint::wrapped(
+                            &title_p,
+                            pos2(left, rect.top() + if timeline { 13.0 * s } else { 7.0 * s }),
+                            text.title,
+                            w::font_medium(SpTypography::FIELD_LABEL * s),
+                            SpPalette::HIGH_EMPHASIS,
+                            title_w,
+                            2,
+                        );
+                        let age_y = rect.bottom() - 7.0 * s;
+                        paint::line(
+                            &meta_p,
+                            pos2(left, age_y),
+                            Align2::LEFT_BOTTOM,
+                            text.meta,
+                            w::font(SpTypography::ACTIVITY_META * s),
+                            text.status_color,
+                            title_w,
+                        );
+                    }
                 }
                 if text.unread_dot {
                     p.circle_filled(pos2(right, rect.center().y), 3.0 * s, SpPalette::BLUE_8);
@@ -566,6 +577,17 @@ pub(crate) fn draw_friends(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape};
+
+    #[test]
+    fn wave29_caption_and_metadata_never_cross_thumbnail_or_badge_at_150_percent() {
+        let row = Rect::from_min_size(pos2(10.5, 40.0), vec2(240.0, 108.0));
+        for right in [65.0, 100.0, 234.0] {
+            let (title, meta) = preview_text_bands(row, 79.5, right, 110.0);
+            assert!(title.bottom() <= meta.top());
+            assert!(title.left() >= 79.5 && meta.right() <= right);
+            assert_eq!(title.is_positive(), right > 79.5);
+        }
+    }
 
     const MOCK_FRIEND: SteamId = 76561198000000001;
     const MOCK_CHAT: &str = "private fixture text";

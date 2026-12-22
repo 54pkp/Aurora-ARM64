@@ -3654,7 +3654,7 @@ impl BigPicture {
                 let top = r.top() - (view.top() - sc.pos);
                 sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
                 // Near the start: show the very top (the page title, the hero).
-                if general_margin.is_none() && sc.target < view.height() * 0.35 {
+                if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
                     sc.target = 0.0;
                 }
             }
@@ -3696,7 +3696,7 @@ impl BigPicture {
                 let sc = self.scroll.entry(key).or_default();
                 let top = r.top() - (view.top() - sc.pos);
                 sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
-                if general_margin.is_none() && sc.target < view.height() * 0.35 {
+                if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
                     sc.target = 0.0;
                 }
                 sc.clamp(height, view.height());
@@ -6481,6 +6481,27 @@ mod layout_tests {
     }
 }
 
+fn qa_reveal_may_snap_to_top(target: f32, top: f32, row_height: f32, view_height: f32, scale: f32) -> bool {
+    target < 0.35 * view_height && top + row_height + 24.0 * scale <= view_height
+}
+
+pub(crate) fn qa_state_sync_running_game(state: &client::State, ctx: &egui::Context) {
+    qa_state::sync_game(state, ctx);
+}
+
+#[cfg(test)]
+mod w28_reveal_tests {
+    use super::qa_reveal_may_snap_to_top as snap;
+    #[test]
+    fn near_top_snap_keeps_all_of_the_focus_above_footer() {
+        assert!(snap(40., 100., 64., 600., 1.));
+        assert!(snap(40., 512., 64., 600., 1.));
+        assert!(!snap(40., 513., 64., 600., 1.));
+        assert!(!snap(40., 512., 64., 600., 1.5));
+        assert!(!snap(211., 10., 64., 600., 1.));
+    }
+}
+
 mod qa_state {
     // Self-contained filesystem policy shared by the writer and the synthetic tests.
     mod qa_io {
@@ -6699,7 +6720,10 @@ mod qa_state {
 
     static REQUEST: OnceLock<Option<PathBuf>> = OnceLock::new();
     static TARGET: OnceLock<Option<PathBuf>> = OnceLock::new();
-    static WRITER: OnceLock<Option<SyncSender<Snapshot>>> = OnceLock::new();
+    // A bounded coalescing mailbox: signals may merge, the most recently
+    // submitted snapshot (including game-only updates) must never be dropped.
+    static WRITER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    static LATEST: std::sync::Mutex<Option<Snapshot>> = std::sync::Mutex::new(None);
     fn requested() -> Option<&'static PathBuf> {
         REQUEST.get_or_init(|| std::env::var_os("AURORA_QA_STATE_FILE").filter(|p| !p.is_empty()).map(PathBuf::from)).as_ref()
     }
@@ -6707,31 +6731,59 @@ mod qa_state {
         TARGET.get_or_init(|| qa_io::validate(requested()?)).as_ref()
     }
     // No disk access, channel, allocation or repaint on the normal (unset) frame path.
-    pub(super) fn ui_enabled(ctx: &egui::Context) -> bool {
-        if requested().is_none() {return false;}
+    fn writer(ctx: &egui::Context) -> Option<&'static SyncSender<()>> {
+        requested()?;
+        if TARGET.get().is_some_and(Option::is_none) { return None; }
         WRITER.get_or_init(|| {
-            let (tx,rx)=mpsc::sync_channel::<Snapshot>(1);
+            let (tx,rx)=mpsc::sync_channel::<()>(1);
             let ctx=ctx.clone();
             std::thread::Builder::new().name("bp-qa-state".into()).spawn(move || {
                 let Some(path)=qa_state_target() else {return;};
                 ctx.request_repaint();
                 let mut last_json=None;
-                while let Ok(mut current)=rx.recv() {
-                    while let Ok(next)=rx.try_recv() {current=next;}
-                    if let Ok(json)=serde_json::to_string(&current) {let _=qa_io::write_changed(path,json,&mut last_json);}
+                while rx.recv().is_ok() {
+                    let latest = LATEST.lock().ok().and_then(|s| s.clone());
+                    if let Some(current) = latest
+                        && let Ok(json) = serde_json::to_string(&current) {
+                        let _ = qa_io::write_changed(path, json, &mut last_json);
+                    }
                 }
             }).ok()?;
             Some(tx)
-        }).is_some() && TARGET.get().is_some_and(Option::is_some)
+        }).as_ref()
     }
-    fn submit(s:Snapshot,ctx:&egui::Context) {
-        if let Some(Some(writer))=WRITER.get() {
-            if matches!(writer.try_send(s),Err(mpsc::TrySendError::Full(_))) {ctx.request_repaint_after(std::time::Duration::from_millis(35));}
+    pub(super) fn ui_enabled(ctx: &egui::Context) -> bool {
+        writer(ctx).is_some() && TARGET.get().is_some_and(Option::is_some)
+    }
+    fn submit(snapshot: Snapshot, ctx: &egui::Context) {
+        if let Some(writer) = writer(ctx) && let Ok(mut latest) = LATEST.lock() {
+            *latest = Some(snapshot);
+            let _ = writer.try_send(());
         }
     }
-    #[derive(Serialize)]
+    fn game(state: &client::State) -> Option<Game> {
+        state.playing.map(|app_id| Game { app_id, name: (app_id > 0 && app_id < 0x8000_0000)
+            .then(|| state.app_name(app_id)).flatten().and_then(|name| qa_text::label(name,120))
+            .unwrap_or_else(|| "Game".to_owned()) })
+    }
+    fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
+        // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
+        let s = latest.get_or_insert_with(|| Snapshot { screen: "Unknown", tab: None, focused_id: None,
+            focused_label: None, modal: None, decky_plugin: None, running_game: None });
+        s.running_game = running_game;
+    }
+    pub(super) fn sync_game(state: &client::State, ctx: &egui::Context) {
+        // Disabled => no queue, snapshot, title lookup, allocation, disk access or repaint.
+        let Some(writer) = writer(ctx) else { return; };
+        if let Ok(mut latest) = LATEST.lock() {
+            update_running(&mut latest, game(state));
+            // Full means a signal is already queued; it will read the newest data.
+            let _ = writer.try_send(());
+        }
+    }
+    #[derive(Clone, Serialize)]
     struct Game {app_id:u32,name:String}
-    #[derive(Serialize)]
+    #[derive(Clone, Serialize)]
     struct Snapshot {
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
         modal:Option<&'static str>,decky_plugin:Option<String>,running_game:Option<Game>,
@@ -6830,10 +6882,27 @@ mod qa_state {
             }));}
         }
         // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
-        let running_game=app.state.playing.map(|app_id|Game{app_id,name:(app_id>0 && app_id<0x8000_0000).then(||app.state.app_name(app_id)).flatten()
-            .and_then(|name|qa_text::label(name,120)).unwrap_or_else(||"Game".to_owned())});
+        let running_game = game(&app.state);
         submit(Snapshot{screen:screen(page),tab,focused_id:id.map(|v|format!("0x{:016x}",v.value())),
             focused_label:label,modal,decky_plugin,running_game},ctx);
+    }
+    #[cfg(test)]
+    mod w28_state_tests {
+        use super::*;
+        #[test]
+        fn event_updates_only_game_even_without_a_subsequent_frame() {
+            let mut latest = Some(Snapshot { screen: "GameManage", tab: Some("Installed Files".into()),
+                focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None,
+                decky_plugin: None, running_game: None });
+            let original = serde_json::to_value(&latest).unwrap();
+            update_running(&mut latest, Some(Game { app_id: 27, name: "Catalog game".into() }));
+            assert_eq!(latest.as_ref().unwrap().running_game.as_ref().unwrap().app_id, 27);
+            update_running(&mut latest, None);
+            assert_eq!(serde_json::to_value(&latest).unwrap(), original);
+            let mut before_first_paint = None;
+            update_running(&mut before_first_paint, None);
+            assert_eq!(before_first_paint.unwrap().screen, "Unknown");
+        }
     }
     fn screen(page:&Page)->&'static str {
         match page {

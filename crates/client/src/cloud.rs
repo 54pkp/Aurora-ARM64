@@ -1259,10 +1259,16 @@ fn separate_destinations<'a>(
     mut uploads: impl Iterator<Item = &'a Path>,
 ) -> bool {
     let mut writes = std::collections::HashSet::new();
+    let mut write_parents = std::collections::HashSet::new();
     for path in downloads {
-        if !writes.insert(path) { return false; }
+        // A file cannot also be a save directory. The two cloud names may both
+        // be new locally, so inspecting the current filesystem won't catch this.
+        if write_parents.contains(path) || path.ancestors().skip(1).any(|p| writes.contains(p))
+            || !writes.insert(path) { return false; }
+        write_parents.extend(path.ancestors().skip(1));
     }
-    writes.is_empty() || !uploads.any(|path| writes.contains(path))
+    writes.is_empty() || !uploads.any(|path| write_parents.contains(path)
+        || path.ancestors().any(|p| writes.contains(p)))
 }
 
 // A later slot with unusable metadata must not leave an earlier index
@@ -3006,6 +3012,19 @@ mod tests {
         assert!(!separate_destinations([entry, slot, slot].into_iter(), std::iter::empty()));
         assert!(!separate_destinations([entry, slot].into_iter(), [slot].into_iter()));
         assert!(separate_destinations([entry].into_iter(), [slot].into_iter()));
+    }
+
+    #[test]
+    fn prelaunch_pull_rejects_file_directory_collisions_in_either_order() {
+        let file = Path::new("saves/slot");
+        let child = Path::new("saves/slot/chapter/current.sav");
+        let sibling = Path::new("saves/slot-extra/current.sav");
+        for [a, b] in [[file, child], [child, file]] {
+            assert!(!separate_destinations([a, b].into_iter(), std::iter::empty()));
+            assert!(!separate_destinations([a].into_iter(), [b].into_iter()));
+        }
+        assert!(separate_destinations([file, sibling].into_iter(), std::iter::empty()));
+        assert!(separate_destinations([sibling].into_iter(), [child].into_iter()));
     }
 
     #[test]

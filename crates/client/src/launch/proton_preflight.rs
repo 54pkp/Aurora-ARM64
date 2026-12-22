@@ -17,9 +17,23 @@ pub const MISSING_COMPAT_TOOL_SUFFIX: &str =
 
 // Do not attach the reset action to an invalid identifier or display raw
 // control characters, private paths or excessively long metadata.
+fn unsafe_label_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn tool_label_zh(name: &str) -> &str {
+    if displayable_missing_tool(name) { name } else { "当前所选工具" }
+}
+
+// Paths are diagnostic labels, never interpolated into shell commands.
+fn path_label_zh(path: &Path) -> String {
+    path.to_string_lossy().chars().take(512)
+        .map(|c| if unsafe_label_char(c) { '�' } else { c }).collect()
+}
+
 fn displayable_missing_tool(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().take(257).count() <= 256
-        && !name.chars().any(char::is_control) && !name.contains(['/', '\\'])
+        && !name.chars().any(unsafe_label_char) && !name.contains(['/', '\\'])
 }
 
 /// Format a missing compatibility tool error using the pre-contracted `G05.04`
@@ -331,10 +345,10 @@ impl ToolPreflightError {
                 tool_dir,
             } => format!(
                 "兼容工具“{}”目录不存在：{}。\n\
-                 建议操作：请确认该 Proton/Wine 工具已安装且路径有效，或在当前游戏的“属性 -> 兼容性”中重新选择已安装的兼容工具。\n\
+                 建议操作：先确认存放工具的硬盘或 SD 卡已挂载；若工具已移除，请在当前游戏的“属性 -> 兼容性”中选回“自动”或已安装的版本。\n\
                  说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                tool_name,
-                tool_dir.display()
+                tool_label_zh(tool_name),
+                path_label_zh(tool_dir)
             ),
             Self::MissingEntryBinary {
                 tool_name,
@@ -343,15 +357,16 @@ impl ToolPreflightError {
             } => {
                 let candidates = expected_paths
                     .iter()
-                    .map(|p| p.display().to_string())
+                    .take(DEFAULT_ENTRY_CANDIDATES.len())
+                    .map(|p| path_label_zh(p))
                     .collect::<Vec<_>>()
                     .join("、");
                 format!(
                     "兼容工具“{}”缺少启动入口文件（目录：{}，已检查：{}）。\n\
-                     建议操作：请验证或重新安装该 Proton/Wine 兼容工具，或在游戏属性中切换至完整的兼容工具版本。\n\
+                     建议操作：目录存在，但工具安装不完整。请验证或重新安装该版本，或在当前游戏的“属性 -> 兼容性”中选择已安装的版本。\n\
                      说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                    tool_name,
-                    tool_dir.display(),
+                    tool_label_zh(tool_name),
+                    path_label_zh(tool_dir),
                     candidates
                 )
             }
@@ -360,11 +375,10 @@ impl ToolPreflightError {
                 entry_path,
             } => format!(
                 "兼容工具“{}”的启动入口文件不可执行：{}。\n\
-                 建议操作：请检查文件权限（例如执行 chmod +x \"{}\"）或重新安装该兼容工具，并确认所在存储卷未以 noexec 挂载。\n\
+                 建议操作：请先确认所在存储卷没有以 noexec 挂载，且入口是所安装工具的可信文件。可重新安装该工具；在 Linux 上，确认仅缺少执行位时再使用 chmod +x。\n\
                  说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                tool_name,
-                entry_path.display(),
-                entry_path.display()
+                tool_label_zh(tool_name),
+                path_label_zh(entry_path)
             ),
             Self::MissingArm64TranslationLayer {
                 tool_name,
@@ -1454,6 +1468,24 @@ mod tests {
         assert!(err.ui_message().contains("x86-64"));
         assert!(missing_compat_tool_name(&err.ui_message()).is_none());
         assert!(!err.ui_message().contains("Steam"));
+    }
+
+    #[test]
+    fn invalid_labels_do_not_turn_into_paths_or_commands_in_chinese_diagnostics() {
+        let name = "Proton\u{202e}fake";
+        assert!(missing_compat_tool_name(&format_missing_compat_tool(name)).is_none());
+        let err = ToolPreflightError::EntryNotExecutable {
+            tool_name: name.into(),
+            entry_path: PathBuf::from("tool\nname/proton"),
+        };
+        let msg = err.diagnostic_zh();
+        assert!(msg.contains("不可执行") && msg.contains("noexec"));
+        assert!(!msg.contains(name) && !msg.contains("tool\nname") && !msg.contains("chmod +x \""));
+        let missing = ToolPreflightError::MissingToolDir {
+            tool_name: "GE".into(), tool_dir: PathBuf::from("card/GE"),
+        };
+        assert_eq!(missing_compat_tool_name(&missing.ui_message()), Some("GE"));
+        assert!(missing.diagnostic_zh().contains("SD 卡") && missing.diagnostic_zh().contains("自动"));
     }
 
     #[test]

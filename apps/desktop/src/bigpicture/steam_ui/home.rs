@@ -2064,13 +2064,14 @@ fn paint_go_to_library_tile(
         let mut job =
             egui::text::LayoutJob::simple(label.to_string(), w::font_semibold(14.0 * s), fg, max_w);
         job.wrap.max_rows = 3;
+        job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         p.layout_job(job)
     };
     let text_pos = Align2::CENTER_TOP
         .anchor_size(pos2(shown.center().x, shown.center().y + 8.0 * s), galley.size())
         .min;
-    p.galley(text_pos, galley, fg);
+    p.with_clip_rect(shown.intersect(p.clip_rect())).galley(text_pos, galley, fg);
     shown
 }
 
@@ -2117,6 +2118,17 @@ fn portrait_caption_gutter(
     let width = card_rect.width().max(240.0 * s).min(writable.right() - x);
     // Leave the previous readable anchor for a cropped/tight trailing tile.
     (width >= 96.0 * s).then_some((writable, x, width))
+}
+
+fn carousel_social_caption(running: bool, status: &str, friends: &str) -> String {
+    if status.is_empty() {
+        format!("{}  {friends}", icons::USERS)
+    } else if running {
+        // The action-affecting state must survive single-line ellipsis.
+        format!("{status} · {}  {friends}", icons::USERS)
+    } else {
+        format!("{}  {friends} · {status}", icons::USERS)
+    }
 }
 
 /// Paint the focused game's title and real status underneath its artwork.
@@ -2223,11 +2235,7 @@ fn paint_focused_carousel_label(
     }
     if card.friends_playing > 0 {
         let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
-        let combined = if card.status_label.is_empty() {
-            format!("{}  {friends_text}", icons::USERS)
-        } else {
-            format!("{}  {friends_text} · {}", icons::USERS, card.status_label)
-        };
+        let combined = carousel_social_caption(card.running, &card.status_label, &friends_text);
         paint::line(
             &clipped,
             pos2(meta_x, meta_y),
@@ -2953,6 +2961,31 @@ fn advance_horizontal_scroller(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn w29_home_back_keeps_carousel_focus_for_both_skins() {
+        use crate::bigpicture::{Tab, steam_skin_switch::ActiveSkin};
+        for skin in ActiveSkin::ALL {
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin);
+            bp.tab = Tab::Home;
+            bp.stack.clear();
+            let card = Id::unique("w29-running-recent");
+            bp.focus.current = Some(card);
+            bp.scroller("steam-home-carousel").pos = 64.0;
+            assert_eq!(bp.consume_steam_home_back(), skin.is_steam_game_mode());
+            assert_eq!(bp.focus.current, Some(card));
+            assert_eq!(bp.scroller("steam-home-carousel").pos, 64.0);
+        }
+    }
+
+    #[test]
+    fn w29_running_caption_precedes_social_text_without_inventing_status() {
+        let social = "正在玩此游戏的好友".repeat(12);
+        assert!(carousel_social_caption(true, "运行中", &social).starts_with("运行中 · "));
+        assert!(carousel_social_caption(false, "已安装", &social).ends_with(" · 已安装"));
+        assert!(!carousel_social_caption(true, "", &social).contains('·'));
+    }
 
     fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
         if let Shape::Vec(children) = shape {

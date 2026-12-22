@@ -777,7 +777,7 @@ pub(super) fn settings_dropdown_uses_compact_column(key: &str) -> bool {
     matches!(key,
         "disp-refresh-rate" | "disp-color-preset"
         | "ctrl-global-virtual-target" | "ctrl-global-face-layout" | "ctrl-hints"
-        | "appearance-interface-skin"
+        | "appearance-interface-skin" | "storage-default-drive" | "dl-speed" | "dl-region"
     )
 }
 
@@ -791,6 +791,19 @@ pub(super) fn settings_dropdown_preferred_width(key: &str, value_width: f32, sca
     let ink = if value_width.is_finite() { value_width.max(0.0) / scale } else { 0.0 };
     // Same padding/caret as the standard box; long text still ellipsizes.
     (ink + 52.0).clamp(COMPACT_MIN, COMPACT_MAX)
+}
+
+#[test]
+fn w29_storage_and_bandwidth_selectors_reserve_text_and_caret_at_compact_widths() {
+    for (width, scale) in [(720.0, 1.0), (1080.0, 1.5)] {
+        for key in ["storage-default-drive", "dl-speed", "dl-region"] {
+            let preferred = settings_dropdown_preferred_width(key, 1600.0 * scale, scale);
+            assert_eq!(preferred, 205.0);
+            let cols = settings_dropdown_columns(width, scale, preferred);
+            assert!(cols.label_left < cols.label_right && cols.label_right < cols.selector_left);
+            assert!(cols.selector_left < cols.selector_right && cols.selector_right <= width);
+        }
+    }
 }
 
 pub(super) fn settings_dropdown_columns(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownColumns {

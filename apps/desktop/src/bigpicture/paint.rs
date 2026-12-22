@@ -173,7 +173,7 @@ fn track_bg(t: &Theme) -> Color32 {
 
 // QA is off by default. Never buffer arbitrary painter strings: line/wrapped are also used for
 // conversations, account names and editable controls. Unknown text deliberately yields null.
-enum QaPaintLabel { Control(String), Catalog(u32) }
+enum QaPaintLabel { Semantic(Option<String>), Control(String), Catalog(u32) }
 thread_local! {
     static QA_PAINT_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static QA_PAINT: std::cell::RefCell<Vec<(Rect,QaPaintLabel)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -188,25 +188,135 @@ pub(super) fn qa_allow_game_title(title: Option<&str>) {
         QA_GAME_TITLE.with(|s|*s.borrow_mut()=title.and_then(super::qa_state::safe_title));
     }
 }
-fn qa_record(p:&Painter,rect:Rect,text:&str) {
-    if !QA_PAINT_ON.with(|v|v.get()) {return;}
-    let clipped=rect.intersect(p.clip_rect());
-    if !clipped.is_positive() || text.is_empty() || text.len()>2048 {return;}
-    // Only fixed application labels or authenticated public catalog artwork names, never page bodies.
-    const CONTROL:&[&str]=&["Home","Library","Store","Downloads","Friends","Settings","System","Performance",
-        "Notifications","Media","Help","Quick Access","Quick Settings","Brightness","Volume","Audio","Display",
-        "Bluetooth","Wi-Fi","Network","Color","Controller","Gamepad","Keyboard","Accessibility","General",
-        "Power","Sleep","Restart","Shut Down","Desktop","Return to Gaming Mode","Play","Resume","Pause","Stop",
-        "Install","Uninstall","Update","Launch","Cancel","Close","OK","Back","Select","Open","Apply","Save",
-        "Done","Continue","Yes","No","Confirm","Default","Automatic","Auto","On","Off","Enable","Disable",
-        "Manage","Properties","Compatibility","Updates","Storage","Manage plugins","Plugins","Decky",
-        "Installed","All Games","Favorites","Collections","Search","Filter","Sort","Sort by","Language","Details",
-        "Overview","Controller Settings","Game Settings","More","Advanced","Graphics","Battery","Refresh Rate","Frame Limit"];
-    let allowed=CONTROL.iter().any(|key| text==*key || text==i18n::tr(key)) ||
-        QA_GAME_TITLE.with(|v|v.borrow().as_deref()==Some(text));
-    if !allowed {return;}
-    let Some(label)=super::qa_state::safe_title(text) else {return;};
-    QA_PAINT.with(|v| {let mut items=v.borrow_mut();if items.len()<512 {items.push((clipped,QaPaintLabel::Control(label)));}});
+/// Only static UI vocabulary can be published as a control. Never record arbitrary
+/// row notes/values, user-selected names, chat text or a path component.
+const CONTROL: &[&str] = &[
+    "Clear shader cache (this game only)", "Clean compatibility prefix (preserves saves)",
+    "Confirm shader cache cleanup", "Confirm compatibility prefix cleanup", "Confirm cleanup",
+    "Uninstalling…", "Size on disk", "Location", "Security", "In-game overlay", "Appearance",
+    "Interface", "Cloud", "Family", "Friends & Chat", "Account",
+    "Accessibility", "Achievement unlocked pop-ups", "Active input languages",
+    "Add Aurora game library", "Add library folder or restore backup (desktop)", "Advanced",
+    "Advanced controller settings (desktop)", "All Games", "All settings (leaves Big Picture)",
+    "Allow background processing of Vulkan shaders", "Allow downloads during gameplay",
+    "Allow downloads while playing", "Apply", "Ask which account to use", "Audio", "Audio input",
+    "Audio output", "Aurora version", "Auto", "Auto Do Not Disturb in games",
+    "Auto-mute on unplug", "Auto-sleep on AC", "Auto-sleep on battery", "Automatic",
+    "Automatic updates", "Automatically Set Resolution", "Back", "Battery", "Battery charge limit",
+    "Battery health", "Betas", "Bluetooth", "Brightness", "Browse files", "Browse local files",
+    "Button hints", "Cancel", "Charge limit (last sensor reading)", "Charge limit request",
+    "Clean up", "Cleanup", "Clear picture cache", "Close", "Close to tray", "Cold-Boot Clock Sync",
+    "Collections", "Color", "Color Gamut Preset", "Color temperature", "Color vibrancy",
+    "Colorblind Filter", "Compatibility", "Compile shaders before a game starts", "Confirm",
+    "Confirm move", "Connect to hidden network", "Continue", "Controller", "Controller Settings",
+    "Controller layout cloud sync", "Controller vibration (rumble)", "Controllers connected",
+    "Cooling fans (RPM, read-only)", "Current button layout", "Customization", "DLC", "Decky",
+    "Default", "Default install drive", "Default virtual controller",
+    "Default virtual controller target", "Desktop", "Details", "Dim screen on AC",
+    "Dim screen on battery", "Disable", "Disconnect Wi-Fi", "Display", "Display Scaling Mode",
+    "Do Not Disturb", "Dock & External Display Profile", "Done", "Download complete pop-ups",
+    "Download region", "Download settings", "Downloads", "Dual-trackpad sensitivity", "Enable",
+    "Enable Steam Cloud", "Enable Steam Input for PlayStation controllers",
+    "Enable Steam Input for Switch Pro controllers", "Enable Steam Input for Xbox controllers",
+    "Enable Steam Input for generic controllers", "Enable gyroscope & motion sensors",
+    "Enable shader pre-caching", "Example binding", "External display apply status",
+    "External display mode", "FPS counter", "Family data", "Favorites", "Filter",
+    "Finish test and restore previous targets", "Frame Limit", "Friends", "From", "Fullscreen",
+    "Game Recording", "Game Rumble", "Game Settings", "Game Versions & Betas", "Game rumble",
+    "Gamepad", "General", "Global face button layout", "Graphics", "Gyro calibration",
+    "Gyro sensitivity", "Gyroscope (global)", "HDR Color Guard",
+    "Hardware / NPU Telemetry (Read-Only)", "Held button repeat", "Help", "Hidden Games",
+    "Hide chat previews", "High Contrast", "High contrast color", "Home", "Install", "Installed",
+    "Installed Files", "Installed games by storage", "Instant menus", "Interface Skin",
+    "Interface haptics", "Interface size", "Internet", "Keep awake during downloads & games",
+    "Key hover haptics", "Keyboard", "Keyboard opacity", "Keyboard scale",
+    "Keyboard touchpad haptics", "Language", "Large artwork mode", "Launch",
+    "Launcher clock time zone", "Layout description", "Left stick deadzone",
+    "Left stick deadzone (global)", "Library", "Library folders", "Library opens on",
+    "Limit bandwidth", "Lock Family View", "Manage", "Manage plugins", "Manage your Steam Family",
+    "Max safe volume", "Media", "Microphone input", "Microphone mute", "Mode", "More", "Move",
+    "Move content", "Move to EG8Y7", "NPU power status (read-only)", "Network", "Network details",
+    "New chat messages", "Night Mode Warmth", "Night mode", "Nintendo face-button layout (global)",
+    "No", "No installed Proton versions found.", "Notification corner", "Notifications", "OK",
+    "Off", "Offline mode", "On", "Only show product updates in What's New", "Open",
+    "Open notifications", "Overview", "P1 (R4)", "P2 (L4)", "P3 (R5)", "P4 (L5)",
+    "Parallel connections", "Pause", "Pending cloud saves", "Performance",
+    "Personalized store content on Home", "Picture cache", "Play", "Plugins", "Power",
+    "Preview button layout", "Preview overlay", "Privacy", "Privacy and security", "Properties",
+    "Quick Access", "Quick Settings", "Recording mode", "Recording quality", "Reduce Motion",
+    "Refresh Proton list", "Refresh Rate", "Refresh Steam Family", "Refresh controllers",
+    "Refresh rate", "Refresh storage info", "Reload themes", "Reorder controllers",
+    "Reset Display Colors to Default", "Reset calibration", "Resolution", "Restart", "Resume",
+    "Return to Gaming Mode", "Review", "Right stick deadzone", "Run Clock Sync Diagnostics",
+    "SSH safety guard", "Save", "Saved Proton is unavailable", "Screenshot management",
+    "Scroll speed", "Search", "Select", "Session", "Settings", "Settings view", "Shortcut",
+    "Show What's new", "Show speeds in bits per second", "Show the overlay in games", "Shut Down",
+    "Sleep", "Sleep inhibition", "Smooth scrolling", "Sort", "Sort by", "Speed limit",
+    "Start Aurora in Big Picture", "Start offline when Steam is unreachable", "Status",
+    "Steam Cloud", "Steam Input for Xbox controllers", "Steam notifications", "Stick sensitivity",
+    "Stop", "Storage", "Store", "Store preferences", "Streaming support", "Swap A and B",
+    "Switch to fallback audio output", "Sync System Clock Now", "System",
+    "System diagnostics (read-only)", "Target volume", "Test Device Inputs",
+    "Test a short vibration pulse", "Test vibration", "To", "Touchscreen", "Trigger threshold",
+    "UI navigation sounds", "Uninstall", "Unlock Family View", "Update", "Updates",
+    "Use Nintendo button layout", "Use schedule", "Verify integrity of game files",
+    "Vibration (global)", "Volume", "Wi-Fi", "Wi-Fi status", "Workshop", "Yes",
+];
+
+fn qa_control_label(text: &str) -> Option<&'static str> {
+    if text.is_empty() || text.len() > 2048 { return None; }
+    for template in ["Move to {path}", i18n::tr("Move to {path}")] {
+        if let Some((prefix, suffix)) = template.split_once("{path}")
+            && let Some(path) = text.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix))
+            && let Some(rest) = path.strip_prefix("/run/media/")
+        {
+            // Only export the known public device alias, never a username, custom
+            // volume name, or library path. Unknown media get a static action.
+            let mut parts = rest.split('/');
+            if parts.clone().any(|c| c.is_empty() || c == "." || c == ".." || c.contains('\\') || c.chars().any(char::is_control)) {
+                return None;
+            }
+            return Some(if parts.any(|c| c == "EG8Y7") { "Move to EG8Y7" } else { "Move" });
+        }
+    }
+    CONTROL.iter().find_map(|&english| {
+        if text == english { Some(english) } else {
+            let localized = i18n::tr(english);
+            (text == localized).then_some(localized)
+        }
+    })
+}
+pub(super) fn qa_choice_label(text: &str) -> Option<&'static str> {
+    if !QA_PAINT_ON.with(|v| v.get()) { return None; }
+    qa_control_label(text)
+}
+fn qa_push_control(p: &Painter, rect: Rect, text: &str) {
+    let clipped = rect.intersect(p.clip_rect());
+    if !clipped.is_positive() { return; }
+    let Some(label) = super::qa_state::safe_title(text) else { return; };
+    QA_PAINT.with(|v| {
+        let mut items = v.borrow_mut();
+        if items.len() < 512 { items.push((clipped, QaPaintLabel::Control(label))); }
+    });
+}
+pub(crate) fn qa_record_control(p: &Painter, rect: Rect, label: &str) {
+    if !QA_PAINT_ON.with(|v| v.get()) { return; }
+    let rect = rect.intersect(p.clip_rect());
+    if !rect.is_positive() { return; }
+    let safe = qa_control_label(label).and_then(super::qa_state::safe_title);
+    QA_PAINT.with(|v| {
+        let mut items = v.borrow_mut();
+        // A redacted control still owns its space: never use its painted value or note instead.
+        if items.len() < 512 { items.push((rect, QaPaintLabel::Semantic(safe))); }
+    });
+}
+fn qa_record(p: &Painter, rect: Rect, text: &str) {
+    if !QA_PAINT_ON.with(|v| v.get()) { return; }
+    if let Some(safe) = qa_control_label(text) {
+        qa_push_control(p, rect, safe);
+    } else if QA_GAME_TITLE.with(|v| v.borrow().as_deref() == Some(text)) {
+        qa_push_control(p, rect, text);
+    }
 }
 fn qa_catalog_art(urls:&[&str])->Option<u32> {
     // Match *only* known public Steam CDN app directories (not private/local artwork or arbitrary URLs).
@@ -227,10 +337,23 @@ fn qa_lookup<T>(focus_rect:Rect, get:impl FnOnce(&QaPaintLabel)->Option<T>)->Opt
             .and_then(|(_,label)|get(label))
     })
 }
+fn qa_semantic(rect: Rect) -> Option<Option<String>> {
+    if !QA_PAINT_ON.with(|v|v.get()) || !rect.is_positive() { return None; }
+    QA_PAINT.with(|v| {
+        let items = v.borrow();
+        items.iter().rev().filter_map(|(r, label)| match label {
+            QaPaintLabel::Semantic(s) if r.contains(rect.center()) || rect.contains(r.center()) =>
+                Some((r.center().distance_sq(rect.center()), s)),
+            _ => None,
+        }).min_by(|a,b| a.0.total_cmp(&b.0)).map(|(_,s)| s.clone())
+    })
+}
 pub(super) fn qa_lookup_label(rect:Rect)->Option<String> {
+    if let Some(s) = qa_semantic(rect) { return s; }
     qa_lookup(rect,|v|if let QaPaintLabel::Control(s)=v {Some(s.clone())}else{None})
 }
 pub(super) fn qa_lookup_catalog(rect:Rect)->Option<u32> {
+    if qa_semantic(rect).is_some() { return None; }
     qa_lookup(rect,|v|if let QaPaintLabel::Catalog(id)=v {Some(*id)}else{None})
 }
 
@@ -1198,5 +1321,39 @@ mod tests {
         assert_eq!(GlyphFamily::from_controller_hint(true, false, Some("Nintendo Switch Pro")), GlyphFamily::Nintendo);
         assert_eq!(GlyphFamily::from_controller_hint(true, true, None), GlyphFamily::Nintendo);
         assert_eq!(GlyphFamily::from_controller_hint(true, false, None), GlyphFamily::Xbox);
+    }
+}
+
+#[cfg(test)]
+mod w28_control_tests {
+    use super::*;
+    #[test]
+    fn semantic_row_wins_even_when_its_child_value_is_centered() {
+        let r = Rect::from_min_size(pos2(10., 10.), vec2(160., 40.));
+        qa_begin_frame(true);
+        QA_PAINT.with(|q| q.borrow_mut().extend([
+            (r, QaPaintLabel::Semantic(Some("Brightness".into()))),
+            (r, QaPaintLabel::Control("On".into())),
+        ]));
+        assert_eq!(qa_lookup_label(r).as_deref(), Some("Brightness"));
+        QA_PAINT.with(|q| q.borrow_mut().push((r, QaPaintLabel::Semantic(None))));
+        assert_eq!(qa_lookup_label(r), None);
+        assert_eq!(qa_lookup_catalog(r), None);
+        qa_begin_frame(false);
+        assert_eq!(qa_choice_label("Brightness"), None);
+    }
+    #[test]
+    fn fixed_controls_are_reportable_but_free_text_is_not() {
+        for control in ["Installed Files", "Updates", "Game Versions & Betas", "DLC", "Privacy", "Shortcut",
+                        "Workshop", "Game Recording", "Customization", "Browse local files", "Test Device Inputs"] {
+            assert_eq!(qa_control_label(control), Some(control));
+        }
+        for private in ["my screen name","chat: see you later","Password","PIN","Token","abc@example.test",
+                        "ABCD-EFGH-IJKL", "/home/user/save", r"C:\Users\user\save"] {
+            assert_eq!(qa_control_label(private), None);
+        }
+        assert_eq!(qa_control_label("Move to /run/media/example-user/EG8Y7"), Some("Move to EG8Y7"));
+        assert_eq!(qa_control_label("Move to /run/media/sensitive-owner/custom-volume"), Some("Move"));
+        assert_eq!(qa_control_label("Move to /run/media/../EG8Y7"), None);
     }
 }

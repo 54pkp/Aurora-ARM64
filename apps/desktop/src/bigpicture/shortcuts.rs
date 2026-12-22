@@ -629,7 +629,10 @@ impl Picker {
                 !*taken && !old.added && old.shortcut.same_import(&entry.shortcut)
             }) {
                 used[old_index] = true;
-                entry.selected = self.entries[old_index].selected;
+                // Artwork is not an import identity, but a malformed replacement
+                // must invalidate consent now, not only on the next confirm.
+                entry.selected = self.entries[old_index].selected
+                    && LaunchSpec::from_shortcut(&entry.shortcut).is_some_and(|spec| spec.artwork_valid());
             } else if !entry.matches(query) {
                 filtered = true;
             } else if next.reveal.is_none() {
@@ -1486,6 +1489,16 @@ mod tests {
         assert_eq!(result.target(42, 11, &rows[..1]), None);
         assert_eq!(result.target(7, 11, &rows), None);
         assert_eq!(result.target(42, 12, &rows), None);
+    }
+
+    #[test]
+    fn refresh_revokes_selection_when_replacement_artwork_is_invalid() {
+        let mut row = Shortcut { name: "Synthetic".into(), app_id: 9, exe: "/example".into(), ..Default::default() };
+        let mut picker = Picker::new(7, vec![(row.clone(), true)], String::new());
+        picker.entries[0].selected = true;
+        row.icon = "bad\0icon".into();
+        assert!(picker.refresh(vec![(row, true)], &Query::new("")).is_some());
+        assert_eq!(picker.selected().count(), 0);
     }
 
     #[test]

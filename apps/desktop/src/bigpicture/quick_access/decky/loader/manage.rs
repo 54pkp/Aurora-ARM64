@@ -223,7 +223,7 @@ impl Snapshot {
                 Change::Hidden(hidden)
             }
             Action::Enable | Action::Disable | Action::Reload => {
-                if is_npu_protected_target(&entry.name) {
+                if is_npu_protected_target(&entry.name) || (plugin.root && action != Action::Disable) {
                     return Err(Failure::Rejected);
                 }
                 // Disabling an unsupported plugin is safe; never start or reload it.
@@ -435,7 +435,7 @@ fn check_manifest_dirs(home: &std::path::Path) -> Result<(), Failure> {
 impl Target {
     fn check_policy(&self) -> Result<(), Failure> {
         if is_npu_protected_target(&self.name)
-            || (self.operation != Operation::Disable && super::super::management::plugin_is_quarantined(&self.name))
+            || (self.operation != Operation::Disable && (self.root || super::super::management::plugin_is_quarantined(&self.name)))
         { return Err(Failure::Rejected); }
         Ok(())
     }
@@ -982,6 +982,14 @@ mod stage_inventory_receipt_tests {
             }
             after.memory_disabled.remove("Selected");
             assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(after)), Outcome::ReadbackMismatch(_)));
+        }
+    }
+
+    #[test]
+    fn unprivileged_lifecycle_can_stop_but_not_activate_root_plugins() {
+        for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
+            let target = Target { operation, name: "Ordinary root fixture".into(), version: "1".into(), root: true, api: Some(1) };
+            assert_eq!(target.check_policy(), if operation == Operation::Disable { Ok(()) } else { Err(Failure::Rejected) });
         }
     }
 

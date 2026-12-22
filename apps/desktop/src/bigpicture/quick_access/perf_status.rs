@@ -17,7 +17,7 @@ use super::super::perf_hud_layout::PerfHudSnapshot;
 use super::super::perf_hud_layout::{HudLocale, PackReadout, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
-    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, format_layer_rates,
+    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, game_pipeline_intent, layer_readouts, observed_framegen,
     format_inventory, format_scanout_hint, framegen_row_label,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
@@ -2209,8 +2209,29 @@ impl Panel {
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
-        if self.snapshot.is_some() && !demo && f.app.state.playing.is_some() {
-            rows.note(&format_layer_rates(report));
+        if let Some((app, _)) = current.filter(|_| self.snapshot.is_some() && !demo && !isolated) {
+            #[cfg(target_os = "linux")]
+            let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(
+                egui::Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
+                .and_then(|(id, raw)| (id == Some(app)).then_some(raw).flatten()));
+            #[cfg(not(target_os = "linux"))]
+            let saved: Option<String> = None;
+            let raw = saved.as_deref().or_else(|| f.app.local.steam_launch_options.get(&app).map(String::as_str));
+            let intent = game_pipeline_intent(raw.unwrap_or(""));
+            let request = if raw.is_some() { intent.label() } else { t!("Not confirmed").to_owned() };
+            status_row(rows, "perf-game-pipeline", icons::SLIDERS, t!("Per-game pipeline request"), &request, false);
+            let effective = if observed_framegen(report) { t!("Frame generation observed in this launch") }
+                            else { t!("Not confirmed") };
+            status_row(rows, "perf-fg-effective", icons::SPARKLE, t!("Frame generation"), effective, false);
+            if intent.rejected_conflict {
+                rows.note(t!("The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options."));
+            } else if intent.overlap() {
+                rows.note(t!("LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame."));
+            }
+            let [native, output, count] = layer_readouts(report);
+            status_row(rows, "perf-native-fps", icons::CHART_BAR, t!("Native FPS"), &native, false);
+            status_row(rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
+            status_row(rows, "perf-generated-frames", icons::SPARKLE, t!("Generated frames"), &count, false);
             if let Some(inventory) = format_inventory(&view.framegen) {
                 rows.note(&inventory);
             }
@@ -2480,6 +2501,8 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         "perf-applied-source" => Some(super::ReadoutKind::AppliedProfile),
         "perf-system-draw" => Some(super::ReadoutKind::SystemDraw),
         "perf-battery" => Some(super::ReadoutKind::Battery),
+        "perf-native-fps" => Some(super::ReadoutKind::NativeFps),
+        "perf-output-fps" => Some(super::ReadoutKind::OutputFps),
         "perf-compositor" => Some(super::ReadoutKind::Compositor),
         "perf-scanout" => Some(super::ReadoutKind::DirectScanout),
         _ => None,

@@ -310,6 +310,33 @@ mod extension_availability_tests {
     }
 }
 
+/// Option keys are the existing preference values; only the caption is shortened.
+fn drive_option(path: &std::path::Path, mount: Option<&std::path::Path>, kind: hardware_info::StorageKind,
+    locale: hardware_info::DisplayLocale) -> (String, String) {
+    let kind_label = kind.label(locale);
+    let volume = if matches!(kind, hardware_info::StorageKind::InternalStorage) {
+        None
+    } else {
+        mount.and_then(std::path::Path::file_name)
+            .or_else(|| path.strip_prefix("/run/media").ok().and_then(|rest| rest.iter().nth(1)))
+            .or_else(|| path.file_name())
+            .and_then(|part| part.to_str())
+            .filter(|part| !part.trim().is_empty())
+    };
+    (path.display().to_string(), volume.map_or_else(|| kind_label.to_owned(), |v| format!("{v} · {kind_label}")))
+}
+
+#[test]
+fn volume_caption_does_not_replace_the_persisted_library_key() {
+    let path = std::path::Path::new("/run/media/armada/EG8Y7/SteamLibrary");
+    let locale = hardware_info::DisplayLocale::current();
+    let (key, sd) = drive_option(path, None, hardware_info::StorageKind::MicroSd, locale);
+    assert_eq!(key, path.display().to_string());
+    assert!(sd.starts_with("EG8Y7 · ") && !sd.contains("SteamLibrary"));
+    let (_, internal) = drive_option(path, None, hardware_info::StorageKind::InternalStorage, locale);
+    assert_eq!(internal, hardware_info::StorageKind::InternalStorage.label(locale));
+}
+
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.storage_prefs_loaded {
         bp.settings.storage_prefs_loaded = true;
@@ -361,10 +388,17 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
 
         let locale = hardware_info::DisplayLocale::current();
         if entries.len() > 1 {
-            let lib_paths: Vec<String> = entries
-                .iter()
-                .map(|e| e.path.display().to_string())
-                .collect();
+            let mut options: Vec<_> = entries.iter().map(|e| drive_option(
+                &e.path, e.verified_removable_mount.as_deref(), e.mount_summary.kind, locale,
+            )).collect();
+            let captions: Vec<_> = options.iter().map(|(_, caption)| caption.clone()).collect();
+            for (i, (_, caption)) in options.iter_mut().enumerate() {
+                if captions.iter().filter(|other| other.as_str() == caption.as_str()).count() > 1 {
+                    // Same volume/type can host multiple libraries. Keep the discriminator visible.
+                    *caption = format!("{} · {caption}", i + 1);
+                }
+            }
+            let lib_paths: Vec<_> = options.iter().map(|(path, _)| path.clone()).collect();
             let cur_def = bp
                 .settings
                 .storage_prefs
@@ -372,7 +406,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 .as_deref()
                 .and_then(|p| lib_paths.iter().position(|x| x == p))
                 .unwrap_or(0);
-            let cur_label = lib_paths[cur_def].clone();
+            let cur_label = options[cur_def].1.clone();
             let count = lib_paths.len();
             out.push(choice(
                 "storage-default-drive",
@@ -381,7 +415,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 cur_label,
                 cur_def == 0,
                 cur_def + 1 >= count,
-                menu_step(lib_paths.iter().cloned().collect::<Vec<_>>(), Some(cur_def), move |bp, f, _, change| {
+                keyed_menu_step(options, Some(cur_def), move |bp, f, _, change| {
                     let next = change.index(lib_paths.len(), cur_def);
                     bp.settings.storage_prefs.default_library_path =
                         Some(lib_paths[next].clone());
@@ -511,7 +545,9 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         // Use one published snapshot for the entire app-level rank.
         // Never join newer live installations to an older drive measurement.
         if let Some((_, observed_entries)) = usable_cache {
-            out.extend(storage_top_app_rows(observed_entries));
+            out.extend(if bp.is_steam_skin() {
+                ranked_storage_rows(observed_entries, true)
+            } else { storage_top_app_rows(observed_entries) });
         } else {
             out.push(Row::Info {
                 label: t!("Installed games by storage").into(),
@@ -1155,8 +1191,13 @@ pub(super) fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
 }
 
 pub(super) fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
+    ranked_storage_rows(entries, false)
+}
+
+fn ranked_storage_rows(entries: &[StorageEntry], steam: bool) -> Vec<Row> {
     storage_top_apps::project(entries).into_iter().map(|app| {
-        let legacy_name = app.name;
+        let heading = storage_top_apps::rank_heading(app.name, &ui::bytes(app.measured_bytes()),
+            t!("Recorded across libraries").as_ref(), steam);
         let mut aux = Vec::new();
         for (label, bytes) in [
             (t!("Shader cache"), app.shader_cache_bytes),
@@ -1172,10 +1213,8 @@ pub(super) fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
             key: storage_top_apps::row_key(app.app_id),
             icon: icons::DRIVES,
             label: format!(
-                "{} · {} {} · {}: {}{} ({} / {})",
-                legacy_name,
-                t!("Recorded across libraries"),
-                ui::bytes(app.measured_bytes()),
+                "{} · {}: {}{} ({} / {})",
+                heading,
                 t!("Copies"),
                 app.copy_count,
                 aux,

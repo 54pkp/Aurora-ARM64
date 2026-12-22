@@ -120,6 +120,7 @@ fn workshop_details_must_belong_to_the_requested_game() {
 
 #[derive(Debug, Default)]
 struct DependencyGaps {
+    ambiguous: BTreeSet<u64>,
     missing: std::collections::BTreeSet<u64>,
     deferred: std::collections::BTreeSet<u64>,
     more_deferred: bool,
@@ -162,11 +163,18 @@ where
         let batch_ids: Vec<u64> = frontier.iter().map(|&(id, _)| id).collect();
         let depth_by_id: HashMap<u64, usize> = frontier.iter().copied().collect();
         let fetched = fetch_batch(batch_ids.clone()).await?;
+        // An ambiguous detail must not choose a payload or introduce children.
+        // Count only requested IDs: bookkeeping remains bounded by the frontier.
+        let mut seen = HashSet::new();
+        let ambiguous: HashSet<_> = fetched.iter()
+            .map(|(id, _, _)| *id)
+            .filter(|id| depth_by_id.contains_key(id) && !seen.insert(*id))
+            .collect();
         let mut returned: HashSet<u64> = HashSet::new();
         let mut next_frontier = Vec::new();
         for (id, item, children) in fetched {
             let Some(&depth) = depth_by_id.get(&id) else { continue };
-            if !returned.insert(id) {
+            if ambiguous.contains(&id) || !returned.insert(id) {
                 continue;
             }
             resolved.push((id, item));
@@ -178,7 +186,9 @@ where
             }
         }
         for id in batch_ids {
-            if !returned.contains(&id) {
+            if ambiguous.contains(&id) {
+                gaps.ambiguous.insert(id);
+            } else if !returned.contains(&id) {
                 gaps.missing.insert(id);
             }
         }
@@ -367,6 +377,9 @@ where
             "Dependency not checked: traversal limit reached; additional items were not checked"
         } else { "Dependency not checked: traversal limit reached" };
         report.failed.push((id, id.to_string(), why.into()));
+    }
+    for id in gaps.ambiguous {
+        report.failed.push((id, id.to_string(), "Workshop returned ambiguous details for the requested item".into()));
     }
     for id in gaps.missing.into_iter().chain(pending) {
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
@@ -1491,6 +1504,22 @@ mod tests {
             assert_eq!(gaps.missing.into_iter().collect::<Vec<_>>(), [2]);
             assert_eq!(gaps.deferred.into_iter().collect::<Vec<_>>(), [4]);
             assert!(!gaps.more_deferred);
+        });
+    }
+
+    #[test]
+    fn ambiguous_dependency_details_cannot_expand_the_graph_or_select_a_payload() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (resolved, visited, gaps) = resolve_dependencies_bfs(vec![1, 2], 4, 8, |batch| async move {
+                assert_eq!(batch, vec![1, 2]);
+                Ok(vec![(1, "first", vec![3]), (99, "foreign", vec![5]),
+                        (2, "unique", vec![]), (1, "conflicting", vec![4])])
+            }).await.unwrap();
+            assert_eq!(resolved, [(2, "unique")]);
+            assert_eq!(visited, [1, 2].into_iter().collect());
+            assert_eq!(gaps.ambiguous, [1].into_iter().collect());
+            assert!(gaps.missing.is_empty());
         });
     }
 

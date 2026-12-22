@@ -26,6 +26,35 @@ impl TextRequestKey {
     }
 }
 
+/// Conservative client-local bounds of a Steamworks floating field.
+/// The guest may submit physical or logical coordinates; the compositor only
+/// provides an upper bound on its scale. Keep every plausible visible piece
+/// inside the verified client, including partially scrolled fields at 150%.
+/// Pure geometry: the caller independently authenticates the window/output.
+pub fn floating_client_bounds(
+    (x, y, width, height): (i32, i32, i32, i32),
+    [window_w, window_h]: [u32; 2],
+    max_game_pixel_scale: u32,
+) -> Option<[f64; 4]> {
+    if width <= 0 || height <= 0 || window_w == 0 || window_h == 0
+        || !(1..=8).contains(&max_game_pixel_scale) {
+        return None;
+    }
+    // Signed, possibly negative origins; widen before adding the far edge.
+    let (left, top) = (f64::from(x), f64::from(y));
+    let (right, bottom) = (left + f64::from(width), top + f64::from(height));
+    let (ww, wh) = (f64::from(window_w), f64::from(window_h));
+    let max_scale = f64::from(max_game_pixel_scale);
+    if right <= 0.0 || bottom <= 0.0 || left >= ww * max_scale || top >= wh * max_scale {
+        return None;
+    }
+    // The near edge (not the far edge) must intersect on both axes at the
+    // same scale. Use that shared lower bound for the farthest visible corner.
+    let min_scale = 1.0_f64.max(left / ww).max(top / wh);
+    Some([left.max(0.0) / max_scale, top.max(0.0) / max_scale,
+          (right / min_scale).min(ww), (bottom / min_scale).min(wh)])
+}
+
 enum Delivery<E> {
     Waiting,
     Ready(E),
@@ -57,15 +86,16 @@ impl<E> TextRequests<E> {
         if key.app_id == 0 || key.token.is_empty() || key.pid == 0 || key.request_id == 0 {
             return false;
         }
-        if self.0.iter().any(|entry| entry.key == key) {
+        // Both Steamworks modes take their IDs from one sequence in the
+        // guest process. A delayed old open must not be resurrected just by
+        // changing mode after its per-mode entry has been replaced.
+        if self.0.iter().any(|entry| entry.key.from_source(key.app_id, &key.token, key.pid)
+            && entry.key.request_id >= key.request_id) {
             return false;
         }
         if let Some(index) = self.0.iter().position(|entry| {
             entry.floating == floating && entry.key.from_source(key.app_id, &key.token, key.pid)
         }) {
-            if key.request_id <= self.0[index].key.request_id {
-                return false;
-            }
             self.0.remove(index);
         } else if self.0.len() >= 128 {
             return false;
@@ -229,6 +259,44 @@ mod tests {
         ] if text.is_empty())); // cancellation is not a replacement string
         assert!(requests.take_ready(42, "fixture", 10).is_empty());
         assert!(!requests.dismiss(&modal) && !requests.dismiss(&floating));
+    }
+
+    #[test]
+    fn w28b_cross_mode_late_open_cannot_resurrect_a_guest_callback() {
+        for floating in [true, false] {
+            let mut requests = TextRequests::default();
+            let old = key(9, "launch", 12, 1);
+            let current = key(9, "launch", 12, 3);
+            let other = key(9, "launch", 12, 4);
+            assert!(requests.begin(old.clone(), floating));
+            assert!(requests.dismiss(&old));
+            assert!(requests.begin(current.clone(), floating));
+            assert!(!requests.begin(old.clone(), !floating));
+            assert!(!requests.complete(&old, !floating, "late"));
+            assert!(requests.begin(other.clone(), !floating));
+            assert!(requests.complete(&current, floating, "current"));
+            assert!(requests.complete(&other, !floating, "other"));
+            assert_eq!(requests.take_ready(9, "launch", 12), ["current", "other"]);
+            assert!(requests.take_ready(9, "launch", 12).is_empty());
+            assert!(requests.begin(key(9, "new-launch", 12, 1), !floating));
+        }
+    }
+
+    #[test]
+    fn w28b_clipped_client_bounds_include_visible_edges_at_shared_fractional_scale() {
+        let clip = |r| floating_client_bounds(r, [900, 600], 2);
+        assert_eq!(clip((-24, -12, 72, 42)), Some([0.0, 0.0, 48.0, 30.0]));
+        assert_eq!(clip((870, 570, 120, 120)), Some([435.0, 285.0, 900.0, 600.0]));
+        // At 1x this field misses horizontally: vertical extent must use
+        // the same min scale (1350 / 900 = 1.5), not an impossible 1x Y.
+        assert_eq!(clip((1350, 90, 120, 90)), Some([675.0, 45.0, 900.0, 120.0]));
+        for r in [(-8, 0, 8, 1), (0, 1200, 1, 1), (1800, 0, 1, 1),
+                  (0, 0, 0, 1), (i32::MAX, i32::MAX, i32::MAX, i32::MAX)] {
+            assert!(clip(r).is_none());
+        }
+        for (size, scale) in [([0, 4], 1), ([1, 1], 0), ([1, 1], 9)] {
+            assert!(floating_client_bounds((0, 0, 1, 1), size, scale).is_none());
+        }
     }
 
     #[test]

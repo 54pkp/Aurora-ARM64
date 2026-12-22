@@ -1472,7 +1472,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         first_row: &mut Option<(Id, f32, f32)>,
                         reveal: &mut Option<(Id, f32, f32)>,
                         key: &str,
-                        r: Rect| -> (Id, super::focus::Hit, Rect) {
+                        r: Rect, qa_title: &str| -> (Id, super::focus::Hit, Rect) {
+        paint::qa_record_control(&q, r.intersect(row_clip), qa_title);
         let id = Id::unique(("bp-set-row", section, key));
         let bounds = (id, r.top() - row_top, r.bottom() - row_top);
         let row_idx = rendered_rows.len();
@@ -1827,7 +1828,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
-                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                 if steam_skin {
                     let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
                     if enabled {
@@ -1876,12 +1877,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     section, x, width, control_scale, row_gap, row_clip, s, dir,
                     field_label_font: &field_label_font, field_note_font: &field_note_font,
                 };
+                // Only retain a static title when QA is enabled; never clone a live value.
+                let qa_title = paint::qa_choice_label(&label);
                 let entry = dropdowns::ChoiceEntry {
                     key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                 };
                 let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
                     field_height, |bp, key, rect| register_row(bp, &child, &mut rendered_rows,
-                        &mut first_row, &mut reveal, key, rect));
+                        &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or("")));
                 y = next_y;
                 if next_step.is_some() { picked_step = next_step; }
             }
@@ -1891,7 +1894,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let u = style.unit;
                     let h = (122.0 * u).max(paint::MIN_HIT_TARGET_PX);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                     let (pad, cw, ch) = gap7::action(width, h, u);
                     let button = Rect::from_center_size(pos2(r.right()-pad-cw/2.0, r.center().y), vec2(cw,ch));
                     let hidden = key == "manage-hidden-games";
@@ -1916,7 +1919,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let closed = group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]);
                     if group == gap1a::Group::Remote {
                         let (row, button) = style.remote_help_bounds(pos2(x, y), width);
-                        let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row);
+                        let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row, &label);
                         style.paint_remote_help(&q, row, button, closed, hit.focused);
                         route_settings_action(&mut picked, f.actions, hit.activated, None, act);
                         y = row.bottom() + row_gap;
@@ -1924,7 +1927,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     }
                     let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                     style.paint_group(&q, r, &label, closed, hit.focused);
                     route_settings_action(&mut picked, f.actions, hit.activated, None, act);
                     y = r.bottom() + row_gap;
@@ -1977,7 +1980,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     let h = settings_action_card_height(label_g.size().y, control_scale);
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + row_gap;
-                    let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                    let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                     if let Some(field) = action_field(shown) {
                         paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
                     }
@@ -1991,7 +1994,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = field_height(label_g.size().y, 0.0, false);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + row_gap;
-                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                 let pad = if steam_skin {
                     steam_skin_settings::settings_field_inset(shown.width(), s)
                 } else {

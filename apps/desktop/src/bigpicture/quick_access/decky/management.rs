@@ -110,6 +110,7 @@ enum Notice {
     StageFailed(StageFailure),
     UpgradeRecovery { restored: bool },
     QuarantineCleared,
+    QuarantineReviewChanged,
 }
 
 // Keep the frozen disk receipt separate from transient refresh_error. The
@@ -214,7 +215,14 @@ impl Catalog {
         let mut found = self.local.plugins.iter().filter(|p| p.name == name);
         let plugin = found.next()?;
         let version = plugin.version.as_ref().filter(|v| super::inventory::displayable(v))?;
-        if found.next().is_some() || self.entries().iter().any(|entry| entry.name == name && entry.version.as_ref() != Some(version)) {
+        // Offline isolated packages may be absent from Loader, but conflicting
+        // live identities and packages requiring root cannot be released here.
+        let mut live = self.entries().iter().filter(|entry| entry.name == name);
+        if plugin.root || found.next().is_some()
+            || plugin.loaded_version.as_ref().is_some_and(|loaded| loaded != version)
+            || live.next().is_some_and(|entry| entry.version.as_ref() != Some(version))
+            || live.next().is_some()
+        {
             return None;
         }
         Some(RetryIdentity { version: version.clone(), root: plugin.root, api: plugin.api_version })
@@ -1663,7 +1671,7 @@ impl Management {
                             if !available() || !stage_view.load(Ordering::Acquire) {
                                 Some(Failure::Session)
                             } else if operation != staging::Operation::Uninstall
-                                && plugin_is_quarantined(&outcome.plugin_name)
+                                && (outcome.active.root || plugin_is_quarantined(&outcome.plugin_name))
                             {
                                 Some(Failure::Rejected)
                             } else if matches!(outcome.grants, staging::GrantInvalidation::Incomplete { .. }
@@ -1691,8 +1699,9 @@ impl Management {
                         {
                             let receipt = outcome.clone();
                             let restored = tokio::task::spawn_blocking(move || {
-                                lifecycle.preview_failed_upgrade(&receipt)?.commit(owner)
-                            }).await.is_ok_and(|result| result.is_ok());
+                                let rollback = lifecycle.preview_failed_upgrade(&receipt)?.commit(owner)?;
+                                Ok::<bool, staging::StageError>(rollback.confirms_failed_upgrade(&receipt))
+                            }).await.is_ok_and(|result| matches!(result, Ok(true)));
                             Some((restored, failure))
                         } else { None };
                         let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !available() {
@@ -2040,6 +2049,11 @@ impl Management {
             return match outcome {
                 controls::Decision::Wait => None,
                 controls::Decision::Cancel => {
+                    if let PendingChange::ClearQuarantine(ticket) = &review.plan
+                        && self.catalog.as_ref().is_none_or(|c| !ticket.current(c))
+                    {
+                        self.notice = Notice::QuarantineReviewChanged;
+                    }
                     self.review = None;
                     self.suppress = true;
                     Some(Navigation::Focus(BACK))
@@ -2054,7 +2068,7 @@ impl Management {
                     }
                     match review.plan {
                         PendingChange::ClearQuarantine(ticket) => {
-                            self.notice = if ticket.clear(self.catalog.as_ref()) { Notice::QuarantineCleared } else { Notice::Expired };
+                            self.notice = if ticket.clear(self.catalog.as_ref()) { Notice::QuarantineCleared } else { Notice::QuarantineReviewChanged };
                             self.suppress = true;
                             ctx.request_repaint();
                         }
@@ -3082,6 +3096,23 @@ mod hardening_tests {
             controls::validate_plugin_action("v3.3.1", true, &entries, &local, 0, manage::Action::MoveDown),
             Err(Failure::Unavailable)
         );
+    }
+
+    #[test]
+    fn unprivileged_controls_keep_stop_available_but_do_not_offer_root_activation() {
+        let mut root_plugin = local_plugin("Root fixture", "1");
+        root_plugin.root = true;
+        let local = Inventory { plugins: vec![root_plugin], ..Default::default() };
+        for disabled in [false, true] {
+            let entries = vec![loader_entry("Root fixture", "1", false, disabled)];
+            let actions = controls::plugin_controls("v3.3.1", false, &entries, &local, None, 0).unwrap().actions;
+            assert_eq!(actions.contains(&manage::Action::Disable), !disabled);
+            for activation in [manage::Action::Enable, manage::Action::Reload] {
+                assert!(!actions.contains(&activation));
+                assert_eq!(controls::validate_plugin_action("v3.3.1", false, &entries, &local, 0, activation), Err(Failure::Rejected));
+            }
+        }
+        assert_ne!(controls::message(Notice::QuarantineReviewChanged), controls::message(Notice::QuarantineCleared));
     }
 
     #[test]

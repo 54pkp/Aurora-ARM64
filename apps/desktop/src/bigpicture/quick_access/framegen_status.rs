@@ -313,10 +313,49 @@ pub(super) enum ConfiguredPipeline {
     Upscale,
 }
 
-pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
-    if raw.is_empty() || raw.len() > 4096 { return ConfiguredPipeline::None; }
-    let Ok(parsed) = client::runtime_config::validate_per_game_launch_options(raw) else {
-        return ConfiguredPipeline::None;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PipelineIntent {
+    pub(super) lsfg: bool,
+    pub(super) vela: bool,
+    pub(super) sgsr: bool,
+    pub(super) rejected_conflict: bool,
+    invalid: bool,
+    multiplier: Option<u8>,
+}
+
+impl PipelineIntent {
+    pub(super) fn overlap(self) -> bool {
+        self.lsfg && self.vela
+    }
+
+    pub(super) fn label(self) -> String {
+        if self.rejected_conflict { return t!("Conflicting flags").to_owned(); }
+        if self.invalid { return t!("Not confirmed").to_owned(); }
+        let mut parts = Vec::new();
+        if self.lsfg { parts.push("LSFG-VK"); }
+        if self.sgsr { parts.push("SGSR"); }
+        if self.vela { parts.push("Vela"); }
+        if parts.is_empty() { t!("None").to_owned() } else { parts.join(" + ") }
+    }
+}
+
+pub(super) fn game_pipeline_intent(raw: &str) -> PipelineIntent {
+    use client::runtime_config::validate_per_game_launch_options;
+    if raw.is_empty() { return PipelineIntent::default(); }
+    if raw.len() > 4096 { return PipelineIntent { invalid: true, ..Default::default() }; }
+    let parsed = match validate_per_game_launch_options(raw) {
+        Ok(options) => options,
+        Err(problem) => {
+            // The launch validator currently has one broad invalid-options enum variant.
+            // Compare its structured diagnostic to the known conflicting pair, rather
+            // than parsing shell text, displaying it, or trusting a localized substring.
+            static CONFLICT: std::sync::OnceLock<Option<client::runtime_config::LaunchFailureDiagnostic>>
+                = std::sync::OnceLock::new();
+            let conflict = CONFLICT.get_or_init(|| validate_per_game_launch_options(
+                "ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%").err());
+            return PipelineIntent { invalid: true, rejected_conflict: conflict.as_ref() == Some(&problem),
+                ..Default::default() };
+        }
     };
     let mut fg = false;
     let mut sgsr = false;
@@ -338,7 +377,7 @@ pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
         match key {
             "ENABLE_LSFG" | "ENABLE_LSFG_VK" => {
                 fg |= is_env_flag_enabled(Some(v));
-                lsfg_disabled |= matches!(v, "0" | "false" | "off");
+                lsfg_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             }
             "DISABLE_LSFG_VK" => {
                 fg |= v == "0";
@@ -353,7 +392,7 @@ pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
             }
             "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
                 vela |= is_env_flag_enabled(Some(v));
-                vela_disabled |= matches!(v, "0" | "false" | "off");
+                vela_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             }
             "DISABLE_VELA" => {
                 vela |= v == "0";
@@ -362,9 +401,15 @@ pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
             _ => {}
         }
     }
-    if fg && !lsfg_disabled {
-        ConfiguredPipeline::FrameGeneration(multiplier)
-    } else if (sgsr && !sgsr_disabled) || (vela && !vela_disabled) {
+    PipelineIntent { lsfg: fg && !lsfg_disabled, vela: vela && !vela_disabled,
+        sgsr: sgsr && !sgsr_disabled, multiplier, ..Default::default() }
+}
+
+pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
+    let intent = game_pipeline_intent(raw);
+    if intent.lsfg {
+        ConfiguredPipeline::FrameGeneration(intent.multiplier)
+    } else if intent.sgsr || intent.vela {
         // Do not attribute an unrelated LSFG multiplier to SGSR or Vela.
         ConfiguredPipeline::Upscale
     } else {
@@ -623,13 +668,19 @@ pub(super) fn format_inventory(snapshot: &FrameGenSnapshot) -> Option<String> {
     (!parts.is_empty()).then(|| t!("Installed Vulkan components: {components}", components = parts.join(", ")))
 }
 
-pub(super) fn format_layer_rates(report: Option<LayerReport>) -> String {
+/// Separate observed fields, never a display refresh rate, target, or calculated multiple.
+pub(super) fn layer_readouts(report: Option<LayerReport>) -> [String; 3] {
     let r = report.unwrap_or_default();
     let missing = t!("Not measured");
     let rate = |n: Option<u32>| n.map_or_else(|| missing.to_owned(), |v| format!("{:.1}", f64::from(v) / 1000.0));
-    t!("Native FPS: {native} · Output FPS: {output} · Generated frames: {count}",
-        native = rate(r.native_mfps), output = rate(r.output_mfps),
-        count = r.generated_count.map_or_else(|| missing.to_owned(), |v| v.to_string()))
+    [rate(r.native_mfps), rate(r.output_mfps),
+        r.generated_count.map_or_else(|| missing.to_owned(), |v| v.to_string())]
+}
+
+/// Only fields gated on the producer's explicit fg_active flag are positive evidence.
+/// A native-only sample is not proof that a saved request is effective.
+pub(super) fn observed_framegen(report: Option<LayerReport>) -> bool {
+    report.is_some_and(|r| r.output_mfps.is_some() || r.generated_count.is_some())
 }
 
 /// The UI explicitly distinguishes layer requests/installation from scanout
@@ -702,13 +753,17 @@ mod tests {
         }
         assert_eq!(snap.measured_for(Some((7, 3)), now + std::time::Duration::from_secs(6)), None);
         assert_eq!(snap.measured_for(Some((7, 3)), now - std::time::Duration::from_secs(1)), None);
-        let line = format_layer_rates(Some(r));
-        assert!(line.contains("41.5") && line.contains("79.8") && line.contains("109"));
+        assert_eq!(layer_readouts(Some(r)), ["41.5", "79.8", "109"]);
+        assert!(observed_framegen(Some(r)));
         assert_eq!(parse_layer_report(bytes, (8, 3)), None);
         let no_fg = br#"{"app_id":"7","launch_revision":3,"fg_active":false,"native_fps":60,"output_fps":120,"actual_gen_frames":100}"#;
         assert_eq!(parse_layer_report(no_fg, (7, 3)), Some(LayerReport { launch: (7, 3), native_mfps: Some(60000), ..Default::default() }));
         assert_eq!(parse_layer_report(br#"{"app_id":"7","launch_revision":3,"multiplier":4,"refresh_hz":120}"#, (7, 3)), None);
-        assert!(format_layer_rates(None).contains(t!("Not measured")));
+        assert_eq!(layer_readouts(None), [t!("Not measured"); 3]);
+        let only_output = parse_layer_report(br#"{"app_id":"7","launch_revision":3,"fg_active":true,"output_fps":0}"#, (7, 3));
+        assert_eq!(layer_readouts(only_output), [t!("Not measured"), "0.0", t!("Not measured")]);
+        assert!(!observed_framegen(parse_layer_report(no_fg, (7, 3))));
+        assert!(!observed_framegen(None));
         assert_eq!(USER_LAYERS.len(), 6);
     }
 }
@@ -716,6 +771,24 @@ mod tests {
 #[cfg(test)]
 mod w21_launch_scope_tests {
     use super::*;
+    #[test]
+    fn pairing_is_launch_intent_not_inventory_or_effective_state() {
+        let rejected = game_pipeline_intent("ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%");
+        assert!(rejected.rejected_conflict);
+        assert!(!rejected.overlap());
+        assert_eq!(rejected.label(), t!("Conflicting flags"));
+        let invalid = game_pipeline_intent("not-an-allowed-wrapper %command%");
+        assert!(invalid.invalid && !invalid.rejected_conflict);
+        let both = game_pipeline_intent("ENABLE_LSFG_VK=true VELA_ENABLED=true %command%");
+        assert!(both.overlap());
+        assert_eq!(both.label(), "LSFG-VK + Vela");
+        for raw in ["VELA_ENABLED=1 %command%", "ENABLE_LSFG_VK=1 %command% VELA_ENABLED=1",
+                    "ENABLE_LSFG_VK=1 VELA_ENABLED=OFF %command%",
+                    "DISABLE_VELA=1 ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%"] {
+            assert!(!game_pipeline_intent(raw).overlap(), "{raw}");
+        }
+    }
+
     #[test]
     fn installed_layers_and_command_arguments_are_not_game_configuration() {
         assert_eq!(configured_pipeline("%command% lsfg ENABLE_LSFG_VK=1"), ConfiguredPipeline::None);

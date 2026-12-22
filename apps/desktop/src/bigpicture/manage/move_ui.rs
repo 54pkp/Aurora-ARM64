@@ -791,15 +791,21 @@ pub(super) fn show(
         let row_h = (58.0 * s).max(44.0);
         let row_step = row_h + (8.0 * s).max(6.0);
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        if next == Some(Id::unique(("move-cancel", id))) {
-            bp.preferred = next;
-            bp.focus.current = None;
+        let cancel_id = Id::unique(("move-cancel", id));
+        let confirm_id = Id::unique(("move-confirm", id, &r.destination));
+        if next == Some(cancel_id) {
+            super::enter_move_cancel(bp, cancel_id);
+        }
+        // One adjacent row below Cancel (or above Confirm) plus breathing room.
+        // The shared host scroller clamps this margin on exceptionally short viewports.
+        if bp.focus.current == Some(cancel_id) || bp.focus.current == Some(confirm_id) {
+            super::record_action_margin(ui.ctx(), id, super::move_review_margin(row_step, s));
         }
         let cancel = compact_row(
             bp,
             ui,
             f,
-            Id::unique(("move-cancel", id)),
+            cancel_id,
             row(*y),
             icons::X,
             t!("Cancel"),
@@ -820,7 +826,7 @@ pub(super) fn show(
             bp,
             ui,
             f,
-            Id::unique(("move-confirm", id, &r.destination)),
+            confirm_id,
             row(*y),
             icons::DRIVES,
             if matches!(probe, Some(Err(_))) { t!("Recheck storage") } else { t!("Confirm move") },

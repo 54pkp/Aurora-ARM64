@@ -558,6 +558,147 @@ pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, S
     Ok(staging_dir)
 }
 
+// Explicit QA only: no external directory argument, executable lookup or installer path.
+// The caller owns this fresh TempDir; published entries are non-executable fixture bytes.
+mod recovery_rehearsal {
+    use std::{fs, io::{self, Read, Write}};
+    use tempfile::{NamedTempFile, TempDir};
+
+    const CURRENT: &str = "current.fixture";
+    const PREVIOUS: &str = "previous.fixture";
+    const PART: &str = "incoming.part";
+    const GOOD: &[u8] = b"aurora-qa: complete baseline\n";
+    const TORN: &[u8] = b"aurora-qa: incom";
+    const LIMIT: u64 = 128;
+
+    fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "unexpected QA fixture") }
+
+    fn read(dir: &TempDir, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = dir.path().join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !meta.is_file() || meta.len() > LIMIT { return Err(invalid()); }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return Err(invalid()); }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > LIMIT { return Err(invalid()); }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT { return Err(invalid()); }
+        Ok(Some(bytes))
+    }
+
+    fn sync_directory(dir: &TempDir) -> io::Result<()> {
+        #[cfg(unix)]
+        { fs::File::open(dir.path())?.sync_all()?; }
+        let _ = dir;
+        Ok(())
+    }
+
+    // The only mutating helper has no externally supplied path or payload.
+    // Even inside the fixture, refuse unknown bytes rather than guessing what to replace.
+    fn recover(dir: &TempDir) -> io::Result<bool> {
+        let previous = read(dir, PREVIOUS)?.ok_or_else(invalid)?;
+        let current = read(dir, CURRENT)?;
+        let part = read(dir, PART)?;
+        if previous != GOOD { return Err(invalid()); }
+        match part.as_deref() {
+            None if current.as_deref() == Some(GOOD) => return Ok(false),
+            Some(bytes) if bytes == TORN => {}
+            _ => return Err(invalid()),
+        }
+        match current.as_deref() {
+            Some(bytes) if bytes == GOOD => {}
+            Some(bytes) if bytes != TORN => return Err(invalid()),
+            _ => {
+                let mut temp = NamedTempFile::new_in(dir.path())?;
+                temp.write_all(&previous)?;
+                temp.as_file().sync_all()?;
+                temp.persist(dir.path().join(CURRENT)).map_err(|e| e.error)?;
+                sync_directory(dir)?;
+            }
+        }
+        if read(dir, CURRENT)?.as_deref() != Some(GOOD) { return Err(invalid()); }
+        // If interrupted just before cleanup the next run verifies the same current bytes.
+        fs::remove_file(dir.path().join(PART))?;
+        sync_directory(dir)?;
+        Ok(true)
+    }
+
+    pub(super) fn run() -> io::Result<()> {
+        let dir = tempfile::Builder::new().prefix("aurora-qa-recovery-").tempdir()?;
+        fs::write(dir.path().join(PREVIOUS), GOOD)?;
+        fs::write(dir.path().join(CURRENT), TORN)?;
+        fs::write(dir.path().join(PART), TORN)?;
+        if !recover(&dir)? || recover(&dir)? || read(&dir, CURRENT)?.as_deref() != Some(GOOD) {
+            return Err(invalid());
+        }
+        dir.close()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn interrupted_stages_restore_verified_bytes_and_replay_cleanly() {
+            for value in [None, Some(TORN), Some(GOOD)] {
+                let dir = tempfile::tempdir().unwrap();
+                if let Some(bytes) = value { fs::write(dir.path().join(CURRENT), bytes).unwrap(); }
+                fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
+                fs::write(dir.path().join(PART), TORN).unwrap();
+                assert!(recover(&dir).unwrap());
+                assert_eq!(read(&dir, CURRENT).unwrap().as_deref(), Some(GOOD));
+                assert_eq!(read(&dir, PREVIOUS).unwrap().as_deref(), Some(GOOD));
+                assert!(!recover(&dir).unwrap());
+            }
+            run().unwrap();
+        }
+
+        #[test]
+        fn refuse_unrecognized_or_oversized_evidence_without_mutation() {
+            for (slot, bad) in [(CURRENT, b"unrelated".as_slice()), (PREVIOUS, TORN),
+                                (PART, GOOD), (PART, &[b'q'; 129][..])] {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
+                fs::write(dir.path().join(CURRENT), TORN).unwrap();
+                fs::write(dir.path().join(PART), TORN).unwrap();
+                fs::write(dir.path().join(slot), bad).unwrap();
+                let names = [PREVIOUS, CURRENT, PART];
+                let before = names.map(|p| fs::read(dir.path().join(p)).unwrap());
+                assert!(recover(&dir).is_err());
+                assert_eq!(before, names.map(|p| fs::read(dir.path().join(p)).unwrap()));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn linked_current_is_never_followed_or_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            let sentinel = tempfile::NamedTempFile::new().unwrap();
+            fs::write(sentinel.path(), b"untouched").unwrap();
+            std::os::unix::fs::symlink(sentinel.path(), dir.path().join(CURRENT)).unwrap();
+            fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
+            fs::write(dir.path().join(PART), TORN).unwrap();
+            assert!(recover(&dir).is_err());
+            assert_eq!(fs::read(sentinel.path()).unwrap(), b"untouched");
+            assert!(fs::symlink_metadata(dir.path().join(CURRENT)).unwrap().is_symlink());
+        }
+    }
+}
+
 pub fn settings_ui(ui: &mut Ui, t: &Theme) {
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -584,6 +725,17 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
+        // Opt-in AND an explicit click, never part of startup or the normal update check.
+        if std::env::var_os("AURORA_QA_UPDATE_REHEARSAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let id = ui.make_persistent_id("isolated-update-rehearsal-result");
+            if ui.button(t!("Test interrupted update recovery in a temporary folder")).clicked() {
+                let ok = recovery_rehearsal::run().is_ok();
+                ui.ctx().data_mut(|d| d.insert_temp(id, ok));
+            }
+            if let Some(ok) = ui.ctx().data(|d| d.get_temp::<bool>(id)) {
+                ui.label(if ok { t!("Temporary rollback verified") } else { t!("Temporary rollback not verified") });
+            }
+        }
         let (sys_label, sys_value) = system_driver_row();
         ui.label(w::text_semibold(sys_label, 14.0, t.text));
         ui.add_space(4.0);
@@ -743,9 +895,8 @@ normal line without secrets 12345
             UpdateCheckStatus::InvalidManifest
         );
 
-        let tmp = std::env::temp_dir().join(format!("aurora-rollback-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let tmp = fixture.path();
         let exe = tmp.join("aurora");
         std::fs::write(&exe, b"bin").unwrap();
         assert!(!probe_rollback_readiness(&exe).available);
@@ -753,6 +904,6 @@ normal line without secrets 12345
         let ready = probe_rollback_readiness(&exe);
         assert!(ready.available);
         assert_eq!(ready.size_bytes, Some(8));
-        let _ = std::fs::remove_dir_all(&tmp);
+        fixture.close().unwrap();
     }
 }

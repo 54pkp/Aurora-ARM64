@@ -30,6 +30,8 @@ fn drm_session_from(
 }
 
 pub(crate) fn is_drm_session() -> bool {
+    if ["AURORA_DESKTOP_FALLBACK_ACTIVE", "AURORA_ISOLATED_PROBE"].iter().any(|key|
+        std::env::var_os(key).as_deref() == Some(OsStr::new("1"))) { return false; }
     drm_session_from(
         std::env::var_os(WAYLAND_SESSION_ENV).as_deref(),
         std::env::var_os(ODIN_SESSION_ENV).as_deref(),
@@ -195,6 +197,91 @@ pub(super) fn lit_drm_output(outputs: &serde_json::Value) -> Option<&str> {
     ready.clone().find(|&name| name == "DSI-1").or_else(|| ready.next())
 }
 
+// A native Wayland window is necessary but not sufficient: both Plasma and Sway
+// provide one. Only the stand-alone supervisor exports its verified child PID.
+fn expected_sway_peer(
+    compositor: Option<&str>, pid: Option<&str>, managed: bool, fallback: bool, probe: bool,
+) -> std::io::Result<Option<u32>> {
+    if fallback {
+        return Err(std::io::Error::other("desktop fallback owns this seat; refusing dedicated viewport"));
+    }
+    if probe || !matches!(compositor, Some("sway" | "sway-vk")) {
+        return Ok(None);
+    }
+    if pid.is_none() && !managed { return Ok(None); } // Legacy unsupervised window.
+    pid.and_then(|v| v.parse::<i32>().ok()).filter(|&v| v > 0)
+        .map(|v| Some(v as u32))
+        .ok_or_else(|| std::io::Error::other("managed Sway viewport has no valid supervisor PID"))
+}
+
+fn peer_matches(expected: u32, effective_uid: u32, observed: Option<(u32, u32)>) -> bool {
+    expected != 0 && observed == Some((expected, effective_uid))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn verify_window_peer(cc: &eframe::CreationContext<'_>, expected: u32) -> std::io::Result<()> {
+    use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+    use std::os::fd::AsRawFd as _;
+    let RawDisplayHandle::Wayland(handle) = cc.display_handle().map_err(|e| std::io::Error::other(e.to_string()))?.as_raw() else {
+        return Err(std::io::Error::other("managed Sway viewport has no Wayland display"));
+    };
+    // SAFETY: winit owns this borrowed wl_display for the entire call. No
+    // dispatch, roundtrip, new socket, fallback to an ambient path or fd close.
+    let backend = unsafe { wayland_backend::client::Backend::from_foreign_display(handle.display.as_ptr().cast()) };
+    let fd = backend.poll_fd().as_raw_fd();
+    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: kernel writes at most len bytes into this correctly sized value.
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED,
+        cred.as_mut_ptr().cast(), &mut len) };
+    if rc != 0 { return Err(std::io::Error::last_os_error()); }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(std::io::Error::other("incomplete Wayland peer credentials"));
+    }
+    // SAFETY: success and exact size were checked. geteuid has no preconditions.
+    let cred = unsafe { cred.assume_init() };
+    let uid = unsafe { libc::geteuid() };
+    if !peer_matches(expected, uid, u32::try_from(cred.pid).ok().map(|pid| (pid, cred.uid))) {
+        return Err(std::io::Error::other("viewport belongs to a different compositor; leaving seat untouched"));
+    }
+    tracing::info!(compositor_pid = expected, "managed Sway viewport peer verified");
+    Ok(())
+}
+
+// Distinguish the daemon's actual unique bus owner / intercept state from an
+// exclusive physical controller holder, which these observations cannot prove.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn sample_controller_handoff(rt: &tokio::runtime::Runtime, phase: &'static str) {
+    if !is_drm_session() || std::env::var_os("AURORA_SESSION_HANDOFF").is_none() { return; }
+    rt.spawn(async move {
+        use zbus::{Connection, Proxy, proxy::{CacheProperties, MethodFlags}, zvariant::OwnedValue};
+        const BUS: &str = "org.shadowblip.InputPlumber";
+        const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+        const IFACE: &str = "org.shadowblip.Input.CompositeDevice";
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let bus = Connection::system().await.ok()?;
+            let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
+                .destination("org.freedesktop.DBus").ok()?.path("/org/freedesktop/DBus").ok()?
+                .interface("org.freedesktop.DBus").ok()?.cache_properties(CacheProperties::No).build().await.ok()?;
+            let flags = MethodFlags::NoAutoStart;
+            let owner: String = dbus.call_with_flags("GetNameOwner", flags.into(), &(BUS,)).await.ok()??;
+            if !owner.starts_with(':') { return None; }
+            let props = zbus::proxy::Builder::<Proxy>::new(&bus).destination(owner.as_str()).ok()?
+                .path(DEVICE).ok()?.interface("org.freedesktop.DBus.Properties").ok()?
+                .cache_properties(CacheProperties::No).build().await.ok()?;
+            let mode: OwnedValue = props.call_with_flags("Get", flags.into(), &(IFACE, "InterceptMode")).await.ok()??;
+            let mode = u32::try_from(mode).ok()?;
+            let still_owner: String = dbus.call_with_flags("GetNameOwner", flags.into(), &(BUS,)).await.ok()??;
+            (owner == still_owner).then_some((still_owner, mode))
+        }).await.ok().flatten();
+        match result {
+            Some((owner, mode)) => tracing::info!(phase, daemon_owner = %owner, intercept_mode = mode,
+                "InputPlumber handoff sample; exclusive pad holder unverified"),
+            None => tracing::warn!(phase, "InputPlumber owner/intercept unknown (absent, changed, denied or timed out); controller untouched"),
+        }
+    });
+}
+
 fn is_vulkan_renderer(value: Option<&str>) -> bool {
     value
         .map(str::trim)
@@ -319,6 +406,16 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
     });
     let env = SessionEnv::from_env();
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(expected) = expected_sway_peer(
+        env.compositor.as_deref(), std::env::var("AURORA_SWAY_PID").ok().as_deref(),
+        std::env::var_os("AURORA_SESSION_HANDOFF").is_some(),
+        std::env::var_os("AURORA_DESKTOP_FALLBACK_ACTIVE").as_deref() == Some(OsStr::new("1")),
+        env.is_probe_mode(),
+    )? {
+        verify_window_peer(cc, expected)?;
+    }
+
     let report = match evaluate_session(&env, backend, gl_renderer.as_deref()) {
         Ok(report) => report,
         Err(err) => {
@@ -350,11 +447,33 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
     Ok(())
 }
 
+// Keep the *same* isolated updater fixture under desktop-host test builds as
+// under the ARM64 module; no updater implementation is selected in production.
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[path = "odin_updater.rs"]
+mod manual_updater_host_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use raw_window_handle::{WaylandWindowHandle, XlibWindowHandle};
     use std::ptr::NonNull;
+
+
+    #[test]
+    fn managed_sway_peer_cannot_be_claimed_by_plasma_or_a_foreign_user() {
+        assert_eq!(expected_sway_peer(Some("sway"), Some("41"), true, false, false).unwrap(), Some(41));
+        assert!(peer_matches(41, 1000, Some((41, 1000))));
+        for other in [None, Some((42, 1000)), Some((41, 1001))] {
+            assert!(!peer_matches(41, 1000, other));
+        }
+        for pid in [None, Some("0"), Some("-1"), Some("not-a-pid")] {
+            assert!(expected_sway_peer(Some("sway-vk"), pid, true, false, false).is_err());
+        }
+        assert!(expected_sway_peer(Some("sway"), Some("41"), true, true, false).is_err());
+        assert_eq!(expected_sway_peer(Some("kwin"), None, true, false, false).unwrap(), None);
+        assert_eq!(expected_sway_peer(Some("sway"), None, true, false, true).unwrap(), None);
+    }
 
     fn wayland_raw_handle() -> RawWindowHandle {
         RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::<std::ffi::c_void>::dangling()))

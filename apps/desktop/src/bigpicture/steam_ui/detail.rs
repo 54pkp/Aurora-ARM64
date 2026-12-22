@@ -1853,11 +1853,15 @@ fn paint_inline_metadata(
         let lo = (64.0 * s).min(hi);
         let desired = if progress.is_some() { vw.ceil() + 72.0 * s + 1.0 } else { vw };
         let col_w = lw.max(desired).clamp(lo, hi);
+        // Bound the glyph ink to its own fact; a fractional wrap width can
+        // round up in the galley cache even when the strip's clip is exact.
+        let column = Rect::from_min_max(pos2(x, stats_rect.top()), pos2(x + col_w, stats_rect.bottom()));
+        let fact_painter = clipped.with_clip_rect(column.intersect(clipped.clip_rect()));
         let meter = progress.and_then(|frac| inline_progress_columns(vw, col_w, s)
             .map(|(value_w, track_w)| (frac, value_w, track_w)));
 
         let _ = paint::line(
-            &clipped,
+            &fact_painter,
             pos2(x, label_y),
             Align2::LEFT_CENTER,
             label,
@@ -1866,7 +1870,7 @@ fn paint_inline_metadata(
             col_w,
         );
         let _ = paint::line(
-            &clipped,
+            &fact_painter,
             pos2(x, value_y),
             Align2::LEFT_CENTER,
             value,
@@ -3916,7 +3920,9 @@ mod tests {
                     } else {
                         (stats.left() + 200.0 * s, second_width.unwrap() * s)
                     };
-                    assert_eq!(clip, expected_clip, "{width}px at {s}x, text {idx}");
+                    let column = Rect::from_min_max(pos2(expected_x, stats.top()),
+                        pos2(expected_x + expected_width, stats.bottom()));
+                    assert_eq!(clip, expected_clip.intersect(column), "{width}px at {s}x, text {idx}");
                     assert!((text.pos.x - expected_x).abs() < 0.01, "{width}px at {s}x, text {idx}");
                     // The galley cache rounds the wrap budget to integer points.
                     // The clip and column positions still use the unrounded layout.

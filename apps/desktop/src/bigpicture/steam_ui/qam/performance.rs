@@ -223,6 +223,8 @@ pub(crate) enum ReadoutKind {
     GlobalProfile,
     PerGameProfile,
     Battery,
+    NativeFps,
+    OutputFps,
     Compositor,
     DirectScanout,
 }
@@ -254,6 +256,8 @@ pub(crate) fn draw_readout(
         K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
         K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
         K::Battery => (icons::LIGHTNING, t!("Battery")),
+        K::NativeFps => (icons::CHART_BAR, t!("Native FPS")),
+        K::OutputFps => (icons::CHART_BAR, t!("Output FPS")),
         K::Compositor => (icons::STACK, t!("Compositor")),
         K::DirectScanout => (icons::EYE, t!("Direct scanout")),
     };

@@ -163,16 +163,15 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
             }
         }
         EffectiveRuntime::Unavailable { reason } => {
-            let named = client::missing_compat_tool_name(reason).or_else(|| {
-                let name = reason
-                    .strip_prefix("Selected compatibility tool '")?
-                    .strip_suffix("' is unavailable. Reset to Automatic or choose an installed tool.")?;
-                (!name.trim().is_empty() && !name.chars().any(char::is_control) && !name.contains(['/', '\\']))
-                    .then_some(name)
-            });
-            let text = named
-                .map(|name| missing_tool_message(&clean_label(name)))
-                .unwrap_or_else(|| i18n::tr_dyn(reason));
+            let text = if let Some(name) = client::missing_compat_tool_name(reason) {
+                missing_tool_message(&clean_label(name))
+            } else if reason.starts_with("Selected compatibility tool '") {
+                // Malformed tool metadata can contain a path or terminal controls.
+                // Keep the recovery action readable rather than echoing the raw error.
+                t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned()
+            } else {
+                i18n::tr_dyn(reason)
+            };
             (text, true)
         }
     }
@@ -1174,6 +1173,16 @@ mod tests {
         });
         assert!(warn);
         assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn malformed_missing_tool_reason_never_echoes_a_private_path() {
+        for name in ["/private/tool", "bad\nname", " "] {
+            let reason = format!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.");
+            let (text, warn) = runtime_summary(&EffectiveRuntime::Unavailable { reason });
+            assert!(warn);
+            assert_eq!(text, t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh."));
+        }
     }
 
     #[test]

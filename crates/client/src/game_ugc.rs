@@ -275,34 +275,125 @@ pub async fn get_vote(conn: &Connection, id: u64) -> Reply {
 
 const MAX_DIR_DEPTH: usize = 32;
 
-fn dir_size(p: &Path) -> u64 {
-    fn walk(p: &Path, depth: usize) -> u64 {
-        if depth > MAX_DIR_DEPTH {
-            return 0;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(p) else { return 0 };
-        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            return 0;
-        }
-        let Ok(rd) = std::fs::read_dir(p) else { return 0 };
-        let mut total = 0u64;
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                total = total.saturating_add(walk(&e.path(), depth + 1));
-            } else if ft.is_file() {
-                let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-                if !is_symlink_or_reparse(&m) && m.is_file() {
-                    total = total.saturating_add(m.len());
-                }
-            }
-        }
-        total
+// Only a genuinely absent private directory permits the read-only Steam fallback.
+// A bad link, non-directory component, or permission failure is not a cache miss.
+fn workshop_directory_exists(path: &Path) -> Result<bool, String> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("expected an absolute, non-traversing Workshop path".into());
     }
-    walk(p, 0)
+    let mut current = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return Err("parent traversal in Workshop path".into()),
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => { current.push(part); continue; }
+            Component::Normal(_) => current.push(part),
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if m.is_dir() && !is_symlink_or_reparse(&m) => {}
+            Ok(_) => return Err("Workshop path is not an ordinary directory".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn open_workshop_node(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // OPEN_REPARSE_POINT | BACKUP_SEMANTICS; deny delete sharing while
+    // walking so a checked directory cannot be renamed out from under us.
+    std::fs::OpenOptions::new().access_mode(0x80 /* FILE_READ_ATTRIBUTES */).share_mode(0x3)
+        .custom_flags(0x0020_0000 | 0x0200_0000).open(path).map_err(|e| e.to_string())
+}
+
+fn workshop_tree_info(path: &Path, depth: usize, pinned: Option<std::fs::File>) -> Result<(u64, std::time::SystemTime), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err("Workshop directory exceeds the inspection depth limit".into());
+    }
+    #[cfg(unix)]
+    let file = match pinned { Some(f) => f, None => open_no_symlinks_unix(path)? };
+    #[cfg(windows)]
+    let file = match pinned { Some(f) => f, None => open_workshop_node(path)? };
+    #[cfg(not(any(unix, windows)))]
+    let _ = pinned;
+    #[cfg(any(unix, windows))]
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(not(any(unix, windows)))]
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if is_symlink_or_reparse(&meta) || !(meta.is_dir() || (depth != 0 && meta.is_file())) {
+        return Err("Workshop payload is not an ordinary file or directory".into());
+    }
+    let modified = meta.modified().map_err(|e| e.to_string())?;
+    if meta.is_file() {
+        return Ok((meta.len(), modified));
+    }
+    // Linux: enumerate the already-open directory, not a second pathname lookup.
+    #[cfg(target_os = "linux")]
+    let entries = {
+        use std::os::fd::AsRawFd;
+        std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let entries = std::fs::read_dir(path);
+
+    let mut size = 0u64;
+    for entry in entries.map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        #[cfg(target_os = "linux")]
+        let child = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+            // Resolve under the directory we just enumerated, not its old pathname.
+            let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+            let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 { return Err(std::io::Error::last_os_error().to_string()); }
+            Some(unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let child = None;
+        let (bytes, _) = workshop_tree_info(&path.join(name), depth + 1, child)?;
+        size = size.checked_add(bytes).ok_or("Workshop size overflow")?;
+    }
+    Ok((size, modified))
+}
+
+fn workshop_receipt(library: &Path, app: AppId, item: u64) -> Result<(String, u64, u32), String> {
+    if item == 0 || !workshop_directory_exists(library)? {
+        return Err("Workshop library or item unavailable".into());
+    }
+    let record = crate::workshop::workshop_record_path(library, app)
+        .ok_or("Aurora Workshop record directory unavailable")?;
+    let private = record.parent().ok_or("invalid Aurora Workshop record")?.join("workshop");
+    for root in [private, library.join("steamapps").join("workshop")] {
+        let path = root.join("content").join(app.to_string()).join(item.to_string());
+        if !workshop_directory_exists(&path)? { continue; }
+        // Pin each ancestor before opening its children on Windows. Handles
+        // exclude delete sharing; a reparse point fails even if it is a directory.
+        #[cfg(windows)]
+        let _ancestor_guards = {
+            let mut guards = Vec::new();
+            let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+            for ancestor in ancestors.into_iter().rev() {
+                let handle = open_workshop_node(ancestor)?;
+                let m = handle.metadata().map_err(|e| e.to_string())?;
+                if !m.is_dir() || is_symlink_or_reparse(&m) {
+                    return Err("invalid Workshop ancestor".into());
+                }
+                guards.push(handle);
+            }
+            guards
+        };
+        let (size, modified) = workshop_tree_info(&path, 0, None)?;
+        let updated = modified.duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
+        let updated = u32::try_from(updated.as_secs()).map_err(|_| "Workshop timestamp out of range")?;
+        let folder = path.to_str().ok_or("Workshop path cannot be represented in the IPC reply")?;
+        return Ok((folder.to_owned(), size, updated));
+    }
+    Err("Workshop item is missing from both the private cache and the library".into())
 }
 
 /// Download (or update) one item for the game, through the same path (and
@@ -312,22 +403,13 @@ pub async fn download(conn: &Connection, app_id: AppId, me: u64, id: u64, instal
         tracing::info!("workshop item {id}: {why}");
         Reply::UgcDownloaded { eresult: eresult::FAIL, folder: String::new(), size: 0, updated: 0 }
     };
+    if app_id == 0 || id == 0 { return failed("invalid Workshop app or item ID".into()); }
     let Some(library) = crate::workshop::library_of(install_dir) else { return failed("the game isn't in a Steam library folder".into()) };
     match crate::workshop::sync(conn, me, app_id, &library, cell_id, vec![id], crate::workshop::SyncOptions::default()).await {
-        Ok(r) if r.failed.is_empty() => {
-            let mut dir = library.clone();
-            for seg in ["steamapps", "workshop", "content", &app_id.to_string(), &id.to_string()] {
-                dir.push(seg);
-                let Ok(m) = std::fs::symlink_metadata(&dir) else {
-                    return failed("not available".into());
-                };
-                if is_symlink_or_reparse(&m) || !m.is_dir() {
-                    return failed("refusing symlinked workshop folder".into());
-                }
-            }
-            let updated = std::fs::symlink_metadata(&dir).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as u32).unwrap_or(0);
-            Reply::UgcDownloaded { eresult: eresult::OK, folder: dir.to_string_lossy().into_owned(), size: dir_size(&dir), updated }
-        }
+        Ok(r) if r.failed.is_empty() => match workshop_receipt(&library, app_id, id) {
+            Ok((folder, size, updated)) => Reply::UgcDownloaded { eresult: eresult::OK, folder, size, updated },
+            Err(e) => failed(e),
+        },
         Ok(r) => failed(r.failed.iter().map(|f| f.2.clone()).collect::<Vec<_>>().join("; ")),
         Err(e) => failed(e),
     }
@@ -720,6 +802,35 @@ mod tests {
     }
 
     #[test]
+    fn download_receipt_prefers_private_and_only_reads_ordinary_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let lib = fixture.path().canonicalize().unwrap();
+        let private_record = crate::workshop::workshop_record_path(&lib, 42).unwrap();
+        let private = private_record.parent().unwrap().join("workshop/content/42/7");
+        let official = lib.join("steamapps/workshop/content/42/7");
+        std::fs::create_dir_all(&official).unwrap();
+        std::fs::write(official.join("cached.bin"), b"cache").unwrap();
+        let (folder, bytes, updated) = workshop_receipt(&lib, 42, 7).unwrap();
+        assert_eq!(Path::new(&folder), official);
+        assert_eq!(bytes, 5);
+        assert_eq!(u64::from(updated), std::fs::metadata(&official).unwrap().modified().unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        assert!(!private_record.exists());
+        std::fs::create_dir_all(private.join("sub")).unwrap();
+        std::fs::write(private.join("sub/mod"), b"private").unwrap();
+        let (folder, bytes, _) = workshop_receipt(&lib, 42, 7).unwrap();
+        assert_eq!((Path::new(&folder), bytes), (private.as_path(), 7));
+        assert_eq!(std::fs::read(official.join("cached.bin")).unwrap(), b"cache");
+        assert!(workshop_receipt(&lib, 42, 8).is_err());
+        assert!(workshop_receipt(&lib, 42, 0).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&official, private.join("external")).unwrap();
+            assert!(workshop_receipt(&lib, 42, 7).is_err());
+        }
+    }
+
+    #[test]
     fn validates_upload_files_and_folders() {
         let dir = std::env::temp_dir().join(format!("aurora-test-ugc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -739,7 +850,7 @@ mod tests {
         std::fs::write(dir.join("extra.bin"), b"x").unwrap();
         assert!(resolve_content_file(&dir).is_err());
 
-        // Symlinks (leaf and ancestor) are rejected for uploads and skipped by dir_size.
+        // Links in either uploads or Workshop receipts are rejected.
         #[cfg(unix)]
         {
             let link = dir.join("link.pak");
@@ -749,7 +860,7 @@ mod tests {
             let _ = std::fs::remove_file(&dir_link);
             std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
             assert!(read_upload_file(&dir_link.join("mod.pak"), 1024).is_err());
-            assert_eq!(dir_size(&dir_link), 0);
+            assert!(workshop_tree_info(&dir_link, 0, None).is_err());
             let _ = std::fs::remove_file(&dir_link);
         }
         let _ = std::fs::remove_dir_all(&dir);

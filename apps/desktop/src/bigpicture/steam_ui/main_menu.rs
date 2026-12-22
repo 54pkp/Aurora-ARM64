@@ -378,13 +378,13 @@ fn paint_menu_row(
     let clip = if active { body_clip } else { Rect::NOTHING };
     let (focused, glow, picked) = if let Some(focus) = focus {
         let hit = focus.item(ui, row.id, rect, clip, Place::Page);
-        if hit.focused {
+        if active && hit.focused {
             focus.hide_ring();
         }
         if let Some(response) = hit.response {
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        (hit.focused, hit.glow, hit.activated && active)
+        (active && hit.focused, if active { hit.glow } else { 0.0 }, active && hit.activated)
     } else {
         (false, 0.0, false)
     };
@@ -496,14 +496,16 @@ fn paint_menu_row(
     let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * s);
     let width = (room - pad_right).max(1.0);
     let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
-    if measured * fitted / size <= width + 0.01 {
-        paint::line(p, pos2(label_x, cy), Align2::LEFT_CENTER, &row.label,
+    let label_bounds = Rect::from_min_max(pos2(label_x, rect.top()), pos2(label_x + width, rect.bottom()));
+    let label_painter = p.with_clip_rect(label_bounds.intersect(p.clip_rect()));
+    if matches!(row.target, MainMenuTarget::OpenRunningGame(_)) || measured * fitted / size <= width + 0.01 {
+        paint::line(&label_painter, pos2(label_x, cy), Align2::LEFT_CENTER, &row.label,
             w::font_medium(fitted), fg, width);
     } else {
         // Keep arbitrary game titles bounded; real route labels get two lines.
         let font = w::font_medium(fitted.min(rect.height() * 0.35));
         let h = p.layout_no_wrap("M".to_owned(), font.clone(), fg).size().y;
-        paint::wrapped(p, pos2(label_x, cy - h), &row.label, font, fg, width, 2);
+        paint::wrapped(&label_painter, pos2(label_x, cy - h), &row.label, font, fg, width, 2);
     }
 
     if badge_w > 0.0 {
@@ -821,6 +823,36 @@ mod tests {
         assert!(rows.iter().all(|r| r.id != main_menu_item_id("user-header")));
         assert!(rows.iter().all(|r| !r.label.contains("Exit Big Picture")));
         assert!(rows.iter().all(|r| !r.label.contains("Return to game")));
+    }
+
+    #[test]
+    fn w29_long_running_title_stays_on_one_line_before_the_caret() {
+        let running = MainMenuRunningGame {
+            app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
+            in_game: true, notes_available: false, can_switch_windows: false,
+        };
+        let entry = running_game_entry(&running, false);
+        let ctx = egui::Context::default();
+        for s in [1.0, 1.5] {
+            let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(240.0, 46.0) * s);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None);
+            });
+            let mut title_right = None;
+            let mut caret_left = None;
+            for sh in &out.shapes {
+                if let egui::Shape::Text(t) = &sh.shape {
+                    if t.galley.job.text == running.name {
+                        assert!(t.galley.elided);
+                        assert_eq!(t.galley.rows.len(), 1);
+                        title_right = Some(sh.clip_rect.right());
+                    } else if t.galley.job.text == entry.badge {
+                        caret_left = Some(t.pos.x);
+                    }
+                }
+            }
+            assert!(title_right.expect("game title") <= caret_left.expect("running controls caret"));
+        }
     }
 
     #[test]

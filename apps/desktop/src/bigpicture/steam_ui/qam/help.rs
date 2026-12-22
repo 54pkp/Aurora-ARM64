@@ -227,9 +227,13 @@ pub(crate) fn draw_help(
         let inline_w = inner_w - group_w - pad;
         // Budget an actual text column, or put the complete caption underneath.
         // Measure the same galley we paint: no guessed height or two-line cutoff.
-        let stacked = inline_w < 88.0 * s;
-        let label_w = if stacked { inner_w } else { inline_w };
-        let label = help_label(&body, row.label, label_w, s);
+        let inline = help_label(&body, row.label, inline_w.max(1.0), s);
+        let (stacked, label) = if inline_w < 88.0 * s || inline.size().y > group_h + 5.0 * s {
+            let wide = help_label(&body, row.label, inner_w, s);
+            if inline_w < 88.0 * s || group_h + 5.0 * s + wide.size().y < inline.size().y {
+                (true, wide)
+            } else { (false, inline) }
+        } else { (false, inline) };
         let content_h = if stacked { group_h + 5.0*s + label.size().y }
             else { group_h.max(label.size().y) };
         let row_h = paint::row_height(52.0, s).max(content_h + 12.0*s);
@@ -283,7 +287,11 @@ pub(crate) fn draw_help(
         }
         let label_at = if stacked { pos2(group_x, group_y + group_h + 5.0*s) }
             else { pos2(group_x + group_w + pad, rect.center().y - label.size().y * 0.5) };
-        p.galley(label_at, label, SpPalette::HIGH_EMPHASIS);
+        let label_clip = Rect::from_min_max(label_at, pos2(rect.right() - pad, rect.bottom()))
+            .intersect(visible);
+        if label_clip.is_positive() {
+            p.with_clip_rect(label_clip).galley(label_at, label, SpPalette::HIGH_EMPHASIS);
+        }
     }
     y
 }
@@ -325,9 +333,10 @@ mod tests {
         ui::install_fonts(&ctx);
         let _out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.5] {
-                for width in [86.0, 165.0, 340.0] {
+                for width in [86.0, 132.5, 165.0, 340.0] {
                     for text in ["Open the in-game menu using the controller shortcut",
-                        "按住控制器快捷键打开游戏内菜单并返回焦点"] {
+                        "按住控制器快捷键打开游戏内菜单并返回焦点",
+                        "打开游戏内快速访问菜单后长按控制器快捷键切换显示模式并返回上一页"] {
                         let g = help_label(ui.painter(), text, width, s);
                         assert_eq!(g.text(), text);
                         assert!(!g.elided && g.size().x <= width + 1.0);

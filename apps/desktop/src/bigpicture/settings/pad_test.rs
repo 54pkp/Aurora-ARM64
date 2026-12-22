@@ -628,6 +628,7 @@ fn backend_feedback(id: &str) -> Option<client::pads::haptics::PulseFeedback> {
     { let _ = id; None } // The Windows API enqueues without a delivery receipt.
 }
 
+#[derive(Clone, PartialEq)]
 pub(super) struct ProbeAddress { pad: Device, transport: client::ConnectionKind }
 
 impl From<&DetectedController> for ProbeAddress {
@@ -636,7 +637,7 @@ impl From<&DetectedController> for ProbeAddress {
 
 impl ProbeAddress {
     fn dispatch(&self, pads: &[DetectedController], enabled: bool, send: impl FnOnce(&str)) -> bool {
-        if enabled && pads.iter().any(|p| self.pad.matches(p) && self.transport == p.connection
+        if enabled && pads.iter().any(|p| self.pad.matches(p) && self.pad.has_gyro == p.has_gyro && self.transport == p.connection
             && p.has_rumble && addressable(pads, p)
             && owned_target(&self.pad).is_none_or(profile_allows_probe))
         {
@@ -645,10 +646,65 @@ impl ProbeAddress {
         } else { false }
     }
 
-    pub(super) fn request(&self) -> bool {
+    // Only retain the most recent endpoint epoch, in this UI context (never in preferences).
+    fn receipt_id() -> Id { Id::unique("controller-test-dispatch-sequence") }
+
+    fn tally(&self, ctx: &Context) -> ProbeTally {
+        ctx.data(|d| d.get_temp::<(Self, ProbeTally)>(Self::receipt_id()))
+            .filter(|(bound, _)| bound == self).map(|(_, tally)| tally).unwrap_or_default()
+    }
+
+    fn request_with(&self, ctx: &Context, now: Instant, pads: &[DetectedController],
+        enabled: bool, send: impl FnOnce(&str)) -> Option<ProbeTally>
+    {
+        Self::reconcile(ctx, pads);
+        let mut tally = self.tally(ctx);
+        if !probe_ready(false, false, true, enabled, tally.last, now)
+            || !self.dispatch(pads, enabled, send) { return None; }
+        tally.interval_ms = tally.last.map(|prev| now.saturating_duration_since(prev).as_millis());
+        tally.count = tally.count.saturating_add(1);
+        tally.last = Some(now);
+        ctx.data_mut(|d| d.insert_temp(Self::receipt_id(), (self.clone(), tally)));
+        ctx.request_repaint();
+        Some(tally)
+    }
+
+    fn request_at(&self, ctx: &Context, now: Instant) -> Option<ProbeTally> {
         let snapshot = client::poll_controllers();
-        self.dispatch(&snapshot.controllers, client::controller_settings().calibration.rumble_enabled,
-            client::trigger_test_rumble)
+        self.request_with(ctx, now, &snapshot.controllers,
+            client::controller_settings().calibration.rumble_enabled, client::trigger_test_rumble)
+    }
+
+    pub(super) fn request(&self, ctx: &Context) { let _ = self.request_at(ctx, Instant::now()); }
+
+    pub(super) fn annotate(&self, ctx: &Context, label: String) -> String {
+        let tally = self.tally(ctx);
+        probe_label(label, tally.count, tally.interval_ms)
+    }
+
+    pub(super) fn reconcile(ctx: &Context, pads: &[DetectedController]) {
+        ctx.data_mut(|d| {
+            let id = Self::receipt_id();
+            if let Some((bound, _)) = d.get_temp::<(Self, ProbeTally)>(id)
+                && !pads.iter().any(|p| bound.pad.matches(p) && p.has_rumble
+                    && bound.pad.has_gyro == p.has_gyro && p.connection == bound.transport && addressable(pads, p))
+            { d.remove::<(Self, ProbeTally)>(id); }
+        });
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProbeTally {
+    count: u32,
+    last: Option<Instant>,
+    interval_ms: Option<u128>,
+}
+
+fn probe_label(label: String, count: u32, interval_ms: Option<u128>) -> String {
+    if count == 0 { return label; }
+    match interval_ms {
+        Some(ms) => format!("{label} (#{count}) · {ms} ms"),
+        None => format!("{label} (#{count})"),
     }
 }
 
@@ -661,6 +717,8 @@ struct View {
     transport: Option<client::ConnectionKind>,
     has_rumble: bool,
     pulse_requested: bool,
+    probe_count: u32,
+    probe_interval_ms: Option<u128>,
     last_probe: Option<Instant>,
     probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
@@ -721,6 +779,15 @@ fn probe_ready(read_only: bool, leaving: bool, endpoint: bool, enabled: bool,
 }
 
 impl View {
+    fn record_probe_attempt(&mut self, now: Instant, dispatched: Option<ProbeTally>) {
+        self.last_probe = Some(now);
+        self.pulse_requested = dispatched.is_some();
+        if let Some(tally) = dispatched {
+            self.probe_count = tally.count;
+            self.probe_interval_ms = tally.interval_ms;
+        }
+    }
+
     fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController]) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
         let bound = self.bound.as_deref().unwrap_or(initial);
@@ -773,6 +840,8 @@ impl View {
             self.has_rumble = pad.has_rumble;
             if !pad.has_rumble {
                 self.pulse_requested = false;
+                self.probe_count = 0;
+                self.probe_interval_ms = None;
                 self.last_probe = None;
                 self.probe_key_edge = false;
             } else {
@@ -812,6 +881,8 @@ impl View {
             self.bound = None;
             self.transport = None;
             self.has_rumble = false;
+            self.probe_count = 0;
+            self.probe_interval_ms = None;
             self.pulse_requested = false;
             self.last_probe = None;
             self.probe_key_edge = false;
@@ -884,7 +955,15 @@ impl Test {
         rt: &tokio::runtime::Handle,
         read_only: bool,
     ) -> Self {
-        let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only, ..View::default() }));
+        let address = ProbeAddress { pad: pad.clone(), transport };
+        let tally = address.tally(ctx);
+        // Starting inspection of another controller ends the previous selection epoch.
+        if tally.last.is_none() {
+            ctx.data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
+        }
+        let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
+            last_probe: tally.last, pulse_requested: tally.last.is_some(), probe_count: tally.count,
+            probe_interval_ms: tally.interval_ms, ..View::default() }));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
@@ -913,10 +992,13 @@ impl Test {
         #[cfg(not(target_os = "linux"))]
         let _ = rt;
         let guard = DetectionSnapshot::inspect_inputs(move |next| {
-            let changed = data
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .ingest(&watch, next, swap, Instant::now());
+            let (changed, lost_epoch) = {
+                let mut view = data.lock().unwrap_or_else(|e| e.into_inner());
+                let had_probes = view.probe_count != 0;
+                let changed = view.ingest(&watch, next, swap, Instant::now());
+                (changed, had_probes && view.probe_count == 0)
+            };
+            if lost_epoch { ProbeAddress::reconcile(&wake, &next.controllers); }
             if changed {
                 wake.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
             }
@@ -971,6 +1053,15 @@ fn focus_refresh(bp: &mut BigPicture) {
 
 pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     rows_with_global_target(bp, devices, configured_global_target())
+}
+
+pub(super) fn annotate_test_rows(ctx: &Context, rows: &mut [Row]) {
+    for row in rows {
+        if let Row::Button { label, act: Act::TestController(request), .. } = row {
+            let address = ProbeAddress { pad: request.pad.clone(), transport: request.transport };
+            *label = address.annotate(ctx, std::mem::take(label));
+        }
+    }
 }
 
 pub(super) use super::controller_wizard::TestOrigin;
@@ -1238,6 +1329,8 @@ fn input_test_at(
     let actions = display::TestControls {
         gyro: gyro_ui,
         can_probe,
+        probe_count: view.probe_count,
+        probe_interval_ms: view.probe_interval_ms,
         receipt: ProbeReceipt::observed(endpoint, enabled, feedback),
     };
     let (clicked, calibrate_clicked, probe_clicked) =
@@ -1250,12 +1343,14 @@ fn input_test_at(
         // Never hold the reader mutex across a backend call. request() repolls
         // the actual endpoint, transport, target capability and rumble switch.
         let address = ProbeAddress { pad: (**bound).clone(), transport };
-        let accepted = address.request();
+        let dispatched = address.request_at(ui.ctx(), now);
         let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         if !current.disconnected && current.has_rumble && current.bound.as_ref() == Some(bound)
             && current.transport == Some(transport) {
-            current.last_probe = Some(now);
-            current.pulse_requested = accepted;
+            current.record_probe_attempt(now, dispatched);
+        } else if dispatched.is_some() {
+            // The reader may have observed an unplug between polling and dispatch return.
+            ui.ctx().data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
         }
         ui.ctx().request_repaint();
     }
@@ -1434,6 +1529,71 @@ mod selection_tests {
             view.ingest_pads(&device, std::slice::from_ref(&pad), false, at);
             assert_eq!(std::mem::take(&mut view.probe_key_edge), edge);
         }
+    }
+
+    #[test]
+    fn both_skins_show_only_dispatched_probe_sequences_for_the_live_endpoint() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use std::cell::Cell;
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            let ctx = Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let pad = odin_deck("test#ip=odin-0");
+            let address = ProbeAddress::from(&pad);
+            let pads = std::slice::from_ref(&pad);
+            let at = Instant::now();
+            let sends = Cell::new(0);
+            let dispatch = |elapsed, enabled| address.request_with(
+                &ctx, at + Duration::from_millis(elapsed), pads, enabled,
+                |id| { assert_eq!(id, pad.id.as_str()); sends.set(sends.get() + 1); },
+            );
+            let first = dispatch(0, true).unwrap();
+            assert_eq!((first.count, first.interval_ms), (1, None));
+            assert!(dispatch(599, true).is_none());
+            assert!(dispatch(600, false).is_none());
+            let second = dispatch(600, true).unwrap();
+            assert_eq!((second.count, second.interval_ms, sends.get()), (2, Some(600), 2));
+            let label = address.annotate(&ctx, "probe".into());
+            assert_eq!(label, "probe (#2) · 600 ms");
+            let snap = DetectionSnapshot { backend: "SDL3", controllers: vec![pad.clone()], note: None };
+            let mut rows = device_rows(&BigPicture::default(), &snap, TestOrigin::ExistingRoot);
+            annotate_test_rows(&ctx, &mut rows);
+            assert!(rows.iter().any(|r| matches!(r, Row::Button { label, .. } if label.ends_with("(#2) · 600 ms"))));
+            let mut view = View::default();
+            view.ingest_pads(&address.pad, pads, false, at);
+            view.record_probe_attempt(at, Some(first));
+            assert_eq!(view.probe_count, 1);
+            view.record_probe_attempt(at + PROBE_COOLDOWN, Some(second));
+            assert_eq!((view.probe_count, view.probe_interval_ms), (2, Some(600)));
+            let mut unplugged = view.clone();
+            unplugged.ingest_pads(&address.pad, &[], false, at + PROBE_COOLDOWN);
+            assert_eq!((unplugged.probe_count, unplugged.probe_interval_ms), (0, None));
+            let mut wireless = pad.clone();
+            wireless.connection = ConnectionKind::Wireless;
+            view.ingest_pads(&address.pad, std::slice::from_ref(&wireless), false, at);
+            assert_eq!((view.probe_count, view.probe_interval_ms), (0, None));
+            ProbeAddress::reconcile(&ctx, std::slice::from_ref(&wireless));
+            assert_eq!(address.tally(&ctx).count, 0);
+            assert_eq!(dispatch(601, true).unwrap().count, 1);
+            ProbeAddress::reconcile(&ctx, &[]);
+            assert_eq!(address.annotate(&ctx, "probe".into()), "probe");
+        }
+    }
+
+    #[test]
+    fn probe_count_saturates_and_a_different_device_begins_at_one() {
+        let ctx = Context::default();
+        let at = Instant::now();
+        let pad = odin_deck("old#ip=odin-0");
+        let address = ProbeAddress::from(&pad);
+        ctx.data_mut(|d| d.insert_temp(ProbeAddress::receipt_id(), (address.clone(),
+            ProbeTally { count: u32::MAX, last: Some(at), interval_ms: None })));
+        assert_eq!(address.request_with(&ctx, at + PROBE_COOLDOWN, std::slice::from_ref(&pad),
+            true, |_| {}).unwrap().count, u32::MAX);
+        let other = odin_deck("new#ip=odin-0");
+        let next = ProbeAddress::from(&other);
+        let tally = next.request_with(&ctx, at + PROBE_COOLDOWN, &[pad, other], true, |_| {}).unwrap();
+        assert_eq!((tally.count, tally.interval_ms, address.tally(&ctx).count), (1, None, 0));
     }
 
     #[test]

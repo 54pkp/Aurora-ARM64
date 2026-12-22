@@ -628,7 +628,8 @@ impl MarketFeeGate {
         rules: Option<model::fees::Rules>, item_fee: Option<f64>) -> Self {
         if restricted { return Self::Restricted; }
         let verified = rules.is_some_and(|r| (0.0..=1.0).contains(&r.percent)
-            && (0.0..=1.0).contains(&item_fee.unwrap_or(r.game_default))
+            && (0.0..=1.0).contains(&r.game_default)
+            && item_fee.is_none_or(|fee| (0.0..=1.0).contains(&fee))
             && r.base <= u64::from(u32::MAX) && r.minimum <= u64::from(u32::MAX));
         if can_query && !in_flight && verified { Self::ReviewOnly }
         else { Self::Missing { retry: can_query && !in_flight } }
@@ -1408,6 +1409,10 @@ mod tests {
         for rate in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
             assert_eq!(MarketFeeGate::for_quote(false, true, false, Some(rules), Some(rate)), Missing { retry: true });
         }
+        // A valid item override does not authenticate a malformed wallet quote.
+        let invalid = model::fees::Rules { game_default: f64::NAN, ..rules };
+        assert_eq!(MarketFeeGate::for_quote(false, true, false, Some(invalid), Some(0.1)), Missing { retry: true });
+        assert_eq!(MarketFeeGate::for_quote(false, true, true, Some(invalid), Some(0.1)), Missing { retry: false });
         for (query, flight, retry) in [(true, false, true), (true, true, false), (false, false, false)] {
             let gate = MarketFeeGate::for_quote(false, query, flight, None, None);
             assert_eq!(gate, Missing { retry });

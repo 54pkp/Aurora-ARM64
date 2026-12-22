@@ -380,7 +380,7 @@ impl Context {
                     &launch_options,
                     &desktop_entry,
                     self.user_home.as_deref(),
-                ) {
+                )? {
                     let appid = existing.appid;
                     let changed = existing.name != name
                         || existing.exe != exe
@@ -609,8 +609,13 @@ fn shortcut_identity_matches(
 
 fn find_idempotent_match_mut<'a>(
     records: &'a mut [PluginShortcut], plugin: &str, exe: &str, args: &str, entry: &str, home: Option<&Path>,
-) -> Option<&'a mut PluginShortcut> {
-    records.iter_mut().find(|row| shortcut_identity_matches(row, plugin, exe, args, entry, home))
+) -> Result<Option<&'a mut PluginShortcut>, Error> {
+    // Old stores may contain duplicate launcher identities. An Add must not
+    // silently pick a sibling by row order and overwrite the wrong metadata.
+    let mut matches = records.iter_mut().filter(|row| shortcut_identity_matches(row, plugin, exe, args, entry, home));
+    let first = matches.next();
+    if matches.next().is_some() { return Err(Error::Invalid); }
+    Ok(first)
 }
 
 pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
@@ -923,7 +928,7 @@ fn allocate_appid(owner: u64, plugin: &str, name: &str, exe: &str, existing: &[P
 }
 
 fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
-    if file.format != FORMAT_VERSION
+    if owner == 0 || file.format != FORMAT_VERSION
         || file.owner_tag != owner_hash(owner)
         || file.records.len() > MAX_SHORTCUTS_TOTAL
     {
@@ -1250,6 +1255,27 @@ mod tests {
             fs::write(entries.join(name), b"[Desktop Entry]\nName=fixture\n").unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn idempotent_add_never_picks_an_ambiguous_or_foreign_launcher() {
+        let row = |id, plugin: &str, source: &str| PluginShortcut {
+            appid: SHORTCUT_ID_BIT | id, plugin: plugin.into(), source_plugin: source.into(),
+            name: "Example".into(), exe: "/usr/bin/example".into(), start_dir: String::new(),
+            launch_options: String::new(), icon: String::new(), desktop_entry: String::new(),
+        };
+        let mut records = vec![row(1, "A", ""), row(2, "B", "B"), row(3, "A", "A")];
+        let find = |rs: &mut [PluginShortcut]| {
+            find_idempotent_match_mut(rs, "A", "/usr/bin/example", "", "", None)
+                .map(|r| r.map(|r| r.appid))
+        };
+        assert_eq!(find(&mut records[..2]), Ok(None));
+        assert_eq!(find(&mut records), Ok(Some(SHORTCUT_ID_BIT | 3)));
+        records.push(row(4, "A", "A"));
+        assert_eq!(find(&mut records), Err(Error::Invalid));
+        let empty = StoredFile { format: FORMAT_VERSION, owner_tag: owner_hash(0), records: vec![] };
+        assert!(validate_file(&empty, 0).is_err());
+        assert!(validate_file(&empty, 7).is_err());
     }
 
     #[test]

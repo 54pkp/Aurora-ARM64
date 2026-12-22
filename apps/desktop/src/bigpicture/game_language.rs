@@ -62,6 +62,7 @@ pub(crate) struct Update {
     id: AppId,
     language: String,
     library: PathBuf,
+    install_dir: PathBuf,
     branch: String,
     installed_build: u64,
     target_build: u64,
@@ -114,6 +115,7 @@ impl Update {
             id: game.app_id,
             language: canonical,
             library: game.library.clone(),
+            install_dir: game.install_dir.clone(),
             branch: branch.clone(),
             installed_build: *build,
             target_build: target.build_id,
@@ -481,6 +483,38 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     y - top + 22.0 * s
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewAction { Cancel, Apply }
+
+fn review_action(cancel: bool, apply: bool) -> Option<ReviewAction> {
+    if cancel { Some(ReviewAction::Cancel) }
+    else if apply { Some(ReviewAction::Apply) }
+    else { None }
+}
+
+// Preview consults the current catalog and the cached mount snapshot. On the
+// explicit apply action, also force a fresh mount read and target validation.
+fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bool) -> Option<Update> {
+    let id = review.id;
+    let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
+        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+    })?;
+    let game = bp.installation(f.app, id)?;
+    if apply {
+        if !game.install_dir.is_dir() { return None; }
+        bp.manage.app_id = None;
+    }
+    bp.manage.refresh_if_needed(id, Some(game), &f.app.local.libraries, busy);
+    let plan = next_update(bp, f, id, &choice, busy)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let plan = {
+        let target = review.target.as_ref()?;
+        if apply { target.check(id).ok()?; }
+        Update { target: Some(target.clone()), ..plan }
+    };
+    Some(plan)
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -499,7 +533,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         .app_name(id)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("App {id}"));
-    heading(ui, f, &mut y, &t!("Update {game}?", game = title));
+    heading(ui, f, &mut y, &t!("Update {game}?", game = title.as_str()));
     paragraph(
         ui,
         f,
@@ -528,8 +562,11 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     paragraph(ui, f, &mut y, width, &update.library.display().to_string());
     let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
     let online = f.app.state.online();
-    let eligible = update.can_download(online, viewer, Some(&update));
-    let rows = visit.with((&update.language, &update.library, &update.branch, update.installed_build, update.target_build, eligible));
+    let current = current_review(bp, f, &update, false);
+    let eligible = update.can_download(online, viewer, current.as_ref());
+    // A catalog title refresh is visible immediately; never accept input left
+    // over from the preceding title or a no-longer-applicable review.
+    let rows = visit.with((&title, &update.language, &update.library, &update.branch, update.installed_build, update.target_build, eligible));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
@@ -569,27 +606,16 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         .response
         .as_ref()
         .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    if cancel_hit.activated && !bp.focus.moved && can_act {
+    let action = review_action(
+        cancel_hit.activated && !bp.focus.moved && can_act,
+        deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked),
+    );
+    if action == Some(ReviewAction::Cancel) {
         bp.back(f.now);
-    } else if deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked) {
+    } else if action == Some(ReviewAction::Apply) {
         // Re-read the installation on the actual affirmative action, even when
         // the page was rendered recently. A removed SD card must cancel it.
-        let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
-            (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
-        })
-        .unwrap_or_else(|| (String::new(), true));
-        let game = bp.installation(f.app, id);
-        bp.manage.app_id = None;
-        bp.manage.refresh_if_needed(id, game, &f.app.local.libraries, busy);
-        let folder_present = game.is_some_and(|g| g.install_dir.is_dir());
-        let current = folder_present.then(|| next_update(bp, f, id, &choice, busy)).flatten();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let current = current.and_then(|mut plan| {
-            let target = update.target.as_ref()?;
-            target.check(id).ok()?;
-            plan.target = Some(target.clone());
-            Some(plan)
-        });
+        let current = current_review(bp, f, &update, true);
         let valid = update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref());
         if valid {
             f.app
@@ -730,16 +756,27 @@ mod tests {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
             owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
-            branch: "public".into(), installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
+            install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
+            installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
         };
         let moved = Update { library: PathBuf::from("card-b"), ..reviewed.clone() };
         assert!(!reviewed.can_download(false, Some(11), Some(&reviewed)));
         assert!(!reviewed.can_download(true, None, Some(&reviewed)));
         assert!(!reviewed.can_download(true, Some(12), Some(&reviewed)));
         assert!(!reviewed.can_download(true, Some(11), Some(&moved)));
+        let renamed = Update { install_dir: PathBuf::from("card-a/steamapps/common/Renamed"), ..reviewed.clone() };
+        assert!(!reviewed.can_download(true, Some(11), Some(&renamed)));
         assert!(!reviewed.can_download(true, Some(11), None));
         assert!(reviewed.can_download(true, Some(11), Some(&reviewed)));
         assert_eq!(reviewed.request(std::path::Path::new("internal")).library, reviewed.library);
+    }
+
+    #[test]
+    fn preview_and_cancel_never_select_an_install_action() {
+        assert_eq!(review_action(false, false), None);
+        assert_eq!(review_action(true, false), Some(ReviewAction::Cancel));
+        assert_eq!(review_action(true, true), Some(ReviewAction::Cancel));
+        assert_eq!(review_action(false, true), Some(ReviewAction::Apply));
     }
 
     #[test]

@@ -722,7 +722,29 @@ pub(crate) fn remember_review_row(bp: &mut BigPicture, owner: model::SteamId, id
     bp.manage.review_return = None;
 }
 
+// The host owns the page scroller; supply clearance, not new hit targets or scroll state.
+pub(super) fn action_tail(scale: f32) -> f32 { 56.0 * scale }
+
+pub(super) fn record_action_margin(ctx: &egui::Context, id: AppId, margin: f32) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(("installed-action-margin", id)), (frame, margin)));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn move_review_margin(row_step: f32, scale: f32) -> f32 { row_step + 8.0 * scale }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn enter_move_cancel(bp: &mut BigPicture, cancel: Id) {
+    // Only on entry. Never register a combined hit target or focus Confirm.
+    bp.focus.take_press();
+    bp.preferred = Some(cancel);
+    bp.focus.current = Some(cancel);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+}
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(Id::unique(("installed-action-margin", id))));
     let owner = f.app.state.steam_id;
     if let Some(gear) = bp.manage.gear_back.take() && gear.restore(bp, owner, id, f.now) {
         ui.ctx().request_repaint();
@@ -2191,6 +2213,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                         Ok(plan) => {
                             bp.manage.cleanup_plan = Some(plan);
                             bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                            bp.focus.moved = true;
                         }
                         Err(e) => f.actions.push(extensions::Action::Toast(e)),
                     }
@@ -2218,6 +2241,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                         Ok(plan) => {
                             bp.manage.cleanup_plan = Some(plan);
                             bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                            bp.focus.moved = true;
                         }
                         Err(e) => f.actions.push(extensions::Action::Toast(e)),
                     }
@@ -2346,11 +2370,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 } else {
                     pos2(r.right() + 18.0 * s, cancel_y)
                 };
-                let (_, confirm) = button(
+                let confirm_id = Id::unique(("bp-manage-clean-confirm", id));
+                let (confirm_rect, confirm) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-clean-confirm", id)),
+                    confirm_id,
                     confirm_pos,
                     0.0,
                     Some(icons::TRASH),
@@ -2358,6 +2383,9 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     if cleanup_locked || plan.targets.is_empty() { Kind::Muted } else { Kind::Danger },
                     None,
                 );
+                if bp.focus.current == Some(cancel_id) || bp.focus.current == Some(confirm_id) {
+                    record_action_margin(ui.ctx(), id, action_tail(s) + (confirm_rect.top() - r.top()).abs());
+                }
                 if cancel.activated {
                     bp.manage.cancel_inline_confirm(&mut bp.focus);
                     ui.ctx().request_repaint();
@@ -2432,6 +2460,9 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 ui.ctx().request_repaint();
             }
         }
+        if bp.focus.current.or(bp.preferred) == Some(uninst_id) {
+            record_action_margin(ui.ctx(), id, action_tail(s));
+        }
         y += 90.0 * s;
     } else {
         bp.manage.uninstall_focus = None;
@@ -2461,6 +2492,76 @@ pub(crate) fn apply_uninstall_focus(
 
 #[cfg(test)]
 mod dlc_tests {
+    #[test]
+    fn w28_move_cancel_reveals_adjacent_confirm_without_arming_it() {
+        use super::super::focus::{Place, Scroller};
+        use super::super::steam_skin_switch::ActiveSkin;
+        use super::super::steam_ui::game_menus::general_reveal_margin;
+        use egui::{Id, Rect, pos2, vec2};
+        let app = 42u32;
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            for (physical, dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.5)] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(physical.0/dpi, physical.1/dpi));
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(dpi);
+                let mut bp = super::BigPicture::default();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                bp.sync_skin_with_ctx(&ctx);
+                let s = 1.0;
+                let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(screen.right(), screen.bottom()-56.0*s));
+                let cancel = Id::unique(("move-cancel", app));
+                let confirm = Id::unique(("move-confirm", app, "EG8Y7"));
+                let row_h = 58.0*s;
+                let step = row_h + 8.0*s;
+                // The previous opener was on screen, but the newly expanded block is not.
+                let row = Rect::from_min_size(pos2(12.0, view.bottom()-8.0*s), vec2(420.0, row_h));
+                let next = row.translate(vec2(0.0, step));
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, true);
+                    super::enter_move_cancel(&mut bp, cancel);
+                    assert!(bp.focus.moved && !bp.focus.by_pointer);
+                    assert!(!bp.focus.take_press(), "an opener press must not cancel or confirm the review");
+                    super::record_action_margin(&ctx, app, super::move_review_margin(step, s));
+                    let a = bp.focus.item(ui, cancel, row, view, Place::Page);
+                    let b = bp.focus.item(ui, confirm, next, view, Place::Page);
+                    assert!(!a.activated && !b.activated);
+                    bp.focus.end(&[cancel], confirm);
+                    assert_eq!(bp.focus.current, Some(cancel));
+                    assert_eq!(bp.focus.focused().unwrap().0, row);
+                    let margin = general_reveal_margin(&ctx, &super::Page::GameManage(app)).unwrap();
+                    assert_eq!(general_reveal_margin(&ctx, &super::Page::GameManage(app+1)), None);
+                    let mut sc = Scroller::default();
+                    let top = row.top() - view.top();
+                    sc.reveal(top, top + row.height(), view.height(), margin);
+                    sc.clamp(next.bottom()-view.top()+super::action_tail(s), view.height());
+                    for r in [row, next] {
+                        assert!(view.contains_rect(r.translate(vec2(0.0, -sc.target))));
+                    }
+                });
+                let _ = ctx.run_ui(Default::default(), |_| {
+                    assert_eq!(general_reveal_margin(&ctx, &super::Page::GameManage(app)), None);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn w28_installed_last_row_has_scroll_room_at_both_densities() {
+        use super::super::focus::Scroller;
+        for (physical_h, dpi) in [(720.0, 1.0), (1080.0, 1.5)] {
+            for s in [0.8, 1.0, 1.5] {
+                let tail = super::action_tail(s);
+                assert!(tail >= 56.0*s);
+                let view = physical_h / dpi - 112.0*s;
+                for end in [view-8.0*s, view+8.0*s, view+380.0*s] {
+                    let mut sc = Scroller::default();
+                    sc.reveal(end-48.0*s, end, view, tail);
+                    sc.clamp(end+tail, view);
+                    assert!(end-sc.target <= view-tail+0.001);
+                }
+            }
+        }
+    }
     #[test]
     fn wave21b_review_footer_and_disclosure_fit_at_both_densities() {
         use egui::{Rect, pos2, vec2};

@@ -117,29 +117,11 @@ fn floating_field(
     {
         return None;
     }
-    let [left, top] = [u32::try_from(x).ok()?, u32::try_from(y).ok()?];
-    let [width, height] = [u32::try_from(width).ok()?, u32::try_from(height).ok()?];
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let [right, bottom] = [left.checked_add(width)?, top.checked_add(height)?];
-    let [window_w, window_h] = placement.window_size_px;
-    let [ox, oy] = placement.window_origin_px;
-    if window_w == 0 || window_h == 0 || !(1..=8).contains(&placement.max_game_pixel_scale) {
-        return None;
-    }
-    // An Xwayland client may be 1x on a HiDPI output; a native buffer may use
-    // the fractional scale or its integer ceiling. Steam supplies no scale.
-    // Bound all plausible positions INSIDE this same window. At 1x this is
-    // the exact rectangle, including offsets on monitors left of the origin.
-    let max_scale = f64::from(placement.max_game_pixel_scale);
-    let min_scale = 1.0_f64.max(f64::from(right) / f64::from(window_w))
-        .max(f64::from(bottom) / f64::from(window_h));
-    if min_scale > max_scale { return None; }
-    let min = vec2((f64::from(ox) + f64::from(left) / max_scale) as f32,
-                   (f64::from(oy) + f64::from(top) / max_scale) as f32);
-    let max = vec2((f64::from(ox) + f64::from(right) / min_scale) as f32,
-                   (f64::from(oy) + f64::from(bottom) / min_scale) as f32);
+    let [left, top, right, bottom] = client::text_request::floating_client_bounds(
+        (x, y, width, height), placement.window_size_px, placement.max_game_pixel_scale)?;
+    let [ox, oy] = placement.window_origin_px.map(f64::from);
+    let min = vec2((ox + left) as f32, (oy + top) as f32);
+    let max = vec2((ox + right) as f32, (oy + bottom) as f32);
     let field = Rect::from_min_max(screen.min + min / ppp, screen.min + max / ppp).intersect(screen);
     (field.is_finite() && field.is_positive()).then_some(field)
 }
@@ -882,6 +864,15 @@ impl Editor {
             keys.clear();
             return;
         }
+        // B dismisses the game-owned request, even during preedit, opening
+        // animation or a transient empty layer configure. Do this before
+        // candidate selection (RT may arrive in the same controller batch).
+        // Non-Steamworks draft keyboards retain their normal B/preedit policy.
+        if self.steamworks.is_some() && keys.iter().any(|key| matches!(key, Press::B)) {
+            keys.clear();
+            self.cancel();
+            return;
+        }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
             self.osk.avoid_rect = None;
             // A transient empty layer configure must not replay a held action.
@@ -1299,6 +1290,67 @@ mod tests {
         assert!(!format!("{reply:?}").contains(original));
         assert!(editor.draft.is_empty() && !editor.osk.composing());
         assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+    }
+
+    #[test]
+    fn w28b_partial_field_clips_to_game_client_at_150_percent() {
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(1280.0, 720.0));
+        let p = FloatingPlacement { output_size_px: [1920, 1080], window_origin_px: [150, 90],
+            window_size_px: [900, 600], max_game_pixel_scale: 2 };
+        let expected = |l: f32, t: f32, r: f32, b: f32| Rect::from_min_max(
+            screen.min + vec2(l, t) / 1.5, screen.min + vec2(r, b) / 1.5);
+        assert_eq!(floating_field(p, (-24, -12, 72, 42), screen, 1.5),
+            Some(expected(150.0, 90.0, 198.0, 120.0)));
+        assert_eq!(floating_field(p, (870, 570, 120, 120), screen, 1.5),
+            Some(expected(585.0, 375.0, 1050.0, 690.0)));
+        for field in [(-100, 0, 100, 1), (1800, 0, 1, 1), (0, 1200, 1, 1),
+                      (i32::MAX, i32::MAX, i32::MAX, i32::MAX)] {
+            assert_eq!(floating_field(p, field, screen, 1.5), None);
+        }
+    }
+
+    #[test]
+    fn w28b_steamworks_b_during_preedit_retracts_modal_and_floating_once() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for floating in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                ..Default::default()
+            }));
+            let original = "original-\u{539f}\u{6587}";
+            let req = SteamworksTextInputRequest { app_id: 25, token: "fixture".into(), pid: 67,
+                request_id: 128, floating, password: false, multiline: false, description: String::new(),
+                char_max: 64, existing_text: original.into(), rect: None };
+            let key = req.key();
+            let mut e = Editor::for_steamworks(req);
+            e.osk.instant_menus = true;
+            e.osk.nav_sounds = false;
+            e.change(Status::Active);
+            w07_g11_draw(&ctx, &mut e, screen, 1.0, vec![]);
+            for (i, (row, col)) in [(2usize, 2usize), (2, 6), (1, 8)].into_iter().enumerate() {
+                e.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                w07_g11_draw(&ctx, &mut e, screen, 1.2 + i as f64 * 0.2, vec![Press::A]);
+            }
+            assert_eq!(e.osk.demo_composition(), Some(("shi", 1)));
+            w07_g11_draw(&ctx, &mut e, screen, 2.0, vec![Press::Rt]);
+            let word = e.draft.strip_prefix(if floating { "" } else { original }).unwrap();
+            assert!(!e.osk.composing() && !word.is_empty());
+            assert!(word.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+            assert!(e.take_submission().is_none());
+            e.osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+            w07_g11_draw(&ctx, &mut e, screen, 2.2, vec![Press::A]);
+            assert!(e.osk.composing());
+            w07_g11_draw(&ctx, &mut e, screen, 2.4, vec![Press::Rt, Press::B]);
+            assert!(e.closed && e.label().is_none() && !e.osk.composing());
+            let s = e.take_submission().unwrap();
+            assert!(s.wayland_commit.is_none() && s.virtual_keyboard_commit.is_none());
+            let reply = s.steamworks_reply.unwrap();
+            assert_eq!(reply.key, key);
+            assert_eq!((reply.floating, reply.submitted), (floating, false));
+            assert_eq!(reply.text, if floating { "" } else { original });
+            assert!(e.take_submission().is_none());
+        }
     }
 
     #[test]

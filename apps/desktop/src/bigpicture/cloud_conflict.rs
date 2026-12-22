@@ -507,7 +507,9 @@ impl ReviewSession {
             // Back/Escape always cancels safely, even on the opening frame.
             Press::B => Some(ConflictAction::Cancel),
             Press::Move(dir) => {
-                self.move_focus(dir);
+                // The previous screen's final navigation event can arrive in
+                // the same frame as a new or refreshed conflict receipt.
+                if self.armed(frame) { self.move_focus(dir); }
                 None
             }
             Press::A => {
@@ -1657,6 +1659,17 @@ mod tests {
         assert!(inert_request_sink(&modal, retry).is_empty());
         let hardware = modal.choose_frame_press(&[(Press::A, false), (Press::B, false)], 12, || {});
         assert_eq!(inert_request_sink(&modal, hardware), [Cancel]);
+    }
+
+    #[test]
+    fn inherited_opening_frame_navigation_cannot_arm_an_overwrite() {
+        let mut modal = inert_launch_review();
+        let stale = [(Press::Move(Dir::Right), false), (Press::Move(Dir::Down), true), (Press::A, false)];
+        let mut moves = 0;
+        assert_eq!(modal.choose_frame_press(&stale, 10, || moves += 1), None);
+        assert_eq!(moves, 0);
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        assert_eq!(modal.handle_press(Press::A, 11), Some(ConflictAction::Cancel));
     }
 
     #[test]

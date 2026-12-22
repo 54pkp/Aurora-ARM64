@@ -20,6 +20,8 @@ pub(super) struct GyroCalUi {
 pub(super) struct TestControls {
     pub(super) gyro: Option<GyroCalUi>,
     pub(super) can_probe: bool,
+    pub(super) probe_count: u32,
+    pub(super) probe_interval_ms: Option<u128>,
     pub(super) receipt: super::ProbeReceipt,
 }
 
@@ -519,7 +521,10 @@ pub(super) fn draw_with_gyro(
     let probe_label = format!("Y · {}", t!("Test vibration"));
     let rumble_clicked = d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
     // Keep the receipt's subject clear even for short localized values like "Off".
-    d.center(640., 703., 1180., &format!("{}: {}", t!("Vibration test"), receipt.label()), dim_col, 17.);
+    let (count, interval) = controls.map(|c| (c.probe_count, c.probe_interval_ms)).unwrap_or_default();
+    // Keep the sequence before the potentially lengthy driver receipt so it survives clipping.
+    let sequence = super::probe_label(t!("Vibration test").to_owned(), count, interval);
+    d.center(640., 703., 1180., &format!("{sequence}: {}", receipt.label()), dim_col, 17.);
     let button = if swap { "A" } else { "B" };
     let label = if leaving {
         t!("Returning…").to_string()
@@ -553,7 +558,7 @@ mod tests {
         let controls = TestControls {
             gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
                 bias: GyroBias::default(), can_calibrate: true }),
-            can_probe: true, receipt: super::super::ProbeReceipt::Unverified,
+            can_probe: true, probe_count: 2, probe_interval_ms: Some(600), receipt: super::super::ProbeReceipt::Unverified,
         };
         for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
             for (width, height, dpi) in [(1280., 720., 1.), (1280., 720., 1.5), (1920., 1080., 1.5)] {

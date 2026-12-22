@@ -10,6 +10,19 @@ use super::{StorageEntry, storage_details::CachedCopy};
 
 const LIMIT: usize = 24;
 
+/// Keep the quantity that determines the rank visible before a long title.
+pub(super) fn rank_heading(name: &str, size: &str, qualifier: &str, steam: bool) -> String {
+    if steam { format!("{size} · {name} · {qualifier}") }
+    else { format!("{name} · {qualifier} {size}") }
+}
+
+#[test]
+fn rank_caption_preserves_default_and_prioritizes_size_on_steam() {
+    let long = "遊戲".repeat(100);
+    assert!(rank_heading(&long, "42 GiB", "recorded", true).starts_with("42 GiB · "));
+    assert_eq!(rank_heading(&long, "42 GiB", "recorded", false), format!("{long} · recorded 42 GiB"));
+}
+
 pub(super) fn row_key(app_id: AppId) -> String {
     // Preserve the old app-global row identity, now emitted at most once.
     format!("storage-game-{app_id}")

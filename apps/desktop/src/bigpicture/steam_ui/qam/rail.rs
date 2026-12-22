@@ -76,7 +76,10 @@ pub(crate) fn compute_qam_layout(
             screen.bottom(),
         )
     };
-    let bottom = bottom.max(top);
+    // A compact/resizing window can be shorter than the scaled header or footer.
+    let screen_bottom = screen.bottom().max(screen.top());
+    let top = top.clamp(screen.top(), screen_bottom);
+    let bottom = bottom.clamp(top, screen_bottom);
     let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
 
     let screen_w = screen.width().max(0.0);
@@ -109,7 +112,7 @@ pub(crate) fn compute_qam_layout(
         .max(s);
     let title_scale = desired_title.min(max_fit);
     let local_top = (chrome::header_height(screen, title_scale) - chrome_top).max(0.0);
-    let header_top = content_pane.top() + local_top;
+    let header_top = (content_pane.top() + local_top).min(content_pane.bottom());
     let header_bottom = (header_top + SpMetrics::QAM_HEADER_HEIGHT * title_scale)
         .min(content_pane.bottom());
     let header_rect = Rect::from_min_max(
@@ -349,6 +352,20 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn wave29_scaled_chrome_collapses_inside_short_window() {
+        for height in [0.0, 12.0, 63.5, 80.0, 540.0] {
+            let screen = Rect::from_min_size(pos2(3.5, 10.5), vec2(960.0, height));
+            for ingame in [false, true] {
+                let g = compute_qam_layout(screen, 1.5, 1.0, ingame);
+                for band in [g.bounds, g.rail_rect, g.content_pane, g.header_rect, g.viewport] {
+                    assert!(band.top() >= screen.top() && band.bottom() <= screen.bottom());
+                    assert!(band.bottom() >= band.top());
+                }
+            }
+        }
+    }
 
     #[test]
     fn w25_six_live_bands_fit_above_dock_without_a_height_jump() {

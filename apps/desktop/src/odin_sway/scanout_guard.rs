@@ -28,6 +28,7 @@ pub(crate) const MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS: u64 = 1500;
 /// Default rolling window size (in healthy frames) for presentation latency
 /// statistics.
 const DEFAULT_PRESENT_WINDOW: usize = 60;
+const MAX_PRESENT_WINDOW: usize = 120;
 
 /// Consecutive `Timeout` outcomes before escalating to safe 60Hz refresh.
 const TIMEOUT_FALLBACK_THRESHOLD: u32 = 3;
@@ -183,6 +184,7 @@ impl ScanoutWatchdog {
         if config.rolling_window == 0 {
             config.rolling_window = DEFAULT_PRESENT_WINDOW;
         }
+        config.rolling_window = config.rolling_window.min(MAX_PRESENT_WINDOW);
         let capacity = config.rolling_window;
         Self {
             config,
@@ -235,9 +237,9 @@ impl ScanoutWatchdog {
     }
 
     /// A compositor roundtrip is NOT a presentation. Only clear a close
-    /// transition on a non-empty, wholly confirmed physical output window.
+    /// transition after consecutive, wholly joined physical frames (two or more flips).
     pub(super) fn confirm_drawer_window(&mut self, frames: u8, confirmed: u8) -> bool {
-        if frames == 0 || frames != confirmed
+        if !(3..=120).contains(&frames) || frames != confirmed
             || self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
             return false;
         }
@@ -335,7 +337,7 @@ impl ScanoutWatchdog {
 
         match outcome {
             PresentOutcome::Ok { present_ms } => {
-                if obsolete || !present_ms.is_finite() || present_ms < 0.0 {
+                if obsolete || !(present_ms > 0.0 && present_ms <= 10_000.0) {
                     self.record_drop();
                     return self.poll_deadline(now_ms);
                 }
@@ -343,9 +345,13 @@ impl ScanoutWatchdog {
                 self.consecutive_recreate_events = 0;
                 self.consecutive_timeouts = 0;
                 self.last_healthy_present_ms = Some(now_ms);
-                self.active_transition = None;
-                self.transition_deadline_tripped = false;
-                self.repaint_attempts = 0;
+                // A successful local present is useful for liveness, but has no
+                // game surface, plane identity or per-frame presentation feedback.
+                if self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
+                    self.active_transition = None;
+                    self.transition_deadline_tripped = false;
+                    self.repaint_attempts = 0;
+                }
 
                 if self.rolling_present_ms.len() == self.config.rolling_window {
                     self.rolling_present_ms.pop_front();
@@ -1127,7 +1133,9 @@ mod tests {
     fn w15_confirm_requires_full_physical_window_for_the_close() {
         let mut w = ScanoutWatchdog::default();
         w.begin_overlay_drawer_close(0);
-        assert!(!w.confirm_drawer_window(0, 0));
+        for count in [0, 1, 2, 121, 255] {
+            assert!(!w.confirm_drawer_window(count, count));
+        }
         assert!(!w.confirm_drawer_window(120, 0));
         assert!(!w.confirm_drawer_window(120, 119));
         assert!(w.confirm_drawer_window(120, 120));
@@ -1164,12 +1172,31 @@ mod tests {
         // Backwards jitter right after re-arm must not double-trip.
         assert_eq!(wd.poll_deadline(3_100), SwapchainRecoveryAction::None);
 
-        // Next healthy present clears OverlayDrawerClose transition cleanly.
+        // Local liveness alone is not evidence of return to direct scanout.
         assert_eq!(
             wd.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 3_550),
             SwapchainRecoveryAction::None
         );
-        assert_eq!(wd.active_transition_kind(), None);
+        assert_eq!(wd.active_transition_kind(), Some(TransitionKind::OverlayDrawerClose));
+        assert!(wd.confirm_drawer_window(3, 3));
         assert_eq!(wd.health_summary().health, PresentationHealth::Healthy);
+    }
+
+    #[test]
+    fn latency_spikes_and_unbounded_window_do_not_pollute_health() {
+        let mut wd = ScanoutWatchdog::new(WatchdogConfig {
+            rolling_window: usize::MAX,
+            ..WatchdogConfig::default()
+        });
+        for (i, ms) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 10_001.0].into_iter().enumerate() {
+            wd.record_present(PresentOutcome::Ok { present_ms: ms }, i as u64);
+        }
+        assert_eq!(wd.health_summary().avg_present_ms, None);
+        assert_eq!(wd.health_summary().dropped_frames, 5);
+        for i in 0..150 {
+            wd.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 10 + i);
+        }
+        assert_eq!(wd.rolling_present_ms.len(), MAX_PRESENT_WINDOW);
+        assert_eq!(wd.health_summary().avg_present_ms, Some(8.0));
     }
 }

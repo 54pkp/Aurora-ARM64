@@ -1089,8 +1089,24 @@ fn draw_inner(
         action = body_action;
     }
 
-    let total_height = (body_bottom - top + 40.0 * s).max(view.height());
+    // The last tile's hit rect ends at the unzoomed art/date. Keep the
+    // normal scrolling gutter *below* the zoom envelope, even on a short last row.
+    let capsule_grid = match model.active_tab {
+        LibraryTab::Collections => model.drilled_collection.is_some(),
+        LibraryTab::NonSteam => false,
+        _ => true,
+    };
+    let tail = if capsule_grid && model.games.len() > metrics.cols {
+        capsule_scroll_tail(metrics.card_h, recent_date_strip_height(metrics.card_w, metrics.row_gap), s)
+    } else { 40.0 * s };
+    let total_height = (body_bottom - top + tail).max(view.height());
     (total_height, action)
+}
+
+fn capsule_scroll_tail(height: f32, strip: f32, s: f32) -> f32 {
+    // Art grows about its center; the attached date grows from the new bottom.
+    let overhang = (height * 0.5 + strip) * (super::super::ui_motion::CARD_SCALE_FOCUSED - 1.0);
+    40.0 * s + overhang.max(0.0)
 }
 
 // The Steam category strip stays darker through the tab bar's trailing gutter
@@ -3934,6 +3950,22 @@ fn draw_filter_drawer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w29_library_five_columns_keep_last_focus_clear_at_both_dpis() {
+        for (physical, ppp) in [(vec2(1280.0, 720.0), 1.0), (vec2(1920.0, 1080.0), 1.5)] {
+            let view = Rect::from_min_size(Pos2::ZERO, physical / ppp);
+            let m = compute_library_grid_metrics(view, 1.0);
+            assert_eq!(m.cols, 5);
+            let last = Rect::from_min_size(view.min, vec2(m.card_w, m.card_h));
+            let shown = primitives::sp_capsule_card_rect(last, 1.0, false);
+            for strip in [0.0, recent_date_strip_height(m.card_w, m.row_gap)] {
+                let footer = last.bottom() + strip + capsule_scroll_tail(last.height(), strip, 1.0);
+                let shown_bottom = shown.bottom() + strip * shown.width() / last.width();
+                assert!(footer - shown_bottom >= 39.99);
+            }
+        }
+    }
+
     #[test]
     fn w185_collection_identity_scopes_card_focus_details_and_permissions() {
         use super::{CollectionIndex, CollectionKey, collection_card_id};

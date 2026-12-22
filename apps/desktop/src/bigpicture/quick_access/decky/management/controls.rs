@@ -197,6 +197,7 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
         Notice::ReadbackMismatch => t!("The plugin or its settings could not be verified. Refresh the list."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
+        Notice::QuarantineReviewChanged => t!("Isolation was not cleared. Refresh the plugin list and review the current package before retrying."),
         Notice::QuarantineCleared => t!("Quarantine cleared for this plugin only. No plugin was started."),
         Notice::UpgradeRecovery { restored: true } => t!("Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed."),
         Notice::UpgradeRecovery { restored: false } => t!("Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change."),
@@ -593,9 +594,8 @@ pub(super) fn plugin_controls(
             staging_unverified: false,
         });
     }
-    if !loader_version_supported(loader_version) || verified_plugin(entries, local, index).is_err() {
-        return None;
-    }
+    if !loader_version_supported(loader_version) { return None; }
+    let (_, plugin) = verified_plugin(entries, local, index).ok()?;
     let complete = inventory_complete(local);
     let mut actions = Vec::new();
     for (action, show) in [
@@ -609,7 +609,7 @@ pub(super) fn plugin_controls(
     ] {
         let choice = Choice::Plugin(action);
         if show && (!choice.lifecycle() || complete)
-            && !(matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
+            && !(matches!(action, Action::Enable | Action::Reload) && (plugin.root || super::plugin_is_quarantined(&entry.name)))
         {
             actions.push(action);
         }
@@ -652,7 +652,7 @@ pub(super) fn validate_plugin_action(
         return Err(Failure::Version);
     }
     let (_, plugin) = verified_plugin(entries, local, index)?;
-    if staging::is_npu_locked(&plugin.name) {
+    if staging::is_npu_locked(&plugin.name) || (plugin.root && matches!(action, Action::Enable | Action::Reload)) {
         return Err(Failure::Rejected);
     }
     if Choice::Plugin(action).lifecycle() && !inventory_complete(local) {
@@ -1038,6 +1038,7 @@ impl Review {
                     return Decision::Cancel;
                 };
                 if staging::is_npu_locked(&entry.name) || staging::is_npu_locked(&plugin.name)
+                    || (plugin.root && matches!(action, Action::Enable | Action::Reload))
                     || (matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
                 {
                     return Decision::Cancel;

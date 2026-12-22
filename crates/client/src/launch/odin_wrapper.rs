@@ -131,6 +131,9 @@ impl ComposedLaunch {
         let mut scope = LaunchEnvState::new(BTreeMap::new());
         scope.enter_game(game, self, dedicated_wayland);
         scope.apply_to_command(&mut cmd);
+        // Strip the login marker even if the input command (or parent process)
+        // already supplied it. UserOptions::wrap preserves explicit removals.
+        cmd.env_remove("AURORA_ODIN_SESSION");
         // The target already has its typed arguments. Wrapping a second time
         // with self.env would reintroduce entries intentionally scrubbed above.
         UserOptions { env: vec![], wrapper: self.wrapper.clone(), args: vec![] }.wrap(cmd)
@@ -232,6 +235,17 @@ impl LaunchEnvState {
             }
         }
     }
+}
+
+// A single env invocation observes the last assignment for each key. Do
+// not merge across invocations: an intervening wrapper might read its env.
+fn keep_last_env_assignments(segment: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    segment.reverse();
+    segment.retain(|word| {
+        word.split_once('=').is_none_or(|(key, _)| seen.insert(key.to_owned()))
+    });
+    segment.reverse();
 }
 
 fn is_env_wrapper(word: &str) -> bool {
@@ -664,6 +678,7 @@ fn compose_launch_inner(
                 i += 1;
             }
             if kept_assignments > 0 {
+                keep_last_env_assignments(&mut seg);
                 env_segments.push(seg);
             }
             continue;
@@ -760,7 +775,7 @@ fn compose_launch_inner(
         if parsed.env[idx + 1..].iter().any(|(later, _)| later == key) {
             continue;
         }
-        if dedicated_wayland && key == GAMESCOPE_WSI && value == "1" {
+        if key == "AURORA_ODIN_SESSION" || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1") {
             continue;
         }
         merged_env.push((key.clone(), value.clone()));
@@ -953,6 +968,7 @@ fn check_for_session(
             if !trusted(path) {
                 return Err(UNAVAILABLE);
             }
+            keep_last_env_assignments(&mut seg);
             out.extend(seg);
             continue;
         }
@@ -1033,6 +1049,7 @@ fn check_for_session(
     // odin_scope removes the login marker from Command after wrapping.
     // A nested env would otherwise put it back in the game. At this point
     // only validated env operands can be assignments. Keep game args intact.
+    options.env.retain(|(key, _)| key != "AURORA_ODIN_SESSION");
     out.retain(|arg| !arg.starts_with("AURORA_ODIN_SESSION="));
     if dedicated_wayland {
         options.env.retain(|(key, value)| !(key == GAMESCOPE_WSI && value == "1"));
@@ -1079,6 +1096,32 @@ mod tests {
 
     fn checked(text: &str) -> Result<UserOptions, &'static str> {
         check(UserOptions::parse(text), |_| true, || false)
+    }
+
+    #[test]
+    fn duplicate_framegen_and_hud_requests_are_idempotent_without_leaking_to_next_child() {
+        for (engine, command) in [(FrameGenPlugin::LsfgVk, "lsfg-vk"), (FrameGenPlugin::Vela, "vela")] {
+            let p = PluginLaunchSpec { framegen: engine, mangohud: true, ..Default::default() };
+            let raw = format!("AURORA_ODIN_SESSION=1 env MANGOHUD=0 MANGOHUD=1 {command} {command} mangohud mangohud --dlsym %command% --keep");
+            for shortcut in [false, true] {
+                let compose = |s: &str| if shortcut { compose_shortcut_launch(s, &p, false) }
+                    else { compose_steam_launch(s, &p, false) };
+                let plan = compose(&raw).unwrap();
+                assert_eq!(compose(&plan.to_launch_options()).unwrap(), plan);
+                assert!(plan.env.iter().all(|(k, _)| k != "AURORA_ODIN_SESSION"));
+                assert_eq!(plan.wrapper.iter().filter(|v| v.starts_with("MANGOHUD=")).count(), 1);
+                assert_eq!(plan.wrapper.iter().filter(|v| v.ends_with(command)).count(), 1);
+                assert_eq!(plan.wrapper.iter().filter(|v| *v == "/usr/bin/mangohud").count(), 1);
+                assert_eq!(plan.args, ["--keep"]);
+                let mut base = Command::new("synthetic-game");
+                base.env("AURORA_ODIN_SESSION", "1");
+                let child = plan.wrap_child(base, "one", false);
+                assert!(child.get_envs().any(|(k, v)| k == "AURORA_ODIN_SESSION" && v.is_none()));
+                let next = ComposedLaunch::default().wrap_child(Command::new("synthetic-game"), "two", false);
+                assert!(!next.get_envs().any(|(k, _)| k == "MANGOHUD"));
+                assert!(next.get_args().next().is_none());
+            }
+        }
     }
 
     #[test]

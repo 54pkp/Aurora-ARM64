@@ -37,12 +37,14 @@ use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 #[path = "general_fold.rs"]
 mod general_fold;
 
-/// Opt-in, valid only for the app and frame that actually painted the calibrated General page.
+/// Opt-in for this app/frame only: a calibrated General fold or a focused installed action.
 pub(crate) fn general_reveal_margin(ctx: &egui::Context, page: &Page) -> Option<f32> {
     let Page::GameManage(id) = page else { return None };
     let key = Id::unique(("general-fold-reveal", id));
-    ctx.data(|d| d.get_temp::<(u64, f32)>(key))
-        .filter(|(frame, _)| *frame == ctx.cumulative_frame_nr()).map(|(_, margin)| margin)
+    let frame = ctx.cumulative_frame_nr();
+    let action = Id::unique(("installed-action-margin", id));
+    ctx.data(|d| [action, key].into_iter().find_map(|k|
+        d.get_temp::<(u64, f32)>(k).filter(|(painted, _)| *painted == frame).map(|(_, m)| m)))
 }
 
 /// Official SteamOS 11-tab Game Properties left-rail enumeration (`sp.js` `mod 78023`).
@@ -4596,6 +4598,14 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
         form.height().max(orig_view.height())
+    } else if active_tab == GamePropertiesTab::InstalledFiles {
+        let tail = manage::action_tail(s);
+        if let Some(focused) = bp.focus.current.or(bp.preferred)
+            && ["bp-manage-uninst", "bp-manage-clean-cancel", "bp-manage-clean-confirm"]
+                .iter().any(|tag| focused == Id::unique((*tag, id))) {
+            manage::record_action_margin(ui.ctx(), id, tail);
+        }
+        (y - top + tail).max(orig_view.height())
     } else { (y - top + 36.0 * s).max(orig_view.height()) }
 }
 

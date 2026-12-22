@@ -417,7 +417,10 @@ impl LaunchFailureDiagnostic {
     pub fn full_message(&self) -> String {
         let msg = self.message.trim();
         let rec = self.recovery.trim();
-        if rec.is_empty() || msg.contains(rec) {
+        if rec.is_empty() || msg.contains(rec)
+            || (self.fault == OrdinaryLaunchFault::MissingCompatTool
+                && super::proton_preflight::missing_compat_tool_name(msg).is_some())
+        {
             msg.to_owned()
         } else if msg.is_empty() {
             rec.to_owned()
@@ -2334,6 +2337,15 @@ pub fn diagnose_ordinary_fault(
     fault: OrdinaryLaunchFault,
     detail: Option<&str>,
 ) -> LaunchFailureDiagnostic {
+    // Structured compatibility messages already validate the identifier and
+    // length. Keep the entire protocol string so the UI can localize it.
+    if fault == OrdinaryLaunchFault::MissingCompatTool
+        && let Some(msg) = detail
+        && super::proton_preflight::missing_compat_tool_name(msg).is_some()
+    {
+        return LaunchFailureDiagnostic::ordinary(fault, msg,
+            "Reconnect its library drive or select an installed Proton version in Compatibility.");
+    }
     let cleaned_detail = detail
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2500,9 +2512,7 @@ pub fn diagnose_runtime_resolution(
         && let Some(tool) = sanitize_tool_name(config.compat_tool.as_deref())
         && !is_reserved_tool_name(&tool)
     {
-        format!(
-            "Selected compatibility tool '{tool}' is unavailable or was removed. Reconnect its library drive or select another version in Compatibility."
-        )
+        super::proton_preflight::format_missing_compat_tool(&tool)
     } else {
         reason.clone()
     };
@@ -4682,6 +4692,23 @@ mod tests {
         assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b);
         assert_eq!(std::fs::read(&steam_cfg).unwrap(), steam_vdf);
         assert_eq!(std::fs::read(&local_cfg).unwrap(), local_vdf);
+    }
+
+    #[test]
+    fn missing_pinned_tool_keeps_the_localizable_action_through_error_propagation() {
+        let tools = sample_tools();
+        let cfg = AppRuntimeConfig { compat_tool: Some("GE-Proton-Removed".into()), ..Default::default() };
+        let res = resolve_runtime(&windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools), true);
+        let diag = diagnose_runtime_resolution(&res, &cfg).unwrap();
+        assert_eq!(diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert_eq!(super::super::proton_preflight::missing_compat_tool_name(&diag.full_message()),
+            Some("GE-Proton-Removed"));
+        assert!(!diag.may_start_steam_or_host && !diag.mutates_steam_vdf);
+        // The canonical payload may exceed the generic free-form log cap. A
+        // truncated suffix would silently disable localization and reset actions.
+        let long_name = "測".repeat(240);
+        let canonical = super::super::proton_preflight::format_missing_compat_tool(&long_name);
+        assert_eq!(classify_launch_error_core(&canonical).full_message(), canonical);
     }
 
     #[test]

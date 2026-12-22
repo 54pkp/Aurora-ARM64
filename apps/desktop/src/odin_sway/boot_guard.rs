@@ -9,7 +9,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,9 +64,7 @@ pub(super) fn now_epoch() -> u64 {
 pub(super) fn state_path() -> Option<PathBuf> {
     if let Some(override_path) = env::var_os(STATE_ENV).filter(|v| !v.is_empty()) {
         let path = PathBuf::from(override_path);
-        if path.is_absolute() {
-            return Some(path);
-        }
+        return valid_location(&path).then_some(path);
     }
     let state_home = env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
@@ -76,17 +74,65 @@ pub(super) fn state_path() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".local/state"))
         })?;
-    Some(state_home.join("aurora-odin").join("sway-boot-guard.json"))
+    let path = state_home.join("aurora-odin").join("sway-boot-guard.json");
+    valid_location(&path).then_some(path)
+}
+
+fn valid_location(path: &Path) -> bool {
+    path.is_absolute() && path.file_name().is_some()
+        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+// Never route fallback from a writable, foreign or linked state record. The
+// directory chain may include root's sticky /tmp, but the final parent must
+// be owned by this user and not group/world-writable.
+fn validate_location(path: &Path, create: bool) -> io::Result<&Path> {
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "untrusted boot guard location");
+    if !valid_location(path) { return Err(denied()); }
+    let parent = path.parent().ok_or_else(denied)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component.as_os_str());
+        let meta = match fs::symlink_metadata(&current) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                fs::symlink_metadata(&current)?
+            }
+            other => other?,
+        };
+        let root_sticky_ancestor = current != parent && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !root_sticky_ancestor)
+            || (current == parent && meta.uid() != uid) { return Err(denied()); }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !trusted_record(&meta, uid) => return Err(denied()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    Ok(parent)
+}
+
+fn trusted_record(info: &fs::Metadata, uid: u32) -> bool {
+    info.is_file() && info.uid() == uid && info.nlink() == 1 && info.mode() & 0o022 == 0
 }
 
 pub(super) fn load(path: &Path) -> BootGuardState {
     // A damaged update must not block session startup on a FIFO or allocate
     // from an unbounded record. Read only the published, regular state file.
     let bytes = (|| -> io::Result<Vec<u8>> {
+        validate_location(path, false)?;
         let file = fs::OpenOptions::new().read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
         let info = file.metadata()?;
-        if !info.is_file() || info.len() > MAX_STATE_BYTES {
+        // Recheck the descriptor, not only the pathname inspected before open.
+        if !trusted_record(&info, unsafe { libc::geteuid() }) || info.len() > MAX_STATE_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid boot guard record"));
         }
         let mut bytes = Vec::new();
@@ -122,15 +168,7 @@ pub(super) fn load(path: &Path) -> BootGuardState {
 }
 
 pub(super) fn save(path: &Path, state: &BootGuardState) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("boot guard state path has no parent"))?;
-    if !parent.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
+    let parent = validate_location(path, true)?;
     let bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     // Exclusive, mode-0600 temp file. An old PID's file (or link) cannot
     // block a future boot or redirect the counter write.
@@ -144,8 +182,8 @@ pub(super) fn save(path: &Path, state: &BootGuardState) -> io::Result<()> {
 }
 
 pub(super) fn clear(path: &Path) {
-    let result = fs::remove_file(path).and_then(|()| {
-        let parent = path.parent().ok_or_else(|| io::Error::other("missing guard directory"))?;
+    let result = validate_location(path, false).and_then(|parent| {
+        fs::remove_file(path)?;
         fs::File::open(parent)?.sync_all()
     });
     if let Err(e) = result {
@@ -528,6 +566,31 @@ if "$bundle/launch-aurora" --return-to-game-mode "$XDG_RUNTIME_DIR"; then exit 9
         assert_eq!(load(&alias), BootGuardState::default());
         fs::write(&path, vec![b' '; MAX_STATE_BYTES as usize + 1]).unwrap();
         assert_eq!(load(&path), BootGuardState::default());
+    }
+
+    #[test]
+    fn foreign_evidence_and_linked_records_do_not_drive_or_clear_fallback() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guard.json");
+        let mut state = BootGuardState::default();
+        for i in 0..MAX_CONSECUTIVE_FAILURES { record_failure(&mut state, 100 + u64::from(i), "fixture"); }
+        save(&path, &state).unwrap();
+        let mirror = dir.path().join("mirror");
+        fs::hard_link(&path, &mirror).unwrap();
+        assert_eq!(evaluate(&load(&path), 105, true), BootDecision::Proceed);
+        assert!(save(&path, &state).is_err());
+        clear(&path);
+        assert!(path.exists() && mirror.exists());
+        fs::remove_file(&mirror).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(load(&path), BootGuardState::default());
+        clear(&path);
+        assert!(path.exists());
+        let link = dir.path().join("linked-dir");
+        symlink(dir.path(), &link).unwrap();
+        assert!(save(&link.join("new.json"), &state).is_err());
+        assert!(!dir.path().join("new.json").exists());
     }
 
     #[test]

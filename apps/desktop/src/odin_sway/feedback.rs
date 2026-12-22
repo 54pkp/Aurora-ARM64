@@ -42,7 +42,13 @@ fn powered_output(data: &Value, virtual_output: bool) -> Option<&Value> {
     let name = if virtual_output { "HEADLESS-1" } else { "DSI-1" };
     // Check identity before filtering lifecycle flags. A stale duplicate
     // or an unknown power state cannot confirm either presentation path.
-    let mut matches = data.as_array()?.iter().filter(|x| x["name"] == name);
+    let outputs = data.as_array()?;
+    // A mixed virtual/physical topology is not isolated per-output proof.
+    if outputs.iter().any(|o| o["active"] == true && o["power"] != false
+        && o["name"].as_str().is_none_or(|n| virtual_name(n) != virtual_output)) {
+        return None;
+    }
+    let mut matches = outputs.iter().filter(|x| x["name"] == name);
     let single = matches.next()?;
     if matches.next().is_some() || single["active"] != true || single["power"] != true {
         return None;
@@ -90,21 +96,23 @@ fn parse(data: &Value, virtual_output: bool) -> Option<View> {
         });
     }
     Some(if virtual_output {
-        if r.hardware > 0 || r.zero_copy > 0 {
+        if r.hardware > 0 || r.direct > 0 || r.zero_copy > 0 {
             return None;
         }
         View::Virtual(r.frames)
     } else if r.frames == 0 {
         View::NoFrames
-    } else if r.hardware != r.frames || r.zero_copy != r.direct {
-        // Direct eligibility alone cannot establish a successful scanout.
+    } else if r.hardware != r.frames || r.direct != 0 || r.zero_copy != 0 {
+        // These are marginal totals, not a frame-by-frame attribution. Do not
+        // let an aggregate-only 120/120 light up the UI as hardware-direct.
         View::Incomplete
     } else {
-        View::Output {
-            frames: r.frames,
-            confirmed: r.zero_copy,
-        }
+        View::Output { frames: r.frames, confirmed: 0 }
     })
+}
+
+fn virtual_name(name: &str) -> bool {
+    ["HEADLESS-", "WL-", "X11-", "VIRTUAL-"].iter().any(|prefix| name.starts_with(*prefix))
 }
 
 fn sane_output_name(name: &str) -> bool {
@@ -132,7 +140,8 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
         let Some(name) = output.get("name").and_then(Value::as_str).filter(|n| sane_output_name(n)) else {
             continue;
         };
-        if name.starts_with("HEADLESS-") {
+        if virtual_name(name) != virtual_output { continue; }
+        if virtual_name(name) {
             virtual_out.get_or_insert(output);
         } else if name.starts_with("DSI-") || name.starts_with("eDP-") {
             internal.get_or_insert(output);
@@ -144,11 +153,7 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
             external.get_or_insert(output);
         }
     }
-    let primary = if external.is_some() && internal.is_none() {
-        external
-    } else {
-        internal.or(external).or(virtual_out)
-    };
+    let primary = if virtual_output { virtual_out } else { internal.or(external) };
     if view.is_none() && primary.is_none() {
         return None;
     }
@@ -169,51 +174,95 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
 pub(crate) struct DrawerCloseWindow {
     started: std::time::Instant,
     watchdog: super::scanout_guard::ScanoutWatchdog,
+    token: std::sync::Arc<()>,
     sample_due: bool,
 }
-static CLOSED_DRAWER: std::sync::Mutex<Option<DrawerCloseWindow>> = std::sync::Mutex::new(None);
+
+#[derive(Default)]
+struct CloseEpoch {
+    latest: Option<std::sync::Arc<()>>,
+    window: Option<DrawerCloseWindow>,
+}
+
+impl CloseEpoch {
+    fn begin(&mut self, token: &std::sync::Arc<()>) {
+        self.latest = Some(token.clone());
+        self.window = None;
+    }
+
+    fn current(&self, token: &std::sync::Arc<()>) -> bool {
+        self.latest.as_ref().is_some_and(|v| std::sync::Arc::ptr_eq(v, token))
+    }
+
+    fn release(&mut self, window: DrawerCloseWindow) {
+        if self.current(&window.token) { self.window = Some(window); }
+    }
+
+    fn take_due(&mut self) -> Option<DrawerCloseWindow> {
+        if self.window.as_ref().is_some_and(|w| w.sample_due) { self.window.take() } else { None }
+    }
+}
+
+static CLOSED_DRAWER: std::sync::Mutex<CloseEpoch> =
+    std::sync::Mutex::new(CloseEpoch { latest: None, window: None });
 
 impl DrawerCloseWindow {
-    pub(crate) fn begin() -> Self {
+    fn new() -> Self {
         let mut watchdog = super::scanout_guard::ScanoutWatchdog::default();
         watchdog.begin_overlay_drawer_close(0);
-        *CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Self { started: std::time::Instant::now(), watchdog, token: std::sync::Arc::new(()), sample_due: false }
+    }
+
+    pub(crate) fn begin() -> Self {
+        let window = Self::new();
+        CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).begin(&window.token);
         tracing::debug!("Odin drawer close: unmapping, scanout unconfirmed");
-        Self { started: std::time::Instant::now(), watchdog, sample_due: false }
+        window
     }
 
     pub(crate) fn released(self) {
         tracing::debug!(release_ms = self.started.elapsed().as_millis() as u64,
             "Odin drawer close: destroy acknowledged, awaiting a physical window");
-        *CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
+        CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).release(self);
     }
 }
 
 pub(crate) fn next_menu_frame() {
-    if let Some(window) = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        window.sample_due = true;
+    if let Some(w) = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).window.as_mut() {
+        w.sample_due = true;
     }
 }
 
+// Aggregate eligibility alone cannot establish stable return to a game.
+// Use the existing three-way join of wp_presentation, KMS vblanks and observed
+// FB changes on the same DSI primary. Never stitch a later live snapshot to it.
+fn verified_close_times(data: &Value) -> Option<Vec<u64>> {
+    let out = powered_output(data, false)?;
+    let evidence = out.get("aurora_before_menu")?;
+    let raw = evidence.get("xwayland_per_frame")?;
+    let Some(View::Output { frames, confirmed }) = parse(data, false) else { return None };
+    if !(3..=120).contains(&frames) || frames != confirmed { return None; }
+    let rows = raw.get("feedback")?.as_array()?;
+    if rows.len() != usize::from(frames) { return None; }
+    rows.iter().map(|f| f.get("present_ns")?.as_u64()).collect()
+}
+
 pub(crate) fn schedule_close_sample(rt: &tokio::runtime::Runtime) {
-    let started = {
-        let mut guard = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(window) = guard.as_mut() else { return };
-        if !std::mem::take(&mut window.sample_due) { return; }
-        window.started
-    };
+    let Some(mut window) = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner()).take_due() else { return };
     let Some(request) = Request::detect(false) else { return };
     rt.spawn(async move {
-        let sample = request.read().await;
-        let mut guard = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_none_or(|w| w.started != started) { return; }
-        let mut window = guard.take().unwrap();
-        let confirmed = match sample {
-            Some(View::Output { frames, confirmed }) => window.watchdog.confirm_drawer_window(frames, confirmed),
-            _ => false,
-        };
-        tracing::info!(?sample, confirmed, since_close_ms = started.elapsed().as_millis() as u64,
-            "Odin drawer close: next mapped menu's physical presentation window");
+        use crate::bigpicture::system::SystemStatus;
+        let sample = request.outputs().await.and_then(|outputs| verified_close_times(&outputs));
+        let stats = sample.as_deref().and_then(SystemStatus::joined_interval_stats);
+        let frames = sample.as_ref().and_then(|s| u8::try_from(s.len()).ok());
+        let (cpu_pct, gpu_pct) = SystemStatus::cached_host_load();
+        let state = CLOSED_DRAWER.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.current(&window.token) { return; }
+        let confirmed = stats.is_some() && frames.is_some_and(|n| window.watchdog.confirm_drawer_window(n, n));
+        // Host load is contextual and is never evidence of direct presentation.
+        tracing::info!(?frames, confirmed, intervals_ms = ?stats, ?cpu_pct, ?gpu_pct,
+            since_close_ms = window.started.elapsed().as_millis() as u64,
+            "Odin drawer close: frozen physical presentation window");
     });
 }
 
@@ -240,7 +289,7 @@ impl Request {
             {
                 return None;
             }
-        } else if env::var_os("AURORA_ISOLATED_PROBE").is_some() || env::var_os("AURORA_WAYLAND_PROBE").is_some() {
+        } else if super::drm_probe::virtual_session() {
             return None;
         }
         let runtime = env::var_os("XDG_RUNTIME_DIR")?;
@@ -316,7 +365,7 @@ mod tests {
         let other = json!({"name":"DP-1","active":true,"power":true});
         assert_eq!(
             parse(&json!([other, panel]), false),
-            Some(View::Output { frames: 6, confirmed: 6 })
+            Some(View::Incomplete)
         );
         let stale = json!({"name":"DSI-1","active":false,"power":false});
         assert_eq!(parse(&json!([panel, stale]), false), None);
@@ -339,10 +388,7 @@ mod tests {
         }}]);
         assert_eq!(
             parse(&d, false),
-            Some(View::Output {
-                frames: 120,
-                confirmed: 110
-            })
+            Some(View::Incomplete)
         );
         assert_eq!(parse(&d, true), None);
         let both = json!([d[0], d[0]]);
@@ -378,6 +424,69 @@ mod tests {
     }
 
     #[test]
+    fn late_releases_and_duplicate_menu_frames_do_not_reuse_a_close_epoch() {
+        let mut state = CloseEpoch::default();
+        let a = DrawerCloseWindow::new();
+        let old_token = a.token.clone();
+        state.begin(&a.token);
+        let b = DrawerCloseWindow::new();
+        state.begin(&b.token);
+        state.release(a);
+        assert!(state.window.is_none());
+        assert!(!state.current(&old_token));
+        state.release(b);
+        assert!(state.take_due().is_none());
+        state.window.as_mut().unwrap().sample_due = true;
+        let sampling = state.take_due().unwrap();
+        assert!(state.take_due().is_none());
+        assert!(state.current(&sampling.token));
+        state.begin(&DrawerCloseWindow::new().token);
+        assert!(!state.current(&sampling.token));
+    }
+
+    #[test]
+    fn only_contiguous_game_presentations_on_one_panel_plane_can_settle_return() {
+        let target = json!({"xid":42,"pid":730,"container":98,"output":"DSI-1","refresh_mhz":120000});
+        let times = [105_000_000u64, 113_333_000, 121_666_000];
+        let snaps: Vec<_> = (0..=9).map(|i| {
+            let start = 100_000_000 + i * 4_000_000;
+            let fb = [40,40,41,41,42,42,43,43,43,43][i as usize];
+            json!({"begin_ns":start,"end_ns":start+200_000,"crtc":118,"plane_count":1,
+                "primary_plane_id":47,"primary_fb_id":fb})
+        }).collect();
+        let frames: Vec<_> = times.iter().enumerate().map(|(i, at)| json!({
+            "xid":42,"output":"DSI-1","clock":"CLOCK_MONOTONIC","seq":10+i,"present_ns":at,"flags":15})).collect();
+        let vblanks: Vec<_> = times.iter().enumerate().map(|(i, at)| json!({
+            "seq":10+i,"vblank_ns":at,"crtc":118,"plane_id":47,"fb_id":41+i})).collect();
+        let data = json!([{"name":"DSI-1","active":true,"power":true,"current_mode":{"refresh":120000},
+            "aurora_before_menu":{"version":1,"frames":3,"direct":3,"hardware":3,"zero_copy":3,
+                "xwayland_per_frame":{"schema":1,"capture_error":null,"discarded":0,"target_before":target,
+                    "target_after":target,"feedback":frames,"vblanks":vblanks,"snapshots":snaps}}}]);
+        assert_eq!(verified_close_times(&data), Some(times.to_vec()));
+        for (row, key, value) in [("feedback", "xid", 99), ("feedback", "flags", 7),
+            ("vblanks", "seq", 123), ("snapshots", "plane_count", 2),
+            ("snapshots", "primary_plane_id", 90)] {
+            let mut wrong = data.clone();
+            wrong[0]["aurora_before_menu"]["xwayland_per_frame"][row][1][key] = json!(value);
+            assert_eq!(verified_close_times(&wrong), None);
+        }
+    }
+
+    #[test]
+    fn aggregates_or_mixed_outputs_cannot_confirm_a_physical_close() {
+        let panel = json!({"name":"DSI-1","active":true,"power":true,"aurora_before_menu":{
+            "version":1,"frames":120,"hardware":120,"direct":120,"zero_copy":120}});
+        let mut fake = json!({"name":"HEADLESS-1","active":true,"power":true,"aurora_before_menu":{
+            "version":1,"frames":120,"hardware":0,"direct":0,"zero_copy":0}});
+        assert!(verified_close_times(&json!([panel])).is_none());
+        for demo in [true, false] { assert_eq!(parse(&json!([panel, fake]), demo), None); }
+        fake["aurora_before_menu"]["direct"] = json!(120);
+        assert_eq!(parse(&json!([fake]), true), None);
+        assert!(parse_summary(&json!([panel]), true).is_none());
+        assert!(parse_summary(&json!([fake]), false).is_none());
+    }
+
+    #[test]
     fn tagged_xwayland_refuses_to_fall_back_to_zero_copy_counters() {
         let mut data = json!([{"name":"DSI-1","active":true,"power":true,
             "current_mode":{"refresh":120000},"aurora_before_menu":{
@@ -388,7 +497,7 @@ mod tests {
         data[0]["aurora_before_menu"]["xwayland_per_frame"] = Value::Null;
         assert_eq!(parse(&data, false), Some(View::Incomplete));
         data[0]["aurora_before_menu"].as_object_mut().unwrap().remove("xwayland_per_frame");
-        assert_eq!(parse(&data, false), Some(View::Output { frames: 6, confirmed: 6 }));
+        assert_eq!(parse(&data, false), Some(View::Incomplete));
     }
 
     #[test]
@@ -406,7 +515,7 @@ mod tests {
         assert_eq!(summary.active_connector.as_deref(), Some("DSI-1"));
         assert_eq!(summary.refresh_mhz, Some(120000));
         assert_eq!(summary.hdr, Some(false));
-        assert_eq!(summary.view, Some(View::Output { frames: 60, confirmed: 60 }));
+        assert_eq!(summary.view, Some(View::Incomplete));
 
         let docked = json!([
             {"name": "DSI-1", "active": false, "power": false, "current_mode": {"refresh": 120000}},

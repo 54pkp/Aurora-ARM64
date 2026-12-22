@@ -41,8 +41,95 @@ impl super::super::inventory::Plugin {
     /// or grants access to the endpoint.
     pub(in super::super) fn wine_cellar_retry_hint(&self) -> Option<String> {
         declaration::candidate(self)?;
-        Some(t!("If the verified backend at {endpoint} is offline, close this panel normally. Reopen Wine Cellar after it restarts to retry.", endpoint = BACKEND_ADDR))
+        let recovery = t!("If the verified backend at {endpoint} is offline, close this panel normally. Reopen Wine Cellar after it restarts to retry.", endpoint = BACKEND_ADDR);
+        match native_selection_readback(Instant::now()) {
+            Some((scope, matches)) => {
+                let state = if matches {
+                    t!("Session selection matches the request. This does not verify a new save.")
+                } else {
+                    t!("Session selection differs from the request. Reopen Wine Cellar and check before retrying.")
+                };
+                Some(format!("{scope}: {state} {recovery}"))
+            }
+            None => Some(recovery),
+        }
     }
+}
+
+/// A validated request is not evidence of permission, application, or persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectionTarget {
+    App(u32, Option<String>),
+    Global(Option<String>),
+}
+
+impl SelectionTarget {
+    fn from_action(action: &CompatWriteAction) -> Option<Self> {
+        match action {
+            CompatWriteAction::SelectAppTool { app_id, choice } => {
+                let expected = match choice {
+                    ToolChoice::Default => None,
+                    ToolChoice::Native => Some(client::NATIVE.to_owned()),
+                    ToolChoice::DefaultProton => Some(client::DEFAULT_PROTON.to_owned()),
+                    ToolChoice::Named(name) => Some(name.clone()),
+                };
+                Some(Self::App(*app_id, expected))
+            }
+            CompatWriteAction::SetGlobalDefault { tool } => Some(Self::Global(tool.clone())),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, global: impl FnOnce() -> Option<String>,
+               per_app: impl FnOnce(u32) -> Option<String>) -> bool {
+        match self {
+            Self::App(id, expected) => per_app(*id).as_deref() == expected.as_deref(),
+            Self::Global(expected) => global().as_deref() == expected.as_deref(),
+        }
+    }
+}
+
+struct RecentSelection {
+    target: SelectionTarget,
+    requested: Instant,
+    last: Option<(Instant, bool)>,
+}
+
+// Native panel only. Never put host setting comparisons into pre-approval
+// plugin notifications. Retain only the latest bounded request, not its body.
+static LAST_SELECTION: std::sync::Mutex<Option<RecentSelection>> = std::sync::Mutex::new(None);
+
+fn remember_selection(action: &CompatWriteAction) {
+    if let Some(target) = SelectionTarget::from_action(action)
+        && let Ok(mut cell) = LAST_SELECTION.lock()
+    {
+        *cell = Some(RecentSelection { target, requested: Instant::now(), last: None });
+    }
+}
+
+fn native_selection_readback(now: Instant) -> Option<(String, bool)> {
+    let mut cell = LAST_SELECTION.lock().ok()?;
+    let latest = cell.as_mut()?;
+    if now.checked_duration_since(latest.requested)? > Duration::from_secs(60) {
+        *cell = None;
+        return None;
+    }
+    let matched = match latest.last {
+        Some((at, value)) if now.checked_duration_since(at)? < Duration::from_millis(500) => value,
+        _ => {
+            // Read the exact in-memory selection, not an effective Steam fallback,
+            // an echo from the webpage, or the selected tool from a different app.
+            let value = latest.target.matches(client::proton_override,
+                |app| client::app_protons().get(&app).cloned());
+            latest.last = Some((now, value));
+            value
+        }
+    };
+    let scope = match &latest.target {
+        SelectionTarget::Global(_) => t!("Global default").to_owned(),
+        SelectionTarget::App(id, _) => t!("App {id}", id = id),
+    };
+    Some((scope, matched))
 }
 
 /// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
@@ -158,6 +245,8 @@ impl BackendHealthTracker {
     /// Record a verified backend connection. Refuses to clear a fail-closed
     /// `HaltedUnrecoverable` state without reopening the plugin view.
     pub(super) fn on_connected(&mut self, now: Instant) -> bool {
+        // A delayed open from before the latest outage is not a recovery.
+        if self.last_transition.is_some_and(|at| now < at) { return false; }
         if matches!(
             self.state,
             BackendConnectionState::HaltedUnrecoverable { .. }|BackendConnectionState::RetryExhausted{..}
@@ -1305,6 +1394,15 @@ pub(super) fn validate_task(
         ));
     }
     let action = parse_task(data).map_err(TaskValidationError::Parse)?;
+    // Tool metadata can outlive a removable drive or its launcher. Recheck
+    // host-known paths for selections; never infer a new path from page data.
+    let mut fresh;
+    let ctx = if matches!(&action, CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(_), .. }
+        | CompatWriteAction::SetGlobalDefault { tool: Some(_) }) {
+        fresh = ctx.clone();
+        fresh.installed.retain(is_valid_catalog_entry);
+        &fresh
+    } else { ctx };
     let plan = match plan_compat_write(ctx, action.clone()) {
         Ok(plan) => plan,
         Err(CompatWriteError::ActiveToolInUse { tool, reason }) => {
@@ -1341,6 +1439,7 @@ pub(super) fn validate_task(
             CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
         ));
     }
+    remember_selection(&plan.action);
     Ok(plan)
 }
 
@@ -1420,7 +1519,8 @@ pub(super) fn startup_fallback_notices(
     global_default: Option<&str>,
     per_app: &BTreeMap<u32, String>,
 ) -> Vec<String> {
-    detect_missing_configured_tools(installed, global_default, per_app)
+    let fresh: Vec<_> = installed.iter().filter(|tool| is_valid_catalog_entry(tool)).cloned().collect();
+    detect_missing_configured_tools(&fresh, global_default, per_app)
         .into_iter()
         .filter_map(|notice| notification_envelope(&localized_fallback(&notice)))
         .collect()
@@ -1447,6 +1547,9 @@ mod tests {
 
     fn test_ctx(root: PathBuf, policy: WritePolicy, active: ActiveSession) -> CompatWriteContext {
         let compat = root.join("compatibilitytools.d");
+        let valve = root.join("steamapps/common/Proton - Experimental");
+        fs::create_dir_all(&valve).unwrap();
+        fs::write(valve.join("proton"), b"fixture").unwrap();
         CompatWriteContext {
             policy,
             steam_root: Some(root.clone()),
@@ -1736,6 +1839,42 @@ mod tests {
         assert_eq!(parsed["type"], "Task");
         assert_eq!(parsed["task"]["type"], "InstallCompatibilityTool");
         assert!(parsed["task"]["install"]["release"].get("assets").is_none());
+    }
+
+    #[test]
+    fn readback_is_exact_and_never_inherits_a_global_value_for_an_app() {
+        for (choice, expected) in [(ToolChoice::Default, None), (ToolChoice::Native, Some(client::NATIVE)),
+                (ToolChoice::DefaultProton, Some(client::DEFAULT_PROTON)), (ToolChoice::Named("GE".into()), Some("GE"))] {
+            let target = SelectionTarget::from_action(&CompatWriteAction::SelectAppTool { app_id: 7, choice }).unwrap();
+            assert!(target.matches(|| panic!("global must not be consulted"),
+                |id| { assert_eq!(id, 7); expected.map(str::to_owned) }));
+            assert!(!target.matches(|| None, |_| Some("wrong".into())));
+        }
+        let global = SelectionTarget::from_action(&CompatWriteAction::SetGlobalDefault { tool: None }).unwrap();
+        assert!(global.matches(|| None, |_| panic!("per-app must not be consulted")));
+        assert!(!global.matches(|| Some("GE".into()), |_| None));
+    }
+
+    #[test]
+    fn a_removed_launcher_is_not_a_valid_selection_or_fallback() {
+        let (_tmp, root, compat) = setup_root();
+        let ctx = test_ctx(root, WritePolicy::PermissionGated, ActiveSession::idle());
+        fs::remove_file(compat.join("GE-Proton10-34/proton")).unwrap();
+        let receipts = startup_fallback_notices(&ctx.installed, Some("GE-Proton10-34"), &BTreeMap::new());
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].contains("proton-experimental-arm64"));
+        let command = json!({"type":"Task","task":{"type":"SetGlobalDefaultCompatibilityTool","tool":"GE-Proton10-34"}});
+        assert!(matches!(validate_task(&ctx, &command.to_string()),
+            Err(TaskValidationError::Policy(CompatWriteError::MissingTool(_)))));
+    }
+
+    #[test]
+    fn a_pre_outage_open_does_not_clear_the_offline_hint() {
+        let mut tracker = BackendHealthTracker::new();
+        let now = Instant::now();
+        let offline = tracker.on_bridge_status(BridgeStatus::BackendUnavailable, now);
+        assert!(!tracker.on_connected(now - Duration::from_millis(1)));
+        assert_eq!(tracker.state(), offline);
     }
 
     #[test]

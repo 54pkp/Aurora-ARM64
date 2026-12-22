@@ -1053,8 +1053,23 @@ impl RetryJournal {
     pub(super) fn reuse_backup(&self, originals: &[(String, PathBuf, String)]) -> Result<bool, String> {
         match self.backup_receipt() {
             None => Ok(false),
-            Some(first) if first.covers(originals) => Ok(true),
-            Some(_) => Err(CHANGED.into()),
+            Some(first) => {
+                if !first.covers(originals) { return Err(CHANGED.into()); }
+                // Before resuming *any* file, rebind every pending overwrite to its
+                // recorded save directory. Otherwise a later remounted slot can
+                // fail after an earlier file has already been replaced.
+                let Some((disk, dirs)) = BackupReceipt::read_manifest(
+                    &first.backup_dir, Some((self.account, self.app_id)),
+                )? else { return Err(CHANGED.into()) };
+                if &disk != first { return Err(CHANGED.into()); }
+                let stamps = dirs.source_dirs_v1.ok_or(CHANGED)?;
+                for (name, path, _) in originals {
+                    if stamps.get(&super::clean_name(name)) != Some(&source_directory_stamp(path)?) {
+                        return Err(CHANGED.into());
+                    }
+                }
+                Ok(true)
+            },
         }
     }
 
@@ -1854,6 +1869,34 @@ mod cloud_policy {
             ),
             ResolutionPlan::Refresh
         );
+    }
+
+    #[test]
+    fn resumed_cloud_pull_preflights_all_rollback_directories_before_first_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = temp.path().join("slot1.sav");
+        let two = temp.path().join("slot2.sav");
+        std::fs::write(&one, b"local one").unwrap();
+        std::fs::write(&two, b"local two").unwrap();
+        let receipt = create_atomic_backup(&temp.path().join("rollback"), 17, 7, 1,
+            [("slot1.sav", one.as_path()), ("slot2.sav", two.as_path())]).unwrap().unwrap();
+        let originals: Vec<_> = receipt.entries.iter()
+            .map(|e| (e.cloud_name.clone(), e.original_path.clone(), e.sha1.clone())).collect();
+        let plan: Vec<_> = originals.iter().map(|(name, path, _)| PlannedTransfer {
+            cloud_name: name.clone(), local_path: path.clone(), target_sha: "a".repeat(40),
+        }).collect();
+        let file = receipt.backup_dir.join(BACKUP_MANIFEST);
+        let mut journal = RetryJournal::new(17, 7, RetryDirection::CloudWins, &plan).unwrap();
+        journal.attach_backup(receipt).unwrap();
+        assert!(journal.reuse_backup(&originals).unwrap());
+        // Portable equivalent of losing only the second physical-directory proof.
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["source_dirs_v1"].as_object_mut().unwrap().remove("slot2.sav").unwrap();
+        std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(journal.reuse_backup(&originals[..1]).unwrap());
+        assert!(journal.reuse_backup(&originals).is_err());
+        assert_eq!(std::fs::read(one).unwrap(), b"local one");
+        assert_eq!(std::fs::read(two).unwrap(), b"local two");
     }
 
     #[test]

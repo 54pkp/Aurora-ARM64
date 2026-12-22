@@ -2098,6 +2098,7 @@ impl SteamApp {
                     }
                 }
                 Event::GameStarted { app_id } => {
+                    crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
                     self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameStarted { app_id: *app_id },
                     );
@@ -2111,6 +2112,7 @@ impl SteamApp {
                     }
                 }
                 Event::GameStopped { app_id } => {
+                    crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
                     self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameExited { app_id: *app_id },
                     );

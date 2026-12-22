@@ -129,21 +129,30 @@ struct PowerReview {
 
 // Display only: the consent decision uses transfer identity, not this label.
 fn quit_download(state: &client::State) -> Option<AppId> {
-    active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied())
+    let display = active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let display = display.or_else(|| state.held.worker().map(|(app, _)| app));
+    display
 }
 
 fn active_download_count(state: &client::State) -> usize {
-    active_downloads(state).count()
-        + state
-            .download_queue
-            .iter()
-            .filter(|id| !state.downloads.get(id).is_some_and(is_active_download))
-            .count()
+    // Paused rows, queued entries, and the worker may describe the same job.
+    let mut jobs: std::collections::BTreeSet<_> = active_downloads(state).map(|d| d.app_id).collect();
+    jobs.extend(state.download_queue.iter().copied());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    jobs.extend(state.held.worker().map(|(app, _)| app));
+    jobs.len()
+}
+
+fn affected_downloads_note(view: View, state: &client::State) -> Option<String> {
+    if !binds_downloads(view) { return None; }
+    let count = active_download_count(state);
+    (count != 0).then(|| format!("{}: {count}", t!("Downloads")))
 }
 
 fn binds_downloads(view: View) -> bool {
     match view {
-        View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => true,
+        View::ConfirmLeave { .. } | View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => true,
         // Lock does not interrupt downloads.
         View::ConfirmSystem(action) => action != PowerAction::Lock,
         _ => false,
@@ -779,6 +788,14 @@ pub(super) fn show_with_picture_scale(
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if crate::odin_session::is_drm_session() {
+        let id = egui::Id::new("managed-controller-entry-sampled");
+        let first = ui.ctx().data_mut(|d| {
+            if d.get_temp::<bool>(id) == Some(true) { false } else { d.insert_temp(id, true); true }
+        });
+        if first { crate::odin_session::sample_controller_handoff(&f.app._rt, "first-menu"); }
+    }
     menu.nav_sounds = f.app.prefs.ui_nav_sounds;
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
@@ -982,6 +999,12 @@ pub(super) fn show_with_picture_scale(
             MenuAction::ManagedDesktop => View::ConfirmDesktop,
             MenuAction::SignOut => View::ConfirmSignOut,
             MenuAction::Quit => View::ConfirmQuit,
+            // An in-game Return closes only the overlay. Leaving the launcher
+            // (including unmanaged desktop) must recheck the displayed queue.
+            MenuAction::Leave if !bp.in_game() => match menu.view {
+                v @ View::ConfirmLeave { .. } => v,
+                _ => return false,
+            },
             _ => return true,
         };
         let valid = ready && menu.permits_dispatch(expected, &f.app.state, &bp.power.snapshot(), bp.in_game());
@@ -1008,6 +1031,8 @@ pub(super) fn show_with_picture_scale(
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
             menu.open_action_view(view, steam_skin);
             if view == View::ConfirmDesktop {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                crate::odin_session::sample_controller_handoff(&f.app._rt, "review-desktop-switch");
                 menu.desktop_switch = desktop_target.map(|target| DesktopSwitchReview::new(target, &f.app.state));
             }
             ui.ctx().request_repaint();
@@ -1475,8 +1500,11 @@ fn confirm_rows(
         _ => unreachable!(),
     };
     rows.heading(title);
+    if let Some(note) = affected_downloads_note(view, &f.app.state) {
+        rows.note(&note);
+    }
     match (view, download) {
-        (View::ConfirmDesktop, Some(_)) => rows.note(t!("A download is in progress. It may be interrupted.")),
+        (View::ConfirmDesktop | View::ConfirmLeave { .. }, Some(_)) => rows.note(t!("A download is in progress. It may be interrupted.")),
         (View::ConfirmQuit, Some(id)) => {
             let game = game_name(&f.app.state, id);
             rows.note(&t!(
@@ -2085,10 +2113,10 @@ fn show_steam_modal(
                 ),
                 _ => unreachable!(),
             };
-            let mut body_lines: Vec<String> = Vec::new();
+            let mut body_lines: Vec<String> = affected_downloads_note(view, &f.app.state).into_iter().collect();
             let mut warning_callout: Option<String> = None;
             match (view, download) {
-                (View::ConfirmDesktop, Some(_)) => {
+                (View::ConfirmDesktop | View::ConfirmLeave { .. }, Some(_)) => {
                     warning_callout = Some(t!("A download is in progress. It may be interrupted.").to_owned());
                 }
                 (View::ConfirmQuit, Some(id)) => {
@@ -3651,6 +3679,7 @@ mod power_tests {
             actions: [Availability::Ready; 4],
         });
         for view in [View::ConfirmQuit, View::ConfirmDesktop, View::ConfirmSignOut,
+            View::ConfirmLeave { from_power: true }, View::ConfirmLeave { from_power: false },
             View::ConfirmSystem(PowerAction::Sleep), View::ConfirmSystem(PowerAction::Restart),
             View::ConfirmSystem(PowerAction::ShutDown)]
         {
@@ -3684,6 +3713,31 @@ mod power_tests {
                 assert!(!menu.pointer_quarantined(false, false));
             }
         }
+    }
+
+    #[test]
+    fn w28_cancel_leaves_paused_jobs_and_deduplicated_queue_intact() {
+        let mut state = client::State::default();
+        state.download_queue = vec![22, 22, 44];
+        state.downloads.insert(22, DownloadStatus {
+            app_id: 22, phase: DownloadPhase::Downloading, paused: true, ..Default::default()
+        });
+        let before = DownloadConsent::capture(&state);
+        let queue = state.download_queue.clone();
+        let power = PowerStatus::default();
+        for view in [View::ConfirmQuit, View::ConfirmDesktop, View::ConfirmLeave { from_power: true },
+            View::ConfirmSystem(PowerAction::Restart), View::ConfirmSystem(PowerAction::ShutDown)] {
+            assert_eq!(affected_downloads_note(view, &state), Some(format!("{}: 2", t!("Downloads"))));
+            let mut menu = Menu::new(0.0);
+            menu.set_view(view);
+            assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+            assert!(!menu.capture_pad(Press::A));
+            assert!(menu.leave_to_parent());
+            assert!(!menu.permits_dispatch(view, &state, &power, false));
+            assert_eq!(DownloadConsent::capture(&state), before);
+            assert_eq!(state.download_queue, queue);
+        }
+        assert!(affected_downloads_note(View::ConfirmSystem(PowerAction::Lock), &state).is_none());
     }
 
     #[test]

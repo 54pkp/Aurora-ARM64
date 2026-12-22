@@ -76,7 +76,7 @@ impl Inbox {
         &self, owner: Option<model::SteamId>, enabled: bool, disabled: &[AppId], root: Option<&std::path::Path>,
     ) -> u64 {
         let mut g = self.lock();
-        if g.account.is_none() || owner.map_or(g.modern, |a| g.account != Some(a)) {
+        if g.account.is_none_or(|account| account == 0) || owner.map_or(g.modern, |a| g.account != Some(a)) {
             return 0;
         }
         g.modern |= owner.is_some();
@@ -223,7 +223,7 @@ impl Policy {
     }
 
     pub(super) fn enabled(&self, app: AppId) -> bool {
-        self.enabled && !self.disabled.contains(&app) && self.ready()
+        app != 0 && self.enabled && !self.disabled.contains(&app) && self.ready()
     }
 
     pub(super) fn same_revision(&self, revision: u64) -> bool {
@@ -242,7 +242,7 @@ impl Policy {
 
     fn grant(&self, app: AppId) -> Option<Permit> {
         let mut g = self.inbox.lock();
-        if !self.owns_login(&g) || !self.enabled || self.disabled.contains(&app) || self.accepted != g.revision {
+        if app == 0 || !self.owns_login(&g) || !self.enabled || self.disabled.contains(&app) || self.accepted != g.revision {
             return None;
         }
         let w = Arc::downgrade(g.grants.entry(app).or_default());
@@ -390,6 +390,26 @@ mod queued_regressions {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn unidentified_offline_launch_or_owner_cannot_acquire_a_cloud_permit() {
+        let inbox = Inbox::default();
+        let anonymous = inbox.login(0);
+        assert_eq!(inbox.issue(None, true, &[]), 0);
+        assert_eq!(inbox.issue(Some(0), true, &[]), 0);
+        assert!(anonymous.manual_at(inbox.revision()).is_none());
+        let mut p = inbox.login(17);
+        let first = inbox.issue(Some(17), true, &[]);
+        assert!(p.apply(first, true, vec![]));
+        assert!(!p.enabled(0) && p.preflight(0).is_none());
+        p.disconnect();
+        p.started(0, true);
+        p.reconnect();
+        let fresh = inbox.issue(Some(17), true, &[]);
+        assert!(p.apply(fresh, true, vec![]));
+        assert!(!p.finished(0) && !p.can_retry(0) && p.permit(0).is_none());
+        assert!(p.preflight(7).unwrap().valid() && p.manual_at(fresh).unwrap().valid());
+    }
 
     #[test]
     fn transport_change_during_preflight_stages_exit_without_minting_upload_consent() {

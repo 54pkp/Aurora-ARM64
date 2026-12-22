@@ -59,7 +59,12 @@ pub(crate) struct Details {
 /// driver sentinels.
 fn parse_power_mw<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u32> {
     // Status describes direction, not whether the instrument can be read.
-    instant_supply_mw(get)
+    instant_supply_mw(get).and_then(watts_mw)
+}
+
+// Preserve a measured zero; do not turn a sentinel into a plausible boundary.
+fn watts_mw(value: u32) -> Option<u32> {
+    (value == 0 || (50..=250_000).contains(&value)).then_some(value)
 }
 
 impl Details {
@@ -95,8 +100,8 @@ impl Details {
     fn display_mw(self, charge: Charge) -> Option<u32> {
         if matches!(charge, Charge::Full | Charge::Stopped) && self.vpower_ac != Some(false)
             && self.power_mw.is_none_or(|mw| mw < 50) {
-            self.ac_input_mw.or(self.power_mw)
-        } else { self.power_mw }
+            self.ac_input_mw.and_then(watts_mw).or_else(|| self.power_mw.and_then(watts_mw))
+        } else { self.power_mw.and_then(watts_mw) }
     }
 
     fn common(&mut self, other: Self) {
@@ -738,10 +743,109 @@ impl Battery {
             Charge::Discharging => Some(false),
             _ => None,
         };
-        PackReadout::new(details.power_mw.filter(|_| !details.fault), details.tenths, charging, details.vpower_ac)
-            .with_ac_input(details.ac_input_mw.filter(|_| !details.fault && details.vpower_ac != Some(false)),
+        PackReadout::new(details.power_mw.and_then(watts_mw).filter(|_| !details.fault), details.tenths, charging, details.vpower_ac)
+            .with_ac_input(details.ac_input_mw.and_then(watts_mw).filter(|_| !details.fault && details.vpower_ac != Some(false)),
                 matches!(charge, Charge::Full | Charge::Stopped))
     }
+}
+
+// Aggregate utilization, not one-core process usage. Linux guest ticks are
+// already included in user/nice. Keep counters as integers through subtraction.
+fn cpu_ticks(line: &str) -> Option<[u64; 8]> {
+    let mut row = line.split_ascii_whitespace();
+    if row.next()? != "cpu" { return None; }
+    let mut ticks = [0; 8];
+    for value in &mut ticks { *value = row.next()?.parse().ok()?; }
+    Some(ticks)
+}
+
+fn bounded_percent(value: f64) -> Option<f64> {
+    (0.0..=100.0).contains(&value).then_some(value)
+}
+
+fn cpu_load(previous: [u64; 8], now: [u64; 8]) -> Option<f64> {
+    let mut total = 0u64;
+    let mut busy = 0u64;
+    for (i, (new, old)) in now.into_iter().zip(previous).enumerate() {
+        let delta = new.checked_sub(old)?;
+        total = total.checked_add(delta)?;
+        if i != 3 && i != 4 { busy = busy.checked_add(delta)?; }
+    }
+    if total == 0 { return None; }
+    bounded_percent(100.0 * (busy as f64 / total as f64))
+}
+
+fn gpu_load(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    if let Some(percent) = raw.strip_suffix('%') {
+        return bounded_percent(percent.trim().parse().ok()?);
+    }
+    let mut fields = raw.split_ascii_whitespace();
+    let first = fields.next()?;
+    let Some(second) = fields.next() else { return bounded_percent(first.parse().ok()?); };
+    let busy: u64 = first.parse().ok()?;
+    let total: u64 = second.parse().ok()?;
+    if fields.next().is_some() || total == 0 || busy > total { return None; }
+    bounded_percent(100.0 * (busy as f64 / total as f64))
+}
+
+#[derive(Default)]
+struct HostLoad {
+    last: Option<Instant>,
+    ticks: Option<[u64; 8]>,
+    percent: (Option<f64>, Option<f64>),
+}
+
+impl HostLoad {
+    fn update(&mut self, now: Instant, cpu: Option<[u64; 8]>, gpu: Option<f64>) {
+        let fresh = self.last.and_then(|t| now.checked_duration_since(t))
+            .is_some_and(|d| !d.is_zero() && d <= Duration::from_secs(30));
+        let load = self.ticks.zip(cpu).filter(|_| fresh).and_then(|(a, b)| cpu_load(a, b));
+        self.ticks = cpu;
+        self.last = Some(now);
+        self.percent = (load, gpu.and_then(bounded_percent));
+    }
+}
+
+static HOST_LOAD: Mutex<HostLoad> = Mutex::new(HostLoad { last: None, ticks: None, percent: (None, None) });
+
+impl SystemStatus {
+    /// Context only: stale, mixed-window or unknown host samples never certify a flip.
+    pub(crate) fn cached_host_load() -> (Option<f64>, Option<f64>) {
+        HOST_LOAD.try_lock().ok().and_then(|s| {
+            s.last.filter(|t| t.elapsed() <= Duration::from_secs(30)).map(|_| s.percent)
+        }).unwrap_or_default()
+    }
+
+    /// Strict window; never bridge a reset, duplicate timestamp or suspend gap.
+    /// Share W09.01's actual nearest-rank and millisecond rounding implementation.
+    pub(crate) fn joined_interval_stats(times: &[u64]) -> Option<crate::odin_kwin::FrameTimePercentiles> {
+        if !(3..=120).contains(&times.len()) || times[0] == 0 { return None; }
+        let intervals: Option<Vec<_>> = times.windows(2).map(|pair| pair[1].checked_sub(pair[0])
+            .filter(|ns| (1..=10_000_000_000).contains(ns))).collect();
+        Some(crate::odin_kwin::FrameTimePercentiles::from_intervals_ns(&intervals?))
+    }
+}
+
+#[cfg(not(test))]
+fn update_host_load() {
+    use std::io::BufRead;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Only our existing physical Odin system worker reads these fixed files.
+    // No subprocess, sleep, extra polling, or UI-thread I/O.
+    if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
+        || crate::odin_sway::drm_probe::virtual_session() { return; }
+    let line = |path: &str| -> Option<String> {
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path).ok()?;
+        if !file.metadata().ok()?.is_file() { return None; }
+        let mut value = String::new();
+        std::io::BufReader::new(file.take(513)).read_line(&mut value).ok()?;
+        (value.len() <= 512 && !value.is_empty()).then_some(value)
+    };
+    let cpu = line("/proc/stat").as_deref().and_then(cpu_ticks);
+    let gpu = line("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage").as_deref().and_then(gpu_load);
+    HOST_LOAD.lock().unwrap_or_else(|e| e.into_inner()).update(Instant::now(), cpu, gpu);
 }
 
 #[cfg(not(test))]
@@ -868,6 +972,7 @@ pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -
         let rows = samples.into_iter().map(|s| s.map(SystemStatus::supplement_odin_pack_row)).collect::<Vec<_>>();
         let sysfs = sysfs_supplies(rows.iter().map(Option::as_deref));
         let battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
+        update_host_load();
         *PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), battery.pack_readout()));
         battery
     }
@@ -1256,6 +1361,39 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
 
 #[cfg(test)]
 mod pack_power_tests {
+    #[test]
+    fn host_load_rejects_unbounded_or_stale_samples() {
+        let ticks = super::cpu_ticks("cpu 1 2 3 4 5 6 7 8 100 200").unwrap();
+        let later = [2, 2, 4, 5, 6, 6, 7, 8];
+        assert_eq!(super::cpu_load(ticks, later), Some(50.0));
+        for raw in ["NaN %", "inf", "-1 %", "101", "101 100", "0 0", "1 2 3"] {
+            assert_eq!(super::gpu_load(raw), None);
+        }
+        assert_eq!(super::gpu_load("45 100"), Some(45.0));
+        assert_eq!(super::gpu_load("0 %"), Some(0.0));
+        let t = std::time::Instant::now();
+        let mut cache = super::HostLoad::default();
+        cache.update(t, Some(ticks), None);
+        cache.update(t + std::time::Duration::from_secs(1), Some(later), Some(f64::NAN));
+        assert_eq!(cache.percent, (Some(50.0), None));
+        cache.update(t + std::time::Duration::from_secs(35), Some(later), Some(100.0));
+        assert_eq!(cache.percent, (None, Some(100.0)));
+        assert_eq!(super::cpu_load(later, ticks), None);
+        for mw in [1, 49, 250_001, u32::MAX] { assert_eq!(super::watts_mw(mw), None); }
+        assert_eq!(super::watts_mw(0), Some(0));
+        assert_eq!(super::watts_mw(250_000), Some(250_000));
+    }
+
+    #[test]
+    fn frame_intervals_use_adjacent_timestamps_and_w09_nearest_rank() {
+        let stats = super::SystemStatus::joined_interval_stats(&[1, 1_000_001, 3_000_001, 7_000_001, 15_000_001]).unwrap();
+        assert_eq!([stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.max_ms],
+            [Some(2.0), Some(8.0), Some(8.0), Some(8.0)]);
+        for bad in [[1, 1, 2], [2, 1, 3], [0, 1, 2], [1, 2, 10_000_000_003]] {
+            assert!(super::SystemStatus::joined_interval_stats(&bad).is_none());
+        }
+    }
+
     use super::*;
 
     #[test]

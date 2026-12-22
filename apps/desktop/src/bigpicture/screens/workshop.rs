@@ -123,6 +123,12 @@ impl Record {
         self.change.or(self.detail_subscribed.then_some(true))
     }
 
+    // Other Workshop surfaces also publish receipts. While this row has an
+    // outstanding action, an opposite-direction receipt cannot settle it.
+    fn accepts_receipt(&self, subscribed: bool) -> bool {
+        self.pending.as_ref().is_none_or(|p| matches!(p, PendingChange::Subscribe) == subscribed)
+    }
+
     fn summary(&self) -> &'static str {
         if let Some(err) = self.change_error {
             return match err {
@@ -993,11 +999,10 @@ impl History {
             | Event::WorkshopUnsubscribed { file_id, result: Ok(()) } if *file_id != 0 => {
                 // These events carry no app id. Wait for a matching detail or report.
                 let known = self.items.get(file_id).map(|row| row.app).unwrap_or(0);
-                if self.blocked.iter().any(|(&(app, id), _)| id == *file_id && (known == 0 || known == app)) {
-                    return;
-                }
+                if known == 0 || self.blocked.contains_key(&(known, *file_id)) { return; }
                 let sub = matches!(event, Event::WorkshopSubscribed { .. });
-                let row = self.items.get_or_default(*file_id);
+                let Some(row) = self.items.get_mut(file_id) else { return };
+                if !row.accepts_receipt(sub) { return; }
                 let pending = row.pending.take();
                 if sub {
                     if row.change == Some(false) || matches!(pending, Some(PendingChange::Subscribe)) {
@@ -1006,7 +1011,8 @@ impl History {
                     row.kept_files = false;
                     self.local_inventory.cancel_delete_check(*file_id);
                 } else {
-                    row.kept_files = matches!(pending, Some(PendingChange::Keep));
+                    row.kept_files = matches!(pending, Some(PendingChange::Keep))
+                        || (pending.is_none() && row.change == Some(false) && row.kept_files);
                     if let Some(PendingChange::Delete(before)) = pending {
                         self.local_inventory.verify_delete(known, *file_id, before);
                     }
@@ -1045,6 +1051,7 @@ impl History {
                     ChangeError::Unsubscribe
                 };
                 if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app == known) {
+                    if !row.accepts_receipt(matches!(err, ChangeError::Subscribe)) { return; }
                     row.pending = None;
                     row.change_error = Some(err);
                 }
@@ -2456,6 +2463,25 @@ mod tests {
         assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Subscribed"));
         h.event(&old_sync()); // the next, new sync can publish its result
         assert_eq!(h.detail(11, 7).unwrap().download, Some(true));
+    }
+
+    #[test]
+    fn opposite_receipts_do_not_consume_pending_keep_and_duplicate_ack_preserves_evidence() {
+        let (mut h, target) = tracked_fixture();
+        assert!(h.track_command(target, Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 }).is_some());
+        for result in [Ok(()), Err("late subscribe failure".into())] {
+            h.event(&Event::WorkshopSubscribed { file_id: 7, result });
+            let row = h.detail(11, 7).unwrap();
+            assert!(matches!(&row.pending, Some(PendingChange::Keep)));
+            assert!(row.change_error.is_none());
+            assert_eq!(row.subscription(), Some(true));
+        }
+        for _ in 0..2 {
+            h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+            assert!(h.detail(11, 7).unwrap().kept_files);
+            assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
+            assert!(h.local_inventory.delete_ids.is_empty());
+        }
     }
 
     #[test]

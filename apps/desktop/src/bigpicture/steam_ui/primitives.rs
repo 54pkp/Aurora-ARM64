@@ -1230,6 +1230,7 @@ fn paint_row_titles(
     colors: (Color32, Color32),
     s: f32,
 ) {
+    paint::qa_record_control(p, bounds, title);
     let (title_color, sub_color) = colors;
     let avail_w = bounds.width().max(1.0);
     let title_galley = layout_single_line(
@@ -1479,6 +1480,7 @@ pub(crate) fn sp_button(
     }
 
     let p = ui.painter();
+    paint::qa_record_control(p, rect.intersect(clip), label);
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let high_contrast = is_high_contrast_ctx(ui.ctx());
 

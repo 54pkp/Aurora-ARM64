@@ -170,6 +170,8 @@ struct ConfirmLayout {
     bytes_pos: egui::Pos2,
     rate_pos: egui::Pos2,
     text_w: f32,
+    bytes_w: f32,
+    rate_w: f32,
     warning_top: f32,
     button_min_w: f32,
     button_step: f32,
@@ -324,7 +326,7 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
 
 // Fixed card heights and reserved single-line metric slots prevent layout
 // jitter under the user's thumb/focus while transfer speed or ETA fluctuates.
-fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualState) -> ConfirmLayout {
+fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualState, steam: bool) -> ConfirmLayout {
     let s = sanitize_scale(s);
     let show_bar = matches!(
         state,
@@ -334,7 +336,10 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
     );
     let pad = (20.0 * s).min(width.max(0.0) * 0.25);
     let text_w = (width - 2.0 * pad).max(0.0);
-    let card_h = if show_bar { 148.0 * s } else { 96.0 * s };
+    // Compact Steam cards reserve two full measure lines. The layout depends on the
+    // viewport, not transient speed or ETA values, so focus targets do not jump.
+    let stack = steam && show_bar && width <= 720.0 * s;
+    let card_h = if stack { 176.0 * s } else if show_bar { 148.0 * s } else { 96.0 * s };
     let card = egui::Rect::from_min_size(pos2(left, top), egui::vec2(width, card_h));
     ConfirmLayout {
         card,
@@ -342,7 +347,9 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
         badge_pos: pos2(left + pad, top + 52.0 * s),
         bar: show_bar.then(|| egui::Rect::from_min_size(pos2(left + pad, top + 88.0 * s), egui::vec2(text_w, 12.0 * s))),
         bytes_pos: pos2(left + pad, top + 112.0 * s),
-        rate_pos: pos2(card.right() - pad, top + 112.0 * s),
+        rate_pos: pos2(card.right() - pad, top + (if stack { 138.0 } else { 112.0 }) * s),
+        bytes_w: if stack { text_w } else { text_w * 0.56 },
+        rate_w: if stack { text_w } else { text_w * 0.42 },
         text_w,
         warning_top: card.bottom() + 22.0 * s,
         button_min_w: (260.0 * s).min(width),
@@ -388,8 +395,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
 
     let status = f.app.state.downloads.get(&review.id);
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
-    let layout = confirm_layout(left, y, width, s, state);
     let steam_skin = super::is_steam_skin(ui.ctx());
+    let layout = confirm_layout(left, y, width, s, state, steam_skin);
     let p = ui.painter();
     if steam_skin {
         let card_r = paint::radius(4.0 * s);
@@ -449,7 +456,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 &metrics.bytes_line,
                 w::font(18.0 * s),
                 dim_color,
-                layout.text_w * 0.56,
+                layout.bytes_w,
             );
         }
         if !metrics.rate_eta_line.is_empty() {
@@ -460,7 +467,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 &metrics.rate_eta_line,
                 w::font_medium(18.0 * s),
                 if state == QueueVisualState::Paused { away_color } else { dim_color },
-                layout.text_w * 0.42,
+                layout.rate_w,
             );
         }
     }
@@ -863,12 +870,27 @@ mod tests {
     }
 
     #[test]
+    fn w29_compact_queue_metrics_fit_both_skins_at_equivalent_scales() {
+        for (width, scale) in [(720.0, 1.0), (1080.0, 1.5)] {
+            let compact = confirm_layout(0.0, 0.0, width, scale, QueueVisualState::Active, true);
+            assert_eq!(compact.bytes_w, compact.text_w);
+            assert_eq!(compact.rate_w, compact.text_w);
+            assert!(compact.rate_pos.y >= compact.bytes_pos.y + 20.0 * scale);
+            assert!(compact.rate_pos.y + 20.0 * scale <= compact.card.bottom());
+            let default = confirm_layout(0.0, 0.0, width, scale, QueueVisualState::Active, false);
+            assert_eq!(default.card.height(), 148.0 * scale);
+            assert_eq!(default.rate_pos.y, default.bytes_pos.y);
+            assert!(default.bytes_w + default.rate_w < default.text_w);
+        }
+    }
+
+    #[test]
     fn w3_steam_and_default_confirm_share_in_bounds_metrics_at_extreme_widths() {
         for scale in [0.5, 1.0, 2.0, 3.0] {
             for width in [24.0, 64.0, 210.0, 900.0] {
                 for state in [QueueVisualState::Active, QueueVisualState::Paused, QueueVisualState::Queued] {
                     // Both skin painters consume this placement before selecting colors.
-                    let layout = confirm_layout(12.0, 20.0, width, scale, state);
+                    let layout = confirm_layout(12.0, 20.0, width, scale, state, false);
                     assert!(layout.button_min_w <= width);
                     if let Some(bar) = layout.bar {
                         assert!(bar.left() >= layout.card.left() && bar.right() <= layout.card.right());
@@ -913,8 +935,8 @@ mod tests {
         d.speed = 32000; // stale pre-disconnect sample
         assert_eq!(transfer_metrics(&d, false, QueueVisualState::Active).rate_eta_line,
             t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
-        let active_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Active);
-        let paused_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Paused);
+        let active_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Active, false);
+        let paused_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Paused, false);
         assert_eq!(active_layout, paused_layout);
         assert!(active_layout.bar.is_some());
         assert_eq!(active_layout.button_min_w, 260.0);
@@ -926,13 +948,13 @@ mod tests {
         d.phase = Phase::Failed;
         assert_eq!(transfer_state(active_target, Some(&d), true, false), QueueVisualState::Error);
 
-        let queued_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Queued);
-        let empty_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Empty);
+        let queued_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Queued, false);
+        let empty_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Empty, false);
         assert!(queued_layout.bar.is_none());
         assert_eq!(queued_layout.card.height(), empty_layout.card.height());
 
         // Narrow viewports clamp button minimum width so hit targets never overflow.
-        let narrow = confirm_layout(10.0, 50.0, 200.0, 1.0, QueueVisualState::Active);
+        let narrow = confirm_layout(10.0, 50.0, 200.0, 1.0, QueueVisualState::Active, false);
         assert_eq!(narrow.button_min_w, 200.0);
     }
 
@@ -941,7 +963,7 @@ mod tests {
         for scale in [0.5_f32, 0.67, 1.0, 1.5, f32::NAN, -1.0, f32::INFINITY] {
             assert!(min_button_height(scale) >= MIN_HIT_TARGET_PX);
             assert!(min_row_height(scale) >= MIN_HIT_TARGET_PX);
-            let layout = confirm_layout(0.0, 0.0, 800.0, scale, QueueVisualState::PausedFailure);
+            let layout = confirm_layout(0.0, 0.0, 800.0, scale, QueueVisualState::PausedFailure, false);
             assert!(layout.card.height().is_finite() && layout.card.height() > 0.0);
             assert!(layout.button_step >= min_button_height(scale));
         }
@@ -970,7 +992,7 @@ mod tests {
             fonts.families.insert(w::font_bold(26.0).family, default);
             ctx.set_fonts(fonts);
             let clip = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 200.0));
-            let layout = confirm_layout(0.0, 0.0, width, scale, QueueVisualState::Queued);
+            let layout = confirm_layout(0.0, 0.0, width, scale, QueueVisualState::Queued, false);
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 let painter = ui.painter().with_clip_rect(clip);
                 paint_review_identity(&painter, &layout, id, name, scale, egui::Color32::WHITE);

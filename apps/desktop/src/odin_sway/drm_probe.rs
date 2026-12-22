@@ -545,6 +545,9 @@ async fn wait_for_panel_modes(sys_drm: &Path, budget: Duration) -> bool {
 /// Cancellable, strictly read-only relogin preflight. A missing DSI connector
 /// is advisory (docked operation is valid); GET_OUTPUTS is the launch gate.
 pub(super) async fn wait_for_panel_ready(using_patched_wlroots: bool) -> PrelaunchDrmReport {
+    if virtual_session() {
+        return PrelaunchDrmReport { panel_modes_ready: false, kms: PrelaunchKms::Unavailable };
+    }
     let panel_modes_ready =
         wait_for_panel_modes(Path::new("/sys/class/drm"), Duration::from_millis(2500)).await;
     let kms = match probe_system_kms() {
@@ -674,6 +677,7 @@ fn read_wake_display_status(sys_drm: &Path) -> WakeDisplayStatus {
 
 /// Read-only post-wake verification of `/sys/class/drm` connector states.
 pub(crate) fn read_system_wake_display_status() -> WakeDisplayStatus {
+    if virtual_session() { return WakeDisplayStatus::default(); }
     read_wake_display_status(Path::new("/sys/class/drm"))
 }
 
@@ -703,9 +707,103 @@ pub(crate) fn is_virtual_display_env(
     wlr_backends: Option<&str>,
     isolated_probe: Option<&str>,
 ) -> bool {
-    wayland_session.is_some_and(|v| v.trim().eq_ignore_ascii_case("probe"))
-        || wlr_backends.is_some_and(|v| v.to_ascii_lowercase().contains("headless"))
-        || isolated_probe.is_some_and(|v| v.trim() == "1")
+    let nested = |s: &str| ["headless", "wayland", "x11", "virtual", "nested", "probe"]
+        .iter().any(|name| s.trim().eq_ignore_ascii_case(name));
+    wayland_session.is_some_and(nested)
+        // An explicitly selected backend must contain DRM and nothing except
+        // DRM/input. Mixed, nested-only, empty or unknown backends fail closed.
+        || wlr_backends.is_some_and(|s| {
+            !s.split(',').any(|v| v.trim().eq_ignore_ascii_case("drm"))
+                || s.split(',').any(|v| !["drm", "libinput"].iter()
+                    .any(|name| v.trim().eq_ignore_ascii_case(name)))
+        })
+        || isolated_probe.is_some_and(|v| v.trim() != "0")
+}
+
+/// Shared by the prelaunch, wake, snapshot and feedback paths before host I/O.
+pub(crate) fn virtual_session() -> bool {
+    // Non-Unicode environment contents cannot identify a physical session.
+    let get = |key| std::env::var_os(key).map(|v| v.into_string().unwrap_or_else(|_| "probe".into()));
+    let session = get("AURORA_WAYLAND_SESSION");
+    let backends = get("WLR_BACKENDS");
+    let isolated = get("AURORA_ISOLATED_PROBE");
+    ["AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE", "AURORA_BEFORE_MENU_FIXTURE"]
+        .iter().any(|key| std::env::var_os(key).is_some())
+        || is_virtual_display_env(session.as_deref(), backends.as_deref(), isolated.as_deref())
+}
+
+/// Decode one helper NDJSON sample; never guess that the sole controller is the panel.
+fn panel_topology(raw: &[&str]) -> Option<(u32, u32, u32, bool)> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Plane {
+        plane: u32, crtc: u32, fb: u32, panel_crtc: u32, stable: bool,
+        #[serde(rename = "type")] kind: String,
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut panel = None;
+    let mut primary = None;
+    let mut overlay = false;
+    for line in raw {
+        let row = serde_json::from_str::<Plane>(line).ok()?;
+        if seen.len() >= MAX_PLANES || row.plane == 0 || !seen.insert(row.plane)
+            || row.panel_crtc == 0 || panel.is_some_and(|id| id != row.panel_crtc)
+            || !row.stable || row.fb == 0 || row.crtc == 0 {
+            return None;
+        }
+        panel = Some(row.panel_crtc);
+        if row.crtc == row.panel_crtc {
+            match row.kind.as_str() {
+                "primary" if primary.is_none() => primary = Some((row.plane, row.fb)),
+                "overlay" => overlay = true,
+                _ => return None,
+            }
+        }
+    }
+    let (plane, fb) = primary?;
+    Some((panel?, plane, fb, overlay))
+}
+
+const LIVE_SAMPLE_COUNT: usize = 12;
+
+/// Return the last topology only if the helper captured the entire short
+/// burst on the same panel/primary. Repeated reads of a static framebuffer
+/// are not flips. This is still topology evidence, never wp_presentation.
+fn sampled_plane_snapshot(raw: &[u8]) -> Option<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct Stamp { sample_ts_ns: u64, t_ns: u64 }
+    if raw.len() > MAX_PLANES_JSON_BYTES { return None; }
+    let mut groups: Vec<(u64, Vec<&str>)> = Vec::new();
+    for line in std::str::from_utf8(raw).ok()?.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let Stamp { sample_ts_ns: at, t_ns } = serde_json::from_str::<Stamp>(line).ok()?;
+        if at == 0 || t_ns.checked_sub(at)? >= 8_000_000 { return None; }
+        if groups.last().is_none_or(|(prev, _)| *prev != at) {
+            if groups.len() >= LIVE_SAMPLE_COUNT || groups.last().is_some_and(|(prev, rows)| {
+                let end = rows.last().and_then(|s| serde_json::from_str::<Stamp>(s).ok()).map(|s| s.t_ns);
+                end.is_none_or(|end| end >= at)
+                    || at.checked_sub(*prev).is_none_or(|gap| gap >= 8_000_000)
+            }) { return None; }
+            groups.push((at, Vec::new()));
+        }
+        let rows = &mut groups.last_mut()?.1;
+        if rows.len() == MAX_PLANES { return None; }
+        rows.push(line);
+    }
+    if groups.len() != LIVE_SAMPLE_COUNT { return None; }
+    let mut last = None;
+    let mut flips = 0;
+    for (_, rows) in &groups {
+        let (panel, plane, fb, overlay) = panel_topology(rows)?;
+        if let Some((prev_panel, prev_plane, prev_fb, prev_overlay)) = last {
+            if (panel, plane, overlay) != (prev_panel, prev_plane, prev_overlay) { return None; }
+            if fb != prev_fb { flips += 1; }
+        }
+        last = Some((panel, plane, fb, overlay));
+    }
+    // Known overlay composition need not produce flips to remain negative
+    // evidence. A primary-only sample needs at least two observed FB changes.
+    if !last?.3 && flips < 2 { return None; }
+    Some(groups.last()?.1.join("\n").into_bytes())
 }
 
 async fn run_planes_helper_bounded(helper: &Path, limit: Duration) -> LiveScanoutProbe {
@@ -718,7 +816,7 @@ async fn run_planes_helper_bounded(helper: &Path, limit: Duration) -> LiveScanou
         return LiveScanoutProbe::Unavailable;
     }
     let mut cmd = tokio::process::Command::new(helper);
-    cmd.kill_on_drop(true)
+    cmd.args(["--samples", "12", "--interval-ms", "4"]).kill_on_drop(true)
         .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -764,16 +862,7 @@ async fn run_planes_helper_bounded(helper: &Path, limit: Duration) -> LiveScanou
 ///   sessions without touching `/dev/dri`.
 /// - Zero DRM writes, zero DRM master claims, and zero DPMS toggles.
 pub(crate) async fn probe_live_planes_snapshot(virtual_hint: bool) -> LiveScanoutProbe {
-    let wayland_session = std::env::var("AURORA_WAYLAND_SESSION").ok();
-    let wlr_backends = std::env::var("WLR_BACKENDS").ok();
-    let isolated_probe = std::env::var("AURORA_ISOLATED_PROBE").ok();
-    if virtual_hint
-        || is_virtual_display_env(
-            wayland_session.as_deref(),
-            wlr_backends.as_deref(),
-            isolated_probe.as_deref(),
-        )
-    {
+    if virtual_hint || virtual_session() {
         return LiveScanoutProbe::VirtualOutput;
     }
     let Some(helper) = std::env::current_exe()
@@ -782,11 +871,49 @@ pub(crate) async fn probe_live_planes_snapshot(virtual_hint: bool) -> LiveScanou
     else {
         return LiveScanoutProbe::Unavailable;
     };
-    run_planes_helper_bounded(&helper, LIVE_SCANOUT_TIMEOUT).await
+    match run_planes_helper_bounded(&helper, LIVE_SCANOUT_TIMEOUT).await {
+        LiveScanoutProbe::Snapshot(raw) => sampled_plane_snapshot(&raw)
+            .map(LiveScanoutProbe::Snapshot).unwrap_or(LiveScanoutProbe::Unavailable),
+        outcome => outcome,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_requires_an_explicit_stable_panel_not_a_lone_external_crtc() {
+        use serde_json::json;
+        let row = json!({"plane":1,"crtc":2,"fb":3,"panel_crtc":2,"stable":true,"type":"primary"});
+        let topology = |rows: &[serde_json::Value]| {
+            let rows = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+            super::panel_topology(&rows.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(topology(std::slice::from_ref(&row)), Some((2, 1, 3, false)));
+        for (key, value) in [("panel_crtc", json!(0)), ("crtc", json!(7)),
+            ("stable", json!(false)), ("type", json!("cursor")), ("fb", json!(0))] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert!(topology(&[bad]).is_none());
+        }
+        assert!(topology(&[row.clone(), row.clone()]).is_none());
+        let mut cursor = row.clone();
+        cursor["type"] = json!("cursor");
+        cursor["plane"] = json!(9);
+        assert!(topology(&[row.clone(), cursor]).is_none());
+
+        let burst = |moving: bool, count: u64| (0..count).map(|i| {
+            let start = (i + 1) * 4_000_000;
+            let mut r = row.clone();
+            r["sample_ts_ns"] = json!(start);
+            r["t_ns"] = json!(start + 1_000);
+            r["fb"] = json!(if moving { 3 + (i / 3) % 2 } else { 3 });
+            r.to_string()
+        }).collect::<Vec<_>>().join("\n");
+        assert!(super::sampled_plane_snapshot(burst(true, 12).as_bytes()).is_some());
+        assert!(super::sampled_plane_snapshot(burst(false, 12).as_bytes()).is_none());
+        assert!(super::sampled_plane_snapshot(burst(true, 11).as_bytes()).is_none());
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -1048,6 +1175,12 @@ mod tests {
         assert!(is_virtual_display_env(Some("drm"), None, Some("1")));
         assert!(!is_virtual_display_env(Some("drm"), Some("drm"), Some("0")));
         assert!(!is_virtual_display_env(None, None, None));
+        assert!(!is_virtual_display_env(None, Some(" DRM, libinput "), None));
+        for backend in ["wayland", "X11", "DRM,WAYLAND", "libinput", "drm,", "unknown"] {
+            assert!(is_virtual_display_env(None, Some(backend), None));
+        }
+        assert!(is_virtual_display_env(Some("nested"), None, None));
+        assert!(is_virtual_display_env(None, None, Some("")));
     }
 
     #[test]

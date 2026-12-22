@@ -71,6 +71,7 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
     if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Vec::new();
     }
+    pad_test::ProbeAddress::reconcile(ctx, &devices.controllers);
     let status = diagnostics::status(ctx);
     let info = |label: &str, value: String| Row::Info { label: label.into(), value };
     let unknown = t!("Not verified");
@@ -116,8 +117,9 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
         } else { t!("No live gyro sample").into() }));
         if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
             let address = pad_test::ProbeAddress::from(pad);
-            rows.push(panel_button("odin-bounded-pulse", icons::CONTROLLER, t!("Test a short vibration pulse"),
-                act(move |_, _, _| { address.request(); })));
+            let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
+            rows.push(panel_button("odin-bounded-pulse", icons::CONTROLLER, &label,
+                act(move |_, _, ctx| { address.request(ctx); })));
             if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
                 rows.push(info(t!("Vibration test"), match result {
                     PulseFeedback::Requested => t!("Pulse requested"),
@@ -219,7 +221,10 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     if !bp.in_game() {
         out.insert(2, pad_details::shortcuts(ctx, swap));
     }
-    out.splice(2..2, pad_test::rows(bp, devices));
+    pad_test::ProbeAddress::reconcile(ctx, &devices.controllers);
+    let mut tests = pad_test::rows(bp, devices);
+    pad_test::annotate_test_rows(ctx, &mut tests);
+    out.splice(2..2, tests);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     out.splice(2..2, odin_diagnostic_rows(bp, devices, ctx));
 
@@ -356,10 +361,10 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             out.push(Row::Button {
                 key: format!("ctrl-rumble-{}", pad.id),
                 icon: icons::CONTROLLER,
-                label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad))),
+                label: address.annotate(ctx, t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad)))),
                 danger: false,
                 checked: false,
-                act: act(move |_, _, _| { address.request(); }),
+                act: act(move |_, _, ctx| { address.request(ctx); }),
             });
         }
     }

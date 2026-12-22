@@ -233,6 +233,21 @@ pub(super) struct CommitOutcome {
     pub grants: GrantInvalidation,
 }
 
+impl CommitOutcome {
+    /// Confirm only the reviewed backup's exact disk identity. Never imply
+    /// live activation or grant reconciliation merely because rollback returned Ok.
+    pub(super) fn confirms_failed_upgrade(&self, failed: &Self) -> bool {
+        failed.operation == Operation::Upgrade && self.operation == Operation::Rollback
+            && self.plugin_name == failed.plugin_name && self.dir_name == failed.dir_name
+            && !is_npu_locked(&self.plugin_name) && !is_npu_locked(&self.dir_name)
+            && failed.backup.as_ref().is_some_and(|b| {
+                b.dir_name == self.dir_name && b.identity.name == self.plugin_name
+                    && b.identity == self.active
+            })
+            && matches!(self.grants, GrantInvalidation::NotRequired | GrantInvalidation::Cleared { .. })
+    }
+}
+
 /// Abstraction over the Always-Allow grants store so commit/reconcile logic
 /// can execute against both the live per-owner store and isolated unit tests.
 pub(super) trait GrantStore {
@@ -2719,6 +2734,29 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn failed_upgrade_recovery_binds_digest_target_and_reconciled_grants() {
+        let old = PackageIdentity { name: "Fixture".into(), version: "1".into(), api_version: 1, root: false,
+            author: None, sha256: "a".repeat(64), file_count: 3, total_bytes: 30 };
+        let failed = CommitOutcome { operation: Operation::Upgrade, plugin_name: old.name.clone(), dir_name: "fixture-dir".into(),
+            active: PackageIdentity { version: "2".into(), sha256: "b".repeat(64), ..old.clone() },
+            backup: Some(BackupRecord { backup_id: "backup-1".into(), dir_name: "fixture-dir".into(), identity: old.clone(), created_unix_secs: 0 }),
+            grants: GrantInvalidation::NotRequired };
+        let ok = CommitOutcome { operation: Operation::Rollback, active: old, backup: None, ..failed.clone() };
+        assert!(ok.confirms_failed_upgrade(&failed));
+        for bad in [
+            CommitOutcome { dir_name: "other".into(), ..ok.clone() },
+            CommitOutcome { grants: GrantInvalidation::DeferredNoOwner, ..ok.clone() },
+            CommitOutcome { grants: GrantInvalidation::Incomplete { revoked: 1, failed: 1 }, ..ok.clone() },
+            CommitOutcome { active: failed.active.clone(), ..ok.clone() },
+        ] {
+            assert!(!bad.confirms_failed_upgrade(&failed));
+        }
+        let mut changed_bytes = ok;
+        changed_bytes.active.sha256 = "c".repeat(64);
+        assert!(!changed_bytes.confirms_failed_upgrade(&failed));
+    }
 
     struct MockGrantStore {
         entries: RefCell<BTreeMap<u64, Vec<grants::Entry>>>,
