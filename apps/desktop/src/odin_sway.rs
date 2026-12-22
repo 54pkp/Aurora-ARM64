@@ -257,14 +257,17 @@ impl Settings {
     }
 
     fn config(self) -> String {
-        let (xwayland, panel, xwayland_rules) = if self.headless {
+        let (xwayland, panel, game_border_rules) = if self.headless {
             ("disable", "HEADLESS-1", "")
         } else {
-            // Strip Sway titlebars/borders from XWayland Wine/Proton windows
+            // Strip Sway titlebars/borders from identified Wine/Proton windows
             // without forcing fullscreen on 1x1 placeholders (D04) or
             // multi-window launchers.
             // Match late game identities and floating transitions without changing
-            // window placement, focus or fullscreen state.
+            // window placement, focus or fullscreen state. Sway 1.12 has no
+            // fullscreen criterion: arrange_fullscreen already omits server
+            // decorations for all fullscreen views, including xdg-shell.
+            // A Wine client-side frame must instead be handled at launch.
             ("enable", "DSI-1", concat!(
                 "for_window [shell=\"xwayland\"] border none\n",
                 "for_window [shell=\"xwayland\" floating] border none\n",
@@ -272,6 +275,7 @@ impl Settings {
                 "for_window [class=\"^steam_app_\"] border none\n",
                 "for_window [app_id=\"^steam_app_\"] border none\n",
                 "for_window [class=\"(?i)\\.exe$\"] border none\n",
+                "for_window [app_id=\"(?i)\\.exe$\"] border none\n",
             ))
         };
         let desktop_intent = if self.headless { "" } else {
@@ -290,7 +294,7 @@ impl Settings {
                  focus_on_window_activation focus\n\
                  popup_during_fullscreen leave_fullscreen\n\
                  for_window [tiling] fullscreen enable\n\
-                 {xwayland_rules}\
+                 {game_border_rules}\
                  seat * hide_cursor 150\n\
                  seat * hide_cursor when-typing enable\n\
                  bindsym --locked XF86AudioRaiseVolume nop aurora-vol-up\n\
@@ -1362,6 +1366,7 @@ mod tests {
             r#"for_window [class="^steam_app_"] border none"#,
             r#"for_window [app_id="^steam_app_"] border none"#,
             r#"for_window [class="(?i)\.exe$"] border none"#,
+            r#"for_window [app_id="(?i)\.exe$"] border none"#,
         ];
         for mode in ["--drm", "--virtual"] {
             let cfg = Settings::parse(&[mode]).unwrap().config();
@@ -1374,6 +1379,10 @@ mod tests {
             } else {
                 assert!(game_rules.is_empty());
             }
+            // Fullscreen is a window event/state, not a Sway 1.12 criterion.
+            assert!(!cfg.contains(r#"[shell="xdg_shell" fullscreen]"#));
+            assert!(cfg.lines().any(|line| line == "default_border none"));
+            assert!(cfg.lines().any(|line| line == "default_floating_border none"));
             assert!(!cfg.contains("floating disable"));
             assert!(!command_toggles_dpms(&cfg));
         }

@@ -2,6 +2,7 @@
 //! Never change Proton, WINEPREFIX, the desktop or a user's FEX profile.
 //! Xwayland remains available for tools without a native display driver.
 use super::{UserOptions, linux};
+use super::runtime_config::ENV_PROTON_NO_WM_DECORATION;
 pub use super::odin_wrapper::{
     ComposedLaunch, FrameGenPlugin, LaunchEnvState, PluginLaunchSpec, WrapperComposeError, WrapperConflict,
     compose_shortcut_launch, compose_steam_launch, format_options,
@@ -419,6 +420,9 @@ fn configure(cmd: &mut Command, route: Choice, what: Support, profile: Option<&P
             }
             if native {
                 cmd.env("PROTON_ENABLE_WAYLAND", "1");
+                if !reserved(ENV_PROTON_NO_WM_DECORATION) {
+                    cmd.env(ENV_PROTON_NO_WM_DECORATION, "1");
+                }
                 if !reserved("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER") {
                     cmd.env("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER", "1");
                 }
@@ -701,10 +705,18 @@ mod tests {
         let s = Support::ProtonWayland;
         let auto = Choice::PreferWayland;
         let values = config(auto, s, None, &[]);
-        assert_eq!(values.len(), 2);
+        assert_eq!(values.len(), 3);
         assert_eq!(values["PROTON_ENABLE_WAYLAND"], "1");
+        assert_eq!(values[ENV_PROTON_NO_WM_DECORATION], "1");
         assert_eq!(values["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"], "1");
-        assert_eq!(config(auto, s, None, &["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"]).len(), 1);
+        let overlay_reserved = config(auto, s, None, &["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"]);
+        assert!(!overlay_reserved.contains_key("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"));
+        assert_eq!(overlay_reserved[ENV_PROTON_NO_WM_DECORATION], "1");
+        let mut manual = Command::new("/not-run");
+        manual.env(ENV_PROTON_NO_WM_DECORATION, "0");
+        configure(&mut manual, auto, s, None, |k| k == ENV_PROTON_NO_WM_DECORATION);
+        assert!(manual.get_envs().any(|(k, v)| k == ENV_PROTON_NO_WM_DECORATION && v == Some(OsStr::new("0"))));
+        assert!(manual.get_envs().any(|(k, v)| k == "PROTON_ENABLE_WAYLAND" && v == Some(OsStr::new("1"))));
         for flag in [
             "WINE_GRAPHICS_DRIVER",
             "PROTON_USE_WAYLAND",
@@ -715,6 +727,7 @@ mod tests {
             assert!(config(Choice::Xwayland, s, None, &[flag]).is_empty());
         }
         let x = config(Choice::Xwayland, s, None, &[]);
+        assert!(!x.contains_key(ENV_PROTON_NO_WM_DECORATION));
         assert_eq!(x["WINE_GRAPHICS_DRIVER"], "x11");
         assert_eq!(x["PROTON_ENABLE_WAYLAND"], "0");
         for route in [Choice::PreferWayland, Choice::Xwayland, Choice::Unchanged] {
@@ -978,6 +991,7 @@ mod tests {
             .env("ENABLE_HDR_WSI", "1")
             .env("WAYLANDDRV_PRIMARY_MONITOR", "DSI-1")
             .env("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER", "1")
+            .env(ENV_PROTON_NO_WM_DECORATION, "1")
             .env("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY", "1")
             .env("DXVK_HDR", "1");
         isolate_swapchain_env(&mut x11_cmd, Choice::Xwayland, |k| k == "WAYLANDDRV_PRIMARY_MONITOR");
@@ -987,6 +1001,11 @@ mod tests {
             .collect();
         assert_eq!(x11_envs.get("ENABLE_HDR_WSI").and_then(|v| v.as_deref()), Some("1"));
         assert_eq!(x11_envs.get("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"), Some(&None));
+        assert_eq!(x11_envs.get(ENV_PROTON_NO_WM_DECORATION), Some(&None));
+        let mut manual = Command::new("/not-run");
+        manual.env(ENV_PROTON_NO_WM_DECORATION, "0");
+        isolate_swapchain_env(&mut manual, Choice::Xwayland, |k| k == ENV_PROTON_NO_WM_DECORATION);
+        assert!(manual.get_envs().any(|(k, v)| k == ENV_PROTON_NO_WM_DECORATION && v == Some(OsStr::new("0"))));
         assert_eq!(x11_envs.get("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY").and_then(|v| v.as_deref()), Some("1"));
         // Explicitly reserved user override and non-Wayland-only graphics vars are kept.
         assert_eq!(x11_envs.get("WAYLANDDRV_PRIMARY_MONITOR").and_then(|v| v.as_deref()), Some("DSI-1"));
@@ -1028,6 +1047,7 @@ mod tests {
         assert_eq!(state.current_env().get("ENABLE_HDR_WSI"), baseline.get("ENABLE_HDR_WSI"));
         assert_eq!(state.current_env().get("WAYLANDDRV_PRIMARY_MONITOR"), baseline.get("WAYLANDDRV_PRIMARY_MONITOR"));
         assert!(!state.current_env().contains_key("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"));
+        assert!(!state.current_env().contains_key(ENV_PROTON_NO_WM_DECORATION));
         assert_eq!(state.current_env().get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
 
         let mut child = Command::new("/not-run");

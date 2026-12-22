@@ -21,6 +21,10 @@ pub const ENV_ARM_GUEST_STEAMCLIENT: &str = "AURORA_ARM_GUEST_STEAMCLIENT";
 /// into Proton's native Wayland display driver. Default is OFF (Xwayland intact).
 pub const ENV_PROTON_ENABLE_WAYLAND: &str = "PROTON_ENABLE_WAYLAND";
 
+/// Child-scoped decoration hint on the native Wine Wayland route. Custom Proton
+/// builds may consume this hint; never change Wine prefix registry settings.
+pub const ENV_PROTON_NO_WM_DECORATION: &str = "PROTON_NO_WM_DECORATION";
+
 /// Companion variable disabling Wine's Wayland Steam overlay layer when running
 /// under `PROTON_ENABLE_WAYLAND=1` (matching `odin_display`).
 pub const ENV_DISABLE_WINE_WAYLAND_OVERLAY: &str = "DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER";
@@ -1872,6 +1876,7 @@ pub fn build_proton_wayland_env(
     }
     env.insert(ENV_PROTON_ENABLE_WAYLAND.to_owned(), "1".to_owned());
     env.insert(ENV_DISABLE_WINE_WAYLAND_OVERLAY.to_owned(), "1".to_owned());
+    env.insert(ENV_PROTON_NO_WM_DECORATION.to_owned(), "1".to_owned());
     env
 }
 
@@ -1900,6 +1905,7 @@ pub fn merge_proton_wayland_env(
 /// stripped when launching an Xwayland game (unless explicitly set by the
 /// game's own Launch Options) so stale Wayland WSI state never leaks into X11.
 pub const WAYLAND_ONLY_WSI_VARS: &[&str] = &[
+    ENV_PROTON_NO_WM_DECORATION,
     "DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER",
     "WAYLANDDRV_PRIMARY_MONITOR",
     "ENABLE_HDR_WSI",
@@ -1957,7 +1963,7 @@ const WAYLAND_RESERVED_VARS: [&str; 4] = [
 /// per-game preference (`PreferWayland` / `UseXwayland` / `GameDefault`).
 ///
 /// - `GameDefault`: emits nothing, leaving Proton/game defaults untouched.
-/// - `PreferWayland`: emits `PROTON_ENABLE_WAYLAND=1` + overlay guard only when the
+/// - `PreferWayland`: emits `PROTON_ENABLE_WAYLAND=1`, the decoration hint and overlay guard only when the
 ///   resolved Proton tool supports native Wayland and the session has a valid
 ///   `WAYLAND_DISPLAY` without Gamescope or Steam Input conflicts.
 /// - `UseXwayland`: emits `PROTON_ENABLE_WAYLAND=0`, `PROTON_USE_WAYLAND=0`, and
@@ -2002,6 +2008,7 @@ pub fn build_proton_wayland_env_for_preference(
                 && !ctx.steam_input_active
                 && tool_supports_proton_wayland(tool_name, arm64)
             {
+                env.insert(ENV_PROTON_NO_WM_DECORATION.to_owned(), "1".to_owned());
                 env.insert(ENV_PROTON_ENABLE_WAYLAND.to_owned(), "1".to_owned());
                 env.insert(ENV_DISABLE_WINE_WAYLAND_OVERLAY.to_owned(), "1".to_owned());
             }
@@ -4242,6 +4249,7 @@ mod tests {
             &ctx,
         );
         assert_eq!(auto_env.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
+        assert!(!auto_env.contains_key(ENV_PROTON_NO_WM_DECORATION)); // No explicit route requested.
         let opt_out = build_proton_wayland_env_for_preference(
             ProtonWaylandPreference::UseXwayland,
             &cachy_res,
@@ -4250,6 +4258,7 @@ mod tests {
         );
         assert_eq!(opt_out.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("0"));
         assert_eq!(opt_out.get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
+        assert!(!opt_out.contains_key(ENV_PROTON_NO_WM_DECORATION));
     }
 
     #[test]
@@ -4309,6 +4318,14 @@ mod tests {
         let merged = merge_proton_wayland_env(&base, &on_res, &wayland_ctx);
         assert_eq!(merged.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
         assert_eq!(merged.get(ENV_DISABLE_WINE_WAYLAND_OVERLAY).map(String::as_str), Some("1"));
+        assert_eq!(merged.get(ENV_PROTON_NO_WM_DECORATION).map(String::as_str), Some("1"));
+        let manual = BTreeMap::from([(ENV_PROTON_NO_WM_DECORATION.to_owned(), "0".to_owned())]);
+        let with_override = merge_proton_wayland_env(&manual, &on_res, &wayland_ctx);
+        assert_eq!(with_override.get(ENV_PROTON_NO_WM_DECORATION).map(String::as_str), Some("0"));
+        assert_eq!(with_override.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
+        let with_pref = merge_proton_wayland_env_for_preference(&manual, ProtonWaylandPreference::PreferWayland, &on_res, &tools, &wayland_ctx);
+        assert_eq!(with_pref.get(ENV_PROTON_NO_WM_DECORATION).map(String::as_str), Some("0"));
+        assert_eq!(with_pref.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
         assert_eq!(merged.get("DISPLAY").map(String::as_str), Some(":0"));
         assert_eq!(merged.get("DXVK_HDR").map(String::as_str), Some("1"));
         assert_eq!(merged.get("PROTON_ENABLE_HDR").map(String::as_str), Some("1"));
@@ -4704,6 +4721,7 @@ mod tests {
         assert_eq!(spec_a.args, vec!["-windowed", "--lang", "en-US"]);
         assert_eq!(spec_a.env.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
         assert_eq!(spec_a.env.get(ENV_DISABLE_WINE_WAYLAND_OVERLAY).map(String::as_str), Some("1"));
+        assert_eq!(spec_a.env.get(ENV_PROTON_NO_WM_DECORATION).map(String::as_str), Some("1"));
         assert_eq!(spec_a.env.get("FEX_TSOENABLED").map(String::as_str), Some("1"));
         assert_eq!(spec_a.env.get("DXVK_HUD").map(String::as_str), Some("fps"));
         assert_eq!(spec_a.env.get("DXVK_HDR").map(String::as_str), Some("1"));
@@ -4719,6 +4737,7 @@ mod tests {
         assert_eq!(spec_b.env.get("PROTON_USE_WAYLAND").map(String::as_str), Some("0"));
         assert_eq!(spec_b.env.get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
         assert!(!spec_b.env.contains_key(ENV_DISABLE_WINE_WAYLAND_OVERLAY));
+        assert!(!spec_b.env.contains_key(ENV_PROTON_NO_WM_DECORATION));
         assert_eq!(spec_b.env.get("PROTON_LOG").map(String::as_str), Some("1"));
         assert_eq!(spec_b.env.get("MANGOHUD").map(String::as_str), Some("1"));
         assert_eq!(spec_b.env.get("LANG").map(String::as_str), Some("ja_JP.UTF-8"));
