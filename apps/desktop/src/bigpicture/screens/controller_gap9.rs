@@ -1,11 +1,12 @@
 //! W196B gap9: a live per-game R5 command menu. W196 gap10 owns the press flyout;
 //! no duplicate Trigger route, key injection, background capture, or shadow command store.
-use super::{R5Button, R5Edit, R5Page, R5Program, r5_press_label, zh};
+use super::{R5Button, R5Edit, R5Page, R5Program, r5_press_label};
 use crate::bigpicture::{
     focus::{Focus, Place},
     paint,
 };
 use egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
+use i18n::t;
 use ui::widgets as w;
 
 #[path = "controller_gap9_rules.rs"]
@@ -36,19 +37,24 @@ fn action(i: usize, c: Command) -> Outcome {
 fn copy(c: Command, p: R5Program) -> (&'static str, &'static str) {
     match c {
         Command::Press => (r5_press_label(p.press), "›"),
-        Command::Main => (zh("Change command", "设置主指令"), p.main.label()),
+        Command::Main => (t!("Change command"), p.main.label()),
         Command::RenameUnavailable => (
-            zh("Rename command", "重命名指令"),
-            zh("Unavailable", "不支持"),
+            t!("Rename command"),
+            match t!("Unavailable|R5 command") {
+                // Until the scoped entry lands, keep the previously displayed
+                // global translation rather than regress this one row to English.
+                "Unavailable" => t!("Unavailable"),
+                localized => localized,
+            },
         ),
-        Command::ClearMain => (zh("Remove primary command", "移除主指令"), ""),
-        Command::RestoreSimple => (zh("Restore simple R5 mapping", "恢复简单 R5 映射"), ""),
+        Command::ClearMain => (t!("Remove primary command"), ""),
+        Command::RestoreSimple => (t!("Restore simple R5 mapping"), ""),
         Command::Sub => (
-            zh("Add / edit subcommand", "添加或编辑子指令"),
+            t!("Add / edit subcommand"),
             p.sub.label(),
         ),
-        Command::Timing => (zh("Edit multi-binding timing", "编辑多重绑定时机"), "›"),
-        Command::Cancel => (zh("Cancel", "取消"), ""),
+        Command::Timing => (t!("Edit multi-binding timing"), "›"),
+        Command::Cancel => (t!("Cancel"), ""),
     }
 }
 
@@ -153,10 +159,7 @@ pub(super) fn show(
             &p,
             pos2(card.center().x, card.top() - 4.0 * u),
             Align2::CENTER_BOTTOM,
-            zh(
-                "Could not save; previous binding unchanged.",
-                "保存失败，原有绑定未改变。",
-            ),
+            t!("Could not save; previous binding unchanged."),
             w::font(23.0 * u),
             Color32::WHITE,
             (view.width() - 24.0 * u).max(1.0),
@@ -217,6 +220,31 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use crate::bigpicture::focus::Dir;
+    #[test]
+    fn command_menu_copy_uses_the_selected_catalog_without_changing_routes() {
+        use i18n::Lang::*;
+        for (lang, main, rename, global_status, scoped_status, cancel) in [
+            (English, "Change command", "Rename command", "Unavailable", "Unavailable", "Cancel"),
+            (SimplifiedChinese, "设置主指令", "重命名指令", "不可用", "不支持", "取消"),
+            (Spanish, "Cambiar comando", "Cambiar el nombre del comando", "No disponible", "No se admite", "Cancelar"),
+            (French, "Changer de commande", "Renommer la commande", "Indisponible", "Non pris en charge", "Annuler"),
+            (Russian, "Изменить команду", "Переименовать команду", "Недоступно", "Не поддерживается", "Отмена"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let p = R5Program::default();
+                assert_eq!(copy(Command::Main, p).0, main);
+                let status = if i18n::tr("Unavailable|R5 command") == "Unavailable" {
+                    global_status
+                } else {
+                    scoped_status
+                };
+                assert_eq!(copy(Command::RenameUnavailable, p), (rename, status));
+                assert_eq!(copy(Command::Cancel, p), (cancel, ""));
+                assert!(matches!(action(2, Command::RenameUnavailable), Outcome::Idle));
+            });
+        }
+    }
+
     #[test]
     fn w196_gap9_routes_the_existing_pages_and_only_clears_the_primary_mapping() {
         for (i, page) in [

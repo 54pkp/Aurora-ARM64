@@ -105,21 +105,33 @@ pub(super) struct Policy {
     enabled: bool,
     disabled: HashSet<AppId>,
     connection: Arc<()>,
+    disconnected: bool,
+    transport_replaced: bool,
+    // Only a confirmed exit from this transport may be retried unattended.
+    // The durable queue is data to reconcile, never authority to overwrite.
+    uploads: HashMap<AppId, Permit>,
     skipped: HashSet<AppId>,
     exits: HashMap<AppId, Permit>,
 }
 
 pub(super) struct Permit {
     grant: Weak<()>,
-    connection: Option<Weak<()>>,
-    root: Option<Weak<()>>,
+    connection: Weak<()>,
+    root: Weak<()>,
+    transfer: bool,
 }
 
 impl Permit {
+    fn same_target(&self) -> bool {
+        self.grant.strong_count() > 0 && self.root.strong_count() > 0
+    }
+
+    fn same_generation(&self) -> bool {
+        self.same_target() && self.connection.strong_count() > 0
+    }
+
     pub(super) fn valid(&self) -> bool {
-        self.grant.strong_count() > 0
-            && self.connection.as_ref().is_none_or(|w| w.strong_count() > 0)
-            && self.root.as_ref().is_none_or(|w| w.strong_count() > 0)
+        self.transfer && self.same_generation()
     }
 }
 
@@ -127,7 +139,11 @@ impl Policy {
     pub(super) fn disconnect(&mut self) {
         // Keep offline choices and eligible running games, but retire every
         // transfer immediately, even if no successful reconnect ever follows.
+        self.disconnected = true;
+        self.transport_replaced = true;
         self.connection = Arc::default();
+        self.skipped.extend(self.uploads.keys().copied());
+        self.uploads.clear();
         if let Ok(mut summary) = self._runtime.lock() {
             summary.online = false;
             summary.active.clear();
@@ -139,41 +155,51 @@ impl Policy {
     pub(super) fn reconnect(&mut self) {
         self.disconnect();
         let mut g = self.inbox.lock();
+        if !self.owns_login(&g) { return }
+        self.disconnected = false;
         g.revision += 1;
         g.login_floor = g.revision;
     }
 
+    fn owns_login(&self, gate: &Gate) -> bool {
+        Weak::ptr_eq(&gate.runtime, &Arc::downgrade(&self._runtime))
+    }
+
     pub(super) fn belongs(&self, issued: u64) -> bool {
         let g = self.inbox.lock();
-        issued != 0 && (g.login_floor..=g.revision).contains(&issued)
+        self.owns_login(&g) && issued != 0 && (g.login_floor..=g.revision).contains(&issued)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn manual(&self) -> Permit {
         self.manual_at(self.inbox.revision()).unwrap_or_else(|| Permit {
-            grant: Weak::new(), connection: None, root: None,
+            grant: Weak::new(), connection: Weak::new(), root: Weak::new(), transfer: false,
         })
     }
 
     // Explicit work ignores auto preferences, never a change of target.
     pub(super) fn manual_at(&self, issued: u64) -> Option<Permit> {
         let g = self.inbox.lock();
-        if issued < g.root_floor || self.accepted < g.root_floor
+        if self.disconnected || !self.owns_login(&g) || self.accepted < g.login_floor
+            || issued < g.root_floor || self.accepted < g.root_floor
             || !(g.login_floor..=g.revision).contains(&issued) || issued == 0
         {
             return None;
         }
         Some(Permit {
             grant: Arc::downgrade(&self.connection),
-            connection: None,
-            root: Some(Arc::downgrade(&g.root_lifetime)),
+            connection: Arc::downgrade(&self.connection),
+            root: Arc::downgrade(&g.root_lifetime),
+            transfer: true,
         })
     }
 
     pub(super) fn apply(&mut self, revision: u64, enabled: bool, disabled: Vec<AppId>) -> bool {
-        if revision == 0 || self.inbox.lock().revision != revision {
+        let g = self.inbox.lock();
+        if revision == 0 || !self.owns_login(&g) || g.revision != revision {
             return false;
         }
+        drop(g);
         self.accepted = revision;
         self.enabled = enabled;
         self.disabled = disabled.into_iter().collect();
@@ -182,13 +208,18 @@ impl Policy {
 
     #[cfg(test)]
     fn configure(&mut self, enabled: bool, disabled: Vec<AppId>) {
-        self.inbox.lock().account = Some(1);
+        {
+            let mut g = self.inbox.lock();
+            g.account = Some(1);
+            g.runtime = Arc::downgrade(&self._runtime);
+        }
         let rev = self.inbox.issue(Some(1), enabled, &disabled);
         assert!(self.apply(rev, enabled, disabled));
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.accepted != 0 && self.accepted == self.inbox.lock().revision
+        let g = self.inbox.lock();
+        self.owns_login(&g) && self.accepted != 0 && self.accepted == g.revision
     }
 
     pub(super) fn enabled(&self, app: AppId) -> bool {
@@ -196,7 +227,8 @@ impl Policy {
     }
 
     pub(super) fn same_revision(&self, revision: u64) -> bool {
-        revision != 0 && self.inbox.revision() == revision
+        let g = self.inbox.lock();
+        self.owns_login(&g) && revision != 0 && g.revision == revision
     }
 
     pub(super) fn current(&self, revision: u64, app: AppId) -> bool {
@@ -204,24 +236,32 @@ impl Policy {
     }
 
     pub(super) fn can_retry(&self, app: AppId) -> bool {
-        self.enabled(app) && !self.skipped.contains(&app)
+        !self.disconnected && self.enabled(app) && !self.skipped.contains(&app)
+            && self.uploads.get(&app).is_some_and(Permit::valid)
     }
 
     fn grant(&self, app: AppId) -> Option<Permit> {
         let mut g = self.inbox.lock();
-        if !self.enabled || self.disabled.contains(&app) || self.accepted != g.revision {
+        if !self.owns_login(&g) || !self.enabled || self.disabled.contains(&app) || self.accepted != g.revision {
             return None;
         }
         let w = Arc::downgrade(g.grants.entry(app).or_default());
         Some(Permit {
             grant: w,
-            connection: Some(Arc::downgrade(&self.connection)),
-            root: Some(Arc::downgrade(&g.root_lifetime)),
+            connection: Arc::downgrade(&self.connection),
+            root: Arc::downgrade(&g.root_lifetime),
+            // A disconnected preflight can observe local play, never transfer.
+            transfer: !self.disconnected,
         })
     }
 
     pub(super) fn permit(&self, app: AppId) -> Option<Permit> {
-        if self.skipped.contains(&app) { return None; }
+        // A queued retry also requires can_retry; a direct exit is stamped
+        // by finished before the dispatcher calls this method.
+        let current_exit = self.uploads.get(&app);
+        if self.disconnected || self.skipped.contains(&app)
+            || (self.transport_replaced && current_exit.is_none())
+            || current_exit.is_some_and(|p| !p.valid()) { return None; }
         self.grant(app)
     }
 
@@ -239,18 +279,21 @@ impl Policy {
     // Rotate its grant to invalidate transfers waiting from before launch.
     pub(super) fn started_with(&mut self, app: AppId, checked: Option<Permit>) {
         let mut g = self.inbox.lock();
-        let eligible = checked.is_some_and(|p| p.valid() && g.grants.get(&app)
+        if !self.owns_login(&g) { return }
+        let eligible = checked.is_some_and(|p| p.same_generation() && g.grants.get(&app)
             .is_some_and(|current| Weak::ptr_eq(&p.grant, &Arc::downgrade(current))));
         g.grants.remove(&app);
         self.exits.remove(&app);
+        self.uploads.remove(&app);
         if eligible {
             self.skipped.remove(&app);
             // The exit may stage the original Run offline. Sending it
             // still needs a fresh grant for the active connection.
             self.exits.insert(app, Permit {
                 grant: Arc::downgrade(g.grants.entry(app).or_default()),
-                connection: None,
-                root: None,
+                connection: Arc::downgrade(&self.connection),
+                root: Arc::downgrade(&g.root_lifetime),
+                transfer: !self.disconnected,
             });
         } else {
             self.skipped.insert(app);
@@ -259,11 +302,20 @@ impl Policy {
 
     /// A confirmed exit is necessary but does not itself authorize an upload.
     pub(super) fn finished(&mut self, app: AppId) -> bool {
-        let authorized = self.exits.remove(&app).is_some_and(|p| p.valid());
-        if !authorized {
+        self.uploads.remove(&app);
+        let Some(exit) = self.exits.remove(&app).filter(Permit::same_target) else {
+            self.skipped.insert(app);
+            return false;
+        };
+        // Preserve the original local observation across a disconnect, but
+        // never turn it into a fresh automatic upload on a later connection.
+        if exit.valid() && !self.disconnected {
+            self.uploads.insert(app, exit);
+        } else {
+            // Direct exit dispatch must not bypass the background retry gate.
             self.skipped.insert(app);
         }
-        authorized
+        true
     }
 }
 
@@ -324,7 +376,7 @@ mod queued_regressions {
         assert!(!transfer.valid() && !p.can_retry(7) && !accept(&mut p, previous));
         assert!(accept(&mut p, prefs(&inbox, 17, true, vec![])));
         assert!(!p.current(decision.cloud_revision, 7) && !p.same_revision(skip.cloud_revision));
-        let waiting = p.permit(7).unwrap();
+        let waiting = p.preflight(7).unwrap();
         p.started(7, false);
         assert!(!waiting.valid() && !p.finished(7) && !p.can_retry(7));
         assert!(p.preflight(7).is_some());
@@ -335,6 +387,69 @@ mod queued_regressions {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn offline_edits_keep_the_queue_not_the_old_transfer_or_consent() {
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        let first = q.issue(Some(17), true, &[]);
+        assert!(p.apply(first, true, vec![]));
+        let previous_manual = p.manual_at(first).unwrap();
+        p.started(8, true);
+        assert!(p.finished(8) && p.can_retry(8));
+        let previous_upload = p.permit(8).unwrap();
+        // Synthetic, owner-bound readout; no save or queue file is read or written.
+        p._runtime.lock().unwrap().pending = Some(Default::default());
+        p.disconnect();
+        assert!(!previous_manual.valid() && !previous_upload.valid());
+        assert!(p.manual_at(first).is_none() && p.permit(7).is_none());
+        let local_scan = p.preflight(7).unwrap();
+        assert!(!local_scan.valid()); // must not be usable by any transfer worker
+        p.started_with(7, Some(local_scan));
+        assert!(p.finished(7), "offline exit can stage the original edit");
+        p._runtime.lock().unwrap().pending.as_mut().unwrap().insert(7);
+        assert!(!p.can_retry(7) && p.permit(7).is_none());
+        p.started(9, true);
+        let offline_command = q.revision();
+        p.reconnect(); // The game may still be running at reconnect.
+        assert!(!p.belongs(offline_command) && p.manual_at(offline_command).is_none());
+        let fresh = q.issue(Some(17), true, &[]);
+        assert!(p.apply(fresh, true, vec![]));
+        assert!(p.permit(99).is_none(), "new transport cannot mint an unattended exit from nothing");
+        assert!(p.finished(9), "a run spanning reconnect may still stage locally");
+        assert!(p.permit(9).is_none() && !p.can_retry(9));
+        assert!(!p.can_retry(7) && p.permit(7).is_none());
+        assert!(!p.can_retry(8) && p.permit(8).is_none());
+        assert_eq!(p._runtime.lock().unwrap().pending.as_ref().unwrap().iter().copied().collect::<Vec<_>>(), [7]);
+        for mode in [crate::cloud::Mode::Check, crate::cloud::Mode::Download, crate::cloud::Mode::Upload] {
+            let queued = super::super::Queued::new(crate::Command::CloudSync {
+                app_id: 7, install_dir: "synthetic".into(), mode, keep_local: vec![],
+                keep_cloud: vec![], then_launch: None,
+            }, &q);
+            assert!(p.manual_at(queued.cloud_revision).unwrap().valid());
+        }
+        assert!(!previous_manual.valid() && !previous_upload.valid() && !p.can_retry(7));
+    }
+
+    #[test]
+    fn a_card_swap_during_play_or_after_exit_never_rebinds_the_old_stage() {
+        use std::path::Path;
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        let card = Some(Path::new("synthetic-card"));
+        let initial = q.issue_at(Some(17), true, &[], card);
+        assert!(p.apply(initial, true, vec![]));
+        p.started(7, true);
+        p.started(8, true);
+        assert!(p.finished(8) && p.can_retry(8));
+        let first = p.permit(8).unwrap();
+        let internal = q.issue_at(Some(17), true, &[], None);
+        assert!(p.apply(internal, true, vec![]));
+        let back = q.issue_at(Some(17), true, &[], card);
+        assert!(p.apply(back, true, vec![]));
+        assert!(!p.finished(7) && !p.can_retry(7));
+        assert!(!first.valid() && !p.can_retry(8) && p.permit(8).is_none());
+    }
 
     #[test]
     fn readout_is_revoked_by_relogin_even_for_identical_steam_id() {
@@ -422,11 +537,14 @@ mod tests {
         p.reconnect();
         assert!(!p.belongs(issued) && !p.belongs(offline) && !p.ready());
         let current = q.revision();
-        let retry = p.manual();
-        assert!(p.belongs(current) && retry.valid());
-        drop(p);
+        assert!(p.belongs(current) && !p.manual().valid());
+        let fresh = q.issue(Some(17), false, &[]);
+        assert!(p.apply(fresh, false, vec![]));
+        let retry = p.manual_at(fresh).unwrap();
         let next = q.login(17);
         assert!(!retry.valid() && !next.belongs(current));
+        assert!(p.manual_at(q.revision()).is_none());
+        drop(p);
         let issued = q.revision();
         let other = q.login(23);
         assert!(!other.belongs(issued) && !other.belongs(0));
@@ -447,7 +565,8 @@ mod tests {
         assert!(!p.apply(first, true, vec![]));
         assert_eq!(q.issue(None, true, &[]), 0);
         assert_eq!(q.issue(Some(5), true, &[]), 0);
-        assert!(!p.can_retry(7) && p.can_retry(8));
+        assert!(!p.enabled(7) && p.enabled(8));
+        assert!(!p.can_retry(7) && !p.can_retry(8));
         // A local-only launch (including an anti-cheat confirmation) is
         // still valid when this game has automatic cloud turned off.
         assert!(p.same_revision(on) && !p.current(on, 7));
@@ -528,7 +647,7 @@ mod tests {
         policy.started(12, false);
         assert!(!policy.finished(12));
         assert!(!policy.can_retry(12));
-        assert!(policy.can_retry(13));
+        assert!(policy.enabled(13) && !policy.can_retry(13));
         policy.started(12, true);
         assert!(policy.finished(12));
         assert!(policy.can_retry(12));

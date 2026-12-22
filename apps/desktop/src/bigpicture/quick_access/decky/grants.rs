@@ -720,8 +720,8 @@ pub(super) fn is_npu_plugin(name: &str) -> bool {
 
 fn is_benign_npu_read_method(method: &str) -> bool {
     // These are explicitly known Vela update/status names. This exception
-    // classifies the spelling, not permission. Only exact, separately reviewed
-    // zero-argument polls may use a session; no hardware or updater access.
+    // classifies the spelling, not permission. Vela update/status probes
+    // can call external helpers and cannot use a session grant.
     matches!(method, "check_npu_update" | "npu_update_status" | "get_npu_update_status")
 }
 
@@ -750,7 +750,9 @@ const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ]),
     ("Armada Store", "0.2.0", &["get_catalog", "get_status"]),
     ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"]),
-    ("Vela", "0.25.1", &["get_settings", "get_npu_update_status", "npu_update_status"]),
+    // The status probes can invoke an external privileged helper, even
+    // with refresh=false. Only settings can use this zero-argument grant.
+    ("Vela", "0.25.1", &["get_settings"]),
     // Only manifest version and process status: the host substitutes the
     // boolean status getter for get_config. The original config and subscription
     // getters log unsanitized credential-bearing values *inside the plugin*.
@@ -783,10 +785,12 @@ fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]
             && ((matches!(method,"get_config"|"get_core_status") && args.is_empty())
                 || (method == "get_version" && matches!(args,[val] if val.as_str() == Some("plugin"))));
     }
-    if scope.name == "Vela" && method == "update_state" {
-        // Empty/default and true take the backend's network-and-save branch.
-        return !scope.root && scope.version == "0.25.1"
-            && matches!(args, [serde_json::Value::Bool(false)]);
+    if scope.name == "Vela" {
+        if scope.root || scope.version != "0.25.1" { return false; }
+        if method == "update_state" {
+            // Empty/default and true take the backend's network-and-save branch.
+            return matches!(args, [serde_json::Value::Bool(false)]);
+        }
     }
     args.is_empty()
         && REVIEWED_SESSION_READS.iter().any(|&(name, version, reads)| {
@@ -837,6 +841,7 @@ impl SessionGrants {
     fn plugin_session_binding(scope: &Scope, plugin: &Plugin, code: &str, api_version: u32) -> bool {
         !scope.preview_blocked() && !is_owner_tainted(scope.owner)
             && scope.api_version == api_version && api_version == 1
+            && !(scope.name == "Vela" && scope.root)
             && REVIEWED_SESSION_READS.iter().any(|&(name, version, _)| name == scope.name && version == scope.version)
             && plugin.status == Status::Loaded && plugin.loaded_version.as_deref() == Some(scope.version.as_str())
             && scope.matches_binding(scope.owner, plugin, code)
@@ -2615,11 +2620,11 @@ mod tests {
     fn wave12b_only_reviewed_zero_argument_polls_can_be_trusted_for_this_view() {
         let dir = tempfile::tempdir().unwrap();
         let owner = 76561198000012004;
-        for (name, version, methods) in [
-            ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"][..]),
-            ("Vela", "0.25.1", &["get_settings", "get_npu_update_status", "npu_update_status"][..]),
+        for (name, version, elevated, methods) in [
+            ("Armada Emulation", "0.1.2", true, &["get_catalog", "get_status"][..]),
+            ("Vela", "0.25.1", false, &["get_settings"][..]),
         ] {
-            let p = plugin(name, Some(version), true);
+            let p = plugin(name, Some(version), elevated);
             let s = scope_at(dir.path(), owner, &p, &code_a());
             let mut grants = SessionGrants::new();
             assert!(!grants.is_plugin_session_trusted(&s, &p, &code_a(), 1));
@@ -2664,6 +2669,38 @@ mod tests {
         for args in [vec![],vec![json!(true)],vec![json!("false")],vec![json!(0)]] {
             assert!(!v.session_eligible("update_state", &args));
         }
+    }
+
+    #[test]
+    fn vela_settings_consent_cannot_authorize_status_probes_or_survive_a_binding_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = 19_002;
+        let p = plugin("Vela", Some("0.25.1"), false);
+        let code = code_a();
+        let s = scope_at(dir.path(), owner, &p, &code);
+        let mut view = SessionGrants::new();
+        assert!(!view.is_plugin_session_trusted(&s, &p, &code, 1));
+        assert!(!view.allowed_verified(&s, owner, &p, &code, "get_settings", &[]));
+        assert!(view.approve_plugin_session(&s, &p, &code, 1));
+        assert!(view.is_plugin_session_trusted(&s, &p, &code, 1));
+        assert!(s.session_eligible("get_settings", &[]));
+        assert!(!s.session_eligible("get_settings", &[json!(false)]));
+        assert!(!s.bindable("get_settings", &[]));
+        for method in ["npu_update_status", "get_npu_update_status"] {
+            for args in [vec![], vec![json!(false)], vec![json!(true)], vec![json!("false")]] {
+                assert!(!s.session_eligible(method, &args));
+                assert!(!s.bindable(method, &args));
+                assert!(!view.approve_read_poll(&s, owner, &p, &code, method, &args));
+                assert!(!view.allowed_verified(&s, owner, &p, &code, method, &args));
+            }
+        }
+        assert!(!view.is_plugin_session_trusted(&s, &p, &code_b(), 1));
+        assert!(!view.is_plugin_session_trusted(&s, &p, &code, 1));
+        let elevated = plugin("Vela", Some("0.25.1"), true);
+        let r = scope_at(dir.path(), owner, &elevated, &code);
+        assert!(!r.session_eligible("get_settings", &[]));
+        assert!(!view.approve_plugin_session(&r, &elevated, &code, 1));
+        assert!(!view.approve_read_poll(&r, owner, &elevated, &code, "get_settings", &[]));
     }
 
     #[test]

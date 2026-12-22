@@ -619,7 +619,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S04.08 | 最近邻缩放输出 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | S04.09 | 锐度调节 | 通过 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) |
 | S04.10 | 逐游戏覆盖 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏切换 `TUNIC`/`VVVVVV` `使用单游戏配置` 并验证 `perf_profiles.json` 持久化与还原 |
-| S04.11 | 换游戏清除覆盖 | 受阻 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · QAM 单游戏配置和 6 层 Vulkan 已观察，缺双游连续切换与还原日志。 |
+| S04.11 | 换游戏清除覆盖 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 双游 AppID 轨迹和返回主页已有现场记录；缺用于区分覆盖生效、退出还原及空操作的实际档位读回。 |
 | S05.01 | 同亮度首页空闲采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.02 | 快捷菜单负载采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.03 | 全屏游戏后台采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -766,10 +766,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D02.06 | 请求超时提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D02.07 | 连接中断恢复 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | D02.08 | 官方前端共存 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
-| D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：两张 Vela 实屏均显示「未打开游戏」；手柄导航没有产生运行中的游戏目标。 |
 | D03.02 | 详情游戏ID正确 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.03 | 关闭插件释放WebKit进程 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| D03.04 | 单次许可后轮询可用 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `Armada Control`/`Armada Store` 单次允许只读 getter 后持续轮询零重复弹窗 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：列表防截断/弹窗滚动有正向记录；Armada Control 的会话信任后零参 get_initial_config 仍报错，不能据此重签该权限路径。 |
+| D03.04 | 单次许可后轮询可用 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` `Armada Control`/`Armada Store` 单次允许只读 getter 后持续轮询零重复弹窗 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：列表防截断/弹窗滚动有正向记录；Armada Control 的会话信任后零参 get_initial_config 仍报错，不能据此重签该权限路径。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：Vela 系统入口仍弹出 `npu_update_status [false]`；此图仅佐证触发权限请求，未验授权后轮询。 |
 | D03.05 | 永久许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.06 | 撤销许可 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D03.07 | 运行中目标切换 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `QAM -> Decky -> Vela` 只读核验 `551730` → `70300` 目标实时切换 |
@@ -866,7 +866,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P05a.02 | Wine Cellar · 工具管理服务连接 | 受阻 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：Wine Cellar 独立后端 127.0.0.1:8887 是架构边界，非八项失败之一。 |
+| P05a.02 | Wine Cellar · 工具管理服务连接 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · Wine Cellar 0.1.7 的 prepare/ready 与 open 已走通，verify_backend 仍报 NotLoaderOwned（非 root 读取 root PluginLoader 的 exe 得到 EACCES）；工具管理服务未连通。 |
 | P05a.03 | Wine Cellar · 读取设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.04 | Wine Cellar · 保存设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05a.05 | Wine Cellar · 可用版本列表 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
@@ -878,11 +878,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P05b.05 | Wine Cellar · 使用中工具保护 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | P05b.06 | Wine Cellar · 默认工具检测 | 通过 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05b.07 | Wine Cellar · 失效选择提示 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需删除实机兼容工具制造失效态（只读禁删） |
-| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
-| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
-| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
-| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
-| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
+| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
+| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
+| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
+| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 原 `vela.active_for_game` 报错未再现；遥测 `t.output_fps.toFixed` 遇 null，面板停止，未验证该功能。 |
 | P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次只读许可核验 `LSFG 全局默认`/`未选中游戏` 分区作用域与默认拒绝写入守卫 |
 | P06a.07 | LSFG-VK + SGSR · 配置重置 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 核验全局视图隐藏 `reset_game_override` 防误清且写路径受默认拒绝守卫 |
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
@@ -927,10 +927,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P08.06 | Tech Collections · 删除测试收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.07 | Tech Collections · 重开保留 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | P08.08 | Tech Collections · 禁止写回Steam | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
-| P09a.01 | Vela · 详情目标名称 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有目标名称依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 |
-| P09a.02 | Vela · 模型选项展示 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有模型选项依据；`w15-08` 补录业务面板，不等于模型已切换。 |
-| P09a.03 | Vela · 状态持续刷新 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收)已有状态刷新依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 |
-| P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · Wave 15 已进入业务面板；待 Wave 17 修复 `get_settings []` 与横向焦点后，在真游戏中切换模型实测。 |
+| P09a.01 | Vela · 详情目标名称 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有目标名称依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：新截图为无游戏状态，详情目标名称仍以前述历史实测为准。 |
+| P09a.02 | Vela · 模型选项展示 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测)已有模型选项依据；`w15-08` 补录业务面板，不等于模型已切换。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：超分／插帧页分别显示对应提示，不据此判定模型已切换。 |
+| P09a.03 | Vela · 状态持续刷新 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收)已有状态刷新依据；`w15-08` 补录 Vela 0.25.1 真实业务面板。 · [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填)：手柄切页后可见内容变化；不是游戏中遥测持续刷新的新证明。 |
+| P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · Vela 0.25.1 的手柄页签可切换；系统入口出现 `npu_update_status [false]` 授权提示。尚无真游戏模型切换及生效读回。 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.06 | Vela · 快速网格 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 只读渲染快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标 `Tunic.exe`，零写入 |
 | P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

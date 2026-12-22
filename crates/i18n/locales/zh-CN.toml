@@ -5448,3 +5448,4 @@
 
 # Wave 18A (slot-04)
 "System clock is healthy." = "系统时间正常。"
+"Unavailable|R5 command" = "不支持"

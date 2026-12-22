@@ -9,7 +9,9 @@ use local::storage_breakdown::{self, MovePreflightError, MovePreflightReport};
 use local::storage_breakdown::TargetLibraryProbe;
 use std::path::Path;
 
-const MOVE_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
+// Both the amount reviewed and the final storage guard must include the
+// full cross-library reserve. A same-mount rename has its own headroom.
+const MOVE_MIN_SAFETY_MARGIN: u64 = storage_breakdown::DEFAULT_MOVE_SAFETY_MARGIN_BYTES;
 const MOVE_MAX_SAFETY_MARGIN: u64 = 512 * 1024 * 1024;
 const SAME_MOUNT_MARGIN: u64 = 16 * 1024 * 1024;
 
@@ -139,9 +141,21 @@ fn run_move_preflight_with_probe(
         storage_breakdown::DEFAULT_MOVE_SAFETY_MARGIN_BYTES,
         probe,
     )
-    .map_err(|reason: MovePreflightError| {
-        t!("Move preflight check failed: {reason}", reason = reason)
-    })
+    .map_err(|reason| move_preflight_message(reason, &game.library, dest))
+}
+
+fn move_preflight_message(reason: MovePreflightError, from: &Path, to: &Path) -> String {
+    match reason {
+        MovePreflightError::ProtectedPrefix(root) if root == from =>
+            t!("Move stopped. The Proton save path for this game already exists in the original library and may hold local saves.").into(),
+        MovePreflightError::ProtectedPrefix(root) if root == to =>
+            t!("Move stopped. The Proton save path for this game already exists in the destination library and may hold local saves.").into(),
+        MovePreflightError::UnverifiedPrefix(_) | MovePreflightError::ProtectedPrefix(_) =>
+            t!("Move stopped. Could not verify this game's Proton save paths. Check both library drives and try again.").into(),
+        MovePreflightError::InsufficientSpace { required_bytes, available_bytes, .. } =>
+            preflight_error_label(StorageError::Insufficient { required: required_bytes, available: available_bytes }),
+        other => t!("Move preflight check failed: {reason}", reason = other),
+    }
 }
 
 fn run_move_preflight(
@@ -151,12 +165,9 @@ fn run_move_preflight(
     same_mount: bool,
 ) -> Result<MovePreflightReport, String> {
     storage_breakdown::preflight_move_game_at_selection(
-        game, dest, running_apps, None, same_mount.then_some(SAME_MOUNT_MARGIN),
-    ).map_err(
-        |reason: MovePreflightError| {
-            t!("Move preflight check failed: {reason}", reason = reason)
-        },
-    )
+        game, dest, running_apps, Some(move_safety_margin(game.size_on_disk)),
+        same_mount.then_some(SAME_MOUNT_MARGIN),
+    ).map_err(|reason| move_preflight_message(reason, &game.library, dest))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +378,29 @@ fn retry_probe(error: StorageError) -> bool {
 
 fn still_confirmed(expected: u64, observed: Option<u64>) -> bool {
     observed == Some(expected)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewStep {
+    Wait,
+    Cancel,
+    Refuse(StorageError),
+    CapacityChanged,
+    Dispatch,
+}
+
+// A cancelled review has no transaction to roll back: never enqueue its
+// MoveGame. Once enqueued, staging cleanup belongs solely to the locked mover.
+fn review_step(cancelled: bool, expected: Option<u64>, probe: Option<&SpaceResult>) -> ReviewStep {
+    if cancelled {
+        return ReviewStep::Cancel;
+    }
+    match (expected, probe) {
+        (_, Some(Err(e))) if !retry_probe(*e) => ReviewStep::Refuse(*e),
+        (Some(want), Some(Ok(free))) if still_confirmed(want, Some(*free)) => ReviewStep::Dispatch,
+        (Some(_), Some(Ok(_))) => ReviewStep::CapacityChanged,
+        _ => ReviewStep::Wait,
+    }
 }
 
 pub(super) struct Review {
@@ -723,14 +757,15 @@ pub(super) fn show(
         *y += row_step;
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
-        let rejected = match (r.confirming, probe) {
-            (_, Some(Err(error))) if !retry_probe(*error) => Some(preflight_error_label(*error)),
-            (Some(expected), Some(Ok(actual))) if !still_confirmed(expected, Some(*actual)) => {
+        let step = review_step(cancel, r.confirming, probe);
+        let rejected = match step {
+            ReviewStep::Refuse(error) => Some(preflight_error_label(error)),
+            ReviewStep::CapacityChanged => {
                 Some(t!("Storage or session changed. Review the move again.").to_string())
             }
             _ => None,
         };
-        if cancel {
+        if step == ReviewStep::Cancel {
             bp.manage.review = Some(r);
             bp.cancel_move_review();
             ui.ctx().request_repaint();
@@ -738,7 +773,7 @@ pub(super) fn show(
             f.actions.push(extensions::Action::Toast(message));
             bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
             ui.ctx().request_repaint();
-        } else if r.confirming.is_some() && matches!(probe, Some(Ok(_))) {
+        } else if step == ReviewStep::Dispatch {
             let back = Id::unique(("bp-manage-move", id, &r.destination));
             let running_apps: Vec<AppId> = f
                 .app
@@ -1005,6 +1040,89 @@ fn move_confirmation_requires_fresh_matching_space() {
 
 #[cfg(test)]
 #[test]
+fn cancel_with_a_ready_second_probe_does_not_dispatch_or_attempt_ui_rollback() {
+    let ready = Ok(10);
+    let low = Err(StorageError::Insufficient { required: 11, available: 10 });
+    assert_eq!(review_step(true, Some(10), Some(&ready)), ReviewStep::Cancel);
+    assert_eq!(review_step(false, None, Some(&ready)), ReviewStep::Wait); // discarded consent
+    assert_eq!(review_step(false, Some(10), Some(&low)), ReviewStep::Wait);
+    assert_eq!(review_step(false, Some(9), Some(&ready)), ReviewStep::CapacityChanged);
+    assert_eq!(review_step(false, Some(10), Some(&ready)), ReviewStep::Dispatch);
+    assert_eq!(review_step(false, Some(10), Some(&Err(StorageError::LibraryChanged))),
+        ReviewStep::Refuse(StorageError::LibraryChanged));
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_after_copy_staging_keeps_source_and_cleans_only_unpublished_output() {
+    use local::manage::{MoveStep, Progress, move_game_checked};
+    use std::{cell::Cell, fs, sync::atomic::Ordering};
+
+    let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let from = tmp.path().join("internal");
+    let to = tmp.path().join("card");
+    let game = from.join("steamapps/common/Fixture");
+    let target_common = to.join("steamapps/common");
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir_all(&target_common).unwrap();
+    let manifest = "steamapps/appmanifest_91003.acf";
+    let acf = br#""AppState" { "appid" "91003" "name" "Fixture" "installdir" "Fixture" "StateFlags" "4" }"#;
+    fs::write(from.join(manifest), acf).unwrap();
+    fs::write(game.join("in-game.save"), b"untouched-source").unwrap();
+    let other = to.join("steamapps/compatdata/91004/pfx/save");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"other-app").unwrap();
+
+    let rows = local::scan_library(&from);
+    assert_eq!(rows.len(), 1);
+    let progress = Progress::default();
+    let copying = Cell::new(false);
+    let cancelled_at_staging = Cell::new(false);
+    // Force the cross-library copy path even though both scratch libraries
+    // are on one disk. Signal cancellation only AFTER this copy was staged.
+    let result = move_game_checked(&rows[0], &to, &progress, false, |step| {
+        match step {
+            MoveStep::Copy(_) => copying.set(true),
+            MoveStep::Prepare if copying.get() => {
+                assert!(!target_common.join("Fixture").exists());
+                let entries: Vec<_> = fs::read_dir(&target_common).unwrap()
+                    .map(|entry| entry.unwrap().path()).collect();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(fs::read(entries[0].join("in-game.save")).unwrap(), b"untouched-source");
+                cancelled_at_staging.set(true);
+                progress.cancel.store(true, Ordering::Relaxed);
+            }
+            MoveStep::Copied | MoveStep::Renamed => panic!("cancelled copy must not publish"),
+            _ => {}
+        }
+        Ok(())
+    });
+    assert!(cancelled_at_staging.get());
+    assert_eq!(result.unwrap_err(), "Operation cancelled.");
+    assert_eq!(fs::read(game.join("in-game.save")).unwrap(), b"untouched-source");
+    assert_eq!(fs::read(from.join(manifest)).unwrap(), acf);
+    assert_eq!(fs::read(other).unwrap(), b"other-app");
+    assert!(fs::read_dir(target_common).unwrap().next().is_none());
+    assert!(!to.join(manifest).exists());
+}
+
+#[cfg(test)]
+#[test]
+fn protected_prefix_refusal_identifies_only_the_selected_library() {
+    let source = Path::new("/fixture/internal");
+    let dest = Path::new("/fixture/card");
+    let msg = |e| move_preflight_message(e, source, dest);
+    assert_eq!(msg(MovePreflightError::ProtectedPrefix(source.into())),
+        t!("Move stopped. The Proton save path for this game already exists in the original library and may hold local saves."));
+    assert_eq!(msg(MovePreflightError::ProtectedPrefix(dest.into())),
+        t!("Move stopped. The Proton save path for this game already exists in the destination library and may hold local saves."));
+    let unknown = t!("Move stopped. Could not verify this game's Proton save paths. Check both library drives and try again.");
+    assert_eq!(msg(MovePreflightError::UnverifiedPrefix(dest.into())), unknown);
+    assert_eq!(msg(MovePreflightError::ProtectedPrefix(PathBuf::from("/fixture/other"))), unknown);
+}
+
+#[cfg(test)]
+#[test]
 fn move_probe_keeps_capacity_errors_but_retires_changed_targets() {
     use local::odin_storage::StorageError::*;
     for error in [SpaceUnknown, Full, Insufficient { required: 4, available: 1 }, ReadOnly, PermissionDenied] {
@@ -1078,7 +1196,8 @@ fn move_review_requires_complete_scans_of_both_libraries() {
 #[test]
 fn move_space_preflight_enforces_safety_margin_and_same_mount_headroom() {
     let gib = 1024 * 1024 * 1024u64;
-    // 1 GiB game -> 5% is ~51.2 MiB, clamped up to 64 MiB floor.
+    // The review must reserve at least the final cross-library preflight floor.
+    assert!(move_safety_margin(gib) >= storage_breakdown::DEFAULT_MOVE_SAFETY_MARGIN_BYTES);
     assert_eq!(move_safety_margin(gib), MOVE_MIN_SAFETY_MARGIN);
     let need_1g = move_required_bytes(gib, false).unwrap();
     assert_eq!(need_1g, gib + MOVE_MIN_SAFETY_MARGIN);

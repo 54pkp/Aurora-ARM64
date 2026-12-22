@@ -852,6 +852,47 @@ async fn wave17a_vela_settings_metadata_cannot_skip_native_review() {
 }
 
 #[tokio::test]
+async fn vela_npu_status_requires_fresh_review_and_rejects_malformed_requests_before_dispatch() {
+    let (commands, mut calls) = mpsc::channel(1);
+    let mut session = Session {
+        identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
+        reads: &[("Vela", "0.25.1", "npu_update_status"), ("Vela", "0.25.1", "get_npu_update_status")],
+        last_confirmation: AtomicU64::new(0), commands, events: EventRing::new(),
+        worker: tokio::spawn(std::future::pending()),
+    };
+    let mut seq = 0;
+    for method in ["npu_update_status", "get_npu_update_status"] {
+        for args in [vec![], vec![json!(false)], vec![json!(true)]] {
+            assert_eq!(session.access(method, &args), Access::Confirm);
+            assert_eq!(session.access_with_trust(method, &args, true), Access::Confirm);
+            assert_eq!(session.call(method, args, Approval::Automatic).await, Err(Failure::Rejected));
+        }
+        assert_eq!(session.call_legacy(method, json!({}), Approval::Automatic).await, Err(Failure::Rejected));
+        for args in [
+            vec![Value::Null], vec![json!(0)], vec![json!("false")], vec![json!({"refresh": false})],
+            vec![json!(false), json!(false)], vec![json!("/run/vela-npu/power/mode")],
+        ] {
+            seq += 1;
+            assert_eq!(session.access(method, &args), Access::Denied);
+            assert_eq!(session.call(method, args, Approval::Confirmed(seq)).await, Err(Failure::Rejected));
+        }
+    }
+    assert!(matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    for (version, api, root) in [("0.25.2", 1, false), ("0.25.1", 2, false), ("0.25.1", 1, true)] {
+        let id = Arc::get_mut(&mut session.identity).unwrap();
+        id.version = version.into();
+        id.api_version = api;
+        id.root = root;
+        for method in ["npu_update_status", "get_npu_update_status"] {
+            assert_eq!(session.access(method, &[]), Access::Confirm);
+            assert_eq!(session.access(method, &[json!(false)]), Access::Confirm);
+            assert_eq!(session.access(method, &[json!("/run/vela-npu/power/mode")]), Access::Denied);
+        }
+    }
+    session.close().await;
+}
+
+#[tokio::test]
 async fn vela_only_cached_update_state_is_an_automatic_positional_read() {
     let (commands, _calls) = mpsc::channel(1);
     let mut session = Session {

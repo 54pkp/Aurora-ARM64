@@ -37,6 +37,7 @@ pub struct DepotJob {
 pub struct Progress {
     /// Bytes that must come over the network.
     pub download_total: AtomicU64,
+    /// Completed network response bodies, including bodies charged to a retry.
     pub downloaded: AtomicU64,
     /// Bytes that end up on disk (including reused/skipped).
     pub disk_total: AtomicU64,
@@ -73,6 +74,25 @@ pub enum Phase {
 }
 
 impl Progress {
+    // Staged bytes are already on disk. Neither throughput counter advances.
+    fn credit_verified_stage(&self, bytes: u64, saved_wire: u64) {
+        self.disk_done.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes_reused.fetch_add(bytes, Ordering::Relaxed);
+        self.download_total.fetch_sub(saved_wire, Ordering::Relaxed);
+    }
+
+    // A rejected response still used the network. Add its cost to the budget,
+    // leaving the original reservation outstanding until the replacement verifies.
+    fn credit_response(&self, bytes: u64, planned: u64, verified: bool) {
+        let replaced = if verified { planned } else { 0 };
+        if bytes >= replaced {
+            self.download_total.fetch_add(bytes - replaced, Ordering::Relaxed);
+        } else {
+            self.download_total.fetch_sub(replaced - bytes, Ordering::Relaxed);
+        }
+        self.downloaded.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub fn set_phase(&self, p: Phase) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
     }
@@ -626,14 +646,7 @@ async fn install_inner(
                 true
             }
         });
-        if pre_reused > 0 {
-            progress_plan.disk_done.fetch_add(pre_reused, Ordering::Relaxed);
-            progress_plan.bytes_reused.fetch_add(pre_reused, Ordering::Relaxed);
-        }
-        if subtracted_download > 0 {
-            let prev = progress_plan.download_total.load(Ordering::Relaxed);
-            progress_plan.download_total.store(prev.saturating_sub(subtracted_download), Ordering::Relaxed);
-        }
+        progress_plan.credit_verified_stage(pre_reused, subtracted_download);
 
         // Empty files or files whose `.sirpart` chunks are 100% verified are complete immediately.
         for (idx, (path, rel, f)) in files.iter().enumerate() {
@@ -770,12 +783,11 @@ async fn install_inner(
                 };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(stage) = &stage { stage.check(file_idx, &handle, None)?; }
-                write_file_at(&handle, chunk_offset, &data)?;
+                write_file_at(&handle, chunk_offset, &data, &progress)?;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(stage) = &stage { stage.check(file_idx, &handle, Some((chunk_offset, data.len())))?; }
                 drop(handle);
                 progress.disk_done.fetch_add(data_len, Ordering::Relaxed);
-                progress.written.fetch_add(data_len, Ordering::Relaxed);
                 if remaining[file_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
                     // Release any cached handle BEFORE rename (mandatory on Windows).
                     open_handles.lock().unwrap_or_else(|e| e.into_inner()).remove(&file_idx);
@@ -908,14 +920,11 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
             }
             Ok(data)
         })
-        .await
-        .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
-        match decoded {
-            Ok(data) => {
-                progress.downloaded.fetch_add(len, Ordering::Relaxed);
-                throttle(progress, len, requested, clock).await?;
-                return Ok(data);
-            }
+        .await;
+        progress.credit_response(len, u64::from(w.chunk.compressed), matches!(&decoded, Ok(Ok(_))));
+        throttle(progress, len, requested, clock).await?;
+        match decoded.map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))? {
+            Ok(data) => return Ok(data),
             Err(e) => {
                 if !bad_origins.contains(&origin) { bad_origins.push(origin); }
                 last = Some(e);
@@ -933,64 +942,106 @@ fn integrity_retry_delay(attempt: u8, salt: u64) -> Option<Duration> {
     }
 }
 
-/// One pacing timeline per install, shared by all chunk workers. Only
-/// reserve newly verified bytes, never reprice the entire download.
+// FIFO byte tickets share one pacing budget. Reprice only the outstanding
+// bytes on a limit change; already elapsed time and other workers' tickets
+// are neither charged twice nor released as a burst.
+const BYTE_NANOS: u128 = 1_000_000_000;
+const RATE_POLL: Duration = Duration::from_millis(50);
+
 #[derive(Default)]
 struct RateClock {
     limit: u64,
-    next: Option<Instant>,
+    at: Option<Instant>,
+    issued: u128,
+    served: u128,
 }
 
 impl RateClock {
-    fn reserve(&mut self, requested: Instant, limit: u64, bytes: u64) -> Option<Instant> {
-        if limit != self.limit {
-            self.limit = limit;
-            self.next = None;
+    fn advance(&mut self, now: Instant, limit: u64) {
+        let previous = self.at.get_or_insert(now);
+        if now > *previous {
+            let elapsed = now.duration_since(*previous).as_nanos();
+            let credit = elapsed.saturating_mul(u128::from(self.limit) * 1024);
+            self.served = self.served.saturating_add(credit).min(self.issued);
+            *previous = now;
         }
-        if limit == 0 { return None; }
-        let cost = Duration::from_secs_f64(bytes as f64 / (limit as f64 * 1024.0));
-        let deadline = self.next.unwrap_or(requested).max(requested) + cost;
-        self.next = Some(deadline);
-        Some(deadline)
+        self.limit = limit;
+        if limit == 0 { self.served = self.issued; }
+    }
+
+    fn reserve(&mut self, requested: Instant, now: Instant, limit: u64, bytes: u64) -> u128 {
+        // Overlapping requests can arrive out of order. Never rewind this
+        // timeline or retroactively apply a new cap to a previous interval.
+        let start = if self.at.is_some() && self.limit != limit { now } else { requested };
+        self.advance(start, limit);
+        self.issued += u128::from(bytes) * BYTE_NANOS;
+        self.advance(now, limit);
+        self.issued
+    }
+
+    fn delay(&mut self, ticket: u128, now: Instant, limit: u64) -> Duration {
+        self.advance(now, limit);
+        let debt = ticket.saturating_sub(self.served);
+        if debt == 0 || limit == 0 { return Duration::ZERO; }
+        let ns = debt.div_ceil(u128::from(limit) * 1024).min(RATE_POLL.as_nanos());
+        Duration::from_nanos(ns as u64)
     }
 }
 
 async fn throttle(progress: &Progress, bytes: u64, requested: Instant, clock: &Mutex<RateClock>) -> Result<()> {
-    let (limit, deadline) = {
+    let ticket = {
         let mut clock = clock.lock().unwrap_or_else(|e| e.into_inner());
-        let limit = progress.limit_kbps.load(Ordering::Relaxed);
-        (limit, clock.reserve(requested, limit, bytes))
+        clock.reserve(requested, Instant::now(), progress.limit_kbps.load(Ordering::Acquire), bytes)
     };
     loop {
-        if progress.cancel.load(Ordering::Relaxed) { return Err(Error::Cancelled); }
-        let Some(deadline) = deadline else { return Ok(()) };
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if progress.limit_kbps.load(Ordering::Relaxed) != limit {
-            // A new chunk need not arrive during the unlimited interval.
+        if progress.cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let delay = {
             let mut clock = clock.lock().unwrap_or_else(|e| e.into_inner());
-            if clock.limit == limit && progress.limit_kbps.load(Ordering::Relaxed) != limit {
-                clock.next = None;
-            }
-            return Ok(());
-        }
-        if wait.is_zero() {
-            return Ok(());
-        }
-        // React to a changed budget or cancellation even at very low rates.
-        tokio::time::sleep(wait.min(Duration::from_millis(200))).await;
+            clock.delay(ticket, Instant::now(), progress.limit_kbps.load(Ordering::Acquire))
+        };
+        if delay.is_zero() { return Ok(()); }
+        tokio::time::sleep(delay).await;
     }
 }
 
 #[test]
-fn rate_clock_shares_slots_and_resets_on_limit_change() {
-    let mut clock = RateClock::default();
+fn rate_clock_reprices_unpaid_bytes_without_releasing_other_workers() {
+    let mut c = RateClock::default();
     let t = Instant::now();
-    assert_eq!(clock.reserve(t, 0, 1 << 30), None);
-    assert_eq!(clock.reserve(t, 256, 1 << 20), Some(t + Duration::from_secs(4)));
-    assert_eq!(clock.reserve(t, 256, 1 << 20), Some(t + Duration::from_secs(8)));
-    assert_eq!(clock.reserve(t, 1024, 1 << 20), Some(t + Duration::from_secs(1)));
-    let later = t + Duration::from_secs(60);
-    assert_eq!(clock.reserve(later, 1024, 1 << 20), Some(later + Duration::from_secs(1)));
+    let ms = |n| t + Duration::from_millis(n);
+    let a = c.reserve(t, t, 8, 8192);
+    let b = c.reserve(t, t, 8, 8192);
+    assert_eq!(c.delay(a, ms(500), 2), RATE_POLL); // 4096 bytes paid at 8 KiB/s
+    assert!(!c.delay(a, ms(2499), 2).is_zero());
+    assert!(c.delay(a, ms(2500), 2).is_zero());
+    assert_eq!(c.delay(b, ms(2500), 16), RATE_POLL);
+    assert!(!c.delay(b, ms(2999), 16).is_zero());
+    assert!(c.delay(b, ms(3000), 16).is_zero());
+    let d = c.reserve(ms(3000), ms(3000), 1, 1 << 20);
+    assert!(c.delay(d, ms(3000), 0).is_zero());
+    let e = c.reserve(ms(3000), ms(3000), 1, 1024);
+    assert!(c.delay(d, ms(3000), 1).is_zero());
+    assert_eq!(c.delay(e, ms(3000), 1), RATE_POLL);
+    assert!(c.delay(e, ms(4000), 1).is_zero());
+}
+
+#[tokio::test]
+async fn sleeping_throttle_observes_unlimited_and_cancellation() {
+    for cancel in [false, true] {
+        let p = Arc::new(Progress::default());
+        p.limit_kbps.store(1, Ordering::Release);
+        let pc = p.clone();
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let clock = Mutex::new(RateClock::default());
+            let _ = ready.send(());
+            throttle(&pc, 1 << 20, Instant::now(), &clock).await
+        });
+        waiting.await.unwrap();
+        if cancel { p.cancel.store(true, Ordering::Release); } else { p.limit_kbps.store(0, Ordering::Release); }
+        let result = tokio::time::timeout(Duration::from_secs(2), worker).await.unwrap().unwrap();
+        if cancel { assert!(matches!(result, Err(Error::Cancelled))); } else { result.unwrap(); }
+    }
 }
 
 fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -1005,21 +1056,20 @@ fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[cfg(unix)]
-fn write_file_at(file: &File, offset: u64, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(data, offset)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_file_at(file: &File, mut offset: u64, mut data: &[u8]) -> Result<()> {
-    use std::os::windows::fs::FileExt;
+fn write_file_at(file: &File, mut offset: u64, mut data: &[u8], progress: &Progress) -> Result<()> {
     while !data.is_empty() {
-        let n = file.seek_write(data, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-        }
+        #[cfg(unix)]
+        let next = std::os::unix::fs::FileExt::write_at(file, data, offset);
+        #[cfg(windows)]
+        let next = std::os::windows::fs::FileExt::seek_write(file, data, offset);
+        let n = match next {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()); }
+        // Count even a short write followed by an I/O or publication error;
+        // disk_done is a separate counter for fully materialized chunks.
+        progress.written.fetch_add(n as u64, Ordering::Relaxed);
         data = &data[n..];
         offset += n as u64;
     }
@@ -1516,10 +1566,60 @@ mod security_tests {
         let report = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], progress.clone()).await.unwrap();
         assert_eq!(report.reused_bytes, payload.len() as u64);
         assert_eq!(report.downloaded_bytes, 0);
+        assert_eq!(progress.download_total.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.written.load(Ordering::Relaxed), 0);
         assert_eq!(progress.bytes_reused.load(Ordering::Relaxed), payload.len() as u64);
         assert_eq!(fs::read(dir.join("resumed.bin")).unwrap(), payload);
         assert!(!dir.join("resumed.bin.sirpart").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn corrupt_resume_keeps_good_chunk_and_requires_replacement_without_a_server() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sir-mixed-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let part = dir.join("mixed.bin.sirpart");
+        fs::write(&part, b"good----").unwrap();
+        let chunks = [b"good", b"next"].iter().enumerate().map(|(i, data)| Chunk {
+            sha: Sha1::digest(&data[..]).to_vec(), offset: (i * 4) as u64,
+            size: 4, compressed: 3,
+        }).collect();
+        let entry = FileEntry { chunks, size: 8, sha: Sha1::digest(b"goodnext").to_vec(), ..empty_file("mixed.bin") };
+        let job = DepotJob { depot: 1, key: vec![0; 32], old: None,
+            manifest: Manifest { depot: 1, gid: 7, files: vec![entry], ..Default::default() } };
+        let p = Arc::new(Progress::default());
+        let result = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], p.clone()).await;
+        assert!(matches!(result, Err(Error::NoServers)));
+        assert_eq!((p.bytes_reused.load(Ordering::Relaxed), p.disk_done.load(Ordering::Relaxed)), (4, 4));
+        assert_eq!(p.download_total.load(Ordering::Relaxed), 3);
+        assert_eq!((p.downloaded.load(Ordering::Relaxed), p.written.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!(fs::read(&part).unwrap(), b"good----");
+        assert!(!dir.join("mixed.bin").exists());
+        fs::remove_file(part).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_wire_and_actual_writes_are_not_resume_credit() {
+        let p = Progress::default();
+        p.download_total.store(6, Ordering::Relaxed);
+        p.credit_verified_stage(4, 3);
+        p.credit_response(2, 3, false);
+        assert_eq!(p.download_total.load(Ordering::Relaxed) - p.downloaded.load(Ordering::Relaxed), 3);
+        p.credit_response(4, 3, true);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("sir-write-{}-{nonce}.sirpart", std::process::id()));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        write_file_at(&file, 0, b"next", &p).unwrap();
+        drop(file);
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        fs::remove_file(path).unwrap();
+        assert_eq!(p.bytes_reused.load(Ordering::Relaxed), 4);
+        assert_eq!(p.downloaded.load(Ordering::Relaxed), 6);
+        assert_eq!(p.download_total.load(Ordering::Relaxed), 6);
+        assert_eq!(p.written.load(Ordering::Relaxed), 4);
     }
 
     #[tokio::test]

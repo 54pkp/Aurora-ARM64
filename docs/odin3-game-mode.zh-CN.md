@@ -10,6 +10,20 @@
 
 回填时以有记录的实际范围为准。即使场景已通过，也不推定扩展条件全部通过。遇到相反实测时记录版本、入口与复现条件，分别复核受影响的功能和原场景。更新两份清单后运行 `python tools/odin3-progress.py`，提交前用 `--check` 核对。
 
+## Wave 16–17 实机回填
+
+以下按 Odin 3 QA-v3 的 Wave 16、17 回执归档。构建提交可在 Git 中核对；包和已部署 `host.js` 的 SHA 前缀取自现场回执。本次复核了表中列出的原始实屏，未重新操作设备。截图、现场日志摘要和仍缺的逐条读数分别标明。
+
+| 项目 | 实机记录 | 验收边界 |
+| --- | --- | --- |
+| `S04.11 / S04` | `aurora.wave16`（`311e25b0`，包 SHA `3f5dd4ac`）。QA 记录依次启动并退出《Katana ZERO》（460950）和《The Witness》（210970），`journalctl --user` 中的 `aurora::bigpicture::system::armada_power: game power transition` 顺序为 `None → 460950 → None → 210970 → None`，退游有 `aurora-sway: restore-home`；`w16-06-home-final.jpg` 可见主页上的两款游戏。 | 现场摘要称未串档，但该轨迹只展示 AppID，主页图也不显示生效档位。此版本未配置覆盖时也会记录相同类型的切换（`reason=idle`）。尚缺两款游戏切换前后含 `reason/profile/baseline` 的原日志或等价读回，能区分已应用的逐游戏覆盖与退出后的还原。S04.11 保留受阻；S04.01–.10 已通过，S04 仍为开发中。 |
+| `P05a.02` | Wave 16，Wine Cellar 0.1.7。现场回执称收藏访问权限不再卡住；日志已走到 `stage="prepare" outcome="ready"` 和 `stage="open"`，在 `stage="verify_backend" reason=NotLoaderOwned` 停止：非 root 进程读取 root 的 PluginLoader 祖先进程 `exe` 得到 `EACCES`。`w16-03-wc-manage-list.jpg` 的原装面板仍显示本机后端无法核实。 | 打开面板不是连通工具管理服务。P05a.02 仍受阻。 |
+| `D03 / P09a.01–.04` | `aurora.wave17`（`639eed44`，包 SHA `ca1310dd`；`libexec/decky/host.js` 为 `4fbd1805`）。据 QA 回执，`flushSync` 提交离屏焦点后，Vela 0.25.1 可用纯手柄 `Right + A` 依次进入「超分 → 插帧 → 系统」。`w17-03-vela-tab0.jpg` 和 `w17-04-vela-tab1.jpg` 的提示分别要求打开游戏以配置超分、启用插帧；`w17-05-vela-tab2-sys.jpg` 显示系统入口触发 `npu_update_status [false]` 的授权提示。 | 手柄页签导航有实证；样本显示「未打开游戏」，没有验到真游戏模型切换、NPU 运算或实际插帧。授权提示不等于调用成功。原 D03、P09a.01–.03 通过项不重复计数；P09a.04 仍受阻。 |
+| `P06a.01–.05` | Wave 17，LSFG-VK + SGSR：现场日志摘要称原 `vela.active_for_game` 报错未再出现，随后出现 `null is not an object (evaluating 't.output_fps.toFixed')`。`w17-02-lsfg-mid.jpg` 显示隔离的插件界面已停止。 | 已越过旧故障，不代表超分、补帧或帧数优化生效，五项维持受阻。 |
+| `G13 / L10` | Wave 17，`w17-09-settings-notif.jpg` 确认设置的通知页（回执索引 13）；`w17-10-settings-idx2.jpg` 确认存储空间页（索引 2）。后者的库摘要显示 `/run/media/armada/EG8Y7`、108 款游戏、576.2 GB、可用 140.1 GB。 | 只核验页面及其当时显示的值，不代表通知送达、移动游戏或磁盘写入成功。 |
+
+两轮现场回执均记录 `ZERO_PANEL_DPU_ERRORS` 基线 15、增量 0，289 份 Steam VDF 为 `VDF_OK`，正式安装目录未触碰。这些是现场检查结果，不是本次 Windows 复核重做的设备检查。可独立签认的新增通过项为 0：小功能 **633/845**，完整场景 **58/118**。
+
 ## Wave 14–15 实机回填
 
 本节归档 #4 QA-v3 提交并经项目验收负责人复核的 Odin 3 实屏及日志摘要。Wave 14 包为 `aurora.wave14`（`4ccf31df`），Wave 15 包为 `aurora.wave15`（`ebc05a44`）。文件名是 QA 回执的样本索引，不是本次重新抓取的截图。以下判定仅适用于记录中的场景；此前各波的结论保留为历史记录。
@@ -642,7 +656,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | S01 | 实机已验证 | 在 120 Hz Sway Vulkan 实机 QAM 系统页逐项核验并对照底层硬件读数：PipeWire 音量调节 `0.48 → 0.53 → 0.48`（`99/100-*.png`）、静音/取消静音实时同步 `Volume: 0.48 [MUTED] → 0.48`（`129-s01-muted-ok.png`）、默认输出设备枚举 3 路真实音频汇（`2/3 Speaker playback`、`126-s01-qam-top.png`）、DSI 硬件背光 `/sys/class/backlight/ae94000.dsi.0/brightness` `3072 → 3277 → 3072`（`102/103-*.png`），叠加 `wave20-agy1` 音频/显示热插拔自动回退单测。 | 实际声音、静音、亮度和界面读数一致，插拔设备后自动恢复可用输出，返回游戏无焦点丢失 |
 | S02 | 实机已验证 | 检查 Wi-Fi、蓝牙、飞行模式、外设连接、电量、充电和时间。12 月 16 日 Odin 3 `7316d08` 120 Hz Sway Vulkan 实体屏全项核验并交叉对照系统读数：QAM 系统页实时显示 `Wi-Fi · 已连接 · DD426 (100%)`（对照 `nmcli` `yes:DD426:100` 一致）、`电池 · 100% · 已充满 · 26.0 °C`（对照 `/sys/class/power_supply/qcom-battmgr-bat` 一致）、`默认输出设备 2/3 Speaker playback`（3 路 PipeWire 音频汇）、顶栏手柄外设图标（`Xbox 360 Controller 045e:028e`）与系统时钟 `19:10` 同步（`v73_s02_qam.png`、`v73_prof1.png`）；蓝牙/飞行模式与 `rfkill`（`hci0 Soft blocked: yes`、`bluetoothctl Powered: no`）及异常断线恢复已由 [状态显示](../apps/desktop/src/bigpicture/system/telemetry/tests.rs) 与 CI `49777810529` 单测验证通过。远程测试未切断唯一管理 Wi-Fi 连接。 | 设备与状态准确，断线和失败可感知，重新连接后恢复。远程测试不主动切断唯一管理连接 |
 | S03 | 开发中 | 比较掌机与外接显示器的分辨率、刷新率、缩放、旋转、色彩、HDR、自动 HDR 与可变刷新 | [内屏色彩能力](archive/odin3-compositors.zh-CN.md#内屏色彩能力与原生直出)已只读核对。只提供硬件支持的模式，游戏退出或拔出后恢复。失败能回退，不破坏原自动 HDR 设置 |
-| S04 | 开发中 | 切换帧率限制、刷新率、撕裂选项、缩放过滤器、锐度、性能叠加层和游戏独立配置。`wave17-agy1` 已上线单游戏/全局性能配置与 QAM 简中控件（`115-s04-live-low.png`），待游戏中实测帧间隔与参数生效。 | 以实际帧间隔、输出模式和运行参数验证，游戏切换时不串配置，关掉后无残留 · [Wave 9 回填](#wave-9-实机回填)：6 层 Vulkan 与单游戏配置已观察，双游切换不串值仍待测。 |
+| S04 | 开发中 | 切换帧率限制、刷新率、撕裂选项、缩放过滤器、锐度、性能叠加层和游戏独立配置。`wave17-agy1` 已上线单游戏/全局性能配置与 QAM 简中控件（`115-s04-live-low.png`），待游戏中实测帧间隔与参数生效。 | 以实际帧间隔、输出模式和运行参数验证，游戏切换时不串配置，关掉后无残留 · [Wave 9 回填](#wave-9-实机回填)：6 层 Vulkan 与单游戏配置已观察，双游切换不串值仍待测。 · [Wave 16–17](#wave-1617-实机回填)：已记录两款游戏的进出顺序；覆盖是否清除仍缺实际档位读回。 |
 | S05 | 开发中 | 比较相同亮度、供电、分辨率和同一游戏场景下的主界面空闲、后台、游戏中及菜单展开。12 月 16 日在 Odin 3 120 Hz Sway Vulkan 健康亮屏（背光 `3072`、`100% Full`、1920×1080）完成 2 秒瞬时 `/proc` 采样对照：①主页空闲：`sway 0.00% CPU / 78.5 MB RSS (6T)`、`aurora 1.00% CPU / 598.0 MB RSS (23T)`、`aurora-pad 0.00%`；②QAM 展开：`sway 0.00% / 78.5 MB`、`aurora 2.00% / 598.0 MB`；③《VVVVVV》全屏标题界面（Aurora 后台）：`VVVVVV 80.38% / 37.8 MB (4T)`、`sway 0.00% / 78.5 MB`、`aurora 1.00% / 599.8 MB (31T)`，退出后零残留进程。待补 GPU 占用、整机独立功耗、帧时间与补帧对照。 | 分别记录进程与线程 CPU、内存、GPU、功耗、帧时间、真实渲染帧和插帧输出。已有[虚拟首页驻留对照](odin3-wayland.zh-CN.md#虚拟首页驻留)。保留原基线，不用刷新循环掩盖空转 |
 | S06 | 实机已验证 | 连续 21–45 分钟多轮稳态实机运行、反复开关菜单/皮肤、CM 重连与退游回首页均无卡死、黑屏、内存泄漏或后台忙等，全轮 `ZERO_PANEL_DPU_ERRORS`（`S06.01–S06.06` 6/6 全绿）。 | 无卡死、黑屏、持续增长的内存或后台忙等，退出后资源干净释放。 [Wave 9 回填](#wave-9-实机回填)：ds5 切换/还原不作独立长稳测试。 |
 | S07 | 开发中 | 经允许在首页、游戏中、下载中分别休眠与唤醒，重复测试 | [模拟总线和手柄回放](odin3-resume.zh-CN.md)已完成。待核对画面、手柄、声音、网络和进程恢复，存档与下载无损坏，游戏没有重复启动 · [Wave 9 回填](#wave-9-实机回填)：连续两次原生菜单睡醒已通过，其余前置条件仍分别验收。 |

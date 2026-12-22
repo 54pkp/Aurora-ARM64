@@ -199,6 +199,13 @@ fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&
         "vela_override_sgsr": false, "cpu_boost_enabled": false, "steam_tamer_enabled": false,
         "thermal_target_c": null
     });
+    // The frontend calls toFixed on both rates whenever telemetry is non-null.
+    let telemetry = match (fps[0], fps[1]) {
+        (Some(native), Some(output)) if native.is_finite() && output.is_finite() => {
+            json!({"native_fps": native, "output_fps": output})
+        }
+        _ => Value::Null,
+    };
     let language = super::ui_language_code();
     json!({
         "app_id": appid, "app_name": "", "ui_language": language,
@@ -206,7 +213,7 @@ fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&
         "profile": profile, "global_profile": profile,
         "section_overrides": {"lsfg": false, "sgsr": false, "opt": false},
         "runtime": {"ready": false, "installed_layer_manifests": installed, "active_layers": null},
-        "telemetry": {"native_fps": fps[0], "output_fps": fps[1]},
+        "telemetry": telemetry,
         "panel": {
             "supported": false, "measured_hz": null, "is_calibrated": false,
             "live": {"frame_len_120": null}, "saved": {"frame_len_120": null},
@@ -230,10 +237,11 @@ fn clock_ms() -> u64 {
 
 /// Loader status events are asynchronous and do not carry the host's generation.
 /// Require a matching game and fresh capture; publish only known manifest names
-/// and independently measured fields, never old Vela control/state payloads.
+/// and complete measured rate pairs, never old Vela control/state payloads.
 fn filter_lsfg_report(name: &str, args: &mut Vec<Value>, game: Option<u32>, since: u64, now_ms: u64) -> bool {
     let lower = name.to_ascii_lowercase();
-    let label = ["layer", "framegen", "fps", "telemetry"].iter().any(|s| lower.contains(*s));
+    let rate_report = ["framegen", "fps", "telemetry"].iter().any(|s| lower.contains(*s));
+    let label = rate_report || lower.contains("layer");
     let fields = args.first().and_then(Value::as_object).is_some_and(|m|
         ["layers","layer","native_fps","output_fps","reported_layers"].iter().any(|k| m.contains_key(*k)));
     if !label && !fields { return true; }
@@ -254,8 +262,18 @@ fn filter_lsfg_report(name: &str, args: &mut Vec<Value>, game: Option<u32>, sinc
             _ => return false,
         }
     }
-    *args = vec![json!({"appid":game,"sampled_at_ms":ts,"reported_layers":reported,
-        "native_fps":safe_fps(&sample["native_fps"]), "output_fps":safe_fps(&sample["output_fps"])})];
+    let mut report = json!({"appid": game, "sampled_at_ms": ts, "reported_layers": reported});
+    match (safe_fps(&sample["native_fps"]), safe_fps(&sample["output_fps"])) {
+        (Some(native), Some(output)) => {
+            report["native_fps"] = json!(native);
+            report["output_fps"] = json!(output);
+        }
+        _ if rate_report || sample.get("native_fps").is_some() || sample.get("output_fps").is_some() => {
+            return false;
+        }
+        _ => {} // A layer-only report carries no FPS keys.
+    }
+    *args = vec![report];
     true
 }
 
@@ -5614,7 +5632,6 @@ mod tests {
         expected["partial"] = json!(true);
         expected["runtime"]["installed_layer_manifests"] = json!([ODIN_LAYER_FILES[0]]);
         expected["runtime"]["active_layers"] = Value::Null;
-        expected["telemetry"] = json!({"native_fps": 31.5, "output_fps": null});
         expected["dll"]["filename"] = Value::Null;
         expected["vela"]["model"] = Value::Null;
         assert_eq!(view, expected);
@@ -5629,10 +5646,47 @@ mod tests {
         assert_eq!(absent["runtime"], json!({
             "installed_layer_manifests": null, "active_layers": null, "ready": false
         }));
-        assert_eq!(absent["telemetry"], json!({"native_fps": null, "output_fps": null}));
+        assert_eq!(absent["telemetry"], Value::Null);
         let empty = bounded_lsfg_panel(7, [None, Some(58.0)], Some(vec![]));
         assert_eq!(empty["runtime"]["installed_layer_manifests"], json!([]));
-        assert_eq!(empty["telemetry"], json!({"native_fps": null, "output_fps": 58.0}));
+        assert_eq!(empty["telemetry"], Value::Null);
+    }
+
+    #[test]
+    fn wave19a_lsfg_panel_requires_two_finite_measurements() {
+        for fps in [
+            [None, None], [Some(37.0), None], [None, Some(58.0)],
+            [Some(f64::NAN), Some(72.0)], [Some(37.0), Some(f64::INFINITY)],
+            [Some(f64::NEG_INFINITY), Some(72.0)], [Some(37.0), Some(f64::NAN)],
+        ] {
+            assert_eq!(bounded_lsfg_panel(7, fps, None).get("telemetry"), Some(&Value::Null));
+        }
+        let view = bounded_lsfg_panel(7, [Some(37.0), Some(72.0)], None);
+        assert_eq!(view["telemetry"], json!({"native_fps": 37.0, "output_fps": 72.0}));
+        assert_eq!(view["runtime"]["ready"], false);
+        assert_eq!(view["profile"]["fg_enabled"], false);
+    }
+
+    #[test]
+    fn wave19a_lsfg_events_never_publish_partial_rate_pairs() {
+        for (name, fields) in [
+            ("telemetry", json!({})),
+            ("fps", json!({"native_fps": 37})),
+            ("layer_status", json!({"output_fps": 58, "layers": []})),
+            ("framegen", json!({"native_fps": 37, "output_fps": null})),
+            ("telemetry", json!({"native_fps": 37, "output_fps": "NaN"})),
+            ("telemetry", json!({"native_fps": -1, "output_fps": 72})),
+            ("telemetry", json!({"native_fps": 37, "output_fps": 10000})),
+        ] {
+            let mut sample = fields;
+            sample["appid"] = json!(7);
+            sample["sampled_at_ms"] = json!(500);
+            let mut wire = vec![sample];
+            assert!(!filter_lsfg_report(name, &mut wire, Some(7), 0, 600));
+        }
+        let mut layers = vec![json!({"appid":7,"sampled_at_ms":500,"layer":ODIN_LAYER_FILES[0]})];
+        assert!(filter_lsfg_report("layer_status", &mut layers, Some(7), 0, 600));
+        assert_eq!(layers, vec![json!({"appid":7,"sampled_at_ms":500,"reported_layers":[ODIN_LAYER_FILES[0]]})]);
     }
 
     #[test]

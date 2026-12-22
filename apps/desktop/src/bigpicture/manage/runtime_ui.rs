@@ -34,6 +34,23 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use ui::{icons, widgets as w};
 
+// A failed save normally leaves the cached launch setting untouched. Only say
+// it is active for this session if the launch configuration actually agrees.
+#[cfg(any(target_os = "linux", test))]
+fn guest_save_warning<T>(
+    result: std::io::Result<T>,
+    active_as_requested: impl FnOnce() -> bool,
+) -> Option<extensions::Action> {
+    let err = result.err()?;
+    tracing::warn!(kind = ?err.kind(), "Failed to save per-game Steamworks guest preference");
+    let message = if active_as_requested() {
+        t!("Settings applied for this session, but failed to save to disk.")
+    } else {
+        t!("Settings changed or could not be saved. Go back and reopen.")
+    };
+    Some(extensions::Action::Toast(message.into()))
+}
+
 #[cfg(target_os = "linux")]
 const PROBE_TTL: Duration = Duration::from_secs(10);
 
@@ -685,7 +702,13 @@ pub(super) fn show(
         && !busy
         && can_toggle_guest_layer(opted_in, guest_state)
     {
-        let _ = runtime_config::set_arm_guest_steamclient(id, !opted_in);
+        let requested = !opted_in;
+        if let Some(warning) = guest_save_warning(
+            runtime_config::set_arm_guest_steamclient(id, requested),
+            || runtime_config::arm_guest_steamclient_opted_in(id) == requested,
+        ) {
+            f.actions.push(warning);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         client::odin_display::forget_launch_preview(id, &installed.install_dir);
         bp.manage.runtime.invalidate();
@@ -919,6 +942,16 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
 mod tests {
     use super::*;
     use client::runtime_config::{AppRuntimeConfig, RuntimeResolution, SCHEMA_VERSION};
+
+    #[test]
+    fn guest_save_failure_warns_without_claiming_an_unapplied_session_change() {
+        let fail = || std::io::Result::<()>::Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(guest_save_warning(fail(), || false), Some(extensions::Action::Toast(s))
+            if s == t!("Settings changed or could not be saved. Go back and reopen.")));
+        assert!(matches!(guest_save_warning(fail(), || true), Some(extensions::Action::Toast(s))
+            if s == t!("Settings applied for this session, but failed to save to disk.")));
+        assert!(guest_save_warning(Ok(()), || panic!("no readback on success")).is_none());
+    }
 
     fn sample_tools() -> Vec<DiscoveredTool> {
         vec![

@@ -102,6 +102,23 @@ mod tests {
         assert_eq!(classify(&report), Outcome::NeedsReview(2));
     }
 
+    #[test]
+    fn missing_and_corrupt_totals_only_describe_a_complete_uncancelled_pass() {
+        let mut r = VerifyReport {
+            files: 4, ok: 1, missing: vec!["file-A".into(), "file-B".into()],
+            corrupt: vec!["file-C".into()], ..Default::default()
+        };
+        assert_eq!(classify(&r), Outcome::NeedsReview(3));
+        r.corrupt.clear();
+        assert_eq!(classify(&r), Outcome::Incomplete); // a file hasn't been checked
+        r.files = 3;
+        assert_eq!(classify(&r), Outcome::NeedsReview(2)); // missing only
+        r.unchecked_depots.push(78);
+        assert_eq!(classify(&r), Outcome::Incomplete);
+        r.cancelled = true;
+        assert_eq!(classify(&r), Outcome::Cancelled);
+    }
+
     fn game(app_id: AppId, volume: &str) -> InstalledGame {
         let library = std::path::Path::new(if cfg!(windows) { "D:/" } else { "/" }).join(volume);
         InstalledGame {
@@ -132,6 +149,67 @@ mod tests {
         assert_eq!(manual_targets(1, &games).count(), 0);
         games[1].state = InstallState::Unknown;
         assert_eq!(manual_targets(1, &games).count(), 0);
+    }
+
+    #[test]
+    fn uninstall_one_copy_reconciles_manifests_without_touching_the_other_library() {
+        use std::{fs, hash::{BuildHasher, RandomState}, path::Path};
+
+        // Atomically own a fresh fixture; never open the user's Steam roots.
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let root = std::env::temp_dir().join(format!("aurora-local-uninstall-{nonce:016x}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).unwrap();
+
+        fn fixture(root: &Path, id: AppId, folder: &str, marker: &[u8]) -> (std::path::PathBuf, Vec<u8>) {
+            let apps = root.join("steamapps");
+            let dir = apps.join("common").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("marker"), marker).unwrap();
+            let path = apps.join(format!("appmanifest_{id}.acf"));
+            let acf = format!(r#""AppState" {{ "appid" "{id}" "name" "{folder}" "installdir" "{folder}" "StateFlags" "4" }}"#).into_bytes();
+            fs::write(&path, &acf).unwrap();
+            (path, acf)
+        }
+
+        let a = root.join("internal");
+        let b = root.join("sd");
+        let (selected_acf, _) = fixture(&a, 91001, "SharedName", b"origin");
+        let (sibling_acf, sibling_contents) = fixture(&a, 91002, "SharedName-extra", b"sibling");
+        let (second_acf, second_contents) = fixture(&b, 91001, "SharedName", b"second");
+        let saves = [&a, &b].map(|lib| lib.join("steamapps/compatdata/91001/pfx/save"));
+        for (i, save) in saves.iter().enumerate() {
+            fs::create_dir_all(save.parent().unwrap()).unwrap();
+            fs::write(save, [i as u8, 85]).unwrap();
+        }
+        let scan = || {
+            let mut rows = crate::scan_library(&a);
+            rows.extend(crate::scan_library(&b));
+            rows
+        };
+        let before = scan();
+        let targets: Vec<_> = manual_targets(91001, &before).collect();
+        assert_eq!(targets.len(), 2);
+        let selected = targets.iter().find(|row| row.library == a).unwrap();
+        crate::manage::uninstall(selected).unwrap();
+        assert!(!selected.install_dir.exists() && !selected_acf.exists());
+        assert_eq!(fs::read(sibling_acf).unwrap(), sibling_contents);
+        assert_eq!(fs::read(second_acf).unwrap(), second_contents);
+        assert_eq!(fs::read(a.join("steamapps/common/SharedName-extra/marker")).unwrap(), b"sibling");
+        assert_eq!(fs::read(b.join("steamapps/common/SharedName/marker")).unwrap(), b"second");
+        for (i, save) in saves.iter().enumerate() {
+            assert_eq!(fs::read(save).unwrap(), [i as u8, 85]);
+        }
+        let after = scan();
+        assert_eq!(after.len(), 2);
+        let remaining: Vec<_> = manual_targets(91001, &after).map(|g| &g.library).collect();
+        assert_eq!(remaining, vec![&b]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

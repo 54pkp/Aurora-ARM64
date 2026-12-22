@@ -98,6 +98,9 @@ enum QueueVisualState {
     Queued,
     Active,
     Paused,
+    AutoPausedForGameplay,
+    OfflineRetry,
+    Forbidden,
     PausedFailure,
     Error,
 }
@@ -127,29 +130,24 @@ fn has_paused_failure(state: &client::State, id: AppId) -> bool {
     })
 }
 
-fn transfer_state_with_held(
-    paused_failure: bool,
-    target: Target,
-    status: Option<&DownloadStatus>,
-) -> QueueVisualState {
-    if paused_failure {
-        return QueueVisualState::PausedFailure;
-    }
-    transfer_state(target, status)
-}
-
 fn transfer_state_for_app(
     state: &client::State,
     id: AppId,
     target: Target,
     status: Option<&DownloadStatus>,
 ) -> QueueVisualState {
-    transfer_state_with_held(has_paused_failure(state, id), target, status)
+    if has_paused_failure(state, id) {
+        return QueueVisualState::PausedFailure;
+    }
+    // The worker owns the game-pause marker. Playing a game, or flagging a
+    // row as paused, alone does not give reconnect/game exit permission to resume it.
+    transfer_state(target, status, state.online(), state.held.paused_for_game(id))
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct TransferMetrics {
     fraction: f32,
+    known_total: bool,
     bytes_line: String,
     rate_eta_line: String,
 }
@@ -216,26 +214,51 @@ fn paint_review_identity(
     p.galley(pos2(id_left, pos.y), id_galley, color);
 }
 
-fn transfer_state(target: Target, status: Option<&DownloadStatus>) -> QueueVisualState {
+fn retryable_connection_error(reason: &str) -> bool {
+    // Only recognize known transport messages, never infer a retry policy
+    // from a URL, a number in a path, or an unrelated failure while offline.
+    matches!(reason.trim(), "download failed: error sending request" | "download failed: request timed out"
+        | "Download failed due to a network or server error.")
+}
+
+fn transfer_state(target: Target, status: Option<&DownloadStatus>, online: bool, gameplay_pause: bool) -> QueueVisualState {
     match target {
         Target::Queued { .. } => QueueVisualState::Queued,
         Target::Active { paused, .. } => {
-            if status.is_some_and(|d| d.phase == model::DownloadPhase::Failed || d.error.is_some()) {
-                QueueVisualState::Error
+            if let Some(d) = status.filter(|d| d.phase == model::DownloadPhase::Failed || d.error.is_some()) {
+                let error = d.error.as_deref().unwrap_or_default();
+                if crate::builtin::downloads::http_access_code(error) == Some(403) {
+                    QueueVisualState::Forbidden
+                } else if retryable_connection_error(error) {
+                    QueueVisualState::OfflineRetry
+                } else {
+                    QueueVisualState::Error
+                }
             } else if paused || status.is_some_and(|d| d.paused) {
-                QueueVisualState::Paused
-            } else if status.is_some() {
-                QueueVisualState::Active
-            } else {
+                if gameplay_pause { QueueVisualState::AutoPausedForGameplay } else { QueueVisualState::Paused }
+            } else if status.is_none() {
                 QueueVisualState::Empty
+            } else if !online && status.is_some_and(|d| d.phase == model::DownloadPhase::Downloading) {
+                QueueVisualState::OfflineRetry
+            } else {
+                QueueVisualState::Active
             }
         }
     }
 }
 
-fn transfer_metrics(status: &DownloadStatus, online: bool) -> TransferMetrics {
-    let (done, total) = status.shown();
-    let fraction = status.fraction().clamp(0.0, 1.0);
+fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualState) -> TransferMetrics {
+    let (mut done, mut total) = status.shown();
+    if done == 0 {
+        // Reused stage data is not network data. If no network progress is
+        // available, show the real local count against its own denominator.
+        if status.disk_done > 0 {
+            (done, total) = (status.disk_done, status.disk_total);
+        } else if status.downloaded > 0 {
+            (done, total) = (status.downloaded, status.download_total);
+        }
+    }
+    let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
     let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
     let bytes_line = if total > 0 {
         format!("{percent}%  ·  {} / {}", ui::bytes(done), ui::bytes(total))
@@ -245,9 +268,10 @@ fn transfer_metrics(status: &DownloadStatus, online: bool) -> TransferMetrics {
         String::new()
     };
     let net = if online { status.speed } else { 0 };
-    let rate_eta_line = if status.paused {
+    let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
-    } else if net == 0 && status.disk_speed == 0 {
+    } else if state != QueueVisualState::Active || (net == 0 && status.disk_speed == 0) {
+        // A pre-pause or pre-failure throughput sample is not current evidence.
         String::new()
     } else {
         let mut fields = Vec::with_capacity(3);
@@ -263,7 +287,7 @@ fn transfer_metrics(status: &DownloadStatus, online: bool) -> TransferMetrics {
         }
         fields.join("  ·  ")
     };
-    TransferMetrics { fraction, bytes_line, rate_eta_line }
+    TransferMetrics { fraction, known_total: total > 0, bytes_line, rate_eta_line }
 }
 
 // Fixed card heights and reserved single-line metric slots prevent layout
@@ -272,7 +296,9 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
     let s = sanitize_scale(s);
     let show_bar = matches!(
         state,
-        QueueVisualState::Active | QueueVisualState::Paused | QueueVisualState::PausedFailure
+        QueueVisualState::Active | QueueVisualState::Paused | QueueVisualState::AutoPausedForGameplay
+            | QueueVisualState::PausedFailure | QueueVisualState::OfflineRetry | QueueVisualState::Forbidden
+            | QueueVisualState::Error
     );
     let pad = (20.0 * s).min(width.max(0.0) * 0.25);
     let text_w = (width - 2.0 * pad).max(0.0);
@@ -353,6 +379,17 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let (badge, badge_color) = match state {
         QueueVisualState::Queued => (t!("Queued").to_owned(), dim_color),
         QueueVisualState::Paused => (t!("Paused").to_owned(), away_color),
+        QueueVisualState::AutoPausedForGameplay => (t!("Downloads paused while you play").to_owned(), away_color),
+        QueueVisualState::OfflineRetry => (
+            if status.is_some_and(|d| d.error.is_some() || d.phase == model::DownloadPhase::Failed) {
+                t!("Temporary network error. You can retry shortly.").to_owned()
+            } else {
+                t!("Offline").to_owned()
+            }, away_color,
+        ),
+        QueueVisualState::Forbidden => (
+            t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = 403).to_owned(), away_color,
+        ),
         QueueVisualState::PausedFailure => (
             t!("Download failed while paused. Review before resuming.").to_owned(),
             away_color,
@@ -368,8 +405,10 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
     if let (Some(bar), Some(d)) = (layout.bar, status) {
-        let metrics = transfer_metrics(d, f.app.state.online());
-        paint::bar(ui, steam_t.as_ref().unwrap_or(&f.t), bar, metrics.fraction, state == QueueVisualState::Active);
+        let metrics = transfer_metrics(d, f.app.state.online(), state);
+        if metrics.known_total {
+            paint::bar(ui, steam_t.as_ref().unwrap_or(&f.t), bar, metrics.fraction, state == QueueVisualState::Active);
+        }
         if !metrics.bytes_line.is_empty() {
             paint::line(
                 p,
@@ -502,11 +541,20 @@ pub(super) fn select_results(history: &mut Vec<&DownloadStatus>) {
 }
 
 fn detail(error: &str) -> String {
-    match error.trim() {
-        "download failed: error sending request" | "download failed: request timed out" =>
-            t!("Temporary network error. You can retry shortly.").to_owned(),
-        reason => held_ui::failure_detail(reason),
+    if retryable_connection_error(error) {
+        t!("Temporary network error. You can retry shortly.").to_owned()
+    } else {
+        held_ui::failure_detail(error.trim())
     }
+}
+
+fn failed_detail(d: &DownloadStatus) -> String {
+    let reason = detail(d.error.as_deref().unwrap_or_default());
+    if d.downloaded == 0 && d.disk_done == 0 { return reason; }
+    // An error is not a new transfer snapshot. Preserve the reported count,
+    // but never animate the bar or repeat an obsolete rate/ETA in history.
+    let metrics = transfer_metrics(d, false, QueueVisualState::Error);
+    if metrics.bytes_line.is_empty() { reason } else { format!("{}  {}", reason, metrics.bytes_line) }
 }
 
 pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadStatus, y: &mut f32) {
@@ -540,7 +588,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     }
     *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
-        let reason = detail(d.error.as_deref().unwrap_or_default());
+        let reason = failed_detail(d);
         let warn_col = if steam_skin { SpPalette::AMBER } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
@@ -679,6 +727,49 @@ mod tests {
     }
 
     #[test]
+    fn offline_forbidden_gameplay_and_manual_pause_preserve_the_last_snapshot() {
+        let active = Target::Active { job: 27, paused: false };
+        let mut d = DownloadStatus { app_id: 17, phase: Phase::Downloading,
+            downloaded: 13, download_total: 41, speed: 90, disk_speed: 120, ..Default::default() };
+        let snapshot = transfer_metrics(&d, true, QueueVisualState::Active).bytes_line;
+        assert_eq!(transfer_state(active, Some(&d), false, false), QueueVisualState::OfflineRetry);
+        d.paused = true;
+        assert_eq!(transfer_state(active, Some(&d), false, true), QueueVisualState::AutoPausedForGameplay);
+        for online in [true, false] {
+            assert_eq!(transfer_state(active, Some(&d), online, false), QueueVisualState::Paused);
+        }
+        d.phase = Phase::Failed;
+        d.error = Some("download failed: HTTP status client error (403 Forbidden)".into());
+        assert_eq!(transfer_state(active, Some(&d), false, true), QueueVisualState::Forbidden);
+        let denied = failed_detail(&d);
+        d.error = Some("download failed: request timed out".into());
+        assert_eq!(transfer_state(active, Some(&d), true, false), QueueVisualState::OfflineRetry);
+        let network = failed_detail(&d);
+        assert_ne!(denied, network);
+        for text in [denied, network] { assert!(text.ends_with(&snapshot)); }
+        for state in [QueueVisualState::OfflineRetry, QueueVisualState::Forbidden, QueueVisualState::AutoPausedForGameplay] {
+            let metrics = transfer_metrics(&d, true, state);
+            assert_eq!(metrics.bytes_line, snapshot);
+            assert!(metrics.rate_eta_line.is_empty());
+        }
+        d.error = Some("disk path /tmp/403".into());
+        assert_eq!(transfer_state(active, Some(&d), false, false), QueueVisualState::Error);
+        d.download_total = 0;
+        let unknown = transfer_metrics(&d, false, QueueVisualState::Error);
+        assert_eq!(unknown.bytes_line, ui::bytes(13));
+        assert_eq!(unknown.fraction, 0.0);
+        assert!(!unknown.known_total);
+        d.downloaded = 0;
+        d.download_total = 3;
+        d.disk_done = 4;
+        d.disk_total = 8;
+        let local = transfer_metrics(&d, false, QueueVisualState::Error);
+        assert_eq!(local.fraction, 0.5);
+        assert!(local.bytes_line.starts_with("50%"));
+        assert!(failed_detail(&d).ends_with(&local.bytes_line));
+    }
+
+    #[test]
     fn failures_survive_the_eight_result_limit_and_cancel_is_not_failure() {
         let mut rows: Vec<_> = (1..=11).map(|app_id| DownloadStatus {
             app_id, phase: Phase::Done, ..Default::default()
@@ -720,8 +811,8 @@ mod tests {
         let paused_target = Target::Active { job: 1, paused: true };
         let queued_target = Target::Queued { revision: 3 };
 
-        assert_eq!(transfer_state(active_target, None), QueueVisualState::Empty);
-        assert_eq!(transfer_state(queued_target, None), QueueVisualState::Queued);
+        assert_eq!(transfer_state(active_target, None, true, false), QueueVisualState::Empty);
+        assert_eq!(transfer_state(queued_target, None, true, false), QueueVisualState::Queued);
 
         let mut d = DownloadStatus {
             app_id: 42,
@@ -731,19 +822,19 @@ mod tests {
             speed: 10_000_000,
             ..Default::default()
         };
-        assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Active);
-        let active_metrics = transfer_metrics(&d, true);
+        assert_eq!(transfer_state(active_target, Some(&d), true, false), QueueVisualState::Active);
+        let active_metrics = transfer_metrics(&d, true, QueueVisualState::Active);
         assert!((active_metrics.fraction - 0.5).abs() < 0.001);
         assert!(active_metrics.bytes_line.starts_with("50%"));
         assert!(!active_metrics.rate_eta_line.is_empty());
 
         // Fluctuating speed (including 0 B/s stalls) never alters layout geometry.
         d.speed = 0;
-        let stalled_metrics = transfer_metrics(&d, true);
+        let stalled_metrics = transfer_metrics(&d, true, QueueVisualState::Active);
         assert!(stalled_metrics.rate_eta_line.is_empty());
         d.disk_speed = 16384;
         d.speed = 32000; // stale pre-disconnect sample
-        assert_eq!(transfer_metrics(&d, false).rate_eta_line,
+        assert_eq!(transfer_metrics(&d, false, QueueVisualState::Active).rate_eta_line,
             t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
         let active_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Active);
         let paused_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Paused);
@@ -752,11 +843,11 @@ mod tests {
         assert_eq!(active_layout.button_min_w, 260.0);
 
         d.paused = true;
-        assert_eq!(transfer_state(paused_target, Some(&d)), QueueVisualState::Paused);
-        assert_eq!(transfer_metrics(&d, true).rate_eta_line, t!("Paused"));
+        assert_eq!(transfer_state(paused_target, Some(&d), true, false), QueueVisualState::Paused);
+        assert_eq!(transfer_metrics(&d, true, QueueVisualState::Paused).rate_eta_line, t!("Paused"));
 
         d.phase = Phase::Failed;
-        assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Error);
+        assert_eq!(transfer_state(active_target, Some(&d), true, false), QueueVisualState::Error);
 
         let queued_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Queued);
         let empty_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Empty);
@@ -784,8 +875,8 @@ mod tests {
         assert!(!has_paused_failure(&state, 42));
         assert_eq!(transfer_state_for_app(&state, 42, active_target, None), QueueVisualState::Empty);
         assert_eq!(transfer_state_for_app(&state, 42, paused_target, None), QueueVisualState::Paused);
-        assert_eq!(transfer_state_with_held(true, paused_target, None), QueueVisualState::PausedFailure);
-        assert_eq!(transfer_state_with_held(false, paused_target, None), QueueVisualState::Paused);
+        assert_eq!(transfer_state(paused_target, None, true, true), QueueVisualState::AutoPausedForGameplay);
+        assert_eq!(transfer_state(paused_target, None, true, false), QueueVisualState::Paused);
 
         // Non-destructive Back default focus: when focus is not on accept (`focused == false`),
         // gamepad activation never confirms cancellation.

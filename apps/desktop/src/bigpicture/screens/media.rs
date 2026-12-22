@@ -753,23 +753,83 @@ fn ffplay_reported_error(mut stderr: impl std::io::Read) -> std::io::Result<bool
 
 type PlaybackResult = Result<(), &'static str>;
 
-fn wait_clip_player(child: &mut std::process::Child, cancel: &AtomicBool) -> std::io::Result<Option<std::process::ExitStatus>> {
+/// Owns exactly the launched player and, on Linux, its private helper group.
+struct ClipChild {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ClipChild {
+    fn spawn(mut cmd: std::process::Command) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        Ok(Self { child: cmd.spawn()?, reaped: false })
+    }
+
+    fn exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            // Observe without reaping: our leader's PID cannot be reused as
+            // an unrelated group ID before finish() has closed the helpers.
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let rc = unsafe { libc::waitid(libc::P_PID, self.child.id(), info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ECHILD) { self.reaped = true; }
+                return Err(err);
+            }
+            Ok(unsafe { info.assume_init().si_pid() } != 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        { self.child.try_wait().map(|s| s.is_some()) }
+    }
+
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if !self.reaped {
+            #[cfg(target_os = "linux")]
+            {
+                // process_group(0) succeeded at spawn and this child has not
+                // been reaped. Never address the launcher's own process group.
+                let pid = self.child.id() as libc::pid_t;
+                if pid > 0 { unsafe { libc::killpg(pid, libc::SIGKILL); } }
+            }
+            let _ = self.child.kill();
+        }
+        loop {
+            match self.child.wait() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => {
+                    if result.is_ok() || result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD)) {
+                        self.reaped = true;
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ClipChild {
+    fn drop(&mut self) {
+        if !self.reaped { let _ = self.finish(); }
+    }
+}
+
+fn wait_clip_player(child: &mut ClipChild, cancel: &AtomicBool) -> std::io::Result<Option<std::process::ExitStatus>> {
     loop {
         if cancel.load(Ordering::Acquire) {
-            // An already-exited child may race the signal. Always reap the exact child we spawned.
-            let _ = child.kill();
-            child.wait()?;
+            child.finish()?;
             return Ok(None);
         }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        match child.exited() {
+            Ok(true) => return child.finish().map(Some),
+            Ok(false) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
+            Err(e) => { if !child.reaped { let _ = child.finish(); } return Err(e); }
         }
     }
 }
@@ -779,17 +839,13 @@ fn run_clip_player(mut cmd: std::process::Command, check_stderr: bool, cancel: &
     let failed = t!("This video can't be played");
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
     cmd.stderr(if check_stderr { std::process::Stdio::piped() } else { std::process::Stdio::null() });
-    let mut child = cmd.spawn().map_err(|_| failed)?;
+    let mut child = ClipChild::spawn(cmd).map_err(|_| failed)?;
     // ffplay sometimes reports a decoder failure but exits zero. Drain continuously; waiting
     // first can fill its stderr pipe, while a blocking read here would prevent cancellation.
-    let drain = if let Some(stderr) = child.stderr.take() {
+    let drain = if let Some(stderr) = child.child.stderr.take() {
         match std::thread::Builder::new().name("clip-stderr".into()).spawn(move || ffplay_reported_error(stderr)) {
             Ok(reader) => Some(reader),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failed);
-            }
+            Err(_) => return Err(failed), // ClipChild drops and reaps the live player.
         }
     } else { None };
     let exit = wait_clip_player(&mut child, cancel);
@@ -841,6 +897,7 @@ fn launch_clip_playback_blocking(clip_path: &Path, cancel: Arc<AtomicBool>) -> P
 /// when the media page will never be painted again. The worker owns and reaps its child.
 struct PendingPlayback {
     origin: Id,
+    tile_source: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     result: oneshot::Receiver<PlaybackResult>,
 }
@@ -1304,7 +1361,7 @@ impl TrimModalState {
         total_duration_secs: u32,
         return_focus: Id,
     ) -> Option<Self> {
-        if !is_clip_file(&source_path) {
+        if !is_clip_file(&source_path) || total_duration_secs == 0 {
             return None;
         }
         let max_end = total_duration_secs.max(1);
@@ -1344,7 +1401,23 @@ impl TrimModalState {
     }
 
     fn can_export(&self) -> bool {
-        self.range.is_valid()
+        ClipTrimRange::checked(i64::from(self.range.start_secs), i64::from(self.range.end_secs),
+            self.total_duration_secs).is_some()
+    }
+}
+
+struct TrimCompletion {
+    source: PathBuf,
+    before: recording::TrimSourceStamp,
+    output: PathBuf,
+}
+
+impl TrimCompletion {
+    fn verified_path(&self) -> Result<PathBuf, &'static str> {
+        if self.output.parent() != self.source.parent() {
+            return Err(t!("Could not publish clip without overwriting media"));
+        }
+        self.before.checked_output(&self.source, &self.output)
     }
 }
 
@@ -1381,7 +1454,7 @@ pub(in crate::bigpicture) struct Gallery {
     trim: Option<TrimModalState>,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
-    pending_clip_op: Option<oneshot::Receiver<Result<Option<PathBuf>, &'static str>>>,
+    pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
     pub(in crate::bigpicture) step: i8,
 }
@@ -1688,7 +1761,8 @@ impl Gallery {
         if self.pending_playback.is_some() { return; }
         let (tx, result) = oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.pending_playback = Some(PendingPlayback { origin, cancel: Arc::clone(&cancel), result });
+        let tile_source = self.album.as_ref().filter(|a| origin == steam_tile_id(a.at)).map(|_| source.clone());
+        self.pending_playback = Some(PendingPlayback { origin, tile_source, cancel: Arc::clone(&cancel), result });
         let wake = ctx.clone();
         f.app._rt.spawn_blocking(move || {
             let result = launch_clip_playback_blocking(&source, cancel);
@@ -1698,11 +1772,36 @@ impl Gallery {
         ctx.request_repaint();
     }
 
+    fn playback_target(&self, play: &PendingPlayback) -> (Id, Option<usize>) {
+        let Some(path) = play.tile_source.as_deref() else { return (play.origin, None); };
+        let index = self.album.as_ref().and_then(|a| (0..a.names.len())
+            .find(|&i| a.entry_path(i).as_deref() == Some(path)));
+        // An index alone can now denote another file. Never focus its row
+        // on the user's behalf if the original clip has disappeared.
+        (index.map(steam_tile_id).unwrap_or_else(|| control_id(4)), index)
+    }
+
+    fn finish_playback(&mut self) -> Option<(Id, Option<&'static str>)> {
+        let result = match self.pending_playback.as_mut()?.result.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => Err(t!("Clip playback worker stopped unexpectedly")),
+            Ok(result) => result,
+        };
+        let play = self.pending_playback.take()?;
+        let (target, index) = self.playback_target(&play);
+        if let Some(index) = index && self.album.as_ref().is_some_and(|a| a.at != index) {
+            self.select_index = Some(index);
+        }
+        self.pending_focus = Some(target);
+        let notice = if play.cancel.load(Ordering::Acquire) { None } else { result.err() };
+        Some((target, notice))
+    }
+
     fn cancel_playback(&mut self) -> bool {
         let Some(play) = &self.pending_playback else { return false; };
         // Keep the receiver until the child has really stopped; a second A cannot overlap it.
         play.cancel.store(true, Ordering::Release);
-        self.pending_focus = Some(play.origin);
+        self.pending_focus = Some(self.playback_target(play).0);
         true
     }
 
@@ -1949,14 +2048,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if let Some(rx) = &mut bp.media.pending_clip_op {
         match rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
-            Ok(Ok(Some(path))) => {
+            Ok(Ok(done)) => {
                 bp.media.pending_clip_op = None;
-                bp.media.clip_saved(path, id);
-                f.app.toast(f.now, t!("Clip saved locally"), "");
-                ui.ctx().request_repaint();
-            }
-            Ok(Ok(None)) => {
-                bp.media.pending_clip_op = None;
+                // Recheck at delivery, not just when the encoder returned.
+                // A stale/aliased result must not claim success or move focus.
+                match done.verified_path() {
+                    Ok(path) => {
+                        bp.media.clip_saved(path, id);
+                        f.app.toast(f.now, t!("Clip saved locally"), "");
+                    }
+                    Err(message) => f.app.toast(f.now, message, ""),
+                }
                 ui.ctx().request_repaint();
             }
             Ok(Err(err_msg)) => {
@@ -1997,19 +2099,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     // Restore the initiating control for either skin. An intentional B must not show an
     // error, including when a decode error and the user's cancellation arrived together.
-    let playback_result = bp.media.pending_playback.as_mut().and_then(|p| match p.result.try_recv() {
-        Err(oneshot::error::TryRecvError::Empty) => None,
-        Err(oneshot::error::TryRecvError::Closed) => Some(Err(t!("Clip playback worker stopped unexpectedly"))),
-        Ok(result) => Some(result),
-    });
-    if let Some(result) = playback_result
-        && let Some(play) = bp.media.pending_playback.take()
-    {
-        bp.media.pending_focus = Some(play.origin);
-        restore_focus(&mut bp.focus, play.origin);
-        if !play.cancel.load(Ordering::Acquire) && let Err(message) = result {
-            f.app.toast(f.now, message, "");
-        }
+    if let Some((target, notice)) = bp.media.finish_playback() {
+        restore_focus(&mut bp.focus, target);
+        if let Some(message) = notice { f.app.toast(f.now, message, ""); }
         ui.ctx().request_repaint();
     }
 
@@ -2336,7 +2428,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     bp.media.pending_clip_op = Some(rx);
                     let ctx_bg = ui.ctx().clone();
                     f.app._rt.spawn_blocking(move || {
-                        let res = RecordingManager::trim_clip_local(&source, trim_range).map(Some);
+                        let res = recording::TrimSourceStamp::read(&source).and_then(|before| {
+                            let output = RecordingManager::trim_clip_local(&source, trim_range)?;
+                            Ok(TrimCompletion { source, before, output })
+                        });
                         let _ = tx.send(res);
                         ctx_bg.request_repaint();
                     });
@@ -2470,6 +2565,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         slot += 1;
         pressed
     };
+    let mut play_origin = clip_play_action_id();
     let mut play_req = show_play && {
         let pressed = control(bp, slot, 8, Some(icons::PLAY), t!("Play video"), Kind::Primary);
         slot += 1;
@@ -2510,6 +2606,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 return f.view.height();
             }
         } else if show_play {
+            play_origin = shot_id;
             play_req = true;
         } else if has_decoded {
             bp.media.open_fullscreen(&mut bp.focus, shot_id);
@@ -2529,7 +2626,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         && bp.media.page_step == 0
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
-        bp.media.start_playback(clip_play_action_id(), source_path, f, ui.ctx());
+        bp.media.start_playback(play_origin, source_path, f, ui.ctx());
     }
 
     if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
@@ -4160,7 +4257,7 @@ mod tests {
         let (_tx, result) = oneshot::channel();
         let origin = clip_play_action_id();
         let mut gallery = Gallery::default();
-        gallery.pending_playback = Some(PendingPlayback { origin, cancel: Arc::clone(&cancel), result });
+        gallery.pending_playback = Some(PendingPlayback { origin, tile_source: None, cancel: Arc::clone(&cancel), result });
         assert!(gallery.dismiss_active_dialog_or_fullscreen());
         assert_eq!(gallery.pending_focus, Some(origin));
         assert!(cancel.load(Ordering::Acquire));
@@ -4173,7 +4270,9 @@ mod tests {
     #[test]
     fn cancelled_player_is_reaped_and_decode_errors_are_distinct_from_normal_exit() {
         let cancel = AtomicBool::new(false);
-        let mut child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+        let mut sleeper = std::process::Command::new("sleep");
+        sleeper.arg("10");
+        let mut child = ClipChild::spawn(sleeper).unwrap();
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(60));
@@ -4181,7 +4280,8 @@ mod tests {
             });
             assert!(wait_clip_player(&mut child, &cancel).unwrap().is_none());
         });
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(child.reaped);
+        assert!(child.child.try_wait().unwrap().is_some());
         let cmd = |script: &str| {
             let mut c = std::process::Command::new("sh");
             c.args(["-c", script]);
@@ -4193,6 +4293,80 @@ mod tests {
         assert!(run_clip_player(cmd("echo decoder-error >&2; exit 0"), true, &cancel).is_err());
         cancel.store(true, Ordering::Release);
         assert!(run_clip_player(cmd("exit 1"), true, &cancel).is_ok());
+    }
+
+    #[test]
+    fn original_tile_is_resolved_after_reordering_on_end_cancel_or_decode_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        let paths = [rec.join("aurora_clip_42_100.mp4"), rec.join("aurora_clip_42_200.mp4")];
+        for path in &paths { std::fs::write(path, b"synthetic clip").unwrap(); }
+        let initial = scan_filtered_with_recordings(&tmp.path().join("steam"), 7, 42, false,
+            SortOrder::Newest, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        let mut g = Gallery { album: Some(initial), ..Gallery::default() };
+        let album = g.album.as_ref().unwrap();
+        let wanted = album.entry_path(1).unwrap();
+        let origin = steam_tile_id(0); // its index before reordering
+        let decode = t!("This video can't be played");
+        for (cancelled, result, notice) in [(false, Ok(()), None), (true, Err(decode), None),
+            (false, Err(decode), Some(decode))] {
+            let (tx, rx) = oneshot::channel();
+            g.pending_playback = Some(PendingPlayback { origin, tile_source: Some(wanted.clone()),
+                cancel: Arc::new(AtomicBool::new(cancelled)), result: rx });
+            assert!(g.finish_playback().is_none());
+            tx.send(result).unwrap();
+            assert_eq!(g.finish_playback(), Some((steam_tile_id(1), notice)));
+            assert_eq!(g.pending_focus, Some(steam_tile_id(1)));
+            assert_eq!(g.select_index, Some(1));
+            assert!(g.pending_playback.is_none());
+        }
+        let (tx, rx) = oneshot::channel();
+        g.pending_playback = Some(PendingPlayback { origin, tile_source: Some(rec.join("gone.mp4")),
+            cancel: Arc::new(AtomicBool::new(false)), result: rx });
+        drop(tx);
+        assert_eq!(g.finish_playback(), Some((control_id(4), Some(t!("Clip playback worker stopped unexpectedly")))));
+    }
+
+    #[test]
+    fn trim_completion_refuses_source_alias_truncation_and_out_of_album_result() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("aurora_clip_42_100.mp4");
+        let out = root.path().join("aurora_clip_42_100_trim_0_1.mp4");
+        std::fs::write(&source, b"original synthetic recording").unwrap();
+        let before = recording::TrimSourceStamp::read(&source).unwrap();
+        std::fs::write(&out, b"new synthetic trim").unwrap();
+        let result = |output: &Path| TrimCompletion { source: source.clone(), before, output: output.to_owned() };
+        assert_eq!(result(&out).verified_path(), Ok(out.clone()));
+        assert!(result(&source).verified_path().is_err());
+        assert!(result(&root.path().join("other/foreign.mp4")).verified_path().is_err());
+        let alias = root.path().join("alias.mp4");
+        std::fs::hard_link(&source, &alias).unwrap();
+        let fresh = recording::TrimSourceStamp::read(&source).unwrap();
+        assert!(fresh.checked_output(&source, &alias).is_err());
+        std::fs::write(&source, b"x").unwrap();
+        assert!(result(&out).verified_path().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn natural_player_exit_releases_inherited_stderr_and_reaps_owned_leader() {
+        // A private helper inherited stderr; joining the reader before closing
+        // the player's group would wait for its full timeout after the leader exited.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 8 & exit 0"]);
+        let start = std::time::Instant::now();
+        assert!(run_clip_player(cmd, true, &AtomicBool::new(false)).is_ok());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // A dropped guard must also reap its own direct child, without the normal poll path.
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("8");
+        let child = ClipChild::spawn(cmd).unwrap();
+        let pid = child.child.id() as libc::pid_t;
+        drop(child);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]

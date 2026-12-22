@@ -20,6 +20,7 @@ use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, CloudReport, SteamId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui::{icons, widgets as w};
@@ -41,12 +42,10 @@ impl DriveLocation {
 
     /// Classify an installation path (and optional resolved mount point) as
     /// `Internal` vs `SD card`.
-    pub(crate) fn classify(install_dir: &Path, steam_root: &Path, mount_point: Option<&Path>) -> Self {
-        if mount_point.is_some_and(is_sd_card_path) || is_sd_card_path(install_dir) {
-            return Self::SdCard;
-        }
-        let _ = steam_root;
-        Self::Internal
+    pub(crate) fn classify(install_dir: &Path, _steam_root: &Path, mount_point: Option<&Path>) -> Self {
+        // The scanned mount wins over path labels. Neither a game title nor
+        // a folder below steamapps identifies the physical save source.
+        if is_sd_card_path(mount_point.unwrap_or(install_dir)) { Self::SdCard } else { Self::Internal }
     }
 
     pub(crate) fn for_install(app: &SteamApp, install_dir: &Path) -> Self {
@@ -67,6 +66,7 @@ impl DriveLocation {
 
 fn is_sd_card_path(path: &Path) -> bool {
     let raw = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let raw = raw.split("/steamapps/").next().unwrap_or(&raw);
     if raw.starts_with("/run/media/") || raw.starts_with("/media/") {
         return true;
     }
@@ -115,11 +115,12 @@ impl ConflictSummary {
         let mut cloud_file_count = 0usize;
         let mut cloud_latest_time = 0u64;
         let mut cloud_total_bytes = 0u64;
+        let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
         for c in &report.conflicts {
-            if report.files.iter().any(|f| f.name == c.name) {
+            if let Some(f) = remote.get(c.name.as_str()) {
                 cloud_file_count += 1;
-                cloud_latest_time = cloud_latest_time.max(c.cloud_time);
-                cloud_total_bytes = cloud_total_bytes.saturating_add(c.cloud_size);
+                cloud_latest_time = cloud_latest_time.max(f.time);
+                cloud_total_bytes = cloud_total_bytes.saturating_add(f.size);
             }
         }
 
@@ -131,7 +132,7 @@ impl ConflictSummary {
             cloud_latest_time,
             cloud_total_bytes,
             drive,
-            can_use_cloud: crate::offline_ui::can_restore_cloud(report),
+            can_use_cloud: cloud_file_count != 0 && report_ready(report),
         }
     }
 }
@@ -144,6 +145,7 @@ pub(crate) enum ConflictAction {
     KeepLocalUpload,
     UseCloudWithBackup,
     PlayWithoutSyncing,
+    CheckAgain,
 }
 
 impl ConflictAction {
@@ -153,6 +155,7 @@ impl ConflictAction {
             Self::KeepLocalUpload => t!("Keep local & upload"),
             Self::UseCloudWithBackup => t!("Use cloud & back up local first"),
             Self::PlayWithoutSyncing => t!("Play without syncing"),
+            Self::CheckAgain => t!("Refresh cloud files"),
         }
     }
 
@@ -162,6 +165,7 @@ impl ConflictAction {
             Self::KeepLocalUpload => icons::DESKTOP,
             Self::UseCloudWithBackup => icons::DOWNLOAD,
             Self::PlayWithoutSyncing => icons::PLAY,
+            Self::CheckAgain => icons::REFRESH,
         }
     }
 
@@ -171,6 +175,7 @@ impl ConflictAction {
             Self::KeepLocalUpload => paint::Kind::Primary,
             Self::UseCloudWithBackup => paint::Kind::Secondary,
             Self::PlayWithoutSyncing => paint::Kind::Muted,
+            Self::CheckAgain => paint::Kind::Secondary,
         }
     }
 }
@@ -267,9 +272,21 @@ pub(crate) fn file_display_name(name: &str, max_chars: usize) -> String {
 }
 
 fn report_ready(report: &CloudReport) -> bool {
-    let mut names = std::collections::BTreeSet::new();
-    !report.conflicts.is_empty() && report.errors.is_empty() && report.review.is_some()
-        && report.conflicts.iter().all(|c| !c.name.is_empty() && names.insert(c.name.as_str()))
+    if report.app_id == 0 || report.conflicts.is_empty() || !report.errors.is_empty() || report.review.is_none() {
+        return false;
+    }
+    let mut conflicts = BTreeMap::new();
+    if !report.conflicts.iter().all(|c| !c.name.trim().is_empty() && conflicts.insert(c.name.as_str(), c).is_none()) {
+        return false;
+    }
+    // Remote display names and backend object names must both be unambiguous
+    // for the selected rollback set. A genuinely local-only row needs neither.
+    let mut names = BTreeSet::new();
+    let mut objects = BTreeSet::new();
+    report.files.iter().all(|f| conflicts.get(f.name.as_str()).is_none_or(|c| {
+        !f.raw.trim().is_empty() && names.insert(f.name.as_str()) && objects.insert(f.raw.as_str())
+            && f.size == c.cloud_size && f.time == c.cloud_time
+    }))
 }
 
 /// Whether an explicit action can safely be applied to this report right now.
@@ -278,7 +295,7 @@ fn report_ready(report: &CloudReport) -> bool {
 pub(crate) fn action_allowed(action: ConflictAction, report: &CloudReport, held_launch: bool) -> bool {
     match action {
         ConflictAction::Cancel => true,
-        ConflictAction::KeepLocalUpload => report_ready(report) && report.conflicts.iter().all(|c| !c.name.is_empty()),
+        ConflictAction::KeepLocalUpload | ConflictAction::CheckAgain => report_ready(report),
         ConflictAction::UseCloudWithBackup => report_ready(report) && crate::offline_ui::can_restore_cloud(report),
         ConflictAction::PlayWithoutSyncing => held_launch && report_ready(report),
     }
@@ -361,7 +378,7 @@ impl ReviewSession {
 
     pub(crate) fn same_receipt(&self, owner: SteamId, app_id: AppId, report: &CloudReport) -> bool {
         self.owner == owner
-            && self.app_id == app_id
+            && self.app_id == app_id && report.app_id == app_id
             && match (&self.report.review, &report.review) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
@@ -375,11 +392,10 @@ impl ReviewSession {
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
         if let Some(res) = &self.resolving {
             let mut out = vec![ConflictAction::Cancel];
-            if res.error.is_some()
-                && action_allowed(res.action, &self.report, self.held_launch.is_some())
-                && res.action != ConflictAction::Cancel
-            {
-                out.push(res.action);
+            // An error is not a fresh overwrite receipt. The only retry we
+            // offer is a read-only check; its result needs a new decision.
+            if res.error.is_some() && report_ready(&self.report) {
+                out.push(ConflictAction::CheckAgain);
             }
             return out;
         }
@@ -412,6 +428,14 @@ impl ReviewSession {
     pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
         self.actions().contains(&action)
             && action_allowed(action, &self.report, self.held_launch.is_some())
+    }
+
+    fn admits_dispatch(&self, action: ConflictAction, owner: SteamId, live: bool, latest: Option<&CloudReport>) -> bool {
+        if action == ConflictAction::Cancel { return true }
+        if !live || owner == 0 || owner != self.owner || !self.can_apply(action) { return false }
+        action == ConflictAction::CheckAgain || latest.is_some_and(|r| {
+            report_ready(r) && self.same_receipt(owner, self.app_id, r)
+        })
     }
 
     /// Mouse/pointer hover may move focus only after the opening-frame guard,
@@ -544,7 +568,7 @@ impl ReviewModal {
     ) {
         match hold {
             Some((app_id, install_dir, report, args, drive)) => {
-                if owner == 0 || !report_ready(&report) {
+                if owner == 0 || app_id == 0 || report.app_id != app_id || install_dir.as_os_str().is_empty() || !report_ready(&report) {
                     if self.session.as_ref().is_some_and(|s| s.held_launch.is_some()) {
                         self.session = None;
                     }
@@ -581,6 +605,7 @@ impl ReviewModal {
     /// inline retry on error, or automatic refresh on `review_changed`.
     pub(crate) fn revalidate<'a>(
         &mut self,
+        frame: u64,
         owner: SteamId,
         live: bool,
         syncing: impl Fn(AppId) -> bool,
@@ -603,7 +628,11 @@ impl ReviewModal {
                 return;
             }
             if let Some(rep) = latest_report(session.app_id) {
-                if session.same_receipt(owner, session.app_id, rep) {
+                if rep.app_id != session.app_id {
+                    self.session = None;
+                    return;
+                }
+                if report_ready(rep) && session.same_receipt(owner, session.app_id, rep) {
                     return;
                 }
                 if !rep.errors.is_empty() {
@@ -613,16 +642,19 @@ impl ReviewModal {
                         .find(|(_, reason)| !reason.trim().is_empty())
                         .map(|(_, reason)| i18n::tr_dyn(reason))
                         .unwrap_or_else(|| t!("Could not sync cloud saves. Try again.").to_string());
-                    if let Some(res) = session.resolving.as_mut() {
+                    if let Some(res) = session.resolving.as_mut()
+                        && res.error.as_deref() != Some(msg.as_str()) {
                         res.error = Some(msg);
+                        session.focused = ConflictAction::Cancel;
+                        session.opened_frame = frame;
+                        session.confirm_latched = false;
                     }
-                    session.focused = ConflictAction::Cancel;
-                    session.confirm_latched = false;
                     return;
                 }
-                if !rep.conflicts.is_empty() && rep.review.is_some() {
+                if report_ready(rep) {
                     // Concurrent external mutation (`review_changed`): refresh diff with Cancel focused.
                     session.report = rep.clone();
+                    session.opened_frame = frame;
                     session.resolving = None;
                     session.focused = ConflictAction::Cancel;
                     session.confirm_latched = false;
@@ -742,6 +774,7 @@ pub(crate) fn sync_state(
     }
 
     bp.cloud_conflict.revalidate(
+        frame,
         owner,
         live,
         |id| app.state.cloud_syncing.contains(&id),
@@ -1235,7 +1268,14 @@ pub(crate) fn show(
     }
 
     if let Some(action) = chosen {
-        if !bp.cloud_conflict.session.as_ref().is_some_and(|s| s.can_apply(action)) {
+        // Sync state may have changed since the review took focus. Recheck
+        // at the actual controller/pointer dispatch, not just when drawing.
+        let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
+        if !bp.cloud_conflict.session.as_ref().is_some_and(|s| {
+            let idle = !f.app.state.cloud_syncing.contains(&s.app_id)
+                && f.app.state.playing != Some(s.app_id) && f.app.state.launching != Some(s.app_id);
+            s.admits_dispatch(action, f.app.state.steam_id, live && idle, f.app.state.cloud.get(&s.app_id))
+        }) {
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
             if let Some(session) = bp.cloud_conflict.session.as_mut() {
                 session.focused = ConflictAction::Cancel;
@@ -1256,6 +1296,15 @@ pub(crate) fn show(
                     && session.held_launch.is_some()
                 {
                     screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(session.app_id));
+                }
+            }
+            ConflictAction::CheckAgain => {
+                if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                    session.begin_resolving(ConflictAction::CheckAgain);
+                    f.app.client.send(client::Command::CloudSync {
+                        app_id: session.app_id, install_dir: session.install_dir.clone(),
+                        mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None,
+                    });
                 }
             }
             ConflictAction::KeepLocalUpload => {
@@ -1563,10 +1612,10 @@ mod tests {
         assert!(inert_request_sink(&modal, stale_pointer).is_empty());
 
         modal.session.as_mut().unwrap().resolving.as_mut().unwrap().error = Some("synthetic failure".into());
-        assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel, UseCloudWithBackup]);
+        assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel, CheckAgain]);
         assert!(inert_request_sink(&modal, stale_pointer).is_empty());
-        let retry = merge_review_pointer_choice(None, true, true, UseCloudWithBackup);
-        assert_eq!(inert_request_sink(&modal, retry), [UseCloudWithBackup]);
+        let retry = merge_review_pointer_choice(None, true, true, CheckAgain);
+        assert_eq!(inert_request_sink(&modal, retry), [CheckAgain]);
 
         modal.session.as_mut().unwrap().report.review = None;
         assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel]);
@@ -1773,14 +1822,14 @@ mod tests {
         assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
 
         // Switching accounts or going offline closes the modal safely.
-        modal.revalidate(owner + 1, true, |_| false, None, None, |_| Some(&report));
+        modal.revalidate(50, owner + 1, true, |_| false, None, None, |_| Some(&report));
         assert!(!modal.is_open());
 
         // Manual review closes if the underlying report receipt changes or conflicts clear.
         modal.open_manual(owner, 440, dir, report.clone(), DriveLocation::SdCard, 20);
         assert!(modal.is_open());
         let newer = sample_report(true);
-        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&newer));
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(&newer));
         assert!(!modal.is_open());
     }
 
@@ -1996,31 +2045,31 @@ mod tests {
         };
 
         let mut modal = make();
-        modal.revalidate(owner + 1, true, |_| false, None, None, |_| Some(&report));
+        modal.revalidate(50, owner + 1, true, |_| false, None, None, |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(0, true, |_| false, None, None, |_| Some(&report));
+        modal.revalidate(50, 0, true, |_| false, None, None, |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(owner, false, |_| false, None, None, |_| Some(&report));
+        modal.revalidate(50, owner, false, |_| false, None, None, |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(owner, true, |id| id == 440, None, None, |_| Some(&report));
+        modal.revalidate(50, owner, true, |id| id == 440, None, None, |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(owner, true, |_| false, Some(440), None, |_| Some(&report));
+        modal.revalidate(50, owner, true, |_| false, Some(440), None, |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(owner, true, |_| false, None, Some(440), |_| Some(&report));
+        modal.revalidate(50, owner, true, |_| false, None, Some(440), |_| Some(&report));
         assert!(!modal.is_open());
 
         let mut modal = make();
-        modal.revalidate(owner, true, |_| false, None, None, |_| None);
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| None);
         assert!(!modal.is_open());
 
         let newer = sample_report(true);
@@ -2029,13 +2078,13 @@ mod tests {
         errored.errors.push(("a".into(), "failed".into()));
         for bad in [&newer, &empty, &errored] {
             let mut modal = make();
-            modal.revalidate(owner, true, |_| false, None, None, |_| Some(bad));
+            modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(bad));
             assert!(!modal.is_open());
         }
 
         // The unchanged receipt stays open.
         let mut modal = make();
-        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&report));
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(&report));
         assert!(modal.is_open());
 
         // Invalid reports never open a manual review.
@@ -2205,22 +2254,22 @@ mod tests {
         modal.session.as_mut().unwrap().begin_resolving(ConflictAction::UseCloudWithBackup);
 
         // Stays open while sync is in flight.
-        modal.revalidate(owner, true, |id| id == 440, None, None, |_| Some(&report));
+        modal.revalidate(50, owner, true, |id| id == 440, None, None, |_| Some(&report));
         assert!(modal.is_open());
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // On RPC error, stays open with error message and Cancel default-focused, offering Retry.
         let mut errored = CloudReport { app_id: 440, ..Default::default() };
         errored.errors.push((String::new(), "Temporary network timeout".into()));
-        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&errored));
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(&errored));
         assert!(modal.is_open());
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
         let actions = modal.session.as_ref().unwrap().actions();
-        assert_eq!(actions, vec![ConflictAction::Cancel, ConflictAction::UseCloudWithBackup]);
+        assert_eq!(actions, vec![ConflictAction::Cancel, ConflictAction::CheckAgain]);
 
         // On concurrent refresh (`review_changed` with new receipt), resets to interactive diff with Cancel focused.
         let refreshed = sample_report(true);
-        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&refreshed));
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(&refreshed));
         assert!(modal.is_open());
         assert!(modal.session.as_ref().unwrap().resolving.is_none());
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
@@ -2228,7 +2277,7 @@ mod tests {
         // On clean resolution (0 conflicts, 0 errors), closes automatically.
         modal.session.as_mut().unwrap().begin_resolving(ConflictAction::UseCloudWithBackup);
         let done = CloudReport { app_id: 440, downloaded: 1, ..Default::default() };
-        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&done));
+        modal.revalidate(50, owner, true, |_| false, None, None, |_| Some(&done));
         assert!(!modal.is_open());
     }
 
@@ -2241,6 +2290,67 @@ mod tests {
         let mut report = sample_report(true);
         report.review = None;
         assert_eq!(cloud_restore_choice(&report), client::cloud::ConflictChoice::Cancel);
+    }
+
+    #[test]
+    fn a_new_connection_or_failed_restore_never_inherits_overwrite_consent() {
+        use ConflictAction::*;
+        let original = sample_report(true);
+        let current = sample_report(true); // same app and bytes, different receipt
+        let mut modal = ReviewModal::default();
+        modal.open_manual(17, 440, "synthetic/game".into(), original.clone(), DriveLocation::Internal, 2);
+        let s = modal.session.as_ref().unwrap();
+        for action in [UseCloudWithBackup, KeepLocalUpload] {
+            assert!(!s.admits_dispatch(action, 17, false, Some(&original)));
+            assert!(!s.admits_dispatch(action, 23, true, Some(&original)));
+            assert!(!s.admits_dispatch(action, 17, true, Some(&current)));
+            assert!(!s.admits_dispatch(action, 17, true, None));
+            assert!(s.admits_dispatch(action, 17, true, Some(&original)));
+        }
+        modal.session.as_mut().unwrap().begin_resolving(UseCloudWithBackup);
+        let mut failed = CloudReport { app_id: 440, ..Default::default() };
+        failed.errors.push(("synthetic".into(), "backup failed".into()));
+        modal.revalidate(8, 17, true, |_| false, None, None, |_| Some(&failed));
+        let s = modal.session.as_ref().unwrap();
+        assert_eq!(s.focused, Cancel);
+        assert_eq!(s.actions(), [Cancel, CheckAgain]);
+        assert!(!s.admits_dispatch(UseCloudWithBackup, 17, true, Some(&original)));
+        assert!(!s.admits_dispatch(CheckAgain, 17, false, Some(&failed)));
+        assert!(s.admits_dispatch(CheckAgain, 17, true, Some(&failed)));
+        modal.revalidate(9, 17, true, |_| false, None, None, |_| Some(&current));
+        assert_eq!(modal.focused(), Some(Cancel));
+        modal.handle_press(Press::Move(Dir::Right), 9);
+        assert_eq!(modal.handle_press(Press::A, 9), None);
+        assert_eq!(modal.handle_press(Press::A, 10), Some(KeepLocalUpload));
+    }
+
+    #[test]
+    fn mixed_summary_binds_the_drive_and_requires_unambiguous_rollback_targets() {
+        let game = Path::new("/home/test/library/steamapps/common/My SDCard Game");
+        let root = Path::new("/home/test");
+        assert_eq!(DriveLocation::classify(game, root, None), DriveLocation::Internal);
+        assert_eq!(DriveLocation::classify(game, root, Some(Path::new("/run/media/test/card"))), DriveLocation::SdCard);
+        let alias = Path::new("/media/sdcard/steamapps/common/G");
+        assert_eq!(DriveLocation::classify(alias, root, Some(Path::new("/"))), DriveLocation::Internal);
+        let r = sample_report(false);
+        let summary = ConflictSummary::from_report(&r, DriveLocation::SdCard);
+        assert_eq!((summary.local_file_count, summary.cloud_file_count, summary.drive), (2, 1, DriveLocation::SdCard));
+        assert!(summary.can_use_cloud);
+        assert_eq!(cloud_restore_choice(&r), client::cloud::ConflictChoice::PerFile {
+            keep_cloud: vec!["saves/slot1.sav".into()], keep_local: vec!["profile.dat".into()],
+        });
+        for kind in 0..4 {
+            let mut bad = sample_report(true);
+            match kind {
+                0 => bad.files.push(bad.files[0].clone()),
+                1 => { let same_object = bad.files[0].raw.clone(); bad.files[1].raw = same_object; }
+                2 => bad.files[0].raw.clear(),
+                _ => bad.files[0].size += 1,
+            }
+            assert!(!ConflictSummary::from_report(&bad, DriveLocation::Internal).can_use_cloud);
+            assert_eq!(cloud_restore_choice(&bad), client::cloud::ConflictChoice::Cancel);
+            assert!(!action_allowed(ConflictAction::KeepLocalUpload, &bad, false));
+        }
     }
 
     #[test]

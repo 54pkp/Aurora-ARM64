@@ -422,13 +422,20 @@ impl HostSafetyPolicy {
         Self::base_access(plugin_name, method, args)
     }
 
+    fn is_vela_npu_update_status(plugin_name: &str, method: &str) -> bool {
+        plugin_name == "Vela" && matches!(method, "npu_update_status" | "get_npu_update_status")
+    }
+
     /// Per-call native confirmation is still available. Never treat these as
     /// silent reads, even when a reviewed-reads table contains their names.
     /// Armada 0.1.0 builds its initial snapshot through system helpers and
     /// privileged IPC outside the bundle fingerprint; empty args are not an
     /// attestation that those components only read.
     pub(in super::super) fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
-        matches!(
+        // Vela 0.25.1 status(false), including the default, can invoke an
+        // external privileged readiness helper. It is not a cache-only read;
+        // the alternate getter spelling has no independently reviewed backend.
+        Self::is_vela_npu_update_status(plugin_name, method) || matches!(
             (plugin_name, method),
             ("LSFG-VK + SGSR", "get_panel_state") | ("Armada Control", "get_initial_config")
         )
@@ -950,6 +957,16 @@ impl Session {
                 [] | [Value::Bool(true)] => Access::Confirm,
                 _ => Access::Denied,
             };
+        }
+        if HostSafetyPolicy::is_vela_npu_update_status(&plugin.name, method) {
+            // Reject malformed calls even with a one-shot approval. The two
+            // documented shapes still need native review on every call.
+            if plugin.version == "0.25.1" && plugin.api_version == 1 && !plugin.root
+                && !matches!(args, [] | [Value::Bool(_)])
+            {
+                return Access::Denied;
+            }
+            return access;
         }
         // The offline Vela snapshot projects cached settings, but this Session
         // cannot attest that the running backend and imported modules match it.

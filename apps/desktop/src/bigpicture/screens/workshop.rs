@@ -89,6 +89,13 @@ enum ChangeError {
     Unsubscribe,
 }
 
+enum PendingChange {
+    Subscribe,
+    Keep,
+    // Only a previously present item in the same observed library can disappear.
+    Delete(Option<(PathBuf, u64)>),
+}
+
 #[derive(Default)]
 struct Record {
     app: AppId,
@@ -102,6 +109,9 @@ struct Record {
     change: Option<bool>,
     change_error: Option<ChangeError>,
     download: Option<bool>,
+    pending: Option<PendingChange>,
+    kept_files: bool,
+    ignore_next_sync: bool,
 }
 
 impl Record {
@@ -120,7 +130,9 @@ impl Record {
                 ChangeError::Unsubscribe => t!("Unsubscribe failed"),
             };
         }
-        if self.subscription() == Some(false) {
+        if self.subscription() == Some(false) && self.kept_files {
+            t!("Unsubscribed. Local files were kept.")
+        } else if self.subscription() == Some(false) {
             t!("Unsubscribed")
         } else if self.download == Some(false) {
             t!("Last download failed")
@@ -188,6 +200,53 @@ impl LocalInventory {
         !meta.file_type().is_symlink()
     }
 
+    /// Accept only the bounded numeric record written by client::workshop::Record::save.
+    /// A remote unsubscribe can succeed while the local record commit fails.
+    fn saved_record_ids(text: &str, app: AppId) -> Option<BTreeSet<u64>> {
+        fn number(s: &str) -> Option<u64> { s.strip_prefix('"')?.strip_suffix('"')?.parse().ok() }
+        fn field(s: &str, key: &str) -> Option<u64> {
+            let mut parts = s.split_ascii_whitespace();
+            if parts.next()? != key { return None; }
+            let value = number(parts.next()?)?;
+            parts.next().is_none().then_some(value)
+        }
+        fn section<'a>(lines: &mut impl Iterator<Item = &'a str>, key: &str, fields: &[&str]) -> Option<BTreeSet<u64>> {
+            if lines.next()? != key || lines.next()? != "{" { return None; }
+            let mut ids = BTreeSet::new();
+            loop {
+                let line = lines.next()?;
+                if line == "}" { return Some(ids); }
+                let id = number(line)?;
+                if id == 0 || !ids.insert(id) || lines.next()? != "{" { return None; }
+                for key in fields { field(lines.next()?, key)?; }
+                if lines.next()? != "}" { return None; }
+            }
+        }
+        let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+        if lines.next()? != r#""AppWorkshop""# || lines.next()? != "{"
+            || field(lines.next()?, r#""appid""#)? != u64::from(app) { return None; }
+        for k in [r#""SizeOnDisk""#, r#""NeedsUpdate""#, r#""NeedsDownload""#, r#""TimeLastUpdated""#, r#""TimeLastAppRan""#] {
+            field(lines.next()?, k)?;
+        }
+        let installed = section(&mut lines, r#""WorkshopItemsInstalled""#, &[r#""size""#, r#""timeupdated""#, r#""manifest""#])?;
+        let details = section(&mut lines, r#""WorkshopItemDetails""#, &[r#""manifest""#, r#""timeupdated""#, r#""timetouched""#, r#""subscribedby""#])?;
+        (installed == details && lines.next()? == "}" && lines.next().is_none()).then_some(installed)
+    }
+
+    fn after_delete(library: &Path, app: AppId) -> Option<Self> {
+        let mut after = Self::scan(library, app)?;
+        let record = library.join("steamapps/workshop").join(format!("appworkshop_{app}.acf"));
+        let meta = std::fs::symlink_metadata(&record).ok()?;
+        if !meta.is_file() || !Self::plain(&meta) || meta.len() > 8 * 1024 * 1024 { return None; }
+        use std::io::Read;
+        let mut raw = String::new();
+        std::fs::File::open(record).ok()?.take(8 * 1024 * 1024 + 1).read_to_string(&mut raw).ok()?;
+        if raw.len() > 8 * 1024 * 1024 { return None; }
+        // A leftover record or an unreadable/ambiguous manifest is not proof of removal.
+        after.entries.extend(Self::saved_record_ids(&raw, app)?);
+        Some(after)
+    }
+
     fn scan(library: &Path, app: AppId) -> Option<Self> {
         use std::{fs, io::ErrorKind};
         const MAX_ENTRIES: usize = 32_768;
@@ -228,7 +287,8 @@ impl LocalInventory {
     }
 }
 
-// One cached (app, library) and at most one worker for this account's History.
+// One cached (app, library), with at most one ordinary scan and one read-only
+// post-delete verification in flight for this account.
 // A retired key/epoch cannot deliver its result into a different view.
 #[derive(Default)]
 struct LocalInventoryCache {
@@ -237,9 +297,62 @@ struct LocalInventoryCache {
     waiting: Option<(u64, mpsc::Receiver<Option<LocalInventory>>)>,
     ready: bool,
     result: Option<LocalInventory>,
+    delete_ids: BTreeSet<u64>,
+    verified_deleted: BTreeSet<u64>,
+    verifying: Option<(u64, BTreeSet<u64>, mpsc::Receiver<Option<LocalInventory>>)>,
 }
 
 impl LocalInventoryCache {
+    fn before_delete(&self, app: AppId, id: u64) -> Option<(PathBuf, u64)> {
+        let (a, library) = self.key.as_ref()?;
+        let snapshot = self.snapshot(app)?;
+        (*a == app && snapshot.state(id) == Some(true))
+            .then(|| (library.clone(), self.epoch))
+    }
+
+    fn cancel_delete_check(&mut self, id: u64) {
+        self.delete_ids.remove(&id);
+        self.verified_deleted.remove(&id);
+        if let Some((_, checking, _)) = &mut self.verifying { checking.remove(&id); }
+    }
+
+    fn verify_delete(&mut self, app: AppId, id: u64, before: Option<(PathBuf, u64)>) {
+        if before.is_some() && self.before_delete(app, id) == before { self.delete_ids.insert(id); }
+    }
+
+    fn poll_delete_checks(&mut self, ctx: &egui::Context) {
+        if let Some((_, _, rx)) = &self.verifying {
+            let result = match rx.try_recv() {
+                Ok(snapshot) => snapshot,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            let (epoch, ids, _) = self.verifying.take().unwrap();
+            // Remote unsubscribe success is not a local deletion receipt. Publish
+            // only confirmed disappearances, never clear the whole inventory.
+            if epoch == self.epoch && let (Some(after), Some(live)) = (result, &mut self.result) {
+                for id in ids {
+                    if after.state(id) == Some(false) {
+                        live.entries.remove(&id);
+                        live.installed.remove(&id);
+                        self.verified_deleted.insert(id);
+                    }
+                }
+            }
+        }
+        if self.delete_ids.is_empty() { return; }
+        let Some((app, library)) = self.key.clone() else { return };
+        let ids = std::mem::take(&mut self.delete_ids);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        if std::thread::Builder::new().name("workshop-verify-removal".into()).spawn(move || {
+            let _ = tx.send(LocalInventory::after_delete(&library, app));
+            ctx.request_repaint();
+        }).is_ok() {
+            self.verifying = Some((self.epoch, ids, rx));
+        }
+    }
+
     fn snapshot(&self, app: AppId) -> Option<&LocalInventory> {
         self.key.as_ref().filter(|(a, _)| *a == app)?;
         self.result.as_ref()
@@ -255,6 +368,8 @@ impl LocalInventoryCache {
         self.epoch = self.epoch.wrapping_add(1);
         self.ready = false;
         self.result = None;
+        self.delete_ids.clear();
+        self.verified_deleted.clear();
     }
 
     fn observe(&mut self, ctx: &egui::Context, app: AppId, library: Option<&Path>) {
@@ -262,6 +377,7 @@ impl LocalInventoryCache {
             self.key = library.map(|p| (app, p.to_owned()));
             self.reset();
         }
+        self.poll_delete_checks(ctx);
         if let Some((epoch, rx)) = &self.waiting {
             let result = match rx.try_recv() {
                 Ok(result) => result,
@@ -299,6 +415,7 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), (), 96>,
     list_anchor: Option<ListAnchor>,
     dependency: Option<DependencyLink>,
+    dependency_path: Vec<u64>,
     restore_on_list: bool,
     // Interactive catalog / search / action state (scoped to `catalog_app` and `owner`).
     active_tab: WorkshopTab,
@@ -321,7 +438,7 @@ pub(crate) struct History {
     sub_loading: bool,
     sub_loaded: bool,
     detail_requested: std::collections::HashSet<(AppId, u64)>,
-    confirm_unsubscribe: Option<(SteamId, AppId, u64)>,
+    confirm_unsubscribe: Option<UnsubscribeTarget>,
     sync_in_flight: Option<AppId>,
 }
 
@@ -389,7 +506,7 @@ impl UnsubscribeChoice {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UnsubscribeTarget {
     owner: SteamId,
     app: AppId,
@@ -664,6 +781,8 @@ impl History {
         self.sub_loaded = false;
         self.detail_requested.clear();
         self.confirm_unsubscribe = None;
+        self.dependency = None;
+        self.dependency_path.clear();
     }
 
     fn allocate_req(&mut self) -> u64 {
@@ -738,6 +857,43 @@ impl History {
         None
     }
 
+    fn track_command(&mut self, target: UnsubscribeTarget, command: Command) -> Option<Command> {
+        let UnsubscribeTarget { owner, app, item } = target;
+        if owner == 0 || owner != self.owner || app == 0 || item == 0
+            || self.blocked.contains_key(&(app, item))
+            || self.items.get(&item).is_some_and(|r| (r.app != 0 && r.app != app) || r.pending.is_some())
+        { return None; }
+        let change = match &command {
+            Command::UnsubscribeWorkshop { app_id, file_id } if (*app_id, *file_id) == (app, item) =>
+                PendingChange::Keep,
+            Command::UnsubscribeWorkshopAndDeleteLocal { owner: who, app_id, file_id }
+                if (*who, *app_id, *file_id) == (owner, app, item) =>
+                PendingChange::Delete(self.local_inventory.before_delete(app, item)),
+            Command::WorkshopSubscribe { app_id, file_id } if (*app_id, *file_id) == (app, item) =>
+                PendingChange::Subscribe,
+            _ => return None,
+        };
+        self.local_inventory.cancel_delete_check(item);
+        let row = self.items.get_or_default(item);
+        row.app = app;
+        if matches!(change, PendingChange::Subscribe) {
+            row.download = None;
+            row.kept_files = false;
+            row.ignore_next_sync = self.sync_in_flight == Some(app);
+        }
+        row.change_error = None;
+        row.pending = Some(change);
+        Some(command)
+    }
+
+    fn refresh_verified_deletions(&mut self, app: AppId) {
+        if !self.local_inventory.key.as_ref().is_some_and(|(game, _)| *game == app) { return; }
+        for id in std::mem::take(&mut self.local_inventory.verified_deleted) {
+            self.detail_requested.remove(&(app, id));
+            if let Some(row) = self.items.get_mut(&id).filter(|r| r.app == app) { row.download = None; }
+        }
+    }
+
     fn hide(&mut self, app: AppId, file: u64) {
         self.blocked.insert((app, file), ());
         self.items.retain(|id, row| *id != file || (row.app != 0 && row.app != app));
@@ -791,19 +947,18 @@ impl History {
                 let same_app = |child: &&client::hub::FileEntry| {
                     child.id != 0 && child.id != e.id && child.app_id == e.app_id
                 };
-                // Filter unsafe duplicates before picking any display title.
-                for child in item.required.iter().filter(same_app).filter(|c| c.mature || c.spoiler) {
-                    self.hide(e.app_id, child.id);
-                }
+                // A duplicate flagged later in this response must hide every copy,
+                // even if the bounded visibility cache evicts the first one.
+                let hidden: BTreeSet<_> = item.required.iter().filter(same_app)
+                    .filter(|c| c.mature || c.spoiler).map(|c| c.id).collect();
+                for &id in &hidden { self.hide(e.app_id, id); }
                 let mut related = Vec::<(u64, String)>::new();
                 for child in item.required.iter().filter(same_app) {
-                    if child.mature || child.spoiler || self.blocked.contains_key(&(e.app_id, child.id))
+                    if hidden.contains(&child.id) || self.blocked.contains_key(&(e.app_id, child.id))
                         || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
                     if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
                         if name.is_empty() { *name = title(&child.title); }
-                    } else if related.len() < 32 && !item.required.iter().any(|c| {
-                        c.id == child.id && c.app_id == e.app_id && (c.mature || c.spoiler)
-                    }) {
+                    } else if related.len() < 32 {
                         related.push((child.id, title(&child.title)));
                     }
                 }
@@ -846,14 +1001,23 @@ impl History {
                 }
                 let sub = matches!(event, Event::WorkshopSubscribed { .. });
                 let row = self.items.get_or_default(*file_id);
-                if sub && row.change == Some(false) {
-                    // Re-subscribing after an explicit unsubscribe invalidates prior transfer state.
-                    row.download = None;
+                let pending = row.pending.take();
+                if sub {
+                    if row.change == Some(false) || matches!(pending, Some(PendingChange::Subscribe)) {
+                        row.download = None;
+                    }
+                    row.kept_files = false;
+                    self.local_inventory.cancel_delete_check(*file_id);
+                } else {
+                    row.kept_files = matches!(pending, Some(PendingChange::Keep));
+                    if let Some(PendingChange::Delete(before)) = pending {
+                        self.local_inventory.verify_delete(known, *file_id, before);
+                    }
                 }
                 row.change = Some(sub);
                 row.change_error = None;
                 self.sub_loaded = false;
-                if self.confirm_unsubscribe.is_some_and(|(_, _, id)| id == *file_id) {
+                if self.confirm_unsubscribe.is_some_and(|target| target.item == *file_id) {
                     self.confirm_unsubscribe = None;
                 }
             }
@@ -884,6 +1048,7 @@ impl History {
                     ChangeError::Unsubscribe
                 };
                 if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app == known) {
+                    row.pending = None;
                     row.change_error = Some(err);
                 }
             }
@@ -906,8 +1071,14 @@ impl History {
                         if self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != *app_id) { continue; }
                         let row = self.items.get_or_default(id);
                         row.app = *app_id;
-                        row.download = Some(ok);
+                        if !row.ignore_next_sync && !matches!(row.pending, Some(PendingChange::Subscribe))
+                            && row.change != Some(false) {
+                            row.download = Some(ok);
+                        }
                     }
+                }
+                for row in self.items.values_mut().filter(|r| r.app == *app_id) {
+                    row.ignore_next_sync = false;
                 }
             }
             _ => {}
@@ -945,14 +1116,18 @@ impl History {
     }
 
     fn visible_dependencies(&self, app: AppId, parent: u64) -> impl Iterator<Item = (u64, &str)> {
+        let ancestors = self.dependency_path.iter().position(|id| *id == parent)
+            .map_or(&[][..], |i| &self.dependency_path[..=i]);
+        let mut seen = BTreeSet::new();
         self.detail(app, parent).into_iter().flat_map(|item| &item.related)
-            .filter(move |&(child, _)| !self.blocked.contains_key(&(app, *child))
+            .filter(move |&(child, _)| *child != 0 && *child != parent && !ancestors.contains(child)
+                && seen.insert(*child) && !self.blocked.contains_key(&(app, *child))
                 && !self.items.get(child).is_some_and(|r| r.app != 0 && r.app != app))
             .map(|(child, name)| (*child, name.as_str()))
     }
 
     fn dependency_context(&self, app: AppId, id: u64) -> Option<(u64, &str)> {
-        let link = self.dependency.filter(|link| link.app == app && link.child == id)?;
+        let link = self.dependency.filter(|link| link.app == app && link.child == id && id != link.parent)?;
         // Revalidate on every frame, including after a refresh or eviction.
         self.visible_dependencies(app, link.parent)
             .find(|&(child, _)| child == id)
@@ -966,6 +1141,7 @@ impl History {
                 let label = cached.map_or(name, |r| r.display_title(name)).to_owned();
                 let local = self.local_inventory.snapshot(app).and_then(|disk| disk.state(child));
                 let state = match (self.is_subscribed_in_view(app, child), local) {
+                    (Some(false), _) if cached.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
                     (Some(false), _) => t!("Unsubscribed"),
                     (Some(true), Some(false)) => t!("Subscribed; awaiting download or sync"),
                     (Some(true), Some(true)) => t!("Subscribed and installed locally"),
@@ -1090,10 +1266,78 @@ fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
     bp.focus.by_pointer = false;
 }
 
-fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) {
-    // Dependencies can form cycles. Keep a single detail page above the list.
-    bp.workshop.dependency = Some(link);
-    bp.replace_top(Page::Workshop(bp.workshop.owner, link.app, Some(link.child)), now);
+const MAX_DEPENDENCY_DEPTH: usize = 32;
+// Published file IDs are nonzero. Only the local confirmation route may use
+// this sentinel; it returns before all catalog/detail/sync dispatch below.
+const UNSUBSCRIBE_REVIEW: u64 = 0;
+
+fn subscription_row(target: UnsubscribeTarget) -> Id {
+    Id::unique(("ws-toggle-sub", target.owner, target.app, target.item))
+}
+
+fn begin_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, now: f64) {
+    if target.item == 0 || bp.page() != Page::Workshop(target.owner, target.app, Some(target.item)) { return; }
+    bp.focus.current = Some(subscription_row(target));
+    bp.focus.by_pointer = false;
+    bp.open(Page::Workshop(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW)), now);
+    bp.workshop.confirm_unsubscribe = Some(target);
+    let cancel = UnsubscribeChoice::Cancel.focus_id(target);
+    bp.focus.current = Some(cancel);
+    bp.preferred = Some(cancel);
+    bp.focus.moved = true;
+}
+
+fn review_target(bp: &BigPicture, owner: SteamId, app: AppId) -> Option<UnsubscribeTarget> {
+    let target = bp.workshop.confirm_unsubscribe?;
+    (target.owner == owner && target.owner == bp.workshop.owner && target.app == app && target.item != 0
+        && bp.page() == Page::Workshop(owner, app, Some(UNSUBSCRIBE_REVIEW))
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Workshop(owner, app, Some(target.item))))
+        .then_some(target)
+}
+
+fn finish_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, decision: UnsubscribeDecision, now: f64) -> Option<Command> {
+    if review_target(bp, target.owner, target.app) != Some(target) { return None; }
+    bp.workshop.confirm_unsubscribe = None;
+    bp.back(now);
+    bp.focus.current = Some(subscription_row(target));
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    match decision {
+        UnsubscribeDecision::Cancel => None,
+        UnsubscribeDecision::Send(command) => bp.workshop.track_command(target, command),
+    }
+}
+
+fn dependency_row_id(owner: SteamId, link: DependencyLink) -> Id {
+    Id::unique(("ws-related", owner, link.app, link.parent, link.child))
+}
+
+fn sync_dependency_path(bp: &mut BigPicture, owner: SteamId, app: AppId) {
+    let mut path: Vec<_> = bp.stack.iter().rev().map_while(|page| match page {
+        Page::Workshop(who, game, Some(id)) if *who == owner && *game == app && *id != 0 => Some(*id),
+        _ => None,
+    }).take(MAX_DEPENDENCY_DEPTH).collect();
+    path.reverse();
+    bp.workshop.dependency = match path.as_slice() {
+        [.., parent, child] => Some(DependencyLink { app, parent: *parent, child: *child }),
+        _ => None,
+    };
+    bp.workshop.dependency_path = path;
+}
+
+fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) -> bool {
+    let owner = bp.workshop.owner;
+    if owner == 0 || bp.page() != Page::Workshop(owner, link.app, Some(link.parent)) { return false; }
+    sync_dependency_path(bp, owner, link.app);
+    if bp.workshop.dependency_path.len() >= MAX_DEPENDENCY_DEPTH
+        || bp.workshop.dependency_path.contains(&link.child)
+        || !bp.workshop.visible_dependencies(link.app, link.parent).any(|(id, _)| id == link.child)
+    { return false; }
+    bp.focus.current = Some(dependency_row_id(owner, link));
+    bp.focus.by_pointer = false;
+    bp.open(Page::Workshop(owner, link.app, Some(link.child)), now);
+    sync_dependency_path(bp, owner, link.app);
+    true
 }
 
 fn finish_list(bp: &mut BigPicture, activated: Option<ListAnchor>, now: f64, height: f32) -> f32 {
@@ -1322,7 +1566,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         return 0.0;
     }
     bp.workshop.reset_catalog_for_app(app);
-    let active = bp.active
+    // B/Esc already popped the isolated review in the shared navigation router.
+    // Discard its activation for this frame instead of replaying it on the detail.
+    let review_closed = selected != Some(UNSUBSCRIBE_REVIEW) && bp.workshop.confirm_unsubscribe.take().is_some();
+    let active = bp.active && !review_closed
         && ui.ctx().current_pass_index() == 0
         && ui.is_enabled()
         && !bp.launch_dialog
@@ -1340,6 +1587,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let back_id = Id::unique(("ws-back", owner, app, selected));
     bp.preferred = Some(back_id);
 
+    if selected == Some(UNSUBSCRIBE_REVIEW) {
+        let Some(target) = review_target(bp, owner, app).filter(|t| access == AccessState::Ready
+            && bp.workshop.is_subscribed_in_view(app, t.item) == Some(true)) else {
+            bp.workshop.confirm_unsubscribe = None;
+            bp.back(f.now);
+            return 0.0;
+        };
+        bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
+        let (bottom, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &f.t, f.is_steam_skin(),
+            pos2(x, y), rw, s, target, access, online, active);
+        if let Some(decision) = decision {
+            if let Some(command) = finish_unsubscribe(bp, target, decision, f.now) { f.app.client.send(command); }
+            ui.ctx().request_repaint();
+        }
+        return bottom - top + 24.0 * s;
+    }
     if access == AccessState::Unauthenticated {
         if ws_row(bp, ui, f, back_id, rect(y), icons::CARET_LEFT, t!("Back"), "").activated && active {
             bp.back(f.now);
@@ -1413,6 +1676,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
     if let Some(id) = selected {
         bp.workshop.search_osk_open = false;
+        sync_dependency_path(bp, owner, app);
+        // Observe only the selected installation in a healthy library. Even a
+        // leaf item needs pre-delete evidence; no other installation is probed.
+        let mut copies = f.app.local.games.iter().filter(|game| game.app_id == app).map(|game| &game.library);
+        let library = copies.next().filter(|library| library.is_absolute()
+            && copies.all(|other| other == *library) && f.app.local.libraries.contains(*library)
+            && !f.app.local.incomplete_scans.contains(*library)).map(PathBuf::as_path);
+        bp.workshop.local_inventory.observe(ui.ctx(), app, library);
+        bp.workshop.refresh_verified_deletions(app);
         if online && bp.workshop.detail_requested.insert((app, id)) {
             f.app.client.send(Command::Hub(hub::Request::Item {
                 file_id: id,
@@ -1429,6 +1701,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let sub_state = bp.workshop.is_subscribed_in_view(app, id);
         let status_label = match sub_state {
             Some(true) => t!("Subscribed"),
+            Some(false) if detail.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
             Some(false) => t!("Unsubscribed"),
             None => t!("Subscription unknown"),
         };
@@ -1465,6 +1738,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             header.push_str(&format!(" · {size_str}"));
         }
         caption(ui, f, &mut y, &header);
+        if let Some(installed) = bp.workshop.local_inventory.snapshot(app).and_then(|disk| disk.state(id)) {
+            caption(ui, f, &mut y, if installed { t!("Installed locally") } else { t!("Not installed") });
+        }
 
         if !desc_text.is_empty() {
             let desc_col = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text };
@@ -1481,62 +1757,38 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
 
         // Subscribe / Cancel-default Unsubscribe action controls.
-        let confirming_unsub = bp.workshop.confirm_unsubscribe == Some((owner, app, id));
-        if confirming_unsub {
+        {
             let target = UnsubscribeTarget { owner, app, item: id };
-            bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
-            let steam = f.is_steam_skin();
-            let (bottom, decision) = draw_unsubscribe_confirmation(
-                ui, &mut bp.focus, &f.t, steam, pos2(x, y), rw, s, target, access, online, active,
-            );
-            if let Some(decision) = decision {
-                bp.workshop.confirm_unsubscribe = None;
-                if let UnsubscribeDecision::Send(command) = decision {
-                    f.app.client.send(command);
-                }
-                ui.ctx().request_repaint();
-            }
-            y = bottom + 14.0 * s;
-        } else {
-            let sub_btn_id = Id::unique(("ws-toggle-sub", owner, app, id));
+            let sub_btn_id = subscription_row(target);
+            let pending = detail.is_some_and(|r| r.pending.is_some());
             let (btn_icon, btn_label, btn_kind, is_unsub) = if sub_state == Some(true) {
                 (
                     Some(icons::MINUS),
                     t!("Unsubscribe"),
-                    if online { paint::Kind::Danger } else { paint::Kind::Muted },
+                    if online && !pending { paint::Kind::Danger } else { paint::Kind::Muted },
                     true,
                 )
             } else {
                 (
                     Some(icons::PLUS),
                     t!("Subscribe"),
-                    if online { paint::Kind::Play } else { paint::Kind::Muted },
+                    if online && !pending { paint::Kind::Play } else { paint::Kind::Muted },
                     false,
                 )
             };
             let actions = [(sub_btn_id, btn_icon, btn_label, btn_kind)];
-            if let Some(0) = draw_pill_row(bp, ui, f, x, rw, &mut y, &actions) && active && online {
+            if let Some(0) = draw_pill_row(bp, ui, f, x, rw, &mut y, &actions) && active && online && !pending {
                 if is_unsub {
-                    bp.workshop.confirm_unsubscribe = Some((owner, app, id));
-                    bp.focus.current = Some(UnsubscribeChoice::Cancel.focus_id(UnsubscribeTarget { owner, app, item: id }));
-                    bp.focus.by_pointer = false;
-                } else {
-                    f.app.client.send(Command::WorkshopSubscribe { app_id: app, file_id: id });
+                    begin_unsubscribe(bp, target, f.now);
+                    ui.ctx().request_repaint();
+                    return y - top + 24.0 * s;
+                } else if let Some(command) = bp.workshop.track_command(target, Command::WorkshopSubscribe { app_id: app, file_id: id }) {
+                    f.app.client.send(command);
                 }
                 ui.ctx().request_repaint();
             }
         }
 
-        if bp.workshop.visible_dependencies(app, id).next().is_some() {
-            // Same selected library as sync_installed; never use an unrelated
-            // default library for an uninstalled app or an incomplete scan.
-            let library = f.app.local.games.iter().find(|game| game.app_id == app)
-                .filter(|game| game.library.is_absolute()
-                    && f.app.local.libraries.contains(&game.library)
-                    && !f.app.local.incomplete_scans.contains(&game.library))
-                .map(|game| game.library.as_path());
-            bp.workshop.local_inventory.observe(ui.ctx(), app, library);
-        }
         if let Some(item) = bp.workshop.detail(app, id) {
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
@@ -1566,12 +1818,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 }
                 for (child, name, state) in related {
                     let bounds = rect(y);
-                    let key = Id::unique(("ws-related", owner, app, id, child));
+                    let link = DependencyLink { app, parent: id, child };
+                    let key = dependency_row_id(owner, link);
                     let row_text = format_detail_header(child, state, &name);
+                    if bp.workshop.dependency_path.len() >= MAX_DEPENDENCY_DEPTH {
+                        caption(ui, f, &mut y, &row_text);
+                        continue;
+                    }
                     let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, state);
-                    if hit.activated && active {
-                        open_dependency(bp, DependencyLink { app, parent: id, child }, f.now);
-                        return 0.0;
+                    if hit.activated && active && open_dependency(bp, link, f.now) {
+                        return y - top + row_h;
                     }
                     y += row_h + (8.0 * s).max(6.0);
                 }
@@ -1584,6 +1840,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
     // List view: clear detail-only transient state.
     bp.workshop.dependency = None;
+    bp.workshop.dependency_path.clear();
     bp.workshop.confirm_unsubscribe = None;
 
     // LT / RT cycle Browse / Subscribed / History when not typing in OSK.
@@ -2025,6 +2282,187 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unsubscribe_back_and_default_cancel_dispatch_nothing() {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.event(&detail());
+        let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
+        let page = Page::Workshop(41, 11, Some(7));
+        bp.open(page.clone(), 1.0);
+        begin_unsubscribe(&mut bp, target, 2.0);
+        assert_eq!(review_target(&bp, 41, 11), Some(target));
+        assert_eq!(bp.focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
+        // This is the same back edge taken by gamepad B / keyboard Escape.
+        bp.focus.current = Some(UnsubscribeChoice::Delete.focus_id(target));
+        bp.back(3.0);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(subscription_row(target)));
+        let stale = UnsubscribeDecision::Send(Command::UnsubscribeWorkshopAndDeleteLocal {
+            owner: 41, app_id: 11, file_id: 7,
+        });
+        let mut commands: Vec<_> = finish_unsubscribe(&mut bp, target, stale, 3.0).into_iter().collect();
+        begin_unsubscribe(&mut bp, target, 4.0);
+        assert_eq!(bp.focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
+        commands.extend(finish_unsubscribe(&mut bp, target, UnsubscribeDecision::Cancel, 5.0));
+        assert!(commands.is_empty());
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.workshop.detail(11, 7).unwrap().subscription(), Some(true));
+        assert!(bp.workshop.detail(11, 7).unwrap().pending.is_none());
+    }
+
+    fn tracked_fixture() -> (History, UnsubscribeTarget) {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
+        h.local_inventory.ready = true;
+        h.local_inventory.result = Some(LocalInventory {
+            entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(),
+        });
+        (h, UnsubscribeTarget { owner: 41, app: 11, item: 7 })
+    }
+
+    #[test]
+    fn keep_receipt_is_visible_and_resubscribe_retires_old_transfers_immediately() {
+        let (mut h, target) = tracked_fixture();
+        let keep = || Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 };
+        assert!(h.track_command(target, keep()).is_some());
+        assert!(h.track_command(target, keep()).is_none(), "no repeat before receipt");
+        assert_eq!(h.detail(11, 7).unwrap().status(), t!("Subscribed"));
+        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
+        assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
+        assert!(h.local_inventory.delete_ids.is_empty());
+        h.items.get_mut(&7).unwrap().download = Some(false);
+        h.sync_in_flight = Some(11);
+        assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
+        assert_eq!(h.detail(11, 7).unwrap().download, None);
+        assert!(!h.detail(11, 7).unwrap().kept_files);
+        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Ok(()) });
+        let old_sync = || Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![(7, String::new())], failed: vec![],
+        }) };
+        h.event(&old_sync());
+        assert_eq!(h.detail(11, 7).unwrap().download, None);
+        assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Subscribed"));
+        h.event(&old_sync()); // the next, new sync can publish its result
+        assert_eq!(h.detail(11, 7).unwrap().download, Some(true));
+    }
+
+    #[test]
+    fn delete_refresh_requires_remote_success_and_same_library_observed_disappearance() {
+        let delete = || Command::UnsubscribeWorkshopAndDeleteLocal { owner: 41, app_id: 11, file_id: 7 };
+        let ack = |ok| Event::WorkshopUnsubscribed { file_id: 7, result: if ok { Ok(()) } else { Err("fixture".into()) } };
+        let (mut denied, target) = tracked_fixture();
+        assert!(denied.track_command(target, delete()).is_some());
+        denied.event(&ack(false));
+        assert!(denied.local_inventory.delete_ids.is_empty());
+        assert_eq!(denied.local_inventory.snapshot(11).unwrap().state(7), Some(true));
+
+        // Inject the read-only worker's message, never a real filesystem delete.
+        for (after_state, changed_library, resubscribing) in [
+            (Some(true), false, false), (None, false, false), (Some(false), true, false),
+            (Some(false), false, true), (Some(false), false, false),
+        ] {
+            let (mut h, target) = tracked_fixture();
+            h.detail_requested.insert((11, 7));
+            assert!(h.track_command(target, delete()).is_some());
+            assert!(h.local_inventory.delete_ids.is_empty());
+            h.event(&ack(true));
+            assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed"));
+            assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
+            let ids = std::mem::take(&mut h.local_inventory.delete_ids);
+            assert_eq!(ids, [7].into_iter().collect::<BTreeSet<_>>());
+            let (tx, rx) = mpsc::channel();
+            h.local_inventory.verifying = Some((h.local_inventory.epoch, ids, rx));
+            if changed_library {
+                h.local_inventory.reset();
+                h.local_inventory.key = Some((11, PathBuf::from("other-library")));
+                h.local_inventory.result = Some(LocalInventory {
+                    entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(),
+                });
+            }
+            if resubscribing {
+                assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
+            }
+            let after = after_state.map(|present| {
+                let mut disk = LocalInventory::default();
+                if present { disk.entries.insert(7); } // exists but not a verified installation
+                disk
+            });
+            tx.send(after).unwrap();
+            h.local_inventory.poll_delete_checks(&egui::Context::default());
+            h.refresh_verified_deletions(11);
+            let disk = h.local_inventory.snapshot(11).unwrap();
+            let removed = after_state == Some(false) && !changed_library && !resubscribing;
+            assert_eq!(h.detail_requested.contains(&(11, 7)), !removed);
+            assert_eq!(disk.state(7), Some(!removed));
+            assert_eq!(disk.state(8), Some(true), "unrelated contents never refreshed from the probe");
+        }
+    }
+
+    #[test]
+    fn post_delete_probe_requires_a_matching_completed_record_and_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("steamapps/workshop");
+        std::fs::create_dir_all(ws.join("content/11")).unwrap();
+        let path = ws.join("appworkshop_11.acf");
+        // Synthetic canonical ACF, no subscription or deletion is performed.
+        let header = "\"AppWorkshop\"\n{\n\"appid\" \"11\"\n\"SizeOnDisk\" \"0\"\n\"NeedsUpdate\" \"0\"\n\"NeedsDownload\" \"0\"\n\"TimeLastUpdated\" \"1\"\n\"TimeLastAppRan\" \"1\"\n";
+        let installed = "\"7\"\n{\n\"size\" \"1\"\n\"timeupdated\" \"1\"\n\"manifest\" \"2\"\n}\n";
+        let detail = "\"7\"\n{\n\"manifest\" \"2\"\n\"timeupdated\" \"1\"\n\"timetouched\" \"1\"\n\"subscribedby\" \"41\"\n}\n";
+        let acf = |i, d| format!("{header}\"WorkshopItemsInstalled\"\n{{\n{i}}}\n\"WorkshopItemDetails\"\n{{\n{d}}}\n}}\n");
+        std::fs::write(&path, acf(installed, detail)).unwrap();
+        assert_eq!(LocalInventory::after_delete(tmp.path(), 11).unwrap().state(7), None);
+        std::fs::write(&path, acf(installed, "")).unwrap();
+        assert!(LocalInventory::after_delete(tmp.path(), 11).is_none());
+        std::fs::write(&path, acf("", "")).unwrap();
+        assert_eq!(LocalInventory::after_delete(tmp.path(), 11).unwrap().state(7), Some(false));
+        assert!(LocalInventory::saved_record_ids(&acf("", ""), 12).is_none());
+        std::fs::create_dir(ws.join("content/11/7")).unwrap();
+        assert_ne!(LocalInventory::after_delete(tmp.path(), 11).unwrap().state(7), Some(false));
+        std::fs::write(&path, b"unreadable as ACF").unwrap();
+        assert!(LocalInventory::after_delete(tmp.path(), 11).is_none());
+    }
+
+    #[test]
+    fn cyclic_dependencies_are_unique_bounded_and_return_to_each_exact_parent_row() {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        for (parent, children) in [(7, vec![7, 8, 8]), (8, vec![7, 9]), (9, vec![7, 8, 10, 10])] {
+            bp.workshop.event(&Event::Hub(Response::Item { language: "english".into(), file_id: parent,
+                result: Ok(Item { entry: file(parent, 11), required: children.into_iter().map(|id| file(id, 11)).collect(),
+                    ..Default::default() })
+            }));
+        }
+        let link = |parent, child| DependencyLink { app: 11, parent, child };
+        bp.open(Page::Workshop(41, 11, Some(7)), 1.0);
+        assert!(open_dependency(&mut bp, link(7, 8), 2.0));
+        assert!(open_dependency(&mut bp, link(8, 9), 3.0));
+        let depth = bp.stack.len();
+        for old in [7, 8, 9] { assert!(!open_dependency(&mut bp, link(9, old), 3.0)); }
+        assert_eq!(bp.stack.len(), depth);
+        assert_eq!(bp.workshop.visible_dependencies(11, 9).map(|(id, _)| id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(bp.workshop.missing_dependency_count(11, 9), (0, 1));
+        bp.workshop.local_inventory.key = Some((11, PathBuf::from("fixture")));
+        bp.workshop.local_inventory.result = Some(LocalInventory::default());
+        assert_eq!(bp.workshop.missing_dependency_count(11, 9), (1, 0));
+        for (parent, child) in [(8, 9), (7, 8)] {
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::Workshop(41, 11, Some(parent)));
+            assert_eq!(bp.focus.current, Some(dependency_row_id(41, link(parent, child))));
+        }
+        // Maximum depth also bounds a hostile chain of entirely distinct IDs.
+        bp.stack = (1..=MAX_DEPENDENCY_DEPTH as u64).map(|id| Page::Workshop(41, 11, Some(id))).collect();
+        let last = MAX_DEPENDENCY_DEPTH as u64;
+        let row = bp.workshop.items.get_or_default(last);
+        row.app = 11;
+        row.related = vec![(last + 1, String::new())];
+        assert!(!open_dependency(&mut bp, link(last, last + 1), 5.0));
+        assert_eq!(bp.stack.len(), MAX_DEPENDENCY_DEPTH);
+    }
+
     fn file(id: u64, app_id: AppId) -> FileEntry {
         FileEntry { id, app_id, title: format!("项目 {id}"), ..Default::default() }
     }
@@ -2327,7 +2765,7 @@ mod tests {
     }
 
     #[test]
-    fn uncached_dependency_opens_offline_without_creating_a_record_and_returns_to_list() {
+    fn uncached_dependency_returns_to_exact_parent_row_then_original_list() {
         let mut bp = BigPicture::default();
         bp.workshop.bind(41);
         bp.workshop.event(&detail());
@@ -2347,6 +2785,9 @@ mod tests {
         assert_eq!(bp.workshop.listed_ids(11), vec![7]);
 
         bp.back(4.0);
+        assert_eq!(bp.page(), Page::Workshop(41, 11, Some(7)));
+        assert_eq!(bp.focus.current, Some(dependency_row_id(41, DependencyLink { app: 11, parent: 7, child: 8 })));
+        bp.back(5.0);
         assert_eq!(bp.page(), list);
         assert_eq!(bp.focus.current, Some(item_row_id(41, 11, 7)));
         assert_eq!(bp.scroller("page").pos, 180.0);

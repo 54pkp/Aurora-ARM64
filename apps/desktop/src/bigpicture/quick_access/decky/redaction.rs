@@ -197,6 +197,7 @@ const SENSITIVE_LOG_KEYS: &[&str] = &[
     "api_key",
     "apikey",
     "secret_key",
+    "private_key",
     "client_secret",
     "set-cookie",
     "cookie",
@@ -929,8 +930,38 @@ pub(super) fn redact_log_text(input: &str) -> String {
     redact_log_text_counted(input, &mut count)
 }
 
+/// A diagnostic can carry an opaque, multiline private-key envelope under an
+/// ordinary text field. Do not parse the key. An incomplete envelope consumes
+/// the remainder rather than exposing part of it at the preview boundary.
+fn redact_private_key_blocks<'a>(input: &'a str, count: &mut usize) -> std::borrow::Cow<'a, str> {
+    const BEGIN: &str = "-----BEGIN ";
+    const LABELS: &[&str] = &["PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "OPENSSH PRIVATE KEY",
+        "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "PGP PRIVATE KEY BLOCK"];
+    if !input.contains(BEGIN) { return std::borrow::Cow::Borrowed(input); }
+    let mut rest = input;
+    let mut out = String::with_capacity(input.len());
+    while let Some(i) = rest.find(BEGIN) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + BEGIN.len()..];
+        if let Some((label, payload)) = LABELS.iter().find_map(|&label|
+            tail.strip_prefix(label)?.strip_prefix("-----").map(|payload| (label, payload)))
+        {
+            *count = count.saturating_add(1);
+            out.push_str(REDACTED);
+            let end = format!("-----END {label}-----");
+            rest = payload.split_once(&end).map_or("", |(_, remaining)| remaining);
+        } else {
+            out.push_str(BEGIN);
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn redact_log_text_counted(input: &str, count: &mut usize) -> String {
-    let step1 = redact_urls(input, count);
+    let private = redact_private_key_blocks(input, count);
+    let step1 = redact_urls(&private, count);
     let step2 = redact_auth_headers_and_schemes(&step1, count);
     let step3 = redact_key_values(&step2, SENSITIVE_LOG_KEYS, REDACTED, count);
     redact_bare_userinfo(&step3, count)
@@ -1117,6 +1148,16 @@ pub(super) fn redact_diagnostic_report(input: &str) -> RedactedReportPreview {
     }
 }
 
+// Opaque local path values in structured reports disclose more than a user
+// name: game names, filenames and removable-volume labels can also be private.
+fn local_path_value(text: &str) -> bool {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    matches!(bytes, [drive,b':',b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        || trimmed.starts_with("\\\\") || ["~/", "/home/", "/var/home/", "/Users/", "/run/media/",
+            "/mnt/", "/media/", "/tmp/", "/var/tmp/"].iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Value {
     match value {
         Value::Object(map) => {
@@ -1143,6 +1184,10 @@ fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Va
                 .map(|item| redact_report_json_value(item, summary))
                 .collect(),
         ),
+        Value::String(s) if local_path_value(s) => {
+            summary.users_and_paths = summary.users_and_paths.saturating_add(1);
+            Value::String("[REDACTED_PATH]".into())
+        }
         Value::String(s) => {
             let redacted = redact_diagnostic_report(s);
             summary.merge(redacted.summary);
@@ -1167,7 +1212,7 @@ fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Va
 fn report_keys_safe(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().all(|(key, value)| {
-            redact_diagnostic_report(key).preview_text.as_str() == key.as_str() && report_keys_safe(value)
+            !local_path_value(key) && redact_diagnostic_report(key).preview_text.as_str() == key.as_str() && report_keys_safe(value)
         }),
         Value::Array(items) => items.iter().all(report_keys_safe),
         _ => true,
@@ -1384,6 +1429,46 @@ mod tests {
 
         // Bidi spoofing in outbound report payload must be rejected.
         assert!(redact_report_args(&[json!("\u{202e}fake")]).is_none());
+    }
+
+    #[test]
+    fn vela_0251_pending_postgame_report_scrubs_nested_args_before_counting_and_clipping() {
+        // Only deliberately non-secret fixture strings. No plugin, file or report service is used.
+        let args = [
+            json!({"plugin":"Vela","version":"0.25.1","event":"postgame","state":"pending"}),
+            json!([{"paths":["/home/vela-fixture/Private/game-note.txt", r"C:\Users\FixturePlayer\Hidden\session.etl"],
+                    "steamId":76561198000000001u64,
+                    "headers":{"authorization":"Bearer NOT-A-REAL-AUTH-TOKEN"},
+                    "tls":{"privateKey":"not-a-real-key-field"},
+                    "notes":["before\n-----BEGIN PRIVATE KEY-----\nnot-a-real-pem-body\n-----END PRIVATE KEY-----\nafter"]}]),
+            json!("界".repeat(MAX_REPORT_PREVIEW_CHARS + 13)),
+            json!({"late":{"file":"/run/media/fictional-volume/secret-dump.bin",
+                    "note":"Bearer NOT-A-REAL-LATE-TOKEN","id":76561198000000002u64}})
+        ];
+        let original = args.clone();
+        let (safe, preview) = redact_report_args(&args).unwrap();
+        assert_eq!(args,original);
+        let wire = serde_json::to_string(&safe).unwrap();
+        for output in [&wire, &preview.preview_text] {
+            for private in ["vela-fixture","game-note.txt","FixturePlayer","session.etl","fictional-volume",
+                "secret-dump.bin","7656119800000000","NOT-A-REAL-","not-a-real-key","not-a-real-pem",
+                "BEGIN PRIVATE KEY","END PRIVATE KEY"] { assert!(!output.contains(private)); }
+            for public in ["Vela","0.25.1","postgame","pending"] { assert!(output.contains(public)); }
+        }
+        assert_eq!(safe[1][0]["paths"],json!(["[REDACTED_PATH]","[REDACTED_PATH]"]));
+        assert_eq!(safe[1][0]["notes"][0],json!("before\n[REDACTED]\nafter"));
+        assert_eq!(safe[3]["late"]["id"],json!(REDACTED_STEAMID));
+        assert_eq!(preview.summary.urls_and_secrets,4);
+        assert_eq!(preview.summary.users_and_paths,3);
+        assert_eq!(preview.summary.steam_ids,2);
+        assert_eq!(preview.summary.ip_addresses,0);
+        assert_eq!(preview.summary.total(),9);
+        assert_eq!(preview.preview_text,format!("{}… [truncated]",
+            wire.chars().take(MAX_REPORT_PREVIEW_CHARS).collect::<String>()));
+        assert!(redact_report_args(&[json!({"/run/media/private-fixture/name":true})]).is_none());
+        let partial = redact_diagnostic_report("retained -----BEGIN PRIVATE KEY-----\nnot-a-real-partial");
+        assert_eq!(partial.preview_text,"retained [REDACTED]");
+        assert_eq!(partial.summary.urls_and_secrets,1);
     }
 
     #[test]

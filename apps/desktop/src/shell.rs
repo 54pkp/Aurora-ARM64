@@ -990,11 +990,24 @@ fn show_activate_dialog(
     dlg: &mut crate::app::Activate,
     on_activate: impl FnOnce(String),
 ) -> bool {
-    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let modal_id = egui::Id::unique("activate");
+    let layer = egui::LayerId::new(egui::Order::Foreground, modal_id);
+    let top = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == layer));
+    // A focused TextEdit may consume Escape or surrender focus as it draws.
+    // Let a pre-existing context menu handle its own Escape, otherwise take it
+    // before creating any widget or generating an activation for this frame.
+    if top && !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() { m.surrender_focus(id); }
+        });
+        return true;
+    }
     let mouse_back = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
     let mut close = false;
     let mut activate_key: Option<String> = None;
-    let modal = ui::widgets::modal(ctx, egui::Id::unique("activate")).show(ctx, |ui| {
+    let modal = ui::widgets::modal(ctx, modal_id).show(ctx, |ui| {
         ui.set_width(460.0);
         ui.label(w::text(icons::KEY, 28.0, t.accent));
         ui.label(w::text_bold(t!("Activate a product on Steam"), 20.0, t.text));
@@ -1003,7 +1016,7 @@ fn show_activate_dialog(
         ui.add_space(10.0);
         ui.add_enabled(
             !dlg.busy,
-            egui::TextEdit::singleline(&mut dlg.key).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
+            egui::TextEdit::singleline(&mut dlg.key).id(egui::Id::unique("activate-product-key-input")).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
         ).with_edit_menu();
         match &dlg.result {
             Some(Ok(items)) => {
@@ -1032,10 +1045,7 @@ fn show_activate_dialog(
             }
         });
     });
-    if !modal.any_popup_open && (modal.should_close() || escape_pressed || mouse_back) {
-        ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-        });
+    if !modal.any_popup_open && (modal.should_close() || (modal.is_top_modal && mouse_back)) {
         ctx.memory_mut(|m| {
             if let Some(focused) = m.focused() {
                 m.surrender_focus(focused);
@@ -1043,12 +1053,11 @@ fn show_activate_dialog(
         });
         close = true;
     }
-    if !close {
-        if let Some(key) = activate_key {
-            dlg.busy = true;
-            dlg.result = None;
-            on_activate(key);
-        }
+    if !close && !dlg.busy && let Some(key) = activate_key {
+        // Set before dispatch; redraws/held inputs cannot submit another command.
+        dlg.busy = true;
+        dlg.result = None;
+        on_activate(key);
     }
     close
 }
@@ -2293,6 +2302,54 @@ mod tests {
         });
         assert!(closed);
         assert!(activated.is_empty());
+    }
+
+    #[test]
+    fn focused_activation_editor_esc_closes_before_edit_or_command_and_leaves_subpopups_first() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let field = egui::Id::unique("activate-product-key-input");
+        let popup = egui::Id::unique("activation-test-child");
+        let mut dlg = crate::app::Activate { key: "NOT-A-REAL-PRODUCT-KEY".into(), busy: false, result: None };
+        let mut commands = Vec::new();
+        let mut closed = false;
+        let esc = || egui::RawInput { events: vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }], ..Default::default() };
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
+            ui.memory_mut(|m| m.request_focus(field));
+        });
+        assert!(!closed && ctx.memory(|m| m.has_focus(field)));
+
+        let _ = ctx.run_ui(esc(), |ui| {
+            egui::Popup::open_id(ui.ctx(), popup);
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
+            egui::Popup::close_id(ui.ctx(), popup);
+            ui.memory_mut(|m| m.request_focus(field));
+        });
+        assert!(!closed && commands.is_empty());
+
+        let mut input = esc();
+        // Text edits and submit-like input in the same frame must never win the race.
+        input.events.insert(0, egui::Event::Text("SHOULD-NOT-APPEAR".into()));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        let original = dlg.key.clone();
+        let _ = ctx.run_ui(input, |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
+            assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+        });
+        assert!(closed && commands.is_empty());
+        assert_eq!(dlg.key, original);
+        assert!(!dlg.busy && ctx.memory(|m| m.focused()).is_none());
+
+        dlg.busy = true;
+        let _ = ctx.run_ui(esc(), |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
+        });
+        assert!(closed && dlg.busy && commands.is_empty());
     }
 
     #[test]

@@ -63,6 +63,9 @@ static TX_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Fail after the temporary state file has actually been created and written,
+    // so the test exercises unlink and compensating swap rather than an early return.
+    static FAIL_WRITTEN_STATE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2620,7 +2623,13 @@ fn save_state_locked(dir_fd: &OwnedFd, state: &StagingState) -> Result<(), Stage
     }
     // SAFETY: `openat` returned a newly created owned fd.
     let mut handle = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-    if let Err(err) = handle.write_all(&bytes).and_then(|()| handle.sync_all()) {
+    if let Err(err) = handle.write_all(&bytes).and_then(|()| {
+        #[cfg(test)]
+        if FAIL_WRITTEN_STATE_SYNC.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("fixture: temporary state sync interrupted"));
+        }
+        handle.sync_all()
+    }) {
         drop(handle);
         // SAFETY: `dir_fd` and `tmp` are valid.
         unsafe {
@@ -3587,6 +3596,77 @@ mod tests {
         assert_eq!(compute_package_digest(&tmp.path().join("plugins/alpha")).unwrap(), first.active.sha256);
         assert_eq!(compute_package_digest(&sibling).unwrap(), sibling_digest);
         assert!(lifecycle.preview_failed_upgrade(&newest).is_err());
+    }
+
+    #[test]
+    fn interrupted_verification_and_state_io_keep_version_backup_siblings_and_work_atomic() {
+        // Every path, including the protected-name sentinel, belongs to this
+        // test's newly-created temporary homebrew tree, not an installed plugin.
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let home = tmp.path();
+        let plugins = home.join("plugins");
+        let stage = home.join(".aurora-stage");
+        let live = plugins.join("vela");
+        let sibling = plugins.join("sibling");
+        let protected = plugins.join("odin3-npu-power");
+        write_plugin_fixture(&sibling,"Unrelated sibling","3.0.0",false,"sibling fixture only");
+        write_plugin_fixture(&protected,ODIN3_NPU_POWER,"0.1.1",false,"protected fixture only");
+        let package = |version: &str| {
+            let dir = home.join(format!("source-{version}"));
+            write_plugin_fixture(&dir,"Vela",version,false,&format!("fixture contents {version}"));
+            let digest = compute_package_digest(&dir).unwrap();
+            (dir,digest)
+        };
+        let (old,old_digest) = package("0.25.0");
+        lifecycle.preview_install(&old,"vela",&old_digest).unwrap().commit_with_grants(Some(7),&store).unwrap();
+        let (current,current_digest) = package("0.25.1");
+        let committed = lifecycle.preview_upgrade(&current,"vela",&current_digest).unwrap()
+            .commit_with_grants(Some(7),&store).unwrap();
+        let backup = committed.backup.unwrap();
+        let backup_path = stage.join(BACKUPS_DIR).join(&backup.backup_id);
+        assert_eq!(backup.identity.version,"0.25.0");
+        assert_eq!(committed.active.version,"0.25.1");
+        let entries = |dir: &Path| -> std::collections::BTreeSet<_> {
+            fs::read_dir(dir).unwrap().map(|e|e.unwrap().file_name()).collect()
+        };
+        let files = |dir: &Path| ["plugin.json","package.json","dist/index.js"].map(|part|fs::read(dir.join(part)).unwrap());
+        let original_state = fs::read(stage.join(STATE_FILE)).unwrap();
+        let original_layout = (entries(&stage), entries(&stage.join(BACKUPS_DIR)), entries(&plugins));
+        let original_content = (files(&live),files(&backup_path),files(&sibling),files(&protected));
+        let (next,next_digest) = package("0.25.2");
+        let verify_restored = |discarded: &Path| {
+            assert!(!discarded.exists());
+            assert!(entries(&stage.join(WORK_DIR)).is_empty());
+            assert_eq!((entries(&stage),entries(&stage.join(BACKUPS_DIR)),entries(&plugins)),original_layout);
+            assert_eq!(fs::read(stage.join(STATE_FILE)).unwrap(),original_state);
+            let state = lifecycle.load_state().unwrap();
+            let record = &state.plugins["Vela"];
+            assert_eq!(record.active.version,"0.25.1");
+            assert_eq!(record.active.sha256,current_digest);
+            assert_eq!(record.backup.as_ref().unwrap().backup_id,backup.backup_id);
+            assert_eq!(compute_package_digest(&live).unwrap(),current_digest);
+            assert_eq!(compute_package_digest(&backup_path).unwrap(),old_digest);
+            assert_eq!((files(&live),files(&backup_path),files(&sibling),files(&protected)),original_content);
+            assert!(!state.plugins.contains_key(ODIN3_NPU_POWER));
+        };
+
+        // The copied candidate is corrupted after preview. Commit-time tree
+        // verification must reject it, even though the original source is valid.
+        let plan = lifecycle.preview_upgrade(&next,"vela",&next_digest).unwrap();
+        let copy = plan.staged_dir.clone().unwrap();
+        fs::write(copy.join("dist/index.js"),b"incomplete synthetic copy").unwrap();
+        assert!(matches!(plan.commit_with_grants(Some(7),&store),Err(StageError::DigestMismatch)));
+        verify_restored(&copy);
+
+        // A genuine temp file now exists when state persistence returns an
+        // injected I/O error after the directory swap. Both must be unwound.
+        let plan = lifecycle.preview_upgrade(&next,"vela",&next_digest).unwrap();
+        let copy = plan.staged_dir.clone().unwrap();
+        FAIL_WRITTEN_STATE_SYNC.with(|flag| flag.set(true));
+        assert!(matches!(plan.commit_with_grants(Some(7),&store),Err(StageError::Io(_))));
+        assert!(!FAIL_WRITTEN_STATE_SYNC.with(|flag| flag.replace(false)));
+        verify_restored(&copy);
     }
 
     #[test]

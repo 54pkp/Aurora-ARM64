@@ -1753,6 +1753,105 @@ mod tests {
     }
 
     #[test]
+    fn w19b_keyboard_fallback_routes_ascii_and_mixed_utf8_once() {
+        use crate::odin_layer::text::{FallbackInjectionPlan, plan_fallback_injection};
+        use osk::OverlayAction::{Char, Submit};
+
+        // Test the actual Editor -> protocol planner boundary. Never create a
+        // Wayland object, read the clipboard, or deliver a keystroke.
+        for (text, mixed) in [("Ab!", false), ("Level 2 玩家!", true), ("你好 Steam", true)] {
+            let mut e = Editor::new();
+            e.change(Status::Unsupported);
+            assert!(e.try_enable_fallback(0.0, true));
+            let actions: Vec<_> = text.chars().map(Char).collect();
+            assert!(e.apply_actions(&actions));
+            assert!(e.take_submission().is_none());
+            assert!(e.apply_actions(&[Submit]));
+            let result = e.take_submission().expect("single fallback payload");
+            assert!(result.wayland_commit.is_none() && result.steamworks_reply.is_none());
+            let payload = result.virtual_keyboard_commit.as_deref().unwrap();
+            assert_eq!(payload.as_bytes(), text.as_bytes());
+            let plan = plan_fallback_injection(payload);
+            if mixed {
+                // zwlr_data_control_v1: one whole UTF-8 paste, not an ASCII prefix first.
+                assert_eq!(plan, Some(FallbackInjectionPlan::ClipboardPaste));
+            } else {
+                // zwp_virtual_keyboard_v1: one planned stroke per printable character.
+                assert_eq!(plan, Some(FallbackInjectionPlan::VirtualKeys(vec![
+                    (30, true), (48, false), (2, true),
+                ])));
+            }
+            assert!(e.label().is_none() && e.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w19b_keyboard_empty_fallback_has_no_commit_or_protocol_plan() {
+        use crate::odin_layer::text::plan_fallback_injection;
+        use osk::OverlayAction::{Backspace, Char, Hide, Submit};
+
+        let mut e = Editor::new();
+        assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+        // Cover both an untouched field and one cleared after editing.
+        for edited in [false, true] {
+            if edited { assert!(e.apply_actions(&[Char('字'), Backspace])); }
+            e.apply_actions(&[Submit]);
+            assert!(e.draft.is_empty() && !e.closed && !e.submit);
+            assert_eq!(e.label(), Some("text-ready"));
+            assert!(e.take_submission().is_none());
+        }
+        assert!(plan_fallback_injection("").is_none());
+        assert!(e.apply_actions(&[Hide]));
+        assert!(e.closed && e.label().is_none() && e.take_submission().is_none());
+    }
+
+    #[test]
+    fn w19b_keyboard_menu_exit_retracts_same_frame_and_discards_held_keys() {
+        use osk::OverlayAction::{Char, Submit};
+
+        for menu in [Press::Guide, Press::QuickAccess, Press::ToggleOsk] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences::default()));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let mut e = Editor::new();
+            e.change(Status::Unsupported);
+            assert!(e.try_enable_fallback(0.0, true));
+            assert!(e.apply_actions(&[Char('旧'), Char('A')]));
+            // First paint an actual frame; then latch modifiers and simulate the
+            // confirmation being held when the overlay/menu hotkey arrives.
+            w07_g11_draw(&ctx, &mut e, screen, 1.0, vec![]);
+            e.osk.shift = true;
+            e.osk.ctrl = true;
+            e.osk.alt = true;
+            e.osk.set_confirm_down(true);
+            let frame = |editor: &mut Editor, keys: &mut Vec<Press>, time: f64| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    editor.frame(ui, screen, 1.0, &Theme::default(), time, keys);
+                });
+            };
+            let mut keys = vec![Press::A, menu, Press::Rt];
+            frame(&mut e, &mut keys, 1.1);
+            assert!(keys.is_empty() && e.closed && e.label().is_none());
+            assert!(e.draft.is_empty() && !e.fallback && !e.submit);
+            assert!(!e.osk.shift && !e.osk.ctrl && !e.osk.alt);
+            assert!(e.osk.rendered_key_bounds().is_none() && e.take_submission().is_none());
+
+            // Releasing the old confirm and receiving a late focus notification
+            // must never type into a replacement field or reopen the retired OSK.
+            e.osk.set_confirm_down(false);
+            e.change(Status::Active);
+            let mut late = vec![Press::A, Press::Rt];
+            frame(&mut e, &mut late, 1.2);
+            assert!(late.is_empty() && e.closed && e.label().is_none());
+            assert!(!e.apply_actions(&[Char('x'), Submit]));
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
+    }
+
+    #[test]
     fn w9a_timeout_discards_old_presses_then_submits_exact_text_once() {
         use osk::OverlayAction::{Char, Submit};
         let mut e = Editor::new();
