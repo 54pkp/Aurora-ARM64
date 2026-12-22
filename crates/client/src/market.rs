@@ -226,7 +226,7 @@ pub async fn inventory_apps(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec
 pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec<model::InventoryApp>, String>, Option<(i32, model::fees::Rules)>) {
     let url = format!("{COMMUNITY}/profiles/{steam_id}/inventory/");
     let client = web.map(|w| w.http.clone()).unwrap_or_else(crate::http);
-    let body = community_page(&client, &url, true).await;
+    let body = community_page(&client, &url, true, None).await;
     match body {
         Ok(b) => (parse_app_contexts(&b), wallet_rates(&b).filter(|_| web.is_some_and(|w| w.me == steam_id && steam_id != 0))),
         Err(e) => (Err(e), None),
@@ -234,13 +234,26 @@ pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: Stea
 }
 
 // Only these idempotent HTML GETs may repeat after a transient transport failure.
-async fn community_page(http: &reqwest::Client, url: &str, retry: bool) -> Result<String, String> {
+async fn community_page(
+    http: &reqwest::Client, url: &str, retry: bool, mut quote: Option<&mut WalletQuotePage>,
+) -> Result<String, String> {
     let mut retry = retry;
+    let mut request_slot = 0;
     loop {
+        if let Some(page) = quote.as_deref_mut() {
+            page.evidence.http[request_slot] = Some(WalletHttpEvidence::NoResponse);
+        }
         let attempt = match http.get(url).send().await {
             Ok(r) => {
                 let login_redirect = r.url().path().split('/').any(|part| part == "login");
-                tracing::debug!(http_status = r.status().as_u16(), login_redirect, "market Community page");
+                if let Some(page) = quote.as_deref_mut() {
+                    page.evidence.http[request_slot] = Some(WalletHttpEvidence::Response {
+                        http_status: r.status().as_u16(),
+                        login_redirect,
+                    });
+                } else {
+                    tracing::debug!(http_status = r.status().as_u16(), login_redirect, "market Community page");
+                }
                 if r.status() != reqwest::StatusCode::OK { return Err(format!("Steam answered {}", r.status())); }
                 if r.url().host_str() != Some("steamcommunity.com") || login_redirect {
                     return Err("Steam web sign-in required".into());
@@ -251,7 +264,10 @@ async fn community_page(http: &reqwest::Client, url: &str, retry: bool) -> Resul
         };
         match attempt {
             Ok(body) => return Ok(body),
-            Err(e) if retry && transient_page_error(&e) => retry = false,
+            Err(e) if retry && transient_page_error(&e) => {
+                retry = false;
+                request_slot = 1;
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -345,26 +361,68 @@ fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
 }
 
 fn checked_wallet_rates(body: &str) -> WalletRates {
-    let v = wallet_assignment(body).ok_or(WalletFeeReject::WalletAssignmentUnavailable)?;
+    let v = wallet_assignment(body).map_err(|_| WalletFeeReject::WalletAssignmentUnavailable)?;
+    // Non-quote callers retain their independent shape event. Quote shape is
+    // recorded only in the scoped aggregate, never attributed to inventory.
+    tracing::debug!(currency_type = wallet_field_type(v.get("wallet_currency")),
+        minimum_type = wallet_field_type(v.get("wallet_fee_minimum")),
+        base_type = wallet_field_type(v.get("wallet_fee_base")),
+        percent_type = wallet_field_type(v.get("wallet_fee_percent")), "market wallet evidence shape");
     validate_wallet_rates(&v)
+}
+
+// Diagnostic only: the deepest failed check on a scanned candidate, unless
+// the existing markup scan terminated on a broken script envelope. A miss
+// does not prove that the page omitted wallet data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalletExtractStage {
+    NoCandidate,
+    ScriptBoundary,
+    UnrecognizedAssignment,
+    NonObjectRhs,
+    InvalidJson,
+    TailBoundary,
+    Extracted,
+}
+
+impl WalletExtractStage {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoCandidate => "no_candidate",
+            Self::ScriptBoundary => "script_boundary",
+            Self::UnrecognizedAssignment => "unrecognized_assignment",
+            Self::NonObjectRhs => "non_object_rhs",
+            Self::InvalidJson => "invalid_json",
+            Self::TailBoundary => "tail_boundary",
+            Self::Extracted => "extracted",
+        }
+    }
 }
 
 // Match the assignment, not a reference, a property with a similar name, or a
 // brace further down the page. Do not search past the first actual JSON object:
 // a disabled wallet or bad currency is authoritative and must fail closed.
-fn wallet_assignment(body: &str) -> Option<Value> {
+fn wallet_assignment(body: &str) -> Result<Value, WalletExtractStage> {
+    use WalletExtractStage::*;
     if !body.trim_start().starts_with('<') { return script_wallet_assignment(body); }
     // Ignore markup and attributes (including user-controlled descriptions).
     let mut rest = body;
+    let mut stage = NoCandidate;
     while let Some(at) = rest.find("<script") {
         rest = &rest[at + "<script".len()..];
-        if !rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) { continue; }
-        let (_, content) = rest.split_once('>')?;
-        let (script, tail) = content.split_once("</script>")?;
-        if let Some(value) = script_wallet_assignment(script) { return Some(value); }
+        if !rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+            stage = stage.max(ScriptBoundary);
+            continue;
+        }
+        let (_, content) = rest.split_once('>').ok_or(ScriptBoundary)?;
+        let (script, tail) = content.split_once("</script>").ok_or(ScriptBoundary)?;
+        match script_wallet_assignment(script) {
+            Ok(value) => return Ok(value),
+            Err(failed) => stage = stage.max(failed),
+        }
         rest = tail;
     }
-    None
+    Err(stage)
 }
 
 // Track literals and comments so text mentioning an assignment inside a
@@ -389,9 +447,12 @@ fn live_js_prefix(bytes: &[u8]) -> bool {
     quote == 0 && !line && !block
 }
 
-fn script_wallet_assignment(body: &str) -> Option<Value> {
+fn script_wallet_assignment(body: &str) -> Result<Value, WalletExtractStage> {
+    use WalletExtractStage::*;
     const NAME: &str = "g_rgWalletInfo";
+    let mut stage = NoCandidate;
     for (at, _) in body.match_indices(NAME) {
+        stage = stage.max(UnrecognizedAssignment);
         let before = body[..at].trim_end();
         let statement = |prefix: &str| prefix.is_empty() ||
             prefix.ends_with([';', '{', '}']);
@@ -402,15 +463,18 @@ fn script_wallet_assignment(body: &str) -> Option<Value> {
         if !statement(before) && !declaration { continue; }
         let Some(rhs) = body[at + NAME.len()..].trim_start().strip_prefix('=') else { continue };
         let rhs = rhs.trim_start();
-        if !rhs.starts_with('{') { continue; }
+        if !rhs.starts_with('{') {
+            stage = stage.max(NonObjectRhs);
+            continue;
+        }
         if !live_js_prefix(&body.as_bytes()[..at]) { continue; }
         let mut stream = serde_json::Deserializer::from_str(rhs).into_iter::<Value>();
-        let value = stream.next()?.ok()?;
+        let value = stream.next().and_then(Result::ok).ok_or(InvalidJson)?;
         let tail = rhs[stream.byte_offset()..].trim_start();
-        if !(tail.is_empty() || tail.starts_with(';')) { return None; }
-        return Some(value);
+        if !(tail.is_empty() || tail.starts_with(';')) { return Err(TailBoundary); }
+        return Ok(value);
     }
-    None
+    Err(stage)
 }
 
 // Integer wire values have always been minor units; only strings containing a
@@ -439,10 +503,6 @@ fn wallet_field_type(v: Option<&Value>) -> &'static str {
 
 fn validate_wallet_rates(v: &Value) -> WalletRates {
     use WalletFeeReject::*;
-    tracing::debug!(currency_type = wallet_field_type(v.get("wallet_currency")),
-        minimum_type = wallet_field_type(v.get("wallet_fee_minimum")),
-        base_type = wallet_field_type(v.get("wallet_fee_base")),
-        percent_type = wallet_field_type(v.get("wallet_fee_percent")), "market wallet evidence shape");
     // Old pages omit this flag. If present, never invent fee rules
     // from a disabled or malformed wallet even if stale rates are present.
     if let Some(flag) = v.get("wallet_fee") {
@@ -530,29 +590,176 @@ pub fn listing_url(app: AppId, hash_name: &str) -> String {
     format!("{COMMUNITY}/market/listings/{app}/{}", encode(hash_name))
 }
 
+#[derive(Clone, Copy)]
+enum WalletQuoteSource {
+    Listing,
+    MarketHome,
+}
+
+impl WalletQuoteSource {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Listing => "listing",
+            Self::MarketHome => "market_home",
+        }
+    }
+}
+
+// Neither page/attempt type implements Debug. Only this fixed-label projection
+// can enter tracing, which also writes the configured on-disk log.
+#[derive(Clone, Copy)]
+enum WalletHttpEvidence {
+    NoResponse,
+    Response { http_status: u16, login_redirect: bool },
+}
+
+impl std::fmt::Debug for WalletHttpEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoResponse => f.write_str("no_response"),
+            Self::Response { http_status, login_redirect } => f.debug_struct("response")
+                .field("http_status", http_status)
+                .field("login_redirect", login_redirect)
+                .finish(),
+        }
+    }
+}
+
+const WALLET_SHAPE_FIELDS: [&str; 7] = [
+    "wallet_fee", "wallet_currency", "currencyid", "wallet_fee_minimum",
+    "wallet_fee_base", "wallet_fee_percent", "wallet_publisher_fee_percent_default",
+];
+
+struct WalletFieldTypes([&'static str; 7]);
+
+impl std::fmt::Debug for WalletFieldTypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut types = f.debug_struct("field_types");
+        for (key, kind) in WALLET_SHAPE_FIELDS.into_iter().zip(self.0) {
+            types.field(key, &kind);
+        }
+        types.finish()
+    }
+}
+
+#[derive(Default)]
+struct WalletPageEvidence {
+    http: [Option<WalletHttpEvidence>; 2],
+    extraction: Option<WalletExtractStage>,
+    types: Option<WalletFieldTypes>,
+    validation_code: Option<&'static str>,
+}
+
+impl std::fmt::Debug for WalletPageEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut page = f.debug_struct("page");
+        page.field("requests", &self.http);
+        if let Some(stage) = self.extraction {
+            page.field("extraction_stage", &stage.code());
+        }
+        if let Some(types) = &self.types {
+            page.field("types", types);
+        }
+        if let Some(code) = self.validation_code {
+            page.field("validation_code", &code);
+        }
+        page.finish()
+    }
+}
+
+struct WalletQuotePage {
+    attempt: u64,
+    evidence: WalletPageEvidence,
+}
+
+impl WalletQuotePage {
+    fn new(attempt: u64) -> Self {
+        Self { attempt, evidence: WalletPageEvidence::default() }
+    }
+
+    fn read_rates(&mut self, body: &str) -> Option<WalletRates> {
+        // One outcome per document, never a record per candidate.
+        let wallet = match wallet_assignment(body) {
+            Ok(wallet) => wallet,
+            Err(stage) => {
+                self.evidence.extraction = Some(stage);
+                return None;
+            }
+        };
+        let rates = validate_wallet_rates(&wallet);
+        self.evidence.extraction = Some(WalletExtractStage::Extracted);
+        self.evidence.types = Some(WalletFieldTypes(WALLET_SHAPE_FIELDS.map(|key| wallet_field_type(wallet.get(key)))));
+        self.evidence.validation_code = Some(rates.as_ref().map_or_else(|reject| reject.code(), |_| "wallet.validated"));
+        Some(rates)
+    }
+
+    fn observed_for(&self, attempt: u64) -> Option<&WalletPageEvidence> {
+        (self.attempt == attempt && self.evidence.http[0].is_some()).then_some(&self.evidence)
+    }
+}
+
+struct WalletQuoteTrace {
+    attempt: u64,
+    authenticated: bool,
+    listing: WalletQuotePage,
+    market_home: WalletQuotePage,
+}
+
+impl WalletQuoteTrace {
+    fn new(authenticated: bool) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self {
+            attempt, authenticated,
+            listing: WalletQuotePage::new(attempt),
+            market_home: WalletQuotePage::new(attempt),
+        }
+    }
+
+    fn finish(self, source: WalletQuoteSource, rates: WalletRates, currency: i32) -> Option<model::fees::Rules> {
+        let currency_match = rates.as_ref().ok().map(|(wallet_currency, _)| *wallet_currency == currency);
+        let rules = quote_wallet_rules(rates, currency, self.authenticated);
+        let (message, reason_code) = match &rules {
+            Ok(_) => ("market parsed fee rules", "quote.accepted"),
+            Err(reject) => ("market fee rules rejected", reject.code()),
+        };
+        // Bracket this attempt's ordered evidence in one event. Never include its
+        // ordinal, even in trace/debug prefixes. Unvisited stages are absent.
+        tracing::debug!(authenticated = self.authenticated, source = source.code(),
+            listing = ?self.listing.observed_for(self.attempt),
+            market_home = ?self.market_home.observed_for(self.attempt),
+            currency_match, reason_code, "{message}");
+        rules.ok()
+    }
+}
+
 /// What an item's market page tells us: order book, price history, fee rules.
 struct Page {
     name_id: Option<u64>,
     rules: WalletRates,
+    rules_from: WalletQuoteSource,
     book: Option<Value>,
     history: Option<Value>,
 }
 
-async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signed_in: bool) -> Page {
-    let Ok(body) = community_page(http, &listing_url(app, hash_name), true).await else {
-        return Page { name_id: None, rules: Err(WalletFeeReject::ListingPageUnavailable), book: None, history: None };
+async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, quote: &mut WalletQuoteTrace) -> Page {
+    use WalletQuoteSource::*;
+    let Ok(body) = community_page(http, &listing_url(app, hash_name), true, Some(&mut quote.listing)).await else {
+        return Page { name_id: None, rules: Err(WalletFeeReject::ListingPageUnavailable), rules_from: Listing, book: None, history: None };
     };
-    let rules = if !signed_in {
-        Err(WalletFeeReject::Unauthenticated)
-    } else if let Some(v) = wallet_assignment(&body) {
+    let (rules_from, rules) = if !quote.authenticated {
+        (Listing, Err(WalletFeeReject::Unauthenticated))
+    } else if let Some(rates) = quote.listing.read_rates(&body) {
         // A present listing wallet is authoritative even when its rates fail validation.
-        validate_wallet_rates(&v)
+        (Listing, rates)
     } else {
         // Only the authenticated wallet can supply fee rules; never synthesize them.
-        match community_page(http, &format!("{COMMUNITY}/market/"), false).await {
-            Ok(home) => checked_wallet_rates(&home),
+        let rates = match community_page(http, &format!("{COMMUNITY}/market/"), false, Some(&mut quote.market_home)).await {
+            Ok(body) => quote.market_home.read_rates(&body).unwrap_or(Err(WalletFeeReject::WalletAssignmentUnavailable)),
             Err(_) => Err(WalletFeeReject::MarketHomeUnavailable),
-        }
+        };
+        (MarketHome, rates)
     };
     Page {
         // Older market pages load the order book with a separate request.
@@ -561,6 +768,7 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signe
             rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
         }),
         rules,
+        rules_from,
         // Current market pages embed their data as an escaped JSON string.
         book: embedded(&body, r#"{\"amtMaxBuyOrder\""#),
         history: embedded(&body, r#"{\"ecurrency\":"#).filter(|v| v.get("prices").is_some()),
@@ -570,7 +778,6 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signe
 fn quote_wallet_rules(rules: WalletRates, currency: i32, authenticated: bool) -> Result<model::fees::Rules, WalletFeeReject> {
     let (wallet_currency, rules) = rules?;
     let currency_match = wallet_currency == currency;
-    tracing::debug!(authenticated, currency_match, "market parsed fee rules");
     if !authenticated { return Err(WalletFeeReject::Unauthenticated); }
     if !currency_match { return Err(WalletFeeReject::QuoteCurrencyMismatch); }
     Ok(rules)
@@ -633,15 +840,9 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         return Ok(out);
     }
     let authenticated = web.is_some_and(|w| w.me != 0);
-    tracing::debug!(authenticated, "market full quote");
-    let page = listing_page(http, app, hash_name, authenticated).await;
-    out.fee_rules = match quote_wallet_rules(page.rules, currency, authenticated) {
-        Ok(rules) => Some(rules),
-        Err(reject) => {
-            tracing::debug!(reason_code = reject.code(), "market fee rules rejected");
-            None
-        }
-    };
+    let mut quote = WalletQuoteTrace::new(authenticated);
+    let page = listing_page(http, app, hash_name, &mut quote).await;
+    out.fee_rules = quote.finish(page.rules_from, page.rules, currency);
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
         if book.get("eCurrency").and_then(market_currency_tag) == Some(currency) && matches_request(book, currency) {
@@ -1705,6 +1906,123 @@ pub async fn market_history(web: &Web, count: u64) -> Result<model::MarketHistor
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w42f_wallet_extraction_distinguishes_legacy_scan_outcomes() {
+        use super::WalletExtractStage::*;
+        for (body, stage) in [
+            ("<p>no marker</p><script>const x = {};</script>", NoCandidate),
+            ("<script>var g_rgWalletInfo = {};", ScriptBoundary),
+            ("<scripture>var g_rgWalletInfo = {};</script>", ScriptBoundary),
+            ("<script>other.g_rgWalletInfo = {};</script>", UnrecognizedAssignment),
+            ("/* ; var g_rgWalletInfo = {}; */", UnrecognizedAssignment),
+            ("var g_rgWalletInfo = null;", NonObjectRhs),
+            ("var g_rgWalletInfo = {invalid};", InvalidJson),
+            ("var g_rgWalletInfo = {} + 1;", TailBoundary),
+        ] {
+            assert_eq!(super::wallet_assignment(body).err(), Some(stage));
+            assert_eq!(super::checked_wallet_rates(body).err(), Some(super::WalletFeeReject::WalletAssignmentUnavailable));
+        }
+        let first_fails = "<script>var g_rgWalletInfo = {not_json};</script>";
+        let second_extracts = r#"<script>var g_rgWalletInfo = {"wallet_fee":false}; var g_rgWalletInfo = {};</script>"#;
+        let body = format!("{first_fails}{second_extracts}");
+        assert_eq!(super::wallet_assignment(&body).unwrap(), serde_json::json!({"wallet_fee":false}));
+        assert_eq!(super::checked_wallet_rates(&body).err(), Some(super::WalletFeeReject::FeesDisabled));
+        // JSON/tail failure stops this script, just as it did before diagnostics.
+        assert_eq!(super::wallet_assignment("var g_rgWalletInfo = {} + 1; var g_rgWalletInfo = {};").err(), Some(TailBoundary));
+    }
+
+    #[test]
+    fn w42f_wallet_quote_events_correlate_pages_without_raw_data() {
+        use std::{fmt, sync::{Arc, Mutex}};
+        use tracing::{Event, Metadata, Subscriber, field::{Field, Visit}, span::{Attributes, Id, Record}};
+
+        struct DiagnosticEvents(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                use fmt::Write;
+                write!(self.0, "{}={value:?};", field.name()).unwrap();
+            }
+        }
+        impl Subscriber for DiagnosticEvents {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        use super::{WalletHttpEvidence::*, WalletQuoteSource::*, WalletQuoteTrace};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut first = WalletQuoteTrace::new(true);
+        let mut second = WalletQuoteTrace::new(true);
+        let mut third = WalletQuoteTrace::new(true);
+        assert_ne!(first.attempt, second.attempt);
+        assert_ne!(second.attempt, third.attempt);
+        assert_eq!(first.listing.attempt, first.market_home.attempt);
+        assert_eq!(first.attempt, first.listing.attempt);
+        assert!(first.listing.observed_for(second.attempt).is_none());
+        tracing::subscriber::with_default(DiagnosticEvents(events.clone()), || {
+            let ok = Some(Response { http_status: 200, login_redirect: false });
+            first.listing.evidence.http = [Some(NoResponse), ok];
+            assert!(first.listing.read_rates("<p>BODY-PRIVATE</p>").is_none());
+            first.market_home.evidence.http[0] = ok;
+            let mut wallet = w42d_wallet_fixture();
+            wallet["wallet_fee"] = serde_json::json!(true);
+            wallet["wallet_fee_base"] = serde_json::json!("1234567.89");
+            wallet["wallet_currency"] = serde_json::json!("2023");
+            wallet["private"] = serde_json::json!("COOKIE-TOKEN-ACCOUNT");
+            let body = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+            let rates = first.market_home.read_rates(&body).unwrap();
+            assert!(first.finish(MarketHome, rates, 23).is_some());
+
+            second.listing.evidence.http[0] = ok;
+            let rates = second.listing.read_rates(&body).unwrap();
+            assert!(second.finish(Listing, rates, 1).is_none());
+
+            third.listing.evidence.http[0] = ok;
+            wallet["wallet_publisher_fee_percent_default"] = serde_json::json!(["RATE-PRIVATE"]);
+            let body = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+            let rejected = third.listing.read_rates(&body).unwrap();
+            assert_eq!(rejected.as_ref().err(), Some(&super::WalletFeeReject::InvalidPublisherDefault));
+            assert!(third.finish(Listing, rejected, 23).is_none());
+        });
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3); // One bounded aggregate per full quote.
+        let home = &events[0];
+        assert!(home.contains("source=\"market_home\""));
+        let (listing, fallback) = home.split_once(";market_home=").unwrap();
+        assert!(listing.contains("no_response"));
+        assert!(listing.contains("login_redirect: false"));
+        assert!(listing.contains("extraction_stage: \"no_candidate\""));
+        assert!(!listing.contains("wallet_currency: "));
+        for field in [
+            "extraction_stage: \"extracted\"", "wallet_fee: \"bool\"", "wallet_currency: \"string\"",
+            "currencyid: \"missing\"", "wallet_fee_minimum: \"string\"", "wallet_fee_base: \"string\"",
+            "wallet_fee_percent: \"string\"", "wallet_publisher_fee_percent_default: \"string\"",
+            "validation_code: \"wallet.validated\"", "currency_match=true",
+        ] {
+            assert!(fallback.contains(field), "{field}");
+        }
+        assert!(home.contains("authenticated=true"));
+        assert!(events[1].contains("market_home=None"));
+        assert!(events[1].contains("currency_match=false"));
+        assert!(events[1].contains("quote.currency_mismatch"));
+        assert!(events[2].contains("validation_code: \"wallet.publisher_default_invalid\""));
+        assert!(events[2].contains("wallet_publisher_fee_percent_default: \"array\""));
+        let output = events.join("\n");
+        for private in ["attempt=", "BODY-PRIVATE", "COOKIE-TOKEN-ACCOUNT", "RATE-PRIVATE",
+            "1234567.89", "2023", "<script>", "g_rgWalletInfo"] {
+            assert!(!output.contains(private));
+        }
+    }
+
     #[test]
     fn w40_wallet_assignment_skips_references_but_never_invents_rates() {
         let obj = r#"{"wallet_currency":23,"wallet_fee_minimum":1,"wallet_fee_base":0,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.1"}"#;
