@@ -375,6 +375,53 @@ pub(crate) fn upsert_local_shelf_collection(
     Ok((key.to_string(), count))
 }
 
+/// Opaque full persistent snapshot captured for one native Tech review.
+pub(super) struct TechShelfReview {
+    owner: SteamId,
+    shelf: Shelf,
+    index: Option<usize>,
+    name: String,
+}
+
+impl TechShelfReview {
+    pub(super) fn capture(owner: SteamId, requested: &str) -> Result<Self, Error> {
+        let (name, _) = validate_local_shelf_upsert(owner, requested, &[])
+            .map_err(|_| Error::Name)?;
+        let shelf = Shelf::load(owner)?;
+        let index = matching_shelf(&shelf, name)?;
+        Ok(Self { owner, shelf, index, name: name.to_owned() })
+    }
+
+    pub(super) fn before(&self) -> Option<(u64, &client::collections::Entry)> {
+        self.index.map(|i| (self.shelf.id(i), &self.shelf.groups()[i]))
+    }
+
+    pub(super) fn commit(
+        mut self, after: Option<BTreeSet<AppId>>,
+    ) -> Result<(u64, Option<client::collections::Entry>), Error> {
+        // apply compares the complete snapshot (including persistent generation)
+        // under its stable lock and replaces the JSON once, or changes nothing.
+        match (self.index, after) {
+            (Some(i), Some(ids)) => {
+                let id = self.shelf.id(i);
+                self.shelf.apply(self.owner, Edit::ReplaceMembers(id, ids))?;
+                Ok((id, Some(self.shelf.groups()[i].clone())))
+            }
+            (Some(i), None) => {
+                let id = self.shelf.id(i);
+                self.shelf.apply(self.owner, Edit::Delete(id))?;
+                Ok((id, None))
+            }
+            (None, Some(ids)) => {
+                let i = self.shelf.groups().len();
+                self.shelf.apply(self.owner, Edit::CreateMany(&self.name, ids.into_iter().collect()))?;
+                Ok((self.shelf.id(i), Some(self.shelf.groups()[i].clone())))
+            }
+            (None, None) => Err(Error::Stale),
+        }
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
     if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);

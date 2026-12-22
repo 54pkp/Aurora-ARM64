@@ -1252,14 +1252,30 @@ struct TechPanel {
     member: String,
     delete_confirm: Option<u64>,
     notice: Option<&'static str>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native: Option<services::tech::NativeReview>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native_page: usize,
+}
+
+impl Drop for TechPanel {
+    fn drop(&mut self) { self.source.revoke(); }
 }
 
 impl TechPanel {
     fn new(source: std::sync::Arc<services::tech::Source>) -> Self {
         Self { source, open: false, preview: None, receipts: Default::default(),
-            editing: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None }
+            editing: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            native: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            native_page: 0,
+        }
     }
     fn close(&mut self) {
+        self.source.cancel_native(None);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.native = None; self.native_page = 0; }
         if let Some(mut preview) = self.preview.take() { preview.cancel(); }
         self.open = false;
         self.editing = None;
@@ -1338,6 +1354,75 @@ impl TechPanel {
             self.delete_confirm = Some(key);
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn show_native(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
+        use services::tech::{NativeOperation, NativeReview};
+
+        let Some(draft) = self.source.native_draft_for_review() else {
+            self.native = None;
+            return false;
+        };
+        let is_new = self.native.as_ref().is_none_or(|review| !review.is_for(&draft));
+        if is_new {
+            self.native_page = 0;
+            let request = draft.request();
+            self.native = context::p08_catalog(f, self.source.owner).and_then(|(apps, _)| {
+                NativeReview::capture(draft, &apps.into_keys().collect()).ok()
+            });
+            if self.native.is_none() {
+                self.source.cancel_native(Some(request));
+                self.notice = Some(t!("Collection changed or unavailable"));
+                return true;
+            }
+        }
+        let Some(review) = self.native.as_ref() else { return false; };
+        let request = review.request();
+        let action = match (review.operation(), review.id()) {
+            (NativeOperation::Sync, None) => t!("Create local collection"),
+            (NativeOperation::Sync, Some(_)) => t!("Edit local test shelf"),
+            (NativeOperation::Remove, _) => t!("Remove from local shelf"),
+            (NativeOperation::Delete, _) => t!("Delete local test shelf"),
+        };
+        rows.heading(action);
+        if let Some(id) = review.id() {
+            rows.note(&format!("{} · #{id}", review.title()));
+        } else {
+            rows.note(review.title());
+        }
+        rows.note(t!("Syncs to Aurora local shelves only (never modifies Steam VDF)."));
+        let page = collection_preview::native_members_page(review.before(), review.after(), self.native_page);
+        rows.note(&format!("{} ({}): {}", t!("Before"), review.before().map_or(0, |ids| ids.len()), page.before));
+        rows.note(&format!("{} ({}): {}", t!("After"), review.after().map_or(0, |ids| ids.len()), page.after));
+        if page.pages > 1 {
+            rows.note(&format!("{}/{}", self.native_page + 1, page.pages));
+            if self.native_page > 0
+                && rows.button(qa_id("p08-native-prev").with(request), icons::BACK, t!("Previous"), "", false)
+            { self.native_page -= 1; }
+            if self.native_page + 1 < page.pages
+                && rows.button(qa_id("p08-native-next").with(request), icons::LIST, t!("Next"), "", false)
+            { self.native_page += 1; }
+        }
+        if rows.button(qa_id("p08-native-cancel").with(request), icons::BACK, t!("Cancel"), "", false) {
+            self.source.cancel_native(Some(request));
+            self.native = None;
+            return true;
+        }
+        // Render a replacement at least once before it can accept a click.
+        if !is_new && rows.button(qa_id("p08-native-confirm").with(request), icons::CHECK,
+            t!("Confirm"), "", review.operation() == NativeOperation::Delete)
+        {
+            let confirmed = self.native.take().and_then(|review| {
+                let owner = self.source.owner;
+                let version = plugin.version.as_deref()?;
+                let (apps, _) = context::p08_catalog(f, owner)?;
+                review.confirm(&self.source, &mut self.receipts, owner, version, &apps.into_keys().collect()).ok()
+            }).is_some();
+            if confirmed { self.refresh(f, plugin); } else { self.source.cancel_native(Some(request)); }
+            self.notice = Some(if confirmed { t!("Updated Aurora local shelf") } else { t!("Collection changed or unavailable") });
+        }
+        true
+    }
+
     fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
         if !self.open {
             let count = self.source.count();
@@ -1353,6 +1438,8 @@ impl TechPanel {
             return true;
         }
         if let Some(msg) = self.notice { rows.note(msg); }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.show_native(rows, f, plugin) { return true; }
         if let Some(key) = self.editing { self.editor(rows,f,key); return true; }
         if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
             self.refresh(f,plugin);

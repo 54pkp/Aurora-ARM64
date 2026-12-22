@@ -333,6 +333,8 @@ pub mod local {
         CreateMany(&'a str, Vec<AppId>),
         Set(u64, AppId, bool),
         SetMany(u64, Vec<AppId>),
+        /// Exact membership replacement, including clearing an existing group.
+        ReplaceMembers(u64, std::collections::BTreeSet<AppId>),
         Rename(u64, &'a str),
         Delete(u64),
     }
@@ -432,6 +434,10 @@ pub mod local {
                     let entry = &mut next.groups[self.index(key)?];
                     if add { entry.games.insert(id); } else { entry.games.remove(&id); }
                 }
+                Edit::ReplaceMembers(key, ids) => {
+                    if ids.contains(&0) { return Err(Error::Stale); }
+                    next.groups[self.index(key)?].games = ids;
+                }
                 Edit::SetMany(key, ids) => {
                     if ids.contains(&0) { return Err(Error::Stale); }
                     let entry = &mut next.groups[self.index(key)?];
@@ -468,13 +474,19 @@ pub mod local {
         }
 
         pub fn apply(&mut self, owner: u64, edit: Edit<'_>) -> Result<(), Error> {
+            self.apply_at(owner, edit, &Self::path(owner), crate::store::write_private)
+        }
+
+        fn apply_at(
+            &mut self, owner: u64, edit: Edit<'_>, path: &std::path::Path,
+            write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
+        ) -> Result<(), Error> {
             let next = self.edited(owner, edit)?;
-            let path = Self::path(owner);
-            let _lock = Self::lock(&path)?;
-            if Self::decode(owner, std::fs::read(&path))? != *self { return Err(Error::Stale); }
+            let _lock = Self::lock(path)?;
+            if Self::decode(owner, std::fs::read(path))? != *self { return Err(Error::Stale); }
             if next == *self { return Ok(()); }
             let bytes = serde_json::to_vec(&next).map_err(|_| Error::Storage)?;
-            crate::store::write_private(&path, &bytes).map_err(|_| Error::Storage)?;
+            write(path, &bytes).map_err(|_| Error::Storage)?;
             *self = next;
             REVISION.fetch_add(1, Ordering::Release);
             Ok(())
@@ -548,6 +560,50 @@ pub mod local {
             let empty_group = a.edited(1, Edit::Set(64, 1, false)).unwrap();
             assert_eq!(empty_group.groups().len(), 1);
             assert!(empty_group.groups()[0].games.is_empty());
+        }
+
+        #[test]
+        fn atomic_membership_writes_once_preserves_id_and_refuses_stale_or_failed_writes() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let write = crate::store::write_private;
+            let mut first = empty(41);
+            assert_eq!(first.apply_at(41, Edit::CreateMany("Empty", vec![]), &path, write), Err(Error::Stale));
+            assert!(!path.exists());
+            first.apply_at(41, Edit::CreateMany("Unique", vec![10, 20]), &path, write).unwrap();
+            let id = first.id(0);
+            let mut reader = first.clone();
+            let mut writes = 0;
+            first.apply_at(41, Edit::ReplaceMembers(id, [20, 30].into_iter().collect()), &path, |p, bytes| {
+                writes += 1;
+                write(p, bytes)
+            }).unwrap();
+            assert_eq!(writes, 1);
+            assert_eq!(first.id(0), id);
+            assert_eq!(first.groups()[0].games, [20, 30].into_iter().collect());
+            assert_eq!(first.generation, reader.generation + 1);
+            assert_eq!(reader.apply_at(41, Edit::Delete(id), &path, |_, _| panic!("stale writer")), Err(Error::Stale));
+            first.apply_at(41, Edit::ReplaceMembers(id, [10, 20].into_iter().collect()), &path, write).unwrap();
+            assert_eq!(first.groups(), reader.groups()); // same row after ABA
+            assert_eq!(reader.apply_at(41, Edit::Delete(id), &path, |_, _| panic!("ABA writer")), Err(Error::Stale));
+
+            let snapshot = first.clone();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(first.apply_at(41, Edit::ReplaceMembers(id, [40].into_iter().collect()), &path,
+                |_, _| Err(io::Error::other("test write failure"))), Err(Error::Storage));
+            assert_eq!(first, snapshot);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            first.apply_at(41, Edit::ReplaceMembers(id, [10, 20].into_iter().collect()), &path,
+                |_, _| panic!("no-op wrote")).unwrap();
+            assert_eq!(first, snapshot);
+
+            first.apply_at(41, Edit::ReplaceMembers(id, Default::default()), &path, write).unwrap();
+            let again = Shelf::decode(41, std::fs::read(&path)).unwrap();
+            assert_eq!(again.id(0), id);
+            assert!(again.groups()[0].games.is_empty());
+            assert_eq!(again, first);
+            first.apply_at(41, Edit::Delete(id), &path, write).unwrap();
+            assert!(Shelf::decode(41, std::fs::read(&path)).unwrap().groups().is_empty());
         }
 
         #[test]

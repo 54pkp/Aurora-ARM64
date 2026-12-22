@@ -398,7 +398,75 @@ pub(super) mod tech {
     const TOKEN: &str = "auroraNativeReview";
     const MAX_ROWS: usize = 64;
 
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
     type Proof = Mutex<BTreeMap<u64, ExistingCollection>>;
+
+    const NATIVE_DEADLINE: Duration = Duration::from_secs(24); // JS service ceiling: 30s.
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum NativeOperation { Sync, Remove, Delete }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(in super::super) struct NativeDraft {
+        request: u64,
+        generation: u64,
+        view: u64,
+        owner: u64,
+        until: Instant,
+        name: String,
+        key: String,
+        operation: NativeOperation,
+        before: Option<(u64, ExistingCollection)>,
+        after: Option<BTreeSet<u32>>,
+    }
+
+    struct NativePending {
+        draft: NativeDraft,
+        // Taking this is the sole approval consumption point. Keep the entry
+        // until the owning runtime drains its receipt, preventing overtaking.
+        response: Option<oneshot::Sender<Value>>,
+    }
+
+    #[derive(Default)]
+    struct NativeGate { bound: bool, pending: Option<NativePending> }
+
+    impl NativeGate {
+        fn clear(&mut self, id: Option<u64>) {
+            if self.pending.as_ref().is_some_and(|p| id.is_none_or(|id| id == p.draft.request)) {
+                self.pending = None;
+            }
+        }
+
+        fn expire(&mut self, now: Instant) {
+            if self.pending.as_ref().is_some_and(|p| p.response.is_some() && now >= p.draft.until) {
+                self.pending = None;
+            }
+        }
+
+        fn owns(&self, draft: &NativeDraft, now: Instant) -> bool {
+            self.bound && now < draft.until && self.pending.as_ref().is_some_and(|p|
+                &p.draft == draft && p.response.as_ref().is_some_and(|tx| !tx.is_closed()))
+        }
+
+        fn stage(&mut self, draft: NativeDraft) -> Option<oneshot::Receiver<Value>> {
+            // A new request for the same target invalidates the displayed
+            // approval. Other targets cannot overtake this one review/receipt.
+            if !self.bound || self.pending.as_ref().is_some_and(|p|
+                p.response.is_none() || p.draft.key != draft.key || p.draft.request >= draft.request)
+            { return None; }
+            let (tx, rx) = oneshot::channel();
+            self.pending = Some(NativePending { draft, response: Some(tx) });
+            Some(rx)
+        }
+
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn consume(&mut self, draft: &NativeDraft, now: Instant) -> Option<oneshot::Sender<Value>> {
+            if !self.owns(draft, now) { return None; }
+            self.pending.as_mut()?.response.take()
+        }
+    }
     #[derive(Clone)]
     enum Pending { Import(CandidateInput), Review(ReviewChange) }
 
@@ -416,17 +484,62 @@ pub(super) mod tech {
         pub(in super::super) fn bind(info: &Value, owner: Option<u64>, plugin: &str) -> Self {
             let source = info.get(TOKEN).and_then(Value::as_str).and_then(|v| v.parse().ok())
                 .and_then(|token| owner.and_then(|id| review_source(id, plugin, token)));
-            Self(source.as_ref().map(Arc::downgrade))
+            Self(source.as_ref().and_then(|source| {
+                let mut gate = source.native.lock().ok()?;
+                if gate.bound || !source.live.load(Ordering::Acquire) { return None; }
+                gate.bound = true;
+                Some(Arc::downgrade(source))
+            }))
         }
 
         pub(in super::super) fn revoke(&mut self) {
-            let Some(source) = self.0.take().and_then(|w| w.upgrade()) else { return; };
-            source.live.store(false, Ordering::Release);
-            if let Some(map) = SOURCES.get() && let Ok(mut rows) = map.lock() {
-                rows.remove(&source.token);
+            if let Some(source) = self.0.take().and_then(|w| w.upgrade()) { source.revoke(); }
+        }
+
+        pub(in super::super) fn cancel_native(&self, id: Option<u64>) {
+            if let Some(source) = self.0.as_ref().and_then(Weak::upgrade) {
+                source.cancel_native(id);
             }
-            if let Ok(mut rows) = source.proposals.lock() { rows.clear(); }
-            if let Ok(mut proof) = source.proof.lock() { *proof = Weak::new(); }
+        }
+
+        pub(in super::super) fn native_context_transition<T>(&self, advance: impl FnOnce() -> Option<T>) -> Option<T> {
+            if let Some(source) = self.0.as_ref().and_then(Weak::upgrade)
+                && let Ok(mut gate) = source.native.lock()
+            {
+                let result = advance();
+                if result.is_some() { gate.clear(None); }
+                result
+            } else {
+                advance()
+            }
+        }
+
+        pub(in super::super) fn expire_native(&self) {
+            if let Some(source) = self.0.as_ref().and_then(Weak::upgrade)
+                && let Ok(mut gate) = source.native.lock()
+            {
+                gate.expire(Instant::now());
+            }
+        }
+
+        pub(in super::super) fn stage_native(
+            &self, info: &Value, method: &str, args: &Value, request: u64,
+            generation: u64, owner: Option<u64>, version: Option<&str>,
+        ) -> Option<oneshot::Receiver<Value>> {
+            if !cfg!(any(test, all(target_os = "linux", target_arch = "aarch64"))) { return None; }
+            let source = self.0.as_ref()?.upgrade()?;
+            if owner != Some(source.owner) || version != Some(source.version.as_str())
+                || info.get(TOKEN)?.as_str()?.parse::<u64>().ok()? != source.token
+                || info["accountScope"].as_str()? != source.scope.as_str()
+                || info["syntheticOnly"] == true || info["readOnly"] == true
+                || !source.live.load(Ordering::Acquire)
+            { return None; }
+            let mut gate = source.native.lock().ok()?;
+            let now = Instant::now();
+            gate.expire(now);
+            if !gate.bound { return None; }
+            let draft = source.native_draft(info, method, args, request, generation, now)?;
+            gate.stage(draft)
         }
     }
     impl Drop for ViewLease {
@@ -442,6 +555,7 @@ pub(super) mod tech {
         installed: Option<(BTreeSet<u32>, BTreeSet<u32>)>,
         proposals: Mutex<BTreeMap<String, Pending>>,
         proof: Mutex<Weak<Proof>>,
+        native: Mutex<NativeGate>,
     }
     impl Drop for Source {
         fn drop(&mut self) {
@@ -485,14 +599,102 @@ pub(super) mod tech {
             // remains unknown, and the preview re-intersects live visibility.
             let installed = disclosed_installation(info);
             let source = Arc::new(Self {
-                live: AtomicBool::new(true), token, owner, version: version.to_owned(), scope, installed, proposals: Mutex::default(), proof: Mutex::default(),
+                live: AtomicBool::new(true), token, owner, version: version.to_owned(), scope, installed, proposals: Mutex::default(), proof: Mutex::default(), native: Mutex::default(),
             });
             SOURCES.get_or_init(Mutex::default).lock().ok()?.insert(token, Arc::downgrade(&source));
             info.as_object_mut()?.insert(TOKEN.into(), json!(token.to_string()));
             Some(source)
         }
+        pub(in super::super) fn revoke(&self) {
+            // Revoke and commit contend on the same gate, not a detached task
+            // or an atomic flag checked earlier than the disk transaction.
+            if let Ok(mut gate) = self.native.lock() {
+                gate.bound = false;
+                gate.clear(None);
+                self.live.store(false, Ordering::Release);
+            }
+            if let Some(map) = SOURCES.get() && let Ok(mut rows) = map.lock() {
+                rows.remove(&self.token);
+            }
+            if let Ok(mut rows) = self.proposals.lock() { rows.clear(); }
+            if let Ok(mut proof) = self.proof.lock() { *proof = Weak::new(); }
+        }
+
+        pub(in super::super) fn cancel_native(&self, id: Option<u64>) {
+            if let Ok(mut gate) = self.native.lock() { gate.clear(id); }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(in super::super) fn native_draft_for_review(&self) -> Option<NativeDraft> {
+            let mut gate = self.native.lock().ok()?;
+            let now = Instant::now();
+            gate.expire(now);
+            let draft = &gate.pending.as_ref()?.draft;
+            gate.owns(draft, now).then(|| draft.clone())
+        }
+
         pub(in super::super) fn count(&self) -> usize {
-            self.proposals.lock().map(|rows| rows.len()).unwrap_or_default()
+            let native = self.native.lock().ok().is_some_and(|g| g.pending.as_ref().is_some_and(|p| g.owns(&p.draft, Instant::now())));
+            usize::from(native) + self.proposals.lock().map(|rows| rows.len()).unwrap_or_default()
+        }
+
+        fn native_draft(
+            &self, info: &Value, method: &str, args: &Value, request: u64,
+            generation: u64, now: Instant,
+        ) -> Option<NativeDraft> {
+            let operation = match method {
+                "collection_sync_local" => NativeOperation::Sync,
+                "collection_remove_apps" => NativeOperation::Remove,
+                "collection_delete_local" => NativeOperation::Delete,
+                _ => return None,
+            };
+            let args = args.as_object()?;
+            if args.keys().any(|k| !matches!(k.as_str(), "name" | "appids")) { return None; }
+            let name = args.get("name")?.as_str().and_then(title).filter(|s| s.chars().count() <= 128)?;
+            if name.split(|c: char| !c.is_ascii_digit()).any(|part| part == self.owner.to_string()) { return None; }
+            let key = normalize_collection_name(name);
+            let projected = projected(info, &key).ok()?;
+            if operation != NativeOperation::Delete && projected.is_none() && info["collections"].as_array()?.len() >= 256 {
+                return None;
+            }
+            let issued = self.grant(&key).ok()?;
+            if issued.is_some() && projected.is_some() && issued != projected { return None; }
+            if operation == NativeOperation::Sync && projected.as_ref().or(issued.as_ref())
+                .is_some_and(|(_, row)| row.name.to_lowercase() != name.to_lowercase())
+            {
+                // The on-wire adapter uses a case-folded display-name key
+                // without collapsing interior whitespace. Resolve the shelf
+                // conservatively, but never commit a reply it cannot accept.
+                return None;
+            }
+            let before = if operation == NativeOperation::Delete {
+                // A name or a matching renderer row cannot mint a delete grant.
+                if args.contains_key("appids") { return None; }
+                Some(issued?)
+            } else {
+                projected.or(issued)
+            };
+            let empty = BTreeSet::new();
+            let prior = before.as_ref().map_or(&empty, |(_, row)| &row.appids);
+            let requested = match operation {
+                NativeOperation::Delete => BTreeSet::new(),
+                _ => members(args.get("appids")?, operation == NativeOperation::Sync && before.is_some())?,
+            };
+            if !visible_edit(info, prior, &requested) { return None; }
+            let after = match operation {
+                NativeOperation::Sync => Some(requested),
+                NativeOperation::Remove => Some(before.as_ref()?.1.appids.difference(&requested).copied().collect()),
+                NativeOperation::Delete => None,
+            };
+            // Bound the reply and full post-commit snapshot before accepting
+            // approval, without pretending a partial projection is complete.
+            let projection = json!({"accountScope":info.get("accountScope")?, "apps":info.get("apps")?, "collections":info.get("collections")?});
+            let overhead = after.as_ref().map_or(0, |ids| 128 + 6 * name.len() + 11 * ids.len());
+            if serde_json::to_vec(&projection).ok()?.len().checked_add(overhead)? > super::super::context::MAX_BYTES {
+                return None;
+            }
+            Some(NativeDraft { request, generation, view: self.token, owner: self.owner,
+                until: now.checked_add(NATIVE_DEADLINE)?, name: name.to_owned(), key, operation, before, after })
         }
         pub(in super::super) fn proposals(&self) -> Vec<CandidateInput> {
             // Native-only carrier, never serialized or rendered; the old caller
@@ -501,7 +703,8 @@ pub(super) mod tech {
             vec![CandidateInput { name: NATIVE_VIEW.into(), category: Some(self.token.to_string()), appids: vec![] }]
         }
         fn grant(&self, key: &str) -> Result<Option<(u64, ExistingCollection)>, ()> {
-            let Some(proof) = self.proof.lock().map_err(|_| ())?.upgrade() else { return Ok(None); };
+            let current = { self.proof.lock().map_err(|_| ())?.upgrade() };
+            let Some(proof) = current else { return Ok(None); };
             let issued = proof.lock().map_err(|_| ())?;
             let mut found = issued.iter().filter(|(_, row)| normalize_collection_name(&row.name) == key);
             let first = found.next().map(|(&id, row)| (id, row.clone()));
@@ -607,6 +810,110 @@ pub(super) mod tech {
             Some(())
         })();
         Some(denied)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(in super::super) struct NativeReview {
+        draft: NativeDraft,
+        shelf: crate::bigpicture::collections::TechShelfReview,
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl NativeReview {
+        pub(in super::super) fn capture(draft: NativeDraft, visible: &BTreeSet<u32>) -> Result<Self, ()> {
+            let shelf = crate::bigpicture::collections::TechShelfReview::capture(draft.owner, &draft.name).map_err(|_| ())?;
+            let persisted = shelf.before().map(|(id, row)| (id, ExistingCollection { name: row.name.clone(), appids: row.games.clone() }));
+            // Existing RPC projection is evidence for routing only. Render and
+            // compare the actual whole shelf, including hidden/ambiguous rows.
+            if persisted != draft.before || !draft.is_visible(visible) { return Err(()); }
+            Ok(Self { draft, shelf })
+        }
+
+        pub(in super::super) fn is_for(&self, draft: &NativeDraft) -> bool { &self.draft == draft }
+        pub(in super::super) fn request(&self) -> u64 { self.draft.request }
+        pub(in super::super) fn title(&self) -> &str {
+            self.draft.before.as_ref().map_or(self.draft.name.as_str(), |(_, row)| row.name.as_str())
+        }
+        pub(in super::super) fn id(&self) -> Option<u64> { self.draft.before.as_ref().map(|(id, _)| *id) }
+        pub(in super::super) fn operation(&self) -> NativeOperation { self.draft.operation }
+        pub(in super::super) fn before(&self) -> Option<&BTreeSet<u32>> { self.draft.before.as_ref().map(|(_, row)| &row.appids) }
+        pub(in super::super) fn after(&self) -> Option<&BTreeSet<u32>> { self.draft.after.as_ref() }
+
+        pub(in super::super) fn confirm(
+            self, source: &Source, receipts: &mut Receipts, owner: u64, version: &str,
+            visible: &BTreeSet<u32>,
+        ) -> Result<(), ()> {
+            let Self { draft, shelf } = self;
+            let mut gate = source.native.lock().map_err(|_| ())?;
+            if source.owner != owner || draft.owner != owner || source.version != version
+                || draft.view != source.token || !source.live.load(Ordering::Acquire)
+                || !gate.owns(&draft, Instant::now()) || !draft.is_visible(visible)
+            { return Err(()); }
+            let mut source_proof = source.proof.lock().map_err(|_| ())?;
+            let linked = source_proof.upgrade();
+            let mut proof = receipts.proof.lock().map_err(|_| ())?;
+            let issued = draft.before.as_ref().filter(|(id, _)| receipts.issued.contains_key(id));
+            if let Some((id, before)) = issued {
+                if receipts.owner != Some(owner) || receipts.view != Some(source.token)
+                    || linked.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &receipts.proof))
+                    || receipts.issued.get(id) != Some(before)
+                    || proof.get(id).is_some_and(|row| row != before)
+                { return Err(()); }
+            } else if draft.before.is_none() && (receipts.owner.is_some_and(|id| id != owner)
+                || receipts.view.is_some_and(|id| id != source.token)
+                || linked.as_ref().is_some_and(|p| !Arc::ptr_eq(p, &receipts.proof)))
+            { return Err(()); }
+            if draft.operation == NativeOperation::Delete && issued.is_none_or(|(id, before)| proof.get(id) != Some(before)) {
+                return Err(());
+            }
+            // The same critical section checks the exact one-shot intent,
+            // consumes it, and commits the Shelf CAS. Never spawn the writer.
+            let response = gate.consume(&draft, Instant::now()).ok_or(())?;
+            let (id, row) = shelf.commit(draft.after).map_err(|_| ())?;
+            if issued.is_some() {
+                if let Some(entry) = row.as_ref() {
+                    let row = ExistingCollection { name: entry.name.clone(), appids: entry.games.clone() };
+                    if let Some(old) = proof.get_mut(&id) { *old = row.clone(); }
+                    receipts.issued.insert(id, row);
+                } else {
+                    proof.remove(&id);
+                    receipts.issued.remove(&id);
+                    receipts.origins.retain(|_, (issued_id, _)| *issued_id != id);
+                }
+            }
+            // Only a native create can mint a test-shelf receipt. Existing
+            // shelves, including no-op replays, are never adopted.
+            if let Some(entry) = row.as_ref().filter(|_| draft.before.is_none()) {
+                let origin = ExistingCollection { name: entry.name.clone(), appids: entry.games.clone() };
+                *source_proof = Arc::downgrade(&receipts.proof);
+                receipts.owner = Some(owner);
+                receipts.view = Some(source.token);
+                if proof.len() < MAX_ROWS { proof.insert(id, origin.clone()); }
+                receipts.issued.insert(id, origin);
+            }
+            let id = id.to_string();
+            let (reply, projection) = if let Some(entry) = row {
+                (json!({"ok":true, "id":id, "name":draft.name, "count":entry.games.len(), "appids":entry.games}),
+                    json!({"id":id,"name":entry.name,"appids":entry.games}))
+            } else {
+                (json!({"ok":true, "id":id, "name":draft.name, "count":0, "appids":[], "deleted":true}), Value::Null)
+            };
+            // If transport dies after the durable write, do not roll back or
+            // re-run it. Only this originating request may take this receipt.
+            let _ = response.send(json!({"receipt":reply,"projection":projection}));
+            Ok(())
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    impl NativeDraft {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(in super::super) fn request(&self) -> u64 { self.request }
+
+        fn is_visible(&self, visible: &BTreeSet<u32>) -> bool {
+            self.before.as_ref().is_none_or(|(_, row)| row.appids.is_subset(visible))
+                && self.after.as_ref().is_none_or(|ids| ids.is_subset(visible))
+        }
     }
 
     pub(in super::super) enum Change<'a> {
@@ -872,6 +1179,96 @@ pub(super) mod tech {
             let rows = store.rows().into_iter().map(|(_,r)|r).collect::<Vec<_>>();
             ManualPreview::new(source.owner,Some(source.owner),"Tech Collections",&BTreeSet::from([10,20,30,40]),
                 &rows,&source.proposals()).unwrap()
+        }
+
+        #[test]
+        fn native_inbox_serializes_replacement_cancel_expiry_and_consumption() {
+            let (source, data) = disclosed_test(718);
+            let now = Instant::now();
+            let request = |id| source.native_draft(&data, "collection_sync_local",
+                &json!({"name":"One","appids":[10]}), id, 1, now).unwrap();
+            let old = request(1);
+            let newest = request(2);
+            let mut gate = NativeGate::default();
+            assert!(gate.stage(old.clone()).is_none(), "not bound to a live renderer");
+            gate.bound = true;
+            let mut old_rx = gate.stage(old.clone()).unwrap();
+            let _rx = gate.stage(newest.clone()).unwrap();
+            assert!(old_rx.try_recv().is_err());
+            assert!(gate.consume(&old, now).is_none());
+            let mut forged = newest.clone(); forged.owner = 719;
+            assert!(gate.consume(&forged, now).is_none());
+            forged = newest.clone(); forged.generation += 1;
+            assert!(gate.consume(&forged, now).is_none());
+            forged = newest.clone(); forged.view += 1;
+            assert!(gate.consume(&forged, now).is_none());
+            gate.clear(Some(1)); // delayed cancel for replaced request
+            assert!(gate.owns(&newest, now));
+            assert!(gate.consume(&newest, newest.until).is_none(), "deadline exclusive");
+            assert!(gate.consume(&newest, now).is_some());
+            assert!(gate.consume(&newest, now).is_none(), "click is single use");
+            assert!(gate.stage(request(3)).is_none(), "receipt must drain first");
+            gate.clear(Some(2));
+            let expired = request(3);
+            let _rx = gate.stage(expired.clone()).unwrap();
+            gate.expire(expired.until);
+            assert!(gate.consume(&expired, expired.until).is_none());
+            let _rx = gate.stage(request(4)).unwrap();
+            gate.clear(None); // native panel closes / context changed
+            assert!(gate.consume(&request(4), now).is_none());
+            let rx = gate.stage(request(5)).unwrap();
+            drop(rx);
+            assert!(gate.consume(&request(5), now).is_none());
+        }
+
+        #[test]
+        fn native_drafts_reject_ambiguous_hidden_and_unissued_rows_and_allow_exact_clear() {
+            let (source, mut data) = disclosed_test(718);
+            data["collections"] = json!([{"id":"0","name":"Alpha Shelf","appids":[10,20]}]);
+            let now = Instant::now();
+            let draft = |info: &Value, method: &str, args: Value| source.native_draft(info, method, &args, 1, 1, now);
+            let replace = draft(&data, "collection_sync_local", json!({"name":" ALPHA shelf ","appids":[20,30]})).unwrap();
+            assert!(draft(&data, "collection_sync_local", json!({"name":"ALPHA   shelf","appids":[20,30]})).is_none(),
+                "interior-space alias must not mutate a row the wire client cannot correlate");
+            assert_eq!(replace.before.unwrap().0, 0); // migrated legacy stable ID
+            assert_eq!(replace.after, Some(BTreeSet::from([20, 30])));
+            let remove = draft(&data, "collection_remove_apps", json!({"name":"Alpha Shelf","appids":[20]})).unwrap();
+            assert_eq!(remove.after, Some(BTreeSet::from([10])));
+            assert!(!remove.is_visible(&BTreeSet::from([10])), "hidden original member must reject");
+            assert_eq!(draft(&data, "collection_sync_local", json!({"name":"Alpha Shelf","appids":[]})).unwrap().after,
+                Some(BTreeSet::new()));
+            assert!(draft(&data, "collection_sync_local", json!({"name":"Other","appids":[]})).is_none());
+            assert!(draft(&data, "collection_delete_local", json!({"name":"Alpha Shelf"})).is_none());
+            assert!(draft(&data, "collection_sync_local", json!({"name":"Alpha Shelf","appids":[10,999]})).is_none());
+            assert!(draft(&data, "collection_sync_local", json!({"name":"Alpha Shelf","appids":[10],"id":"0"})).is_none());
+            data["collections"].as_array_mut().unwrap().push(json!({"id":"1","name":"Alpha   Shelf","appids":[10]}));
+            assert!(draft(&data, "collection_sync_local", json!({"name":"Alpha Shelf","appids":[10]})).is_none());
+        }
+
+        #[test]
+        fn native_binding_revokes_on_context_and_cannot_share_a_receipt_with_another_view() {
+            let (source, data) = disclosed_test(718);
+            let mut lease = ViewLease::bind(&data, Some(718), "Tech Collections");
+            let args = json!({"name":"One","appids":[10]});
+            assert!(lease.stage_native(&data, "collection_sync_local", &args, 1, 1, Some(719), Some("test")).is_none());
+            assert!(lease.stage_native(&data, "collection_sync_local", &args, 1, 1, Some(718), Some("other")).is_none());
+            let mut rx = lease.stage_native(&data, "collection_sync_local", &args, 1, 1, Some(718), Some("test")).unwrap();
+            assert_eq!(lease.native_context_transition(|| Some(2)), Some(2));
+            assert!(rx.try_recv().is_err());
+            let mut store = Fixture::default();
+            let mut book = Receipts::default();
+            stage(&data, "collection_sync_local", &args);
+            let mut preview = review_test(&source, &store);
+            let key = preview.candidates()[0].id.clone();
+            assert!(preview.toggle(&key));
+            book.import(718, &BTreeSet::from([10,20,30,40]), &mut preview, &mut store).unwrap();
+            let (_sibling_source, sibling) = disclosed_test(718);
+            assert!(source.native_draft(&data, "collection_delete_local", &json!({"name":"One"}), 2, 2, Instant::now()).is_some());
+            let sibling_lease = ViewLease::bind(&sibling, Some(718), "Tech Collections");
+            assert!(sibling_lease.stage_native(&sibling, "collection_delete_local", &json!({"name":"One"}),
+                2, 2, Some(718), Some("test")).is_none());
+            lease.revoke();
+            assert!(lease.stage_native(&data, "collection_sync_local", &args, 3, 2, Some(718), Some("test")).is_none());
         }
 
         #[test]

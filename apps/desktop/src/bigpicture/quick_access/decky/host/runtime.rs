@@ -557,6 +557,41 @@ fn refresh_collections_snapshot(info: &mut Value, reply: &Value, synced_appids: 
     }))
 }
 
+/// A Tech receipt is the exact persisted result, never a union with the old
+/// renderer row. The caller publishes this only after sending that RPC reply.
+fn refresh_native_collection_projection(info: &mut Value, id: &str, row: Value) -> Option<Value> {
+    let scope = info.get("accountScope")?.as_str()?.to_owned();
+    let apps = info.get("apps")?.as_array()?.clone();
+    let mut cols = info.get("collections")?.as_array()?.clone();
+    let mut matching = cols.iter().enumerate().filter(|(_, row)| row["id"].as_str() == Some(id));
+    let old = matching.next().map(|(index, _)| index);
+    if matching.next().is_some() { return None; }
+    drop(matching);
+    if let Some(index) = old {
+        if row.is_null() { cols.remove(index); } else { cols[index] = row; }
+    } else if !row.is_null() {
+        if cols.len() >= 256 { return None; }
+        cols.push(row);
+    }
+    let collections = Value::Array(cols);
+    info["collections"] = collections.clone();
+    Some(json!({"accountScope":scope, "apps":apps, "collections":collections}))
+}
+
+async fn send_native_collection_commit(
+    tx: &mpsc::Sender<Value>, info: &mut Value, request: u64, value: Value,
+) -> R<()> {
+    let receipt = value.get("receipt").filter(|v| v.is_object()).ok_or(Fault::Renderer)?;
+    let shelf_id = receipt["id"].as_str().ok_or(Fault::Renderer)?;
+    let row = value.get("projection").ok_or(Fault::Renderer)?;
+    // Updating first would replace JS records and reject the pending RPC.
+    reply(tx, request, Ok(receipt.clone())).await?;
+    if let Some(snapshot) = refresh_native_collection_projection(info, shelf_id, row.clone()) {
+        send(tx, json!({"action":"update","data":snapshot})).await?;
+    }
+    Ok(())
+}
+
 fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'static str> {
     let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
     let route = obj
@@ -2415,7 +2450,9 @@ fn teardown_view<'a>(
     http_streams: &mut LoopbackHttpStreams,
     view_token: u64,
     client: &Client,
+    projection: &mut services::tech::ViewLease,
 ) {
+    projection.revoke();
     let _ = fence.close();
     view_gen.advance();
     http_streams.close_all();
@@ -2453,7 +2490,7 @@ async fn serve<'a>(
     bridge: Prepared,
     shortcut_ctx: Option<shortcuts::Context>,
     hooks: RuntimeHooks,
-    mut projection: services::tech::ViewLease,
+    projection: services::tech::ViewLease,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
     let clash_status_view = plugin_name == redaction::CLASH_PLUGIN
@@ -2480,9 +2517,12 @@ async fn serve<'a>(
     let mut fence = ContextFence::with_owner(&info, owner);
     let mut report_since_ms = clock_ms();
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
+    // Drop native authorization before dropping its receivers on early exits.
+    let mut projection = projection;
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
     let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
     let mut collection_sync_appids: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    let mut native_collection_replies = BTreeSet::<u64>::new();
     let mut next_call = 0_u64;
     let mut approvals = Approvals::default();
     let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
@@ -2523,6 +2563,7 @@ async fn serve<'a>(
                 &mut http_streams,
                 view_token,
                 client,
+                &mut projection,
             );
             return Ok(());
         }
@@ -2615,6 +2656,7 @@ async fn serve<'a>(
                     &mut http_streams,
                     view_token,
                     client,
+                    &mut projection,
                 );
                 return Ok(());
             }
@@ -2633,6 +2675,7 @@ async fn serve<'a>(
                     &mut http_streams,
                     view_token,
                     client,
+                    &mut projection,
                 );
                 return Err(Fault::Renderer);
             }
@@ -2660,11 +2703,12 @@ async fn serve<'a>(
                             &mut http_streams,
                             view_token,
                             client,
+                            &mut projection,
                         );
                         return Ok(());
                     }
                     Some(Action::Page(mut value))=>{
-                        if let Some(transition) = fence.apply_page_transition(&value) {
+                        if let Some(transition) = projection.native_context_transition(|| fence.apply_page_transition(&value)) {
                             report_since_ms = clock_ms();
                             if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
                             // D03: running game, detail-page game, or signed-in
@@ -2674,6 +2718,7 @@ async fn serve<'a>(
                             // forwarding the sanitized context update to the page.
                             view_gen.advance();
                             session_grants.clear();
+                            native_collection_replies.clear();
                             if transition.account_changed {
                                 projection.revoke();
                                 // A new owner requires fresh native disclosure, not a
@@ -3041,6 +3086,7 @@ async fn serve<'a>(
                         &mut http_streams,
                         view_token,
                         client,
+                        &mut projection,
                     );
                     return Err(Fault::Renderer);
                 };
@@ -3075,6 +3121,7 @@ async fn serve<'a>(
                             &mut http_streams,
                             view_token,
                             client,
+                            &mut projection,
                         );
                         client.post(Notice::Back)?;
                         return Ok(())
@@ -3130,6 +3177,7 @@ async fn serve<'a>(
                         let was_pending = msg["id"].as_u64().is_some_and(|id| requests.pending.contains_key(&id));
                         let id=requests.cancel(&msg)?;
                         collection_sync_appids.remove(&id);
+                        if native_collection_replies.remove(&id) { projection.cancel_native(Some(id)); }
                         let issued = call_ids.remove(&id);
                         if let Some(seq)=issued{
                             calls.remove(&seq);
@@ -3169,6 +3217,34 @@ async fn serve<'a>(
                                 reply(write, id, Ok(value)).await?;
                                 continue;
                             }
+                        }
+                        if services::tech::is_plugin(plugin_name) && matches!(method,
+                            "collection_sync_local" | "collection_remove_apps" | "collection_delete_local")
+                        {
+                            // Dedicated path only. Never fall through to the
+                            // generic name-only Tech confirmation.
+                            if fixture || npu_locked || last_lock_screen || calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = projection.stage_native(
+                                &info, method, &msg["args"], id, fence.generation(),
+                                fence.owner, plugin.version.as_deref(),
+                            ) else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            native_collection_replies.insert(id);
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(next_call, Box::pin(async move {
+                                // Expiry is serialized with confirmation in
+                                // ViewLease, not a receiver-only async timeout.
+                                (id, rx.await.map_err(|_| CallError::Service(t!("Not approved"))))
+                            }));
+                            continue;
                         }
                         if method == "open_file_picker" {
                             if fixture || npu_locked {
@@ -4239,6 +4315,7 @@ async fn serve<'a>(
                             &mut http_streams,
                             view_token,
                             client,
+                            &mut projection,
                         );
                         return Err(Fault::Renderer);
                     }
@@ -4264,6 +4341,7 @@ async fn serve<'a>(
                             &mut http_streams,
                             view_token,
                             client,
+                            &mut projection,
                         );
                         return Err(Fault::Renderer);
                     }
@@ -4284,13 +4362,16 @@ async fn serve<'a>(
                 };
                 send(write, cmd).await?;
             }
-            _ = live_sync_tick.tick(), if mounted => {
+            _ = live_sync_tick.tick() => {
+                projection.expire_native();
+                if !mounted { continue; }
                 let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx);
                 let css_diff = (next_css != last_theme_css).then(|| {
                     last_theme_css.clone_from(&next_css);
                     next_css
                 });
                 let lock_diff = (next_lock != last_lock_screen).then(|| {
+                    if next_lock { projection.cancel_native(None); }
                     last_lock_screen = next_lock;
                     next_lock
                 });
@@ -4343,6 +4424,7 @@ async fn serve<'a>(
                             &mut http_streams,
                             view_token,
                             client,
+                            &mut projection,
                         );
                         return Err(Fault::Loader(failure));
                     }
@@ -4519,12 +4601,14 @@ async fn serve<'a>(
                 calls.remove(&seq);
                 call_ids.remove(&id);
                 let synced_appids = collection_sync_appids.remove(&id);
+                let native_collection = native_collection_replies.remove(&id);
                 let issued = call_gens.remove(&seq).unwrap_or(0);
                 if client.events.is_closed() {
                     let _ = fence.close();
                     return Ok(());
                 }
                 let Some(answer) = fence.accept_reply(issued, answer) else {
+                    if native_collection { projection.cancel_native(Some(id)); }
                     continue;
                 };
                 let result=match answer{
@@ -4541,6 +4625,14 @@ async fn serve<'a>(
                     Err(CallError::Loader(_))=>Err(t!("Plugin call failed")),
                     Err(CallError::Service(msg))=>Err(msg),
                 };
+                if native_collection {
+                    match result {
+                        Ok(value) => send_native_collection_commit(write, &mut info, id, value).await?,
+                        Err(why) => reply(write, id, Err(why)).await?,
+                    }
+                    projection.cancel_native(Some(id));
+                    continue;
+                }
                 let collection_snapshot = if let (Some(appids), Ok(val)) = (synced_appids, result.as_ref()) {
                     refresh_collections_snapshot(&mut info, val, &appids)
                 } else {
@@ -4558,6 +4650,33 @@ async fn serve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tech_collection_receipt_precedes_same_commit_exact_projection() {
+        let mut info = json!({
+            "accountScope":"local-test", "apps":[{"appid":10},{"appid":20},{"appid":30}],
+            "collections":[{"id":"0","name":"Old","appids":[10,20]}, {"id":"1","name":"Other","appids":[10]}],
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let row = json!({"id":"0","name":"Old","appids":[20,30]});
+        let receipt = json!({"ok":true,"id":"0","name":"Old","count":2,"appids":[20,30]});
+        send_native_collection_commit(&tx, &mut info, 19, json!({"receipt":receipt,"projection":row})).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        let update = rx.recv().await.unwrap();
+        assert_eq!(reply["action"], "reply");
+        assert_eq!(reply["data"]["id"], 19);
+        assert_eq!(reply["data"]["result"], receipt);
+        assert_eq!(update["action"], "update");
+        assert_eq!(update["data"]["collections"], json!([row,{"id":"1","name":"Other","appids":[10]}]));
+        assert_eq!(info["collections"], update["data"]["collections"]);
+
+        let deleted = json!({"ok":true,"id":"0","name":"Old","count":0,"appids":[],"deleted":true});
+        send_native_collection_commit(&tx, &mut info, 20, json!({"receipt":deleted,"projection":null})).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()["data"]["result"], deleted);
+        let update = rx.recv().await.unwrap();
+        assert_eq!(update["data"]["collections"], json!([{"id":"1","name":"Other","appids":[10]}]));
+        assert_eq!(info["collections"], update["data"]["collections"]);
+    }
 
     #[tokio::test]
     async fn w26b_graceful_close_is_awaited_once_even_on_setup_failure() {
@@ -6045,6 +6164,7 @@ mod tests {
             &mut http_streams,
             99,
             &client,
+            &mut services::tech::ViewLease::bind(&json!({}), None, "fixture"),
         );
 
         assert!(fence.closed);
