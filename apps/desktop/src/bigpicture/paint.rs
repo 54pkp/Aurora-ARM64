@@ -177,11 +177,13 @@ enum QaPaintLabel { Semantic(Option<String>), Control(String), Catalog(u32) }
 thread_local! {
     static QA_PAINT_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static QA_PAINT: std::cell::RefCell<Vec<(Rect,QaPaintLabel)>> = const { std::cell::RefCell::new(Vec::new()) };
+    // Separate from underlying page geometry: a menu may cover a private header.
+    static QA_MENU_CONTROLS: std::cell::RefCell<Vec<(egui::Id, Rect, Option<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static QA_GAME_TITLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn qa_begin_frame(enabled: bool) {
     let was=QA_PAINT_ON.with(|v|v.replace(enabled));
-    if was || enabled {QA_PAINT.with(|v|v.borrow_mut().clear());QA_GAME_TITLE.with(|v|*v.borrow_mut()=None);}
+    if was || enabled {QA_MENU_CONTROLS.with(|v| v.borrow_mut().clear());QA_PAINT.with(|v|v.borrow_mut().clear());QA_GAME_TITLE.with(|v|*v.borrow_mut()=None);}
 }
 pub(super) fn qa_allow_game_title(title: Option<&str>) {
     if QA_PAINT_ON.with(|v|v.get()) {
@@ -191,6 +193,11 @@ pub(super) fn qa_allow_game_title(title: Option<&str>) {
 /// Only static UI vocabulary can be published as a control. Never record arbitrary
 /// row notes/values, user-selected names, chat text or a path component.
 const CONTROL: &[&str] = &[
+    "Switch to Desktop", "Change Account", "Exit Big Picture", "Exit Big Picture Mode",
+    "Quit Aurora", "Return to game", "Resume game", "Exit game", "Stop game", "Lock",
+    "System Power", "System power", "Shut down", "Sign out of account", "Sign out", "Exit anyway",
+    "Running game", "View game details", "Game details", "Switch Windows", "Achievements",
+    "Guides", "Notes", "Broadcasts", "News", "Profile", "Controller settings",
     "Disable plugin", "Enable plugin", "Reload plugin",
     "Hide from plugin list", "Show in plugin list", "Move up",
     "Move down", "Clear quarantine", "Sort alphabetically",
@@ -288,6 +295,10 @@ fn qa_control_label(text: &str) -> Option<&'static str> {
             return Some(if parts.any(|c| c == "EG8Y7") { "Move to EG8Y7" } else { "Move" });
         }
     }
+    qa_exact_control_label(text)
+}
+
+fn qa_exact_control_label(text: &str) -> Option<&'static str> {
     CONTROL.iter().find_map(|&english| {
         if text == english { Some(english) } else {
             let localized = i18n::tr(english);
@@ -319,6 +330,27 @@ pub(crate) fn qa_record_control(p: &Painter, rect: Rect, label: &str) {
         if items.len() < 512 { items.push((rect, QaPaintLabel::Semantic(safe))); }
     });
 }
+/// Record explicit menu labels only. Geometry from a nickname, value or underlying page
+/// cannot win a left-menu lookup, even where it overlaps a focused row.
+pub(super) fn qa_record_menu_control(p: &Painter, id: egui::Id, rect: Rect, label: &str) {
+    if !QA_PAINT_ON.with(|v| v.get()) { return; }
+    let rect = rect.intersect(p.clip_rect());
+    if !rect.is_positive() { return; }
+    qa_record_control(p, rect, label);
+    let safe = qa_exact_control_label(label).and_then(super::qa_state::safe_title);
+    QA_MENU_CONTROLS.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.len() < 64 { v.push((id, rect, safe)); }
+    });
+}
+
+pub(super) fn qa_menu_label(id: egui::Id, rect: Rect) -> Option<String> {
+    if !QA_PAINT_ON.with(|v| v.get()) || !rect.is_positive() { return None; }
+    QA_MENU_CONTROLS.with(|v| v.borrow().iter().rev()
+        .find(|(key, r, _)| *key == id && r.intersects(rect))
+        .and_then(|(_, _, label)| label.clone()))
+}
+
 fn qa_record(p: &Painter, rect: Rect, text: &str) {
     if !QA_PAINT_ON.with(|v| v.get()) { return; }
     if let Some(safe) = qa_control_label(text) {

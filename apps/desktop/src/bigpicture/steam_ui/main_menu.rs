@@ -416,6 +416,11 @@ fn paint_menu_row(
     };
 
     let p = ui.painter();
+    if active {
+        // Record the whole interactive row before either the one- or two-line painter.
+        let label = if matches!(row.target, MainMenuTarget::OpenRunningGame(_)) { t!("Running game") } else { row.label.as_str() };
+        paint::qa_record_menu_control(p, row.id, rect.intersect(body_clip), label);
+    }
     let focus_radius = primitives::corner_radius((8.0 * s).min(rect.height() * 0.25));
 
     // Row focus / hover surface: verbatim `ItemFocusAnim-translucent-white-20`
@@ -858,6 +863,34 @@ mod tests {
         assert!(rows.iter().all(|r| r.id != main_menu_item_id("user-header")));
         assert!(rows.iter().all(|r| !r.label.contains("Exit Big Picture")));
         assert!(rows.iter().all(|r| !r.label.contains("Return to game")));
+    }
+
+    #[test]
+    fn w38_menu_rows_publish_only_the_current_static_control() {
+        let rows = build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home));
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(8.0, 16.0), vec2(176.0, 44.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for row in &rows {
+                paint::qa_begin_frame(true);
+                let mut focus = Focus::default();
+                focus.current = Some(row.id);
+                focus.begin(ui, None, false);
+                paint_menu_row(ui, Some(&mut focus), row, MenuPane::Root, rect, rect, 1.0, true, None);
+                let id = focus.current.unwrap();
+                assert_eq!(id, row.id);
+                assert_eq!(paint::qa_menu_label(id, rect).as_deref(), Some(row.label.as_str()));
+                assert!(paint::qa_menu_label(id.with("covered-header"), rect).is_none());
+            }
+            let mut private_row = rows[0].clone();
+            private_row.label = "nickname or custom path".into();
+            private_row.target = MainMenuTarget::OpenRunningGame(42);
+            paint::qa_begin_frame(true);
+            paint_menu_row(ui, None, &private_row, MenuPane::Root, rect, rect, 1.0, true, None);
+            assert_eq!(paint::qa_menu_label(private_row.id, rect).as_deref(), Some(t!("Running game")));
+            paint::qa_begin_frame(false);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

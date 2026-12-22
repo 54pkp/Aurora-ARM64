@@ -6942,6 +6942,7 @@ mod qa_state {
         let (mut id,mut rect,mut label)=(None,None,None);
         if may_capture(bp) {
             let focus=match modal {
+                Some("left_menu")=>bp.menu.as_ref().map(|m| m.focus()),
                 Some("game_gear_menu")=>bp.game_gear_menu.as_ref().map(|m|&m.focus),
                 Some("library_filter")=>bp.library_filter_drawer.as_ref().map(|m|&m.focus),
                 None|Some("settings_dropdown"|"launch_dialog")=>Some(&bp.focus),
@@ -6958,7 +6959,9 @@ mod qa_state {
                     }
                 }
             }
-            if label.is_none(){label=rect.and_then(|r|paint::qa_lookup_label(r).or_else(||{
+            if modal == Some("left_menu") {
+                label = id.zip(rect).and_then(|(i, r)| paint::qa_menu_label(i, r));
+            } else if label.is_none(){label=rect.and_then(|r|paint::qa_lookup_label(r).or_else(||{
                 let id=paint::qa_lookup_catalog(r)?;qa_text::label(app.state.app_name(id)?,120)
             }));}
         }

@@ -389,6 +389,8 @@ impl Menu {
         }
     }
 
+    pub(super) fn focus(&self) -> &Focus { &self.focus }
+
     pub(super) fn gap6_main_root(&self) -> bool {
         self.view == View::Main && self.closing.is_none()
     }
@@ -1232,10 +1234,10 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
     let mut action = None;
     if let Some(id) = state.playing {
         running_game(rows, state, id);
-        if rows.button(menu_id("game"), icons::PLAY, t!("Game details"), "", false) {
+        if rows.menu_button(menu_id("game"), icons::PLAY, t!("Game details"), "", false) {
             action = Some(MenuAction::Page(Page::Game(id)));
         }
-        if rows.button(menu_id("stop"), icons::STOP, t!("Stop game"), "", true) {
+        if rows.menu_button(menu_id("stop"), icons::STOP, t!("Stop game"), "", true) {
             action = Some(MenuAction::View(View::ConfirmStop(id)));
         }
         rows.separator();
@@ -1257,39 +1259,39 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
         ("downloads", icons::DOWNLOAD, Tab::Downloads, downloads.as_str()),
         ("friends", icons::USERS, Tab::Friends, online.as_str()),
     ] {
-        if rows.button(menu_id(key), icon, tab.label(), value, false) {
+        if rows.menu_button(menu_id(key), icon, tab.label(), value, false) {
             action = Some(MenuAction::Tab(tab));
         }
     }
     if state.steam_id != 0
-        && rows.button(menu_id("profile"), icons::USER_CIRCLE, t!("Profile"), "", false)
+        && rows.menu_button(menu_id("profile"), icons::USER_CIRCLE, t!("Profile"), "", false)
     {
         action = Some(MenuAction::Page(Page::Profile(state.steam_id)));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if state.online() && state.playing.is_none()
         && let Some(owner) = super::identity::viewer(state)
-        && rows.button(menu_id("broadcasts"), icons::MONITOR, t!("Broadcasts"), t!("Community"), false)
+        && rows.menu_button(menu_id("broadcasts"), icons::MONITOR, t!("Broadcasts"), t!("Community"), false)
     {
         action = Some(MenuAction::Page(Page::Broadcasts(owner, None)));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if state.playing.is_none() && (state.online() || state.hub.news.values().any(Result::is_ok))
         && let Some(owner) = super::identity::viewer(state)
-        && rows.button(menu_id("community-news"), icons::NOTE, t!("News"), t!("Community"), false)
+        && rows.menu_button(menu_id("community-news"), icons::NOTE, t!("News"), t!("Community"), false)
     {
         let games = crate::builtin::community_home::pad_news_games(state);
         let view = super::screens::community_news::View::Games(games.into());
         action = Some(MenuAction::Page(Page::CommunityNews(owner, view)));
     }
-    if rows.button(menu_id("quick-access"), icons::SLIDERS, t!("Quick Access"), "", false) {
+    if rows.menu_button(menu_id("quick-access"), icons::SLIDERS, t!("Quick Access"), "", false) {
         action = Some(MenuAction::QuickAccess);
     }
-    if rows.button(menu_id("settings"), icons::GEAR, t!("Settings"), "", false) {
+    if rows.menu_button(menu_id("settings"), icons::GEAR, t!("Settings"), "", false) {
         action = Some(MenuAction::Page(Page::Settings));
     }
     rows.separator();
-    if rows.button(menu_id("power"), icons::POWER, t!("Power"), icons::CARET_RIGHT, false) {
+    if rows.menu_button(menu_id("power"), icons::POWER, t!("Power"), icons::CARET_RIGHT, false) {
         action = Some(MenuAction::View(View::Power));
     }
     action
@@ -1302,7 +1304,7 @@ fn menu_footer(panel: Rect, s: f32, view: View) -> Rect {
 
 fn footer_exit(rows: &mut DrawerRows<'_>, in_game: bool) -> bool {
     let (icon, label) = if in_game { (icons::PLAY, t!("Return to game")) } else { (icons::DESKTOP, t!("Exit Big Picture")) };
-    rows.button(menu_id("leave"), icon, label, "", false)
+    rows.menu_button(menu_id("leave"), icon, label, "", false)
 }
 
 fn power_action_label(action: PowerAction) -> &'static str {
@@ -1391,10 +1393,10 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         if footer_exit(rows, true) {
             return Some(MenuAction::Leave);
         }
-        return rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
+        return rows.menu_button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
     }
     let mut action = None;
-    if managed && rows.button(menu_id("managed-desktop"), icons::DESKTOP, t!("Switch to Desktop"), "", false) {
+    if managed && rows.menu_button(menu_id("managed-desktop"), icons::DESKTOP, t!("Switch to Desktop"), "", false) {
         action = Some(MenuAction::View(View::ConfirmDesktop));
     }
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
@@ -1404,7 +1406,7 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         ("signout", icons::SIGN_OUT, t!("Sign out of account"), true, MenuAction::View(View::ConfirmSignOut)),
     ] {
         let value = if key == "fullscreen" { fullscreen } else { "" };
-        if rows.button(menu_id(key), icon, label, value, danger) {
+        if rows.menu_button(menu_id(key), icon, label, value, danger) {
             action = Some(result);
         }
     }
@@ -1419,7 +1421,7 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         } else if power.in_flight.is_some() {
             rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
         }
-        if rows.button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
+        if rows.menu_button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
             action = Some(MenuAction::View(View::SystemPower));
         }
     }
@@ -1427,7 +1429,7 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
         ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
     ] {
-        if rows.button(menu_id(key), icon, label, "", danger) {
+        if rows.menu_button(menu_id(key), icon, label, "", danger) {
             action = Some(result);
         }
     }
@@ -1439,7 +1441,7 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
     let mut action = None;
     // Back is first and default-focused: reasons and outcome notes can make
     // this page taller than one viewport at large UI scales.
-    if rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
+    if rows.menu_button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
         action = Some(MenuAction::Cancel);
     }
     if let Some(_action) = power.indeterminate {
@@ -1490,7 +1492,7 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
     }
     for kind in POWER_ACTIONS {
         if effective_availability(kind, capabilities.actions[kind.index()]).is_available()
-            && rows.button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", false)
+            && rows.menu_button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", false)
         {
             action = Some(MenuAction::View(View::ConfirmSystem(kind)));
         }
@@ -1565,10 +1567,11 @@ fn confirm_rows(
     if view == View::ConfirmQuit {
         rows.note(t!("Quitting Aurora may also end this game mode session."));
     }
-    let cancel = rows.button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
+    let cancel = rows.menu_button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
     let id = view.confirm_id()?;
     let rect = rows.next_rect(50.0);
     let hit = rows.tile(id, rect);
+    if rows.active { paint::qa_record_menu_control(rows.ui.painter(), id, rect.intersect(rows.clip), label); }
     rows.button_text(rect, icon, label, "", rows.theme.danger);
     let tapped = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let confirm = ready && hit.activated && (tapped || pressed == Some(id));
@@ -2410,10 +2413,19 @@ impl DrawerRows<'_> {
     }
 
     pub fn button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
+        self.draw_button(id, icon, label, value, danger, false)
+    }
+
+    fn menu_button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
+        self.draw_button(id, icon, label, value, danger, true)
+    }
+
+    fn draw_button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool, menu: bool) -> bool {
         let h = if self.open_style { 56.0 } else { 50.0 };
         let r = self.next_rect(h);
         let hit = self.tile(id, r);
         let color = if danger { self.theme.danger } else { self.theme.text };
+        if menu && self.active { paint::qa_record_menu_control(self.ui.painter(), id, r.intersect(self.clip), label); }
         self.button_text(r, icon, label, value, color);
         hit.activated
     }

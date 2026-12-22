@@ -326,6 +326,9 @@ fn paint_power_row(
         resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     let p = ui.painter().with_clip_rect(clip);
+    if active && row.enabled {
+        super::super::paint::qa_record_menu_control(&p, row.id, rect, &row.label);
+    }
     if focused {
         let bg = if strong { Color32::WHITE } else if row.danger && !flat_labels {
             SpPalette::DESTRUCTIVE_RED
@@ -901,6 +904,11 @@ fn paint_cancel_confirm_pair(
         pos2(area.left() + btn_w + gap, area.top()),
         vec2(btn_w, area.height()),
     );
+    if active {
+        let painter = ui.painter();
+        super::super::paint::qa_record_menu_control(painter, cancel_id, cancel_rect.intersect(clip), cancel_label);
+        super::super::paint::qa_record_menu_control(painter, confirm_id, confirm_rect.intersect(clip), confirm_label);
+    }
     let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
         (
             paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s),
@@ -1913,6 +1921,32 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_finite(&flat_shapes(&out));
+    }
+
+    #[test]
+    fn w38_enabled_power_rows_publish_static_labels_without_activation() {
+        use super::super::super::paint;
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true,
+            shutdown_available: true, restart_available: true, show_exit_big_picture: true, status_notes: Vec::new(),
+        };
+        let rows = build_power_modal_rows(&model);
+        let rect = Rect::from_min_size(pos2(4.0, 8.0), vec2(240.0, 48.0));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            for row in &rows {
+                paint::qa_begin_frame(true);
+                let mut f = Focus::default();
+                f.current = Some(row.id);
+                f.begin(ui, None, false);
+                assert!(!paint_power_row(ui, &mut f, rect, rect, row, true, 1.0, false));
+                assert_eq!(f.current, Some(row.id));
+                assert_eq!(paint::qa_menu_label(row.id, rect).as_deref(), Some(row.label.as_str()));
+            }
+            paint::qa_record_menu_control(ui.painter(), rows[0].id, rect, "/home/private/profile");
+            assert!(paint::qa_menu_label(rows[0].id, rect).is_none());
+            paint::qa_begin_frame(false);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
