@@ -70,6 +70,35 @@ struct ExternalHandoff {
     url: String,
 }
 
+const COMMUNITY_MARKET: &str = "https://steamcommunity.com/market/";
+#[derive(Debug, PartialEq, Eq)]
+enum InventoryLink {
+    Market,
+    Copy(String),
+    Browser(String),
+}
+
+/// The genuine market root is always native. Item links still require the
+/// owner-bound dialog. Copy never opens a URL, even on desktop.
+fn inventory_link(raw: &str, copy: bool, odin_session: Option<&str>) -> Option<InventoryLink> {
+    let url = validate_external_url(raw)?;
+    if copy { return Some(InventoryLink::Copy(url)); }
+    if url.trim_end_matches('/') == COMMUNITY_MARKET.trim_end_matches('/') {
+        return Some(InventoryLink::Market);
+    }
+    (odin_session != Some("1")).then_some(InventoryLink::Browser(url))
+}
+
+fn activate_inventory_link(ui: &Ui, ctx: &mut Ctx, raw: &str, copy: bool) {
+    let session = std::env::var("AURORA_ODIN_SESSION").ok();
+    match inventory_link(raw, copy, session.as_deref()) {
+        Some(InventoryLink::Market) => ctx.navigate("market", None),
+        Some(InventoryLink::Copy(url)) => ui.ctx().copy_text(url),
+        Some(InventoryLink::Browser(url)) => { crate::links::open_http(&url); }
+        None => {}
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ItemSnapshot {
     asset_id: u64,
@@ -164,6 +193,9 @@ pub struct Inventory {
     full_in_flight: HashSet<(AppId, String)>,
     next_price_at: f64,
     last_currency: Option<i32>,
+    /// Explicit quote refresh waiting for a *verified* wallet currency. Bound
+    /// to signed-in user, inventory owner, app, context and asset. Read only.
+    wallet_quote_retry: Option<(SteamId, SteamId, AppId, u64, u64)>,
     sell: Option<market::SellDialog>,
     pending_sell: Option<(AppId, u64, u64, Instant)>,
     /// The trade offer being put together.
@@ -297,7 +329,7 @@ impl Extension for Inventory {
                 });
                 self.sell_dialog(ui, &t, ctx);
                 self.trade_dialog(ui, &t, ctx);
-                self.external_handoff_dialog(ui, &t, owner);
+                self.external_handoff_dialog(ui, &t, owner, ctx);
                 return;
             }
             Some(Ok(apps)) => apps
@@ -375,7 +407,7 @@ impl Extension for Inventory {
             });
             self.sell_dialog(ui, &t, ctx);
             self.trade_dialog(ui, &t, ctx);
-            self.external_handoff_dialog(ui, &t, owner);
+            self.external_handoff_dialog(ui, &t, owner, ctx);
             return;
         }
         let (app, cx) = self.app.unwrap_or((753, 6));
@@ -616,7 +648,7 @@ impl Extension for Inventory {
         });
         self.sell_dialog(ui, &t, ctx);
         self.trade_dialog(ui, &t, ctx);
-        self.external_handoff_dialog(ui, &t, owner);
+        self.external_handoff_dialog(ui, &t, owner, ctx);
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
@@ -708,6 +740,7 @@ impl Inventory {
     }
 
     fn clear_drafts(&mut self) {
+        self.wallet_quote_retry = None;
         self.sell = None;
         self.trade = None;
         self.confirm_cancel = None;
@@ -910,6 +943,7 @@ impl Inventory {
 
     fn select_item(&mut self, asset_id: Option<u64>) {
         if self.selected != asset_id {
+            self.wallet_quote_retry = None;
             self.selected = asset_id;
             if self.trade.as_ref().is_some_and(|d| !d.is_sending()) {
                 self.trade = None;
@@ -982,7 +1016,7 @@ impl Inventory {
         }
     }
 
-    fn external_handoff_dialog(&mut self, ui: &mut Ui, t: &Theme, owner: SteamId) {
+    fn external_handoff_dialog(&mut self, ui: &mut Ui, t: &Theme, owner: SteamId, ctx: &mut Ctx) {
         let Some(handoff) = self.external_handoff.clone() else { return };
         if self.sell.is_some()
             || self.trade.is_some()
@@ -994,16 +1028,18 @@ impl Inventory {
             self.external_handoff = None;
             return;
         }
+        let odin = std::env::var("AURORA_ODIN_SESSION").ok().as_deref() == Some("1");
         let mut open = false;
+        let mut copy = false;
         let mut close = false;
         let modal = w::modal(ui.ctx(), egui::Id::unique(("open-browser", handoff.id))).show(ui.ctx(), |ui| {
             ui.set_width(420.0);
-            ui.label(w::text_bold(t!("Open in browser"), 18.0, t.text));
+            ui.label(w::text_bold(if odin { t!("Copy link") } else { t!("Open in browser") }, 18.0, t.text));
             ui.add_space(6.0);
             if !handoff.label.is_empty() {
                 ui.label(w::text_semibold(&handoff.label, 14.0, t.text));
             }
-            ui.label(w::text(t!("This link will open in your external browser:"), 13.0, t.text_dim));
+            if !odin { ui.label(w::text(t!("This link will open in your external browser:"), 13.0, t.text_dim)); }
             ui.add_space(4.0);
             egui::Frame::new().fill(t.raised).corner_radius(t.corner_small()).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1011,18 +1047,21 @@ impl Inventory {
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Primary, w::Size::Md).clicked() {
+                if !odin && w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Primary, w::Size::Md).clicked() {
                     open = true;
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                if w::button(ui, t, Some(icons::COPY), t!("Copy link"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    copy = true;
+                }
+                if w::button(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked() {
                     close = true;
                 }
             });
         });
         if close || modal.should_close() || market::review_interrupted(ui) {
             self.cancel_external_handoff();
-        } else if open && let Some(url) = self.confirm_external_handoff(owner) {
-            crate::links::open_http(&url);
+        } else if (copy || open) && let Some(url) = self.confirm_external_handoff(owner) {
+            activate_inventory_link(ui, ctx, &url, copy);
         }
     }
 
@@ -1111,8 +1150,8 @@ impl Inventory {
                 ui.label(w::text(t!("{n} items in {games} games", n = total, games = games), 13.0, t.text_dim));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, &t, Some(icons::STOREFRONT), t!("Community Market"), w::Kind::Secondary, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
-                    self.request_external_handoff(owner, None, t!("Community Market"), "https://steamcommunity.com/market/");
+                if w::button(ui, &t, Some(icons::STOREFRONT), t!("Community Market"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    activate_inventory_link(ui, ctx, COMMUNITY_MARKET, false);
                 }
                 if mine {
                     if w::button(ui, &t, Some(icons::SWAP), t!("Trade offers"), w::Kind::Secondary, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
@@ -1156,6 +1195,21 @@ pub(crate) fn hex(c: Option<&str>) -> Option<Color32> {
     Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
+/// A recognizable, stable fallback while an item image loads or if the URL
+/// or texture is missing. The rarity stripe uses only the item's own data.
+fn item_art(ui: &Ui, t: &Theme, item: &InventoryItem, icon: &str, size: u32, rect: Rect) -> bool {
+    let url = art::econ(icon, size);
+    if !url.is_empty() && w::paint_contain(ui, rect, &url, Align2::CENTER_CENTER) { return true; }
+    let color = rarity_color(item).unwrap_or(t.text_dim);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::BACKPACK,
+        w::font((rect.height().min(rect.width()) * 0.42).clamp(12.0, 48.0)), color);
+    if rect.width() >= 16.0 && rect.height() >= 16.0 {
+        let y = rect.bottom() - 4.0;
+        ui.painter().line_segment([pos2(rect.left() + 5.0, y), pos2(rect.right() - 5.0, y)], Stroke::new(2.0, color));
+    }
+    false
+}
+
 fn item_tile(ui: &mut Ui, t: &Theme, item: &InventoryItem, count: u64, price: Option<String>, size: f32, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
@@ -1165,11 +1219,9 @@ fn item_tile(ui: &mut Ui, t: &Theme, item: &InventoryItem, count: u64, price: Op
     p.rect_filled(rect, t.corner_small(), w::mix(base, t.surface_hover, hover * 0.6));
     // The picture fills the tile (above the rarity bar), sharp on high-DPI screens.
     let img = Rect::from_min_max(rect.min + vec2(5.0, 5.0), rect.max - vec2(5.0, 10.0));
-    if !w::paint_contain(ui, img, &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
-        w::skeleton(ui, t, img, CornerRadius::same(4));
-    }
+    let loaded = item_art(ui, t, item, &item.icon, 192, img);
     let p = ui.painter();
-    if let Some(c) = rarity_color(item) {
+    if loaded && let Some(c) = rarity_color(item) {
         // Inside the border, so the selection outline stays unbroken.
         let bar = Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 6.0), pos2(rect.right() - 8.0, rect.bottom() - 3.5));
         p.rect_filled(bar, CornerRadius::same(2), c);
@@ -1214,6 +1266,17 @@ fn skeleton_grid(ui: &mut Ui, t: &Theme) {
 #[cfg(test)]
 mod inventory_write_tests {
     use super::*;
+
+    #[test]
+    fn inventory_market_is_native_and_odin_only_copies_item_links() {
+        let url = "https://steamcommunity.com/market/listings/7/test";
+        assert_eq!(inventory_link(COMMUNITY_MARKET, false, Some("1")), Some(InventoryLink::Market));
+        assert_eq!(inventory_link(COMMUNITY_MARKET, false, None), Some(InventoryLink::Market));
+        assert_eq!(inventory_link(url, false, Some("1")), None);
+        assert_eq!(inventory_link(url, true, Some("1")), Some(InventoryLink::Copy(url.into())));
+        assert_eq!(inventory_link(url, false, Some("0")), Some(InventoryLink::Browser(url.into())));
+        assert_eq!(inventory_link("file:///private", true, Some("1")), None);
+    }
 
     fn sample_item(asset_id: u64) -> InventoryItem {
         InventoryItem {

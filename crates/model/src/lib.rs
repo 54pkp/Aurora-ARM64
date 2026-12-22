@@ -3325,7 +3325,50 @@ pub mod art {
     /// (The "…fx…f" form pads it into a transparent square, which made
     /// items look small; this one doesn't.)
     pub fn econ(icon: &str, size: u32) -> String {
-        format!("https://community.akamai.steamstatic.com/economy/image/{icon}/{size}x{size}")
+        let value = icon.trim();
+        // The inventory payload is remote data. Never turn an arbitrary URL,
+        // credentials or an empty hash into a request by the image loader.
+        if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+            return String::new();
+        }
+        if let Some((scheme, rest)) = value.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("https") { return String::new(); }
+            let Some((authority, path)) = rest.split_once('/') else { return String::new() };
+            let host = authority.strip_suffix(":443").unwrap_or(authority).to_ascii_lowercase();
+            let trusted = ["steamstatic.com", "steamusercontent.com", "steamcommunity.com"]
+                .iter().any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
+                || host == "steamcommunity-a.akamaihd.net";
+            let valid = host.split('.').all(|label| !label.is_empty() && !label.starts_with('-')
+                && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            let path = path.split('#').next().unwrap_or_default();
+            if !trusted || !valid || path.split('?').next().unwrap_or_default().trim_matches('/').is_empty() {
+                return String::new();
+            }
+            return format!("https://{host}/{path}");
+        }
+        let token = value.trim_matches('/');
+        let token = token.strip_prefix("economy/image/").unwrap_or(token);
+        if token.is_empty() || token.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || token.contains([':', '?', '#']) {
+            return String::new();
+        }
+        format!("https://community.akamai.steamstatic.com/economy/image/{token}/{size}x{size}")
+    }
+    #[cfg(test)]
+    mod inventory_icon_tests {
+        use super::econ;
+        #[test]
+        fn inventory_image_hash_path_or_steam_https_only() {
+            let expected = "https://community.akamai.steamstatic.com/economy/image/abc/192x192";
+            for hash in ["abc", " /abc/ ", "/economy/image/abc"] { assert_eq!(econ(hash, 192), expected); }
+            assert_eq!(econ(" HTTPS://Community.Fastly.SteamStatic.com:443/economy/image/abc?x=1#frag ", 512),
+                       "https://community.fastly.steamstatic.com/economy/image/abc?x=1");
+            for bad in ["", "  ", "/", "../abc", "http://community.steamstatic.com/i",
+                        "https://evil.example/i", "https://evil@community.steamstatic.com/i",
+                        "https://community.steamstatic.com/", "https://community.steamstatic.com.evil/i"] {
+                assert!(econ(bad, 192).is_empty(), "{bad}");
+            }
+        }
     }
     pub fn avatar(hash: Option<&str>) -> String {
         let h = hash

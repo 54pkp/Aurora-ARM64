@@ -384,6 +384,24 @@ fn amounts(limit: u64, game: f64, rules: &fees::Rules) -> Option<(u64, u64)> {
     (low > 0).then(|| (fees::buyer_pays(low, game, rules), low))
 }
 
+/// Leave room above the fold for price, fee details and sell review controls.
+fn detail_art_height(width: f32, viewport_height: f32) -> f32 {
+    let width = width.max(0.0);
+    if width <= 480.0 || viewport_height <= 800.0 {
+        (width * 0.42).min(136.0).min((viewport_height - 294.0).max(0.0))
+    } else {
+        (width * 0.7).min(viewport_height * 0.30)
+    }
+}
+
+/// Numeric order-book units only: a localized lowest-price string cannot be
+/// inverted safely. Same attainable buyer amount and rounding as SellDialog.
+fn inline_fees(reference: Option<u64>, item_fee: f64, rules: &fees::Rules) -> Option<(u64, u64, u64, u64)> {
+    let (pays, receive) = amounts(reference?, item_fee, rules)?;
+    let (steam, publisher) = fees::split(receive, item_fee, rules);
+    Some((pays, steam, publisher, receive))
+}
+
 fn money(cents: u64, currency: i32) -> String {
     if model::currency(currency).0.is_empty() { return t!("Unknown").to_string(); }
     format_money(cents.min(i64::MAX as u64) as i64, currency)
@@ -481,15 +499,15 @@ impl Inventory {
         egui::Frame::new().fill(t.surface).stroke(Stroke::new(1.0, t.border)).corner_radius(t.corner()).inner_margin(Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let wdt = ui.available_width();
-            let (r, _) = ui.allocate_exact_size(vec2(wdt, wdt * 0.7), Sense::hover());
-            let bg = hex(item.background.as_deref()).map(|c| w::mix(t.raised, c, 0.3)).unwrap_or(t.raised);
-            ui.painter().rect_filled(r, t.corner_small(), bg);
-            let icon = item.icon_large.as_deref().unwrap_or(&item.icon);
-            // The full picture, scaled up to fill the panel.
-            if !w::paint_contain(ui, r.shrink(8.0), &art::econ(icon, 512), Align2::CENTER_CENTER) {
-                w::skeleton(ui, t, r.shrink(8.0), t.corner_small());
+            let image_h = detail_art_height(wdt, ui.clip_rect().height());
+            if image_h >= 16.0 {
+                let (r, _) = ui.allocate_exact_size(vec2(wdt, image_h), Sense::hover());
+                let bg = hex(item.background.as_deref()).map(|c| w::mix(t.raised, c, 0.3)).unwrap_or(t.raised);
+                ui.painter().rect_filled(r, t.corner_small(), bg);
+                let icon = item.icon_large.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(&item.icon);
+                super::item_art(ui, t, item, icon, 512, r.shrink(5.0));
+                ui.add_space(4.0);
             }
-            ui.add_space(10.0);
             ui.add(egui::Label::new(w::text_bold(&item.name, 18.0, hex(item.name_color.as_deref()).unwrap_or(t.text))).wrap());
             if !item.kind.is_empty() {
                 ui.label(w::text(&item.kind, 13.0, t.text_dim));
@@ -503,6 +521,19 @@ impl Inventory {
                     w::pill(ui, &t!("You have {n}", n = count), t.text, t.raised);
                 }
             });
+            if item.marketable && !item.market_hash_name.is_empty() {
+                ui.add_space(4.0);
+                self.market_section(ui, t, ctx, item, count, app, mine);
+            } else if mine {
+                ui.add_space(12.0);
+                let why = if item.market_hold_days > 0 && !item.marketable {
+                    t!("This item can be sold on the Market once its {n}-day hold ends.", n = item.market_hold_days).to_string()
+                } else {
+                    t!("This item can't be sold on the Community Market.").to_string()
+                };
+                ui.label(w::text(why, 12.5, t.text_faint));
+            }
+
             // Holds and owner-only notes ("Tradable After ...").
             for note in &item.owner_notes {
                 w::markup_label(ui, note.trim(), 12.5, t.away);
@@ -518,19 +549,6 @@ impl Inventory {
                 if w::button(ui, t, Some(icons::MEDAL), t!("See set"), w::Kind::Secondary, w::Size::Sm).on_hover_text(hint).clicked() {
                     ctx.navigate("profile", Some(format!("{owner}/cards/{game}{}", if foil { "/foil" } else { "" })));
                 }
-            }
-
-            if item.marketable && !item.market_hash_name.is_empty() {
-                ui.add_space(14.0);
-                self.market_section(ui, t, ctx, item, count, app, mine);
-            } else if mine {
-                ui.add_space(12.0);
-                let why = if item.market_hold_days > 0 && !item.marketable {
-                    t!("This item can be sold on the Market once its {n}-day hold ends.", n = item.market_hold_days).to_string()
-                } else {
-                    t!("This item can't be sold on the Community Market.").to_string()
-                };
-                ui.label(w::text(why, 12.5, t.text_faint));
             }
 
             if item.tradable {
@@ -633,14 +651,24 @@ impl Inventory {
 
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
+        w::caption(ui, t, t!("Community Market"));
+        let key = (app, item.market_hash_name.clone());
+        let scope = (ctx.state.steam_id, self.resolved_owner(ctx.state.steam_id), app, item.context_id, item.asset_id);
         let Some(currency) = wallet_currency(ctx) else {
-            if mine {
-                let reason = if ctx.state.online() { MarketFeeGate::wallet_unavailable_reason() } else { t!("You're offline") };
-                ui.label(w::text(reason, 12.5, t.away));
+            let online = ctx.state.online();
+            ui.label(w::text(if online { MarketFeeGate::wallet_unavailable_reason() } else { t!("You're offline") }, 12.5, t.away));
+            // Steam pushes verified wallet data; there is no wallet-fetch
+            // command. Queue one *read* for this exact item when it arrives.
+            if self.wallet_quote_retry == Some(scope) {
+                ui.label(w::text(t!("Waiting for Steam…"), 12.5, t.text_dim));
+            } else if online && ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.account != "demo"
+                && scope.0 != 0 && ui.link(t!("Retry")).clicked() {
+                self.wallet_quote_retry = Some(scope);
+                ui.ctx().request_repaint();
             }
             return;
         };
-        let key = (app, item.market_hash_name.clone());
+        let requested = self.wallet_quote_retry.take() == Some(scope);
         let cached = ctx.state.market_prices.get(&key);
         let view = match cached {
             None => PriceCacheView::MissingOrStaleCurrency,
@@ -648,10 +676,17 @@ impl Inventory {
             Some(Ok(p)) if p.currency != currency => PriceCacheView::MissingOrStaleCurrency,
             Some(Ok(_)) => PriceCacheView::MatchingCurrency,
         };
-        if !market_restricted(ctx.state, &key, None) && self.should_fetch_full_price(&key, view) {
-            ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
+        if !market_restricted(ctx.state, &key, None) {
+            let fetch = if requested {
+                self.full_asked.insert(key.clone());
+                self.full_in_flight.insert(key.clone())
+            } else {
+                self.should_fetch_full_price(&key, view)
+            };
+            if fetch {
+                ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
+            }
         }
-        w::caption(ui, t, t!("Community Market"));
         let gate = sale_fee_gate(ctx.state, ctx.state.steam_id, &key, item.market_fee, self.full_in_flight.contains(&key), None);
         if (mine || matches!(view, PriceCacheView::Error) || gate == MarketFeeGate::Restricted)
             && let Some(cmd) = take_fee_retry(fee_notice(ui, t, gate, ctx.state, &key), ctx.state, ctx.state.steam_id, &key,
@@ -660,17 +695,11 @@ impl Inventory {
         }
         let price = match cached {
             None => {
-                for wd in [160.0, 220.0, 120.0] {
-                    let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
-                    w::skeleton(ui, t, r, CornerRadius::same(4));
-                }
+                ui.label(w::text(if self.full_in_flight.contains(&key) { t!("Loading…") } else { t!("Unavailable") }, 12.5, t.text_dim));
                 return;
             }
             Some(Ok(p)) if p.currency != currency => {
-                for wd in [160.0, 220.0, 120.0] {
-                    let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
-                    w::skeleton(ui, t, r, CornerRadius::same(4));
-                }
+                ui.label(w::text(if self.full_in_flight.contains(&key) { t!("Loading…") } else { t!("Unavailable") }, 12.5, t.text_dim));
                 return;
             }
             Some(Err(e)) => {
@@ -682,19 +711,70 @@ impl Inventory {
                 return;
             }
             Some(Ok(p)) if self.full_in_flight.contains(&key) && p.lowest.is_none() && p.lowest_sell.is_none() && p.median.is_none() && p.volume.is_none() => {
-                for wd in [160.0, 220.0, 120.0] {
-                    let (r, _) = ui.allocate_exact_size(vec2(wd, 14.0), Sense::hover());
-                    w::skeleton(ui, t, r, CornerRadius::same(4));
-                }
+                ui.label(w::text(if self.full_in_flight.contains(&key) { t!("Loading…") } else { t!("Unavailable") }, 12.5, t.text_dim));
                 return;
             }
             Some(Ok(p)) => p.clone(),
         };
-        let lowest = price.lowest_sell.map(|c| money(c, currency)).or(price.lowest.clone());
+        let lowest = price.lowest_sell.filter(|&v| v > 0).map(|c| money(c, currency))
+            .or_else(|| price.lowest.clone().filter(|v| !v.trim().is_empty()));
         ui.horizontal(|ui| {
             ui.label(w::text(t!("Starting at"), 13.0, t.text_dim));
-            ui.label(w::text_bold(lowest.clone().unwrap_or_else(|| "—".into()), 20.0, t.text));
+            ui.label(w::text_bold(lowest.unwrap_or_else(|| t!("Unavailable").into()), 20.0, t.text));
         });
+        let rules = ctx.state.market_fee_rules(app, &item.market_hash_name)
+            .filter(|r| usable_rules(r, item.market_fee.unwrap_or(r.game_default)));
+        if mine && gate == MarketFeeGate::ReviewOnly && let Some(rules) = rules {
+            let game_fee = item.market_fee.unwrap_or(rules.game_default);
+            // Use a live ask when present. A bid-only reference is explicitly
+            // labelled rather than misrepresented as the lowest listing.
+            let ask = price.lowest_sell.filter(|v| *v > 0);
+            let bid = price.highest_buy.filter(|v| *v > 0);
+            if ask.is_none() && let Some(b) = bid {
+                ui.label(w::text(t!("Highest buy order: {price}", price = money(b, currency)), 12.5, t.text_dim));
+            }
+            if let Some((pays, steam, publisher, receive)) = inline_fees(ask.or(bid), game_fee, &rules) {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in [(t!("Buyer pays"), pays), (t!("Steam fee"), steam),
+                        (t!("Game fee"), publisher), (t!("You receive"), receive)] {
+                        ui.label(w::text(format!("{label}: {}", precise(value, currency)), 12.5, t.text));
+                    }
+                });
+            } else {
+                ui.label(w::text(format!("{}: {}", t!("You receive"), t!("Unavailable")), 12.5, t.text_faint));
+            }
+            ui.add_space(3.0);
+            let min_pay = fees::buyer_pays(1, game_fee, &rules);
+            // Steam extensions' two shortcuts: undercut the cheapest listing by
+            // one unit, or sell straight to the highest buy order.
+            let quick = price.lowest_sell.filter(|&v| v > min_pay).map(|v| v - 1);
+            let sell_busy = self.writes_locked() || self.trade.is_some() || self.sell.is_some()
+                || ctx.state.inventory_access.is_none() || !ctx.state.online();
+            ui.add_enabled_ui(!sell_busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    let quote_label = |q: Option<u64>| q.map(|v| money(v, currency)).unwrap_or_else(|| t!("Unavailable").into());
+                    let undercut = ui.add_enabled_ui(quick.is_some(), |ui| {
+                        w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = quote_label(quick)), w::Kind::Primary, w::Size::Sm)
+                            .on_hover_text(t!("List it just below the cheapest listing, so it sells first.")).clicked()
+                    }).inner;
+                    if undercut && let Some(q) = quick {
+                        self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
+                    }
+                    let bid = price.highest_buy.filter(|b| *b >= min_pay);
+                    let sell_now = ui.add_enabled_ui(bid.is_some(), |ui| {
+                        w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = quote_label(bid)), w::Kind::Secondary, w::Size::Sm)
+                            .on_hover_text(t!("List it at the highest buy order, so it sells right away.")).clicked()
+                    }).inner;
+                    if sell_now && let Some(b) = bid {
+                        self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::HighestBid(b)), currency);
+                    }
+                    if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.open_sell(ctx.state, item, count, app, rules, game_fee, None, currency);
+                    }
+                });
+            });
+        }
         let mut facts = Vec::new();
         if let Some(m) = &price.median {
             facts.push(t!("Median price: {price}", price = m));
@@ -720,40 +800,6 @@ impl Inventory {
             ladders(ui, t, &price, currency);
         }
 
-        let rules = ctx.state.market_fee_rules(app, &item.market_hash_name)
-            .filter(|r| usable_rules(r, item.market_fee.unwrap_or(r.game_default)));
-        if mine && gate == MarketFeeGate::ReviewOnly && let Some(rules) = rules {
-            let game_fee = item.market_fee.unwrap_or(rules.game_default);
-            ui.add_space(10.0);
-            let min_pay = fees::buyer_pays(1, game_fee, &rules);
-            // Steam extensions' two shortcuts: undercut the cheapest listing by
-            // one unit, or sell straight to the highest buy order.
-            let quick = price.lowest_sell.filter(|&v| v > min_pay).map(|v| v - 1);
-            let sell_busy = self.writes_locked() || self.trade.is_some() || self.sell.is_some()
-                || ctx.state.inventory_access.is_none() || !ctx.state.online();
-            ui.add_enabled_ui(!sell_busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if let Some(q) = quick {
-                        let r = w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = money(q, currency)), w::Kind::Primary, w::Size::Sm)
-                            .on_hover_text(t!("List it just below the cheapest listing, so it sells first."));
-                        if r.clicked() {
-                            self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
-                        }
-                    }
-                    if let Some(b) = price.highest_buy.filter(|b| *b >= min_pay) {
-                        let r = w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = money(b, currency)), w::Kind::Secondary, w::Size::Sm)
-                            .on_hover_text(t!("List it at the highest buy order, so it sells right away."));
-                        if r.clicked() {
-                            self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::HighestBid(b)), currency);
-                        }
-                    }
-                    if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.open_sell(ctx.state, item, count, app, rules, game_fee, None, currency);
-                    }
-                });
-            });
-        }
         ui.add_space(4.0);
         if market_link(ui, t) {
             let owner = self.resolved_owner(ctx.state.steam_id);
@@ -1351,6 +1397,33 @@ fn ladders(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
             painter.text(pos2(left, y), Align2::LEFT_CENTER, money(*price, currency), w::font(12.0), color);
             painter.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), w::font(12.0), t.text_faint);
         }
+    }
+}
+
+#[cfg(test)]
+mod w37_inventory_detail_tests {
+    use super::*;
+    #[test]
+    fn inline_preview_uses_the_same_attainable_sale_proceeds() {
+        let rules = fees::Rules { minimum: 2, percent: 0.05, base: 1, game_default: 0.10 };
+        for game in [0.0, 0.10, 0.12] {
+            for limit in [3, 6, 19, 23, 100, 103, 121, 999, 1000] {
+                if let Some((pays, steam, publisher, receive)) = inline_fees(Some(limit), game, &rules) {
+                    assert_eq!(pays, fees::buyer_pays(receive, game, &rules));
+                    assert_eq!(pays, receive + steam + publisher);
+                    assert!(pays <= limit && fees::buyer_pays(receive + 1, game, &rules) > limit);
+                } else { assert!(limit < fees::buyer_pays(1, game, &rules)); }
+            }
+        }
+        assert!(inline_fees(None, 0.10, &rules).is_none());
+        assert!(inline_fees(Some(100), f64::NAN, &rules).is_none());
+    }
+    #[test]
+    fn compact_art_leaves_room_for_market_actions() {
+        assert_eq!(detail_art_height(360.0, 720.0), 136.0);
+        assert_eq!(detail_art_height(360.0, 350.0), 56.0);
+        assert_eq!(detail_art_height(360.0, 240.0), 0.0);
+        assert!(detail_art_height(640.0, 1000.0) > 136.0);
     }
 }
 
