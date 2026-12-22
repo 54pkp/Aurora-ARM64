@@ -1,7 +1,7 @@
 //! Steam inventory, native (Econ.GetInventoryItemsWithDescriptions over the
 //! Steam connection). Works for your own inventory and for public ones.
 //! Open with `ctx.navigate("inventory", Some("<steamid>"))` or
-//! `"<steamid>/<appid>"` to jump to one game.
+//! `"<steamid>/<appid>[/<assetid>]"` to select a game or one exact item.
 
 use client::{Command, Event};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -181,6 +181,10 @@ pub struct Inventory {
     apps_requested: HashSet<SteamId>,
     /// Game asked for by a link, resolved once the list of games is known.
     want_app: Option<AppId>,
+    /// Explicit deep-link selection. Keep the intent while a list loads or a
+    /// filter hides the tile; never substitute a different item in the detail.
+    /// User selection, account/owner changes and subsequent navigation release it.
+    want_asset: Option<u64>,
     view: View,
     /// Tag filters: category -> chosen values (any value in a category,
     /// every category must match), like Steam's advanced filters.
@@ -211,6 +215,26 @@ pub struct Inventory {
     last_listings_refresh: Option<Instant>,
 }
 
+fn inventory_location(arg: Option<&str>) -> (Option<SteamId>, Option<AppId>, Option<u64>) {
+    let mut parts = arg.unwrap_or_default().split('/');
+    let owner = parts.next().and_then(|s| s.parse::<SteamId>().ok()).filter(|&v| v != 0);
+    let app = parts.next().and_then(|s| s.parse::<AppId>().ok()).filter(|&v| v != 0);
+    let asset = parts.next().and_then(|s| s.parse::<u64>().ok()).filter(|&v| v != 0);
+    let asset = asset.filter(|_| owner.is_some() && app.is_some() && parts.next().is_none());
+    (owner, app, asset)
+}
+
+/// A read-only navigation intent is never proof that an item still exists,
+/// belongs to the owner, or is the currently visible app/context.
+fn linked_inventory_item(
+    inv: &model::Inventory, owner: SteamId, app: AppId, cx: u64, asset: u64,
+) -> Option<&InventoryItem> {
+    if asset == 0 || inv.error.is_some() || (inv.steam_id, inv.app_id, inv.context_id) != (owner, app, cx) {
+        return None;
+    }
+    inv.items.iter().find(|i| i.asset_id == asset && i.context_id == cx)
+}
+
 impl Extension for Inventory {
     fn manifest(&self) -> Manifest {
         Manifest { id: "inventory", name: "Inventory", author: "Aurora", description: "Steam inventory", core: true, ..Manifest::DEFAULT }
@@ -222,6 +246,7 @@ impl Extension for Inventory {
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         self.clear_drafts();
+        self.want_asset = None;
         if arg == Some("listings") {
             self.owner = None;
             self.app = None;
@@ -235,11 +260,11 @@ impl Extension for Inventory {
             self.view = View::Listings;
             return;
         }
-        let mut parts = arg.unwrap_or_default().split('/');
-        let owner = parts.next().and_then(|s| s.parse::<SteamId>().ok()).filter(|o| *o != 0);
-        let app = parts.next().and_then(|s| s.parse::<AppId>().ok()).filter(|a| *a != 0);
-        if owner != self.owner {
-            self.owner = owner;
+        let (owner, app, asset) = inventory_location(arg);
+        let same_owner = self.owner == owner || (self.active_account != 0
+            && self.resolved_owner(self.active_account) == owner.unwrap_or(self.active_account));
+        self.owner = owner;
+        if !same_owner {
             self.app = None;
             self.want_app = None;
             self.selected = None;
@@ -253,15 +278,19 @@ impl Extension for Inventory {
             self.clear_drafts();
         }
         if let Some(app) = app {
-            if self.app.map(|(a, _)| a) != Some(app) {
+            self.view = View::Items;
+            self.want_asset = asset;
+            if same_owner && self.app.is_some_and(|(current, _)| current == app) {
+                // Keep the chosen context, filters and outstanding quote queue.
+                if let Some(asset) = asset { self.select_item(Some(asset)); }
+                self.want_app = None;
+            } else {
                 self.tags.clear();
                 self.price_queue.clear();
+                self.want_app = Some(app);
+                self.app = None;
+                self.select_item(None);
             }
-            self.clear_drafts();
-            self.want_app = Some(app);
-            self.app = None;
-            self.selected = None;
-            self.view = View::Items;
         }
     }
 
@@ -539,6 +568,7 @@ impl Extension for Inventory {
                 .filter(|i| self.tags.iter().all(|(cat, vals)| vals.is_empty() || i.tags.iter().any(|(c, v, _)| c == cat && vals.contains(v))))
                 .collect();
             // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
+            let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
             let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
             if self.group {
                 let mut index: std::collections::HashMap<(u64, &str, &str, bool, bool), usize> = Default::default();
@@ -560,7 +590,21 @@ impl Extension for Inventory {
                 Sort::Kind => items.sort_by(|a, b| a.0.kind.cmp(&b.0.kind).then_with(|| a.0.name.cmp(&b.0.name))),
                 Sort::Price => items.sort_by_key(|(i, n)| std::cmp::Reverse(price_of(i).map(|p| p.saturating_mul(*n)))),
             }
-            if self.selected.is_none_or(|s| !items.iter().any(|(i, _)| i.asset_id == s)) {
+            let linked = self.want_asset.and_then(|id| linked_inventory_item(&inv, owner, app, cx, id));
+            if self.want_asset.is_some() {
+                // Grouping may show a sibling with the same name/class. Point
+                // the stack at the exact requested asset, never its lookalike.
+                if self.group && linked_visible && let Some(exact) = linked
+                    && let Some((representative, _)) = items.iter_mut().find(|(i, _)| {
+                        i.class_id == exact.class_id && i.name == exact.name &&
+                        i.market_hash_name == exact.market_hash_name && i.tradable == exact.tradable &&
+                        i.marketable == exact.marketable
+                    })
+                {
+                    *representative = exact;
+                }
+                self.select_item(linked.map(|i| i.asset_id));
+            } else if self.selected.is_none_or(|s| !items.iter().any(|(i, _)| i.asset_id == s)) {
                 self.select_item(items.first().map(|(i, _)| i.asset_id));
             }
 
@@ -628,6 +672,7 @@ impl Extension for Inventory {
                                 for (item, count) in items.iter().skip(row * cols).take(cols) {
                                     let price = if self.show_prices && let Some(currency) = currency { price_of(item).map(|p| model::format_money(p.min(i64::MAX as u64) as i64, currency)) } else { None };
                                     if item_tile(ui, &t, item, *count, price, tile, self.selected == Some(item.asset_id)).clicked() {
+                                        self.want_asset = None;
                                         self.select_item(Some(item.asset_id));
                                     }
                                 }
@@ -639,8 +684,13 @@ impl Extension for Inventory {
                 ui.add_space(18.0);
                 ui.allocate_ui_with_layout(vec2(side, height), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(side);
-                    if let Some((item, count)) = items.iter().find(|(i, _)| Some(i.asset_id) == self.selected) {
-                        let (item, count) = ((*item).clone(), *count);
+                    let detail = if self.want_asset.is_some() {
+                        linked.map(|item| (item, item.amount))
+                    } else {
+                        items.iter().find(|(i, _)| Some(i.asset_id) == self.selected).copied()
+                    };
+                    if let Some((item, count)) = detail {
+                        let item = item.clone();
                         egui::ScrollArea::vertical().id_salt("inv-detail").auto_shrink([false, false]).show(ui, |ui| self.detail(ui, &t, ctx, &item, count, app, mine));
                     }
                 });
@@ -735,6 +785,14 @@ impl Inventory {
         }
     }
 
+    pub(crate) fn strip_selection(&self, viewer: SteamId, owner: SteamId) -> Option<((AppId, u64), Option<u64>)> {
+        if viewer == 0 || self.active_account != viewer || self.view != View::Items
+            || self.resolved_owner(viewer) != owner || self.rendered_owner != owner {
+            return None;
+        }
+        self.app.map(|location| (location, self.selected))
+    }
+
     fn resolved_owner(&self, me: SteamId) -> SteamId {
         self.owner.filter(|o| *o != 0).unwrap_or(me)
     }
@@ -774,6 +832,7 @@ impl Inventory {
     }
 
     fn on_reconnect(&mut self, steam_id: SteamId) {
+        if self.want_asset.take().is_some() { self.select_item(None); }
         if self.pending_write() {
             self.reset_connection(steam_id);
             return;
@@ -784,6 +843,10 @@ impl Inventory {
     }
 
     fn on_access_event(&mut self, steam_id: SteamId, access: Option<&std::sync::Arc<()>>) {
+        if self.access.as_ref().is_some_and(|old| access.is_none_or(|cur| !std::sync::Arc::ptr_eq(old, cur)))
+            && self.want_asset.take().is_some() {
+            self.select_item(None);
+        }
         if self.pending_write() {
             // A retired ticket was queued before the wallet or connection changed.
             self.reset_connection(steam_id);
@@ -866,6 +929,7 @@ impl Inventory {
             self.owner = None;
         }
         self.rendered_owner = 0;
+        self.want_asset = None;
         self.app = None;
         self.want_app = None;
         self.selected = None;
@@ -921,6 +985,8 @@ impl Inventory {
     }
 
     fn select_tab(&mut self, app: AppId, cx: u64) {
+        self.want_app = None;
+        self.want_asset = None;
         if self.app != Some((app, cx)) {
             self.tags.clear();
             self.price_queue.clear();
@@ -934,6 +1000,8 @@ impl Inventory {
     }
 
     fn select_listings(&mut self) {
+        self.want_app = None;
+        self.want_asset = None;
         if self.view != View::Listings {
             self.clear_drafts();
         }
@@ -1276,6 +1344,48 @@ mod inventory_write_tests {
         assert_eq!(inventory_link(url, true, Some("1")), Some(InventoryLink::Copy(url.into())));
         assert_eq!(inventory_link(url, false, Some("0")), Some(InventoryLink::Browser(url.into())));
         assert_eq!(inventory_link("file:///private", true, Some("1")), None);
+    }
+
+    #[test]
+    fn w38_asset_route_preserves_tab_filters_and_quotes() {
+        assert_eq!(inventory_location(Some("90/730/15")), (Some(90), Some(730), Some(15)));
+        for arg in ["90/730/0", "90/730/-4", "0/730/7", "90/0/7", "90/730/7/junk"] {
+            assert_eq!(inventory_location(Some(arg)).2, None);
+        }
+        let mut ui = Inventory { active_account: 90, rendered_owner: 90, app: Some((730, 4)), ..Default::default() };
+        ui.tags.entry("kind".into()).or_default().insert("a".into());
+        ui.price_queue.push_back((730, "Existing quote".into()));
+        ui.on_navigate("inventory", Some("90/730/15"));
+        assert_eq!(ui.strip_selection(90, 90), Some(((730, 4), Some(15))));
+        assert_eq!(ui.want_asset, Some(15));
+        assert_eq!((ui.tags.len(), ui.price_queue.len()), (1, 1));
+        assert!(ui.strip_selection(91, 90).is_none());
+        assert!(ui.strip_selection(90, 91).is_none());
+        ui.on_navigate("inventory", Some("91/753/16"));
+        assert_eq!((ui.want_app, ui.want_asset, ui.selected), (Some(753), Some(16), None));
+        assert!(ui.tags.is_empty() && ui.price_queue.is_empty());
+        ui.sync_account(92);
+        assert_eq!(ui.want_asset, None);
+    }
+
+    #[test]
+    fn w38_pending_asset_requires_exact_loaded_owner_app_context() {
+        let mut ui = Inventory::default();
+        ui.on_navigate("inventory", Some("90/730/16"));
+        let mut inv = model::Inventory {
+            steam_id: 90, app_id: 730, context_id: 2, ..Default::default()
+        };
+        let id = ui.want_asset.unwrap();
+        assert_eq!(linked_inventory_item(&inv, 90, 730, 2, id).map(|i| i.asset_id), None);
+        inv.items = vec![sample_item(15), sample_item(16)];
+        assert_eq!(linked_inventory_item(&inv, 90, 730, 2, id).map(|i| i.asset_id), Some(16));
+        assert!(linked_inventory_item(&inv, 91, 730, 2, id).is_none());
+        assert!(linked_inventory_item(&inv, 90, 753, 2, id).is_none());
+        assert!(linked_inventory_item(&inv, 90, 730, 3, id).is_none());
+        inv.error = Some("private".into());
+        assert!(linked_inventory_item(&inv, 90, 730, 2, id).is_none());
+        ui.select_tab(730, 2);
+        assert_eq!(ui.want_asset, None);
     }
 
     fn sample_item(asset_id: u64) -> InventoryItem {
