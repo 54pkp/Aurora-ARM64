@@ -207,7 +207,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W21.01 | 只读查询色彩能力 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.02 | XR30无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.03 | AR24无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W21.04 | 补帧与直出同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.04 | 补帧与直出同时工作 | 通过 | [Wave 42H DSH QA（qa-dsh13）](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh13-回填) · `aurora.wave42h` 实机 PASS：TUNIC 运行中 LSFG global 2×（fg_active=true, backend=lsfg, multiplier=2, native≈60.03–60.04, output≈120.07–120.09, actual_gen_frames 34→969 递增），同窗 odin3-planes 30/30 单主 plane47 / CRTC257 stable=true、无其他 plane；DPU/LUT/enc35=0、无 blank-frame。限定：global 2× 配置，非逐游戏 override（P06d.04 仍受阻）；SGSR 未激活（native 1080p）；只读 DRM 采样，未跑 odin3-scanout-test.py |
 | W21.05 | 自动HDR与补帧同时工作 | 受阻 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：内屏 DSI-1 无 HDR_OUTPUT_METADATA，只能回落 SDR。 |
 | W21.06 | 组合开启后保留掌机控制 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` 同开 `60 FPS`+详细 HUD+`FSR`+锐度时游戏/覆盖层/QAM 控制均正常并还原 |
 | W22.01 | 能力回放简中提示 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -892,7 +892,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏即刻渲染 Vela 待命 / 2× FP16 / SGSR 2.0 / 120Hz 实时上报，不再卡在“连接中” |
 | P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 通过 | [Wave 21 块 D 实机回填](odin3-game-mode.zh-CN.md#wave-21-块-d-实机回填) · `aurora.wave21` 实机在活动游戏 `The Witness` 下打开 Tab 3 `Odin3`，准确识别单游戏目标 `The Witness`（跟随全局）。 |
 | P06d.03 | LSFG-VK + SGSR · 全局状态 | 通过 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · w19-01/02 实屏：SGSR 独立模式、补帧关闭、输出 1920 × 1080／原生直出，运行库等待 Vulkan 层。 |
-| P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 下方逐游戏配置区可见，但无独立配置样本或运行中游戏的状态读回。 |
+| P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 下方逐游戏配置区可见，但无独立配置样本或运行中游戏的状态读回；[Wave 42H DSH QA（qa-dsh13）](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh13-回填) 仍 BLOCKED：游戏内 QAM→Decky→LSFG-VK+SGSR→`get_panel_state[553420]` 仅「拒绝 / 仅允许这一次」权限提示（无持久授权）；允许一次后页面仍「正在连接实时状态服务…」，<1s 又弹同提示；逐游戏 override 入口不可达，未创建/未读回，`profiles/553420.json` ABSENT |
 | P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 通过 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · TUNIC 运行中 `status-553420.json` 成对上报 `native_fps≈60.09` / `output_fps≈120.18`，`fg_active=true`、`multiplier=2`，`actual_gen_frames` 持续递增 |
 | P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
