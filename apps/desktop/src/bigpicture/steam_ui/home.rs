@@ -825,7 +825,7 @@ fn draw_inner_with_art(
         if card_layout.is_go_to_library {
             let shown =
                 paint_go_to_library_tile(ui, card_layout.rect, hit, input.reduced_motion, s);
-            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+            bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip.intersect(view));
         } else {
             let card = &model.carousel[card_layout.index];
             let glow_t = ui
@@ -865,7 +865,7 @@ fn draw_inner_with_art(
             } else if odin_featured && paint_odin_featured_focus(ui.painter(), shown, s) {
                 bp.focus.hide_ring();
             } else {
-                bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+                bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip.intersect(view));
             }
 
             let label_t = if input.reduced_motion {
@@ -2155,7 +2155,11 @@ fn paint_focused_carousel_label(
         let width = card_rect.width().max(min_label_w).min((band.right() - x).max(1.0));
         (band.intersect(p.clip_rect()), x, width)
     });
-    let clipped = p.with_clip_rect(clip);
+    // The elision width alone does not clip wide fallback glyphs or the
+    // leading status icon. Constrain both lines to the same visible gutter.
+    let caption_clip = clip.intersect(Rect::from_min_max(pos2(x, clip.top()), pos2(x + max_w, clip.bottom())));
+    if !caption_clip.is_positive() { return; }
+    let clipped = p.with_clip_rect(caption_clip);
 
     // Row 1 is the media title, independent of install/playback status.
     let title_inset_y = if featured.is_some() { 9.5 } else if odin_recents { 8.0 } else { 12.0 };
@@ -4511,6 +4515,28 @@ mod tests {
                 compute_home_carousel_layout(view, view.top() - scroll, model.carousel.len(), 0.0, 1.5)
             };
             assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
+        }
+    }
+
+    #[test]
+    fn w26_recent_long_cjk_title_elides_in_its_visible_gutter() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let band = Rect::from_min_max(pos2(12.0, 220.0), pos2(450.0, 280.0));
+        let card = Rect::from_min_max(pos2(300.0, 20.0), pos2(432.0, 220.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card_data = &mut model.carousel[0];
+        card_data.title = "长标题游戏".repeat(80);
+        for style in [HomeCaptionStyle::OdinPortrait(card), HomeCaptionStyle::Legacy] {
+            let out = ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(480.0,320.0))),..Default::default()}, |ui| {
+                paint_focused_carousel_label(ui.painter(),band,card,card_data,1.0,1.0,style);
+            });
+            let (t, clip) = out.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.job.text == card_data.title => Some((t,c.clip_rect)),
+                _ => None,
+            }).expect("active title");
+            assert!(t.galley.elided && band.contains_rect(clip));
+            assert!(t.pos.x >= clip.left() && t.pos.x + t.galley.size().x <= clip.right() + 1.0);
         }
     }
 

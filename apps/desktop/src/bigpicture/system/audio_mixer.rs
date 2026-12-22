@@ -381,9 +381,16 @@ pub struct WpctlStatusSnapshot {
 impl WpctlStatusSnapshot {
     /// A transient numeric id is valid only in the original role and with its observed name.
     pub(crate) fn matches_route(&self, source: bool, id: &str, name: &str, default: bool) -> bool {
+        // The node number is transient across daemon restarts. A torn status
+        // (one id in two roles, or two default stars) cannot attest a write.
+        if name.trim().is_empty() || !id.parse::<u32>().is_ok_and(|n| n != u32::MAX) {
+            return false;
+        }
         let rows = if source { &self.sources } else { &self.sinks };
-        let mut hits = rows.iter().filter(|r| r.id == id);
-        hits.next().is_some_and(|r| r.friendly_name == name && (!default || r.is_default)) && hits.next().is_none()
+        let unique_id = self.sinks.iter().chain(&self.sources).chain(&self.streams)
+            .filter(|row| row.id == id).take(2).count() == 1;
+        unique_id && (!default || rows.iter().filter(|row| row.is_default).take(2).count() == 1)
+            && rows.iter().any(|row| row.id == id && row.friendly_name == name && (!default || row.is_default))
     }
 }
 #[cfg(test)]
@@ -785,8 +792,9 @@ fn parse_pactl_volume_pct(val: &str) -> Option<u8> {
     if count == 0 {
         return None;
     }
-    let avg = ((sum + count / 2) / count) as u16;
-    Some(clamp_volume_pct(avg))
+    let avg = (u64::from(sum) + u64::from(count) / 2) / u64::from(count);
+    // A quiet but live multichannel stream is distinct from true silence.
+    Some(clamp_volume_pct(avg as u16).max(u8::from(sum != 0)))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1220,6 +1228,9 @@ enum HotplugAction { Mute(ArgvCommand), Restore(ReplugPlan) }
 pub struct HeadphoneUnplugGuard {
     personal: Option<(AudioOutputDevice, String)>,
     fallback: Option<Fallback>,
+    // A busy one-slot worker is not a successful restore. Hold only this
+    // exact observed output/epoch, and for no longer than the worker lease.
+    pending_restore: Option<(std::time::Instant, ReplugPlan)>,
     lifetime: std::sync::Arc<()>,
 }
 
@@ -1244,8 +1255,14 @@ impl HeadphoneUnplugGuard {
         let (key, epoch) = Self::host_witness(output);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
         let (key, epoch) = (output.id.clone(), 0);
+        let now = std::time::Instant::now();
+        let retry = self.take_pending_restore(output, &key, epoch, now);
         let was_personal = self.personal.is_some();
-        let action = self.transition(output, &key, epoch, auto_mute_on_unplug);
+        let (action, deadline) = match (self.transition(output, &key, epoch, auto_mute_on_unplug), retry) {
+            (Some(action), _) => (Some(action), now + std::time::Duration::from_millis(1500)),
+            (None, Some((until, plan))) => (Some(HotplugAction::Restore(plan)), until),
+            (None, None) => (None, now),
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         if let Some(old)=self.fallback.as_mut() && output.device_kind==AudioDeviceKind::BuiltInSpeakers {
             let presence=Self::return_presence(output,&old.personal,&old.personal_key,epoch);
@@ -1265,7 +1282,7 @@ impl HeadphoneUnplugGuard {
             return None;
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-        let _ = was_personal;
+        let _ = (was_personal, deadline);
         match action? {
             HotplugAction::Mute(command) => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1276,12 +1293,22 @@ impl HeadphoneUnplugGuard {
             }
             HotplugAction::Restore(plan) => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-                Self::queue_hotplug(HotplugWork::Personal(plan), std::sync::Arc::downgrade(&self.lifetime));
+                if !Self::queue_hotplug(HotplugWork::Personal(plan.clone()), std::sync::Arc::downgrade(&self.lifetime)) {
+                    self.pending_restore = Some((deadline, plan));
+                }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
                 let _ = plan;
                 None // The legacy caller treats Some as "queue speaker mute", never as unmute.
             }
         }
+    }
+
+    fn take_pending_restore(&mut self, output: &AudioOutputDevice, key: &str, epoch: u64,
+        now: std::time::Instant) -> Option<(std::time::Instant, ReplugPlan)> {
+        self.pending_restore.take().filter(|(until, plan)| {
+            now < *until && output.is_default && !key.is_empty() && plan.personal_key == key
+                && plan.write_epoch == epoch && &plan.observed == output
+        })
     }
 
     fn transition(&mut self, output: &AudioOutputDevice, key: &str, epoch: u64, enabled: bool) -> Option<HotplugAction> {
@@ -1579,6 +1606,9 @@ Clients
         assert_eq!(parse_wpctl_vol_block("0.003 MUTED"), (Some(1), true));
         assert_eq!(parse_wpctl_vol_block("0.00"), (Some(0), false));
         assert_eq!(parse_wpctl_vol_block("MUTED"), (None, true));
+        assert_eq!(parse_pactl_volume_pct("0%, 1%, 0%, 0%"), Some(1));
+        assert_eq!(parse_pactl_volume_pct("0%, 0%"), Some(0));
+        assert_eq!(parse_pactl_volume_pct("unknown"), None);
     }
 
     #[test]
@@ -1594,6 +1624,47 @@ Clients
         assert!(!e.observe(Some(true), true));
         assert!(!e.observe(Some(false), true));
         assert!(e.observe(Some(true), true));
+    }
+
+    #[test]
+    fn wake_route_rejects_torn_default_inventory_and_recycled_node() {
+        let node = |id: &str| WpctlNodeEntry { id: id.into(), friendly_name: "USB DAC".into(),
+            volume_pct: Some(76), muted: false, is_default: true };
+        let mut snap = WpctlStatusSnapshot { sinks: vec![node("62"), node("74")], ..Default::default() };
+        assert!(!snap.matches_route(false, "62", "USB DAC", true));
+        snap.sinks.pop();
+        snap.sources.push(node("62"));
+        assert!(!snap.matches_route(false, "62", "USB DAC", false));
+        snap.sources.clear();
+        assert!(snap.matches_route(false, "62", "USB DAC", true));
+        assert!(!snap.matches_route(false, "74", "USB DAC", true));
+    }
+
+    #[test]
+    fn busy_worker_reoffers_only_fresh_unchanged_personal_output_once() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let device = AudioOutputDevice { id: "bluez_output.headset".into(), friendly_name: "BT".into(),
+            device_kind: AudioDeviceKind::BluetoothA2dp, volume_pct: 62, muted: true,
+            is_default: true, bluetooth_codec: None };
+        let mut previously = device.clone();
+        previously.muted = false;
+        let plan = ReplugPlan { personal_key: "serial:12".into(), speaker_key: "speaker".into(),
+            previous: previously, observed: device.clone(), write_epoch: 4, protected: true };
+        let guard = || HeadphoneUnplugGuard { pending_restore: Some((until, plan.clone())), ..Default::default() };
+        let mut active = guard();
+        assert!(active.take_pending_restore(&device, "serial:12", 4, now).is_some());
+        assert!(active.take_pending_restore(&device, "serial:12", 4, now).is_none());
+        assert!(guard().take_pending_restore(&device, "serial:11", 4, now).is_none());
+        assert!(guard().take_pending_restore(&device, "serial:12", 5, now).is_none());
+        assert!(guard().take_pending_restore(&device, "serial:12", 4, until).is_none());
+        let mut user_changed = device.clone();
+        user_changed.volume_pct = 0;
+        assert!(guard().take_pending_restore(&user_changed, "serial:12", 4, now).is_none());
+        user_changed = device.clone();
+        user_changed.muted = false;
+        assert!(guard().take_pending_restore(&user_changed, "serial:12", 4, now).is_none());
     }
 
     #[test]

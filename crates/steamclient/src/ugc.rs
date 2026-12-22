@@ -1,9 +1,7 @@
 //! ISteamUGC: the Workshop for games. Queries, subscriptions, votes,
 //! favorites, downloads and publishing/updating go to Steam's PublishedFile
-//! service through Aurora; items download into
-//! `steamapps/workshop/content/<app>/<item>` like Steam's client puts them,
-//! and subscribed items that aren't there yet download when the game first
-//! asks for its subscriptions.
+//! service through Aurora. Game-side install queries prefer the current library's
+//! private item and fall back to existing Steam content, without mirroring either tree.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -13,7 +11,7 @@ use crate::state::{Bytes, lock};
 use crate::vt::Fp;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 const QUERY_COMPLETED: i32 = 3401;
@@ -780,47 +778,156 @@ extern "C" fn state(_t: This, id: u64) -> u32 {
 
 // ---------------------------------------------------------------- content
 
-fn workshop_dir() -> Option<PathBuf> {
-    let g = lock();
-    let s = g.session.as_ref()?;
-    let dir = PathBuf::from(&s.install_dir);
-    let steamapps = dir.parent()?.parent()?;
-    Some(steamapps.join("workshop").join("content").join(s.app_id.to_string()))
+// The producer (client::workshop::private_record_path) hashes the canonical
+// *library*, not the game, global Steam root, or lowercased display path.
+fn library_of(install: &Path) -> Option<&Path> {
+    if !install.is_absolute() { return None; }
+    let common = install.parent()?;
+    let apps = common.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.eq_ignore_ascii_case(n));
+    (named(common, "common") && named(apps, "steamapps")).then(|| apps.parent()).flatten()
 }
 
-fn installed_items() -> Vec<u64> {
-    let Some(dir) = workshop_dir() else { return Vec::new() };
-    let mut out: Vec<u64> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
-        .unwrap_or_default();
-    out.sort_unstable();
-    out
-}
-
-fn item_dir(id: u64) -> Option<PathBuf> {
-    workshop_dir().map(|d| d.join(id.to_string()))
-}
-
-/// Installed: the folder exists and has something in it (and isn't downloading).
-fn installed(id: u64) -> bool {
-    if u().downloading.contains_key(&id) {
-        return false;
+fn plain_meta(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return None; }
     }
-    item_dir(id).and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut rd| rd.next().is_some())
+    (!meta.file_type().is_symlink()).then_some(meta)
 }
 
-fn dir_size(p: &std::path::Path) -> u64 {
-    std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { dir_size(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)
+// Segments are fixed literals, a digest, or formatted numeric IDs only.
+fn checked_tree(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut p = root.to_path_buf();
+    if !p.is_absolute() || !plain_meta(&p)?.is_dir() { return None; }
+    for &part in parts {
+        p.push(part);
+        if !plain_meta(&p)?.is_dir() { return None; }
+    }
+    Some(p)
+}
+
+fn app_roots(library: &Path, data_and_key: Option<(&Path, &[u8])>, app: u32) -> Vec<PathBuf> {
+    use sha1::{Digest, Sha1};
+    let mut roots = Vec::with_capacity(2);
+    if app == 0 { return roots; }
+    let app = app.to_string();
+    if let Some((data, canonical_library_key)) = data_and_key {
+        let tag = format!("{:x}", Sha1::digest(canonical_library_key));
+        roots.extend(checked_tree(data, &["workshop-records", &tag, "workshop", "content", &app]));
+    }
+    roots.extend(checked_tree(library, &["steamapps", "workshop", "content", &app]));
+    roots
+}
+
+fn unix_data_home() -> Option<String> {
+    if let Ok(path) = std::env::var("XDG_DATA_HOME") {
+        if path.starts_with('/') { return Some(path); }
+    }
+    let home = std::env::var("HOME").ok()?;
+    home.starts_with('/').then(|| format!("{}/.local/share", home.trim_end_matches('/')))
+}
+
+fn private_location(library: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    // ProjectDirs("dev", "SteamInRust", "SteamInRust"), read only: unlike the
+    // writer we must never create a data directory just to answer a query.
+    #[cfg(windows)]
+    {
+        if crate::win::running_under_wine() {
+            // The producer is Linux. Hash its POSIX path, not the Wine drive
+            // letter. Never select another library when the launch hint differs.
+            let install = std::env::var("STEAM_COMPAT_INSTALL_PATH").ok()?;
+            if !install.starts_with('/') || install.split('/').any(|s| matches!(s, "." | "..")) { return None; }
+            let common = install.trim_end_matches('/').rsplit_once('/')?.0;
+            let apps = common.strip_suffix("/common")?;
+            let host_library = apps.strip_suffix("/steamapps")?;
+            let host_library = if host_library.is_empty() { "/" } else { host_library };
+            let mapped = |p: &str| PathBuf::from(crate::win::wine_dos_path(p)
+                .unwrap_or_else(|| format!("Z:{}", p.replace('/', "\\"))));
+            if mapped(host_library).canonicalize().ok()?.as_path() != library { return None; }
+            let base = format!("{}/steaminrust", unix_data_home()?.trim_end_matches('/'));
+            return Some((mapped(&base), host_library.as_bytes().to_vec()));
+        }
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        if !base.is_absolute() { return None; }
+        Some((base.join("SteamInRust").join("SteamInRust").join("data"),
+            library.as_os_str().as_encoded_bytes().to_vec()))
+    }
+    #[cfg(not(windows))]
+    {
+        let base = PathBuf::from(unix_data_home()?).join("steaminrust");
+        Some((base, library.as_os_str().as_encoded_bytes().to_vec()))
+    }
+}
+
+fn workshop_dirs() -> Vec<PathBuf> {
+    let session = {
+        let g = lock();
+        g.session.as_ref().map(|s| (PathBuf::from(&s.install_dir), s.app_id))
+    };
+    let Some((install, app)) = session else { return Vec::new() };
+    let Some(library) = library_of(&install) else { return Vec::new() };
+    let private = library.canonicalize().ok().and_then(|canonical| private_location(&canonical));
+    app_roots(library, private.as_ref().map(|(p, key)| (p.as_path(), key.as_slice())), app)
+}
+
+fn has_content(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|rd| rd.flatten().any(|e|
+        plain_meta(&e.path()).is_some_and(|m| m.is_file() || m.is_dir())))
+}
+
+fn local_item(roots: &[PathBuf], id: u64) -> Option<PathBuf> {
+    if id == 0 { return None; }
+    let name = id.to_string();
+    roots.iter().filter_map(|root| checked_tree(root, &[&name])).find(|p| has_content(p))
+}
+
+fn local_items(roots: &[PathBuf]) -> Vec<u64> {
+    let mut ids = std::collections::BTreeSet::new();
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if id != 0 && name.to_str() == Some(id.to_string().as_str()) &&
+                plain_meta(&e.path()).is_some_and(|m| m.is_dir()) && has_content(&e.path()) { ids.insert(id); }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn installed_items() -> Vec<u64> { local_items(&workshop_dirs()) }
+fn item_dir(id: u64) -> Option<PathBuf> { local_item(&workshop_dirs(), id) }
+fn installed(id: u64) -> bool {
+    if u().downloading.contains_key(&id) { return false; }
+    item_dir(id).is_some()
+}
+
+fn dir_size(p: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![p.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if !plain_meta(&dir).is_some_and(|m| m.is_dir()) { continue; }
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(meta) = plain_meta(&path) else { continue };
+            if meta.is_dir() { pending.push(path); }
+            else if meta.is_file() { total = total.saturating_add(meta.len()); }
+        }
+    }
+    total
 }
 
 extern "C" fn install_info(_t: This, id: u64, size: *mut u64, folder: *mut c_char, folder_size: u32, stamp: *mut u32) -> bool {
-    if !installed(id) {
-        return false;
-    }
+    if u().downloading.contains_key(&id) { return false; }
     let Some(dir) = item_dir(id) else { return false };
     put(size, dir_size(&dir));
     copy_out(&dir.to_string_lossy(), folder, folder_size as usize);
-    let t = std::fs::metadata(&dir).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as u32).unwrap_or(0);
+    let t = plain_meta(&dir).and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
     put(stamp, t);
     true
 }
@@ -925,6 +1032,54 @@ mod tests {
         let c = query_completed(5, 1, 2, 10, "next");
         assert_eq!(c.len(), 280);
         assert_eq!(&c[21..25], b"next");
+    }
+
+    #[test]
+    fn wave26_workshop_library_requires_an_absolute_steam_game_layout() {
+        let root = std::env::temp_dir().join("aurora-ugc-path-test");
+        let game = root.join("steamapps").join("common").join("game");
+        assert_eq!(library_of(&game), Some(root.as_path()));
+        assert!(library_of(Path::new("steamapps/common/game")).is_none());
+        assert!(library_of(&root.join("other/common/game")).is_none());
+        assert!(library_of(&root.join("steamapps/workshop/game")).is_none());
+    }
+
+    #[test]
+    fn wave26_workshop_prefers_current_library_and_falls_back_per_item() {
+        use sha1::{Digest, Sha1};
+        // Unique new directory; never touch any real Steam or Aurora tree.
+        let temp = std::env::temp_dir().join(format!("aurora-w26-ugc-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir(&temp).unwrap();
+        let lib = temp.join("library");
+        let data = temp.join("data");
+        let official = lib.join("steamapps/workshop/content/42");
+        std::fs::create_dir_all(&official).unwrap();
+        let lib = lib.canonicalize().unwrap();
+        let key = lib.as_os_str().as_encoded_bytes();
+        let tag = format!("{:x}", Sha1::digest(key));
+        let private = data.join("workshop-records").join(tag).join("workshop/content/42");
+        for (parent,id,body) in [(&official,"7","steam"), (&private,"7","owned"), (&official,"8","old"), (&private,"9","new")] {
+            std::fs::create_dir_all(parent.join(id)).unwrap();
+            std::fs::write(parent.join(id).join("data"), body).unwrap();
+        }
+        std::fs::create_dir(private.join("8")).unwrap(); // empty private entry cannot shadow a valid Steam install
+        let roots = app_roots(&lib, Some((&data,key)), 42);
+        assert_eq!(local_items(&roots), vec![7,8,9]);
+        assert_eq!(local_item(&roots,7).unwrap(), private.join("7"));
+        assert_eq!(local_item(&roots,8).unwrap().canonicalize().unwrap(), official.join("8").canonicalize().unwrap());
+        assert!(local_item(&roots,0).is_none() && local_item(&roots,10).is_none());
+        assert_eq!(dir_size(&local_item(&roots,9).unwrap()), 3);
+        assert!(local_item(&app_roots(&lib,Some((&data,b"another library")),42),9).is_none());
+        assert!(local_items(&app_roots(&lib,Some((&data,key)),43)).is_empty());
+        assert_eq!(std::fs::read(official.join("7/data")).unwrap().as_slice(), b"steam");
+        assert!(!official.join("9").exists());
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(private.join("7"), official.join("20")).unwrap();
+            std::os::unix::fs::symlink(&private, private.join("7/loop")).unwrap();
+            assert!(local_item(&roots,20).is_none());
+            assert_eq!(dir_size(&private.join("7")),5);
+        }
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 
     #[test]

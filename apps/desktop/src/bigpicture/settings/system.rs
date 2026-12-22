@@ -1,6 +1,273 @@
 //! System, network, Bluetooth, audio and recording settings.
 use super::*;
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct AudioProbeSnapshot {
+    wpctl: audio_mixer::WpctlStatusSnapshot,
+    bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct BluetoothProbeSnapshot {
+    pub(super) adapter: bluez_manager::BluetoothAdapterState,
+    pub(super) rfkill: Vec<bluez_manager::RfkillEntry>,
+    pub(super) devices: Vec<bluez_manager::BluetoothDeviceInfo>,
+    pub(super) available: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct HardwareProbeSnapshot {
+    pub(super) system: hardware_info::OdinSystemSummary,
+    pub(super) battery: hardware_info::BatteryHealthTelemetry,
+    pub(super) npu: hardware_info::ReadOnlyNpuSummary,
+    pub(super) charge_limit: armada_power::ChargeLimitSupport,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ClockDiagSnapshot {
+    pub(super) timedatectl: Option<net_diag::TimedatectlInfo>,
+    pub(super) chrony: Option<net_diag::ChronyTrackingInfo>,
+    pub(super) http_utc: Option<u64>,
+    pub(super) status: clock_recovery::ClockRecoveryStatus,
+    pub(super) checked_unix: u64,
+}
+
+pub(super) struct ClockProbeReceipt {
+    diagnostic: ClockDiagSnapshot,
+    readback: Option<(bool, String)>,
+}
+
+/// The shared cache publishes a value, not a generation handle. Fence private
+/// results without synthesizing a suspend or treating a clock step as sync.
+#[derive(Default)]
+pub(super) struct SettingsClockReadback {
+    epoch: Option<u64>,
+    wall_sample: Option<(Instant, u64)>,
+    generation: u64,
+    running: Option<u64>,
+    needs_probe: bool,
+    explicit: bool,
+    local: Option<(bool, String)>,
+    shared: Option<(bool, String)>,
+    before_step: Option<(bool, String)>,
+}
+
+impl SettingsClockReadback {
+    fn wall_step(&self, now: Instant, wall: Option<u64>) -> bool {
+        let (Some((at, previous)), Some(wall)) = (self.wall_sample, wall) else { return false };
+        let Some(elapsed) = now.checked_duration_since(at) else { return true };
+        previous.saturating_add(elapsed.as_secs()).abs_diff(wall) > clock_recovery::DEFAULT_CLOCK_JUMP_THRESHOLD_SECS
+    }
+
+    fn fresh_at(&self, epoch: u64, now: Instant, wall: Option<u64>) -> bool {
+        self.epoch.is_none_or(|previous| previous == epoch) && !self.wall_step(now, wall)
+    }
+
+    fn observe(&mut self, epoch: u64, now: Instant, wall: Option<u64>, shared: Option<(bool, String)>) -> bool {
+        let new_epoch = self.epoch != Some(epoch);
+        let step = !new_epoch && self.wall_step(now, wall);
+        let old_shared = self.shared.clone();
+        if new_epoch || self.before_step.as_ref() != shared.as_ref() { self.before_step = None; }
+        if step && shared == self.shared { self.before_step = shared.clone(); }
+        self.epoch = Some(epoch);
+        if let Some(wall) = wall { self.wall_sample = Some((now, wall)); }
+        self.shared = shared.filter(|value| self.before_step.as_ref() != Some(value));
+        let changed_readback = old_shared != self.shared
+            && (old_shared.is_some() || self.local.is_some() || self.running.is_some());
+        if new_epoch || step || changed_readback {
+            self.generation = self.generation.wrapping_add(1);
+            self.local = None;
+            self.needs_probe = (new_epoch || step) && self.shared.is_none();
+            return true;
+        }
+        if self.shared.is_some() { self.needs_probe = false; }
+        false
+    }
+
+    fn reserve(&mut self, explicit: bool) -> bool {
+        if self.running.is_some() || (!explicit && !self.needs_probe) { return false; }
+        self.running = Some(self.generation);
+        self.explicit = explicit;
+        self.needs_probe = false;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.running.take() == Some(self.generation)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) enum WifiModalState {
+    Connect {
+        ssid: String,
+        security: net_diag::WifiSecurity,
+        hidden: bool,
+        psk: String,
+        /// `0` = SSID field (for hidden networks), `1` = Password field.
+        active_field: u8,
+        osk_open: bool,
+        open_network: bool,
+        origin: Id,
+        // A job receipt arrives asynchronously; never lose the field contents on rejection.
+        submitted_at: Option<(Instant, Option<String>, bool)>,
+        show_psk: bool,
+        error: Option<String>,
+    },
+    ForgetConfirm {
+        name: String,
+        uuid: String,
+        origin: Id,
+        /// Default `false` (Cancel-default safety).
+        focus_confirm: bool,
+    },
+}
+
+pub(super) struct BtPairModal {
+    prompt: bluez_manager::BtPasskeyPrompt,
+    origin: Id,
+    fresh: bool,
+    pointer_armed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct EjectConfirmState {
+    pub(super) drive_id: String,
+    pub(super) drive_label: String,
+    pub(super) mount_point: PathBuf,
+    pub(super) kind: local::storage_ops::StorageDriveKind,
+    /// Default `false` (Cancel-default safety).
+    pub(super) focus_confirm: bool,
+    pub(super) error: Option<String>,
+}
+
+impl SettingsState {
+    pub(super) fn cancel_bt_pair(&mut self) {
+        if let Some(session) = self.bt_pair_session.take() {
+            if let Some(modal) = self.bt_pair_modal.take() {
+                session.answer(modal.prompt.id, bluez_manager::BtPairDecision::Reject);
+            }
+            session.cancel();
+        }
+        self.bt_pair_modal = None;
+    }
+}
+
+pub(super) fn current_wake_epoch() -> u64 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        crate::odin_resume::recovery::global_wake_epoch()
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    {
+        0
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SystemGroup { Updates, ClientPackage, Clock, Device }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SystemGroup {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Updates => t!("Software Updates"),
+            Self::ClientPackage => t!("Client update package"),
+            Self::Clock => t!("Launcher clock"),
+            Self::Device => t!("Device and build information"),
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn system_update_summary_rows(
+    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool, gap2_system: bool,
+) -> Vec<Row> {
+    let [repo, branch, archive, pending, system_owner] = manual;
+    if steam_launcher {
+        // Present existing read-only records instead of implying SteamOS
+        // update actions or treating a package source as an update channel.
+        let mut grouped = vec![
+            Row::SystemGroupHeading { group: SystemGroup::Updates },
+            policy,
+            system_owner,
+        ];
+        // Package state belongs with client updates, not below hardware diagnostics.
+        // Move the two existing facts; never duplicate them or expose an install button.
+        let late_package = if gap2_system {
+            grouped.extend([Row::SystemGroupHeading { group: SystemGroup::ClientPackage }, archive, pending]);
+            None
+        } else {
+            Some([archive, pending])
+        };
+        grouped.push(Row::SystemGroupHeading { group: SystemGroup::Device });
+        grouped.append(&mut device);
+        grouped.extend([repo, branch]);
+        if let Some(package) = late_package { grouped.extend(package); }
+        grouped
+    } else {
+        device.insert(legacy_before.min(device.len()), policy);
+        device.extend([repo, branch, archive, pending, system_owner]);
+        device
+    }
+}
+
+// Gap2: session-only clock zone. Offsets are explicitly fixed, not claims
+// about a city's future DST rules. Index zero always delegates to the OS.
+const GAP2_CLOCK_ZONES: [(&str, &str, Option<i16>); 6] = [
+    ("Follow system", "跟随系统", None),
+    ("UTC", "协调世界时 (UTC)", Some(0)),
+    ("UTC+06:30 Yangon", "UTC+06:30 仰光", Some(390)),
+    ("UTC+07:00 Bangkok", "UTC+07:00 曼谷", Some(420)),
+    ("UTC+08:00 Beijing", "UTC+08:00 北京", Some(480)),
+    ("UTC+08:00 Singapore", "UTC+08:00 新加坡", Some(480)),
+];
+
+pub(super) fn gap2_clock_at(zone: usize, seconds: u64) -> Option<String> {
+    let offset = i64::from(GAP2_CLOCK_ZONES.get(zone)?.2?);
+    let minute = (((seconds / 60) % 1440) as i64 + offset).rem_euclid(1440);
+    Some(format!("{:02}:{:02}", minute / 60, minute % 60))
+}
+
+impl SettingsState {
+    pub(in crate::bigpicture) fn gap2_session_clock(&self) -> Option<String> {
+        if self.gap2_clock_zone == 0 { return None; }
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        gap2_clock_at(self.gap2_clock_zone, seconds)
+    }
+}
+
+/// Anchor to the device section's stable identity, not its translated title
+/// or ordinal. Earlier update/package groups may grow without moving the clock.
+pub(super) fn gap2_system_clock_slot(rows: &[Row]) -> usize {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(i) = rows.iter().position(|row| matches!(row, Row::SystemGroupHeading { group: SystemGroup::Device })) {
+        return i;
+    }
+    1.min(rows.len())
+}
+
+pub(super) fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
+    let i = gap2_system_clock_slot(rows);
+    rows.insert(i, gap2_timezone_row(zone));
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if matches!(rows.get(i + 1), Some(Row::SystemGroupHeading { group: SystemGroup::Device })) {
+        rows.insert(i, Row::SystemGroupHeading { group: SystemGroup::Clock });
+    }
+}
+
+pub(super) fn gap2_timezone_row(current: usize) -> Row {
+    let i = current.min(GAP2_CLOCK_ZONES.len() - 1);
+    let labels = GAP2_CLOCK_ZONES.map(|(en, _, _)| i18n::tr(en));
+    choice("sys-launcher-clock-zone", t!("Launcher clock time zone"),
+        t!("This session only. Does not change system time."),
+        labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
+            |bp, _, _, change| {
+                bp.settings.gap2_clock_zone = change.index(GAP2_CLOCK_ZONES.len(), bp.settings.gap2_clock_zone);
+            }))
+}
+
 type Receipts = std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>;
 static BT_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
 static AUDIO_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -179,6 +446,18 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     }
     out
 }
+
+const AUDIO_OUTPUT_KINDS: [audio_mixer::AudioDeviceKind; 5] = [
+    audio_mixer::AudioDeviceKind::BuiltInSpeakers,
+    audio_mixer::AudioDeviceKind::WiredHeadphones,
+    audio_mixer::AudioDeviceKind::HdmiDisplayPort,
+    audio_mixer::AudioDeviceKind::BluetoothA2dp,
+    audio_mixer::AudioDeviceKind::UsbAudio,
+];
+const AUDIO_GAIN_STEPS_PCT: [u8; 16] = [
+    0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+];
+const SAFE_VOLUME_STEPS_PCT: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
 
 fn audio_output_label(kind: audio_mixer::AudioDeviceKind) -> &'static str {
     use audio_mixer::AudioDeviceKind::*;
@@ -967,6 +1246,41 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     out
 }
 
+const RECORDING_MODES: [recording::RecordingMode; 3] = [
+    recording::RecordingMode::Off,
+    recording::RecordingMode::Manual,
+    recording::RecordingMode::Background,
+];
+const RECORDING_QUALITIES: [recording::RecordingQuality; 3] = [
+    recording::RecordingQuality::Low,
+    recording::RecordingQuality::Medium,
+    recording::RecordingQuality::High,
+];
+const RECORDING_BUFFER_STEPS_MIN: [u16; 7] = [5, 15, 30, 45, 60, 90, 120];
+const RECORDING_STORAGE_STEPS_GB: [u16; 7] = [1, 4, 8, 16, 32, 48, 64];
+
+pub(crate) fn step_recording_mode(
+    current: recording::RecordingMode,
+    delta: i32,
+) -> recording::RecordingMode {
+    step_in(&RECORDING_MODES, current, delta)
+}
+
+pub(crate) fn step_recording_quality(
+    current: recording::RecordingQuality,
+    delta: i32,
+) -> recording::RecordingQuality {
+    step_in(&RECORDING_QUALITIES, current, delta)
+}
+
+pub(crate) fn step_recording_buffer_minutes(current: u16, delta: i32) -> u16 {
+    step_nearest_u16(&RECORDING_BUFFER_STEPS_MIN, current.clamp(5, 120), delta)
+}
+
+pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
+    step_nearest_u16(&RECORDING_STORAGE_STEPS_GB, current.clamp(1, 64), delta)
+}
+
 fn recording_mode_feedback(
     mode: recording::RecordingMode,
     result: std::io::Result<()>,
@@ -1013,7 +1327,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.mode = match change {
-                     ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
+                     ChoiceChange::Step(delta) => super::step_recording_mode(next_cfg.mode, delta),
                      ChoiceChange::Pick(i) => RECORDING_MODES[i],
                  };
                 let mode = next_cfg.mode;
@@ -1037,7 +1351,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.buffer_minutes =
-                    step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
+                    super::step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
                 if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
@@ -1054,7 +1368,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.quality = match change {
-                     ChoiceChange::Step(delta) => step_recording_quality(next_cfg.quality, delta),
+                     ChoiceChange::Step(delta) => super::step_recording_quality(next_cfg.quality, delta),
                      ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
                  };
                 if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
@@ -1074,7 +1388,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.max_storage_gb =
-                    step_recording_storage_gb(next_cfg.max_storage_gb, delta);
+                    super::step_recording_storage_gb(next_cfg.max_storage_gb, delta);
                 if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
@@ -1152,6 +1466,8 @@ fn serialization_failure_returns_invalid_data_without_touching_disk() {
     assert_eq!(std::fs::read(path).unwrap(), b"existing");
 }
 
+// Recording sliders represent persistent limits, not cyclic menu choices. Row
+// activation and focus changes are deliberately not value-editing inputs.
 pub(super) fn recording_slider_input_delta(
     dir: Option<Dir>,
     pending: Option<i32>,

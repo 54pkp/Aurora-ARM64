@@ -2257,6 +2257,20 @@ pub(super) async fn run_with_hooks(
     result
 }
 
+/// Every outcome after obtaining the single frontend slot goes through this
+/// gate. Take ownership exactly once and finish the WebSocket close before
+/// reporting success, setup failure or renderer failure to the UI.
+async fn close_owned_session<S, T, C, F>(session: &mut Option<S>, result: T, close: C) -> T
+where
+    C: FnOnce(S) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if let Some(owned) = session.take() {
+        close(owned).await;
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     plugin: Plugin,
@@ -2311,128 +2325,135 @@ async fn run_inner(
     }
     // Probe mode never opens the Loader, even if the virtual machine happens
     // to have a process named PluginLoader or a listening loopback port.
-    let session = if fixture {
+    let mut session = if fixture {
         None
     } else {
-        tokio::select! {
-            biased;
-            _=client.events.closed()=>return Ok(()),
-            ready=standard::open(&plugin, client.events.clone())=>Some(ready.map_err(Fault::Loader)?),
+        // open owns its bounded handshake and watches this view's revocation.
+        // Do not cancel it by dropping a concurrently returned Session.
+        match standard::open(&plugin, client.events.clone()).await {
+            Ok(opened) => Some(opened),
+            Err(_) if client.events.is_closed() => return Ok(()),
+            Err(error) => return Err(Fault::Loader(error)),
         }
     };
-    if client.events.is_closed() {
-        return Ok(());
-    }
-    info["name"] = json!(plugin.name);
-    info["version"] = json!(plugin.version);
-    info["visible"] = Value::Bool(true);
-    // K09: only a verified declared plugin on a real Odin 3 session gets the
-    // read-only local bridge (default on; AURORA_DECKY_LOCAL_BRIDGE=0 disables).
-    let source = std::mem::take(&mut bundle.source);
-    let bundle = Arc::new(bundle);
-    let bridge_eligible = runtime_bridge_ok(
-        bridge_ok,
-        fixture,
-        has_preview,
-        session.is_some(),
-        info["syntheticOnly"] == true,
-    );
-    // standard::open(&plugin) returns only after live name, version, loader type and
-    // enabled state have been checked on this view's own session.
-    let live_plugin = refreshed_declared_snapshot(&plugin, session.is_some());
-    let bridge = local_bridge::prepare(
-        live_plugin.as_ref().unwrap_or(&plugin),
-        &bundle,
-        &info,
-        owner,
-        grant.as_ref().map(|(_, scope)| scope),
-        fixture,
-        bridge_eligible,
-    );
-    if matches!(&bridge, Prepared::Off) && plugin.name == DECLARED_BRIDGE_PLUGIN && !fixture
-        && !has_preview && info["syntheticOnly"] != true
-    {
-        client.post(Notice::DeclaredBridgeOff)?;
-    }
-    // The page's services become read-only when a declared read-only bridge
-    // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
-    // normal plugins read-only. Publish exactly this resolved state to the native badge.
-    let bridge_read_only = matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
-    let power_view = !fixture && owner.is_some() && !has_preview && !bridge_read_only
-        && session.as_ref().is_some_and(|s| power_view_attested(&plugin.name, s));
-    super::super::context::publish_power_review(&mut info, &plugin.name, power_view);
-    // This badge describes the page, not host services or persistent permissions.
-    let read_only = (npu_locked && !power_view) || bridge_read_only;
-    // Independent of the action/event queues. Rendering this badge cannot alter a dispatch.
-    client.view_read_only.store(read_only, Ordering::Relaxed);
-    info["readOnly"] = Value::Bool(read_only);
-    let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, npu_locked || read_only);
-    let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
-    if !info.get("themeCss").is_some_and(Value::is_string) {
-        info["themeCss"] = Value::String(boot_theme_css);
-    }
-    if !info.get("lockScreenActive").is_some_and(Value::is_boolean) {
-        info["lockScreenActive"] = Value::Bool(boot_lock_screen);
-    }
-    let mut data = info.clone();
-    // Only native opt-in may enable reporting; never inherit an untrusted plugin option.
-    if let Some(obj) = data.as_object_mut() {
-        obj.remove("qaFocusExport");
-        if crate::bigpicture::qa_state::qa_state_target().is_some() {
-            obj.insert("qaFocusExport".into(), Value::Bool(true));
+    // Once the session exists, even an early closed view or a failed native
+    // notification must reach the same graceful-close tail as normal Back.
+    let configured = async {
+        if client.events.is_closed() {
+            return Ok::<_, Fault>(None);
         }
-    }
-    data["source"] = Value::String(source);
-    if let Prepared::Ready(config) = &bridge {
-        data["localBridge"] = config.advertisement();
-    }
-    let grants = if npu_locked {
-        None
-    } else {
-        owner.and_then(|owner_id| {
-            grant.map(|(fingerprint, scope)| GrantState {
-                owner: owner_id,
-                plugin: plugin.clone(),
-                bundle: Arc::clone(&bundle),
-                fingerprint,
-                scope,
-            })
-        })
-    };
-    let mut boot = json!({"action":"boot","width":size[0],"height":size[1],"data":null});
-    boot["data"] = data;
-    let (write, reader) = mpsc::channel(32);
-    let (output, mut receive) = mpsc::channel(3);
-    // The renderer drains stdout through disposal when these channels drop.
-    let mut child = tokio::spawn(renderer::run(boot, reader, output));
-    // A queued confirmation is only valid while its owning view exists.
-    // Prioritize revocation even when both the loader and UI queue are ready.
-    let result = tokio::select! {
-        biased;
-        _=client.events.closed()=>Ok(()),
-        result=serve(
-            &plugin,
-            owner,
+        info["name"] = json!(plugin.name);
+        info["version"] = json!(plugin.version);
+        info["visible"] = Value::Bool(true);
+        // K09: only a verified declared plugin on a real Odin 3 session gets the
+        // read-only local bridge (default on; AURORA_DECKY_LOCAL_BRIDGE=0 disables).
+        let source = std::mem::take(&mut bundle.source);
+        let bundle = Arc::new(bundle);
+        let bridge_eligible = runtime_bridge_ok(
+            bridge_ok,
             fixture,
-            npu_locked,
-            power_view,
-            session.as_ref(),
-            info,
-            client,
-            &mut actions,
-            &write,
-            &mut receive,
-            grants,
-            bridge,
-            shortcut_ctx,
-            hooks,
-        )=>result,
+            has_preview,
+            session.is_some(),
+            info["syntheticOnly"] == true,
+        );
+        // standard::open(&plugin) returns only after live name, version, loader type and
+        // enabled state have been checked on this view's own session.
+        let live_plugin = refreshed_declared_snapshot(&plugin, session.is_some());
+        let bridge = local_bridge::prepare(
+            live_plugin.as_ref().unwrap_or(&plugin),
+            &bundle,
+            &info,
+            owner,
+            grant.as_ref().map(|(_, scope)| scope),
+            fixture,
+            bridge_eligible,
+        );
+        if matches!(&bridge, Prepared::Off) && plugin.name == DECLARED_BRIDGE_PLUGIN && !fixture
+            && !has_preview && info["syntheticOnly"] != true
+        {
+            client.post(Notice::DeclaredBridgeOff)?;
+        }
+        // The page's services become read-only when a declared read-only bridge
+        // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
+        // normal plugins read-only. Publish exactly this resolved state to the native badge.
+        let bridge_read_only = matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
+        let power_view = !fixture && owner.is_some() && !has_preview && !bridge_read_only
+            && session.as_ref().is_some_and(|s| power_view_attested(&plugin.name, s));
+        super::super::context::publish_power_review(&mut info, &plugin.name, power_view);
+        // This badge describes the page, not host services or persistent permissions.
+        let read_only = (npu_locked && !power_view) || bridge_read_only;
+        // Independent of the action/event queues. Rendering this badge cannot alter a dispatch.
+        client.view_read_only.store(read_only, Ordering::Relaxed);
+        info["readOnly"] = Value::Bool(read_only);
+        let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, npu_locked || read_only);
+        let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
+        if !info.get("themeCss").is_some_and(Value::is_string) {
+            info["themeCss"] = Value::String(boot_theme_css);
+        }
+        if !info.get("lockScreenActive").is_some_and(Value::is_boolean) {
+            info["lockScreenActive"] = Value::Bool(boot_lock_screen);
+        }
+        let mut data = info.clone();
+        // Only native opt-in may enable reporting; never inherit an untrusted plugin option.
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("qaFocusExport");
+            if crate::bigpicture::qa_state::qa_state_target().is_some() {
+                obj.insert("qaFocusExport".into(), Value::Bool(true));
+            }
+        }
+        data["source"] = Value::String(source);
+        if let Prepared::Ready(config) = &bridge {
+            data["localBridge"] = config.advertisement();
+        }
+        let grants = if npu_locked {
+            None
+        } else {
+            owner.and_then(|owner_id| {
+                grant.map(|(fingerprint, scope)| GrantState {
+                    owner: owner_id,
+                    plugin: plugin.clone(),
+                    bundle: Arc::clone(&bundle),
+                    fingerprint,
+                    scope,
+                })
+            })
+        };
+        let mut boot = json!({"action":"boot","width":size[0],"height":size[1],"data":null});
+        boot["data"] = data;
+        let (write, reader) = mpsc::channel(32);
+        let (output, mut receive) = mpsc::channel(3);
+        // The renderer drains stdout through disposal when these channels drop.
+        let child = tokio::spawn(renderer::run(boot, reader, output));
+        // A queued confirmation is only valid while its owning view exists.
+        // Prioritize revocation even when both the loader and UI queue are ready.
+        let result = tokio::select! {
+            biased;
+            _=client.events.closed()=>Ok(()),
+            result=serve(
+                &plugin,
+                owner,
+                fixture,
+                npu_locked,
+                power_view,
+                session.as_ref(),
+                info,
+                client,
+                &mut actions,
+                &write,
+                &mut receive,
+                grants,
+                bridge,
+                shortcut_ctx,
+                hooks,
+            )=>result,
+        };
+        drop(write);
+        drop(receive);
+        Ok(Some((result, child)))
+    }.await;
+    let Some((result, mut child)) = close_owned_session(&mut session, configured, Session::close).await? else {
+        return Ok(());
     };
-    drop(write);
-    drop(receive);
-    if let Some(session) = session {
-        session.close().await;
-    }
     match timeout(Duration::from_secs(3), &mut child).await {
         Ok(Ok(Err(err))) => {
             tracing::warn!(plugin = %redaction::safe_log_field(&plugin.name), ?err, "decky renderer exited with error");
@@ -4586,6 +4607,22 @@ async fn serve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn w26b_graceful_close_is_awaited_once_even_on_setup_failure() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let mut session = Some(&calls);
+        let err = Err::<(), _>(Fault::Renderer);
+        let returned = close_owned_session(&mut session, err, |count| async move {
+            tokio::task::yield_now().await;
+            count.set(count.get() + 1);
+        }).await;
+        assert_eq!(returned, err);
+        assert!(session.is_none());
+        assert_eq!(calls.get(), 1);
+        close_owned_session(&mut session, (), |_| async { panic!("double close") }).await;
+    }
 
     #[test]
     fn armada_initial_dispatch_requires_fresh_native_ticket_and_exact_identity() {

@@ -592,7 +592,8 @@ impl Panel {
                 return None;
             }
             if self.host.take().is_some() {
-                return Some(Navigation::Focus("decky-back"));
+                let target = plugin_subpage_focus(false, None, snapshot.runtime.err());
+                return Some(Navigation::Focus(target));
             }
             let nav = details(rows, plugin, snapshot.runtime);
             if matches!(nav, Some(Navigation::Reconnect)) {
@@ -805,7 +806,9 @@ impl Panel {
         if self.management.is_open() {
             Some(self.management.default_focus())
         } else if self.detail.is_some() {
-            Some(qa_id("decky-back"))
+            let detail_error = self.snapshot.as_ref().filter(|_| !self.fixture).and_then(|s| s.runtime.err());
+            let key = plugin_subpage_focus(self.host.is_some(), self.host.as_ref().and_then(host::Host::recoverable_focus), detail_error);
+            Some(qa_id(key))
         } else {
             None
         }
@@ -906,6 +909,14 @@ fn condition_error_text(condition: loader::standard::LoaderCondition) -> &'stati
 }
 
 pub(super) const MIN_RECONNECT_BUTTON_HEIGHT: f32 = 44.0;
+
+const HOST_RECONNECT_FOCUS: &str = "decky-host-reconnect";
+const DETAIL_RECONNECT_FOCUS: &str = "decky-detail-reconnect";
+
+fn plugin_subpage_focus(has_host: bool, host_recovery: Option<&'static str>, detail_error: Option<Failure>) -> &'static str {
+    if has_host { return host_recovery.unwrap_or("decky-back"); }
+    if detail_error.is_some_and(is_recoverable_failure) { DETAIL_RECONNECT_FOCUS } else { "decky-back" }
+}
 
 const fn is_recoverable_failure(failure: Failure) -> bool {
     matches!(
@@ -1498,7 +1509,7 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
     }
     if let Err(reason) = runtime {
         rows.note(error_text(reason));
-        if is_recoverable_failure(reason) && reconnect_button(rows, qa_id("decky-detail-reconnect")) {
+        if is_recoverable_failure(reason) && reconnect_button(rows, qa_id(DETAIL_RECONNECT_FOCUS)) {
             return Some(Navigation::Reconnect);
         }
     }
@@ -2574,6 +2585,15 @@ pub(super) mod native_modal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w26b_default_focus_distinguishes_host_detail_and_nonrecoverable() {
+        assert_eq!(plugin_subpage_focus(true, Some(HOST_RECONNECT_FOCUS), None), "decky-host-reconnect");
+        assert_eq!(plugin_subpage_focus(false, None, Some(Failure::Interrupted)), "decky-detail-reconnect");
+        assert_eq!(plugin_subpage_focus(false, None, Some(Failure::Session)), "decky-back");
+        // A healthy host never steals focus for a stale detail error.
+        assert_eq!(plugin_subpage_focus(true, None, Some(Failure::Busy)), "decky-back");
+    }
+
     const W21_LOADER_LABEL: &str = "Decky Loader v3.3.1";
     const W21_COUNT_LABEL: &str = "255 visible · 128 loaded";
 

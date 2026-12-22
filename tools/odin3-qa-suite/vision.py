@@ -2,6 +2,8 @@
 import binascii
 import io
 import re
+import shutil
+import subprocess
 import struct
 import zlib
 
@@ -77,3 +79,55 @@ def jpeg90(frame):
     out = io.BytesIO()
     Image.frombytes("RGB", (w, h), pixels).save(out, "JPEG", quality=90, subsampling=0)
     return out.getvalue()
+
+def encode_delivery_jpeg(png_bytes, quality=90):
+    """Encode a native, in-memory QA PNG. Never recapture, resize or read a URL."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(png_bytes), formats=("PNG",)) as image:
+            if image.size != NATIVE:
+                return None
+            out = io.BytesIO()
+            image.convert("RGB").save(out, "JPEG", quality=quality, subsampling=0)
+            return out.getvalue()
+    except (ImportError, OSError, ValueError):
+        pass
+    executable = shutil.which("ffmpeg")
+    if executable:
+        try:
+            result = subprocess.run(
+                [executable, "-nostdin", "-hide_banner", "-loglevel", "error",
+                 "-protocol_whitelist", "pipe", "-f", "image2pipe", "-c:v", "png", "-i", "pipe:0",
+                 "-frames:v", "1", "-c:v", "mjpeg", "-q:v", str(2 + (100-quality)*29//99),
+                 "-f", "image2pipe", "pipe:1"], input=png_bytes, capture_output=True, timeout=8)
+            if result.returncode == 0 and result.stdout.startswith(b"\xff\xd8") and result.stdout.endswith(b"\xff\xd9"):
+                return result.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def ui_location(state):
+    # Do not echo or store snapshot contents in QA logs or manifest output.
+    if not state:
+        return None
+    return tuple(state.get(k) for k in ("screen", "tab", "modal", "focused_id", "focused_label"))
+
+
+def transition_observed(before, state, expected=()):
+    """Use exact producer tags where available. State is never input authorization."""
+    if ui_location(state) in (None, before):
+        return False
+    known = {
+        "home": ("Tab", "Home", None), "area.library": ("Tab", "Library", None),
+        "game.detail": ("Game", None, None), "area.property-rail": ("GameManage", None, None),
+        "area.settings-rail": ("Settings", None, None),
+        "area.drawer": (None, None, "left_menu"), "area.qam": (None, None, "quick_access"),
+        "area.gear-menu": (None, None, "game_gear_menu"),
+    }
+    rules = [known[label] for label in expected if label in known]
+    if not rules:
+        return True  # ROI must still verify the specific UI target.
+    return any((screen is None or state.get("screen") == screen)
+               and (tab is None or state.get("tab") == tab)
+               and state.get("modal") == modal for screen, tab, modal in rules)

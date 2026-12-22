@@ -300,6 +300,10 @@ pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalR
 }
 
 /// Paint one flat `BasicContextMenuModal` row; returns `true` when activated.
+fn contrast_buttons(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_power_row(
     ui: &Ui,
@@ -313,6 +317,7 @@ fn paint_power_row(
 ) -> bool {
     let hit = row.enabled.then(|| focus.item(ui, row.id, rect, clip, Place::Page));
     let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let strong = contrast_buttons(ui);
     let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
     if focused {
         focus.hide_ring();
@@ -322,7 +327,7 @@ fn paint_power_row(
     }
     let p = ui.painter().with_clip_rect(clip);
     if focused {
-        let bg = if row.danger && !flat_labels {
+        let bg = if strong { Color32::WHITE } else if row.danger && !flat_labels {
             SpPalette::DESTRUCTIVE_RED
         } else {
             SpPalette::FOCUS_BG
@@ -338,7 +343,7 @@ fn paint_power_row(
     let ink = if !row.enabled {
         SpPalette::GREYNEUTRAL_10
     } else if focused {
-        if row.danger && !flat_labels {
+        if strong { Color32::BLACK } else if row.danger && !flat_labels {
             SpPalette::HIGH_EMPHASIS
         } else {
             SpPalette::FOCUS_INK
@@ -825,7 +830,9 @@ fn paint_uninstall_button(
     let radius = CornerRadius::same((2.0 * s).round() as u8);
     let (fill, ink) = if hit.focused {
         focus.hide_ring();
-        if destructive {
+        if contrast_buttons(ui) {
+            (Color32::WHITE, Color32::BLACK)
+        } else if destructive {
             (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS)
         } else {
             (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
@@ -993,10 +1000,15 @@ fn draw_confirm_modal_with_style(
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
-    // An invalidated menu prompt is repainted, but even a queued pointer
-    // release must not reselect Confirm or paint a second focus outline.
+    // Invalid or missing focus must not inherit a destructive choice.
+    if focus.current != Some(spec.cancel_id) && focus.current != Some(spec.confirm_id) {
+        // Entry or a changed request: paint Cancel as primary on this frame,
+        // not one frame later after focus.end. Never replay an opener press.
+        focus.current = Some(spec.cancel_id);
+        focus.take_press();
+    }
     let mut disabled;
-    let ui = if !active && presentation == ConfirmPresentation::Standard {
+    let ui = if !active {
         focus.current = Some(spec.cancel_id);
         focus.by_pointer = false;
         focus.take_press();
@@ -1011,7 +1023,8 @@ fn draw_confirm_modal_with_style(
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
     let pad_y = css_pad.y + CONFIRM_CARD_BORDER * s;
     let inner_w = (card_w - pad_x * 2.0).max(1.0);
-    let title_h = 30.0 * s;
+    let title = ui.painter().layout_job(confirm_heading_job(&spec.title, inner_w, s));
+    let title_h = (30.0 * s).max(title.size().y);
     let body_font = w::font(SpTypography::FIELD_LABEL * s);
     let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
     // Do not ellipsize the installed copy path or the warning. The existing
@@ -1053,8 +1066,7 @@ fn draw_confirm_modal_with_style(
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() - offset + pad_y;
 
-    let galley = p.layout_job(confirm_heading_job(&spec.title, inner_w, s));
-    p.galley(pos2(card.left() + pad_x, y), galley, SpPalette::HIGH_EMPHASIS);
+    p.galley(pos2(card.left() + pad_x, y), title, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
     for line in &spec.body_lines {
@@ -2289,17 +2301,21 @@ mod tests {
         let mut focus = Focus::default();
         focus.current = Some(spec.confirm_id);
         let mut scroll = Scroller::default();
-        let mut out = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
-            |ui| {
-                focus.begin(ui, None, true);
-                let result = draw_confirm_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, false, &spec);
-                assert_eq!(focus.current, Some(spec.cancel_id));
-                assert!(!result.confirm_focused && !result.confirm_activated && !result.cancel_activated);
-                assert!(!focus.take_press());
-            },
-        );
-        out.textures_delta.clear();
+        for style in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
+            focus.current = Some(spec.confirm_id);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, true);
+                    let result = draw_confirm_modal_with_style(ui, &mut focus, &mut scroll,
+                        screen(), 1.0, 1.0, 0.0, false, &spec, style);
+                    assert_eq!(focus.current, Some(spec.cancel_id));
+                    assert!(!result.confirm_focused && !result.confirm_activated && !result.cancel_activated);
+                    assert!(!focus.take_press());
+                },
+            );
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 import contextlib
 import hashlib
 import io
+import os
+import random
 import json
 import sys
 import tempfile
@@ -205,11 +207,17 @@ class PixelsAndOutput(unittest.TestCase):
             t = tour(FakePad(), jpeg_over_kb=1)
             frame = (8, 8, bytes(range(192)))
             t.expect = lambda *args: frame
+            def compress(path, threshold):
+                self.assertEqual(threshold, 1000)
+                if path.name.startswith("01-"):
+                    jpg = path.with_suffix(".jpg")
+                    jpg.write_bytes(b"jpeg")
+                    return jpg
+                return path
             with mock.patch.object(vision, "png", return_value=b"x"*2000), \
-                 mock.patch.object(vision, "jpeg90", side_effect=[b"jpeg", None]) as jpg:
+                 mock.patch.object(ct, "compress_png_to_jpeg", side_effect=compress):
                 t.capture("settings.general")
                 t.capture("settings.system")
-            self.assertIs(jpg.call_args.args[0], frame)
             self.assertTrue(t.items[0]["delivery"].endswith(".jpg"))
             self.assertEqual(t.items[0]["jpeg_quality"], 90)
             self.assertEqual(t.items[1]["delivery"], t.items[1]["original"])
@@ -224,6 +232,106 @@ class PixelsAndOutput(unittest.TestCase):
             common.output_path("../not-under-qa")
         with self.assertRaises(ValueError):
             common.output_path(str(Path.cwd()/"unexpected"))
+
+
+class StateAndDelivery(unittest.TestCase):
+    def test_bounded_redacted_snapshot_and_transient_replacement(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)/"qa.json"
+            p.write_text('{"screen":')
+            self.assertIsNone(common.read_qa_state(p))
+            sample = {"screen":"Settings","focused_label":"<redacted>","modal":None,
+                      "focused_id":"0x0123","running_game":{"name":"not exported"}}
+            def publish(_):
+                p.write_text(json.dumps(sample, indent=1))
+            with mock.patch.object(common.time, "sleep", side_effect=publish):
+                state = common.wait_for_qa_state(p, lambda v: v["screen"] == "Settings")
+            self.assertEqual(state["focused_label"], "<redacted>")
+            self.assertNotIn("running_game", state)
+            self.assertIsNone(common.wait_for_qa_state(p, lambda _: False, timeout_s=0))
+            for bad in (b"{", b"\xff", b"[]", b"{}", b"\n"*11 + b'{"screen":"Settings"}',
+                        b'{"screen":"Home","tab":42}', b" " * 8192 + b"{}"):
+                p.write_bytes(bad)
+                self.assertIsNone(common.read_qa_state(p))
+
+    def test_state_path_scope_and_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root/"state.json"
+            p.write_text('{"screen":"Tab"}')
+            for denied in ("relative.json", root/".."/"state.json", root/"untouched.vdf",
+                           Path(root.anchor)/"outside-qa.json"):
+                with self.assertRaises(ValueError):
+                    common.read_qa_state(denied)
+            link = root/"symlink.json"
+            try:
+                link.symlink_to(p)
+            except OSError:
+                # Windows can prohibit real symlinks even for temp fixtures. Check
+                # the same guard with a reparse bit injected into metadata.
+                self.assertEqual(os.name, "nt")
+                info = types.SimpleNamespace(st_mode=p.stat().st_mode, st_file_attributes=0x400)
+                with mock.patch.object(Path, "lstat", return_value=info), self.assertRaises(ValueError):
+                    common.read_qa_state(p)
+            else:
+                with self.assertRaises(ValueError):
+                    common.read_qa_state(link)
+
+    def test_rapid_state_change_uses_location_not_secrets(self):
+        a={"screen":"Tab","tab":"Home","focused_id":"0x1","running_game":{"name":"unused"}}
+        b=dict(a, focused_id="0x2")
+        def poll(path, pred, timeout_s, poll_s):
+            self.assertEqual((str(path),timeout_s,poll_s),("qa.json",.35,.01))
+            self.assertFalse(pred(dict(a, running_game=None)))
+            self.assertTrue(pred(b))
+            return b
+        with mock.patch.object(ct, "read_qa_state", return_value=a), \
+             mock.patch.object(ct, "wait_for_qa_state", side_effect=poll) as w, \
+             mock.patch.object(ct.subprocess, "run") as bus:
+            ct.Device(.35,"qa.json").press("Right")
+            self.assertEqual(w.call_count,1)
+            self.assertEqual(bus.call_count,1)
+
+    def test_changed_focus_only_cannot_confirm_destination(self):
+        old = {"screen":"Tab","tab":"Library","focused_id":"first","modal":None}
+        before = vision.ui_location(old)
+        wrong = dict(old, focused_id="second")
+        self.assertFalse(vision.transition_observed(before, wrong, ("home",)))
+        self.assertTrue(vision.transition_observed(before, wrong))
+        self.assertTrue(vision.transition_observed(before, dict(old, tab="Home"), ("home",)))
+        self.assertFalse(vision.transition_observed(before, dict(old, tab="Home", modal="osk"), ("home",)))
+
+    def test_dry_mode_with_state_never_opens_or_injects(self):
+        with mock.patch.object(ct,"read_qa_state",side_effect=AssertionError), \
+             mock.patch.object(ct.subprocess,"run",side_effect=AssertionError), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ct.main(["--qa-state-file","ignored.json","--dry-run"]),0)
+
+    def test_native_jpeg_or_png_fallback(self):
+        import importlib.util
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)/"screen.png"
+            rgb = random.Random(9).randbytes(450000)+bytes(1920*1080*3-450000)
+            raw = vision.png((1920,1080,rgb))
+            self.assertGreater(len(raw),400000)
+            p.write_bytes(raw)
+            with mock.patch.object(vision,"encode_delivery_jpeg",side_effect=AssertionError):
+                self.assertEqual(common.compress_png_to_jpeg(p, len(raw)),p)
+            has_pillow = importlib.util.find_spec("PIL") is not None
+            if has_pillow or vision.shutil.which("ffmpeg"):
+                result = common.compress_png_to_jpeg(p)
+                self.assertEqual(result,p.with_suffix(".jpg"))
+                self.assertTrue(result.read_bytes().startswith(b"\xff\xd8"))
+                if has_pillow:
+                    from PIL import Image
+                    with Image.open(result) as img:
+                        self.assertEqual((img.format, img.size),("JPEG",(1920,1080)))
+                self.assertEqual(p.read_bytes(),raw)
+                result.unlink()
+            with mock.patch.dict(sys.modules, {"PIL":None}), mock.patch.object(vision.shutil,"which",return_value=None):
+                self.assertEqual(common.compress_png_to_jpeg(p),p)
+            self.assertFalse(p.with_suffix(".jpg").exists())
+            self.assertEqual(p.read_bytes(),raw)
 
 
 class GuardTests(unittest.TestCase):

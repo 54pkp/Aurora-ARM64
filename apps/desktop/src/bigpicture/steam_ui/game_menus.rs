@@ -185,6 +185,8 @@ impl GameGearMenuState {
     }
 
     fn push_submenu(&mut self, next: GearMenuView, return_id: Id) {
+        self.pending_dir = None;
+        self.pending_press = false;
         self.root_return_focus = Some(return_id);
         self.root_return_scroll = self.scroll;
         self.view = next;
@@ -1166,7 +1168,13 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     // like CSS min-width. For truly compact viewports reserve the right pane
     // at least 58% of the width so both columns remain operable.
     let compact_limit = viewport.width() * 0.42;
-    let nav_w = preferred_nav.min(compact_limit).min((viewport.width() - 1.0).max(0.0));
+    // When two preferred columns cannot fit, compact the rail first.
+    // Preserve the same tab IDs, selection and scroll state across resizing.
+    let form_goal = 320.0 * s;
+    let rail_floor = (56.0 * s).min(compact_limit);
+    let form_limit = (viewport.width() - form_goal).max(rail_floor);
+    let nav_w = preferred_nav.min(compact_limit).min(form_limit)
+        .min((viewport.width() - 1.0).max(0.0));
     // o-46 changes directly from #2b2d33 to #1a1c21 at x456 in
     // the 1.9x reference, in both header and body. No stroked seam.
     let seam = viewport.left() + nav_w;
@@ -6375,6 +6383,24 @@ mod tests {
             assert!(labels.iter().any(|s| s == t!("Customization")));
             assert!(labels.iter().all(|s| s != t!("Language")));
         }
+    }
+
+    #[test]
+    fn compact_properties_keeps_form_room_and_submenu_never_replays_input() {
+        for scale in [0.8_f32, 1.0, 1.5, 2.0] {
+            let view = Rect::from_min_size(pos2(14.0, 20.0), vec2(400.0 * scale, 320.0 * scale));
+            let l = compute_properties_layout(view, scale);
+            assert!((l.content_rect.width() - 320.0 * scale).abs() < 0.01);
+            assert_eq!(l.nav_rect.right(), l.content_rect.left());
+        }
+        let mut gear = GameGearMenuState::new(7, 0.0);
+        let origin = Id::unique("w26-gear-return");
+        gear.pending_dir = Some(Dir::Down);
+        gear.pending_press = true;
+        gear.push_submenu(GearMenuView::Manage, origin);
+        assert!(gear.pending_dir.is_none() && !gear.pending_press);
+        gear.pop_submenu();
+        assert_eq!(gear.focus.current, Some(origin));
     }
 
     #[test]

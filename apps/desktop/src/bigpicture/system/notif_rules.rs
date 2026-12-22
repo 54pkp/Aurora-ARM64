@@ -4,14 +4,16 @@
 //! persisted by `Settings -> Notifications`.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 const LIVE_POLICY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_POLICY_BYTES: u64 = 64 * 1024;
 
 /// Steam Game Mode notification categories configurable under Settings -> Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -180,7 +182,9 @@ struct LivePolicyCache {
     policy: NotificationPolicy,
     last_check: Instant,
     path: PathBuf,
-    signature: Option<(SystemTime, u64)>,
+    // Atomic replacement can preserve both mtime and byte length. Only the
+    // exact contents of the last successfully decoded revision are a receipt.
+    last_good: Option<Vec<u8>>,
     loaded_once: bool,
 }
 
@@ -190,7 +194,7 @@ impl Default for LivePolicyCache {
             policy: NotificationPolicy::default(),
             last_check: Instant::now(),
             path: PathBuf::new(),
-            signature: None,
+            last_good: None,
             loaded_once: false,
         }
     }
@@ -214,37 +218,61 @@ pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
 pub(crate) fn live_policy() -> NotificationPolicy {
     let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
     let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.loaded_once && cache.last_check.elapsed() < LIVE_POLICY_POLL_INTERVAL {
-        return cache.policy.clone();
+    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+}
+
+fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_POLICY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid notification policy file"));
     }
-    cache.refresh(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Notification policy exceeds limit"));
+    }
+    Ok(bytes)
 }
 
 impl LivePolicyCache {
+    fn protected_default() -> NotificationPolicy {
+        NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() }
+    }
+
+    fn get(&mut self, path: &Path) -> NotificationPolicy {
+        // A profile switch invalidates immediately, even inside the poll window.
+        if self.path == path && self.loaded_once && self.last_check.elapsed() < LIVE_POLICY_POLL_INTERVAL {
+            return self.policy.clone();
+        }
+        self.refresh(path)
+    }
+
     fn refresh(&mut self, path: &Path) -> NotificationPolicy {
         self.last_check = Instant::now();
         if self.path != path {
             self.path = path.to_owned();
-            self.signature = None;
+            self.last_good = None;
             self.loaded_once = false;
             // Never borrow a prior profile's settings if this one is unreadable.
-            self.policy = NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() };
+            self.policy = Self::protected_default();
         }
-        match std::fs::metadata(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.policy = NotificationPolicy::default();
-                self.signature = None;
-            }
-            Ok(meta) => {
-                let signature = meta.modified().ok().map(|time| (time, meta.len()));
-                if (!self.loaded_once || signature.is_none() || signature != self.signature)
-                    && let Some(policy) = std::fs::read_to_string(path).ok()
-                        .and_then(|text| serde_json::from_str(&text).ok())
-                {
-                    self.policy = policy;
-                    self.signature = signature;
+        match read_policy_revision(path) {
+            Ok(bytes) => {
+                if self.last_good.as_deref() != Some(bytes.as_slice()) {
+                    if let Ok(policy) = serde_json::from_slice(&bytes) {
+                        self.policy = policy;
+                        self.last_good = Some(bytes);
+                    } else if self.last_good.is_none() {
+                        self.policy = Self::protected_default();
+                    }
                 }
             }
+            // First use has normal defaults. A gap after a known-good save is
+            // not consent to disclose previews; an explicit saved default is.
+            Err(err) if err.kind() == io::ErrorKind::NotFound && self.last_good.is_none() => {
+                self.policy = NotificationPolicy::default();
+            }
+            Err(_) if self.last_good.is_none() => self.policy = Self::protected_default(),
             Err(_) => {}
         }
         // An unreadable/half-written update must never silently unmute the last
@@ -355,7 +383,6 @@ mod tests {
             let policy = NotificationPolicy { corner, auto_dnd_in_game: true, hide_chat_previews: true,
                 ..Default::default() };
             std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
-            cache.signature = None;
             assert_eq!(cache.refresh(&path), policy);
             std::fs::write(&path, b"{").unwrap();
             let protected = cache.refresh(&path);
@@ -368,6 +395,49 @@ mod tests {
         std::fs::write(&other, b"{").unwrap();
         assert!(cache.refresh(&other).do_not_disturb);
         assert_eq!(cache.refresh(&dir.path().join("missing")), NotificationPolicy::default());
+    }
+
+    #[test]
+    fn same_size_atomic_revisions_refresh_and_failed_save_preserves_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let mut cache = LivePolicyCache::default();
+        let policy = NotificationPolicy { corner: ToastCorner::TopRight, hide_chat_previews: true,
+            auto_dnd_in_game: true, ..Default::default() };
+        let previous = serde_json::to_vec(&policy).unwrap();
+        std::fs::write(&path, &previous).unwrap();
+        assert_eq!(cache.get(&path), policy);
+        // Same byte length; a coarse file system mtime is not a revision id.
+        let next = NotificationPolicy { corner: ToastCorner::BottomLeft, ..policy.clone() };
+        let next_bytes = serde_json::to_vec(&next).unwrap();
+        // Pad the shorter JSON with permitted whitespace so sizes match exactly.
+        let n = previous.len().max(next_bytes.len());
+        let mut original = previous.clone(); original.resize(n, b' ');
+        let mut padded = next_bytes.clone(); padded.resize(n, b' ');
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(cache.refresh(&path), policy);
+        std::fs::write(&path, padded).unwrap();
+        assert_eq!(cache.refresh(&path), next);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cache.refresh(&path), next);
+        std::fs::write(&path, vec![b' '; MAX_POLICY_BYTES as usize + 1]).unwrap();
+        assert!(read_policy_revision(&path).is_err());
+        assert_eq!(cache.refresh(&path), next);
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(cache.refresh(&path), next);
+        assert!(next.hide_chat_previews && next.effective_dnd(true));
+        assert!(!next.allows_category(NotificationCategory::ChatMessage, true));
+        assert!(next.allows_category(NotificationCategory::LowBattery, true));
+        assert!(!next.allows_sound(NotificationCategory::LowBattery, true));
+        let other = dir.path().join("new-profile.json");
+        std::fs::write(&other, b"{").unwrap();
+        let changed = cache.get(&other);
+        assert!(changed.hide_chat_previews && changed.do_not_disturb);
+        assert_eq!(changed.corner, ToastCorner::BottomRight);
+        let first_use = dir.path().join("first-use.json");
+        assert_eq!(cache.get(&first_use), NotificationPolicy::default());
+        std::fs::write(&first_use, b"{").unwrap();
+        assert!(cache.refresh(&first_use).hide_chat_previews);
     }
 
     #[test]

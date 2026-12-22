@@ -1005,6 +1005,30 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepTransfer { owner: SteamId, app: AppId, job: u64, resume: bool }
 
+impl SleepTransfer {
+    fn command(self) -> Command {
+        if self.resume { Command::ResumeDownload { app_id: self.app } }
+        else { Command::PauseDownload { app_id: self.app } }
+    }
+
+    fn matches(self, owner: SteamId, worker: Option<(AppId, u64)>) -> bool {
+        owner != 0 && self.app != 0 && self.job != 0
+            && self.owner == owner && worker == Some((self.app, self.job))
+    }
+}
+
+// A queued sleep/wake is revocable even before the command consumer catches up.
+// Serialize the final pause-bit transition with superseding input from all Client clones.
+#[derive(Clone)]
+struct SleepGrant { request: SleepTransfer, cycle: u64, live: Arc<std::sync::Mutex<bool>> }
+
+impl SleepGrant {
+    fn while_live(&self, apply: impl FnOnce() -> bool) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live && apply()
+    }
+}
+
 impl Command {
     pub fn sleep_download(owner: SteamId, worker: (AppId, u64), resume: bool) -> SleepTransfer {
         SleepTransfer { owner, app: worker.0, job: worker.1, resume }
@@ -1015,36 +1039,57 @@ impl Command {
 struct TransferOrigin {
     worker: Option<(SteamId, AppId, u64)>,
     origin: Option<download::PauseOrigin>,
+    lease: Option<Arc<std::sync::Mutex<bool>>>,
+    cancelled: bool,
+    cycle: u64,
 }
 
 impl TransferOrigin {
     fn observe(&mut self, owner: SteamId, worker: Option<(AppId, u64)>) {
         let next = worker.filter(|(app, job)| owner != 0 && *app != 0 && *job != 0)
             .map(|(app, job)| (owner, app, job));
-        if next != self.worker { self.worker = next; self.origin = None; }
+        if next != self.worker {
+            self.revoke();
+            self.worker = next;
+            self.cancelled = false;
+        }
+    }
+
+    fn revoke(&mut self) {
+        if let Some(lease) = self.lease.take() { *lease.lock().unwrap_or_else(|e| e.into_inner()) = false; }
+        self.origin = None;
     }
 
     fn manual(&mut self, cmd: &Command) {
-        let (app, paused) = match cmd {
-            Command::PauseDownload { app_id } => (*app_id, true),
-            Command::ResumeDownload { app_id } | Command::CancelDownload { app_id } => (*app_id, false),
+        let (app, paused, cancel) = match cmd {
+            Command::PauseDownload { app_id } => (*app_id, true, false),
+            Command::ResumeDownload { app_id } => (*app_id, false, false),
+            Command::CancelDownload { app_id } => (*app_id, false, true),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Command::CancelReviewedDownload { app_id, .. } => (*app_id, false),
+            Command::CancelReviewedDownload { owner, app_id, expected, .. } => {
+                let download::held::CancelTarget::Active { job, .. } = expected else { return };
+                if self.worker != Some((*owner, *app_id, *job)) { return; }
+                (*app_id, false, true)
+            }
             _ => return,
         };
         if self.worker.is_some_and(|(_, active, _)| active == app) {
+            self.revoke();
+            self.cancelled |= cancel;
             self.origin = paused.then_some(download::PauseOrigin::Manual);
         }
     }
 
-    fn control(&mut self, request: SleepTransfer) -> Option<Command> {
+    fn control(&mut self, request: SleepTransfer) -> Option<SleepGrant> {
         use download::PauseOrigin::Sleep;
-        if self.worker != Some((request.owner, request.app, request.job)) { return None; }
-        match (request.resume, self.origin) {
-            (false, None) => { self.origin = Some(Sleep); Some(Command::PauseDownload { app_id: request.app }) }
-            (true, Some(Sleep)) => { self.origin = None; Some(Command::ResumeDownload { app_id: request.app }) }
-            _ => None,
-        }
+        if self.cancelled || self.worker != Some((request.owner, request.app, request.job)) { return None; }
+        self.origin = match (request.resume, self.origin) {
+            (false, None) => { self.cycle = self.cycle.checked_add(1)?; Some(Sleep) },
+            (true, Some(Sleep)) => None,
+            _ => return None,
+        };
+        let live = self.lease.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(true))).clone();
+        Some(SleepGrant { request, cycle: self.cycle, live })
     }
 }
 
@@ -1052,32 +1097,79 @@ impl TransferOrigin {
 mod sleep_transfer_origin_tests {
     use super::*;
 
+    fn engine() -> (Client, mpsc::UnboundedReceiver<session::Queued>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
+            transfer_origin: Default::default(), generations: Default::default() }, rx)
+    }
+
+    fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
+        rx.try_recv().unwrap().transfer_parts().1.unwrap().clone()
+    }
+
     #[test]
-    fn manual_commands_from_any_clone_supersede_a_sleep_ticket() {
+    fn queued_worker_wake_is_exact_one_shot_and_revocable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for supersede in 0..5 {
+            let (client, mut rx) = engine();
+            let worker = Some((12, 91));
+            let (mut throttle, paused) = (download::WorkerThrottle::default(), AtomicBool::new(false));
+            client.observe_transfer_worker(7, worker);
+            assert!(client.send_sleep_download(Command::sleep_download(7, worker.unwrap(), false)));
+            let sleep = grant(&mut rx);
+            assert!(!throttle.accept_sleep(&sleep, 7, Some((12, 92)), false, &paused));
+            assert!(throttle.accept_sleep(&sleep, 7, worker, false, &paused));
+            assert!(client.send_sleep_download(Command::sleep_download(7, worker.unwrap(), true)));
+            let wake = grant(&mut rx);
+            assert!(throttle.accept_sleep(&wake, 7, worker, false, &paused));
+            assert!(!throttle.release_sleep(7, worker, false, &paused));
+            match supersede {
+                0 => {},
+                1 => client.clone().send(Command::PauseDownload { app_id: 12 }),
+                2 => client.observe_transfer_worker(8, worker),
+                3 => client.observe_transfer_worker(7, Some((12, 92))),
+                _ => client.send(Command::CancelDownload { app_id: 12 }),
+            }
+            assert_eq!(throttle.release_sleep(7, worker, true, &paused), supersede == 0);
+            assert_eq!(paused.load(Ordering::Acquire), supersede != 0);
+            assert!(!throttle.release_sleep(7, worker, true, &paused));
+            assert!(!throttle.accept_sleep(&wake, 7, worker, false, &paused));
+        }
+    }
+
+    #[test]
+    fn custom_command_channels_do_not_downgrade_sleep_to_manual() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = Client::from_sender(tx);
+        client.observe_transfer_worker(7, Some((12, 91)));
+        assert!(!client.send_sleep_download(Command::sleep_download(7, (12, 91), false)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn manual_commands_from_any_clone_supersede_a_sleep_ticket() {
+        let (client, mut rx) = engine();
         let other = client.clone();
         client.observe_transfer_worker(7, Some((12, 91)));
         let sleep = Command::sleep_download(7, (12, 91), false);
         let wake = Command::sleep_download(7, (12, 91), true);
         other.send(Command::PauseDownload { app_id: 12 });
-        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::PauseDownload { app_id: 12 }));
         assert!(!client.send_sleep_download(sleep) && !client.send_sleep_download(wake));
         other.send(Command::ResumeDownload { app_id: 12 });
-        assert!(matches!(rx.try_recv(), Ok(Command::ResumeDownload { app_id: 12 })));
+        assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::ResumeDownload { app_id: 12 }));
         assert!(client.send_sleep_download(sleep));
         assert!(!client.send_sleep_download(sleep));
-        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::PauseDownload { app_id: 12 }));
         other.send(Command::PauseDownload { app_id: 12 });
-        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::PauseDownload { app_id: 12 }));
         assert!(!client.send_sleep_download(wake));
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn disconnected_queue_never_creates_sleep_ownership() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let client = Client::from_sender(tx);
+        let (client, rx) = engine();
         client.observe_transfer_worker(4, Some((19, 50)));
         drop(rx);
         assert!(!client.send_sleep_download(Command::sleep_download(4, (19, 50), false)));
@@ -1086,19 +1178,18 @@ mod sleep_transfer_origin_tests {
 
     #[test]
     fn sleep_recovers_only_once_and_never_crosses_account_or_job() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let client = Client::from_sender(tx);
+        let (client, mut rx) = engine();
         for (owner, job) in [(4, 50), (4, 51), (5, 51)] {
             client.observe_transfer_worker(owner, Some((19, job)));
             let sleep = Command::sleep_download(owner, (19, job), false);
             let wake = Command::sleep_download(owner, (19, job), true);
             assert!(!client.send_sleep_download(wake));
             assert!(client.send_sleep_download(sleep));
-            assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 19 })));
+            assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::PauseDownload { app_id: 19 }));
             assert!(!client.send_sleep_download(Command::sleep_download(owner + 1, (19, job), true)));
             assert!(!client.send_sleep_download(Command::sleep_download(owner, (19, job + 1), true)));
             assert!(client.send_sleep_download(wake));
-            assert!(matches!(rx.try_recv(), Ok(Command::ResumeDownload { app_id: 19 })));
+            assert!(matches!(rx.try_recv().unwrap().transfer_parts().0, Command::ResumeDownload { app_id: 19 }));
             assert!(!client.send_sleep_download(wake));
             assert!(client.send_sleep_download(sleep));
             let _ = rx.try_recv().unwrap();
@@ -1150,14 +1241,24 @@ impl Client {
 
     /// Enqueue at most once, serialized with manual input from all Client clones.
     pub fn send_sleep_download(&self, request: SleepTransfer) -> bool {
+        // A raw custom/demo Command channel has no worker identity receiver. Never
+        // silently downgrade an automatic wake to an ordinary manual ResumeDownload.
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false };
         let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(command) = guard.control(request) else { return false };
-        let sent = self.send_with_review(command, None);
-        if !sent { guard.origin = None; }
+        let Some(grant) = guard.control(request) else { return false };
+        let sent = tx.send(session::Queued::for_sleep(grant, inbox)).is_ok();
+        if !sent { guard.revoke(); }
         sent
     }
 
     pub fn send(&self, cmd: Command) {
+        if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
+            | Command::LoginPassword { .. } | Command::StartOffline { .. }) {
+            let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
+            guard.observe(0, None);
+            self.send_with_review(cmd, None);
+            return;
+        }
         if matches!(&cmd, Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::CancelDownload { .. }) {
             let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
             guard.manual(&cmd);
@@ -1177,6 +1278,8 @@ impl Client {
     /// Sign in with a saved account during initial app startup, allowing a
     /// bounded automatic retry loop if the OS network/DNS stack is still coming up.
     pub fn auto_login_saved(&self, account: String) {
+        let mut transfer = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
+        transfer.observe(0, None);
         let cmd = Command::LoginSaved { account };
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {

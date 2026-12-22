@@ -336,6 +336,8 @@ fn pause_or_wake_queued_before_a_same_app_replacement_is_stale() {
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
     command: Command,
+    // None means the original public manual command. Never infer Sleep from it.
+    sleep: Option<crate::SleepGrant>,
     pub(super) auto_connect: bool,
     cloud_revision: u64,
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
@@ -368,6 +370,7 @@ impl Queued {
         Self {
             social_order: crate::chat_delivery::stamp(&command),
             command,
+            sleep: None,
             auto_connect: false,
             cloud_revision,
             chat: None,
@@ -377,6 +380,17 @@ impl Queued {
             #[cfg(target_os = "linux")]
             friend_join: None,
         }
+    }
+
+    pub(super) fn for_sleep(grant: crate::SleepGrant, inbox: &CloudInbox) -> Self {
+        let mut item = Self::new(grant.request.command(), inbox);
+        item.sleep = Some(grant);
+        item
+    }
+
+    #[cfg(test)]
+    pub(super) fn transfer_parts(&self) -> (&Command, Option<&crate::SleepGrant>) {
+        (&self.command, self.sleep.as_ref())
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3441,6 +3455,7 @@ async fn online(
         let mut join_scope = None;
         let mut cloud_revision = 0;
         let mut chat_attempt = None;
+        let mut sleep_grant = None;
         let mut social_order = None;
         let mut cloud_review = None;
         tokio::select! {
@@ -3463,6 +3478,7 @@ async fn online(
             },
             cmd = cmds.recv() => match cmd.map(|item| {
                 cloud_revision = item.cloud_revision;
+                sleep_grant = item.sleep;
                 chat_attempt = item.chat;
                 social_order = item.social_order;
                 cloud_review = item.cloud_review;
@@ -3476,6 +3492,11 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
+                // Always consume the envelope here, including on platforms without a
+                // published authoritative worker id. Never fall through to manual control.
+                Some(_) if sleep_grant.is_some() => {
+                    if let Some(grant) = sleep_grant.take() { st.apply_sleep_transfer(&grant, sink); }
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::PauseDownload { app_id } | Command::ResumeDownload { app_id })
                     if !controls_current_worker(issued, app_id, st.held.worker()) => continue,
@@ -4837,6 +4858,7 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !st.active.as_ref().is_some_and(|a| a.0 == app_id) { continue; }
                 st.active = None;
+                st.throttle.forget_sleep();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     st.held.complete(app_id, st.active_req.as_ref(), result.as_ref().map(|_| ()));
@@ -5741,6 +5763,33 @@ impl Online {
         self.playing.is_some() || !self.download_games.is_empty()
     }
 
+    // Only platforms publishing the authoritative job identity may act on a sleep
+    // envelope. Never synthesize a job from an AppId or a manual pause command.
+    fn sleep_worker(&self) -> Option<(AppId, u64)> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.held.worker() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    }
+
+    fn apply_sleep_transfer(&mut self, grant: &crate::SleepGrant, sink: &Sink) {
+        let worker = self.sleep_worker();
+        let Some((id, progress)) = &self.active else { return };
+        if *id != grant.request.app || !self.active_req.as_ref().is_some_and(|r| r.app_id == *id)
+            || !grant.request.matches(self.me, worker) { return; }
+        let blocked = progress.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || progress.ended.load(std::sync::atomic::Ordering::Acquire)
+            || matches!(progress.phase(), depot::Phase::Finishing | depot::Phase::Done);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let blocked = blocked || self.held.manually_paused(*id) || self.held.paused_for_game(*id)
+            || self.held.paused.is_some_and(|(app, _)| app == *id)
+            || crate::odin_install_finish::publishing(progress);
+        if self.throttle.accept_sleep(grant, self.me, worker, blocked, &progress.paused) {
+            self.refresh_active_throttle(sink);
+            self.save_downloads(sink);
+        }
+    }
+
     fn refresh_active_throttle(&mut self, sink: &Sink) {
         let playing = self.download_gameplay();
         let Some((id, p)) = &self.active else { return };
@@ -5753,6 +5802,33 @@ impl Online {
         if (!self.auto_paused && self.held.manually_paused(id)) || self.held.paused.is_some_and(|(held, _)| held == id) {
             self.throttle.owns_pause = false;
             p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if self.throttle.owns_sleep() {
+            // Connectivity and gameplay cannot release a sleep pause. A wake
+            // received offline stays pending until its exact worker is eligible.
+            let worker = self.sleep_worker();
+            if self.link != Link::Online || !self.throttle.pending_wake_is_current(self.me, worker)
+                || !self.throttle.sleep_policy_allows(playing, crate::download::per_game_gameplay_throttle(id)) {
+                return;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                if crate::odin_install_finish::publishing(p) { return; }
+                let check = self.active_req.as_ref().and_then(|r| r.target.as_ref())
+                    .ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                    .and_then(|t| t.check(id));
+                if let Err(error) = check {
+                    self.held.paused = Some((id, error));
+                    self.throttle.forget_sleep();
+                    self.save_downloads(sink);
+                    return;
+                }
+            }
+            if self.throttle.release_sleep(self.me, worker, true, &p.paused) {
+                self.auto_paused = false;
+                self.save_downloads(sink);
+            }
             return;
         }
         let was_owned = self.throttle.owns_pause;
@@ -5779,6 +5855,7 @@ impl Online {
     }
 
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        if self.active.as_ref().is_some_and(|(id, _)| *id == app_id) { self.throttle.forget_sleep(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((id, progress)) = &self.active
             && *id == app_id && self.active_req.as_ref().is_some_and(|req| req.app_id == app_id)
@@ -6024,7 +6101,7 @@ impl Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn persist_held(&self) -> std::io::Result<()> {
         let paused = self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
-            || (!self.auto_paused && !self.throttle.owns_pause && !self.held.paused_for_game(*id)
+            || (!self.auto_paused && !self.throttle.owns_pause && !self.throttle.owns_sleep() && !self.held.paused_for_game(*id)
                 && p.paused.load(std::sync::atomic::Ordering::Relaxed)));
         let bytes = self.held.encode(self.active_req.as_ref(), paused, &self.queue)?;
         store::write_private(&self.downloads_path(), &bytes)

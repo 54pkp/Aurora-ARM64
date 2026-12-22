@@ -1,6 +1,7 @@
 //! Regression coverage for the settings shell and its domain modules.
 
 use super::*;
+use super::system::{gap2_clock_at, gap2_system_clock_slot, gap2_timezone_row, system_update_summary_rows};
 
 #[test]
 fn w181_display_resolution_rows_gate_manual_choice_but_keep_game_cap() {
@@ -4133,4 +4134,176 @@ fn wave5_settings_picker_crop_boundary() {
     }
     assert!(!settings_picker_fits(Rect::NOTHING, 1.0));
     assert!(!settings_picker_fits(Rect::EVERYTHING, 1.0));
+}
+
+// Keep the original libtest path and isolated --exact child invocation while
+// storing the controller fixture in this test-only file.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+macro_rules! register_wave7_root_test {
+    () => {
+        mod wave7_root_tests {
+            #[test]
+            fn root_controller_multiframe() {
+                super::tests::run_root_controller_multiframe(module_path!());
+            }
+        }
+    };
+}
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) use register_wave7_root_test;
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use crate::app::SteamApp;
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) {
+    *now += 1.0 / 60.0;
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+    let mut actions = Vec::new();
+    let mut dir = dir; // egui may request a second layout pass for the same input
+    // Feed a fresh fixed snapshot each frame: rendering must not spawn hardware probes.
+    bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+    let raw = egui::RawInput { screen_rect: Some(view), time: Some(*now), focused: true, ..Default::default() };
+    let _ = ctx.run_ui(raw, |ui| {
+        bp.preferred = None;
+        bp.focus.begin(ui, dir.take(), false);
+        let mut frame = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+            view, pad: 24.0, now: *now, x: false, y: false, lt: false, rt: false,
+            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+        page(bp, ui, &mut frame);
+        let preferred = bp.preferred.expect("the real Settings rail supplies its selection");
+        bp.focus.end(&[preferred], super::super::top_search_id());
+    });
+    assert!(actions.is_empty(), "controller navigation may not activate a System action");
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn check_readouts(ctx: &egui::Context) {
+    use hardware_info::{BatteryHealthTelemetry, DisplayLocale, OdinSystemSummary, ReadOnlyNpuSummary};
+    i18n::set_language(i18n::Lang::SimplifiedChinese);
+    let mut snapshot = OdinSystemSummary::default();
+    for original in ["", "Automatic", "GE-Proton9-20"] {
+        snapshot.proton_default = original.into();
+        let rows = snapshot.format_rows(DisplayLocale::ZhCn);
+        let (_, value) = rows.iter().find(|(key, _)| *key == "默认 Proton").unwrap();
+        if original == "GE-Proton9-20" { assert_eq!(value, original); }
+        else { assert_eq!(value, t!("Automatic")); assert_ne!(value, "Automatic"); }
+    }
+    let battery = BatteryHealthTelemetry { temperature_deci_c: Some(370), ..Default::default() };
+    let mut npu = ReadOnlyNpuSummary::default();
+    npu.hvx_temp_c = Some(37.0);
+    let token = "37.0\u{00a0}°C";
+    assert!(battery.format_summary(DisplayLocale::ZhCn).contains(token));
+    assert!(npu.format_summary(DisplayLocale::ZhCn).contains(token));
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        // Sweep across wrap points in both stacked and side-by-side value columns.
+        let text = format!("HMX 31.5\u{00a0}°C / HVX {token}");
+        for width in [150.0, 156.0, 162.0, 168.0, 174.0, 180.0, 360.0, 376.0] {
+            let status = layout_steam_system_status(ui.painter(), "NPU", &text, width, 1.0);
+            let g = status.value.unwrap();
+            assert!(!g.job.wrap.break_anywhere);
+            assert!(g.rows.iter().any(|r| r.glyphs.iter().map(|c| c.chr).collect::<String>().contains(token)),
+                "temperature was split or lost at field width {width}");
+        }
+    });
+    // The same cached Automatic snapshot follows a live language change.
+    snapshot.proton_default = "Automatic".into();
+    i18n::set_language(i18n::Lang::English);
+    assert!(snapshot.format_rows(DisplayLocale::En).iter().any(|(k, v)| *k == "Default Proton" && v == "Automatic"));
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn run_root_controller_multiframe(registered_module: &str) {
+    const CHILD: &str = "AURORA_WAVE7_SETTINGS_FIXTURE";
+    const DONE: &str = "wave7-settings-root-fixture-finished";
+    if std::env::var_os(CHILD).is_none() {
+        // Mock-client CLI flags and global locale must never leak to another libtest.
+        // libtest consumes each --skip value; the application sees the literal flags.
+        let (_, module) = registered_module.split_once("::").unwrap();
+        let test = format!("{module}::root_controller_multiframe");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+            .env(CHILD, "1").output().expect("launch offline Settings fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = SteamApp::new(&cc, None);
+    assert!(app.demo);
+    app.prefs.bigpicture_instant_menus = true;
+    check_readouts(&ctx);
+    let mut bp = BigPicture::default();
+    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+    bp.sync_skin_with_ctx(&ctx);
+    let mut now = 1.0;
+    bp.open_settings_at(SYSTEM, now);
+    draw(&ctx, &mut app, &mut bp, None, &mut now);
+    let rail = nav_id(SYSTEM);
+    assert_eq!(bp.focus.current, Some(rail));
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
+    let npu = Id::unique(("bp-status", SYSTEM, t!("NPU power status (read-only)")));
+    assert!(bp.settings.root_row_ids.contains(&npu), "real read-only System row must be registered");
+    let mut down = 0;
+    for _ in 0..bp.settings.root_row_ids.len() + 2 {
+        if bp.focus.current == Some(npu) { break; }
+        draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
+        down += 1;
+    }
+    assert!(down > 0 && bp.focus.current == Some(npu), "D-pad must reach the rendered bottom NPU row");
+    bp.settings.root_row_ids.clear(); // a stale row cache must not trap the live focus
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Left), &mut now);
+    assert_eq!(bp.focus.current, Some(rail));
+    assert_eq!(bp.settings.last_row_index, None);
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
+    assert_ne!(bp.settings.section, SYSTEM);
+    assert_eq!(bp.focus.current, Some(nav_id(bp.settings.section)), "Down must stay in the rail");
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Up), &mut now);
+    assert_eq!(bp.focus.current, Some(rail));
+
+    // A source can vanish between frames. The actual last non-steppable row,
+    // not begin()'s provisional geometric destination, still owns Left.
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    for _ in 0..bp.settings.root_row_ids.len() {
+        if !bp.focus.current.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)) { break; }
+        draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
+    }
+    let previous = bp.focus.current.unwrap();
+    assert!(bp.settings.root_row_ids.contains(&previous) && !bp.settings.choice_can_step_left.contains(&previous));
+    assert_eq!(bp.settings.last_focus, Some(previous));
+    bp.settings.root_row_ids.clear();
+    bp.focus.current = Some(Id::unique("wave7-row-removed-during-refresh"));
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Left), &mut now);
+    assert_eq!(bp.focus.current, Some(rail));
+
+    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    assert_ne!(bp.focus.current, Some(rail));
+    bp.back(now);
+    assert_eq!(bp.page(), Page::Settings);
+    assert_eq!(bp.focus.current, Some(rail));
+    draw(&ctx, &mut app, &mut bp, None, &mut now);
+    assert_eq!(bp.focus.current, Some(rail));
+    bp.back(now);
+    assert_ne!(bp.page(), Page::Settings, "second B on the rail must leave Settings");
+
+    bp.open(Page::Settings, now);
+    for replace in [false, true] {
+        draw(&ctx, &mut app, &mut bp, None, &mut now);
+        draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+        assert_ne!(bp.focus.current, Some(rail));
+        if replace { bp.replace_top(Page::Settings, now); }
+        else { bp.open(Page::Settings, now); }
+        assert!(bp.settings.last_focus.is_none() && bp.settings.last_row_index.is_none());
+        assert!(bp.settings.root_row_ids.is_empty() && bp.settings.nav_paused.is_none() && bp.settings.rows_paused.is_none());
+        for _ in 0..2 {
+            draw(&ctx, &mut app, &mut bp, None, &mut now);
+            assert_eq!(bp.focus.current, Some(rail), "a reopened Settings body must not recover stale row focus");
+        }
+    }
+    println!("{DONE}");
 }

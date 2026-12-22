@@ -5649,3 +5649,6 @@
 "The selected installation changed. Recheck storage." = "Выбранная установка изменилась. Проверьте накопитель."
 "Unregister this copy and retain files" = "Убрать эту копию из библиотеки и сохранить файлы"
 "Preview only. Reconnect to download this language update." = "Только предварительный просмотр. Подключитесь к сети, чтобы скачать это языковое обновление."
+"Transition reason: {reason}" = "Причина переключения: {reason}"
+"Baseline power profile: {profile}" = "Исходный профиль питания: {profile}"
+"Network" = "Сеть"

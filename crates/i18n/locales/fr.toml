@@ -5540,3 +5540,6 @@
 "The selected installation changed. Recheck storage." = "L’installation sélectionnée a changé. Vérifiez le stockage."
 "Unregister this copy and retain files" = "Retirer cette copie de la bibliothèque et conserver ses fichiers"
 "Preview only. Reconnect to download this language update." = "Aperçu uniquement. Reconnectez-vous pour télécharger cette mise à jour linguistique."
+"Transition reason: {reason}" = "Motif du changement : {reason}"
+"Baseline power profile: {profile}" = "Profil d’alimentation de référence : {profile}"
+"Network" = "Réseau"

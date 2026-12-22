@@ -242,7 +242,7 @@ mod tests {
             match change {
                 0 => bp.launch_dialog = true,
                 1 => bp.queued.push(Press::B),
-                2 => bp.bind_chat_account(8),
+                2 => { let _ = bp.bind_chat_account(8); }
                 _ => {
                     bp.open(Page::Settings, 2.);
                     bp.back(3.);

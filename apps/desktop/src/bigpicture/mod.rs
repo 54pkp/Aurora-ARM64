@@ -1008,7 +1008,7 @@ impl BigPicture {
     }
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
-        self.bind_chat_account(my_id);
+        self.bind_chat_account_with_notice(my_id, actions);
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
             | client::Event::GameStarted { .. })
@@ -1113,12 +1113,19 @@ impl BigPicture {
         self.settings.invalidate_pad_inventory();
     }
 
-    fn bind_chat_account(&mut self, owner: SteamId) {
+    fn bind_chat_account_with_notice(&mut self, owner: SteamId, actions: &mut Vec<Action>) {
+        if self.bind_chat_account(owner) {
+            actions.push(Action::Toast(t!("Product key entry closed because the account changed.").to_owned()));
+        }
+    }
+
+    fn bind_chat_account(&mut self, owner: SteamId) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.bind(owner);
         if !self.drafts.bind(owner) {
-            return;
+            return false;
         }
+        let activation_closed = self.activate_product.is_open();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collections::reset(self);
         // The model is applied before on_event. Logout and failed login reset its id to zero.
@@ -1173,6 +1180,7 @@ impl BigPicture {
         self.tab = Tab::Home;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.odin.close_for_account_change();
+        activation_closed
     }
 
     fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
@@ -2704,6 +2712,15 @@ impl BigPicture {
     /// Routes `Press::Lb` (`delta = -1`) / `Press::Rb` (`delta = 1`).
     /// Returns `(switched_global_tab, forward_to_page)`.
     fn route_shoulder_press(&mut self, delta: isize, now: f64) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        if matches!(self.stack.last(), Some(Page::Media(_))) {
+            // Media shoulders never leave the page behind a modal (in either skin).
+            return (false, self.menu.is_none() && self.quick_access.is_none() &&
+                self.game_gear_menu.is_none() && self.library_filter_drawer.is_none() &&
+                !self.cloud_conflict.is_open() && !self.activate_product.is_open() &&
+                !self.pin_modal_open() && !self.osk_open() && !self.launch_dialog &&
+                self.shortcut_picker.is_none() && self.media.can_switch_tabs());
+        }
         if self.handle_shoulder_tab_switch(delta, now) {
             (true, false)
         } else {
@@ -2928,7 +2945,7 @@ impl BigPicture {
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-        self.bind_chat_account(app.state.steam_id);
+        self.bind_chat_account_with_notice(app.state.steam_id, actions);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
         self.poll_clock_sync(&ctx);
@@ -3457,10 +3474,13 @@ impl BigPicture {
         }
         #[cfg(target_os = "linux")]
         if matches!(self.page(), Page::Media(_)) && self.menu.is_none() && self.quick_access.is_none()
-            && !osk_active && !self.focus.current.is_some_and(is_bar_id)
+            && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none() && self.shortcut_picker.is_none()
+            && !skin_dropdown_frame.blocks_background && !self.focus.current.is_some_and(is_bar_id)
             && let Some(d @ (Dir::Left | Dir::Right)) = dir
         {
-            if self.media.step_carousel(if d == Dir::Left { -1 } else { 1 }) {
+            let steam = self.is_steam_skin();
+            if self.media.step_carousel(if d == Dir::Left { -1 } else { 1 }, self.focus.current, steam) {
                 dir = None;
             }
         }
@@ -5868,7 +5888,10 @@ mod layout_tests {
         assert!(bp.activate_product.is_open());
 
         // Account switch wipes draft and closes modal.
-        bp.bind_chat_account(11);
+        let mut notices = Vec::new();
+        bp.bind_chat_account_with_notice(11, &mut notices);
+        bp.bind_chat_account_with_notice(11, &mut notices);
+        assert!(matches!(notices.as_slice(), [Action::Toast(msg)] if msg == t!("Product key entry closed because the account changed.")));
         assert!(!bp.activate_product.is_open());
 
         // leave() and enter() also close modal cleanly.

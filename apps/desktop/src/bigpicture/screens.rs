@@ -8498,6 +8498,31 @@ fn downloads_queue_default_focus(queue_len: usize, index: usize, id: AppId) -> I
     }
 }
 
+fn bp_download_totals(rows: &[model::DownloadStatus], online: bool) -> (u64, u64) {
+    rows.iter().map(|d| crate::builtin::downloads::live_rates(d, online))
+        .fold((0u64, 0u64), |(net, disk), (n, w)| (net.saturating_add(n), disk.saturating_add(w)))
+}
+
+fn download_minutes_left(d: &model::DownloadStatus, wire_bps: u64) -> Option<u64> {
+    let left = d.download_total.saturating_sub(d.downloaded);
+    (wire_bps > 0 && left > 0).then(|| left.div_ceil(wire_bps).div_ceil(60))
+}
+
+// The graph, both activity cards and the Hero use the same wire/disk policy.
+// Only wire throughput gives a download ETA; local verification is not a transfer.
+fn active_rate_text(app: &mut SteamApp, actions: &mut Vec<Action>, d: &model::DownloadStatus, online: bool) -> String {
+    let (net, disk) = crate::builtin::downloads::live_rates(d, online);
+    let rate = with_downloads(app, actions, |dl, _| dl.tv_rate(net))
+        .unwrap_or_else(|| format!("{}/s", ui::bytes(net)));
+    let disk = t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk)));
+    let mut text = format!("{} {rate}  ·  {disk}", t!("Network"));
+    if let Some(minutes) = download_minutes_left(d, net) {
+        text.push_str("  ·  ");
+        text.push_str(&t!("{time} left", time = ui::playtime(minutes)));
+    }
+    text
+}
+
 #[derive(Clone, Default)]
 struct DownloadThroughputHistory {
     last_sample: f64,
@@ -8513,6 +8538,8 @@ impl DownloadThroughputHistory {
         if net_bps.is_finite() && net_bps > self.peak_net_bps {
             self.peak_net_bps = net_bps;
         }
+        let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let (net, disk) = (clean(net_bps), clean(disk_bps));
         if self.net_bps.is_empty() || (now - self.last_sample) >= 0.5 {
             self.last_sample = now;
             if self.net_bps.len() >= 48 {
@@ -8521,8 +8548,12 @@ impl DownloadThroughputHistory {
             if self.disk_bps.len() >= 48 {
                 self.disk_bps.remove(0);
             }
-            self.net_bps.push(if net_bps.is_finite() && net_bps > 0.0 { net_bps } else { 0.0 });
-            self.disk_bps.push(if disk_bps.is_finite() && disk_bps > 0.0 { disk_bps } else { 0.0 });
+            self.net_bps.push(net);
+            self.disk_bps.push(disk);
+        } else {
+            // Keep older buckets; the right-hand endpoint is always instantaneous.
+            if let Some(last) = self.net_bps.last_mut() { *last = net; }
+            if let Some(last) = self.disk_bps.last_mut() { *last = disk; }
         }
     }
 }
@@ -8579,6 +8610,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             is_high_contrast(f),
         );
     }
+    let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
     // Only eight rows are rendered. Keep references until the visible IDs
@@ -8620,13 +8652,13 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let p = ui.painter().clone();
     if steam_skin {
         use super::steam_skin_views as ssv;
-        let cur_net: f64 = active.iter().filter(|d| !d.paused).map(|d| d.speed as f64).sum();
-        let cur_disk: f64 = active.iter().filter(|d| !d.paused).map(|d| d.disk_speed as f64).sum();
+        let (net, disk) = bp_download_totals(&active, online);
+        let (cur_net, cur_disk) = (net as f64, disk as f64);
         let total_bytes: u64 = active
             .iter()
             .chain(completed.iter())
             .fold(0u64, |acc, d| acc.saturating_add(d.downloaded));
-        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game()));
+        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), f.app.state.steam_id));
         let mut hist = ui
             .ctx()
             .data(|d| d.get_temp::<DownloadThroughputHistory>(hist_key))
@@ -8673,13 +8705,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
             let (done, total) = d.shown();
             let size_text = format!("{} / {}", ui::bytes(done), ui::bytes(total));
-            let eta_text = if !d.paused && d.speed > 0 {
-                let left_bytes = d.download_total.saturating_sub(d.downloaded);
-                let eta = ui::playtime(left_bytes / d.speed / 60 + 1);
-                t!("{time} left", time = eta)
-            } else {
-                String::new()
-            };
+            let eta_text = active_rate_text(f.app, f.actions, d, online);
             let active_view = ssv::ActiveDownloadView {
                 title: name,
                 subtitle: status,
@@ -8783,17 +8809,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let (done, total) = d.shown();
         let bar = Rect::from_min_size(pos2(tx, art_r.top() + 94.0 * s), vec2(text_w, 12.0 * s));
         paint::bar(&c, &f.t, bar, d.fraction(), !d.paused);
-        let net_rate = with_downloads(f.app, f.actions, |dl, _| dl.tv_rate(d.speed))
-            .unwrap_or_else(|| format!("{}/s", ui::bytes(d.speed)));
-        let mut line = format!("{} / {}", ui::bytes(done), ui::bytes(total));
-        if !d.paused && d.speed > 0 {
-            let left_bytes = d.download_total.saturating_sub(d.downloaded);
-            let eta = ui::playtime(left_bytes / d.speed / 60 + 1);
-            line = format!("{line}  ·  {net_rate}  ·  {}", t!("{time} left", time = eta));
-        }
-        if d.disk_speed > 0 && !d.paused {
-            line = format!("{line}  ·  {}", t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
-        }
+        let rates = active_rate_text(f.app, f.actions, d, online);
+        let line = format!("{} / {}  ·  {rates}", ui::bytes(done), ui::bytes(total));
         paint::line(c.painter(), pos2(tx, bar.bottom() + 14.0 * s), Align2::LEFT_TOP, &line, w::font(18.0 * s), meta_fg, text_w);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker()) {
@@ -9710,6 +9727,58 @@ pub(super) fn chat_input_id() -> Id {
     Id::unique("bp-chat-input")
 }
 
+/// Wall-clock offset used by the existing transcript date/grouping helpers.
+/// The offset participates in the layout key; changing timezones invalidates it.
+fn chat_wall_offset(now: u64) -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(clock) = libc::time_t::try_from(now) else { return 0 };
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: clock is initialized and localtime_r writes to our private tm.
+        return unsafe {
+            if libc::localtime_r(&clock, tm.as_mut_ptr()).is_null() { 0 } else { tm.assume_init().tm_gmtoff as i64 }
+        };
+    }
+    #[cfg(windows)]
+    {
+        // Compare dates, not just hours: UTC+14 and UTC-10 have the same clock.
+        let mut local = std::mem::MaybeUninit::<windows_sys::Win32::Foundation::SYSTEMTIME>::uninit();
+        // SAFETY: GetLocalTime initializes the complete SYSTEMTIME supplied by the caller.
+        let local = unsafe {
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(local.as_mut_ptr());
+            local.assume_init()
+        };
+        let utc_day = (now / 86_400) as i64;
+        for delta in [-1_i64, 0, 1] {
+            if chat_history::civil_from_days(utc_day + delta) ==
+                (i64::from(local.wYear), local.wMonth as u8, local.wDay as u8)
+            {
+                let wall = i64::from(local.wHour) * 3600 + i64::from(local.wMinute) * 60 + i64::from(local.wSecond);
+                let offset = delta * 86_400 + wall - (now % 86_400) as i64;
+                // The two clock reads may straddle a second.
+                return ((offset as f64 / 60.0).round() as i64 * 60).clamp(-86_400, 86_400);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { let _ = now; 0 }
+}
+
+// Keep calendar and geometry inputs explicit even on a frame with identical messages.
+fn chat_layout_stamp(now: u64, tz: i64, lang: i18n::Lang, scale: f32, wrap: f32, pixels: f32)
+    -> (Option<i64>, i64, &'static str, u32, u32, u32)
+{
+    (chat_history::unix_day_number(now, tz), tz, lang.code(), scale.to_bits(), wrap.to_bits(), pixels.to_bits())
+}
+
+fn chat_row_gaps(is_group: bool, meta: chat_history::BubbleGroupMeta, has_day: bool, scale: f32) -> (f32, f32, f32) {
+    let day = if has_day { 34.0 } else { 0.0 };
+    let sender = if is_group && meta.show_sender { 22.0 } else { 0.0 };
+    let footer = if meta.show_timestamp { 30.0 } else { 4.0 };
+    (day * scale, sender * scale, footer * scale)
+}
+
 /// A conversation over the whole page: the friend at the top, the history
 /// filling the middle (it scrolls), the message box at the bottom. The
 /// on-screen keyboard slides up while the message box is selected, like
@@ -9964,9 +10033,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
             .filter(|m| chat_invites::visible(m))
             .map(|m| {
-                let name = f.app.state.persona(m.from).display_name();
                 let text = chat_invites::body(&f.app.state, &m.text, m.invite.as_ref());
-                (m.from, m.time, format!("{name}\n{text}"), m.invite.is_some())
+                (m.from, m.time, text, m.invite.is_some())
             }).collect(),
     };
     let hist = bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page);
@@ -9996,9 +10064,16 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let wrap = (area.width() * 0.68).max(200.0 * s);
     let wrap_tenths = (wrap * 10.0).round() as i32;
     let font_tenths = (22.0 * s * 10.0).round() as i32;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |clock| clock.as_secs());
+    let tz = chat_wall_offset(now);
+    let lang = i18n::language();
+    let is_group = matches!(target, ChatTarget::Group(_, _));
+    let bubble_fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
     let msg_fingerprint = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        (me, steam_skin, bubble_fg.to_array(), chat_layout_stamp(now, tz, lang, s, wrap, ui.ctx().pixels_per_point())).hash(&mut h);
         messages.len().hash(&mut h);
         for (from, time, text, _) in &messages {
             from.hash(&mut h);
@@ -10007,6 +10082,17 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         h.finish()
     };
+    // Retain only the current plan, not an ever-growing map of histories. The
+    // typed layout cache lives in mod.rs; keep its existing shape unchanged.
+    type Plan = std::sync::Arc<Vec<(chat_history::BubbleGroupMeta, Option<String>)>>;
+    let plan_id = Id::unique(("bp-chat-row-plan", bp.in_game()));
+    let rows = ui.ctx().data(|d| d.get_temp::<(u64, Plan)>(plan_id))
+        .filter(|(key, _)| *key == msg_fingerprint).map(|(_, plan)| plan).unwrap_or_else(|| {
+            let clocks: Vec<_> = messages.iter().map(|m| (m.0, m.1)).collect();
+            let plan = std::sync::Arc::new(chat_history::transcript_rows(&clocks, now, tz, lang));
+            ui.ctx().data_mut(|d| d.insert_temp(plan_id, (msg_fingerprint, plan.clone())));
+            plan
+        });
     let cache_valid = bp.chat_layout_cache.as_ref().is_some_and(|c| {
         c.target == target
             && c.fingerprint == msg_fingerprint
@@ -10017,8 +10103,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let body = w::font(22.0 * s);
         let mut laid = Vec::with_capacity(messages.len());
         let mut total = pad;
-        for (from, time, text, _) in &messages {
-            let job = egui::text::LayoutJob::simple(text.clone(), body.clone(), f.t.text, wrap);
+        for ((from, time, text, _), (meta, separator)) in messages.iter().zip(rows.iter()) {
+            let (day_h, sender_h, footer_h) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
+            total += day_h + sender_h;
+            let job = chat_history::transcript_layout_job(text, body.clone(), bubble_fg, wrap);
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
             let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
             let mut size = g.size() + vec2(36.0 * s, 24.0 * s);
@@ -10028,7 +10116,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 size.y = size.y.max(min_size.y);
             }
             laid.push((total, size, *from == me, g, *time));
-            total += size.y + 30.0 * s;
+            total += size.y + footer_h;
         }
         total += pad - 8.0 * s;
         bp.chat_layout_cache = Some(super::ChatLayoutCache {
@@ -10104,14 +10192,26 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
     if let Some(cache) = cache {
-        for ((at, size, mine, g, time), (_, _, text, invited)) in cache.laid.iter().zip(&messages) {
+        for (((at, size, mine, g, time), (from, _, text, invited)), (meta, separator)) in
+            cache.laid.iter().zip(&messages).zip(rows.iter())
+        {
             let (at, size, mine, time) = (*at, *size, *mine, *time);
             let y = area.top() + at - pos;
-            if y > area.bottom() || y + size.y + 30.0 * s < area.top() {
+            let (day_h, sender_h, _) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
+            if y - sender_h - day_h > area.bottom() || y + size.y + 30.0 * s < area.top() {
                 continue;
             }
             let bx = if mine { area.right() - pad - size.x } else { area.left() + pad };
             let bubble = Rect::from_min_size(pos2(bx, y), size);
+            if let Some(label) = separator {
+                paint::line(&clip, pos2(area.center().x, y - sender_h - day_h * 0.5),
+                    Align2::CENTER_CENTER, label, w::font(17.0 * s), f.t.text_dim, area.width() - 2.0 * pad);
+            }
+            if sender_h > 0.0 {
+                let label = chat_history::sanitize_display_text(&f.app.state.persona(*from).display_name());
+                let (x, align) = if mine { (bubble.right(), Align2::RIGHT_BOTTOM) } else { (bx, Align2::LEFT_BOTTOM) };
+                paint::line(&clip, pos2(x, y - 2.0 * s), align, &label, w::font(16.0 * s), f.t.text_dim, wrap);
+            }
             let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
             }) };
@@ -10162,10 +10262,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             }
             clip.rect_filled(
                 bubble,
-                paint::radius(if steam_skin { 6.0 * s } else { 16.0 * s }),
+                chat_history::bubble_corner_radius(meta.position, mine, if steam_skin { 6.0 * s } else { 16.0 * s }),
                 chat_history::bubble_fill(mine, &f.t, steam_skin),
             );
-            let bubble_fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
             if ui::steam_text::has_rich_content(&pieces) {
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -10183,7 +10282,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), bubble_fg);
             }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
-            clip.text(anchor, align, ui::ago(time), w::font(15.0 * s), f.t.text_faint);
+            if meta.show_timestamp && time != 0 {
+                clip.text(anchor, align, chat_history::format_message_timestamp(time, tz), w::font(15.0 * s), f.t.text_faint);
+            }
         }
         bp.chat_layout_cache = Some(cache);
     }
@@ -11174,6 +11275,47 @@ mod steam_skin_screens_tests {
         assert_eq!(steam_detail_compat_badge(Some(&verified)), steam_detail::DetailCompatBadge::Verified);
         assert_eq!(steam_detail_compat_badge(Some(&playable)), steam_detail::DetailCompatBadge::Playable);
         assert_eq!(steam_detail_compat_badge(Some(&unsupported)), steam_detail::DetailCompatBadge::Unsupported);
+    }
+
+    #[test]
+    fn wave26_transcript_layout_key_and_group_spacing_follow_the_view() {
+        let now = 20_000 * 86_400;
+        let en = i18n::Lang::English;
+        let stamp = chat_layout_stamp(now, 0, en, 1.0, 320.0, 1.0);
+        assert_eq!(stamp, chat_layout_stamp(now + 1, 0, en, 1.0, 320.0, 1.0));
+        for changed in [
+            chat_layout_stamp(now - 1, 0, en, 1.0, 320.0, 1.0),
+            chat_layout_stamp(now, 3600, en, 1.0, 320.0, 1.0),
+            chat_layout_stamp(now, 0, i18n::Lang::French, 1.0, 320.0, 1.0),
+            chat_layout_stamp(now, 0, en, 1.5, 320.0, 1.0),
+            chat_layout_stamp(now, 0, en, 1.0, 280.0, 1.0),
+            chat_layout_stamp(now, 0, en, 1.0, 320.0, 2.0),
+        ] { assert_ne!(stamp, changed); }
+        let rows = chat_history::transcript_rows(&[(7, now), (7, now + 1)], now, 0, en);
+        assert_eq!(chat_row_gaps(true, rows[0].0, rows[0].1.is_some(), 1.0), (34.0, 22.0, 4.0));
+        assert_eq!(chat_row_gaps(false, rows[0].0, rows[0].1.is_some(), 1.0), (34.0, 0.0, 4.0));
+        assert_eq!(chat_row_gaps(true, rows[1].0, false, 1.0), (0.0, 0.0, 30.0));
+    }
+
+    #[test]
+    fn wave26_download_rows_hero_and_graph_drop_stale_net_without_losing_local_disk() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        let wire = D { phase: P::Downloading, speed: 8, disk_speed: 3, download_total: 960, ..Default::default() };
+        let local = D { phase: P::Verifying, speed: 900, disk_speed: 5, ..Default::default() };
+        let paused = D { paused: true, ..wire.clone() };
+        let error = D { error: Some("fixture".into()), ..wire.clone() };
+        let rows = [wire.clone(), local, paused, error];
+        assert_eq!(bp_download_totals(&rows, true), (8, 8));
+        assert_eq!(bp_download_totals(&rows, false), (0, 8));
+        assert_eq!(download_minutes_left(&wire, 8), Some(2));
+        assert_eq!(download_minutes_left(&wire, 0), None);
+        let mut history = DownloadThroughputHistory::default();
+        history.record(0.0, 20.0, 10.0, 0);
+        history.record(1.0, 8.0, 8.0, 1);
+        history.record(1.1, 0.0, 5.0, 1);
+        assert_eq!(history.net_bps, [20.0, 0.0]);
+        assert_eq!(history.disk_bps, [10.0, 5.0]);
+        assert_eq!(history.peak_net_bps, 20.0);
     }
 
     #[test]

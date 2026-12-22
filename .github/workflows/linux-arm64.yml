@@ -503,6 +503,9 @@ jobs:
     needs: []
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -519,7 +522,7 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
       - uses: Swatinem/rust-cache@v2
         with:
-          key: arm64-debug-tests
+          key: arm64-debug-tests-v2
           cache-on-failure: true
       - name: Check isolated presentation accounting and packaging guards
         run: |

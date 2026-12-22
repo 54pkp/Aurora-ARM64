@@ -69,12 +69,27 @@ pub(super) fn scope(t: &Target, storage: &Storage) -> Result<String, &'static st
             parts.push(meta.dev().to_le_bytes().to_vec());
             parts.push(meta.ino().to_le_bytes().to_vec());
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            parts.push(meta.creation_time().to_le_bytes().to_vec());
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = meta;
     }
     parts.push(vec![u8::from(t.steam_root.is_some()), u8::from(t.prefix_user.is_some())]);
     parts.push(serde_json::to_vec(&t.config.as_ref().map(|c| (&c.save_files, &c.root_overrides))).map_err(|_| PAUSED)?);
     Ok(digest(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>()))
+}
+
+/// Check even the manual path before its first listing or file scan. A queued
+/// proof cannot be reinterpreted under another login with the same account
+/// number, or for another title. No-account/zero-app calls never transfer.
+pub(super) fn validate_claim_identity(owner: u64, app: AppId, claim: &offline::Claim) -> Result<(), &'static str> {
+    if owner == 0 || app == 0 || matches!(claim, offline::Claim::Verified(p) if !p.belongs(owner, app)) {
+        return Err(PAUSED);
+    }
+    Ok(())
 }
 
 fn valid_sha(s: &str) -> bool {
@@ -317,7 +332,7 @@ fn capture(
     let mut files = BTreeMap::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (mut mounts, mut observed) = (BTreeMap::new(), Vec::new());
-    let snapshot = load_snapshot(t);
+    let snapshot = load_snapshot(t).map_err(|_| QUEUE_ERROR)?;
     let local = t.scan_local().map_err(|_| PAUSED)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut parents = Storage(Vec::new());
@@ -748,6 +763,7 @@ impl SyncScopeGuard {
     /// Release an active Aurora sync lease only if it still matches the current
     /// live lease for `app_id`.
     pub(crate) fn release_aurora_sync(&mut self, app_id: AppId, lease: &SyncLease) -> bool {
+        if lease.owner != self.owner || lease.app_id != app_id { return false; }
         let matches = self
             .active_aurora_syncs
             .get(&app_id)
@@ -932,6 +948,16 @@ mod cloud_ownership {
         let mut check = Check { pending: Some(proof), present: 0 };
         check.observe("slot", Path::new("shared"), Some(&sha.repeat(40)), 7, Some(&remote.repeat(40)), Plan::Upload).is_ok()
             && check.complete()
+    }
+
+    #[test]
+    fn fresh_manual_and_automatic_claims_require_the_same_full_owner_and_title() {
+        let claim = offline::Claim::Verified(sample("a"));
+        assert_eq!(validate_claim_identity(A, 9, &claim), Ok(()));
+        assert_eq!(validate_claim_identity(B, 9, &claim), Err(PAUSED));
+        assert_eq!(validate_claim_identity(A, 10, &claim), Err(PAUSED));
+        assert_eq!(validate_claim_identity(0, 9, &offline::Claim::Absent), Err(PAUSED));
+        assert_eq!(validate_claim_identity(A, 0, &offline::Claim::Absent), Err(PAUSED));
     }
 
     #[test]

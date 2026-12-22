@@ -720,10 +720,11 @@ impl NpuChange {
         Self::from_rpc(&identity.name, method, args)
     }
 
-    /// Only these fixed profiles have a complete deterministic readback in
-    /// pinned 0.1.1 without consulting injectable/persisted custom settings.
-    /// Its Python ignores power_mode from the payload. Never present that as
-    /// an applied setting; do not pass through the renderer object.
+    /// Only these presets have a deterministic UPNO readback contract in pinned
+    /// 0.1.1 without trusting renderer-supplied options.
+    /// `auto` (`preset_id = 3`, `mode = 2`, `power_mode = 0x01`, `sleep_disable = 0`)
+    /// preserves the user's configured `core_max`/`bus_max` corners (`0x10..=0xA0`),
+    /// encoded as `0` sentinels here and range-checked by the native observer.
     fn observable_fixed_profile(&self) -> Option<[u32; 5]> {
         let Self::Profile {preset, core: None, bus: None, sleep: None, power: None} = *self else {
             return None;
@@ -733,6 +734,7 @@ impl NpuChange {
             "eco" => Some([0, 0x50, 0x40, 0x08, 0]),
             "saver" => Some([1, 0x70, 0x60, 0x04, 0]),
             "balanced" => Some([2, 0x80, 0x70, 0x01, 0]),
+            "auto" => Some([3, 0, 0, 0x01, 0]),
             _ => None,
         }
     }
@@ -1740,13 +1742,16 @@ mod wave11b_npu_tests {
     fn governor_contract_is_typed_and_never_admits_services_or_ignored_options() {
         let id = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
         for (input, name, fields) in [(0, "eco", [0,0x50,0x40,8,0]), (1,"saver",[1,0x70,0x60,4,0]),
-            (2,"balanced",[2,0x80,0x70,1,0])] {
+            (2,"balanced",[2,0x80,0x70,1,0]), (3,"auto",[3,0,0,1,0])] {
             let request = NpuChange::parse(&id, "set_npu_profile", &[json!(input),Value::Null]).unwrap();
             assert_eq!(request.observable_fixed_profile(), Some(fields));
             assert_eq!(request.canonical_loader_args(), Some(("set_npu_profile",vec![json!(name)])));
+            let by_name = NpuChange::parse(&id, "set_npu_profile", &[json!(name),Value::Null]).unwrap();
+            assert_eq!(by_name.observable_fixed_profile(), Some(fields));
+            assert_eq!(by_name.canonical_loader_args(), Some(("set_npu_profile",vec![json!(name)])));
         }
-        for args in [vec![json!("custom"),json!({"power_mode":8})],vec![json!("max")],vec![json!("auto")],
-            vec![json!("passthrough")],vec![json!("high")]] {
+        for args in [vec![json!("custom"),json!({"power_mode":8})],vec![json!("max")],
+            vec![json!("auto"),json!({"core_max":0x80})],vec![json!("passthrough")],vec![json!("high")]] {
             let change = NpuChange::parse(&id, "set_npu_profile", &args).unwrap();
             assert_eq!(change.observable_fixed_profile(), None);
         }

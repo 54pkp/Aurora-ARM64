@@ -583,6 +583,14 @@ impl BackupReceipt {
 
     /// Check account and app before reading or hashing any backed-up payload.
     pub(super) fn load_scoped(backup_dir: &Path, scope: Option<(u64, u32)>) -> Result<Option<Self>, String> {
+        let Some((receipt, _)) = Self::read_manifest(backup_dir, scope)? else { return Ok(None) };
+        receipt.verify()?;
+        Ok(Some(receipt))
+    }
+
+    fn read_manifest(
+        backup_dir: &Path, scope: Option<(u64, u32)>,
+    ) -> Result<Option<(Self, SourceDirectories)>, String> {
         let dir_meta = std::fs::symlink_metadata(backup_dir).map_err(|e| e.to_string())?;
         if super::is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
             return Err("backup directory is not a valid directory".into());
@@ -602,8 +610,27 @@ impl BackupReceipt {
             return Err("backup manifest failed integrity checks".into());
         }
         if scope.is_some_and(|who| who != (receipt.account, receipt.app_id)) { return Ok(None) }
-        receipt.verify()?;
-        Ok(Some(receipt))
+        let dirs: SourceDirectories = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        Ok(Some((receipt, dirs)))
+    }
+
+    // The network wait separates staging from replacement. Validate the persisted
+    // manifest AND this rollback payload at the replacement boundary, not just
+    // the receipt we once held in memory. Other saves' bytes needn't be reread.
+    pub(super) fn verify_original(
+        &self, owner: u64, app: u32, name: &str, path: &Path, expected: &str,
+    ) -> Result<(), String> {
+        let Some((disk, dirs)) = Self::read_manifest(&self.backup_dir, Some((owner, app)))?
+            else { return Err(CHANGED.into()) };
+        if &disk != self { return Err(CHANGED.into()); }
+        let name = super::clean_name(name);
+        let entry = self.entries.iter().find(|e| e.cloud_name == name
+            && e.original_path == path && e.sha1 == expected).ok_or(CHANGED)?;
+        // Legacy receipts without directory identity remain readable for recovery,
+        // but do not authorize an automatic overwrite after a network wait.
+        let stamps = dirs.source_dirs_v1.as_ref().ok_or(CHANGED)?;
+        if stamps.get(&name) != Some(&source_directory_stamp(path)?) { return Err(CHANGED.into()); }
+        self.verify_payload(entry)
     }
 
     /// A verified old backup is not permission to overwrite a newer local edit.
@@ -618,18 +645,29 @@ impl BackupReceipt {
         if self.account == 0 || self.app_id == 0 || self.entries.is_empty() {
             return Err("backup receipt is incomplete".into());
         }
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
         for entry in &self.entries {
-            if !is_valid_sha1(&entry.sha1) {
-                return Err("backup entry has invalid checksum".into());
+            if !names.insert(&entry.cloud_name) || !paths.insert(&entry.original_path) {
+                return Err("duplicate entry in backup receipt".into());
             }
-            let file_path = verify_no_symlink_components(&self.backup_dir, &entry.backup_rel_path)?;
-            let (sha, size) = super::hash_local(&file_path).map_err(|e| e.to_string())?;
-            if sha != entry.sha1 || size != entry.size_bytes {
-                return Err(format!(
-                    "backup verification failed for {}: checksum or size mismatch",
-                    entry.cloud_name
-                ));
-            }
+            self.verify_payload(entry)?;
+        }
+        Ok(())
+    }
+
+    fn verify_payload(&self, entry: &BackupEntry) -> Result<(), String> {
+        let parts = super::safe_rel_segments(&entry.cloud_name).ok_or(CHANGED)?;
+        let mut expected_path = PathBuf::from(BACKUP_FILES_DIR);
+        for part in parts { expected_path.push(part); }
+        if !is_valid_sha1(&entry.sha1) || super::clean_name(&entry.cloud_name) != entry.cloud_name
+            || expected_path != entry.backup_rel_path {
+            return Err(CHANGED.into());
+        }
+        let file_path = verify_no_symlink_components(&self.backup_dir, &expected_path)?;
+        let (sha, size) = super::hash_local(&file_path).map_err(|e| e.to_string())?;
+        if sha != entry.sha1 || size != entry.size_bytes {
+            return Err(format!("backup verification failed for {}: checksum or size mismatch", entry.cloud_name));
         }
         Ok(())
     }
@@ -820,10 +858,10 @@ pub(super) fn restore_checked(
 ) -> Result<RestoreOutcome, String> {
     // A stale selection or removed/changed manifest is not permission to
     // restore an earlier set of paths, even when the payloads are intact.
-    let disk = BackupReceipt::load_scoped(&receipt.backup_dir, Some((receipt.account, receipt.app_id)))?;
-    if disk.as_ref() != Some(receipt) { return Err("backup changed; review it again".into()) }
-    let raw = std::fs::read(receipt.backup_dir.join(BACKUP_MANIFEST)).map_err(|e| e.to_string())?;
-    let dirs: SourceDirectories = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let Some((disk, dirs)) = BackupReceipt::read_manifest(&receipt.backup_dir, Some((receipt.account, receipt.app_id)))?
+        else { return Err(CHANGED.into()) };
+    if &disk != receipt { return Err("backup changed; review it again".into()) }
+    disk.verify()?;
     let checked = |entry: &BackupEntry| -> Result<(), String> {
         allowed(entry)?;
         validate_restore_target(&entry.original_path)?;
@@ -1021,6 +1059,8 @@ impl RetryJournal {
     }
 
     pub(crate) fn attach_backup(&mut self, receipt: BackupReceipt) -> Result<(), String> {
+        if (receipt.account, receipt.app_id) != (self.account, self.app_id)
+            || self.direction != RetryDirection::CloudWins { return Err(CHANGED.into()); }
         if let Some(first) = &self.backup {
             return if first == &receipt { Ok(()) } else { Err(CHANGED.into()) };
         }
@@ -1814,6 +1854,32 @@ mod cloud_policy {
             ),
             ResolutionPlan::Refresh
         );
+    }
+
+    #[test]
+    fn overwrite_rechecks_rollback_payload_and_manifest_after_network_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("slot.sav");
+        std::fs::write(&local, b"offline").unwrap();
+        let receipt = create_atomic_backup(&temp.path().join("backup"), 17, 7, 1,
+            [("slot.sav", local.as_path())]).unwrap().unwrap();
+        let entry = &receipt.entries[0];
+        let verify = |owner, app| receipt.verify_original(owner, app, "slot.sav", &local, &entry.sha1);
+        assert!(verify(17, 7).is_ok());
+        assert!(verify(18, 7).is_err());
+        assert!(verify(17, 8).is_err());
+        let payload = receipt.backup_dir.join(&entry.backup_rel_path);
+        std::fs::write(&payload, b"changed").unwrap();
+        assert!(verify(17, 7).is_err(), "same-size rollback corruption must block the write");
+        std::fs::write(&payload, b"offline").unwrap();
+        let manifest = receipt.backup_dir.join(BACKUP_MANIFEST);
+        let mut stripped: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert!(stripped.as_object_mut().unwrap().remove("source_dirs_v1").is_some());
+        std::fs::write(&manifest, serde_json::to_vec(&stripped).unwrap()).unwrap();
+        assert!(verify(17, 7).is_err(), "missing source identity cannot authorize an overwrite");
+        std::fs::remove_file(manifest).unwrap();
+        assert!(verify(17, 7).is_err());
+        assert_eq!(std::fs::read(local).unwrap(), b"offline");
     }
 
     #[test]

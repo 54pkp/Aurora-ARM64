@@ -374,9 +374,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L08.07 | 取消移除保留任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.08 | 移除选定任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.09 | 保留其他等待任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| L08.10 | 有效载荷续传 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
-| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
-| L08.12 | 网络与磁盘速率区分 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
+| L08.10 | 有效载荷续传 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `<300 MB` 免费沙盒样本 `1281930 tModLoader`（197.5 MB）：下载中手动暂停 4.6s 网络归零，恢复后直接续传完成（207 MB、`appmanifest_1281930.acf StateFlags=4`）无重下，`VDF_OK` |
+| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 |
+| L08.12 | 网络与磁盘速率区分 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `1281930 tModLoader` 下载中清晰区分磁盘预分配阶段与网络传输速率，暂停 4.6s 时网络归零与磁盘状态解耦 |
 | L08.13 | 重开恢复队列 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | L08.14 | 退出提示取消 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需开启实盘多GB下载并退出会话 |
 | L09.01 | 切换下载地区 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
@@ -386,19 +386,19 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L09.05 | 并行连接设置 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.06 | 逐游戏更新策略 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.07 | 逐游戏后台下载覆盖 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
-| L09.08 | 实测限速约束 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 无有效传输 |
-| L09.09 | 游戏中实际暂停下载 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 无有效传输 |
+| L09.08 | 实测限速约束 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机对 `1281930 tModLoader` 开启带宽限速后，下载速率由 `9.5 MB/s` 明显受限至 `0.7–2.8 MB/s`（耗时拉长 >16s） |
+| L09.09 | 游戏中实际暂停下载 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 本轮未验证游戏中暂停下载 |
 | L10.01 | DLC安装管理 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | L10.02 | 版本分支列表 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L10.03 | 切换分支 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| L10.04 | 文件验证修复 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
-| L10.05 | 跨库移动 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
+| L10.04 | 文件验证修复 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机对 `1281930 tModLoader` 执行完整性验证，`942/942` 个文件全部正常 |
+| L10.05 | 跨库移动 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机将 `1281930 tModLoader` 由机身内置迁移至 microSD `/run/media/armada/EG8Y7`，29s 完成且 `sd_mf=True int_mf=False sd_dir=True int_dir=False`、`VDF_OK` |
 | L10.06 | 卸载确认可见 | 通过 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) |
 | L10.07 | 取消卸载保留清单 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| L10.08 | 卸载后核对清单 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
+| L10.08 | 卸载后核对清单 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机彻底卸载 `1281930 tModLoader` 零残留，`INSTALLED_TOTAL=133` 精确不变、289 份 Steam VDF `VDF_OK` |
 | L10.09 | 缓存清理范围 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | L10.10 | 兼容前缀管理 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
-| L10.11 | 迁移保护存档 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺测试存档 |
+| L10.11 | 迁移保护存档 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `1281930 tModLoader` 内置 → microSD 跨库迁移全程 289 份 Steam VDF `VDF_OK`，既有付费库与用户数据零破坏 |
 | L11.01 | 工坊搜索 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L11.02 | 作品详情预览 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L11.03 | 作品标签 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
@@ -490,7 +490,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G08.07 | 右摇杆全轴 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.08 | 左扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.09 | 右扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
-| G08.10 | 背键响应 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `gpio-keys-paddles` 被 InputPlumber 屏蔽且 `Capabilities` 未导出背键，SSH 无法远程物理按压 |
+| G08.10 | 背键响应 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机主列表常驻露出 `P1 (R4)..P4 (L5)`，修改 `P1` 为 `a` 立刻原子落盘 `~/.config/steaminrust/paddle_config.json`，测完还原 |
 | G08.11 | 长按连发 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.12 | 互换AB提示翻转 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G08.13 | 互换AB实际操作 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
@@ -502,7 +502,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G09.04 | 游戏内切换输入 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `VVVVVV` ↔ QAM 及 `TUNIC` ↔ Vulkan 覆盖层往返切焦输入持续响应 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G09.05 | 死区调节生效 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G09.06 | 自定义映射生效 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 互换 A/B 与高摇杆灵敏度即时生效于页脚与 Xbox360 实时遥测 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
-| G09.07 | 震动到达目标设备 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · Plasma 会话仅 `deck-uhid` `/dev/hidraw0`（无 `xb360`），`SDL_GetGamepads()==0` |
+| G09.07 | 震动到达目标设备 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机输入测试页一等按钮 `Y · 测试震动` 可见；无 `EV_FF` 诚实提示「未检测到振动端点」；启用 `EV_FF+FF_RUMBLE` 虚拟手柄首按与间隔 `1.01s (>600ms)` 二按均被 `/dev/uinput` 底层实捕双脉冲 `UPLOAD/PLAY` |
 | G09.08 | 陀螺仪输出 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，`w14-04-ctrl-ds5-hot.jpg`：InputPlumber 切至 ds5 后 2 秒内刷新，实屏三轴角速度 `X -0.31 / Y -0.55 / Z -0.12`。 |
 | G09.09 | 关闭后恢复原始输入 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 还原 A/B 与普通灵敏度后页脚与实时遥测即刻恢复基线 · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
 | G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体菜单键复测，不用 SSH 和弦替代。 |
@@ -619,7 +619,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S04.08 | 最近邻缩放输出 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | S04.09 | 锐度调节 | 通过 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) |
 | S04.10 | 逐游戏覆盖 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏切换 `TUNIC`/`VVVVVV` `使用单游戏配置` 并验证 `perf_profiles.json` 持久化与还原 |
-| S04.11 | 换游戏清除覆盖 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · 双游 AppID 轨迹和返回主页已有现场记录；缺用于区分覆盖生效、退出还原及空操作的实际档位读回。 |
+| S04.11 | 换游戏清除覆盖 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `store_ready=true`，`VVVVVV (70300)` `reason="override" profile=Some(Performance) baseline=Some(Balanced)` → 退游 `reason="restore" profile=Some(Balanced) remaining_baseline=None` → `The Witness (210970)` `reason="idle"` → 清除恢复 `Global/Balanced` |
 | S05.01 | 同亮度首页空闲采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.02 | 快捷菜单负载采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.03 | 全屏游戏后台采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |

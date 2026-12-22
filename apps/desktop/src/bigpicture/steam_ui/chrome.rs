@@ -371,6 +371,18 @@ fn compute_top_bar_layout(
     }
 }
 
+// Reserve measured ink only when the search control remains usable.
+fn split_status_readout(search: Rect, label_w: f32, unit: f32) -> Option<(Rect, Rect)> {
+    if !search.is_positive() || !label_w.is_finite() || label_w <= 0.0 || !unit.is_finite() || unit <= 0.0 {
+        return None;
+    }
+    let gap = 8.0 * unit;
+    let edge = search.right() - label_w - unit;
+    if edge - gap - search.left() < 44.0 * unit { return None; }
+    Some((Rect::from_min_max(search.min, pos2(edge - gap, search.bottom())),
+          Rect::from_min_max(pos2(edge, search.top()), search.max)))
+}
+
 #[inline]
 fn tabular_status_font(scale: f32) -> FontId {
     FontId::new(SpTypography::HEADER_STATUS * scale, FontFamily::Monospace)
@@ -1265,6 +1277,22 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     );
 
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
+    // Use only the fresh background sample. Never poll hardware or label charger
+    // input as system draw. Unknown readings cost no space on either skin.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    let watts = odin.is_some().then(super::super::system::SystemStatus::latest_pack_readout)
+        .flatten().and_then(|sample| sample.system_power_watts);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    let watts: Option<f32> = None;
+    let watt_cell = watts.filter(|w| w.is_finite() && *w >= 0.0 && *w <= 250.0)
+        .and_then(|w| {
+            let label = format!("{w:.1} W");
+            let u = layout.status_unit;
+            let width = paint::text_width(ui.painter(), &label, tabular_status_font(u));
+            let (search, cell) = split_status_readout(layout.search_rect, width, u)?;
+            layout.search_rect = search;
+            Some((cell, label))
+        });
 
     // Register strictly the 4 canonical SteamOS focus targets (0 Aurora nav tabs).
     let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
@@ -1428,6 +1456,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
     let p = ui.painter().clone();
     paint_top_bar_chrome(&p, &paint_layout, &state, s, odin);
+    if let Some((cell, label)) = watt_cell {
+        let p = p.with_clip_rect(p.clip_rect().intersect(cell));
+        paint::line(&p, cell.center(), Align2::CENTER_CENTER, &label,
+            tabular_status_font(paint_layout.status_unit), SpPalette::HIGH_EMPHASIS, cell.width());
+    }
 
     // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
     let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
@@ -2067,7 +2100,7 @@ pub(crate) fn draw_footer_items(
     };
 
     let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    for (hint_index, item_rect) in hit_rects {
+    for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
         let Some((press, label)) = hints.get(hint_index) else {
             continue;
         };
@@ -2076,6 +2109,14 @@ pub(crate) fn draw_footer_items(
             vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
         )
         .intersect(bar_rect);
+        // The paint slots are ordered left-to-right; expanded touch targets
+        // share the gap but never steal a neighbouring action on narrow bars.
+        let left = i.checked_sub(1).map_or(bar_rect.left(), |j|
+            (hit_rects[j].1.right() + item_rect.left()) * 0.5);
+        let right = hit_rects.get(i + 1).map_or(bar_rect.right(), |(_, next)|
+            (item_rect.right() + next.left()) * 0.5);
+        let hit = hit.intersect(Rect::from_min_max(pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom())));
+        if !hit.is_positive() { continue; }
         let resp = ui.interact(
             hit,
             Id::unique(("bp-steam-footer", hint_index, label)),
@@ -2155,6 +2196,35 @@ mod tests {
             inter.width() * inter.height()
         } else {
             0.0
+        }
+    }
+
+    #[test]
+    fn measured_power_leaves_search_and_other_status_cells_intact() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            for (width, density) in [(1280.0, 1.0), (1920.0, 1.5), (960.0, 1.5)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / density, 720.0));
+                let native = matches!(skin, ActiveSkin::SteamGameMode);
+                let route = PageChrome::for_page(&Page::Tab(Tab::Home), native, false, screen, density);
+                let bar = compute_top_bar_layout(screen, 1.0, true, true, true, true, route);
+                let extra = route.and_then(|_| split_status_readout(bar.search_rect, 46.0, bar.status_unit));
+                assert_eq!(extra.is_some(), native);
+                if let Some((search, watts)) = extra {
+                    assert!(search.right() < watts.left());
+                    assert!(watts.right() < bar.download_rect.unwrap().left());
+                }
+            }
+        }
+        for scale in [0.75, 1.0, 1.5, 2.0] {
+            for w in [40.0, 180.0, 360.0, 1280.0] {
+                let r = Rect::from_min_size(pos2(9.0, 6.0), vec2(w, 32.0 * scale));
+                let split = split_status_readout(r, 60.0 * scale, scale);
+                if let Some((search, watts)) = split {
+                    assert!(r.contains_rect(search) && r.contains_rect(watts));
+                    assert!(search.width() >= 44.0 * scale && search.right() < watts.left());
+                } else { assert!(w < 113.0 * scale); }
+            }
         }
     }
 

@@ -1,6 +1,17 @@
 //! Sleep policy, activity keep-awake and charging settings.
 use super::*;
 
+const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
+const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
+
+pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &CHARGE_LIMIT_STEPS_PCT,
+        armada_power::clamp_charge_limit_pct(current),
+        delta,
+    )
+}
+
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
 #[cfg(target_os = "linux")]
 const POWER_SENSOR_KEY: &str = "aurora_power_sensor_readback";
@@ -240,7 +251,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             frac,
             step_act(|bp, f, _, delta| {
                 let cur = bp.settings.charge_limit_policy.threshold_pct;
-                let next = step_charge_limit_pct(cur, delta);
+                let next = super::step_charge_limit_pct(cur, delta);
                 bp.settings.charge_limit_policy.set_threshold_pct(next);
                 let updated = bp.settings.charge_limit_policy.sanitized();
                 bp.settings.charge_limit_policy = updated;

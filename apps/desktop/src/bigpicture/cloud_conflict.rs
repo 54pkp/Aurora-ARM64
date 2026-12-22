@@ -291,6 +291,12 @@ fn review_path_key(name: &str) -> Option<String> {
     Some(key)
 }
 
+fn same_live_report(a: &CloudReport, b: &CloudReport) -> bool {
+    a.app_id != 0 && a.app_id == b.app_id && report_ready(a) && report_ready(b)
+        && matches!((&a.review, &b.review), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+        && same_review_rows(a, b)
+}
+
 fn same_review_rows(a: &CloudReport, b: &CloudReport) -> bool {
     a.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size))
         .eq(b.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size)))
@@ -406,13 +412,8 @@ impl ReviewSession {
     }
 
     pub(crate) fn same_receipt(&self, owner: SteamId, app_id: AppId, report: &CloudReport) -> bool {
-        self.owner == owner
-            && self.app_id == app_id && report.app_id == app_id
-            && match (&self.report.review, &report.review) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-            && same_review_rows(&self.report, report)
+        self.owner == owner && self.app_id == app_id && report.app_id == app_id
+            && same_live_report(&self.report, report)
     }
 
     pub(crate) fn summary(&self) -> ConflictSummary {
@@ -696,13 +697,10 @@ impl ReviewModal {
             self.session = None;
             return;
         }
-        if session.held_launch.is_none() {
-            let valid = latest_report(session.app_id).is_some_and(|rep| {
-                report_ready(rep) && session.same_receipt(owner, session.app_id, rep)
-            });
-            if !valid {
-                self.session = None;
-            }
+        // The library's held launch and the currently authenticated report must
+        // agree, just like a manual review. Neither one grants consent alone.
+        if !latest_report(session.app_id).is_some_and(|rep| session.same_receipt(owner, session.app_id, rep)) {
+            self.session = None;
         }
     }
 
@@ -773,27 +771,36 @@ pub(crate) fn sync_state(
 ) {
     let owner = app.state.steam_id;
     let live = (!app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&app.state);
-    let hold_snapshot = if live && owner != 0 {
-        screens::with_library(app, actions, |lib, _| lib.cloud_hold_snapshot()).flatten()
-    } else {
-        None
-    };
-
+    let switched = bp.cloud_conflict.session.as_ref().is_some_and(|s| s.owner != owner);
+    if !live && owner != 0 && !switched && bp.cloud_conflict.is_open() {
+        // Once only: the stale session is retired below. No backend path or
+        // previously chosen side is replayed on the next connection.
+        actions.push(extensions::Action::Toast(
+            t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").into()
+        ));
+    }
+    let hold_snapshot = screens::with_library(app, actions, |lib, _| lib.cloud_hold_snapshot()).flatten();
     if let Some((app_id, report, args)) = hold_snapshot {
-        match resolve_hold_install_dir(app, app_id, &args) {
-            Ok(Some(dir)) => {
-                let drive = DriveLocation::for_install(app, &dir);
-                bp.cloud_conflict
-                    .sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
-            }
-            Ok(None) => {
-                bp.cloud_conflict.sync_launch_hold(owner, None, frame);
-            }
-            Err(error) => {
-                // Selected drive disappeared: clear hold, notify user, never fall back to another copy.
-                screens::with_library(app, actions, |lib, _| lib.clear_cloud_hold(app_id));
-                bp.cloud_conflict.sync_launch_hold(owner, None, frame);
-                actions.push(extensions::Action::Toast(i18n::tr_dyn(&error).into()));
+        if !live || owner == 0 || switched || !app.state.cloud.get(&app_id)
+            .is_some_and(|latest| same_live_report(&report, latest)) {
+            screens::with_library(app, actions, |lib, _| lib.clear_cloud_hold(app_id));
+            bp.cloud_conflict.sync_launch_hold(owner, None, frame);
+        } else {
+            match resolve_hold_install_dir(app, app_id, &args) {
+                Ok(Some(dir)) => {
+                    let drive = DriveLocation::for_install(app, &dir);
+                    bp.cloud_conflict
+                        .sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
+                }
+                Ok(None) => {
+                    bp.cloud_conflict.sync_launch_hold(owner, None, frame);
+                }
+                Err(error) => {
+                    // Selected drive disappeared: clear hold, notify user, never fall back to another copy.
+                    screens::with_library(app, actions, |lib, _| lib.clear_cloud_hold(app_id));
+                    bp.cloud_conflict.sync_launch_hold(owner, None, frame);
+                    actions.push(extensions::Action::Toast(i18n::tr_dyn(&error).into()));
+                }
             }
         }
     } else {
@@ -922,7 +929,23 @@ pub(crate) fn show(
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
     let subtitle_h = 44.0 * s;
-    let compare_h = 156.0 * s;
+    let gap = 16.0 * s;
+    let col_w = ((inner_w - gap) / 2.0).max(1.0);
+    let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
+        else { file_count_label(summary.cloud_file_count) };
+    let cloud_size = if summary.cloud_file_count == 0 { "—".to_string() }
+        else { ui::bytes(summary.cloud_total_bytes) };
+    let local_rows = layout_meta_rows(p, t, s, col_w, &[
+        (t!("Files"), file_count_label(summary.local_file_count)),
+        (t!("Modified"), timestamp_label(summary.local_latest_time)),
+        (t!("Total size"), ui::bytes(summary.local_total_bytes)),
+        (t!("Drive location"), summary.drive.label().to_string()),
+    ]);
+    let cloud_rows = layout_meta_rows(p, t, s, col_w, &[
+        (t!("Files"), cloud_files), (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
+        (t!("Total size"), cloud_size), (t!("Storage"), t!("Steam Cloud").to_string()),
+    ]);
+    let compare_h = meta_card_height(s, &local_rows).max(meta_card_height(s, &cloud_rows));
     let file_row_h = 34.0 * s;
     let extra_row_h = 24.0 * s;
     let files_block_pad = 12.0 * s;
@@ -1026,8 +1049,7 @@ pub(crate) fn show(
         + 14.0 * s;
 
     // ---- Side-by-side Local vs Cloud metadata comparison ----
-    let gap = 16.0 * s;
-    let col_w = (inner.width() - gap) / 2.0;
+
     let local_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(col_w, compare_h));
     let cloud_rect = Rect::from_min_size(pos2(local_rect.right() + gap, y), vec2(col_w, compare_h));
 
@@ -1039,25 +1061,11 @@ pub(crate) fn show(
         local_rect,
         icons::DESKTOP,
         t!("Local saves"),
-        &[
-            (t!("Files"), file_count_label(summary.local_file_count)),
-            (t!("Modified"), timestamp_label(summary.local_latest_time)),
-            (t!("Total size"), ui::bytes(summary.local_total_bytes)),
-            (t!("Drive location"), summary.drive.label().to_string()),
-        ],
+        &local_rows,
         if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent },
     );
 
-    let cloud_files_val = if summary.cloud_file_count == 0 {
-        t!("No cloud copy").to_string()
-    } else {
-        file_count_label(summary.cloud_file_count)
-    };
-    let cloud_size_val = if summary.cloud_file_count == 0 {
-        "—".to_string()
-    } else {
-        ui::bytes(summary.cloud_total_bytes)
-    };
+
     paint_meta_card(
         p,
         t,
@@ -1066,12 +1074,7 @@ pub(crate) fn show(
         cloud_rect,
         icons::CLOUD_CHECK,
         t!("Cloud saves"),
-        &[
-            (t!("Files"), cloud_files_val),
-            (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
-            (t!("Total size"), cloud_size_val),
-            (t!("Storage"), t!("Steam Cloud").to_string()),
-        ],
+        &cloud_rows,
         if summary.can_use_cloud {
             if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 }
         } else {
@@ -1363,6 +1366,37 @@ fn cloud_review_width(view_width: f32, pad: f32, scale: f32) -> f32 {
     (view_width - 2.0 * pad).max(1.0).min(920.0 * scale)
 }
 
+struct MetaRow {
+    label: Arc<egui::Galley>,
+    value: Arc<egui::Galley>,
+    stacked: bool,
+}
+
+impl MetaRow {
+    fn height(&self, s: f32) -> f32 {
+        let label = self.label.size().y;
+        let value = self.value.size().y;
+        let content = if self.stacked { label + value } else { label.max(value) };
+        (content + 3.0 * s).max(24.0 * s)
+    }
+}
+
+fn layout_meta_rows(p: &egui::Painter, t: &ui::Theme, s: f32, card_w: f32, rows: &[(&str, String)]) -> Vec<MetaRow> {
+    let width = (card_w - 28.0 * s).max(1.0);
+    rows.iter().map(|(key, text)| {
+        // Let long translated timestamps take a full, wrapping row rather
+        // than ellipsizing either the value or its localized label.
+        let label = p.layout((*key).to_owned(), w::font(15.0 * s), t.text_dim, width);
+        let value = p.layout(text.clone(), w::font_semibold(15.0 * s), t.text, width);
+        let stacked = label.size().x + 8.0 * s + value.size().x > width;
+        MetaRow { label, value, stacked }
+    }).collect()
+}
+
+fn meta_card_height(s: f32, rows: &[MetaRow]) -> f32 {
+    (62.0 * s + rows.iter().map(|r| r.height(s)).sum::<f32>()).max(156.0 * s)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_meta_card(
     p: &egui::Painter,
@@ -1372,7 +1406,7 @@ fn paint_meta_card(
     rect: Rect,
     icon: &str,
     title: &str,
-    rows: &[(&str, String)],
+    rows: &[MetaRow],
     accent: Color32,
 ) {
     let r = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
@@ -1412,35 +1446,11 @@ fn paint_meta_card(
         inner.width() - 28.0 * s,
     );
     let mut ry = inner.top() + 34.0 * s;
-    let label_w = if steam_skin {
-        rows.iter()
-            .map(|(label, _)| p.layout_no_wrap((*label).to_owned(), w::font(15.0 * s), t.text_dim).size().x.ceil())
-            .fold(0.0_f32, f32::max)
-            .min(inner.width().max(0.0) * 0.30)
-    } else {
-        inner.width() * 0.42
-    };
-    let value_w = (inner.width() - label_w - 8.0 * s).max(0.0);
-    for (k, v) in rows {
-        paint::line(
-            p,
-            pos2(inner.left(), ry),
-            Align2::LEFT_TOP,
-            k,
-            w::font(15.0 * s),
-            t.text_dim,
-            label_w,
-        );
-        paint::line(
-            p,
-            pos2(inner.right(), ry),
-            Align2::RIGHT_TOP,
-            v,
-            w::font_semibold(15.0 * s),
-            t.text,
-            value_w,
-        );
-        ry += 24.0 * s;
+    for row in rows {
+        p.galley(pos2(inner.left(), ry), row.label.clone(), t.text_dim);
+        let vy = if row.stacked { ry + row.label.size().y } else { ry };
+        p.galley(pos2(inner.right() - row.value.size().x, vy), row.value.clone(), t.text);
+        ry += row.height(s);
     }
 }
 
@@ -1495,8 +1505,9 @@ mod tests {
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_meta_card(ui.painter(), &theme, s, true, compare, "", "云端存档",
-                    &[("上次修改时间", stamp.to_owned()), ("总大小", "425 KiB".to_owned())], theme.accent);
+                let rows = layout_meta_rows(ui.painter(), &theme, s, compare.width(),
+                    &[("上次修改时间", stamp.to_owned()), ("总大小", "425 KiB".to_owned())]);
+                paint_meta_card(ui.painter(), &theme, s, true, compare, "", "云端存档", &rows, theme.accent);
             });
             out.textures_delta.clear();
             let text = out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -2155,6 +2166,44 @@ mod tests {
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
         modal.sync_launch_hold(1, None, 5);
         assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn held_launch_loses_its_receipt_on_reconnect_or_new_account() {
+        let report = sample_report(true);
+        for (live, owner, changed) in [(false, 17, false), (true, 18, false), (true, 17, true)] {
+            let mut modal = ReviewModal::default();
+            modal.sync_launch_hold(17, Some((440, "fixture/game".into(), report.clone(),
+                client::LaunchArgs::user(String::new()), DriveLocation::Internal)), 3);
+            modal.handle_press(Press::Move(Dir::Right), 4);
+            let latest = if changed { sample_report(true) } else { report.clone() };
+            modal.revalidate(5, owner, live, |_| false, None, None, |_| Some(&latest));
+            assert!(!modal.is_open(), "a stale held launch must not resurrect a prior choice");
+        }
+    }
+
+    #[test]
+    fn both_skins_wrap_full_localized_dates_without_hiding_a_digit() {
+        for steam in [false, true] {
+            for stamp in ["Wednesday, September 30, 2026, 11:59:59 PM", "2026年12月22日 星期二 23时59分59秒"] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let theme = ui::Theme::daylight();
+                let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 300.0));
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                    let rows = layout_meta_rows(ui.painter(), &theme, 1.0, area.width(),
+                        &[("Last modified", stamp.into()), ("Drive location", "Internal drive".into())]);
+                    let card = Rect::from_min_size(area.min, vec2(area.width(), meta_card_height(1.0, &rows)));
+                    paint_meta_card(ui.painter(), &theme, 1.0, steam, card, "", "Cloud", &rows, theme.accent);
+                });
+                let shape = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == stamp => Some(t),
+                    _ => None,
+                }).unwrap();
+                assert!(!shape.galley.elided);
+                assert!(area.contains_rect(Rect::from_min_size(shape.pos, shape.galley.size())));
+            }
+        }
     }
 
     #[test]

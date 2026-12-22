@@ -53,6 +53,14 @@ fn telemetry_quantity(value: impl std::fmt::Display, unit: &str) -> String {
     format!("{value}\u{00A0}{unit}")
 }
 
+// Use the same bounded system-pack sample as the Odin HUD. Terminal or charger
+// watts alone do not establish whole-device power. Never touch sysfs on a UI frame.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn system_draw_readout(pack: super::super::perf_hud_layout::PackReadout) -> Option<String> {
+    let watts = pack.system_power_watts.filter(|w| w.is_finite() && (0.0..=250.0).contains(w))?;
+    Some(format!("{}: {}", t!("System power"), telemetry_quantity(format_args!("{watts:.1}"), "W")))
+}
+
 fn scheduler_readout(enabled: bool) -> String {
     let state = if enabled { t!("On") } else { t!("Off") };
     t!("LAVD CPU scheduler: {state}", state = state)
@@ -1264,6 +1272,22 @@ impl Panel {
                 rows.ui.ctx().request_repaint();
             }
         }
+        #[cfg(target_os = "linux")]
+        if !isolated && active_app == f.app.state.playing.filter(|id| *id != 0)
+            && let Some(r) = armada_power::game_power_readout(active_app)
+        {
+            let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
+            let readings = [
+                t!("Transition reason: {reason}", reason = r.reason),
+                t!("Active power profile: {profile}", profile = label(r.active_profile)),
+                t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)),
+            ];
+            telemetry_note(rows, &readings);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        if !isolated && let Some(draw) = super::super::system::SystemStatus::latest_pack_readout().and_then(system_draw_readout) {
+            telemetry_note(rows, &[draw]);
+        }
         if let Some(tel) = &self.armada_telemetry {
             let mut parts = Vec::new();
             if let Some(temp) = tel.temperature_c {
@@ -1769,6 +1793,23 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w26b_panel_watts_use_real_pack_and_never_promote_charge_or_sentinel() {
+        use super::super::super::perf_hud_layout::{PackReadout, instant_supply_mw};
+        let sample = |primary, uv, ua| instant_supply_mw(|key| match key {
+            "POWER_NOW" => primary, "VOLTAGE_NOW" => uv, "CURRENT_NOW" => ua, _ => None,
+        });
+        let show = |mw, charging, ac| system_draw_readout(PackReadout::new(mw, None, charging, ac));
+        for mw in [sample(Some("8000000"), None, None), sample(None, Some("4000000"), Some("-2000000"))] {
+            assert_eq!(mw, Some(8000));
+            assert!(show(mw, Some(false), Some(false)).unwrap().contains("8.0"));
+            assert_eq!(show(mw, Some(true), Some(true)), None);
+        }
+        assert_eq!(sample(Some("4294967295"), Some("4000000"), Some("2000000")), None);
+        assert_eq!(show(None, Some(false), Some(false)), None);
+        assert_eq!(show(Some(8000), Some(false), None), None);
+    }
 
     #[test]
     fn narrow_telemetry_wraps_between_readings_and_keeps_units_together() {

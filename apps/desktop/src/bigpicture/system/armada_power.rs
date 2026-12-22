@@ -376,24 +376,42 @@ pub(crate) mod npu_mode {
     }
 
     /// Strict observation of pinned 0.1.1's deterministic, low-power/default
-    /// presets only. Never infer unspecified fields from mutable user settings.
+    /// presets only (`eco`, `saver`, `balanced`, and `auto`).
     /// None means a read-only preflight; Some requires an advancing sequence
-    /// and all five fields. Neither is authority to request a privileged RPC.
+    /// and matching fields (`auto` verifies `mode == 2`, `preset_id == 3`,
+    /// `power_mode == 1`, `sleep_disable == 0`, and valid `core_max`/`bus_max`
+    /// corners within `0x10..=0xA0`). Neither is authority to request a privileged RPC.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn check_fixed_profile_observation(before: &[u8; 128], after: Option<&[u8; 128]>,
                                        fields: [u32; 5]) -> Result<(), Error> {
         let first = UpnoConfig::decode(before)?;
         let next = first.seq.checked_add(2).ok_or(Error::Stale)?;
-        if !matches!(fields, [0, 0x50, 0x40, 8, 0] | [1, 0x70, 0x60, 4, 0] | [2, 0x80, 0x70, 1, 0]) {
+        if !matches!(
+            fields,
+            [0, 0x50, 0x40, 8, 0]
+                | [1, 0x70, 0x60, 4, 0]
+                | [2, 0x80, 0x70, 1, 0]
+                | [3, 0, 0, 1, 0]
+        ) {
             return Err(Error::Unverified);
         }
         let Some(last) = after else { return Ok(()) };
         let [preset_id, core_max, bus_max, power_mode, sleep_disable] = fields;
         let last = UpnoConfig::decode(last)?;
         if last.seq != next { return Err(Error::Stale); } // skipped update cannot be attributed
+        if preset_id == 3
+            && (last.mode != 2
+                || !(0x10..=0xa0).contains(&last.core_max)
+                || !(0x10..=0xa0).contains(&last.bus_max))
+        {
+            return Err(Error::Unverified);
+        }
         verify_profile_readback(&first, &last, &ExpectedUpnoFields {
-            preset_id: preset_id as u8, power_mode: Some(power_mode as u8), core_max: Some(core_max as u8),
-            bus_max: Some(bus_max as u8), sleep_disable: Some(sleep_disable != 0),
+            preset_id: preset_id as u8,
+            power_mode: Some(power_mode as u8),
+            core_max: (core_max != 0).then_some(core_max as u8),
+            bus_max: (bus_max != 0).then_some(bus_max as u8),
+            sleep_disable: Some(sleep_disable != 0),
         })
     }
 
@@ -701,6 +719,19 @@ pub(crate) mod npu_mode {
             }
             assert!(check_fixed_profile_observation(&before, None, [2,0x80,0x70,8,0]).is_err());
             assert!(check_fixed_profile_observation(&before, None, [7,0x80,0x70,1,0]).is_err());
+            // Verify eco (preset_id=0) -> auto (preset_id=3, mode=2, corners in 0x10..=0xA0) round-trip.
+            let auto_contract = [3, 0, 0, 1, 0];
+            let eco_before = snapshot(1670, eco);
+            assert_eq!(check_fixed_profile_observation(&eco_before, None, auto_contract), Ok(()));
+            let mut auto_after = snapshot(1672, [3, 0xa0, 0x90, 1, 0]);
+            auto_after[12..16].copy_from_slice(&2u32.to_le_bytes()); // mode = 2
+            assert_eq!(check_fixed_profile_observation(&eco_before, Some(&auto_after), auto_contract), Ok(()));
+            // Wrong mode (mode=1 instead of 2) or out-of-range corner must be rejected.
+            let auto_bad_mode = snapshot(1672, [3, 0xa0, 0x90, 1, 0]);
+            assert!(check_fixed_profile_observation(&eco_before, Some(&auto_bad_mode), auto_contract).is_err());
+            let mut auto_bad_corner = auto_after;
+            auto_bad_corner[13*4..13*4+4].copy_from_slice(&0x0fu32.to_le_bytes());
+            assert!(check_fixed_profile_observation(&eco_before, Some(&auto_bad_corner), auto_contract).is_err());
         }
 
         #[test]
@@ -1431,25 +1462,75 @@ pub(crate) fn queue_game_power_edit(game: u32, store: &client::perf_profile::Pro
     if game != 0 { queue_game_power(Some(game), Some(game_targets(store, Some(game)))); }
 }
 
+/// Evidence for one foreground transition, never a prediction from preferences.
+/// A fresh ticket clears the prior display even on a same-game relaunch.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GamePowerReadout {
+    pub(crate) reason: &'static str,
+    pub(crate) active_profile: Option<ArmadaPowerProfile>,
+    pub(crate) baseline_profile: Option<ArmadaPowerProfile>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct TransitionJournal {
+    game: Option<u32>,
+    generation: u64,
+    receipt: Option<GamePowerReadout>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl TransitionJournal {
+    fn advance(&mut self, game: Option<u32>) -> (Option<u32>, u64) {
+        let previous = self.game;
+        self.game = game;
+        self.generation = self.generation.wrapping_add(1);
+        self.receipt = None;
+        (previous, self.generation)
+    }
+
+    fn publish(&mut self, game: Option<u32>, generation: u64, receipt: GamePowerReadout) -> bool {
+        if (self.game, self.generation) != (game, generation) { return false; }
+        self.receipt = Some(receipt);
+        true
+    }
+
+    fn for_game(&self, game: Option<u32>) -> Option<GamePowerReadout> {
+        self.receipt.filter(|_| self.game == game)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static GAME_TRANSITIONS: std::sync::Mutex<TransitionJournal> = std::sync::Mutex::new(
+    TransitionJournal { game: None, generation: 0, receipt: None });
+
+#[cfg(target_os = "linux")]
+pub(crate) fn game_power_readout(game: Option<u32>) -> Option<GamePowerReadout> {
+    GAME_TRANSITIONS.try_lock().ok()?.for_game(game)
+}
+
 #[cfg(target_os = "linux")]
 fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
-    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::sync::{OnceLock, mpsc};
     type Work = (Option<u32>, Option<u32>, u64, Option<GameTargets>);
     static QUEUE: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
-    static LATEST: Mutex<(Option<u32>, u64)> = Mutex::new((None, 0));
     let (from, ticket) = {
-        let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-        if edit.is_some() && latest.0 != game { return; }
-        let from = latest.0;
-        *latest = (game, latest.1.wrapping_add(1));
-        (from, latest.1)
+        let mut journal = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if edit.is_some() && journal.game != game { return; }
+        journal.advance(game)
     };
     let sender = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Work>();
         std::thread::Builder::new().name("aurora-game-profile".into()).spawn(move || {
             let mut state = GamePowerState::default();
             while let Ok((previous, game, ticket, edit)) = rx.recv() {
-                let current = || *LATEST.lock().unwrap_or_else(|e| e.into_inner()) == (game, ticket);
+                let current = || {
+                    let j = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+                    (j.game, j.generation) == (game, ticket)
+                };
+                let publish = |receipt| GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner())
+                    .publish(game, ticket, receipt);
                 if !current() { continue; }
                 let (per_game, global) = edit.unwrap_or_else(|| {
                     let (store, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
@@ -1466,15 +1547,20 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                     let baseline = before.or(state.pre_game_baseline);
                     match result {
                         Ok((detail, observed)) => {
-                            let (reason, requested) = if detail == "external_change" { ("idle", None) } else { (reason, requested) };
+                            let requested = if detail == "external_change" { None } else { requested };
+                            // Idle plans need no write but still deserve an actual readback, not a default.
+                            let active_profile = observed.or_else(live_game_power_profile);
+                            if !publish(GamePowerReadout { reason: detail, active_profile, baseline_profile: baseline }) { break; }
                             if requested.is_some() && let Some(live) = observed { record_last_requested_profile(live); }
-                            tracing::info!(from_app = ?previous, to_app = ?game, reason, detail, ?requested,
-                                profile = ?observed, ?baseline, remaining_baseline = ?state.pre_game_baseline, "game power transition");
+                            tracing::info!(from_app = ?previous, to_app = ?game, reason = detail, plan = reason, ?requested,
+                                ?active_profile, baseline_profile = ?baseline, remaining_baseline = ?state.pre_game_baseline, "game power transition");
                             break;
                         }
                         Err(detail) => {
-                            tracing::warn!(from_app = ?previous, to_app = ?game, reason, detail, ?requested,
-                                profile = ?Option::<ArmadaPowerProfile>::None, ?baseline, attempt = attempt + 1,
+                            let active_profile = live_game_power_profile();
+                            if !publish(GamePowerReadout { reason: "unconfirmed", active_profile, baseline_profile: baseline }) { break; }
+                            tracing::warn!(from_app = ?previous, to_app = ?game, reason = "unconfirmed", plan = reason, detail, ?requested,
+                                ?active_profile, baseline_profile = ?baseline, attempt = attempt + 1,
                                 "game power transition unconfirmed");
                             if attempt == 0 { std::thread::sleep(std::time::Duration::from_millis(150)); }
                         }
@@ -1493,6 +1579,29 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
 mod game_transition_tests {
     use super::{ArmadaPowerProfile as P, GamePowerState};
     use std::cell::Cell;
+
+    #[test]
+    fn w26b_stale_transition_cannot_overwrite_readback_of_b_or_relaunch() {
+        use super::{GamePowerReadout, TransitionJournal};
+        let mut j = TransitionJournal::default();
+        let (_, a) = j.advance(Some(1));
+        let receipt = GamePowerReadout {
+            reason: "game_override", active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
+        };
+        assert!(j.publish(Some(1), a, receipt));
+        let (_, b) = j.advance(Some(2));
+        assert_eq!(j.for_game(Some(1)), None);
+        assert_eq!(j.for_game(Some(2)), None);
+        assert!(!j.publish(Some(1), a, receipt));
+        let failed = GamePowerReadout { reason: "unconfirmed", active_profile: None, ..receipt };
+        assert!(j.publish(Some(2), b, failed));
+        assert_eq!(j.for_game(Some(2)), Some(failed));
+        let (_, next) = j.advance(Some(2));
+        assert!(!j.publish(Some(2), b, receipt));
+        assert!(j.publish(Some(2), next, receipt));
+        j.advance(None);
+        assert_eq!(j.for_game(None), None);
+    }
 
     #[test]
     fn override_switch_and_exit_use_one_baseline() {

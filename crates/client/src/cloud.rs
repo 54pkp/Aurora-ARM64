@@ -608,7 +608,14 @@ impl Storage {
                     return Err(SCAN_FAILED.into());
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if original.creation_time() != current.creation_time() {
+                    return Err(SCAN_FAILED.into());
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             let _ = original;
         }
         Ok(())
@@ -943,14 +950,44 @@ impl Snapshot {
 }
 
 fn snapshot_path(t: &Target) -> PathBuf {
-    crate::store::config_dir().join("cloud").join(t.account().to_string()).join(format!("{}.json", t.app_id))
+    scoped_snapshot_path(&crate::store::config_dir().join("cloud"), t)
 }
 
-fn load_snapshot(t: &Target) -> Snapshot {
-    let snap: Snapshot = std::fs::read_to_string(snapshot_path(t)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    if snap.owner != 0 && (snap.owner != t.steam_id || snap.app != t.app_id) {
-        return Snapshot::default();
+fn scoped_snapshot_path(base: &Path, t: &Target) -> PathBuf {
+    base.join("by-steam-id").join(t.steam_id.to_string()).join(format!("{}.json", t.app_id))
+}
+
+fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(meta) if !meta.is_file() || is_symlink_or_reparse(&meta) => return Err(SCAN_FAILED.into()),
+        Ok(_) => {}
     }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string())
+}
+
+fn load_snapshot(t: &Target) -> Result<Snapshot, String> {
+    load_snapshot_at(&crate::store::config_dir().join("cloud"), t)
+}
+
+fn load_snapshot_at(base: &Path, t: &Target) -> Result<Snapshot, String> {
+    if t.steam_id == 0 || t.app_id == 0 { return Err(ownership::PAUSED.into()); }
+    let empty = || Snapshot { owner: t.steam_id, app: t.app_id, ..Default::default() };
+    let snap = match read_snapshot(&scoped_snapshot_path(base, t))? {
+        Some(s) if (s.owner, s.app) == (t.steam_id, t.app_id) => s,
+        Some(_) => return Err(ownership::PAUSED.into()),
+        None => {
+            // The historical directory used the low 32 bits. Migrate on the next
+            // successful sync, only from a receipt explicitly bound to this login.
+            let legacy = base.join(t.account().to_string()).join(format!("{}.json", t.app_id));
+            match read_snapshot(&legacy)? {
+                Some(s) if (s.owner, s.app) == (t.steam_id, t.app_id) => s,
+                _ => return Ok(empty()),
+            }
+        }
+    };
     // Older records may hold `dir//file` names (see `rule_dir`); the clean
     // name wins when both are there.
     let mut files = BTreeMap::new();
@@ -960,7 +997,7 @@ fn load_snapshot(t: &Target) -> Snapshot {
     for (k, v) in snap.files.into_iter().filter(|(k, _)| clean_name(k) == *k) {
         files.insert(k, v);
     }
-    Snapshot { files, ..snap }
+    Ok(Snapshot { files, ..snap })
 }
 
 /// Match the separators used by scan_local and safe_rel_segments. Only use
@@ -991,7 +1028,7 @@ fn save_snapshot(t: &Target, s: &Snapshot) -> Result<(), String> {
     crate::store::write_private(&snapshot_path(t), &bytes).map_err(|e| e.to_string())
 }
 
-/// Format a Unix timestamp (seconds, UTC) as `YYYYMMDD-HHMMSS` for rollback backup folders.
+/// Format a Unix timestamp (seconds, UTC) for the legacy rollback-format fixture.
 fn format_rollback_timestamp(stamp: u64) -> String {
     let days = (stamp / 86_400) as i64;
     let secs = stamp % 86_400;
@@ -1072,20 +1109,6 @@ pub(crate) fn backup_files_before_overwrite<'a>(
         }
     }
     Ok(Some(dir))
-}
-
-/// Copy a local file aside before it's replaced. Kept per app and time.
-fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if is_symlink_or_reparse(&m) || !m.is_file() => {
-            return Err("refusing to back up symlink or non-regular file".into());
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
-    }
-    let dir = backups_dir(t.app_id).join(format!("rollback-{}", format_rollback_timestamp(stamp)));
-    backup_into(&dir, name, path).map(|_| ())
 }
 
 fn backup_into(dir: &Path, name: &str, path: &Path) -> Result<PathBuf, String> {
@@ -1596,6 +1619,9 @@ async fn sync_reviewed_inner(
         Ok(claim) => claim,
         Err(reason) => return ownership::pause(report, reason),
     };
+    if let Err(reason) = ownership::validate_claim_identity(t.steam_id, t.app_id, claim) {
+        return ownership::pause(report, reason);
+    }
     review.bind_pending(claim);
     let manual_pending = !automatic && !matches!(claim, Claim::Absent);
     let proof = match (automatic, claim) {
@@ -1739,7 +1765,10 @@ async fn sync_reviewed_inner(
             }
         }
     }
-    let mut snap = load_snapshot(t);
+    let mut snap = match load_snapshot(t) {
+        Ok(s) => s,
+        Err(_) => return ownership::pause(report, ownership::QUEUE_ERROR),
+    };
     let stamp = now();
     let mut uploads: Vec<(String, PathBuf, String, u64)> = Vec::new();
     let mut downloads = Vec::new();
@@ -1976,7 +2005,7 @@ async fn sync_reviewed_inner(
                 Some((remote.raw.clone(), (*path).clone(), local_sha.as_ref()?.clone()))
             })
             .collect();
-        let pre_backed_up = if !overwrite_targets.is_empty() {
+        if !overwrite_targets.is_empty() {
             if let Err(e) = storage.verify() {
                 report.errors.push((String::new(), e));
                 return report;
@@ -1988,16 +2017,10 @@ async fn sync_reviewed_inner(
                 Ok(reuse) => reuse,
                 Err(e) => { report.review_changed = true; report.errors.push((String::new(), e)); return report; }
             };
-            if reuse {
-                true
-            } else {
+            if !reuse {
                 let backup_root = backup_base.clone();
                 let account = t.steam_id;
                 let app_id = t.app_id;
-                let expected_hashes: Vec<(String, String)> = overwrite_targets
-                    .iter()
-                    .map(|(name, _, sha)| (clean_name(name), sha.clone()))
-                    .collect();
                 let backup_res = tokio::task::spawn_blocking(move || {
                     let receipt = review::create_atomic_backup(
                         &backup_root,
@@ -2006,14 +2029,9 @@ async fn sync_reviewed_inner(
                         stamp,
                         overwrite_targets.iter().map(|(name, path, _)| (name.as_str(), path.as_path())),
                     )?;
-                    if let Some(ref r) = receipt {
-                        for (clean, expected) in &expected_hashes {
-                            let matched = r.entries.iter().any(|e| &e.cloud_name == clean && &e.sha1 == expected);
-                            if !matched {
-                                let _ = std::fs::remove_dir_all(&r.backup_dir);
-                                return Err("save changed during sync".into());
-                            }
-                        }
+                    if let Some(ref r) = receipt && !r.covers(&overwrite_targets) {
+                        // Preserve the snapshot; it cannot authorize this replacement.
+                        return Err("save changed during sync".into());
                     }
                     Ok(receipt)
                 })
@@ -2032,7 +2050,6 @@ async fn sync_reviewed_inner(
                             report.errors.push((String::new(), e));
                             return report;
                         }
-                        true
                     }
                     Ok(None) => {
                         report.errors.push((String::new(), review::CHANGED.into()));
@@ -2044,26 +2061,25 @@ async fn sync_reviewed_inner(
                     }
                 }
             }
-        } else {
-            false
-        };
+        }
         if let Err(e) = journal.save(&journal_path) {
             report.errors.push((String::new(), e));
             return report;
         }
+        let backup = journal.backup_receipt().cloned().map(std::sync::Arc::new);
         for (name, path, remote, local_sha) in downloads {
             if revoked(&mut report, valid) {
                 return report;
             }
             // Converged files never reach this list. A journal commit is historical:
             // the local file may have changed again or disappeared since that attempt.
-            let already_backed_up = pre_backed_up && local_sha.is_some();
+
             let dl_res = match transport {
                 CloudTransport::Live(conn) => {
-                    download(conn, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await
+                    download(conn, t, remote, path, local_sha.as_deref(), backup.as_ref(), valid, &storage).await
                 }
                 CloudTransport::MockLocal(mock_root) => {
-                    download_mock_local(mock_root, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await
+                    download_mock_local(mock_root, t, remote, path, local_sha.as_deref(), backup.as_ref(), valid, &storage).await
                 }
             };
             match dl_res {
@@ -2141,7 +2157,7 @@ async fn sync_reviewed_inner(
             let _ = std::fs::remove_file(&upload_journal_path);
         }
     }
-    if !revoked(&mut report, valid) && mode != Mode::Check {
+    if !revoked(&mut report, valid) && batch_ready(&report) && mode != Mode::Check {
         if let Err(e) = storage.verify() {
             report.errors.push((String::new(), e));
             return report;
@@ -2152,6 +2168,7 @@ async fn sync_reviewed_inner(
             report.errors.push((String::new(), format!("Could not save the cloud sync receipt: {e}")));
         }
     }
+    revoked(&mut report, valid);
     report.finished = now();
     report
 }
@@ -2162,9 +2179,8 @@ async fn download_mock_local(
     t: &Target,
     remote: &RemoteFile,
     path: &Path,
-    stamp: u64,
     original: Option<&str>,
-    pre_backed_up: bool,
+    backup: Option<&std::sync::Arc<BackupReceipt>>,
     valid: &(dyn Fn() -> bool + Sync),
     storage: &Storage,
 ) -> Result<String, String> {
@@ -2185,35 +2201,7 @@ async fn download_mock_local(
     if hex(&sha) != remote.sha {
         return Err("Mock cloud blob failed SHA-1 verification".into());
     }
-    verify_destination(path, original).await?;
-    storage.verify()?;
-    still_allowed(valid)?;
-    if !pre_backed_up {
-        backup(t, name, path, stamp)?;
-    }
-    storage.verify()?;
-    still_allowed(valid)?;
-    let verified = prepare_parent_under_root(&base, &segs)?;
-    let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
-    still_allowed(valid)?;
-    if resolve_under_root(&base, &segs).as_deref() != Some(path) {
-        return Err("save changed during sync".into());
-    }
-    let file = if original.is_some() {
-        verify_destination(&verified, original).await?;
-        storage.verify()?;
-        still_allowed(valid)?;
-        tmp.persist(&verified)
-    } else {
-        storage.verify()?;
-        still_allowed(valid)?;
-        tmp.persist_noclobber(&verified)
-    }
-    .map_err(|e| e.to_string())?;
-    if remote.time > 0 {
-        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(remote.time));
-    }
+    install_download(t, path, name, original, backup, &data, remote.time, valid, storage).await?;
     Ok(hex(&sha))
 }
 
@@ -2249,6 +2237,7 @@ async fn upload_mock_local(
         });
         done.push((name.clone(), sha_hex));
     }
+    still_allowed(valid)?;
     mock_save_remote(mock_root, t.app_id, &entries)?;
     Ok(done)
 }
@@ -2278,6 +2267,44 @@ async fn verify_destination(path: &Path, original: Option<&str>) -> Result<(), S
     Ok(())
 }
 
+/// Publish a fully staged download only after rechecking the specific rollback
+/// payload and the destination. New files always use no-clobber publication.
+#[allow(clippy::too_many_arguments)]
+async fn install_download(
+    target: &Target, path: &Path, name: &str, original: Option<&str>,
+    backup: Option<&std::sync::Arc<BackupReceipt>>, data: &[u8], modified: u64,
+    valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
+) -> Result<(), String> {
+    still_allowed(valid)?;
+    storage.verify()?;
+    let (base, segs) = target.resolve_cloud_target(&clean_name(name)).ok_or(review::CHANGED)?;
+    let verified = prepare_parent_under_root(&base, &segs)?;
+    if verified != path { return Err(review::CHANGED.into()); }
+    let mut tmp = cloud_temp(verified.parent().ok_or(review::CHANGED)?).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, data).map_err(|e| e.to_string())?;
+    if let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(modified)).filter(|_| modified != 0) {
+        let _ = tmp.as_file().set_modified(time);
+    }
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    if let Some(expected) = original {
+        let receipt = backup.cloned().ok_or(review::CHANGED)?;
+        let (owner, app) = (target.steam_id, target.app_id);
+        let (key, dst, sha) = (name.to_owned(), path.to_owned(), expected.to_owned());
+        tokio::task::spawn_blocking(move || receipt.verify_original(owner, app, &key, &dst, &sha))
+            .await.map_err(|e| e.to_string())??;
+    }
+    verify_destination(path, original).await?;
+    if resolve_under_root(&base, &segs).as_deref() != Some(path) { return Err(review::CHANGED.into()); }
+    storage.verify()?;
+    still_allowed(valid)?;
+    if original.is_some() { tmp.persist(path) } else { tmp.persist_noclobber(path) }
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().ok_or(review::CHANGED)?)
+        .and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Fetch one file from the cloud into place (backing up what was there).
 #[allow(clippy::too_many_arguments)]
 async fn download(
@@ -2285,9 +2312,8 @@ async fn download(
     t: &Target,
     remote: &RemoteFile,
     path: &Path,
-    stamp: u64,
     original: Option<&str>,
-    pre_backed_up: bool,
+    backup: Option<&std::sync::Arc<BackupReceipt>>,
     valid: &(dyn Fn() -> bool + Sync),
     storage: &Storage,
 ) -> Result<String, String> {
@@ -2327,39 +2353,7 @@ async fn download(
     }
     let raw = bounded_body(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await?;
     let (data, sha) = verify_cloud_download_bytes(&r, raw)?;
-    // The plan is staged. Never replace a file changed while waiting for
-    // a different file, a download or the user's settings.
-    verify_destination(path, original).await?;
-    storage.verify()?;
-    still_allowed(valid)?;
-    if !pre_backed_up {
-        backup(t, name, path, stamp)?;
-    }
-    storage.verify()?;
-    still_allowed(valid)?;
-    let verified = prepare_parent_under_root(&base, &segs)?;
-    let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
-    // Backup and staging can take long enough for another local save.
-    // Recheck the mapping and version before replacing an existing file.
-    still_allowed(valid)?;
-    if resolve_under_root(&base, &segs).as_deref() != Some(path) {
-        return Err("save changed during sync".into());
-    }
-    let file = if original.is_some() {
-        verify_destination(&verified, original).await?;
-        storage.verify()?;
-        still_allowed(valid)?;
-        tmp.persist(&verified)
-    } else {
-        // No original means no authority to overwrite a newly created slot.
-        storage.verify()?;
-        still_allowed(valid)?;
-        tmp.persist_noclobber(&verified)
-    }.map_err(|e| e.to_string())?;
-    if r.time_stamp() > 0 {
-        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(r.time_stamp()));
-    }
+    install_download(t, path, name, original, backup, &data, r.time_stamp(), valid, storage).await?;
     Ok(hex(&sha))
 }
 
@@ -2413,7 +2407,7 @@ pub(crate) async fn delete_if(
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
-    complete_transfer(conn, t, &batch, done, failed, valid).await
+    complete_transfer(conn, t, &batch, names.len(), done, failed, valid).await
 }
 
 // End an opened batch even if it was cancelled. A failed batch must never
@@ -2422,10 +2416,12 @@ async fn complete_transfer<T>(
     conn: &Connection,
     t: &Target,
     batch: &CCloudBeginAppUploadBatchResponse,
+    expected: usize,
     done: Vec<T>,
-    failed: Vec<String>,
+    mut failed: Vec<String>,
     valid: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<T>, String> {
+    require_complete_batch(expected, done.len(), &mut failed);
     let allowed = still_allowed(valid);
     let success = failed.is_empty() && allowed.is_ok();
     let completion = conn
@@ -2441,6 +2437,14 @@ async fn complete_transfer<T>(
     allowed?;
     still_allowed(valid)?;
     finish_batch(done, failed, completion.map(|_| ()).map_err(|e| e.to_string()))
+}
+
+// A disconnect between two operations may be followed immediately by a
+// reconnect. Current reachability cannot acknowledge an unattempted file.
+fn require_complete_batch(expected: usize, committed: usize, errors: &mut Vec<String>) {
+    if errors.is_empty() && (expected == 0 || expected != committed) {
+        errors.push("Incomplete Steam Cloud batch. Reconnect and recheck the saves.".into());
+    }
 }
 
 fn finish_batch<T>(done: Vec<T>, mut errors: Vec<String>, completion: Result<(), String>) -> Result<Vec<T>, String> {
@@ -2534,7 +2538,7 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
             break;
         }
     }
-    complete_transfer(conn, t, &batch, done, failed, valid).await
+    complete_transfer(conn, t, &batch, files.len(), done, failed, valid).await
 }
 
 /// Upload a single shared file (e.g. Workshop content or preview image) via Steam Cloud.
@@ -3232,6 +3236,76 @@ mod tests {
         assert_eq!(decide(Some("local"), None, Some("old")), Plan::Skip);
     }
 
+    #[tokio::test]
+    async fn download_install_boundary_preserves_later_local_edits_and_rejects_damaged_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let t = Target {
+            app_id: 12, steam_id: 17, cell_id: 0, prefix_user: None,
+            steam_root: Some(temp.path().join("steam")), install_dir: temp.path().join("game"),
+            config: Some(CloudConfig {
+                quota: 1000, max_files: 10, root_overrides: vec![],
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(),
+                    recursive: false, platforms: vec![],
+                }],
+            }),
+        };
+        std::fs::create_dir_all(t.steam_root.as_ref().unwrap()).unwrap();
+        std::fs::create_dir_all(t.install_dir.join("saves")).unwrap();
+        let name = "%GameInstall%saves/slot.sav";
+        let dst = t.local_path(name).unwrap();
+        std::fs::write(&dst, b"local").unwrap();
+        let expected = hash_local(&dst).unwrap().0;
+        let store = Storage::capture(&t).unwrap();
+        let rec = std::sync::Arc::new(review::create_atomic_backup(&temp.path().join("bk"),
+            t.steam_id, t.app_id, 1, [(name, dst.as_path())]).unwrap().unwrap());
+        let payload = rec.backup_dir.join(&rec.entries[0].backup_rel_path);
+        std::fs::write(&payload, b"fault").unwrap();
+        assert!(install_download(&t, &dst, name, Some(&expected), Some(&rec), b"cloud", 0, &|| true, &store).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"local");
+        std::fs::write(&payload, b"local").unwrap();
+        std::fs::write(&dst, b"later").unwrap();
+        assert!(install_download(&t, &dst, name, Some(&expected), Some(&rec), b"cloud", 0, &|| true, &store).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"later");
+        // A path first seen as absent may not overwrite a file created while fetching.
+        assert!(install_download(&t, &dst, name, None, None, b"cloud", 0, &|| true, &store).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"later");
+    }
+
+    #[test]
+    fn incomplete_batch_is_an_error_even_if_connection_returned() {
+        for (expected, done, ok) in [(2, 0, false), (2, 1, false), (2, 2, true), (1, 2, false)] {
+            let mut errors = Vec::new();
+            require_complete_batch(expected, done, &mut errors);
+            assert_eq!(finish_batch(vec![(); done], errors, Ok(())).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn snapshot_migrates_only_full_matching_identity_and_retains_damaged_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = |owner, app| Target { app_id: app, steam_id: owner, install_dir: tmp.path().to_owned(),
+            steam_root: None, prefix_user: None, config: None, cell_id: 0 };
+        let a = target((1u64 << 32) + 7, 42);
+        let b = target((2u64 << 32) + 7, 42);
+        let old_path = tmp.path().join("7/42.json");
+        let mut snap = Snapshot::default();
+        snap.record(&a, "slot".into(), "a".repeat(40));
+        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        std::fs::write(&old_path, serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(load_snapshot_at(tmp.path(), &a).unwrap().verified(&a, "slot"), Some("a".repeat(40)));
+        assert!(load_snapshot_at(tmp.path(), &b).unwrap().files.is_empty());
+        let new_path = scoped_snapshot_path(tmp.path(), &b);
+        assert_ne!(scoped_snapshot_path(tmp.path(), &a), new_path);
+        std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        std::fs::write(&new_path, b"{").unwrap();
+        assert!(load_snapshot_at(tmp.path(), &b).is_err(), "a corrupt record is not a first sync");
+        assert_eq!(std::fs::read(&new_path).unwrap(), b"{");
+        std::fs::write(&new_path, serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert!(load_snapshot_at(tmp.path(), &b).is_err(), "moved full-owner record");
+        assert!(load_snapshot_at(tmp.path(), &target(a.steam_id, 43)).unwrap().files.is_empty());
+    }
+
     #[test]
     fn reconnect_reconciles_an_offline_edit_and_a_lost_batch_ack_from_fresh_bytes() {
         let root = tempfile::tempdir().unwrap();
@@ -3408,7 +3482,8 @@ mod tests {
         let sym_file = outside.join("real.txt");
         std::fs::write(&sym_file, b"secret").unwrap();
         std::os::unix::fs::symlink(&sym_file, t.install_dir.join("link.sav")).unwrap();
-        assert!(backup(&t, "link.sav", &t.install_dir.join("link.sav"), 1).is_err());
+        assert!(review::create_atomic_backup(&root.join("backups"), t.steam_id, t.app_id, 1,
+            [("link.sav", t.install_dir.join("link.sav").as_path())]).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

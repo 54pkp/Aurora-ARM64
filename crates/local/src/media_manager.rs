@@ -348,6 +348,17 @@ pub fn parse_aurora_recording_filename(file_name: &str) -> Option<(Option<u32>, 
     Some((app_id, ts_secs))
 }
 
+/// Return the optional game and explicit capture time for a local recording.
+/// None/Some(0) selects all games, including untagged imports. A real game view
+/// never inherits another game's recording or a desktop/untagged clip.
+pub fn recording_in_scope(name: &std::ffi::OsStr, wanted: Option<u32>) -> Option<(Option<u32>, Option<u64>)> {
+    if !is_clip_path(Path::new(name)) { return None; }
+    let parsed = name.to_str().and_then(parse_aurora_recording_filename);
+    let app = parsed.and_then(|(app, _)| app);
+    if wanted.filter(|id| *id != 0).is_some_and(|id| app != Some(id)) { return None; }
+    Some((app, parsed.map(|(_, time)| time).filter(|time| *time != 0)))
+}
+
 /// True when `path` has any supported media extension (screenshot or clip).
 pub fn is_supported_media_path(path: &Path) -> bool {
     extension_matches(path, SCREENSHOT_EXTENSIONS) || extension_matches(path, CLIP_EXTENSIONS)
@@ -776,20 +787,8 @@ pub fn scan_recordings_dir(
             if (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) { continue; }
         }
 
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let parsed = parse_aurora_recording_filename(file_name);
-        let app_id = parsed.and_then(|(id, _)| id);
-        if let Some(wanted) = filter_app_id {
-            if app_id != Some(wanted) {
-                continue;
-            }
-        }
-        let captured_epoch_secs = parsed
-            .map(|(_, ts)| ts)
-            .unwrap_or_else(|| mtime_epoch_secs(&meta));
+        let Some((app_id, timestamp)) = path.file_name().and_then(|name| recording_in_scope(name, filter_app_id)) else { continue; };
+        let captured_epoch_secs = timestamp.unwrap_or_else(|| mtime_epoch_secs(&meta));
         let game_name = match app_id {
             Some(id_num) => format!("App {id_num}"),
             None => "Recordings".to_string(),
@@ -835,7 +834,7 @@ pub fn scan_media_roots(
     if let Some(root) = screenshot_root {
         if let Ok(shots) = scan_screenshot_dir(root) {
             for item in shots {
-                if filter_app_id.is_none_or(|wanted| item.app_id == Some(wanted)) {
+                if filter_app_id.filter(|id| *id != 0).is_none_or(|wanted| item.app_id == Some(wanted)) {
                     items.push(item);
                 }
             }
@@ -1798,8 +1797,12 @@ mod tests {
             ));
         }
 
+        let import = tmp.write_file("recordings/import.mp4", b"import");
+        let global = scan_recordings_dir(&rec_root, Some(0)).expect("scan global media page");
+        assert_eq!(global.len(), 4);
+        assert!(global.iter().any(|clip| clip.app_id.is_none() && clip.file_path == fs::canonicalize(&import).unwrap()));
         let all_clips = scan_recordings_dir(&rec_root, None).expect("scan all recordings");
-        assert_eq!(all_clips.len(), 3);
+        assert_eq!(all_clips.len(), global.len());
         assert!(all_clips.iter().all(|c| c.local_only && c.kind == MediaKind::Clip));
 
         let vvvvvv_clips = scan_recordings_dir(&rec_root, Some(70300)).expect("scan app 70300");

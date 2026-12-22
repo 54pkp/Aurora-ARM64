@@ -1108,6 +1108,26 @@ fn staged_mp4_ready(file: &mut fs::File) -> bool {
     pos == len && brand && data && local::media_manager::clip_duration_secs(file).is_some_and(|s| s > 0)
 }
 
+/// All diagnostics describe the operation, not private filenames or raw encoder output.
+/// Command::output waits/reaps the child; callers explicitly select every stream.
+fn mux_output(cmd: &mut std::process::Command, phase: &'static str, duration_secs: u32)
+    -> Option<std::process::Output>
+{
+    match cmd.output() {
+        Ok(out) if out.status.success() => Some(out),
+        Ok(out) => {
+            tracing::warn!(phase, codec = "stream-copy", requested_duration_secs = duration_secs,
+                code = ?out.status.code(), "clip mux/validation exited unsuccessfully");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(phase, codec = "stream-copy", requested_duration_secs = duration_secs,
+                kind = ?err.kind(), "clip mux/validation did not complete");
+            None
+        }
+    }
+}
+
 fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged: fs::File) -> bool {
     use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
@@ -1118,22 +1138,30 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged
     #[cfg(not(target_os = "linux"))]
     let (sink, check) = ("fd:", "fd:");
     let Ok(writer) = staged.try_clone() else { return false; };
-    let encoded = media_command(ffmpeg)
+    let encoded = mux_output(media_command(ffmpeg)
         .args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
                "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
         .arg(source)
         .args(["-t", &range.duration_secs().to_string(), "-map", "0:v:0", "-map", "0:a?",
                "-c", "copy", "-f", "mp4", sink])
-        .stdin(Stdio::null()).stdout(writer).stderr(Stdio::null()).output();
-    if !encoded.is_ok_and(|out| out.status.success()) || staged.seek(SeekFrom::Start(0)).is_err() { return false; }
+        .stdin(Stdio::null()).stdout(writer).stderr(Stdio::null()), "trim", range.duration_secs());
+    if encoded.is_none() { return false; }
+    let measured = local::media_manager::clip_duration_secs(&mut staged);
+    if measured.is_none() || staged.seek(SeekFrom::Start(0)).is_err() {
+        tracing::warn!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
+            "trim produced an unreadable container duration");
+        return false;
+    }
+    tracing::debug!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
+        measured_duration_secs = ?measured, "measured staged trim");
     // Empty tracks can exit successfully too. Require an actual decoded video
     // frame before publication, without transcoding the saved stream-copy.
-    let verified = media_command(ffmpeg)
+    let verified = mux_output(media_command(ffmpeg)
         .args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,fd",
                "-f", "mov", "-i", check, "-map", "0:v:0", "-frames:v", "1", "-an",
                "-progress", "pipe:1", "-f", "null", "-"])
-        .stdin(staged).stderr(Stdio::null()).output();
-    verified.is_ok_and(|out| out.status.success() && std::str::from_utf8(&out.stdout).is_ok_and(|text|
+        .stdin(staged).stdout(Stdio::piped()).stderr(Stdio::null()), "trim-first-frame", range.duration_secs());
+    verified.is_some_and(|out| std::str::from_utf8(&out.stdout).is_ok_and(|text|
         text.lines().any(|line| line.strip_prefix("frame=").is_some_and(|n| n.trim() == "1"))))
 }
 
@@ -1831,9 +1859,17 @@ impl RecordingManager {
         ensure_safe_directory(&root).map_err(|_| i18n::t!("Unsafe recordings directory"))?;
         let Some(ffmpeg) = resolve_backend_caps().ffmpeg else { return Err(i18n::t!("Clip export requires ffmpeg")); };
         let before = TrimSourceStamp::read(&validated)?;
-        let total = trim_duration(&validated).ok_or_else(|| i18n::t!("Failed to trim clip locally"))?;
+        let total = trim_duration(&validated).ok_or_else(|| {
+            tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
+                "trim source duration unavailable");
+            i18n::t!("Failed to trim clip locally")
+        })?;
         let range = ClipTrimRange::checked(i64::from(range.start_secs), i64::from(range.end_secs), total)
-            .ok_or_else(|| i18n::t!("Failed to trim clip locally"))?;
+            .ok_or_else(|| {
+                tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
+                    source_duration_secs = total, "trim interval exceeds source");
+                i18n::t!("Failed to trim clip locally")
+            })?;
         let out_path = trimmed_output_path(&root, &validated, range)?;
         export_trim_in(&root, &validated, before, &out_path, |output|
             copy_trim_with(&ffmpeg, &validated, range, output))
@@ -1964,86 +2000,108 @@ fn finalize_manual_recording_worker(
     Ok(final_path)
 }
 
-fn export_recent_clip_worker(
-    ffmpeg: &Path,
-    sources: &[PathBuf],
-    duration_secs: u32,
-    recordings_dir: &Path,
-    out_path: &Path,
-    max_bytes: u64,
-) -> Result<PathBuf, &'static str> {
-    if out_path.parent() != Some(recordings_dir) || sources.is_empty() { return Err("Invalid replay destination"); }
-    let work = tempfile::tempdir_in(recordings_dir).map_err(|_| "Cannot create a private export directory")?;
-    let tmp_out = work.path().join("replay.mp4");
-
-    let ok = if sources.len() == 1 {
-        media_command(ffmpeg)
-            .args(["-nostdin", "-n", "-protocol_whitelist", "file", "-format_whitelist",
-                   "mpegts,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-sseof", &format!("-{duration_secs}"), "-i"])
-            .arg(&sources[0])
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&tmp_out)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-            && is_valid_non_empty_file(&tmp_out)
-    } else {
-        let ring_root = recordings_dir.join(RING_SUBDIR_NAME);
-        let ring_dir = sources.first().and_then(|p| p.parent()).ok_or("Invalid replay segments")?;
-        if ring_dir.parent() != Some(ring_root.as_path()) { return Err("Invalid replay directory"); }
-        let mut concat_list = tempfile::NamedTempFile::new_in(work.path()).map_err(|_| "Failed to prepare replay")?;
-        let merged_tmp = work.path().join("merged.mp4");
-        for seg in sources {
-            use std::io::Write;
-            if seg.parent() != Some(ring_dir) || !is_ring_segment_extension(seg) || !is_valid_non_empty_file(seg) {
-                return Err("Invalid replay segment");
-            }
-            let name = seg.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
-            // The muxer may wrap filenames while ffmpeg runs. Snapshot closed fragments.
-            fs::copy(seg, work.path().join(name)).map_err(|_| "Replay segment expired during export")?;
-            writeln!(concat_list, "file '{}'", name).map_err(|_| "Failed to prepare replay")?;
-        }
-        let wrote = std::io::Write::flush(&mut concat_list).is_ok();
-        let merged_ok = wrote
-            && media_command(ffmpeg)
-                .args(["-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i"])
-                .arg(concat_list.path())
-                .args(["-c", "copy", "-movflags", "+faststart"])
-                .arg(&merged_tmp)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            && is_valid_non_empty_file(&merged_tmp);
-        drop(concat_list);
-
-        if merged_ok {
-            let trimmed_ok = media_command(ffmpeg)
-                .args(["-nostdin", "-n", "-protocol_whitelist", "file", "-format_whitelist",
-                   "mpegts,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-sseof", &format!("-{duration_secs}"), "-i"])
-                .arg(&merged_tmp)
-                .args(["-c", "copy", "-movflags", "+faststart"])
-                .arg(&tmp_out)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-                && is_valid_non_empty_file(&tmp_out);
-            let _ = fs::remove_file(&merged_tmp);
-            trimmed_ok
-        } else {
-            let _ = fs::remove_file(&merged_tmp);
-            false
-        }
-    };
-
-    if !ok || fs::hard_link(&tmp_out, out_path).is_err() || !is_valid_non_empty_file(out_path) {
-        return Err("Failed to export recent clip");
+/// Only a complete checked container is published. All snapshots, lists and partial
+/// mux output live on the destination volume and are removed together on every return.
+fn publish_replay_in(
+    root: &Path, target: &Path, duration_secs: u32,
+    render: impl FnOnce(&Path, &Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if target.parent() != Some(root) || !is_supported_clip_extension(target) || duration_secs == 0 {
+        return Err("Invalid replay destination");
     }
+    ensure_safe_directory(root).map_err(|_| "Invalid replay directory")?;
+    let work = tempfile::Builder::new().prefix(".replay-").tempdir_in(root)
+        .map_err(|_| "Cannot create a private export directory")?;
+    let stage = work.path().join("replay.mp4");
+    render(work.path(), &stage)?;
+    let measured = fs::File::open(&stage).ok().and_then(|mut f| {
+        staged_mp4_ready(&mut f).then(|| local::media_manager::clip_duration_secs(&mut f)).flatten()
+    }).filter(|secs| *secs > 0);
+    let Some(measured_secs) = measured else {
+        tracing::warn!(codec = "stream-copy", requested_duration_secs = duration_secs,
+            "replay has no complete playable container or measurable duration");
+        return Err("Replay output has no valid video data or duration");
+    };
+    // Stream-copy may start at the preceding keyframe. Report actual vs requested
+    // rather than falsely claiming an exact cut or silently transcoding.
+    tracing::debug!(codec = "stream-copy", requested_duration_secs = duration_secs,
+        measured_duration_secs = measured_secs, "validated replay clip");
+    fs::hard_link(stage, target).map_err(|_| "Could not publish clip without overwriting media")
+}
+
+fn snapshot_ring_segment(seg: &Path, ring_dir: &Path, work: &Path) -> Result<PathBuf, &'static str> {
+    if seg.parent() != Some(ring_dir) || !is_ring_segment_extension(seg) { return Err("Invalid replay segment"); }
+    let before = TrimSourceStamp::read(seg)?;
+    let mut opt = fs::OpenOptions::new();
+    opt.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opt.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let source = opt.open(seg).map_err(|_| "Replay segment expired during export")?;
+    if !source.metadata().is_ok_and(|m| m.is_file() && m.len() == before.len) {
+        return Err("Replay segment expired during export");
+    }
+    // Cap the copy at the size actually observed. An active or replaced fragment
+    // must never extend an export or mix two turns of a wrapping segment name.
+    use std::io::Read;
+    let path = work.join(seg.file_name().ok_or("Invalid replay segment")?);
+    let mut dest = fs::File::create_new(&path).map_err(|_| "Failed to prepare replay")?;
+    let copied = io::copy(&mut source.take(before.len), &mut dest)
+        .map_err(|_| "Replay segment expired during export")?;
+    if copied != before.len || TrimSourceStamp::read(seg)? != before {
+        return Err("Replay segment expired during export");
+    }
+    Ok(path)
+}
+
+fn export_recent_clip_worker(
+    ffmpeg: &Path, sources: &[PathBuf], duration_secs: u32, recordings_dir: &Path,
+    out_path: &Path, max_bytes: u64,
+) -> Result<PathBuf, &'static str> {
+    use std::io::Write;
+    use std::process::Stdio;
+    if sources.is_empty() { return Err("Invalid replay destination"); }
+    publish_replay_in(recordings_dir, out_path, duration_secs, |work, stage| {
+        let ring_root = recordings_dir.join(RING_SUBDIR_NAME);
+        let parent = sources[0].parent().ok_or("Invalid replay segments")?;
+        let input = if parent.parent() == Some(ring_root.as_path()) {
+            let mut snapshots = sources.iter().map(|seg| snapshot_ring_segment(seg, parent, work))
+                .collect::<Result<Vec<_>, _>>()?;
+            if snapshots.len() == 1 {
+                snapshots.pop().ok_or("Invalid replay segments")?
+            } else {
+                let mut list = tempfile::NamedTempFile::new_in(work).map_err(|_| "Failed to prepare replay")?;
+                for seg in snapshots {
+                    // Only the strict ring_<digits>_<digits>.ts basenames passed validation.
+                    let name = seg.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
+                    writeln!(list, "file '{}'", name).map_err(|_| "Failed to prepare replay")?;
+                }
+                list.flush().map_err(|_| "Failed to prepare replay")?;
+                let joined = work.join("merged.mp4");
+                mux_output(media_command(ffmpeg)
+                    .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file",
+                        "-f", "concat", "-safe", "1", "-i"]).arg(list.path())
+                    .args(["-c", "copy", "-movflags", "+faststart"]).arg(&joined)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
+                    "merge-ring", duration_secs).ok_or("Failed to merge replay segments")?;
+                joined
+            }
+        } else if sources.len() == 1 {
+            // The caller holds the active manual capture's private directory lease.
+            validate_clip_file(&sources[0], true)?
+        } else {
+            return Err("Invalid replay directory");
+        };
+        mux_output(media_command(ffmpeg)
+            .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+                TRIM_FORMATS, "-sseof", &format!("-{duration_secs}"), "-i"]).arg(input)
+            .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"]).arg(stage)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
+            "export-ring", duration_secs).ok_or("Failed to export recent clip")?;
+        Ok(())
+    })?;
     prune_storage_quota(recordings_dir, max_bytes).map_err(|_| "Clip exported; storage quota cleanup failed")?;
     if !is_valid_non_empty_file(out_path) { return Err("Exported clip exceeded the storage quota and was removed"); }
     Ok(out_path.to_path_buf())
@@ -2208,6 +2266,25 @@ fn spawn_linux_recorder(
         .map_err(|_| unavailable_reason())
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn wait_through_interrupt<T>(mut wait: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match wait() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Child::drop alone does not reap a process. Even a failed kill (e.g. the
+/// child just exited) must lead to wait, including across interrupted syscalls.
+#[cfg(target_os = "linux")]
+fn terminate_and_reap(child: &mut std::process::Child) {
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = wait_through_interrupt(|| child.wait());
+}
+
 #[cfg(target_os = "linux")]
 fn stop_child_gracefully(child: &mut std::process::Child) {
     if matches!(child.try_wait(), Ok(Some(_))) { return; }
@@ -2226,8 +2303,7 @@ fn stop_child_gracefully(child: &mut std::process::Child) {
             Err(_) => break,
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate_and_reap(child);
 }
 
 #[cfg(test)]
@@ -2346,6 +2422,52 @@ mod tests {
     }
 
     #[test]
+    fn w26b_partial_ring_render_never_publishes_or_leaves_work_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let out = root.join("test.mp4");
+        for abort in [true, false] {
+            let result = publish_replay_in(root, &out, 12, |work, stage| {
+                fs::write(work.join("snapshot.ts"), b"segment").unwrap();
+                fs::write(stage, b"incomplete").unwrap();
+                if abort { Err("interrupted") } else { Ok(()) }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        }
+        fs::write(&out, b"already published").unwrap();
+        assert!(publish_replay_in(root, &out, 12, |_, _| Err("aborted")).is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"already published");
+    }
+
+    #[test]
+    fn w26b_snapshot_is_frozen_and_rejects_duplicate_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let ring = root.path().join("ring");
+        let work = root.path().join("work");
+        fs::create_dir(&ring).unwrap(); fs::create_dir(&work).unwrap();
+        let seg = ring.join("ring_123_000005.ts");
+        fs::write(&seg, b"closed frame").unwrap();
+        let snapshot = snapshot_ring_segment(&seg, &ring, &work).unwrap();
+        fs::write(&seg, b"next turn").unwrap();
+        assert_eq!(fs::read(&snapshot).unwrap(), b"closed frame");
+        assert!(snapshot_ring_segment(&seg, &ring, &work).is_err());
+        assert!(snapshot_ring_segment(&seg, root.path(), &work).is_err());
+    }
+
+    #[test]
+    fn w26b_wait_retries_interrupt_and_propagates_terminal_error() {
+        let mut calls = 0;
+        let result = wait_through_interrupt(|| {
+            calls += 1;
+            if calls < 3 { Err(io::ErrorKind::Interrupted.into()) } else { Ok(42) }
+        }).unwrap();
+        assert_eq!((calls, result), (3, 42));
+        assert_eq!(wait_through_interrupt::<()>(|| Err(io::ErrorKind::InvalidInput.into()))
+            .unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn measured_trim_bounds_and_atomic_temporary_cleanup_use_only_synthetic_files() {
         let work = tempfile::tempdir().unwrap();
         let root = work.path();
@@ -2385,6 +2507,14 @@ mod tests {
         let mut payload = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00".to_vec();
         payload.extend_from_slice(&movie);
         payload.extend_from_slice(b"\x00\x00\x00\x09mdatX");
+        let replay = root.join("replay.mp4");
+        let render_replay = |_: &Path, stage: &Path| {
+            fs::write(stage, &payload).unwrap();
+            Ok(())
+        };
+        publish_replay_in(root, &replay, 3, render_replay).unwrap();
+        assert!(publish_replay_in(root, &replay, 3, render_replay).is_err());
+        assert_eq!(fs::read(replay).unwrap(), payload);
         let render = |mut f: fs::File| { f.write_all(&payload).unwrap(); true };
         assert!(export_trim_in(root, &source, stamp, &source, render).is_err());
         fs::write(&target, b"existing sibling").unwrap();

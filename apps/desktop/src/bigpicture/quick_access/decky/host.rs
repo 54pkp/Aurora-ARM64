@@ -569,6 +569,13 @@ impl Host {
             self.page_best_effort("visible", Value::Bool(true));
         }
     }
+    pub(super) fn recoverable_focus(&self) -> Option<&'static str> {
+        match self.failure {
+            Some(Fault::Loader(reason)) if super::is_recoverable_failure(reason) =>
+                Some(super::HOST_RECONNECT_FOCUS),
+            _ => None,
+        }
+    }
     fn fail(&mut self, fault: Fault) {
         self.failure.get_or_insert(fault);
         self.teardown();
@@ -762,7 +769,7 @@ impl Host {
                 }
                 Notice::Failure(f) => {
                     self.fail(f);
-                    return None;
+                    return self.recoverable_focus().map(Navigation::Focus);
                 }
                 Notice::Ask(r) => {
                     self.reviews.push_back(r);
@@ -1138,8 +1145,8 @@ impl Host {
                 Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
                 Fault::Loader(failure) => error_text(failure),
             });
-            if matches!(err, Fault::Loader(failure) if super::is_recoverable_failure(failure))
-                && super::reconnect_button(rows, qa_id("decky-host-reconnect"))
+            if let Some(target) = self.recoverable_focus()
+                && super::reconnect_button(rows, qa_id(target))
             {
                 return Some(Navigation::Reconnect);
             }
@@ -1534,6 +1541,17 @@ mod tests {
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
         assert_eq!(h.reviews.front().map(|r| r.id), Some(2));
         assert_eq!(h.save_failed, None);
+    }
+
+    #[test]
+    fn w26b_loader_failure_focuses_host_reconnect_on_first_notice_only() {
+        let ctx = egui::Context::default();
+        let (mut host, events, _actions) = harness();
+        let reason = super::super::loader::Failure::Interrupted;
+        assert!(events.try_send(Notice::Failure(Fault::Loader(reason))).is_ok());
+        assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-host-reconnect"))));
+        assert_eq!(host.recoverable_focus(), Some("decky-host-reconnect"));
+        assert!(host.update(&ctx).is_none());
     }
 
     #[test]

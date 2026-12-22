@@ -9,7 +9,8 @@ from pathlib import Path
 
 import inhibit_guard
 import vision
-from qa_common import device_only, output_path, read_json, save_json
+from qa_common import (compress_png_to_jpeg, device_only, output_path, read_json,
+                       read_qa_state, save_json, wait_for_qa_state)
 
 SETTINGS = ("general", "system", "security", "internet", "notifications", "display", "power", "audio",
             "bluetooth", "controller", "keyboard", "customization", "accessibility", "downloads")
@@ -129,19 +130,27 @@ def public_plan(steps, n):
 
 
 class Device:
-    def __init__(self, settle):
+    def __init__(self, settle, state_file=None):
         self.settle = settle
+        self.state_file = state_file
 
     def frame(self):
         r = subprocess.run(["grim", "-t", "ppm", "-o", "DSI-1", "-"], capture_output=True, timeout=8, check=True)
         return vision.parse_ppm(r.stdout)
 
-    def press(self, key):
+    def press(self, key, expected=()):
         if key not in CAP:
             raise Stop("not a listed gamepad button")
+        before = vision.ui_location(read_qa_state(self.state_file)) if self.state_file else None
         subprocess.run(BUS + ["as", "1", "Gamepad:Button:"+CAP[key]], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, timeout=5, check=True)
-        time.sleep(self.settle)
+        if before is None:
+            time.sleep(self.settle)
+        else:
+            # Only shorten the settle timer. The next step must still pass pixel
+            # landmarks and confirmation must verify two distinct ROIs in one frame.
+            wait_for_qa_state(self.state_file, lambda s: vision.transition_observed(before, s, expected),
+                              timeout_s=self.settle, poll_s=0.01)
 
 
 class Tour:
@@ -175,13 +184,16 @@ class Tour:
                 raise Stop("unrecognized state; expected "+"/".join(names))
             time.sleep(0.2)
 
-    def send(self, key, origin):
+    def send(self, key, origin, expected=()):
         if origin == "power.modal" and key != "B":
             raise Stop("power modal permits B only")
         if key == "A" and origin not in CONFIRM:
             raise Stop("unapproved confirm")
         self.trace.append({"from": origin, "button": key})
-        self.dev.press(key)
+        if isinstance(self.dev, Device) and self.dev.state_file:
+            self.dev.press(key, (expected,) if isinstance(expected, str) else expected)
+        else:
+            self.dev.press(key)
 
     def confirm(self, area, target, dest):
         if target not in CONFIRM:
@@ -192,7 +204,7 @@ class Tour:
         conflicts = [n for n in CONFIRM - {target} if self.is_label(f, n)]
         if conflicts:
             raise Stop("ambiguous focused target")
-        self.send("A", target)
+        self.send("A", target, dest)
         self.expect(dest)
 
     def startup(self):
@@ -241,17 +253,12 @@ class Tour:
         (folder/original).write_bytes(raw)
         item = {"page": name, "status": "captured", "original": original, "delivery": original,
                 "native": list(f[:2]), "png_bytes": len(raw)}
-        if len(raw) > self.opts.jpeg_over_kb*1024:
-            try:
-                jpeg = vision.jpeg90(f)
-            except (OSError, ValueError):
-                jpeg = None
-            if jpeg:
-                name_j = stem+".jpg"
-                (folder/name_j).write_bytes(jpeg)
-                item.update(delivery=name_j, jpeg_quality=90, jpeg_bytes=len(jpeg))
+        if len(raw) > self.opts.jpeg_over_kb*1000:
+            delivery = compress_png_to_jpeg(folder/original, self.opts.jpeg_over_kb*1000)
+            if delivery != folder/original:
+                item.update(delivery=delivery.name, jpeg_quality=90, jpeg_bytes=delivery.stat().st_size)
             else:
-                item["note"] = "JPEG encoder unavailable; native PNG retained (threshold is a trigger, not a size guarantee)"
+                item["note"] = "JPEG unavailable; native PNG retained (threshold is a trigger, not a size guarantee)"
         self.items.append(item)
 
     def persist(self, state, reason=None):
@@ -279,7 +286,7 @@ class Tour:
                 elif op == "press":
                     area, key, dest = args
                     self.expect(area)
-                    self.send(key, area)
+                    self.send(key, area, dest)
                     self.expect(dest)
             self.persist("partial" if self.unavailable else "complete")
             return 2 if self.unavailable else 0
@@ -304,6 +311,8 @@ def main(argv=None):
     p.add_argument("--picker-wait", type=int, default=0)
     p.add_argument("--allow-qa-account", action="store_true",
                    help="only the explicitly authorized, already focused, previously saved dedicated QA fixture")
+    p.add_argument("--qa-state-file", metavar="PATH",
+                   help="optional read-only AURORA_QA_STATE_FILE snapshot; visual guards still required")
     p.add_argument("--settle", type=float, default=0.35)
     a = p.parse_args(argv)
     if not 0 <= a.picker_wait <= 120 or not 0.1 <= a.settle <= 3 or not 1 <= a.jpeg_over_kb <= 100000:
@@ -320,7 +329,10 @@ def main(argv=None):
     profile = read_json(dest) if dest.exists() else {"version": 1, "landmarks": {}}
     if profile.get("version") != 1 or not isinstance(profile.get("landmarks"), dict):
         raise Stop("invalid landmark profile")
-    dev = Device(a.settle)
+    state_file = a.qa_state_file or os.environ.get("AURORA_QA_STATE_FILE")
+    if state_file:
+        read_qa_state(state_file)  # reject unsafe paths before any live input
+    dev = Device(a.settle, state_file)
     if a.learn:
         allowed = set().union(*labels(steps))
         if a.learn not in allowed or not a.roi or not 1 <= len(a.variant) <= 40:

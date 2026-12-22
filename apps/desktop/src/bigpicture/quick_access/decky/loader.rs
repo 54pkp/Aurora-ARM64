@@ -22,7 +22,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::instrument::WithSubscriber;
 
 const LIMIT: usize = 8 * 1024 * 1024;
-const BUSY_RETRY_DELAY: Duration = Duration::from_millis(50);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const CONNECT_RETRY_BUDGET: Duration = Duration::from_millis(300);
 pub(super) const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub(super) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const BACKOFF_MAX_SHIFT: u32 = 8;
@@ -286,6 +287,8 @@ fn classify_tcp_connect_error(err: std::io::Error) -> Failure {
     match err.kind() {
         std::io::ErrorKind::TimedOut => Failure::Timeout,
         std::io::ErrorKind::AddrInUse => Failure::Busy,
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted => Failure::Interrupted,
         std::io::ErrorKind::PermissionDenied => Failure::Auth,
         _ => Failure::Unreachable,
     }
@@ -307,7 +310,11 @@ fn classify_ws_handshake_error(err: tokio_tungstenite::tungstenite::Error) -> Fa
         Error::Io(io_err) => match io_err.kind() {
             std::io::ErrorKind::TimedOut => Failure::Timeout,
             std::io::ErrorKind::ConnectionRefused => Failure::Unreachable,
-            _ => Failure::Interrupted,
+            std::io::ErrorKind::PermissionDenied => Failure::Auth,
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected => Failure::Interrupted,
+            _ => Failure::Session,
         },
         Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Failure::Interrupted,
         Error::Http(resp) => classify_ws_http_status(resp.status().as_u16()),
@@ -591,25 +598,41 @@ async fn check_slot(own_port: u16) -> Result<(), Failure> {
     .map_err(|_| Failure::Session)?
 }
 
-/// Retry a transient `Failure::Busy` once after `delay` (e.g. when a previous
-/// short-lived loopback frontend socket is still tearing down). Never retries
-/// `Failure::Steam` or any non-`Busy` error.
-async fn retry_transient_busy<F, Fut>(delay: Duration, mut op: F) -> Result<(), Failure>
+/// This policy applies only before a frontend socket has been returned.
+/// Requests, plugin calls and existing sessions are never replayed.
+fn transient_delay(failure: Failure, retries: u8, base: Duration) -> Option<Duration> {
+    match (failure, retries) {
+        (Failure::Busy | Failure::Interrupted, 0) => Some(base),
+        (Failure::Interrupted, 1) => Some(base.saturating_mul(2)),
+        _ => None,
+    }
+}
+
+async fn retry_transient_connect<T, F, Fut>(base: Duration, mut op: F) -> Result<T, Failure>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), Failure>>,
+    Fut: std::future::Future<Output = Result<T, Failure>>,
 {
-    match op().await {
-        Ok(()) => Ok(()),
-        Err(Failure::Busy) => {
-            tokio::time::sleep(delay).await;
-            op().await
-        }
-        Err(other) => Err(other),
+    let mut result = op().await;
+    let deadline = tokio::time::Instant::now() + CONNECT_RETRY_BUDGET;
+    let mut retries = 0;
+    loop {
+        let failure = match result { Ok(value) => return Ok(value), Err(error) => error };
+        let Some(delay) = transient_delay(failure, retries, base) else { return Err(failure) };
+        if tokio::time::Instant::now() + delay >= deadline { return Err(failure); }
+        tokio::time::sleep(delay).await;
+        if tokio::time::Instant::now() >= deadline { return Err(failure); }
+        retries += 1;
+        // Even a slow recheck cannot extend the total extra recovery time.
+        result = tokio::time::timeout_at(deadline, op()).await.unwrap_or(Err(Failure::Timeout));
     }
 }
 
 async fn connect() -> Result<Socket, Failure> {
+    retry_transient_connect(CONNECT_RETRY_DELAY, connect_once).await
+}
+
+async fn connect_once() -> Result<Socket, Failure> {
     check_session().await?;
     let auth = authentication().await?;
     // Check again immediately before taking Decky's sole frontend slot.
@@ -619,11 +642,9 @@ async fn connect() -> Result<Socket, Failure> {
         .map_err(classify_tcp_connect_error)?;
     let _ = stream.set_nodelay(true);
     let own_port = stream.local_addr().map_err(|_| Failure::Session)?.port();
-    retry_transient_busy(BUSY_RETRY_DELAY, || async move {
-        check_session().await?;
-        check_slot(own_port).await
-    })
-    .await?;
+    // Recheck both ownership and the sole slot on every fresh attempt.
+    check_session().await?;
+    check_slot(own_port).await?;
     let config = WebSocketConfig::default()
         .max_frame_size(Some(LIMIT))
         .max_message_size(Some(LIMIT));
@@ -832,7 +853,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         let attempts = AtomicUsize::new(0);
-        let res = retry_transient_busy(Duration::from_millis(1), || {
+        let res = retry_transient_connect::<(), _, _>(Duration::from_millis(1), || {
             let n = attempts.fetch_add(1, Ordering::SeqCst);
             async move { if n == 0 { Err(Failure::Busy) } else { Ok(()) } }
         })
@@ -841,7 +862,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         let persistent = AtomicUsize::new(0);
-        let res = retry_transient_busy(Duration::from_millis(1), || {
+        let res = retry_transient_connect::<(), _, _>(Duration::from_millis(1), || {
             persistent.fetch_add(1, Ordering::SeqCst);
             async { Err(Failure::Busy) }
         })
@@ -849,9 +870,12 @@ mod tests {
         assert_eq!(res, Err(Failure::Busy));
         assert_eq!(persistent.load(Ordering::SeqCst), 2);
 
-        for non_retryable in [Failure::Steam, Failure::Auth, Failure::NoLoader] {
+        for non_retryable in [
+            Failure::Steam, Failure::Auth, Failure::NotDeckyService, Failure::Session,
+            Failure::NoLoader, Failure::Invalid, Failure::Rejected,
+        ] {
             let count = AtomicUsize::new(0);
-            let res = retry_transient_busy(Duration::from_millis(1), || {
+            let res = retry_transient_connect::<(), _, _>(Duration::from_millis(1), || {
                 count.fetch_add(1, Ordering::SeqCst);
                 async move { Err(non_retryable) }
             })
@@ -859,6 +883,24 @@ mod tests {
             assert_eq!(res, Err(non_retryable));
             assert_eq!(count.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn w26b_interrupted_retries_only_twice_and_returns_final_outcome() {
+        use std::cell::Cell;
+        for outcome in [Ok(()), Err(Failure::Interrupted), Err(Failure::Auth)] {
+            let calls = Cell::new(0u8);
+            let result = retry_transient_connect(Duration::ZERO, || {
+                let n = calls.get();
+                calls.set(n + 1);
+                std::future::ready(if n < 2 { Err(Failure::Interrupted) } else { outcome })
+            }).await;
+            assert_eq!(calls.get(), 3);
+            assert_eq!(result, outcome);
+        }
+        assert_eq!(transient_delay(Failure::Interrupted, 2, CONNECT_RETRY_DELAY), None);
+        assert!(CONNECT_RETRY_DELAY.saturating_mul(3) <= CONNECT_RETRY_BUDGET);
+        assert!(CONNECT_RETRY_BUDGET <= Duration::from_millis(300));
     }
 
     #[test]

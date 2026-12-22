@@ -429,10 +429,81 @@ pub(crate) struct WorkerThrottle {
     pub(crate) priority: bool,
     resume_override: bool,
     pause_origin: Option<PauseOrigin>,
+    // The actual worker, not just an AppId or observed paused bit, owns this grant.
+    // Its action changes to wake only after the matching one-shot request is accepted.
+    sleep: Option<crate::SleepGrant>,
+    last_sleep_cycle: u64,
 }
 
 impl WorkerThrottle {
+    pub(crate) fn owns_sleep(&self) -> bool {
+        self.pause_origin == Some(PauseOrigin::Sleep) && self.sleep.is_some()
+    }
+
+    pub(crate) fn pending_sleep_wake(&self) -> bool {
+        self.owns_sleep() && self.sleep.as_ref().is_some_and(|g| g.request.resume)
+    }
+
+    pub(crate) fn pending_wake_is_current(&self, owner: model::SteamId, worker: Option<(AppId, u64)>) -> bool {
+        self.pending_sleep_wake() && self.sleep.as_ref().is_some_and(|g|
+            g.request.matches(owner, worker) && g.while_live(|| true))
+    }
+
+    pub(crate) fn forget_sleep(&mut self) {
+        self.sleep = None;
+        if self.pause_origin == Some(PauseOrigin::Sleep) { self.pause_origin = None; }
+    }
+
+    pub(crate) fn accept_sleep(
+        &mut self, grant: &crate::SleepGrant, owner: model::SteamId, worker: Option<(AppId, u64)>,
+        blocked: bool, paused: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let req = grant.request;
+        if blocked || !req.matches(owner, worker) { return false; }
+        grant.while_live(|| {
+            if req.resume {
+                let Some(old) = &self.sleep else { return false };
+                if self.pause_origin != Some(PauseOrigin::Sleep) || old.request.resume
+                    || old.cycle != grant.cycle || !old.request.matches(owner, worker) || !std::sync::Arc::ptr_eq(&old.live, &grant.live)
+                    || !paused.load(Ordering::Acquire) { return false; }
+            } else {
+                if grant.cycle <= self.last_sleep_cycle { return false; }
+                let rearm = self.pending_sleep_wake() && self.sleep.as_ref().is_some_and(|old|
+                    old.request.matches(owner, worker) && std::sync::Arc::ptr_eq(&old.live, &grant.live));
+                if rearm {
+                    // A second suspend while the previous wake awaits the network: stay paused.
+                    if !paused.load(Ordering::Acquire) { return false; }
+                } else if self.pause_origin.is_some() || self.sleep.is_some() || self.owns_pause
+                    || paused.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+                self.last_sleep_cycle = grant.cycle;
+                self.pause_origin = Some(PauseOrigin::Sleep);
+            }
+            self.sleep = Some(grant.clone());
+            true
+        })
+    }
+
+    /// Consume once, including after an offline wake. Recheck the grant under the
+    /// same gate as manual supersession before touching this exact worker's flag.
+    pub(crate) fn release_sleep(
+        &mut self, owner: model::SteamId, worker: Option<(AppId, u64)>,
+        eligible: bool, paused: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        if !eligible || !self.pending_sleep_wake() { return false; }
+        let Some(grant) = self.sleep.as_ref() else { return false };
+        if !grant.request.matches(owner, worker) { self.forget_sleep(); return false; }
+        let changed = grant.while_live(|| paused.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        self.forget_sleep();
+        changed
+    }
+
+    pub(crate) fn sleep_policy_allows(&mut self, playing: bool, per_game: GameplayThrottleOverride) -> bool {
+        let ctx = self.context(playing, per_game);
+        evaluate_active_throttle(&ctx).defer_reason().is_none()
+    }
+
     pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
+        self.forget_sleep();
         self.owns_pause = false;
         self.pause_origin = (!resume).then_some(PauseOrigin::Manual);
         self.resume_override = resume && playing;

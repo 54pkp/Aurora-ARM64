@@ -275,7 +275,33 @@ pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
         if let Some(after_prompt) = line.strip_prefix("[bluetooth]#") {
             line = after_prompt.trim_start();
         }
-        if line.starts_with("[DEL]") || line.starts_with("[CHG]") {
+        // Reconnection streams interleave discovery, changes and removal.
+        // Only update an already observed address; never recreate a row (or
+        // carry its connection/RSSI fields forward) after deletion.
+        if let Some(rest) = line.strip_prefix("[DEL] Device ") {
+            if let Some(mac) = rest.split_whitespace().next().and_then(|s| normalize_mac(s).ok())
+                && let Some(i) = index_by_mac.remove(&mac)
+            {
+                devices.remove(i);
+                for index in index_by_mac.values_mut() {
+                    if *index > i { *index -= 1; }
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[CHG] Device ") {
+            if let Some((addr, property)) = rest.split_once(char::is_whitespace)
+                && let Some(&i) = normalize_mac(addr).ok().and_then(|mac| index_by_mac.get(&mac))
+                && let Some((key, value)) = property.trim().split_once(':')
+            {
+                let dev = &mut devices[i];
+                match key {
+                    "Connected" => if let Some(v) = parse_yes_no(value) { dev.connected = v; },
+                    "Paired" => if let Some(v) = parse_yes_no(value) { dev.paired = v; },
+                    "RSSI" => { dev.rssi = parse_rssi_value(value); }
+                    _ => {}
+                }
+            }
             continue;
         }
         if let Some(after_new) = line.strip_prefix("[NEW]") {
@@ -422,7 +448,8 @@ pub fn parse_bluetoothctl_show(output: &str) -> Option<BluetoothAdapterState> {
 fn classify_rfkill_entry(name: &str, raw_type: &str) -> RfkillKind {
     let ty = raw_type.trim().to_ascii_lowercase();
     let nm = name.trim().to_ascii_lowercase();
-    if ty == "bluetooth" || nm.starts_with("hci") {
+    // An hci-looking name cannot override an explicit Wireless LAN type.
+    if ty == "bluetooth" {
         RfkillKind::Bluetooth
     } else if ty == "wireless lan"
         || ty == "wlan"
@@ -441,7 +468,19 @@ fn classify_rfkill_entry(name: &str, raw_type: &str) -> RfkillKind {
 /// Wi-Fi (`phy0` / `Wireless LAN`).
 #[cfg(any(test, target_os = "linux"))]
 pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
+    // An interrupted listing can end halfway through a card. Never silently
+    // turn a missing, malformed or conflicting block flag into "not blocked".
+    type Sample = (RfkillEntry, Option<bool>, Option<bool>, bool);
+    fn finish(out: &mut Vec<RfkillEntry>, sample: Option<Sample>) {
+        if let Some((mut entry, Some(soft), Some(hard), true)) = sample {
+            entry.soft_blocked = soft;
+            entry.hard_blocked = hard;
+            out.push(entry);
+        }
+    }
     let mut entries: Vec<RfkillEntry> = Vec::new();
+    let mut sample: Option<Sample> = None;
+    let mut indices = HashMap::<u32, usize>::new();
 
     for raw_line in output.lines() {
         let trimmed = raw_line.trim();
@@ -450,6 +489,7 @@ pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
         }
         // Header line: "<index>: <name>: <type>"
         if !raw_line.starts_with(char::is_whitespace) {
+            finish(&mut entries, sample.take());
             let mut parts = trimmed.splitn(3, ':');
             if let (Some(idx_s), Some(name_s), Some(type_s)) =
                 (parts.next(), parts.next(), parts.next())
@@ -458,37 +498,29 @@ pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
                 let name = name_s.trim().to_owned();
                 let raw_type = type_s.trim().to_owned();
                 let kind = classify_rfkill_entry(&name, &raw_type);
-                entries.push(RfkillEntry {
-                    index,
-                    name,
-                    raw_type,
-                    kind,
-                    soft_blocked: false,
-                    hard_blocked: false,
-                });
+                *indices.entry(index).or_default() += 1;
+                sample = Some((RfkillEntry {
+                    index, name, raw_type, kind, soft_blocked: false, hard_blocked: false,
+                }, None, None, true));
             }
             continue;
         }
 
-        if let Some(current) = entries.last_mut()
+        if let Some((_, soft, hard, valid)) = sample.as_mut()
             && let Some((key, val)) = trimmed.split_once(':')
         {
-            match key.trim().to_ascii_lowercase().as_str() {
-                "soft blocked" => {
-                    if let Some(b) = parse_yes_no(val) {
-                        current.soft_blocked = b;
-                    }
-                }
-                "hard blocked" => {
-                    if let Some(b) = parse_yes_no(val) {
-                        current.hard_blocked = b;
-                    }
-                }
-                _ => {}
-            }
+            let field = match key.trim().to_ascii_lowercase().as_str() {
+                "soft blocked" => soft,
+                "hard blocked" => hard,
+                _ => continue,
+            };
+            let next = parse_yes_no(val);
+            if next.is_none() || (field.is_some() && *field != next) { *valid = false; }
+            *field = next;
         }
     }
-
+    finish(&mut entries, sample);
+    entries.retain(|entry| indices.get(&entry.index) == Some(&1));
     entries
 }
 
@@ -562,8 +594,12 @@ pub fn validate_safe_radio_command(
                 return Ok(());
             }
             if let Ok(index) = target.parse::<u32>() {
-                if let Some(entry) = rfkill_entries.iter().find(|e| e.index == index) {
-                    if entry.kind == RfkillKind::Bluetooth && is_valid_hci_adapter(&entry.name) {
+                let mut matches = rfkill_entries.iter().filter(|e| e.index == index);
+                if let Some(entry) = matches.next() {
+                    if matches.next().is_none() && entry.kind == RfkillKind::Bluetooth
+                        && entry.raw_type.eq_ignore_ascii_case("bluetooth") && is_valid_hci_adapter(&entry.name)
+                    {
+                        if action == "unblock" && entry.hard_blocked { return Err(BluezError::HardBlocked); }
                         return Ok(());
                     }
                     return Err(BluezError::UnsafeRfkillTarget(format!(
@@ -806,8 +842,9 @@ impl BtPairSession {
 
     fn expire(state: &mut PairState, now: Instant) {
         let view_lost = now.saturating_duration_since(state.visible_at) >= PAIR_VIEW_LEASE;
-        let stale = state.pending.as_ref().is_some_and(|(p, _)|
-            now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT);
+        let stale = state.pending.as_ref().is_some_and(|(p, tx)|
+            now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT
+                || tx.as_ref().is_some_and(|tx| tx.is_closed()));
         if view_lost || stale { state.cancel(); }
     }
 
@@ -1276,6 +1313,14 @@ pub(crate) mod native {
     pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context) -> Result<(), String> {
         static NEXT_AGENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let agent = format!("/org/aurora/bluez_agent/{}_{}", std::process::id(), NEXT_AGENT.fetch_add(1, AtomicOrdering::Relaxed));
+        // A dropped future (caller timeout, suspend, adapter loss) must also
+        // tear down the UI draft. On success the caller still needs the
+        // session for its separately verified connect operation.
+        struct OnFailure<'a> { session: &'a BtPairSession, armed: bool }
+        impl Drop for OnFailure<'_> {
+            fn drop(&mut self) { if self.armed { self.session.cancel(); } }
+        }
+        let mut cleanup = OnFailure { session: session.as_ref(), armed: true };
         let unregistering = Arc::new(AtomicBool::new(false));
         const MGR: &str = "org.bluez.AgentManager1";
         let device = device_path(&hci_path(name)?, &session.mac)?;
@@ -1315,7 +1360,9 @@ pub(crate) mod native {
             Some(MGR), "UnregisterAgent", &(&path,))).await;
         result?;
         unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
-        check_prop_from(&bus, owner.as_str(), &device, DEVICE, "Paired", true).await
+        check_prop_from(&bus, owner.as_str(), &device, DEVICE, "Paired", true).await?;
+        cleanup.armed = false;
+        Ok(())
     }
 
     // Strictly one validated write. Never fall back to a second writer on a D-Bus error.
@@ -1393,6 +1440,59 @@ mod tests {
 \tHard blocked: no
 ",
         )
+    }
+
+    #[test]
+    fn rfkill_reports_only_complete_nonconflicting_radio_samples() {
+        let input = concat!(
+            "0: hci0: Bluetooth\n Soft blocked: yes\n", // interrupted
+            "1: hci1: Wireless LAN\n Soft blocked: no\n Hard blocked: no\n",
+            "2: hci2: Bluetooth\n Soft blocked: no\n Hard blocked: yes\n",
+            "3: hci3: Bluetooth\n Soft blocked: no\n Hard blocked: yes\n Hard blocked: no\n",
+            "4: hci4: Bluetooth\n Soft blocked: no\n Hard blocked: unknown\n",
+            "5: hci5: Bluetooth\n Soft blocked: yes\n Hard blocked: no\n",
+            "5: phy5: Wireless LAN\n Soft blocked: no\n Hard blocked: no\n",
+        );
+        let rows = parse_rfkill_list(input);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, RfkillKind::Wifi);
+        let mut adapter = BluetoothAdapterState { powered: true, ..Default::default() };
+        apply_bluetooth_rfkill(&mut adapter, &rows);
+        assert!(adapter.hard_blocked && !adapter.soft_blocked && !adapter.powered);
+        assert!(matches!(build_set_adapter_power_cmds(true, &rows), Err(BluezError::HardBlocked)));
+    }
+
+    #[test]
+    fn dropped_daemon_waiter_retires_old_pin_or_passkey_and_draft() {
+        for kind in [BtPairPromptKind::RequestPasskey, BtPairPromptKind::RequestPinCode] {
+            let (_, session) = super::wave8_pair_tests::selected_fixture();
+            let waiter = session.request(kind).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            let mut draft = session.take_entry(id).unwrap();
+            draft.text.push_str("123456");
+            drop(waiter);
+            assert!(session.visible_prompt().is_none());
+            assert!(!session.return_entry(id, draft));
+            assert!(!session.answer(id, BtPairDecision::Confirm));
+            assert!(!session.active() && !session.finish_pair());
+        }
+    }
+
+    #[test]
+    fn reconnect_inventory_retires_deleted_device_and_reranks_fresh_events() {
+        let list = concat!(
+            "Device 00:00:00:00:00:01 Headphones\nDevice 00:00:00:00:00:02 Controller\n",
+            "[CHG] Device 00:00:00:00:00:01 Connected: yes\n",
+            "[DEL] Device 00:00:00:00:00:01 Headphones\n",
+            "[CHG] Device 00:00:00:00:00:01 Connected: yes\n",
+            "[CHG] Device 00:00:00:00:00:02 Connected: yes\n",
+            "[NEW] Device 00:00:00:00:00:01 Headphones\n"
+        );
+        let mut rows = parse_bluetoothctl_devices(list);
+        rows.sort_by(cmp_devices_for_game_mode);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].connected && rows[0].name == "Controller");
+        assert!(!rows[1].connected && rows[1].name == "Headphones");
     }
 
     #[test]
@@ -1582,7 +1682,7 @@ mod wave8_pair_tests {
         }
     }
 
-    fn selected_fixture() -> (PairBinding, Arc<BtPairSession>) {
+    pub(super) fn selected_fixture() -> (PairBinding, Arc<BtPairSession>) {
         (PairBinding { owner: ":1.42".into(), device: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into() },
          BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into()))
     }
@@ -1665,7 +1765,7 @@ mod wave8_pair_tests {
         use BtPairPromptKind::{RequestPasskey,RequestPinCode};
         for kind in [RequestPasskey, RequestPinCode] {
             for timeout in [false, true] {
-                let (_, session) = selected_fixture();
+                let (_, session) = super::wave8_pair_tests::selected_fixture();
                 let mut rx = session.request(kind).unwrap();
                 let id = session.visible_prompt().unwrap().id;
                 let mut draft = session.take_entry(id).unwrap();
@@ -1739,7 +1839,7 @@ mod wave8_pair_tests {
     #[test]
     fn cancel_and_view_loss_clear_authorization_or_keyboard_progress() {
         for keyboard in [false, true] {
-            let (_, session) = selected_fixture();
+            let (_, session) = super::wave8_pair_tests::selected_fixture();
             if keyboard { assert!(session.display(42, 0)); }
             let mut response = (!keyboard).then(|| session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap());
             let id = session.visible_prompt().unwrap().id;

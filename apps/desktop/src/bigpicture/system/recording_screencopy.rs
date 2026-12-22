@@ -55,7 +55,7 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
             Ok(Some(s)) => return s.success(),
             Ok(None) if Instant::now() < until => thread::sleep(TICK),
             Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < until => continue,
-            _ => { let _ = child.kill(); let _ = child.wait(); return false; }
+            _ => { super::terminate_and_reap(child); return false; }
         }
     }
 }
@@ -296,7 +296,7 @@ impl Encoder {
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         if let Err(e)=child.stdin.as_ref().ok_or_else(|| io::Error::other("missing pipe"))
             .and_then(|s|set_nonblock(s.as_raw_fd())) {
-            let _=child.kill();let _=child.wait();return Err(e);
+            super::terminate_and_reap(&mut child); return Err(e);
         }
         Ok(Self{child, finalized: None})
     }
@@ -323,6 +323,8 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     let mut shared:Option<Shared>=None;
     let mut encoder:Option<(Encoder,bool)>=None;
     let mut ready=Some(ready);
+    let started = Instant::now();
+    let mut frames = 0u64;
     let result=(|| {
         while !stop.load(Ordering::Acquire) {
             let next=Instant::now()+Duration::from_nanos(1_000_000_000/FPS as u64);
@@ -343,6 +345,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
             if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
             let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
             bytes.feed(out,stop)?;
+            frames = frames.saturating_add(1);
             if enc.child.try_wait()?.is_some(){return Err(io::Error::other("encoder stopped"));}
             if let Some(ack)=ready.take(){ack.send(()).map_err(io::Error::other)?;}
             if let Some(delay)=next.checked_duration_since(Instant::now()) {thread::sleep(delay);}
@@ -350,7 +353,12 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
         Ok(())
     })();
     let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
-    capture_end(result, stop.load(Ordering::Acquire), s.selected_removed, ready.is_none(), flushed)
+    let end = capture_end(result, stop.load(Ordering::Acquire), s.selected_removed, ready.is_none(), flushed);
+    if let Err(err) = &end {
+        tracing::warn!(codec = codec.name(), frames, elapsed_ms = ?started.elapsed().as_millis(),
+            kind = ?err.kind(), finalized = flushed, "native recording interrupted");
+    }
+    end
 }
 
 // Output removal ends the current capture; never switch to another screen.

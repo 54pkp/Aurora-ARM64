@@ -70,6 +70,16 @@ impl MediaTab {
         }
     }
 
+    fn shoulder(self, left: bool, right: bool) -> Option<Self> {
+        let delta = match (left, right) {
+            (true, false) => Self::ALL.len() - 1,
+            (false, true) => 1,
+            _ => return None,
+        };
+        let at = Self::ALL.iter().position(|tab| *tab == self)?;
+        Some(Self::ALL[(at + delta) % Self::ALL.len()])
+    }
+
     fn next(self) -> Self {
         match self {
             Self::All => Self::Screenshots,
@@ -108,6 +118,7 @@ impl SortOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntrySource {
     Primary,
+    GameShots(usize),
     Recordings,
 }
 
@@ -182,6 +193,7 @@ enum ShotError {
 struct Album {
     dir: Option<File>,
     path: PathBuf,
+    game_shots: Vec<(File, PathBuf)>,
     recordings_dir: Option<File>,
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
@@ -316,8 +328,13 @@ fn location(root: &Path, owner: u64, game: AppId) -> Option<PathBuf> {
 }
 
 fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnce() -> PathBuf) -> Option<(PathBuf, PathBuf)> {
-    if owner as u32 == 0 || game == 0 {
+    if owner as u32 == 0 {
         return None;
+    }
+    if game == 0 {
+        if shared || !root.is_absolute() { return None; }
+        let remote = root.join("userdata").join((owner as u32).to_string()).join("760").join("remote");
+        return Some((root.to_owned(), remote));
     }
     if shared {
         let base = config();
@@ -413,6 +430,40 @@ fn scan_filtered_with_recordings(
     }
 
     let mut files = Vec::new();
+    let mut game_shots = Vec::new();
+    if game == 0 {
+        // Only enumerate the active account's numeric app directories. Keep the open
+        // dir alongside its absolute path: two games may have the same basename.
+        if let Some(remote) = primary_dir.take().filter(|_| tab != MediaTab::Clips) {
+            let mut games = Vec::new();
+            for entry in std::fs::read_dir(fd(&remote))?.flatten() {
+                let name = entry.file_name();
+                let Some(id) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue; };
+                if id != 0 && name == std::ffi::OsString::from(id.to_string()) { games.push(name); }
+            }
+            games.sort();
+            for game_name in games {
+                let open_child = |p: PathBuf| OpenOptions::new().read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p);
+                let Ok(app_dir) = open_child(fd(&remote).join(&game_name)) else { continue; };
+                let Ok(shots) = open_child(fd(&app_dir).join("screenshots")) else { continue; };
+                let Ok(entries) = std::fs::read_dir(fd(&shots)) else { continue; };
+                let first = files.len();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if !supported(Path::new(&name)) { continue; }
+                    let Ok(meta) = entry.metadata() else { continue; };
+                    if stamp(&meta).is_none() { continue; }
+                    files.push(MediaEntry {
+                        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        name, size_bytes: meta.len(), duration_secs: None,
+                        source: EntrySource::GameShots(game_shots.len()),
+                    });
+                }
+                if files.len() > first { game_shots.push((shots, path.join(game_name).join("screenshots"))); }
+            }
+        }
+    }
     if let Some(ref dir) = primary_dir {
         for entry in std::fs::read_dir(fd(dir))? {
             let Ok(entry) = entry else { continue };
@@ -459,17 +510,9 @@ fn scan_filtered_with_recordings(
                 if !is_clip_file(name_path) {
                     continue;
                 }
-                let Some(name_str) = name.to_str() else {
+                let Some((_, parsed_ts)) = local::media_manager::recording_in_scope(&name, Some(game)) else {
                     continue;
                 };
-                let Some((parsed_app, parsed_ts)) =
-                    local::media_manager::parse_aurora_recording_filename(name_str)
-                else {
-                    continue;
-                };
-                if parsed_app != Some(game) {
-                    continue;
-                }
                 let Ok(mut file) = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -483,7 +526,7 @@ fn scan_filtered_with_recordings(
                 if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
-                let modified = if parsed_ts > 0 {
+                let modified = if let Some(parsed_ts) = parsed_ts {
                     SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(parsed_ts))
                         .unwrap_or(SystemTime::UNIX_EPOCH)
                 } else {
@@ -514,6 +557,7 @@ fn scan_filtered_with_recordings(
     Ok(Some(Album {
         dir: primary_dir,
         path,
+        game_shots,
         recordings_dir,
         recordings_path,
         names,
@@ -988,6 +1032,7 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
 impl Album {
     fn entry_dir(&self, idx: usize) -> Option<(&File, &Path)> {
         match self.sources.get(idx).copied().unwrap_or(EntrySource::Primary) {
+            EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f, p.as_path())),
             EntrySource::Primary => self.dir.as_ref().map(|f| (f, self.path.as_path())),
             EntrySource::Recordings => self
                 .recordings_dir
@@ -1632,9 +1677,14 @@ fn restore_focus(focus: &mut super::super::focus::Focus, target: Id) {
     focus.by_pointer = false;
 }
 
+fn carousel_owns_arrow(delta: i8, count: usize, modal: bool, fullscreen: bool,
+                       steam: bool, image_focused: bool) -> bool {
+    delta != 0 && count > 1 && !modal && (fullscreen || (!steam && image_focused))
+}
+
 impl Gallery {
     fn matches(&self, owner: u64, game: AppId, root: &Path) -> bool {
-        owner as u32 != 0 && game != 0
+        owner as u32 != 0
             && self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == game && r == root)
     }
 
@@ -1697,15 +1747,24 @@ impl Gallery {
         false
     }
 
-    /// Guard Left/Right carousel stepping while a confirmation or trim modal is open (Scene 9).
-    #[allow(dead_code)]
-    pub(crate) fn step_carousel(&mut self, delta: i8) -> bool {
-        if self.confirm.is_some() || self.trim.is_some() {
-            self.step = 0;
-            self.page_step = 0;
-            return false;
-        }
-        if delta == 0 {
+    fn media_modal_open(&self) -> bool {
+        self.confirm.is_some() || self.trim.is_some() || self.filter_dropdown_open || self.pending_playback.is_some()
+    }
+
+    pub(in crate::bigpicture) fn can_switch_tabs(&self) -> bool {
+        !self.fullscreen && !self.media_modal_open()
+    }
+
+    fn shoulder_tab(&self, left: bool, right: bool) -> Option<MediaTab> {
+        if self.can_switch_tabs() { self.tab.shoulder(left, right) } else { None }
+    }
+
+    /// Only the actual single-image viewer owns horizontal page turns. All other
+    /// rows, including Steam tiles and tabs, are left to the normal focus graph.
+    pub(in crate::bigpicture) fn step_carousel(&mut self, delta: i8, focused: Option<Id>, steam: bool) -> bool {
+        let count = self.album.as_ref().map_or(0, |album| album.names.len());
+        if !carousel_owns_arrow(delta, count, self.media_modal_open(), self.fullscreen,
+                                steam, focused == Some(shot_focus_id())) {
             return false;
         }
         self.step = delta;
@@ -1886,12 +1945,12 @@ impl Gallery {
     ) {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
-        if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 || id == 0 {
+        if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 {
             *self = Self { failed: true, ..Default::default() };
             return;
         }
         let fresh = !self.same_scope(app, id);
-        let switch = toggle && !fresh;
+        let switch = id != 0 && toggle && !fresh;
         if fresh || switch {
             // Drop the previous receiver, directory, texture, preview and confirm state together.
             *self = Self {
@@ -2628,7 +2687,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let delete_req = show_delete && {
         control(bp, slot, 3, Some(icons::TRASH), t!("Delete screenshot"), Kind::Danger)
     };
-    let next_tab = cycle_tab.then(|| bp.media.tab.next());
+    let next_tab = cycle_tab.then(|| bp.media.tab.next()).or_else(|| same.then(|| bp.media.shoulder_tab(f.lb, f.rb)).flatten());
 
     if same && f.lt {
         bp.media.page_step = -1;
@@ -3000,7 +3059,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     // Media kind filter tabs (>= 44 px tall): All media / Screenshots / Game clips.
-    let mut next_tab: Option<MediaTab> = None;
+    let mut next_tab = same.then(|| bp.media.shoulder_tab(f.lb, f.rb)).flatten();
+    if let Some(tab) = next_tab { restore_focus(&mut bp.focus, media_tab_id(tab)); }
     {
         let tab_gap = 10.0 * scale;
         let tab_count = MediaTab::ALL.len();
@@ -3880,10 +3940,16 @@ mod tests {
         let mut gallery = Gallery::default();
         let fid = FileIdentity(2, 88);
 
-        // Allowed when no confirm modal is open.
-        assert!(gallery.step_carousel(1));
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = location(tmp.path(), 7, 10).unwrap();
+        std::fs::create_dir_all(&shots).unwrap();
+        for name in ["a.jpg", "b.jpg"] { std::fs::write(shots.join(name), b"x").unwrap(); }
+        gallery.album = scan(tmp.path(), 7, 10, false, SortOrder::Name).unwrap();
+
+        // Allowed on the focused single-image viewer with more than one item.
+        assert!(gallery.step_carousel(1, Some(shot_focus_id()), false));
         assert_eq!(gallery.take_carousel_steps(), (1, 0, None));
-        assert!(gallery.step_carousel(-1));
+        assert!(gallery.step_carousel(-1, Some(shot_focus_id()), false));
         assert_eq!(gallery.take_carousel_steps(), (-1, 0, None));
 
         // Blocked while Delete Confirm is open (even if step was set externally).
@@ -3901,8 +3967,8 @@ mod tests {
         )
         .unwrap();
         gallery.begin_confirm(&mut bp.focus, del);
-        assert!(!gallery.step_carousel(1));
-        assert!(!gallery.step_carousel(-1));
+        assert!(!gallery.step_carousel(1, Some(shot_focus_id()), false));
+        assert!(!gallery.step_carousel(-1, Some(shot_focus_id()), false));
         gallery.step = 1;
         gallery.page_step = 1;
         gallery.select_index = Some(4);
@@ -4135,7 +4201,7 @@ mod tests {
         assert_eq!(bp.focus.current, Some(trim_cancel_id()));
         assert!(!bp.focus.by_pointer);
         assert!(gallery.has_open_confirm());
-        assert!(!gallery.step_carousel(1));
+        assert!(!gallery.step_carousel(1, Some(shot_focus_id()), false));
         assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
 
         assert!(gallery.dismiss_active_dialog_or_fullscreen());
@@ -4143,6 +4209,63 @@ mod tests {
         assert_eq!(gallery.pending_focus, Some(clip_trim_action_id()));
         gallery.apply_pending_focus(&mut bp.focus);
         assert_eq!(bp.focus.current, Some(clip_trim_action_id()));
+    }
+
+    #[test]
+    fn w26b_media_navigation_does_not_capture_steam_tabs_or_grid() {
+        let mut gallery = Gallery::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0));
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(media_tab_id(MediaTab::All));
+        for (move_right, expected) in [(false, MediaTab::All), (true, MediaTab::Screenshots), (true, MediaTab::Clips)] {
+            let dir = (move_right && !gallery.step_carousel(1, bp.focus.current, true))
+                .then_some(crate::bigpicture::Dir::Right);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, dir, false);
+                for (i, tab) in MediaTab::ALL.iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(10.0 + i as f32 * 115.0, 10.0), vec2(100.0, 44.0));
+                    bp.focus.item(ui, media_tab_id(*tab), rect, screen, Place::Page);
+                }
+            });
+            output.textures_delta.clear();
+            assert_eq!(bp.focus.current, Some(media_tab_id(expected)));
+        }
+        assert!(!carousel_owns_arrow(1, 3, false, false, true, true));
+        assert!(!carousel_owns_arrow(-1, 3, false, false, false, false));
+        assert!(carousel_owns_arrow(-1, 3, false, true, true, false));
+        assert!(!carousel_owns_arrow(-1, 1, false, true, false, true));
+        assert_eq!(gallery.shoulder_tab(false, true), Some(MediaTab::Screenshots));
+        gallery.tab = MediaTab::Screenshots;
+        assert_eq!(gallery.shoulder_tab(false, true), Some(MediaTab::Clips));
+        gallery.tab = MediaTab::Clips;
+        assert_eq!(gallery.shoulder_tab(true, false), Some(MediaTab::Screenshots));
+        gallery.fullscreen = true;
+        assert_eq!(gallery.shoulder_tab(false, true), None);
+    }
+
+    #[test]
+    fn w26b_global_album_indexes_imports_and_only_current_account_screenshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("steam");
+        let rec = temp.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        std::fs::write(rec.join("local-import.mp4"), b"clip").unwrap();
+        std::os::unix::fs::symlink(rec.join("local-import.mp4"), rec.join("linked.mkv")).unwrap();
+        for (owner, app) in [(7, 10), (7, 20), (8, 20)] {
+            let dir = location(&root, owner, app).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("same.png"), b"shot").unwrap();
+        }
+        let album = scan_filtered_with_recordings(&root, 7, 0, false, SortOrder::Name,
+            MediaTab::All, Some(&rec)).unwrap().unwrap();
+        let paths: Vec<_> = (0..album.names.len()).filter_map(|i| album.entry_path(i)).collect();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.contains(&rec.join("local-import.mp4")));
+        for game in [10, 20] { assert!(paths.contains(&location(&root, 7, game).unwrap().join("same.png"))); }
+        let clips = scan_filtered_with_recordings(&root, 7, 0, false, SortOrder::Name,
+            MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        assert_eq!(clips.current_local_path(), Some(rec.join("local-import.mp4")));
     }
 
     #[test]
