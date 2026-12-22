@@ -11510,6 +11510,7 @@ mod store_and_market_bp_tests {
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 77, account: "fixture".into() });
         state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::CartStatus(client::CartStatus::Initial(std::sync::Arc::new(()))));
         state.country = "US".into();
         state.wallet = Some((100, 1));
         state
