@@ -1303,3 +1303,329 @@ mod row_renderer {
         }
     }
 }
+
+// Category construction and both skins share the same actions and row IDs.
+mod categories {
+    use super::host::*;
+    impl SettingsPageLayout {
+        pub(in crate::bigpicture::settings) fn section_to_steam_category(
+            section: usize,
+        ) -> steam_skin_settings::SteamSettingsCategory {
+            use steam_skin_settings::SteamSettingsCategory as C;
+            match section {
+                GENERAL => C::General,
+                DOWNLOADS => C::Downloads,
+                STORAGE => C::Storage,
+                LIBRARY => C::Library,
+                NOTIFICATIONS => C::Notifications,
+                CONTROLLER => C::Controller,
+                OVERLAY => C::Overlay,
+                APPEARANCE => C::Customization,
+                ACCOUNT => C::Account,
+                #[cfg(target_os = "linux")]
+                COMPATIBILITY => C::Compatibility,
+                SYSTEM => C::System,
+                DISPLAY => C::Display,
+                AUDIO => C::Audio,
+                BLUETOOTH => C::Bluetooth,
+                INTERNET => C::Internet,
+                POWER => C::Power,
+                SECURITY => C::Security,
+                KEYBOARD => C::Keyboard,
+                GAME_RECORDING => C::GameRecording,
+                ACCESSIBILITY => C::Accessibility,
+                FRIENDS_CHAT => C::FriendsChat,
+                SETTINGS_HOME => C::Home,
+                INTERFACE => C::Interface,
+                CLOUD_READOUT => C::Cloud,
+                FAMILY_READOUT => C::Family,
+                REMOTE_READOUT => C::RemotePlay,
+                STORE_SETTINGS => C::Store,
+                _ => C::General,
+            }
+        }
+
+        pub(in crate::bigpicture::settings) fn sections() -> Vec<(&'static str, &'static str)> {
+            let mut list = vec![
+                (icons::MONITOR, t!("General")),
+                (icons::DOWNLOAD, t!("Downloads")),
+                (icons::DRIVES, t!("Storage")),
+                (icons::BOOKS, t!("Library")),
+                (icons::BELL, t!("Notifications")),
+                (icons::CONTROLLER, t!("Controller")),
+                (icons::STACK, t!("In-game overlay")),
+                (icons::PALETTE, t!("Appearance")),
+                (icons::USER_CIRCLE, t!("Account")),
+            ];
+            #[cfg(target_os = "linux")]
+            list.push((icons::WINDOWS, t!("Compatibility")));
+            list.push((icons::INFO, t!("System")));
+            list.push((icons::MONITOR, t!("Display")));
+            list.push((icons::SPEAKER_HIGH, t!("Audio")));
+            list.push((icons::LINK, t!("Bluetooth")));
+            list.push((icons::GLOBE, t!("Internet")));
+            list.push((icons::POWER, t!("Power")));
+            list.push((icons::SHIELD, t!("Security")));
+            list.push((icons::KEYBOARD, t!("Keyboard")));
+            list.push((icons::CAMERA, t!("Game Recording")));
+            list.push((icons::USER_CIRCLE, t!("Accessibility")));
+            list.push((icons::USERS, t!("Friends & Chat")));
+            list.push((icons::HOUSE, t!("Home")));
+            list.push((icons::MONITOR, t!("Interface")));
+            list.push((icons::CLOUD_CHECK, t!("Cloud")));
+            list.push((icons::USERS, t!("Family")));
+            list.push((icons::STORE, t!("Store")));
+            list
+        }
+
+        pub(in crate::bigpicture::settings) fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
+            let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
+            match bp.settings.section {
+                DOWNLOADS => downloads::downloads_rows(f, flags),
+                STORAGE => downloads::storage_rows(bp, f, ctx),
+                LIBRARY => account::library_rows(bp, f, flags),
+                FRIENDS_CHAT => account::friends_chat_rows(flags),
+                SETTINGS_HOME => account::home_rows(bp, f, flags),
+                INTERFACE => account::interface_rows(f, flags),
+                CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
+                REMOTE_READOUT => gap1a::remote_rows(),
+                FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
+                STORE_SETTINGS => account::store_rows(bp, f),
+                NOTIFICATIONS => notifications::notification_rows(bp, flags),
+                CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
+                OVERLAY => notifications::overlay_rows(flags),
+                APPEARANCE => notifications::appearance_rows(bp, f, ctx),
+                ACCOUNT => account::account_rows(bp, f, flags),
+                #[cfg(target_os = "linux")]
+                COMPATIBILITY => notifications::compatibility_rows(bp),
+                SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
+                ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin),
+                DISPLAY => display::display_rows(bp, f, ctx, steam_skin),
+                AUDIO => system::audio_rows(bp, f, ctx),
+                BLUETOOTH => system::bluetooth_rows(bp, f, ctx),
+                INTERNET => system::internet_rows(bp, f, ctx),
+                POWER => power::power_rows(bp, f, ctx),
+                SECURITY => family_pin_rows(bp, "sec-pin"),
+                KEYBOARD => notifications::keyboard_rows(bp, ctx),
+                GAME_RECORDING => system::game_recording_rows(),
+                _ => account::general_rows(bp, f, flags),
+            }
+        }
+
+        pub(in crate::bigpicture::settings) fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
+            if !steam_skin {
+                return rows;
+            }
+            if controller_calibration_scope(bp) && !controller_calibration_active(bp) && bp.settings.controller_hub.is_none() {
+                let mut inventory = steam_controller_inventory_first(rows, Row::Button {
+                    key: CONTROLLER_CALIBRATION_ENTRY.into(),
+                    icon: icons::CONTROLLER,
+                    label: controller_calibration_title().into(),
+                    danger: false,
+                    checked: false,
+                    act: Act::OpenControllerCalibration,
+                });
+                let at = inventory.iter().position(|r| matches!(r, Row::Button { key, .. }
+                    if key == CONTROLLER_CALIBRATION_ENTRY)).map_or(0, |i| i + 1);
+                inventory.insert(at, hub_button(HUB_ENTRY, hub_title(HubPane::Overview), act(|bp, _, _| open_hub(bp))));
+                for (offset, (panel, icon)) in [(ControllerPanel::GUIDE, icons::QUESTION), (ControllerPanel::WIZARD, icons::CONTROLLER)].into_iter().enumerate() {
+                    inventory.insert(at + 1 + offset, panel_button(panel_entry(panel), icon, panel_title(panel), Act::OpenControllerPanel(panel)));
+                }
+                return inventory;
+            }
+            if bp.settings.section == BLUETOOTH {
+                rows.insert(0, Row::Button {
+                    key: bluetooth_overview::ENTRY_KEY.into(),
+                    icon: icons::INFO,
+                    label: t!("Bluetooth device overview").into(),
+                    danger: false,
+                    checked: false,
+                    act: Act::EnterBluetoothOverview,
+                });
+                return rows;
+            }
+            if bp.settings.section == INTERNET {
+                rows.insert(0, Row::Button {
+                    key: network_details::ENTRY_KEY.into(),
+                    icon: icons::LINK,
+                    label: t!("Network details").into(),
+                    danger: false,
+                    checked: false,
+                    act: Act::EnterNetworkDetails,
+                });
+                return rows;
+            }
+            steam_theme_nav::project_real_rows(bp, rows)
+        }
+
+        pub(in crate::bigpicture::settings) fn steam_settings_row_item(
+            focus: &mut Focus, ui: &Ui, painter: &Painter, id: Id, rect: Rect, clip: Rect, scale: f32, gap2: bool,
+        ) -> Hit {
+            let hit = focus.item(ui, id, rect, clip, Place::Bar);
+            if gap2 && hit.focused && rect.intersects(clip) {
+                painter.with_clip_rect(painter.clip_rect().intersect(clip))
+                    .rect_filled(rect, paint::radius(2.0 * scale), Color32::from_rgb(56, 58, 65));
+            } else {
+                steam_skin_settings::paint_settings_field_card(painter, rect, hit.focused, scale);
+            }
+            hit
+        }
+
+        pub(in crate::bigpicture::settings) fn route_settings_action(
+            picked: &mut Option<Act>,
+            actions: &mut Vec<Action>,
+            activated: bool,
+            disabled_note: Option<&str>,
+            act: Act,
+        ) {
+            if activated {
+                if let Some(note) = disabled_note {
+                    actions.push(Action::Toast(disabled_toggle_toast(note)));
+                } else {
+                    *picked = Some(act);
+                }
+            }
+        }
+
+        pub(in crate::bigpicture::settings) fn adapt_category_rows(bp: &mut BigPicture, f: &mut Frame, ui: &Ui, mut list_rows: Vec<Row>, steam_skin: bool, steam_launcher: bool, gap7_screen: bool, gap2: bool, reference: Option<gap1a::Reference>) -> Vec<Row> {
+            if steam_skin && steam_launcher && bp.settings.section == SETTINGS_HOME {
+                w198_home_controls(&mut list_rows, f.app.prefs.bp_home_large_art, f.app.prefs.bp_home_updates_only);
+            }
+            if gap7_screen && bp.settings.section == LIBRARY {
+                if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
+                    let product = list_rows.remove(i);
+                    let more_id = Id::unique("bp-gap7-library-more");
+                    let expanded = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
+                    let more = action_row("gap7-library-more", if expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT },
+                        t!("Other library settings"), act(move |_, _, ctx| {
+                            ctx.data_mut(|d| d.insert_temp(more_id, !expanded));
+                        }));
+                    let mut primary = vec![
+                        toggle("gap7-deck-badges", t!("Steam Deck compatibility information"), "",
+                            f.app.prefs.bp_library_deck_badges, act(|bp, f, _| {
+                                f.app.prefs.bp_library_deck_badges = !f.app.prefs.bp_library_deck_badges;
+                                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                            })),
+                        toggle("gap7-family-copies", t!("Steam Families copy counts"),
+                            t!("Show verified copies for the focused game."), f.app.prefs.bp_library_copy_counts,
+                            act(|_, f, _| f.app.prefs.bp_library_copy_counts = !f.app.prefs.bp_library_copy_counts)),
+                        product, more,
+                    ];
+                    if expanded { primary.append(&mut list_rows); }
+                    list_rows = primary;
+                }
+            }
+            if gap2 {
+                if bp.settings.section == SYSTEM {
+                    insert_gap2_clock(&mut list_rows, bp.settings.gap2_clock_zone);
+                } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+                    list_rows.push(gap2_hub_help_row());
+                }
+            }
+            if reference.is_some() && bp.settings.section == CONTROLLER
+                && bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+                // Tab -> Help -> layout follows the observed focus order, using W194's real Help page.
+                if let (Some(help), Some(layout)) = (list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == GAP2_HUB_HELP)),
+                    list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == HUB_LAYOUT)))
+                    && help > layout {
+                    let help = list_rows.remove(help);
+                    list_rows.insert(layout, help);
+                }
+            }
+            if bp.in_game() {
+                for row in &mut list_rows {
+                    let label = match row {
+                        Row::Button { key, label, .. }
+                            if matches!(key.as_str(), "ctrl-advanced" | "gen-desktop" | "storage-desktop" | "acct-signout") => label,
+                        Row::Toggle { key, label, .. } if key == "gen-fullscreen" => label,
+                        _ => continue,
+                    };
+                    *row = Row::Info { label: std::mem::take(label), value: t!("Available in the launcher").into() };
+                }
+            }
+            list_rows
+        }
+
+        pub(in crate::bigpicture::settings) fn active_sections(bp: &mut BigPicture, semantic_rows: bool, steam_skin: bool) -> Vec<(&'static str, &'static str)> {
+            let mut list = sections();
+            if semantic_rows {
+                list.push((icons::MONITOR, t!("Remote Play")));
+            } else if bp.settings.section == REMOTE_READOUT {
+                // The notice was visible, then the launcher/skin scope changed: don't
+                // leave a hidden remote slot or a stale detail ID owning input.
+                bp.settings.section = if steam_skin { FAMILY_READOUT } else { GENERAL };
+                bp.focus.current = Some(nav_id(bp.settings.section));
+                bp.settings.last_focus = None;
+                bp.settings.last_row_index = None;
+                let scroll = bp.scroller("rows");
+                scroll.pos = 0.0;
+                scroll.target = 0.0;
+            }
+            bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
+            if !steam_skin && is_new_local_steam_category(bp.settings.section) {
+                bp.settings.section = GENERAL;
+                bp.focus.current = Some(nav_id(GENERAL));
+                bp.settings.last_focus = None;
+            }
+            list
+        }
+
+        pub(in crate::bigpicture::settings) fn dispatch_row_action(picked: Option<Act>, picked_step: Option<(StepAct, ChoiceChange)>, bp: &mut BigPicture, f: &mut Frame, ctx: egui::Context) {
+            match (picked, picked_step) {
+                (Some(Act::Themes(intent)), _) => {
+                    intent.apply(bp);
+                    ctx.request_repaint();
+                }
+                (Some(Act::EnterNetworkDetails), _) => {
+                    if enter_network_details(bp) {
+                        ctx.request_repaint();
+                    }
+                }
+                (Some(Act::EnterBluetoothOverview), _) => {
+                    if enter_bluetooth_overview(bp) {
+                        ctx.request_repaint();
+                    }
+                }
+                (Some(Act::OpenControllerCalibration), _) => {
+                    if open_controller_calibration(bp) {
+                        ctx.request_repaint();
+                    }
+                }
+                (Some(Act::OpenControllerPanel(panel)), _) => {
+                    if open_controller_panel(bp, panel) { ctx.request_repaint(); }
+                }
+                (Some(Act::ControllerPanelNext), _) => {
+                    if navigate_controller_panel(bp, true) { ctx.request_repaint(); }
+                }
+                (Some(Act::BackControllerCalibration), _) => {
+                    if navigate_controller_panel(bp, false) {
+                        ctx.request_repaint();
+                    }
+                }
+                (Some(Act::TestController(request)), _) => {
+                    pad_test::activate(bp, request, &ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
+                }
+                (Some(Act::ManageStorageApp(id)), _) => {
+                    open_storage_top_app(bp, id, f.now);
+                }
+                (Some(Act::EnterStorageDetails(selected)), _) => {
+                    if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
+                        ctx.request_repaint();
+                    }
+                }
+                (_, Some((s_act, change))) => (s_act.run)(bp, f, &ctx, change),
+                (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
+                (None, None) => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn category_table_keeps_display_and_home_at_the_host_indices() {
+        let rows = SettingsPageLayout::sections();
+        assert_eq!(rows[DISPLAY].1, t!("Display"));
+        assert_eq!(rows[SETTINGS_HOME].1, t!("Home"));
+        assert_eq!(rows.len(), STORE_SETTINGS + 1);
+    }
+}

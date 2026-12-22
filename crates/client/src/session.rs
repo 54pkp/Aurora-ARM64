@@ -384,12 +384,51 @@ pub(super) struct Queued {
     cloud_revision: u64,
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
     social_order: Option<u64>,
+    community_order: Option<u64>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
     issued: u64,
     #[cfg(target_os = "linux")]
     friend_join: Option<(SteamId, SteamId)>,
 }
+// Requests for public profiles and private community writes must not acquire
+// the viewer/session of a subsequent login while waiting in the command queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommunityTarget { Viewer, Profile(SteamId) }
+
+fn community_target(command: &Command) -> Option<CommunityTarget> {
+    match command {
+        Command::LoadProfile { steam_id } | Command::LoadProfilePage { steam_id, .. }
+        | Command::LoadAliases { steam_id } | Command::LoadComments { steam_id, .. }
+        | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
+        | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
+            Some(CommunityTarget::Profile(*steam_id)),
+        Command::ClearAliases | Command::ResolveProfileUrl { .. } => Some(CommunityTarget::Viewer),
+        _ => None,
+    }
+}
+
+fn community_order() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn current_community_request(order: u64, floor: u64, live: bool, target: Option<CommunityTarget>) -> bool {
+    live && order > floor && matches!(target, Some(CommunityTarget::Viewer) | Some(CommunityTarget::Profile(1..)))
+}
+
+fn social_transport(link: Link, me: SteamId, connection_owner: SteamId, authenticated: bool) -> bool {
+    link == Link::Online && authenticated && me != 0 && me == connection_owner
+}
+
+fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relationship>) -> bool {
+    match recipient {
+        crate::ChatRecipient::Friend(to) =>
+            to != 0 && !matches!(relationship, Some(Relationship::Blocked | Relationship::Ignored)),
+        crate::ChatRecipient::Group { group_id, chat_id } => group_id != 0 && chat_id != 0,
+    }
+}
+
 impl Queued {
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
         let cloud_revision = match &command {
@@ -412,6 +451,7 @@ impl Queued {
         Self {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
+            community_order: community_target(&command).is_some().then(community_order),
             command,
             sleep: None,
             auto_connect: false,
@@ -3028,6 +3068,7 @@ async fn online(
     let sink = &generation_events.events;
     let chat_sink = &generation_events.chat;
     let mut chat_window = crate::chat_delivery::Window::new();
+    let mut community_floor = community_order();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
     // Put Valve's steamclient back in the registry however this session ends.
@@ -3508,6 +3549,11 @@ async fn online(
         let mut transaction_review = None;
         let mut sleep_grant = None;
         let mut social_order = None;
+        let mut community_stamp = None;
+        // drop_connection / reconnected retire these sinks. Late HTTP or chat
+        // replies cannot repopulate the next transport's private caches.
+        let transport_events = st.profile_events.chat.clone();
+        let chat_sink = &transport_events;
         let mut cloud_review = None;
         tokio::select! {
             result = st.inbox.next() => st.inbox.finish(result, st.me, sink),
@@ -3533,6 +3579,7 @@ async fn online(
                 sleep_grant = item.sleep;
                 chat_attempt = item.chat;
                 social_order = item.social_order;
+                community_stamp = item.community_order;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
@@ -3562,7 +3609,9 @@ async fn online(
                     && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
                 // Untagged text links, attachments and invitations also belong
                 // to the transport on which they were queued.
-                Some(_) if social_order.is_some_and(|order| !chat_window.current(order, st.link == Link::Online)) => continue,
+                Some(_) if social_order.is_some_and(|order| !chat_window.current(order, st.live_social())) => continue,
+                Some(ref cmd) if community_stamp.is_some_and(|order|
+                    !current_community_request(order, community_floor, st.live_social(), community_target(cmd))) => continue,
                 // A success may already have crossed the login boundary
                 // when the picker sends Cancel or another explicit selection.
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginSaved { .. }
@@ -4059,7 +4108,7 @@ async fn online(
                 }
                 Some(Command::ForgetAccount { account }) => forget_account_storage(&account),
                 Some(Command::SendMessage { to, text }) => {
-                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.link == Link::Online, chat_sink) {
+                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
                         st.send_message(to, text, &output);
                     }
                 }
@@ -4068,14 +4117,20 @@ async fn online(
                 Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
-                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.link == Link::Online, chat_sink) {
-                        crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, output);
+                    if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
+                        if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id }) {
+                            crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, output);
+                        } else {
+                            output(Event::ChatTextUnconfirmed);
+                        }
                     }
                 }
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
                 Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, chat_sink.clone()),
                 Some(Command::InviteToChatGroup { owner, group_id, chat_id, friend }) => {
-                    if crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied()) && group_id != 0 {
+                    if st.may_deliver(crate::ChatRecipient::Friend(friend))
+                        && crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied())
+                        && group_id != 0 && chat_id != Some(0) {
                         crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone());
                     }
                 }
@@ -4111,8 +4166,8 @@ async fn online(
                     // chat message every client shows.
                     crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend);
                 }
-                Some(Command::LoadHistory { friend }) => st.load_history(friend, sink),
-                Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, sink),
+                Some(Command::LoadHistory { friend }) => st.load_history(friend, chat_sink),
+                Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
                 Some(Command::AddFriend { steam_id }) => {
                     let _ = conn.send(emsg::CLIENT_ADD_FRIEND, &CMsgClientAddFriend { steamid_to_add: Some(steam_id), ..Default::default() });
                 }
@@ -4231,26 +4286,26 @@ async fn online(
                         sink(Event::SteamCollectionsSaved { save, delete, result });
                     });
                 }
-                Some(Command::LoadComments { steam_id, start }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadComments { steam_id, start }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::social::comments(web.as_deref().ok(), steam_id, start).await;
                     sink(Event::Comments { steam_id, result });
                 }),
-                Some(Command::LoadProfilePage { steam_id, language }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadProfilePage { steam_id, language }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::profile_page::load(web.as_deref().ok(), steam_id, &language).await;
                     sink(Event::ProfilePage { steam_id, result });
                 }),
-                Some(Command::LoadAliases { steam_id }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadAliases { steam_id }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::social::aliases(web.as_deref().ok(), steam_id).await;
                     sink(Event::Aliases { steam_id, result });
                 }),
-                Some(Command::ResolveProfileUrl { vanity }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::ResolveProfileUrl { vanity }) => st.with_web(chat_sink, move |web, sink| async move {
                     let vanity = vanity.to_ascii_lowercase();
                     let result = crate::social::resolve_vanity(web.as_deref().ok(), &vanity).await;
                     sink(Event::ProfileUrlResolved { vanity, result });
                 }),
                 Some(Command::ClearAliases) => {
                     let me = st.me;
-                    st.with_web(sink, move |web, sink| async move {
+                    st.with_web(chat_sink, move |web, sink| async move {
                         let result = match web {
                             Ok(w) => crate::social::clear_aliases(&w, me).await,
                             Err(e) => Err(e),
@@ -4276,7 +4331,7 @@ async fn online(
                     entry.nickname = st.nicknames.get(&steam_id).cloned();
                     sink(Event::Personas(vec![entry.clone()]));
                 }
-                Some(Command::BlockFriend { steam_id, block }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::BlockFriend { steam_id, block }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::social::block_user(&w, steam_id, block).await,
                         Err(e) => Err(e),
@@ -4361,7 +4416,7 @@ async fn online(
                         sink(Event::RecentPlayers(result));
                     });
                 }
-                Some(Command::PostComment { steam_id, text }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::PostComment { steam_id, text }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::social::post_comment(&w, steam_id, &text).await,
                         Err(e) => Err(e),
@@ -4375,7 +4430,7 @@ async fn online(
                 }),
                 Some(Command::DeleteComment { steam_id, comment_id }) => {
                     let conn = st.conn.clone();
-                    st.with_web(sink, move |web, sink| async move {
+                    st.with_web(chat_sink, move |web, sink| async move {
                     // Steam's comment service first (what its web pages use
                     // now), the old form endpoint if that fails.
                     let result = match crate::social::delete_comment_service(&conn, steam_id, comment_id).await {
@@ -5229,6 +5284,7 @@ async fn online(
                         hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
                         hb.tick().await;
                         chat_window = crate::chat_delivery::Window::new();
+                        community_floor = community_order();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { join_login = odin_stop::order(); }
                         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -5748,15 +5804,33 @@ impl Online {
         Ok(None)
     }
 
+    fn live_social(&self) -> bool {
+        social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
+    }
+
+    // Visibility is an independent user setting. Sending never calls set_persona
+    // or promotes Offline/Invisible to Online. The transport alone must be live.
+    fn may_deliver(&self, recipient: crate::ChatRecipient) -> bool {
+        let relationship = match recipient {
+            crate::ChatRecipient::Friend(to) => self.friends.get(&to).copied(),
+            crate::ChatRecipient::Group { .. } => None,
+        };
+        self.live_social() && social_recipient(recipient, relationship)
+    }
+
     fn send_message(&self, to: SteamId, text: String, sink: &Sink) {
+        if !self.may_deliver(crate::ChatRecipient::Friend(to)) {
+            sink(Event::ChatTextUnconfirmed);
+            return;
+        }
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(Self::send_direct_message(conn, sink, me, to, text));
     }
 
     fn send_chat_attachment(&self, recipient: crate::ChatRecipient, attachment: crate::ChatAttachment, sink: &Sink) {
         use crate::{ChatAttachment, ChatRecipient};
-        if self.link != Link::Online {
-            sink(Event::ChatAttachmentFailed("Steam is offline.".into()));
+        if !self.may_deliver(recipient) {
+            sink(Event::ChatAttachmentFailed("Chat attachment unavailable for this session or recipient.".into()));
             return;
         }
         let (conn, me) = (self.conn.clone(), self.me);
@@ -5789,6 +5863,10 @@ impl Online {
     }
 
     async fn send_direct_message(conn: Connection, sink: Sink, me: SteamId, to: SteamId, text: String) {
+        if to == 0 || me == 0 || conn.steam_id() != me || !conn.is_logged_on() || conn.is_closed() {
+            sink(Event::ChatTextUnconfirmed);
+            return;
+        }
         let r: Result<CFriendMessagesSendMessageResponse, _> = conn
             .call(
                 "FriendMessages.SendMessage#1",
@@ -8816,6 +8894,40 @@ mod invite_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn social_delivery_requires_the_live_owner_and_an_unblocked_destination() {
+        use super::{Link, Relationship, social_recipient, social_transport};
+        use crate::ChatRecipient::{Friend, Group};
+        assert!(social_transport(Link::Online, 7, 7, true));
+        for (link, me, peer, auth) in [
+            (Link::Offline, 7, 7, true), (Link::Reconnecting { attempt: 1, retry_in: 1 }, 7, 7, true),
+            (Link::Online, 0, 0, true), (Link::Online, 7, 8, true), (Link::Online, 7, 7, false),
+        ] {
+            assert!(!social_transport(link, me, peer, auth));
+        }
+        assert!(social_recipient(Friend(8), Some(Relationship::Friend)));
+        assert!(!social_recipient(Friend(0), None));
+        for relationship in [Relationship::Blocked, Relationship::Ignored] {
+            assert!(!social_recipient(Friend(8), Some(relationship)));
+        }
+        assert!(social_recipient(Group { group_id: 4, chat_id: 3 }, None));
+        assert!(!social_recipient(Group { group_id: 0, chat_id: 3 }, None));
+        assert!(!social_recipient(Group { group_id: 4, chat_id: 0 }, None));
+    }
+
+    #[test]
+    fn queued_community_request_cannot_move_to_another_viewer_or_transport() {
+        use super::{CommunityTarget, community_order, community_target, current_community_request};
+        let previous = community_order();
+        let floor = community_order();
+        let fresh = community_order();
+        let clear = community_target(&crate::Command::ClearAliases);
+        assert!(current_community_request(fresh, floor, true, clear));
+        assert!(!current_community_request(previous, floor, true, clear));
+        assert!(!current_community_request(fresh, floor, false, clear));
+        assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Profile(0))));
+    }
+
     #[test]
     fn cloud_operations_share_a_lock_only_for_the_same_account_and_app() {
         let guard = super::cloud_lock(10, 20).try_lock_owned().unwrap();

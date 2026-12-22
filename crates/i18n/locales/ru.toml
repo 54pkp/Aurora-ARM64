@@ -5672,3 +5672,5 @@
 "Trim produced an empty clip" = "В результате обрезки получился пустой клип"
 "Market region unavailable or restricted. Selling is disabled." = "Регион Торговой площадки недоступен или ограничен. Продажа отключена."
 "Wallet currency unavailable. Selling is disabled." = "Валюта кошелька недоступна. Продажа отключена."
+"Display update in progress; try again." = "Идёт обновление параметров экрана; повторите попытку."
+"Rotation" = "Поворот"

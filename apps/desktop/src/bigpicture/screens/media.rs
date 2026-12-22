@@ -1613,6 +1613,20 @@ fn control_id(index: usize) -> Id {
     Id::unique(("media-action", index))
 }
 
+/// Resolve only the two visible screenshot actions. The tentative geometry step
+/// can otherwise jump diagonally to a header, or leave the vertical default bar.
+fn screenshot_action_direction(focus: &mut crate::bigpicture::focus::Focus, share: bool, delete: bool) {
+    use crate::bigpicture::Dir;
+    let Some((source, Place::Page)) = focus.direction_source() else { return; };
+    let target = match focus.last_dir {
+        Some(Dir::Right) if delete && source == control_id(3) => control_id(3),
+        Some(Dir::Right) if share && delete && source == control_id(2) => control_id(3),
+        Some(Dir::Left) if share && delete && source == control_id(3) => control_id(2),
+        _ => return,
+    };
+    focus.redirect_direction(target);
+}
+
 fn media_tab_id(tab: MediaTab) -> Id {
     Id::unique(("media-tab", tab as u8))
 }
@@ -2722,6 +2736,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
+    if !bp.media.media_modal_open() {
+        screenshot_action_direction(&mut bp.focus, show_share, show_delete);
+    }
     let action_count = 3
         + usize::from(show_share)
         + usize::from(show_play)
@@ -2987,6 +3004,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
+    if !bp.media.media_modal_open() {
+        screenshot_action_direction(&mut bp.focus, show_share, show_delete);
+    }
     let (rec_active, rec_elapsed_secs) = {
         let mgr = RecordingManager::global()
             .lock()
@@ -4297,6 +4317,33 @@ mod tests {
         assert_eq!(gallery.pending_focus, Some(clip_trim_action_id()));
         gallery.apply_pending_focus(&mut bp.focus);
         assert_eq!(bp.focus.current, Some(clip_trim_action_id()));
+    }
+
+    #[test]
+    fn screenshot_actions_stay_on_the_bar_on_both_skin_layouts() {
+        use crate::bigpicture::Dir;
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(720., 400.));
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(control_id(2));
+            for (dir, expected) in [(None, 2), (Some(Dir::Right), 3),
+                (Some(Dir::Right), 3), (Some(Dir::Left), 2)] {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, dir, false);
+                    screenshot_action_direction(&mut bp.focus, true, true);
+                    let rect = |x, y| Rect::from_min_size(pos2(x, y), vec2(100., 42.));
+                    let del = if is_steam_skin(ui.ctx()) { rect(155., 155.) } else { rect(20., 210.) };
+                    for (id, bounds) in [(control_id(0), rect(295., 85.)), (control_id(2), rect(20., 155.)),
+                                         (control_id(3), del)] {
+                        assert!(!bp.focus.item(ui, id, bounds, screen, Place::Page).activated);
+                    }
+                    bp.focus.end(&[control_id(0)], control_id(0));
+                });
+                assert_eq!(bp.focus.current, Some(control_id(expected)));
+            }
+        }
     }
 
     #[test]

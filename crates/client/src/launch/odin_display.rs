@@ -19,45 +19,7 @@ use std::{
 
 const GAMESCOPE_WSI: &str = "ENABLE_GAMESCOPE_WSI";
 
-/// Wayland-specific Vulkan/WSI and Wine/SDL swapchain variables that must be
-/// stripped when launching an Xwayland game (unless explicitly set by the
-/// game's own Launch Options) so stale Wayland WSI state never leaks into X11.
-pub const WAYLAND_ONLY_WSI_VARS: &[&str] = &[
-    "DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER",
-    "WAYLANDDRV_PRIMARY_MONITOR",
-    "ENABLE_HDR_WSI",
-    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
-];
-
-/// X11/Xwayland-specific swapchain/GLX/Vulkan WSI variables that must be
-/// stripped when launching a native Wayland game (unless explicitly set by the
-/// game's own Launch Options).
-pub const XWAYLAND_ONLY_WSI_VARS: &[&str] = &[
-    "__GL_SYNC_TO_VBLANK",
-    "__GL_VRR_ALLOWED",
-    "MESA_GLX_FORCE_SWAPINTERVAL",
-    "VK_X11_OVERRIDE_MIN_IMAGE_COUNT",
-];
-
-/// Auto HDR and docked display graphics variables that must be preserved
-/// across wrapper composition, display routing, and session restoration.
-pub const PRESERVED_GRAPHICS_VARS: &[&str] = &[
-    "DXVK_HDR",
-    "PROTON_ENABLE_HDR",
-    "ENABLE_HDR_WSI",
-    "WINE_ENABLE_HDR",
-    "VK_HDR_ENABLE",
-    "WAYLANDDRV_PRIMARY_MONITOR",
-    "MESA_VK_WSI_PRESENT_MODE",
-    "DXVK_FRAME_RATE",
-    "DXVK_CONFIG",
-    "VKD3D_CONFIG",
-    "WINE_FULLSCREEN_FSR",
-    "WINE_FULLSCREEN_FSR_STRENGTH",
-    "WINE_FULLSCREEN_INTEGER_SCALING",
-    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
-    "TU_DEBUG",
-];
+pub use super::runtime_config::{PRESERVED_GRAPHICS_VARS, WAYLAND_ONLY_WSI_VARS, XWAYLAND_ONLY_WSI_VARS};
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -537,22 +499,10 @@ pub fn apply_wsi_policy(cmd: &mut Command) {
 /// opposite-backend WSI variables. Explicit per-game user overrides (`user_reserved`)
 /// are always respected.
 pub fn isolate_swapchain_env(cmd: &mut Command, route: Choice, user_reserved: impl Fn(&str) -> bool) {
-    match route {
-        Choice::Xwayland => {
-            for &key in WAYLAND_ONLY_WSI_VARS {
-                if !user_reserved(key) {
-                    cmd.env_remove(key);
-                }
-            }
+    for key in super::runtime_config::stale_wsi_keys(super::runtime_config::ProtonWaylandPreference::from_odin_choice(route)) {
+        if !user_reserved(key) {
+            cmd.env_remove(key);
         }
-        Choice::PreferWayland => {
-            for &key in XWAYLAND_ONLY_WSI_VARS {
-                if !user_reserved(key) {
-                    cmd.env_remove(key);
-                }
-            }
-        }
-        Choice::Unchanged => {}
     }
 }
 
@@ -560,23 +510,22 @@ pub fn isolate_swapchain_env(cmd: &mut Command, route: Choice, user_reserved: im
 /// overwriting Auto HDR, docked graphics, or explicit per-game user settings,
 /// while scrubbing stale opposite-backend Vulkan/WSI swapchain variables.
 pub fn apply_to_env_state(state: &mut LaunchEnvState, route: Choice, what: Support, profile: Option<&Path>) {
-    match route {
-        Choice::Xwayland => {
-            for &key in WAYLAND_ONLY_WSI_VARS {
-                state.apply_override(key, None);
-            }
-        }
-        Choice::PreferWayland => {
-            for &key in XWAYLAND_ONLY_WSI_VARS {
-                state.apply_override(key, None);
-            }
-        }
-        Choice::Unchanged => {}
-    }
+    apply_to_env_state_reserved(state, route, what, profile, |_| false);
+}
+
+/// The optional ownership predicate also protects explicit assignments whose value
+/// happens to equal the inherited value (provenance cannot be inferred from a map).
+pub fn apply_to_env_state_reserved(state: &mut LaunchEnvState, route: Choice, what: Support,
+    profile: Option<&Path>, explicitly_set: impl Fn(&str) -> bool) {
+    let reserved = |key: &str| explicitly_set(key)
+        || state.current_env().get(key) != state.baseline_env().get(key)
+        || state.active_wrappers().iter().any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key));
     let mut scratch = Command::new("/not-run");
     configure(&mut scratch, route, what, profile, |key| {
-        state.current_env().contains_key(key)
+        reserved(key) || (key != "WAYLANDDRV_PRIMARY_MONITOR" && state.current_env().contains_key(key))
     });
+    if scratch.get_envs().next().is_none() { return; }
+    isolate_swapchain_env(&mut scratch, route, reserved);
     for (key, value) in scratch.get_envs() {
         if let Some(key) = key.to_str() {
             state.apply_override(key, value.and_then(|v| v.to_str()).map(str::to_owned));
@@ -613,12 +562,14 @@ fn apply_scaling_preference(cmd: &mut Command, scaling: Option<crate::perf_profi
 
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
     let session = current_session();
-    apply_session_wsi_policy(cmd, session, env::var_os(GAMESCOPE_WSI).as_deref());
+    let user_reserved = |key: &str| opts.env.iter().any(|(k, _)| k == key)
+        || opts.wrapper.iter().any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key));
+    if !user_reserved(GAMESCOPE_WSI) {
+        apply_session_wsi_policy(cmd, session, env::var_os(GAMESCOPE_WSI).as_deref());
+    }
     if app.app_id == 0 || session != DisplaySession::OdinWayland { return; }
     let prefs = super::runtime_config::display_preferences(app.app_id);
     let route = driver_for(prefs, plan.proton_dir().is_some(), legacy_choice(app.app_id));
-    let user_reserved = |key: &str| opts.env.iter().any(|(k, _)| k == key)
-        || opts.wrapper.iter().any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key));
     apply_scaling_preference(cmd, prefs.scaling, |k| user_reserved(k) || env::var_os(k).is_some());
     // prefer_direct_scanout is a preference, not a license to reconfigure an output.
     if route == Choice::Unchanged
@@ -634,8 +585,9 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
         .then(fex_profile)
         .flatten();
     let set: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
-    isolate_swapchain_env(cmd, route, user_reserved);
-    let reserved = |key: &str| set.iter().any(|k| k == key) || env::var_os(key).is_some() || user_reserved(key);
+    let reserved = |key: &str| set.iter().any(|k| k == key) || user_reserved(key)
+        || (key != "WAYLANDDRV_PRIMARY_MONITOR" && env::var_os(key).is_some());
+    let mut selected = Command::new("/not-run");
     if is_arm64_native {
         if !reserved("SDL_VIDEODRIVER") && !reserved("SDL_VIDEO_DRIVER") {
             let video = if route == Choice::PreferWayland {
@@ -643,11 +595,17 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
             } else {
                 "x11"
             };
-            cmd.env("SDL_VIDEODRIVER", video).env("SDL_VIDEO_DRIVER", video);
+            selected.env("SDL_VIDEODRIVER", video).env("SDL_VIDEO_DRIVER", video);
         }
-        return;
+    } else {
+        configure(&mut selected, route, what, profile.as_deref(), reserved);
     }
-    configure(cmd, route, what, profile.as_deref(), reserved)
+    // Only scrub for a route we actually selected; fallback/explicit driver choices are opaque.
+    if selected.get_envs().next().is_none() { return; }
+    isolate_swapchain_env(cmd, route, |key| user_reserved(key) || set.iter().any(|k| k == key));
+    for (key, value) in selected.get_envs() {
+        if let Some(value) = value { cmd.env(key, value); }
+    }
 }
 
 #[cfg(test)]
@@ -996,6 +954,22 @@ mod tests {
     }
 
     #[test]
+    fn w31a_fex_unavailable_route_and_equal_user_override_keep_graphics_state() {
+        let key = "VK_X11_OVERRIDE_MIN_IMAGE_COUNT";
+        let baseline = BTreeMap::from([(key.into(), "3".into()), ("DXVK_HDR".into(), "1".into())]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        state.enter_game("native", &ComposedLaunch::default(), false);
+        apply_to_env_state(&mut state, Choice::PreferWayland, Support::TranslatedSdl, None);
+        assert_eq!(state.current_env(), &baseline); // missing FEX profile is a full fallback
+        apply_to_env_state_reserved(&mut state, Choice::PreferWayland, Support::TranslatedSdl,
+            Some(Path::new("profile")), |k| k == key);
+        assert_eq!(state.current_env().get(key), baseline.get(key));
+        assert_eq!(state.current_env().get("SDL_VIDEODRIVER").map(String::as_str), Some("wayland"));
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
+    }
+
+    #[test]
     fn swapchain_isolation_strips_opposite_backend_wsi_vars_on_wayland_xwayland_switch() {
         // Switching to an Xwayland game strips inherited Wayland-only WSI/swapchain vars
         // unless explicitly requested in the game's Launch Options.
@@ -1011,9 +985,9 @@ mod tests {
             .get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
             .collect();
-        assert_eq!(x11_envs.get("ENABLE_HDR_WSI"), Some(&None));
+        assert_eq!(x11_envs.get("ENABLE_HDR_WSI").and_then(|v| v.as_deref()), Some("1"));
         assert_eq!(x11_envs.get("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"), Some(&None));
-        assert_eq!(x11_envs.get("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY"), Some(&None));
+        assert_eq!(x11_envs.get("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY").and_then(|v| v.as_deref()), Some("1"));
         // Explicitly reserved user override and non-Wayland-only graphics vars are kept.
         assert_eq!(x11_envs.get("WAYLANDDRV_PRIMARY_MONITOR").and_then(|v| v.as_deref()), Some("DSI-1"));
         assert_eq!(x11_envs.get("DXVK_HDR").and_then(|v| v.as_deref()), Some("1"));
@@ -1051,15 +1025,14 @@ mod tests {
 
         state.enter_game("steam:xwayland", &empty, true);
         apply_to_env_state(&mut state, Choice::Xwayland, Support::ProtonWayland, None);
-        assert!(!state.current_env().contains_key("ENABLE_HDR_WSI"));
-        assert!(!state.current_env().contains_key("WAYLANDDRV_PRIMARY_MONITOR"));
+        assert_eq!(state.current_env().get("ENABLE_HDR_WSI"), baseline.get("ENABLE_HDR_WSI"));
+        assert_eq!(state.current_env().get("WAYLANDDRV_PRIMARY_MONITOR"), baseline.get("WAYLANDDRV_PRIMARY_MONITOR"));
         assert!(!state.current_env().contains_key("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"));
         assert_eq!(state.current_env().get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
 
         let mut child = Command::new("/not-run");
         state.apply_to_command(&mut child);
-        assert!(child.get_envs().any(|(k, v)| k == "ENABLE_HDR_WSI" && v.is_none()));
-        assert!(child.get_envs().any(|(k, v)| k == "WAYLANDDRV_PRIMARY_MONITOR" && v.is_none()));
+        assert!(!child.get_envs().any(|(k, _)| k == "ENABLE_HDR_WSI" || k == "WAYLANDDRV_PRIMARY_MONITOR"));
 
         state.exit_game();
         assert_eq!(state.current_env(), &baseline);

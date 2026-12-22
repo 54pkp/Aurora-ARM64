@@ -188,6 +188,13 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     {
         bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
     }
+    if let Some(message) = panel_change_notice(ctx) {
+        f.actions.push(Action::Toast(message));
+    }
+    #[cfg(target_os="linux")]
+    if let Some(message)=ctx.data_mut(|d|d.remove_temp::<String>(Id::unique("display-route-notice"))) {
+        f.actions.push(Action::Toast(message));
+    }
     let color_settings = bp.settings.color_engine.settings.sanitized();
     let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard);
     let preset_idx = color_pass::ColorPreset::ALL
@@ -323,16 +330,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
                 let next = rates[change.index(rates.len(), idx)];
                 if f.app.demo || next == cur { return; }
-                let result=panel_refresh::PanelRefreshStore::global().lock()
-                    .map_err(|_| std::io::Error::other("panel refresh state unavailable"))
-                    .and_then(|mut store| saved_display::commit(&mut *store,|candidate|candidate.set_baseline(next)));
-                match result {
-                    Ok(()) => {
-                        bp.settings.panel_refresh_rate=Some(next);
-                        spawn_panel_refresh(f,next);
-                    }
-                    Err(error)=>display_save_error(f.actions,t!("Could not save the display refresh rate."),error),
-                }
+                spawn_panel_refresh(f,next);
             }),
         ),
         choice(
@@ -562,6 +560,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Mode(id,change.item(&modes,mode)));
                 })));
         }
+    }
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
+        live_output_rows(&mut out, f, ctx);
     }
     if !bp.in_game() {
         out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
@@ -905,31 +907,195 @@ pub(super) fn start_panel_cal_probe(
     rx
 }
 
+#[derive(Default)]
+struct PanelChange { pending: bool, notice: Option<String> }
+static PANEL_CHANGE: std::sync::Mutex<PanelChange> =
+    std::sync::Mutex::new(PanelChange { pending: false, notice: None });
+
+fn panel_change_notice(ctx: &egui::Context) -> Option<String> {
+    let mut change = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    if change.pending { ctx.request_repaint_after(Duration::from_millis(100)); }
+    change.notice.take()
+}
+
+// Applying and then saving is a transaction. Do not change the saved baseline
+// on an IPC refusal, an unverified readback, or while a game owns the output.
 pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
-    #[cfg(target_os = "linux")]
-    {
-        f.app._rt.spawn_blocking(move || {
-            let _ = panel_refresh::apply_odin3_refresh_rate(rate);
-        });
+    let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.pending || f.app.demo { return; }
+    let playing = f.app.state.playing.is_some();
+    state.pending = true;
+    drop(state);
+    f.app._rt.spawn_blocking(move || {
+        let result = (|| -> Result<(), String> {
+            let save = || panel_refresh::PanelRefreshStore::global().lock()
+                .map_err(|_| "Panel refresh preferences unavailable.".to_owned())
+                .and_then(|mut store| saved_display::commit(&mut *store, |s| s.set_baseline(rate))
+                    .map_err(|_| t!("Could not save the display refresh rate.").to_string()));
+            #[cfg(target_os = "linux")]
+            if !playing && (dock_profile::live_dock_session() || (std::env::var_os("SWAYSOCK").is_none()
+                && std::env::var_os("KDE_FULL_SESSION").is_some() && panel_refresh::probe_live_odin3_refresh_rate().is_some())) {
+                use display_ergonomics::live_output::change;
+                let probe = panel_refresh::probe_live_odin3_refresh_rate;
+                let apply = |value| panel_refresh::apply_odin3_refresh_rate(value).is_ok();
+                let previous = probe().ok_or("Current panel mode unknown; no setting applied.")?;
+                change(previous,rate,probe,apply).map_err(str::to_owned)?;
+                if let Err(error) = save() {
+                    return match change(rate,previous,probe,apply) {
+                        Ok(()) => Err(format!("{error} Previous panel mode restored.")),
+                        Err(detail) => Err(format!("{error} {detail}")),
+                    };
+                }
+                return Ok(());
+            }
+            let _ = playing;
+            // Off hardware these are saved preferences, not a successful live switch.
+            save()
+        })();
+        let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending=false;
+        state.notice=result.err();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct OutputCache {
+    pending: bool,
+    at: Option<Instant>,
+    outputs: Vec<display_ergonomics::live_output::Output>,
+    notice: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
+    display_ergonomics::live_output::Identity,
+    display_ergonomics::live_output::Property,
+    display_ergonomics::live_output::Property,
+)>) {
+    use display_ergonomics::live_output;
+    let key = Id::unique("display-live-output-snapshot");
+    let start = ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<OutputCache>(key);
+        if cache.pending || (change.is_none() && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))) {
+            return false;
+        }
+        cache.pending = true;
+        true
+    });
+    if !start {
+        if change.is_some() { f_busy_notice(ctx); }
+        return;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, rate);
+    let ctx = ctx.clone();
+    f.app._rt.spawn_blocking(move || {
+        let notice = change.and_then(|(id, old, new)| live_output::apply(&id,old,new).err().map(str::to_owned));
+        let outputs = live_output::snapshot();
+        ctx.data_mut(|d| d.insert_temp(key,OutputCache{ pending:false, at:Some(Instant::now()), outputs, notice }));
+        ctx.request_repaint();
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn f_busy_notice(ctx: &egui::Context) {
+    ctx.data_mut(|d|d.insert_temp(Id::unique("display-live-busy-notice"),true));
+    ctx.request_repaint();
+}
+
+#[cfg(target_os = "linux")]
+fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
+    use display_ergonomics::live_output::{Property,ROTATIONS};
+    sample_outputs(f,ctx,None);
+    if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("display-live-busy-notice"))).unwrap_or(false) {
+        f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
+    }
+    let key=Id::unique("display-live-output-snapshot");
+    let outputs=ctx.data_mut(|d| {
+        let cache=d.get_temp_mut_or_default::<OutputCache>(key);
+        if let Some(notice)=cache.notice.take() { f.actions.push(Action::Toast(notice)); }
+        cache.outputs.clone()
+    });
+    for output in outputs {
+        let id=output.id;
+        let name=&id.0;
+        let mode=output.mode.map(|(w,h,r)|format!("{w} × {h} @ {:.3} Hz",f64::from(r)/1000.0))
+            .unwrap_or_else(||t!("Unknown").to_owned());
+        let scale=output.scale.map(|s|format!("{s:.2}×")).unwrap_or_else(||t!("Unknown").to_owned());
+        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:format!("{mode} · {scale}")});
+        if let Some(old)=output.rotation {
+            let at=ROTATIONS.iter().position(|v|*v==old).unwrap_or(0);
+            let target=id.clone();
+            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), "", old.to_owned(),
+                at==0, at+1==ROTATIONS.len(), menu_step(ROTATIONS, Some(at), move |_,f,ctx,change| {
+                    let new=change.item(&ROTATIONS,old);
+                    sample_outputs(f,ctx,Some((target,Property::Rotation(old),Property::Rotation(new))));
+                })));
+        }
+        if let Some(old)=output.vrr.filter(|_|output.vrr_capable) {
+            let target=id.clone();
+            rows.push(toggle(format!("disp-vrr-{name}"), &format!("{name} · VRR"), "", old,
+                act(move |_,f,ctx| {
+                    sample_outputs(f,ctx,Some((target,Property::Vrr(old),Property::Vrr(!old))));
+                })));
+        } else {
+            rows.push(Row::Info{label:format!("{name} · VRR"),value:match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") }.into()});
+        }
     }
 }
 
 #[cfg(target_os="linux")]
 fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit) {
+    // Keep one owner of apply/readback/rollback. A previous click must not
+    // restore its old settings over a newer edit for the same connector.
+    static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if APPLYING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+        f_busy_notice(ctx);
+        return;
+    }
     let (tx,rx)=std::sync::mpsc::channel();
     bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
     let rev=bp.settings.dock_revision;
     ctx.data_mut(|d|d.insert_temp(Id::unique("display-edit-awaiting-save"),rev));
-    dock_profile::enqueue_dock_edit(edit);
     bp.settings.dock_rx=Some(rx);
     let ctx=ctx.clone();
-    f.app._rt.spawn_blocking(move ||{
-        let (dock,probes)=dock_profile::refresh_dock_linux();
-        let _=tx.send((rev,dock,probes));
+    f.app._rt.spawn_blocking(move || {
+        use display_ergonomics::live_output::snapshot;
+        let id=match &edit {
+            dock_profile::DockEdit::Mode(id,_) | dock_profile::DockEdit::Scale(id,_) => id.clone()
+        };
+        let previous=dock_profile::DockStateMachine::load_from_disk().active_plan().clone();
+        let before=snapshot().into_iter().find(|out|out.id.0==id);
+        let old_valid=before.as_ref().is_some_and(|out|out.mode.is_some_and(|(w,h,mhz)|
+            w==previous.display_mode.width && h==previous.display_mode.height &&
+            mhz.abs_diff(previous.display_mode.refresh_hz.saturating_mul(1000))<500)
+            && out.scale.is_some() && out.id.1.iter().any(|s|!s.is_empty() && s!="Unknown"))
+            && previous.connector_id==id && matches!(previous.mode_state,dock_profile::DockMode::Docked{..});
+        dock_profile::enqueue_dock_edit(edit);
+        let mut result=dock_profile::refresh_dock_linux();
+        let mut notice=None;
+        let receipt=dock_profile::dock_receipt();
+        if receipt.detail.contains("fallback:") || receipt.detail.contains("fallback failed:")
+            || saved_display::dock_save_failed(&receipt.detail) {
+            notice=Some(receipt.detail.clone());
+            if let Some(old)=before.filter(|_|old_valid)
+                && snapshot().iter().any(|out|out.id==old.id) {
+                // The dock worker independently rechecks connector, advertised mode,
+                // exact refresh and supported scaling, and retains its DSI fallback.
+                dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Mode(id.clone(),previous.display_mode));
+                dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Scale(id,previous.scaling));
+                result=dock_profile::refresh_dock_linux();
+                let restored=snapshot().iter().any(|out|out.id==old.id && out.mode==old.mode
+                    && out.scale.zip(old.scale).is_some_and(|(a,b)|(a-b).abs()<=1.0/120.0))
+                    && result.0.active_plan().connector_id==old.id.0;
+                notice=Some(format!("{}; {}",receipt.detail, if restored {"previous external mode restored"} else {"previous external mode not confirmed"}));
+            }
+        }
+        if let Some(message)=notice {
+            ctx.data_mut(|d|d.insert_temp(Id::unique("display-route-notice"),message));
+        }
+        let _=tx.send((rev,result.0,result.1));
+        APPLYING.store(false,Ordering::Release);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
 }

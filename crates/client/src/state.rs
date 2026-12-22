@@ -233,6 +233,38 @@ impl State {
         }
     }
 
+    // Viewer-specific caches are not authoritative offline, even when their
+    // keys name a friend, room, or profile rather than the current viewer.
+    fn retire_private_social(&mut self) {
+        self.family = None;
+        self.family_running = None;
+        self.family_action = None;
+        self.session_coplay.clear();
+        self.recent_players = None;
+        self.groups.clear();
+        // These keys identify the subject or cursor, not the viewer.
+        self.hub = Default::default();
+        self.profiles.clear();
+        self.profile_pages.clear();
+        self.comments.clear();
+        self.showcases.clear();
+        self.aliases.clear();
+        self.vanity_ids.clear();
+        self.badges.clear();
+        self.reviews.clear();
+        self.card_sets.clear();
+        self.chats.clear();
+        self.unread.clear();
+        self.typing.clear();
+        self.chat_groups.clear();
+        self.group_messages.clear();
+        self.group_more_history.clear();
+        self.group_invite_previews.clear();
+        self.group_invite_links.clear();
+        self.group_bans.clear();
+        self.group_member_search.clear();
+    }
+
     pub fn apply(&mut self, e: &Event) {
         match e {
             Event::Connecting => {
@@ -246,13 +278,10 @@ impl State {
             }
             Event::GuardCodeRejected(msg) => self.guard_error = Some(msg.clone()),
             Event::LoginCancelled => {
-                self.notification_access = None;
-                self.inventory_access = None;
-                self.family_running = None;
-                self.retire_wallet();
-                self.phase = Phase::LoggedOut;
-                self.guard_error = None;
-                self.last_error = None;
+                *self = State {
+                    playing_revision: self.playing_revision.wrapping_add(1),
+                    ..Default::default()
+                };
             }
             Event::LoginFailed(msg) => {
                 *self = State {
@@ -274,36 +303,14 @@ impl State {
                     self.notifications = None;
                     self.cart = None;
                 }
-                if self.steam_id != *steam_id {
+                if self.steam_id != *steam_id || (self.account == "demo") != (account == "demo") {
                     self.playing_revision = self.playing_revision.wrapping_add(1);
                     // A direct identity replacement need not include LoggedOut.
                     // Keep transport/link and unrelated background jobs intact.
                     self.friends.clear();
                     self.personas.clear();
                     self.persona_name.clear();
-                    self.recent_players = None;
-                    self.groups.clear();
-                    // These keys identify the subject or cursor, not the viewer.
-                    self.hub = Default::default();
-                    self.profiles.clear();
-                    self.profile_pages.clear();
-                    self.comments.clear();
-                    self.showcases.clear();
-                    self.aliases.clear();
-                    self.vanity_ids.clear();
-                    self.badges.clear();
-                    self.reviews.clear();
-                    self.card_sets.clear();
-                    self.chats.clear();
-                    self.unread.clear();
-                    self.typing.clear();
-                    self.chat_groups.clear();
-                    self.group_messages.clear();
-                    self.group_more_history.clear();
-                    self.group_invite_previews.clear();
-                    self.group_invite_links.clear();
-                    self.group_bans.clear();
-                    self.group_member_search.clear();
+                    self.retire_private_social();
                     self.notifications = None;
                     self.reset_account_catalog();
                     self.offline_playtime.clear();
@@ -316,8 +323,6 @@ impl State {
                         self.downloads.clear();
                         self.download_queue.clear();
                     }
-                    self.family = None;
-                    self.family_action = None;
                 }
                 self.phase = Phase::LoggedIn;
                 self.steam_id = *steam_id;
@@ -513,7 +518,7 @@ impl State {
             },
             Event::LicenseList(r) => self.licenses = Some(r.clone()),
             Event::Family { steam_id, result } => {
-                if self.phase == Phase::LoggedIn && self.steam_id == *steam_id {
+                if self.phase == Phase::LoggedIn && self.online() && self.steam_id != 0 && self.steam_id == *steam_id {
                     let next_id = result
                         .as_ref()
                         .ok()
@@ -573,6 +578,9 @@ impl State {
                 }
             }
             Event::FamilyAction(r) => {
+                if self.phase != Phase::LoggedIn || self.steam_id == 0 || !self.online() {
+                    return;
+                }
                 let seq = self.family_action.as_ref().map_or(1, |(s, _)| s.saturating_add(1));
                 self.family_action = Some((seq, r.clone()));
             }
@@ -1130,6 +1138,9 @@ impl State {
                     self.group_member_search.clear();
                 }
                 self.link = *l;
+                if *l == crate::Link::Offline {
+                    self.retire_private_social();
+                }
                 if !self.online() {
                     self.notification_access = None;
                     self.inventory_access = None;
@@ -1927,6 +1938,35 @@ mod family_tests {
             ..Default::default()
         };
         Event::Family { steam_id, result: Ok(FamilyStatus { family: Some(family), ..Default::default() }) }
+    }
+
+    #[test]
+    fn retired_viewer_drops_family_actions_and_private_social_caches() {
+        let login = |steam_id| Event::LoggedIn { steam_id, account: String::from("fixture") };
+        for boundary in [
+            Event::LoginCancelled, Event::LoginFailed("fixture".into()),
+            Event::LoggedOut { reason: "fixture".into() }, Event::Link(crate::Link::Offline), login(30),
+        ] {
+            let mut state = State::default();
+            state.apply(&login(20));
+            state.apply(&snapshot(20));
+            state.apply(&Event::FamilyAction(Err("fixture".into())));
+            state.apply(&Event::FamilyRunningApps { steam_id: 20, family_id: 5, apps: vec![] });
+            state.chats.insert(8, vec![]);
+            state.chat_groups.insert(4, ChatGroup { id: 4, ..Default::default() });
+            state.aliases.insert(8, Ok(vec![]));
+            state.session_coplay.push((8, 10, 123));
+            assert!(state.family.is_some() && state.family_running.is_some() && state.family_action.is_some());
+            state.apply(&boundary);
+            state.apply(&snapshot(20));
+            assert!(state.family.is_none() && state.family_running.is_none() && state.family_action.is_none());
+            assert!(!state.chats.contains_key(&8) && state.chat_groups.is_empty());
+            assert!(!state.aliases.contains_key(&8) && state.session_coplay.is_empty());
+            if state.steam_id != 30 {
+                state.apply(&Event::FamilyAction(Err("late".into())));
+                assert!(state.family_action.is_none());
+            }
+        }
     }
 
     #[test]

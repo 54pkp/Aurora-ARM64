@@ -461,7 +461,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G05.01 | 列出可用Proton版本 | 通过 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G05.02 | 取消工具指定不改官方配置 | 通过 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G05.03 | 实际进程使用指定工具 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| G05.04 | 指定工具缺失时提示 | 受阻 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 实机兼容工具齐全且只读禁删 |
+| G05.04 | 指定工具缺失时提示 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `The Witness (210970)` 临时指定不存在工具 `agy-missing-proton-qa8` 启动立即弹出清晰中英双语诊断弹窗且按 `B` 干净恢复 |
 | G05.05 | 传递自定义启动参数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G05.06 | 注入自定义环境变量 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G05.07 | 清除变量后不残留 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -554,7 +554,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G15.05 | 关闭后无误报 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G15.06 | 关闭后不上传 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G15.07 | 启动前下载 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
-| G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G15.08 | 退出后上传 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `VVVVVV (70300)` 启动退出弹出 `VVVVVV 的存档已上传至 Steam 云`，私有云缓存 `70300.json` 4 份文件 SHA-1 确认、`cloud-pending.json` 清空为 `[]`，0 改官方 `remotecache.vdf` |
 | G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G16.01 | 识别双端改动 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 Mock-Cloud E2E 准确识别 `2 conflicting files` |
 | G16.02 | 显示两端时间 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · `w15-09-baba-cloud-ts.jpg`：云冲突弹窗完整显示中文时间戳「2026年12月22日, 02:26」，无截断。 |
@@ -783,7 +783,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D04.06 | 重载取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | D04.07 | 排序持久化 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | D04.08 | 真实启停 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
-| D04.09 | 真实重载 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
+| D04.09 | 真实重载 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `QAM → Decky → 管理插件 → Tech Collections → 重新加载插件` 弹出确认框（默认焦 `< 取消`），确认后返回回执 `Decky Loader 已确认更改。` |
 | D04.10 | 升级 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
 | D04.11 | 失败回滚 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
 | D04.12 | 加载失败隔离 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺故障样本 |

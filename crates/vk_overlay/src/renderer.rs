@@ -140,6 +140,47 @@ pub struct OverlayRenderer {
     retired_tex: Vec<(u64, Texture)>,
 }
 
+// A new VkSwapchainKHR has its own immutable extent and image handles. Build only
+// from a complete enumeration; never reuse images from the old chain or a partial fill.
+fn enumerate_images(mut query: impl FnMut(&mut u32, *mut VkImage) -> VkResult) -> Option<Vec<VkImage>> {
+    const INCOMPLETE: VkResult = 5;
+    for _ in 0..3 {
+        let mut count = 0;
+        if query(&mut count, ptr::null_mut()) != VK_SUCCESS || !(1..=1024).contains(&count) { return None; }
+        let mut images = vec![0; count as usize];
+        match query(&mut count, images.as_mut_ptr()) {
+            INCOMPLETE => continue,
+            VK_SUCCESS if count != 0 && count as usize <= images.len() => {
+                images.truncate(count as usize);
+                return (!images.contains(&0)).then_some(images);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Geometry is in points. Cull against the *current swapchain* pixel extent, using
+// the same scissor for the decision to submit and for the draw itself.
+fn visible_scissor(clip: [f32; 4], scale: f32, width: u32, height: u32) -> Option<VkRect2D> {
+    if !scale.is_finite() || scale <= 0.0 || !clip.iter().all(|v| v.is_finite())
+        || clip[0] >= clip[2] || clip[1] >= clip[3] { return None; }
+    let scale = scale.max(0.1);
+    let left = (clip[0] * scale).floor().clamp(0.0, width as f32) as i32;
+    let top = (clip[1] * scale).floor().clamp(0.0, height as f32) as i32;
+    let right = (clip[2] * scale).ceil().clamp(0.0, width as f32) as i32;
+    let bottom = (clip[3] * scale).ceil().clamp(0.0, height as f32) as i32;
+    (left < right && top < bottom).then_some(VkRect2D {
+        offset: VkOffset2D { x: left, y: top },
+        extent: VkExtent2D { width: right.saturating_sub(left) as u32, height: bottom.saturating_sub(top) as u32 },
+    })
+}
+
+fn frame_visible(frame: &Frame, width: u32, height: u32, has_texture: impl Fn(u64) -> bool) -> bool {
+    frame.meshes.iter().any(|mesh| mesh.vertices.len() >= VERTEX_SIZE * 3 && mesh.indices.len() >= 3
+        && has_texture(mesh.texture) && visible_scissor(mesh.clip, frame.pixels_per_point, width, height).is_some())
+}
+
 impl OverlayRenderer {
     pub unsafe fn new(
         device: VkDevice,
@@ -152,16 +193,9 @@ impl OverlayRenderer {
         width: u32,
         height: u32,
     ) -> Option<Self> {
+        if width == 0 || height == 0 || swapchain == 0 { return None; }
         let get_images = dd.get_swapchain_images?;
-        let mut count = 0u32;
-        if unsafe { get_images(device, swapchain, &mut count, ptr::null_mut()) } != VK_SUCCESS || count == 0 {
-            return None;
-        }
-        let mut images = vec![0u64; count as usize];
-        if unsafe { get_images(device, swapchain, &mut count, images.as_mut_ptr()) } != VK_SUCCESS {
-            return None;
-        }
-        images.truncate(count as usize);
+        let images = enumerate_images(|n, out| unsafe { get_images(device, swapchain, n, out) })?;
 
         // Command pool
         let cp_ci = VkCommandPoolCreateInfo {
@@ -782,8 +816,8 @@ impl OverlayRenderer {
         }
         if unsafe { (self.dd.bind_image_memory)(self.device, image, mem, 0) } != VK_SUCCESS {
             unsafe {
-                (self.dd.free_memory)(self.device, mem, ptr::null());
                 (self.dd.destroy_image)(self.device, image, ptr::null());
+                (self.dd.free_memory)(self.device, mem, ptr::null());
             }
             return None;
         }
@@ -806,8 +840,8 @@ impl OverlayRenderer {
         let mut view = 0u64;
         if unsafe { (self.dd.create_image_view)(self.device, &iv_ci, ptr::null(), &mut view) } != VK_SUCCESS {
             unsafe {
-                (self.dd.free_memory)(self.device, mem, ptr::null());
                 (self.dd.destroy_image)(self.device, image, ptr::null());
+                (self.dd.free_memory)(self.device, mem, ptr::null());
             }
             return None;
         }
@@ -822,8 +856,8 @@ impl OverlayRenderer {
         if unsafe { (self.dd.allocate_descriptor_sets)(self.device, &ds_ai, &mut set) } != VK_SUCCESS {
             unsafe {
                 (self.dd.destroy_image_view)(self.device, view, ptr::null());
-                (self.dd.free_memory)(self.device, mem, ptr::null());
                 (self.dd.destroy_image)(self.device, image, ptr::null());
+                (self.dd.free_memory)(self.device, mem, ptr::null());
             }
             return None;
         }
@@ -861,7 +895,11 @@ impl OverlayRenderer {
         if idx >= self.slots.len() {
             return (None, take_shot.then_some(Err(())));
         }
-        let has_meshes = frame.is_some_and(|f| !f.meshes.is_empty());
+        // A present with no drawable triangle must not wait/reset fences, re-record the
+        // command buffer or consume the application's semaphores just to issue an empty pass.
+        let frame = frame.filter(|f| frame_visible(f, self.width, self.height,
+            |id| !tex_ops.is_empty() || self.textures.contains_key(&id)));
+        let has_meshes = frame.is_some();
         if !has_meshes && tex_ops.is_empty() && !take_shot {
             return (None, None);
         }
@@ -1192,7 +1230,7 @@ impl OverlayRenderer {
         self.slots[idx].staging = new_staging;
 
         // 2. Upload (only when frame changed) & draw meshes
-        if let Some(frame) = frame {
+        if let Some(frame) = frame.filter(|f| frame_visible(f, self.width, self.height, |id| self.textures.contains_key(&id))) {
             let mesh_totals = (|| -> Option<(usize, usize)> {
                 let mut tv = 0usize;
                 let mut ti = 0usize;
@@ -1338,15 +1376,7 @@ impl OverlayRenderer {
                             let icount = m.indices.len() as u32;
                             if vcount > 0 && icount > 0 {
                                 if let Some(tex) = self.textures.get(&m.texture) {
-                                    let min_x = (m.clip[0] * ppp).floor().clamp(0.0, self.width as f32) as i32;
-                                    let min_y = (m.clip[1] * ppp).floor().clamp(0.0, self.height as f32) as i32;
-                                    let max_x = (m.clip[2] * ppp).ceil().clamp(0.0, self.width as f32) as i32;
-                                    let max_y = (m.clip[3] * ppp).ceil().clamp(0.0, self.height as f32) as i32;
-                                    if max_x > min_x && max_y > min_y {
-                                        let sc = VkRect2D {
-                                            offset: VkOffset2D { x: min_x, y: min_y },
-                                            extent: VkExtent2D { width: (max_x - min_x) as u32, height: (max_y - min_y) as u32 },
-                                        };
+                                    if let Some(sc) = visible_scissor(m.clip, frame.pixels_per_point, self.width, self.height) {
                                         unsafe {
                                             (self.dd.cmd_set_scissor)(cmd, 0, 1, &sc);
                                             (self.dd.cmd_bind_descriptor_sets)(
@@ -1786,6 +1816,44 @@ pub(crate) mod tests {
                 Texture { image: 201, mem: 202, view: 203, set: 204, width: 8, height: 8, linear: false },
             )],
         }
+    }
+
+    #[test]
+    fn w31a_rebuild_never_publishes_a_partial_image_list() {
+        let mut fills = 0;
+        let images = enumerate_images(|n, dst| {
+            if dst.is_null() { *n = if fills == 0 { 1 } else { 2 }; return VK_SUCCESS; }
+            fills += 1;
+            if fills == 1 { unsafe { dst.write(11) }; return 5; }
+            unsafe { dst.write(21); dst.add(1).write(22); }
+            VK_SUCCESS
+        });
+        assert_eq!(images, Some(vec![21, 22]));
+        assert!(enumerate_images(|_, _| VK_ERROR_OUT_OF_DATE_KHR).is_none());
+        assert!(enumerate_images(|n, p| { *n = 1; if p.is_null() { VK_SUCCESS } else { 5 } }).is_none());
+        assert!(enumerate_images(|n, _| { *n = 0; VK_SUCCESS }).is_none());
+    }
+
+    #[test]
+    fn w31a_idle_clipped_and_missing_texture_frames_bypass_gpu_work() {
+        let c = MockCounters::new(VK_SUCCESS);
+        let mut r = mock_renderer(&c);
+        let make = |clip, scale, tex| Arc::new(Frame {
+            pixels_per_point: scale,
+            meshes: vec![crate::wire::Mesh { clip, texture: tex, vertices: vec![0; VERTEX_SIZE * 3], indices: vec![0, 1, 2] }],
+        });
+        for frame in [
+            make([0.0, 0.0, 0.0, 1.0], 1.0, 0), make([1280.0, 720.0, 1400.0, 800.0], 1.0, 0),
+            make([1.0, 1.0, 2.0, 2.0], f32::NAN, 0), make([0.0, 0.0, 8.0, 8.0], 1.5, 99),
+        ] {
+            assert_eq!(unsafe { r.process_present(ptr::null_mut(), 0, &[], Some(&frame), vec![], false) }, (None, None));
+        }
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), 0);
+        let clip = [600.0, 0.0, 800.0, 100.0];
+        let sc = visible_scissor(clip, 1.5, 1000, 720).unwrap();
+        assert_eq!((sc.offset.x, sc.extent.width), (900, 100));
+        assert!(visible_scissor(clip, 1.5, 800, 720).is_none());
+        assert!(visible_scissor(clip, 1.0, 800, 720).is_some());
     }
 
     #[test]

@@ -314,10 +314,28 @@ struct SectionState {
 const OUTPUT_CHOICE_HEIGHT: f32 = 88.0;
 const STEAM_QAM_FADE: f32 = 16.0;
 const STEAM_QAM_REVEAL_MARGIN: f32 = 28.0;
-const STEAM_QAM_BOTTOM_SPACE: f32 = 40.0;
+const STEAM_QAM_BOTTOM_SPACE: f32 = STEAM_QAM_REVEAL_MARGIN + STEAM_QAM_FADE;
+
+// Native Decky notes are not buttons. Associate their measured end with the
+// preceding action for this paint pass only, without registering a focus item.
+#[cfg(any(test, target_os = "linux"))]
+fn steam_footer_extent(rows: &mut DrawerRows<'_>, anchor: Id) {
+    if !rows.ui.ctx().data(|d| d.get_temp::<super::steam_skin_switch::ActiveSkin>(
+        Id::unique("aurora_active_skin")).is_some_and(|skin| skin.is_steam_game_mode())) {
+        return;
+    }
+    rows.ui.ctx().data_mut(|d| d.insert_temp(
+        Id::unique("decky-visible-footer"), Some((anchor, rows.y)),
+    ));
+    rows.y += STEAM_QAM_FADE * rows.s;
+}
+
+fn take_steam_footer(ctx: &egui::Context) -> Option<(Id, f32)> {
+    ctx.data_mut(|d| d.remove_temp::<Option<(Id, f32)>>(Id::unique("decky-visible-footer")).flatten())
+}
 
 impl SectionState {
-    fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool) {
+    fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool, footer: Option<(Id, f32)>) {
         let (Some(id), Some((row, Place::Page))) = (self.focus.current, self.focus.focused()) else {
             self.steam_manual_row = None;
             return;
@@ -331,7 +349,9 @@ impl SectionState {
         }
         self.steam_manual_row = None;
         let top = row.top() - viewport.top() + self.scroll.pos;
-        self.scroll.reveal(top, top + row.height(), viewport.height(), STEAM_QAM_REVEAL_MARGIN * scale);
+        let bottom = footer.filter(|(anchor, _)| *anchor == id)
+            .map_or(row.bottom(), |(_, y)| y.max(row.bottom()));
+        self.scroll.reveal(top, top + bottom - row.top(), viewport.height(), STEAM_QAM_REVEAL_MARGIN * scale);
         self.scroll.clamp(content_height, viewport.height());
     }
 }
@@ -1409,10 +1429,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     {
         section.focus.ring_around_clipped(rect, 12.0 * s, body_clip);
     }
+    let footer = take_steam_footer(body_ui.ctx());
     if steam_skin && active && !close {
         let wheel = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
             && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-        section.reveal_steam_row(viewport, height, s, input.stick != 0.0 || wheel);
+        section.reveal_steam_row(viewport, height, s, input.stick != 0.0 || wheel, footer);
     }
     scroll_body(
         &body_ui,
@@ -5444,6 +5465,56 @@ fn w18_qam_default_heading_seam_is_quiet_and_high_contrast_keeps_visible_divider
 
 #[cfg(test)]
 #[test]
+fn decky_review_and_eight_row_preview_show_trailing_notes_at_1080p_150_percent() {
+    use super::steam_skin_switch::ActiveSkin;
+    let scale = 1.5;
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+    let mut view = rail::compute_qam_layout(screen, scale, 1., true).viewport;
+    view.max.y = qam_viewport_bottom(true, view.bottom(), view.top(), view.top(), scale);
+    let theme = Theme::daylight();
+    for count in [1usize, 8] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let anchor = qa_id("footer-test").with(count - 1);
+        let mut section = SectionState::default();
+        for frame in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let body = clipped_child(ui, view, view);
+                section.focus.begin(&body, None, false);
+                section.focus.current = Some(anchor);
+                let origin = view.top() - section.scroll.pos;
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut section.focus, clip: view,
+                    span: Rangef::new(view.left() + 18. * scale, view.right() - 18. * scale),
+                    y: origin + view.height() - 50. * scale, s: scale,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                for i in 0..count {
+                    let _ = rows.button(qa_id("footer-test").with(i), icons::CHECK, "Action", "", false);
+                }
+                rows.note("This explanation belongs to the last action, not to an invisible focus target.");
+                if count == 8 { rows.note("Selected games and eligible local candidates."); }
+                let end = rows.y;
+                steam_footer_extent(&mut rows, anchor);
+                let height = rows.y - origin + STEAM_QAM_BOTTOM_SPACE * scale;
+                let footer = take_steam_footer(&ctx);
+                assert_eq!(footer, Some((anchor, end)));
+                assert!(take_steam_footer(&ctx).is_none());
+                section.focus.end(&[anchor], anchor);
+                section.reveal_steam_row(view, height, scale, false, footer);
+                scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0., true);
+                if frame > 0 {
+                    assert!(end <= view.bottom() - STEAM_QAM_FADE * scale);
+                    assert!(section.focus.focused().unwrap().0.top() >= view.top());
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
     use super::steam_skin_switch::ActiveSkin;
     for (s, screen_size) in [(0.8, vec2(900.0, 540.0)), (1.5, vec2(1280.0, 800.0))] {
@@ -5486,7 +5557,7 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
                         assert!(card.top() >= view.top());
                         assert!(card.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
                     }
-                    section.reveal_steam_row(view, height, s, false);
+                    section.reveal_steam_row(view, height, s, false, None);
                     scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
                 });
             }

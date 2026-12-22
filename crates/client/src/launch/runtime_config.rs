@@ -1895,6 +1895,56 @@ pub fn merge_proton_wayland_env(
     merged
 }
 
+/// Wayland-specific Vulkan/WSI and Wine/SDL swapchain variables that must be
+/// stripped when launching an Xwayland game (unless explicitly set by the
+/// game's own Launch Options) so stale Wayland WSI state never leaks into X11.
+pub const WAYLAND_ONLY_WSI_VARS: &[&str] = &[
+    "DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER",
+    "WAYLANDDRV_PRIMARY_MONITOR",
+    "ENABLE_HDR_WSI",
+    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
+];
+
+/// X11/Xwayland-specific swapchain/GLX/Vulkan WSI variables that must be
+/// stripped when launching a native Wayland game (unless explicitly set by the
+/// game's own Launch Options).
+pub const XWAYLAND_ONLY_WSI_VARS: &[&str] = &[
+    "__GL_SYNC_TO_VBLANK",
+    "__GL_VRR_ALLOWED",
+    "MESA_GLX_FORCE_SWAPINTERVAL",
+    "VK_X11_OVERRIDE_MIN_IMAGE_COUNT",
+];
+
+/// Auto HDR and docked display graphics variables that must be preserved
+/// across wrapper composition, display routing, and session restoration.
+pub const PRESERVED_GRAPHICS_VARS: &[&str] = &[
+    "DXVK_HDR",
+    "PROTON_ENABLE_HDR",
+    "ENABLE_HDR_WSI",
+    "WINE_ENABLE_HDR",
+    "VK_HDR_ENABLE",
+    "WAYLANDDRV_PRIMARY_MONITOR",
+    "MESA_VK_WSI_PRESENT_MODE",
+    "DXVK_FRAME_RATE",
+    "DXVK_CONFIG",
+    "VKD3D_CONFIG",
+    "WINE_FULLSCREEN_FSR",
+    "WINE_FULLSCREEN_FSR_STRENGTH",
+    "WINE_FULLSCREEN_INTEGER_SCALING",
+    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
+    "TU_DEBUG",
+];
+
+/// Graphics/session-owned keys take precedence even when they occur in a backend list.
+pub(super) fn stale_wsi_keys(route: ProtonWaylandPreference) -> impl Iterator<Item = &'static str> {
+    let opposite: &[&str] = match route {
+        ProtonWaylandPreference::GameDefault => &[],
+        ProtonWaylandPreference::PreferWayland => XWAYLAND_ONLY_WSI_VARS,
+        ProtonWaylandPreference::UseXwayland => WAYLAND_ONLY_WSI_VARS,
+    };
+    opposite.iter().copied().filter(|key| !PRESERVED_GRAPHICS_VARS.contains(key))
+}
+
 const WAYLAND_RESERVED_VARS: [&str; 4] = [
     ENV_PROTON_ENABLE_WAYLAND,
     "PROTON_USE_WAYLAND",
@@ -1979,7 +2029,7 @@ pub fn merge_proton_wayland_env_for_preference(
     let mut merged = base_env.clone();
     if WAYLAND_RESERVED_VARS
         .iter()
-        .any(|key| merged.get(*key).is_some_and(|v| !v.trim().is_empty()))
+        .any(|key| merged.contains_key(*key))
     {
         return merged;
     }
@@ -2000,16 +2050,21 @@ pub fn apply_proton_wayland_to_command(
     discovered_tools: &[DiscoveredTool],
     ctx: &ProtonWaylandContext<'_>,
 ) {
-    let explicit = cmd.get_envs().any(|(key, val)| {
-        val.is_some_and(|v| !v.is_empty())
-            && WAYLAND_RESERVED_VARS.iter().any(|&reserved| key == OsStr::new(reserved))
+    // An explicitly empty or removed driver variable is a decision too.
+    let explicit = cmd.get_envs().any(|(key, _)| {
+        WAYLAND_RESERVED_VARS.iter().any(|&reserved| key == OsStr::new(reserved))
     });
     if explicit {
         return;
     }
-    for (key, value) in
-        build_proton_wayland_env_for_preference(preference, resolution, discovered_tools, ctx)
-    {
+    let selected = build_proton_wayland_env_for_preference(preference, resolution, discovered_tools, ctx);
+    if selected.is_empty() { return; } // Unsupported/unavailable route: retain the child's own defaults.
+    for key in stale_wsi_keys(preference) {
+        if !cmd.get_envs().any(|(name, _)| name == OsStr::new(key)) {
+            cmd.env_remove(key);
+        }
+    }
+    for (key, value) in selected {
         let already_set = cmd.get_envs().any(|(existing, _)| existing == OsStr::new(&key));
         if !already_set {
             cmd.env(key, value);
@@ -4193,6 +4248,28 @@ mod tests {
         );
         assert_eq!(opt_out.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("0"));
         assert_eq!(opt_out.get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
+    }
+
+    #[test]
+    fn w31a_scrub_matches_selected_route_and_never_removes_explicit_or_graphics_keys() {
+        use ProtonWaylandPreference::{GameDefault, PreferWayland, UseXwayland};
+        assert_eq!(stale_wsi_keys(GameDefault).count(), 0);
+        for route in [PreferWayland, UseXwayland] {
+            assert!(stale_wsi_keys(route).all(|key| !PRESERVED_GRAPHICS_VARS.contains(&key)));
+        }
+        let tools = sample_tools();
+        let res = resolve_runtime(&windows_input(BinaryKind::WindowsX64ViaProtonFex, &AppRuntimeConfig::default(), &tools), true);
+        let ctx = ProtonWaylandContext { wayland_display: Some("wayland-1"), gamescope_active: false, steam_input_active: false };
+        let mut cmd = Command::new("not-run");
+        cmd.env("VK_X11_OVERRIDE_MIN_IMAGE_COUNT", "").env("ENABLE_HDR_WSI", "keep");
+        apply_proton_wayland_to_command(&mut cmd, PreferWayland, &res, &tools, &ctx);
+        assert!(cmd.get_envs().any(|(k, v)| k == "__GL_SYNC_TO_VBLANK" && v.is_none()));
+        assert!(cmd.get_envs().any(|(k, v)| k == "VK_X11_OVERRIDE_MIN_IMAGE_COUNT" && v == Some(OsStr::new(""))));
+        assert!(cmd.get_envs().any(|(k, v)| k == "ENABLE_HDR_WSI" && v == Some(OsStr::new("keep"))));
+        let mut opted_out = Command::new("not-run");
+        opted_out.env_remove("WINE_GRAPHICS_DRIVER");
+        apply_proton_wayland_to_command(&mut opted_out, UseXwayland, &res, &tools, &ctx);
+        assert_eq!(opted_out.get_envs().count(), 1);
     }
 
     #[test]

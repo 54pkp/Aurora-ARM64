@@ -7,6 +7,19 @@ use serde_json::Value;
 const COMMUNITY: &str = "https://steamcommunity.com";
 const BASE_ID: u64 = 76561197960265728;
 
+// Public reads may be anonymous, but a missing subject is never a profile.
+fn target(id: SteamId) -> Result<(), String> {
+    if id == 0 { Err("No Steam profile selected".into()) } else { Ok(()) }
+}
+
+fn write_identity(web: &Web, subject: SteamId) -> Result<(), String> {
+    target(subject)?;
+    if web.me == 0 || web.session_id.is_empty() {
+        return Err("A signed-in Steam session is required".into());
+    }
+    Ok(())
+}
+
 fn http(web: Option<&Web>) -> reqwest::Client {
     web.map(|w| w.http.clone()).unwrap_or_default()
 }
@@ -17,6 +30,7 @@ fn http(web: Option<&Web>) -> reqwest::Client {
 const COMMENTS_PER_PAGE_STR: &str = "6";
 
 pub async fn comments(web: Option<&Web>, steam_id: SteamId, start: u32) -> Result<model::Comments, String> {
+    target(steam_id)?;
     let v: Value = http(web)
         .get(format!("{COMMUNITY}/comment/Profile/render/{steam_id}/-1/"))
         .query(&[("start", start.to_string()), ("count", model::COMMENTS_PER_PAGE.to_string())])
@@ -103,13 +117,14 @@ fn unescape(s: &str) -> String {
 
 /// Names a profile used before (Steam's "This user has also played as"), newest first.
 pub async fn aliases(web: Option<&Web>, steam_id: SteamId) -> Result<Vec<model::Alias>, String> {
+    target(steam_id)?;
     let v: Value = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/ajaxaliases/")).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
     Ok(parse_aliases(&v))
 }
 
 /// The SteamID behind steamcommunity.com/id/<vanity>, from the profile's XML.
 pub async fn resolve_vanity(web: Option<&Web>, vanity: &str) -> Result<SteamId, String> {
-    if vanity.is_empty() || !vanity.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+    if vanity.is_empty() || matches!(vanity, "." | "..") || !vanity.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
         return Err("Not a profile address".into());
     }
     let body = http(web).get(format!("{COMMUNITY}/id/{vanity}/")).query(&[("xml", "1")]).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
@@ -138,6 +153,8 @@ fn parse_aliases(v: &Value) -> Vec<model::Alias> {
 
 /// Clear your own name history ("Clear Previous Aliases"). Needs the web session.
 pub async fn clear_aliases(web: &Web, steam_id: SteamId) -> Result<(), String> {
+    write_identity(web, steam_id)?;
+    if steam_id != web.me { return Err("Cannot clear aliases for another account".into()); }
     let resp = web
         .http
         .post(format!("{COMMUNITY}/profiles/{steam_id}/ajaxclearaliashistory/"))
@@ -158,6 +175,7 @@ pub async fn clear_aliases(web: &Web, steam_id: SteamId) -> Result<(), String> {
 
 /// Leave a comment. Needs the signed-in web session.
 pub async fn post_comment(web: &Web, steam_id: SteamId, text: &str) -> Result<model::Comments, String> {
+    write_identity(web, steam_id)?;
     let v: Value = web
         .http
         .post(format!("{COMMUNITY}/comment/Profile/post/{steam_id}/-1/"))
@@ -175,6 +193,8 @@ pub async fn post_comment(web: &Web, steam_id: SteamId, text: &str) -> Result<mo
 /// Block (or unblock) all communication with someone, like the profile's
 /// "Block all communication".
 pub async fn block_user(web: &Web, steam_id: SteamId, block: bool) -> Result<bool, String> {
+    write_identity(web, steam_id)?;
+    if steam_id == web.me { return Err("Cannot block your own account".into()); }
     let resp = web
         .http
         .post(format!("{COMMUNITY}/actions/BlockUserAjax"))
@@ -188,6 +208,7 @@ pub async fn block_user(web: &Web, steam_id: SteamId, block: bool) -> Result<boo
 
 /// Recent co-play players from Steam Community (`/profiles/{id}/friends/coplay`).
 pub async fn recent_players(web: Option<&Web>, steam_id: SteamId) -> Result<Vec<model::RecentPlayer>, String> {
+    target(steam_id)?;
     let resp = http(web)
         .get(format!("{COMMUNITY}/profiles/{steam_id}/friends/coplay"))
         .send()
@@ -287,6 +308,10 @@ const NO_FEATURE: u64 = u64::MAX;
 
 /// Delete a profile comment through Steam's comment service.
 pub async fn delete_comment_service(conn: &net::Connection, steam_id: SteamId, comment_id: u64) -> Result<(), String> {
+    target(steam_id)?;
+    if !conn.is_logged_on() || conn.is_closed() || conn.steam_id() == 0 || comment_id == 0 {
+        return Err("A signed-in Steam session and valid comment are required".into());
+    }
     let req = DeleteCommentFromThreadRequest {
         steamid: Some(steam_id),
         comment_thread_type: Some(THREAD_PROFILE),
@@ -301,6 +326,8 @@ pub async fn delete_comment_service(conn: &net::Connection, steam_id: SteamId, c
 
 /// Delete a comment. Steam allows it on your own profile and for your own comments.
 pub async fn delete_comment(web: &Web, steam_id: SteamId, comment_id: u64) -> Result<model::Comments, String> {
+    write_identity(web, steam_id)?;
+    if comment_id == 0 { return Err("No comment selected".into()); }
     let v: Value = web
         .http
         .post(format!("{COMMUNITY}/comment/Profile/delete/{steam_id}/-1/"))
@@ -317,6 +344,7 @@ pub async fn delete_comment(web: &Web, steam_id: SteamId, comment_id: u64) -> Re
 
 /// Level, XP and badges from the profile's badges page.
 pub async fn badges(web: Option<&Web>, steam_id: SteamId) -> Result<model::Badges, String> {
+    target(steam_id)?;
     let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/badges/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     if !body.contains("badge_row") && body.contains("profile_private_info") {
         return Err("private".into());
@@ -363,6 +391,7 @@ pub fn parse_badges(body: &str) -> model::Badges {
 
 /// The game's card collection behind a badge (`foil`: the foil set).
 pub async fn card_set(web: Option<&Web>, steam_id: SteamId, app: model::AppId, foil: bool) -> Result<model::CardSet, String> {
+    target(steam_id)?;
     let mut req = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/gamecards/{app}/"));
     if foil {
         req = req.query(&[("border", "1")]);
@@ -411,6 +440,7 @@ pub fn parse_card_set(body: &str) -> model::CardSet {
 
 /// One page (1-based, 10 a page) of a profile's reviews.
 pub async fn reviews(web: Option<&Web>, steam_id: SteamId, page: u32) -> Result<model::UserReviews, String> {
+    target(steam_id)?;
     let response = http(web)
         .get(format!("{COMMUNITY}/profiles/{steam_id}/recommended/"))
         .query(&[("p", page.max(1).to_string())])
@@ -466,6 +496,7 @@ pub fn parse_reviews(body: &str) -> model::UserReviews {
 
 /// The groups a profile belongs to.
 pub async fn groups(web: Option<&Web>, steam_id: SteamId) -> Result<Vec<model::UserGroup>, String> {
+    target(steam_id)?;
     let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/groups/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     if !body.contains("group_block") && body.contains("profile_private_info") {
         return Err("private".into());
@@ -572,6 +603,19 @@ pub fn collections<'a>(entries: impl Iterator<Item = (&'a str, bool, &'a str)>) 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn community_profile_queries_and_writes_reject_missing_identity_before_io() {
+        let mut web = super::Web::anonymous();
+        assert!(super::target(0).is_err());
+        assert!(super::target(8).is_ok());
+        assert!(super::write_identity(&web, 8).is_err());
+        web.me = 9;
+        assert!(super::write_identity(&web, 8).is_err());
+        web.session_id = "offline-fixture".into();
+        assert!(super::write_identity(&web, 8).is_ok());
+        assert!(super::write_identity(&web, 0).is_err());
+    }
     #[test]
     fn reads_vanity_profile_xml() {
         let xml = "<?xml version=\"1.0\"?><profile><steamID64>76561198000000001</steamID64><steamID><![CDATA[x]]></steamID></profile>";

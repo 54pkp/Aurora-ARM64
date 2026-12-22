@@ -163,6 +163,19 @@ fn aurora_custom_covers_dir() -> Option<PathBuf> {
     }
 }
 
+// Never offer the Aurora cover store as a source to another account's
+// picker. Existing associations remain readable through the normal library.
+fn in_private_cover_store(path: &Path) -> bool {
+    aurora_custom_covers_dir().is_some_and(|root| {
+        path.starts_with(&root)
+            || std::fs::canonicalize(root).is_ok_and(|canonical| path.starts_with(canonical))
+    })
+}
+
+fn owner_cover_store(root: &Path, owner: u64) -> Option<PathBuf> {
+    (owner != 0).then(|| root.join(local::shortcuts::plugin_shortcut_owner_tag(owner)))
+}
+
 fn path_within_roots(canonical: &Path, allowed_roots: &[PathBuf]) -> bool {
     allowed_roots.iter().any(|root| canonical.starts_with(root))
 }
@@ -191,7 +204,7 @@ fn validate_cover_browser_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<P
         return Err("Invalid cover image path.");
     }
     let canon = std::fs::canonicalize(dir).map_err(|_| "Invalid cover image path.")?;
-    if is_denied_cover_path(&canon) || !path_within_roots(&canon, allowed_roots) {
+    if is_denied_cover_path(&canon) || in_private_cover_store(&canon) || !path_within_roots(&canon, allowed_roots) {
         return Err("Invalid cover image path.");
     }
     Ok(canon)
@@ -231,7 +244,7 @@ fn read_and_validate_cover_image(path: &Path, allowed_roots: &[PathBuf]) -> Resu
         return Err("Cover image path must point to an image file.");
     }
     let canon = std::fs::canonicalize(path).map_err(|_| "Invalid cover image path.")?;
-    if is_denied_cover_path(&canon) {
+    if is_denied_cover_path(&canon) || in_private_cover_store(&canon) {
         return Err("Invalid cover image path.");
     }
     let Some(matching_root) = allowed_roots.iter().find(|r| canon.starts_with(r)) else {
@@ -274,14 +287,20 @@ fn import_cover_to_aurora_store(
         use std::fmt::Write as _;
         let _ = write!(hex, "{b:02x}");
     }
+    // Never write through a redirected account directory or a pre-existing
+    // deterministic staging name. Atomic publication leaves existing readers
+    // with either the old complete image or the new complete image.
+    if !store_dir.is_absolute() || store_dir.ancestors().any(|p| match std::fs::symlink_metadata(p) {
+        Ok(m) => !m.is_dir() || local::is_symlink_or_reparse(&m),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }) {
+        return Err("Invalid cover image path.");
+    }
     std::fs::create_dir_all(store_dir).map_err(|_| "Invalid cover image path.")?;
     let dest = store_dir.join(format!("{hex}.{ext}"));
-    let tmp = store_dir.join(format!("{hex}.{ext}.tmp"));
-    std::fs::write(&tmp, &bytes).map_err(|_| "Invalid cover image path.")?;
-    std::fs::rename(&tmp, &dest).map_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-        "Invalid cover image path."
-    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(store_dir).map_err(|_| "Invalid cover image path.")?;
+    std::io::Write::write_all(&mut tmp, &bytes).map_err(|_| "Invalid cover image path.")?;
+    tmp.persist(&dest).map_err(|_| "Invalid cover image path.")?;
     Ok(dest)
 }
 
@@ -304,6 +323,7 @@ fn list_cover_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<Vec<CoverEntr
         if meta.file_type().is_dir() {
             if let Ok(sub_canon) = std::fs::canonicalize(&path)
                 && !is_denied_cover_path(&sub_canon)
+                && !in_private_cover_store(&sub_canon)
                 && path_within_roots(&sub_canon, allowed_roots)
             {
                 entries.push(CoverEntry { name, path: sub_canon, is_dir: true, preview_url: None });
@@ -875,6 +895,7 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         let allowed = browser.root_paths();
         let target_key = browser.target_key;
         let result = aurora_custom_covers_dir()
+            .and_then(|root| owner_cover_store(&root, picker.owner))
             .ok_or("Invalid cover image path.")
             .and_then(|store_dir| import_cover_to_aurora_store(&image_path, &allowed, &store_dir));
         match result {
@@ -1815,6 +1836,8 @@ mod tests {
         )]);
         std::fs::write(&vdf_a, &bytes_a).unwrap();
         std::fs::write(&vdf_b, &bytes_b).unwrap();
+        let modified_a = std::fs::metadata(&vdf_a).unwrap().modified().unwrap();
+        let modified_b = std::fs::metadata(&vdf_b).unwrap().modified().unwrap();
         let hash_a_before: Vec<u8> = Sha256::digest(&bytes_a).to_vec();
         let hash_b_before: Vec<u8> = Sha256::digest(&bytes_b).to_vec();
 
@@ -1899,6 +1922,18 @@ mod tests {
         assert_eq!(disk_b, bytes_b);
         assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a_before.as_slice());
         assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b_before.as_slice());
+        assert_eq!(std::fs::metadata(&vdf_a).unwrap().modified().unwrap(), modified_a);
+        assert_eq!(std::fs::metadata(&vdf_b).unwrap().modified().unwrap(), modified_b);
+    }
+
+    #[test]
+    fn w31_cover_store_is_scoped_even_for_identical_image_content() {
+        let root = Path::new("aurora/custom-covers");
+        assert_eq!(owner_cover_store(root, 0), None);
+        let a = owner_cover_store(root, 101).unwrap();
+        let b = owner_cover_store(root, 202).unwrap();
+        assert_ne!(a.join("same.png"), b.join("same.png"));
+        assert_eq!(owner_cover_store(root, 101).as_ref(), Some(&a));
     }
 
     #[test]

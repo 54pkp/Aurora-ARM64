@@ -1320,6 +1320,9 @@ impl TechPanel {
         if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
             self.refresh(f,plugin);
         }
+        let steam = rows.ui.ctx().data(|d| d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(
+            Id::unique("aurora_active_skin")).is_some_and(|skin| skin.is_steam_game_mode()));
+        let mut footer_anchor = qa_id("p08-refresh");
         let mut saved = false;
         if let Some(preview) = self.preview.as_mut() {
             let mut filter = preview.filter().clone();
@@ -1357,19 +1360,15 @@ impl TechPanel {
                 if filter.hide_duplicates { t!("On") } else { t!("Off") }, false)
             { filter.hide_duplicates = !filter.hide_duplicates; }
             preview.set_filter(filter);
-            let summary = preview.summary();
-            rows.note(&t!("Showing {visible}/{total}; selected {selected} ({games} games)",
-                visible=summary.visible_candidates, total=summary.total_candidates,
-                selected=summary.selected_candidates, games=summary.selected_unique_apps));
-            rows.note(&t!("Eligible {eligible}; existing {duplicates}; skipped {skipped}",
-                eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
-                skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates));
+            if !steam { Self::preview_summary(rows, preview); }
+            footer_anchor = qa_id("p08-hide");
             let mut toggle = None;
             for c in preview.filtered_candidates() {
                 let caption = format!("{} / {}{}", c.category.as_deref().unwrap_or(""), c.appids.len(),
                     if c.selected { " [x]" } else { "" });
                 if c.duplicate == collection_preview::DuplicateStatus::Unique {
-                    if rows.button(qa_id("p08-candidate").with(&c.id), icons::FOLDER, &c.name, &caption, false) {
+                    footer_anchor = qa_id("p08-candidate").with(&c.id);
+                    if rows.button(footer_anchor, icons::FOLDER, &c.name, &caption, false) {
                         toggle = Some(c.id.clone());
                     }
                 } else { rows.note(&format!("{} ({})",c.name,t!("Already exists"))); }
@@ -1377,7 +1376,10 @@ impl TechPanel {
             }
             if let Some(id) = toggle { preview.toggle(&id); }
             if !preview.candidates().is_empty() && preview.selected_count() > 0
-                && rows.button(qa_id("p08-import"),icons::CHECK,t!("Create selected local test shelves"),"",false)
+                && {
+                    footer_anchor = qa_id("p08-import");
+                    rows.button(footer_anchor,icons::CHECK,t!("Create selected local test shelves"),"",false)
+                }
             {
                 let owner = self.source.owner;
                 let created = context::p08_catalog(f, owner).and_then(|(apps,_)| {
@@ -1393,14 +1395,28 @@ impl TechPanel {
             if self.preview.is_some() { self.notice = Some(t!("Local collection selection saved")); }
         }
         for (&key,row) in &self.receipts.issued {
-            if rows.button(qa_id("p08-owned").with(key),icons::GEAR,&row.name,t!("Edit local test shelf"),false) {
+            footer_anchor = qa_id("p08-owned").with(key);
+            if rows.button(footer_anchor,icons::GEAR,&row.name,t!("Edit local test shelf"),false) {
                 self.editing = Some(key);
                 self.rename = row.name.clone();
                 self.member.clear();
                 self.delete_confirm = None;
             }
         }
+        if steam && let Some(preview) = self.preview.as_ref() {
+            Self::preview_summary(rows, preview);
+            super::steam_footer_extent(rows, footer_anchor);
+        }
         true
+    }
+    fn preview_summary(rows: &mut DrawerRows<'_>, preview: &collection_preview::ManualPreview) {
+        let summary = preview.summary();
+        rows.note(&t!("Showing {visible}/{total}; selected {selected} ({games} games)",
+            visible=summary.visible_candidates, total=summary.total_candidates,
+            selected=summary.selected_candidates, games=summary.selected_unique_apps));
+        rows.note(&t!("Eligible {eligible}; existing {duplicates}; skipped {skipped}",
+            eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
+            skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates));
     }
 }
 

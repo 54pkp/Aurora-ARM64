@@ -1354,3 +1354,155 @@ mod tests {
         );
     }
 }
+
+
+/// Only touch a setting whose last value and connector identity were read back.
+/// Unrecognized values (including an unknown VRR state) are never assumed off.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod live_output {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Identity(pub String, pub [String; 3]);
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Output {
+        pub id: Identity,
+        pub mode: Option<(u32, u32, u32)>,
+        pub scale: Option<f64>,
+        pub rotation: Option<&'static str>,
+        pub vrr: Option<bool>,
+        pub vrr_capable: bool,
+    }
+
+    pub(crate) const ROTATIONS: [&str; 4] = ["normal", "90", "180", "270"];
+
+    pub(crate) fn parse(v: &serde_json::Value) -> Vec<Output> {
+        v.as_array().into_iter().flatten().filter_map(|o| {
+            let name = o["name"].as_str()?;
+            if o["active"].as_bool() != Some(true)
+                || !(name == "DSI-1" || super::super::dock_profile::is_external_connector_name(name))
+            { return None; }
+            let mode = &o["current_mode"];
+            let number = |key: &str| u32::try_from(mode.get(key)?.as_u64()?).ok().filter(|n| *n > 0);
+            Some(Output {
+                id: Identity(name.into(), ["make", "model", "serial"].map(|key| o[key].as_str().unwrap_or("").to_owned())),
+                mode: number("width").zip(number("height")).zip(number("refresh")).map(|((w,h),r)| (w,h,r)),
+                scale: o["scale"].as_f64().filter(|s| s.is_finite() && *s > 0.0),
+                rotation: ROTATIONS.iter().copied().find(|r| Some(*r) == o["transform"].as_str()),
+                vrr_capable: o["adaptive_sync_status"].as_str() == Some("enabled")
+                    || o["adaptive_sync_supported"].as_bool() == Some(true) || o["vrr_capable"].as_bool() == Some(true),
+                vrr: match o["adaptive_sync_status"].as_str() {
+                    Some("enabled") => Some(true), Some("disabled") => Some(false), _ => None,
+                },
+            })
+        }).collect()
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Property { Rotation(&'static str), Vrr(bool) }
+
+    impl Property {
+        pub(crate) fn read(self, output: &Output) -> Option<Self> {
+            match self { Self::Rotation(_) => output.rotation.map(Self::Rotation), Self::Vrr(_) => output.vrr.map(Self::Vrr) }
+        }
+    }
+
+    /// Recheck the identity and the value from the UI before the first write.
+    /// A lost receipt can mean the write succeeded. Roll back only that field,
+    /// on the same display, and never overwrite a third-party intervening edit.
+    pub(crate) fn change<T: Copy + Eq>(
+        old: T, new: T,
+        mut observe: impl FnMut() -> Option<T>,
+        mut set: impl FnMut(T) -> bool,
+    ) -> Result<(), &'static str> {
+        if observe() != Some(old) { return Err("Display changed; no setting applied."); }
+        if old == new { return Ok(()); }
+        let acknowledged = set(new);
+        let after = observe();
+        if acknowledged && after == Some(new) { return Ok(()); }
+        if after == Some(old) { return Err("Display change rejected; previous setting retained."); }
+        if after != Some(new) { return Err("Display changed or disappeared; restoration could not be verified."); }
+        let _ack = set(old);
+        if observe() == Some(old) { Err("Display change failed; previous setting restored.") }
+        else { Err("Display change failed; previous setting could not be verified.") }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sway(args: &[&str]) -> Option<serde_json::Value> {
+        if !super::super::dock_profile::live_dock_session() { return None; }
+        let rt = tokio::runtime::Handle::try_current().ok()?;
+        let mut cmd = tokio::process::Command::new("swaymsg");
+        cmd.args(args).kill_on_drop(true);
+        let reply = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await }).ok()?.ok()?;
+        if !reply.status.success() || reply.stdout.len() > 2 * 1024 * 1024 { return None; }
+        serde_json::from_slice(&reply.stdout).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn snapshot() -> Vec<Output> {
+        sway(&["-r", "-t", "get_outputs"]).as_ref().map(parse).unwrap_or_default()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply(id: &Identity, old: Property, new: Property) -> Result<(), &'static str> {
+        if super::super::panel_refresh::validate_sway_output_name(&id.0).is_err()
+            || !(id.0 == "DSI-1" || super::super::dock_profile::is_external_connector_name(&id.0))
+        { return Err("Display identity is unavailable."); }
+        if id.0 != "DSI-1" && id.1.iter().all(|s| s.trim().is_empty() || s == "Unknown") {
+            return Err("External display identity is unavailable.");
+        }
+        if matches!(new, Property::Vrr(true)) && !snapshot().iter().any(|o| &o.id == id && o.vrr_capable) {
+            return Err("VRR capability is not confirmed for this output.");
+        }
+        change(old, new, || {
+            let all = snapshot();
+            let mut matches = all.iter().filter(|out| &out.id == id);
+            let current = matches.next()?;
+            let value = old.read(current);
+            if matches.next().is_some() { None } else { value }
+        }, |property| {
+            let (key,val) = match property {
+                Property::Rotation(r) if ROTATIONS.contains(&r) => ("transform",r),
+                Property::Vrr(v) => ("adaptive_sync",if v {"on"} else {"off"}),
+                _ => return false,
+            };
+            sway(&["-r", "--", "output", &id.0, key, val]).is_some_and(|r|
+                r.as_array().is_some_and(|a| a.len() == 1 && a[0]["success"].as_bool() == Some(true)))
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+        #[test]
+        fn readout_distinguishes_unknown_from_supported_vrr_off() {
+            let rows = parse(&serde_json::json!([
+                {"name":"DSI-1","active":true,"transform":"90","scale":1.5,"current_mode":{"width":1080,"height":1920,"refresh":59940}},
+                {"name":"DP-2","active":true,"adaptive_sync_status":"disabled"},
+                {"name":"HDMI-A-1","active":false,"adaptive_sync_status":"enabled"}]));
+            assert_eq!(rows.len(),2);
+            assert_eq!(rows[0].mode,Some((1080,1920,59940)));
+            assert_eq!(rows[0].rotation,Some("90")); assert_eq!(rows[0].vrr,None);
+            assert_eq!(rows[1].vrr,Some(false));
+            assert!(!rows[1].vrr_capable); // disabled is not capability evidence
+        }
+        #[test]
+        fn denied_receipt_after_mutation_restores_and_verifies_prior_value() {
+            let old=Property::Rotation("90"); let new=Property::Rotation("normal");
+            let value=Cell::new(old);
+            let result=change(old,new,||Some(value.get()),|v|{value.set(v); v==old});
+            assert_eq!(result,Err("Display change failed; previous setting restored."));
+            assert_eq!(value.get(),old);
+        }
+        #[test]
+        fn disappeared_display_is_never_written_and_unknown_result_is_not_success() {
+            let old=Property::Vrr(false); let new=Property::Vrr(true);
+            let writes=Cell::new(0);
+            assert!(change(old,new,||None,|_|{writes.set(1);true}).is_err());
+            assert_eq!(writes.get(),0);
+            let mut observations=[Some(old),None].into_iter();
+            assert!(change(old,new,||observations.next().flatten(),|_|{writes.set(writes.get()+1);true}).is_err());
+            assert_eq!(writes.get(),1);
+        }
+    }
+}

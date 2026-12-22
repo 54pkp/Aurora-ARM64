@@ -397,6 +397,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn w31_shortcut_launch_keeps_literal_argv_and_cwd() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join(r#"游戏 "一" '二'.sh"#);
+        let cwd = tmp.path().join(r#"存档 "甲" '乙'"#);
+        std::fs::create_dir(&cwd).unwrap();
+        // Only a local fixture process; output NUL separators so an empty
+        // argument cannot be confused with a missing one.
+        std::fs::write(&exe, b"#!/bin/sh\nprintf '%s\\0' \"$@\" > observed\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args = r#""中文 一" 'A "B"' "C 'D'" "" "--literal=a;b""#;
+        let mut child = super::super::spawn_non_steam(
+            exe.to_str().unwrap(), args, None, cwd.to_str().unwrap(),
+        ).unwrap().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read(cwd.join("observed")).unwrap(),
+                   "中文 一\0A \"B\"\0C 'D'\0\0--literal=a;b\0".as_bytes());
+    }
+
+    #[test]
     fn retry_after_registration_is_not_cached() {
         let mut starts = 0;
         let mut launch = |entries: &[&str]| -> Result<(), &'static str> {

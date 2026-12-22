@@ -569,17 +569,29 @@ fn exe_file_name(exe: &str) -> &str {
 /// Steam keeps paths in double quotes.
 fn unquote(s: &str) -> String {
     let s = s.trim();
-    s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s).to_string()
+    path_payload(s).to_owned()
+}
+
+// A delimiter is syntax only when paired. Quotes inside a bare POSIX
+// filename are data, as are Windows path separators.
+fn path_payload(s: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    s
 }
 
 /// Keep unquoted paths intact. Only an explicitly closed quote followed by
 /// whitespace can delimit inline arguments. Do not repair malformed targets.
 fn split_exe(raw: &str) -> Option<(&str, &str)> {
     let s = raw.trim();
-    let Some(after) = s.strip_prefix('"') else {
-        return (!s.is_empty()).then_some((s, ""));
-    };
-    let (path, rest) = after.split_once('"')?;
+    let q = s.chars().next()?;
+    if !matches!(q, '"' | '\'') {
+        return Some((s, ""));
+    }
+    let (path, rest) = s.strip_prefix(q)?.split_once(q)?;
     if path.is_empty() || path.trim() != path || !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -634,8 +646,8 @@ pub fn normalize_launch_options(raw: &str) -> String {
 /// so shortcuts sharing the same executable path with different launch options
 /// are always treated as distinct entries.
 pub fn dedup_key(exe: &str, start_dir: &str, launch_options: &str) -> (String, String, String) {
-    let exe = exe.trim().trim_matches('"').to_owned();
-    let start_dir = norm_dir(start_dir.trim().trim_matches('"')).to_owned();
+    let exe = path_payload(exe.trim()).to_owned();
+    let start_dir = norm_dir(path_payload(start_dir.trim())).to_owned();
     let launch_options = normalize_launch_options(launch_options);
     (exe, start_dir, launch_options)
 }
@@ -706,14 +718,15 @@ fn command_end(s: &str) -> Result<Option<usize>, ()> {
 }
 
 fn merge_launch_options(inline: &str, options: &str) -> Option<String> {
+    let placeholder = command_end(options).ok()?;
     if inline.is_empty() {
-        return Some(options.to_string());
+        return Some(options.to_owned());
     }
     // A placeholder from Exe would turn its arguments into a wrapper command.
     if command_end(inline).ok()?.is_some() {
         return None;
     }
-    match command_end(options).ok()? {
+    match placeholder {
         Some(end) => Some(format!("{} {inline}{}", &options[..end], &options[end..])),
         None if options.is_empty() => Some(inline.to_string()),
         None => Some(format!("{inline} {options}")),
@@ -728,6 +741,11 @@ fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
         .filter_map(|o| {
             // The VDF reader already matches key names case-insensitively.
             let (exe, inline) = split_exe(o.str("Exe")?)?;
+            // spawn_non_steam strips edge double quotes. Refuse an ambiguous
+            // filename rather than opening a different executable at launch.
+            if exe.starts_with('"') || exe.ends_with('"') {
+                return None;
+            }
             let options = o.str("LaunchOptions").unwrap_or_default().trim();
             let start_dir = unquote(o.str("StartDir").unwrap_or_default());
             if start_dir.trim() != start_dir || start_dir.starts_with('"') || start_dir.ends_with('"') {
@@ -1199,6 +1217,16 @@ mod tests {
         assert!(super::merge_launch_options("--flag %COMMAND%", "--lang=de").is_none());
         assert!(super::split_exe("\"/games/not closed").is_none());
         assert!(super::split_exe("\"/games/run\"suffix").is_none());
+    }
+
+    #[test]
+    fn w31_path_delimiters_and_malformed_plain_options() {
+        assert_eq!(super::split_exe(r#"'D:\游戏 库\A "B".exe' --slot '一 二'"#),
+                   Some((r#"D:\游戏 库\A "B".exe"#, "--slot '一 二'")));
+        assert_eq!(super::unquote(r#"'/mnt/资料 "A"'"#), r#"/mnt/资料 "A""#);
+        assert_ne!(super::dedup_key("/x/end\"", "", ""), super::dedup_key("/x/end", "", ""));
+        assert!(super::merge_launch_options("", "--slot 'unfinished").is_none());
+        assert_eq!(super::merge_launch_options("", "--slot ''").as_deref(), Some("--slot ''"));
     }
 
     #[test]

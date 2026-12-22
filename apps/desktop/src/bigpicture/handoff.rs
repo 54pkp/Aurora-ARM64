@@ -530,7 +530,7 @@ mod tests {
             assert_eq!(request_frame(&ctx, &mut gate, 8, input(), now), None);
             if !logout {
                 // A newly issued notice must not inherit a prior owner's cached window.
-                let mut fresh = Consent::default();
+                let mut fresh = Consent { created: now, ..Default::default() };
                 assert_eq!(request_frame(&ctx, &mut fresh, 8, input(), now), None);
                 assert_ne!(fresh.bound_request.unwrap().login, gate.bound_request.unwrap().login);
             }

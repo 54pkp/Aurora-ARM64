@@ -1041,6 +1041,7 @@ impl Host {
                 true,
             ) && can_activate;
             rows.note(t!("You can revoke saved permissions anytime in Manage plugins."));
+            super::super::steam_footer_extent(rows, qa_id("decky-remember").with(id));
             hit
         } else {
             false
@@ -1175,10 +1176,6 @@ impl Host {
             rows.ui.ctx().request_repaint_after(remaining);
             return None;
         };
-        let space = (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.);
-        let size = vec2(self.size[0] as f32, self.size[1] as f32);
-        let fit = (rows.span.span() / size.x).min(space / size.y);
-        let rect = Rect::from_min_size(pos2(rows.span.center() - size.x * fit * 0.5, rows.y), size * fit);
         let steam_skin = rows
             .ui
             .ctx()
@@ -1186,6 +1183,19 @@ impl Host {
                 d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
             })
             .is_some_and(|skin| skin.is_steam_game_mode());
+        // In Steam mode leave the fade plus an ink gutter below the embedded
+        // frame. Do not grow the frame as its origin scrolls above the viewport.
+        let space = if steam_skin {
+            let gutter = super::super::STEAM_QAM_REVEAL_MARGIN * rows.s;
+            let usable = (rows.clip.height() - gutter).max(1.);
+            (rows.clip.bottom() - rows.y.max(rows.clip.top()) - gutter)
+                .max((120. * rows.s).min(usable))
+        } else {
+            (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.)
+        };
+        let size = vec2(self.size[0] as f32, self.size[1] as f32);
+        let fit = (rows.span.span() / size.x).min(space / size.y);
+        let rect = Rect::from_min_size(pos2(rows.span.center() - size.x * fit * 0.5, rows.y), size * fit);
         super::renderer::presentation::paint_panel_surface(rows.ui.painter(), rect, steam_skin, rows.active);
         rows.ui.painter().image(
             image.id(),

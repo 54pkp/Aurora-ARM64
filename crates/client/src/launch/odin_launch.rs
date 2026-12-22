@@ -521,7 +521,9 @@ pub(super) fn configure_proton_env_with(
     }
     // Proton ARM64 (FEX / ARM64EC) honors PROTON_USE_ARM64=1. Set it only when
     // unset in the inherited environment so explicit session/user settings win.
-    if tool.is_arm64() && inherited_proton_arm64.is_none() {
+    if tool.is_arm64() && inherited_proton_arm64.is_none()
+        && !cmd.get_envs().any(|(key, _)| key == OsStr::new("PROTON_USE_ARM64"))
+    {
         cmd.env("PROTON_USE_ARM64", "1");
     }
 }
@@ -571,8 +573,14 @@ pub(super) fn scrub_non_gamescope_wsi(
     gamescope_display: Option<&OsStr>,
     inherited_disable_wsi: Option<&OsStr>,
 ) {
-    let wayland = wayland_display.is_some_and(|v| !v.is_empty());
-    let gamescope = gamescope_display.is_some_and(|v| !v.is_empty());
+    // The child's selected display wins even when it explicitly unsets an inherited marker.
+    let visible = |key: &str, inherited: Option<&OsStr>| {
+        cmd.get_envs().find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, value)| value.is_some_and(|v| !v.is_empty()))
+            .unwrap_or_else(|| inherited.is_some_and(|v| !v.is_empty()))
+    };
+    let wayland = visible("WAYLAND_DISPLAY", wayland_display);
+    let gamescope = visible("GAMESCOPE_WAYLAND_DISPLAY", gamescope_display);
     if !wayland || gamescope {
         return;
     }
@@ -1327,6 +1335,14 @@ mod tests {
         assert!(inherited.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v.is_none()));
         assert!(inherited.get_envs().all(|(k, _)| k != "DISABLE_GAMESCOPE_WSI"));
 
+        let mut hidden = Command::new("/bin/true");
+        hidden.env_remove("WAYLAND_DISPLAY");
+        scrub_non_gamescope_wsi(&mut hidden, Some(OsStr::new("wayland-0")), None, None);
+        assert_eq!(hidden.get_envs().count(), 1);
+        let mut delegated = Command::new("/bin/true");
+        delegated.env("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-1");
+        scrub_non_gamescope_wsi(&mut delegated, Some(OsStr::new("wayland-0")), None, None);
+        assert_eq!(delegated.get_envs().count(), 1);
         // Inside Gamescope, WSI variables stay untouched.
         let mut gs = Command::new("/bin/true");
         scrub_non_gamescope_wsi(&mut gs, Some(OsStr::new("wayland-0")), Some(OsStr::new("gamescope-0")), None);

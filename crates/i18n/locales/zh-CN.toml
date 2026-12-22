@@ -5534,3 +5534,5 @@
 "Trim produced an empty clip" = "裁剪生成的剪辑为空"
 "Market region unavailable or restricted. Selling is disabled." = "市场地区不可用或受限，已禁用出售。"
 "Wallet currency unavailable. Selling is disabled." = "钱包货币不可用，已禁用出售。"
+"Display update in progress; try again." = "显示设置正在更新，请稍后重试。"
+"Rotation" = "旋转方向"

@@ -207,6 +207,12 @@ mod bigpicture {
         pub(crate) fn live_output_hdr_active() -> bool { false }
     }
     pub(crate) mod system {
+        pub(crate) mod dock_profile {
+            pub(crate) fn is_external_connector_name(name: &str) -> bool {
+                name.starts_with("DP-") || name.starts_with("HDMI-")
+            }
+            pub(crate) fn live_dock_session() -> bool { false }
+        }
         pub(crate) mod accessibility {
             macro_rules! const_label {
                 ($lang:expr, t!($key:literal)) => {
