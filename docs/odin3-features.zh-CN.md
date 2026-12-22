@@ -784,9 +784,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | D04.07 | 排序持久化 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
 | D04.08 | 真实启停 | 通过 | [Wave 34A QA-v10](odin3-game-mode.zh-CN.md#wave-34a-实机回填qa-v10) · `aurora.wave34a` 实机 `QAM → Decky → 管理插件 → Tech Collections (v0.1.3) → 禁用插件 → 确认`，回执 `Decky Loader 已确认更改。`，`PluginLoader` 0.0s 停止，`/var/home/armada/homebrew/settings/loader.json` 落盘 `"disabled_plugins": ["Tech Collections"]` 且重启 `aurora.wave34a` 回读保持禁用，测完通过 WS RPC 100% 恢复启用 |
 | D04.09 | 真实重载 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `QAM → Decky → 管理插件 → Tech Collections → 重新加载插件` 弹出确认框（默认焦 `< 取消`），确认后返回回执 `Decky Loader 已确认更改。` |
-| D04.10 | 升级 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-dummy` 1.0.0 → 2.0.0 经 Loader WS 两阶段确认升级，`get_plugins`、包版本与 heartbeat v2 一致 |
-| D04.11 | 失败回滚 | 失败 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · 坏 v3 升级先卸载/删除 v2，随后导入失败且 `get_plugins` 仍列 3.0.0，没有自动回滚到 v2；手工 DOWNGRADE 回 1.0.0 是重装，不是失败回滚 |
-| D04.12 | 加载失败隔离 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-crash` 异常仅影响自身，`plugin_loader` 保持 active、MainPID 1892 不变，9 个真实插件仍在线 |
+| D04.10 | 升级 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-dummy` 1.0.0 → 2.0.0 经 Loader WS 两阶段确认升级，`get_plugins`、包版本与 heartbeat v2 一致；[Wave 42B DSH QA](odin3-game-mode.zh-CN.md#wave-42b-实机回填dsh-qa) 复核通过（0 新 PASS） |
+| D04.11 | 失败回滚 | 失败 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · 坏 v3 升级先卸载/删除 v2，随后导入失败且 `get_plugins` 仍列 3.0.0，没有自动回滚到 v2；手工 DOWNGRADE 回 1.0.0 是重装，不是失败回滚；[Wave 42B DSH QA](odin3-game-mode.zh-CN.md#wave-42b-实机回填dsh-qa) 复核仍 FAIL：坏 v3 后无进程、heartbeat 停 v2、无自动回滚；Aurora UI partial 回执未直接验证，不计 UI-partial PASS |
+| D04.12 | 加载失败隔离 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · `agy-test-crash` 异常仅影响自身，`plugin_loader` 保持 active、MainPID 1892 不变，9 个真实插件仍在线；[Wave 42B DSH QA](odin3-game-mode.zh-CN.md#wave-42b-实机回填dsh-qa) 复核通过（0 新 PASS） |
 | D05.01 | 隔离加载九份原版入口 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D05.02 | 虚拟按键后出帧 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D05.03 | 九个前端卸载 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
