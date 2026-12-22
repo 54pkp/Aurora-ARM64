@@ -76,9 +76,9 @@ struct LastScene {
 #[derive(Default)]
 pub(super) struct Damage {
     last: Option<LastScene>,
-    #[allow(dead_code)]
+    #[cfg(test)]
     committed_frames: u64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     suppressed_frames: u64,
 }
 
@@ -131,11 +131,13 @@ impl Damage {
             && last.label == label
             && equal(&last.scene, &primitives)
         {
-            self.suppressed_frames = self.suppressed_frames.saturating_add(1);
+            #[cfg(test)]
+            { self.suppressed_frames = self.suppressed_frames.saturating_add(1); }
             return None;
         }
         let scene: Scene = primitives.into();
-        self.committed_frames = self.committed_frames.saturating_add(1);
+        #[cfg(test)]
+        { self.committed_frames = self.committed_frames.saturating_add(1); }
         self.last = match hash {
             Some(hash) if textures.free.is_empty() && comparable(&scene) => Some(LastScene {
                 scene: Arc::clone(&scene),

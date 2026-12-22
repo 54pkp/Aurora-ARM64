@@ -2142,8 +2142,9 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
                     "in-process screenshot capture unavailable for app {origin_app}; falling back to Wayland grim"
                 );
             } else if app.overlay.claim_capture(key, Instant::now()) {
-                app.overlay.screenshot_receipts.record_failed(origin_app, account_id, t!("Capture unavailable."));
-                app.toast(now, t!("Couldn't save screenshot"), "");
+                let reason = t!("Capture unavailable.");
+                app.overlay.screenshot_receipts.record_failed(origin_app, account_id, reason.clone());
+                app.toast(now, t!("Couldn't save screenshot"), reason);
             }
         }
     }

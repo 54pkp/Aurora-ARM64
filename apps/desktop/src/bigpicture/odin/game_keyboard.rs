@@ -593,7 +593,11 @@ impl Editor {
         if self.status == status || self.closed && !self.submit {
             return;
         }
-        if status == Status::Lost {
+        let field_closed = self.status == Status::Active && status != Status::Active;
+        if status == Status::Lost || (field_closed && (self.submit || self.is_steamworks_modal())) {
+            // A closed field can send Waiting/Protected/Busy before the worker
+            // marks it Lost. A pending submit, even a modal reply, belongs to
+            // the previous field; cancel it before a late activation arrives.
             // A terminal owner/worker loss may race a pending RT submit.
             // Keep the original callback identity for one cancellation, never
             // redirect the draft to a replacement field or virtual keyboard.
@@ -1836,6 +1840,31 @@ mod tests {
             assert!(!reply.submitted);
             assert_eq!(reply.text, if floating { "" } else { "Original" });
             assert!(e.take_submission().is_none() && e.cancel_steamworks_reply().is_none());
+        }
+    }
+
+    #[test]
+    fn w33_pending_modal_submit_cannot_land_after_field_closes() {
+        use osk::OverlayAction::{Char, Submit};
+        for next in [Status::Waiting, Status::Busy, Status::Protected, Status::Unsupported] {
+            let mut editor = Editor::for_steamworks(SteamworksTextInputRequest {
+                app_id: 7, pid: 11, request_id: 52, token: "fixture".into(),
+                floating: false, password: false, multiline: false, description: String::new(),
+                char_max: 64, existing_text: "original".into(), rect: None,
+            });
+            editor.change(Status::Active);
+            assert!(editor.apply_actions(&[Char('!')]));
+            if next != Status::Waiting {
+                assert!(editor.apply_actions(&[Submit]));
+            }
+            editor.change(next);
+            editor.change(Status::Active);
+            let result = editor.take_submission().unwrap();
+            assert!(result.wayland_commit.is_none() && result.virtual_keyboard_commit.is_none());
+            let reply = result.steamworks_reply.unwrap();
+            assert!(!reply.submitted);
+            assert_eq!(reply.text, "original");
+            assert!(editor.take_submission().is_none());
         }
     }
 

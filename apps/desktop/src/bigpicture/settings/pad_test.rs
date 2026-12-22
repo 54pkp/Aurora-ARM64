@@ -991,7 +991,7 @@ impl Test {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = rt;
-        let guard = DetectionSnapshot::inspect_inputs(move |next| {
+        let observe = move |next: &DetectionSnapshot| {
             let (changed, lost_epoch) = {
                 let mut view = data.lock().unwrap_or_else(|e| e.into_inner());
                 let had_probes = view.probe_count != 0;
@@ -1002,12 +1002,19 @@ impl Test {
             if changed {
                 wake.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
             }
-        });
+        };
+        // The wizard's read-only view must not take ownership of launcher
+        // input (or evict an existing inspection). Both handles stop on exit.
+        let guard: Box<dyn Send + Sync> = if read_only {
+            Box::new(DetectionSnapshot::observe_inputs(observe))
+        } else {
+            Box::new(DetectionSnapshot::inspect_inputs(observe))
+        };
         let has_gyro = pad.has_gyro;
         Self {
             pad,
             shared,
-            _subscription: Some(Box::new(guard)),
+            _subscription: Some(guard),
             leaving: false,
             quiet_since: None,
             calibration: client::controller_settings().calibration.clamped(),

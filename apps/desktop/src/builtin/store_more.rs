@@ -1081,8 +1081,7 @@ impl Store {
             let open = w::button(ui, t, None, t!("Open in browser"), w::Kind::Primary, w::Size::Md);
             (cancel.clicked(), open.clicked())
         });
-        let cancel = modal.inner.0 || modal.should_close() || ui.input(|i| !i.viewport().focused.unwrap_or(i.raw.focused)
-            || i.viewport().minimized == Some(true) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        let cancel = modal.inner.0 || modal.should_close() || purchase_review_interrupted(ui);
         if confirm_cart_browser(&mut self.cart_browser, live, modal.inner.1 && frame > opened, cancel)
             && !crate::links::open_http(link.url()) {
             ctx.toast(t!("Couldn't open the browser. Check your default browser and try again."));
@@ -1319,7 +1318,7 @@ impl Store {
             });
         });
         // Dismissing the top modal wins over any row action from this frame.
-        close |= modal.should_close();
+        close |= modal.should_close() || purchase_review_interrupted(ui);
         let mut pending = Some(g.ticket.clone());
         let accepted = confirm_cart_browser(&mut pending, ctx.state.cart_ticket(), send.is_some(), close);
         if accepted && let Some((package, to)) = send && let Some(ticket) = self.begin_cart_edit(ctx) {
@@ -1560,6 +1559,14 @@ impl StoreLink {
             Self::Refund => "https://help.steampowered.com/en/wizard/HelpWithPurchase",
         }
     }
+}
+
+// Treat focus loss as cancellation even if focus returned in the same frame.
+fn purchase_review_interrupted(ui: &Ui) -> bool {
+    ui.input(|i| i.key_pressed(egui::Key::Escape)
+        || !i.viewport().focused.unwrap_or(i.raw.focused)
+        || i.viewport().minimized == Some(true)
+        || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
 }
 
 fn confirm_cart_browser(

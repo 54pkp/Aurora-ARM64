@@ -553,7 +553,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G15.04 | 不支持云时隐藏操作 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | G15.05 | 关闭后无误报 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G15.06 | 关闭后不上传 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
-| G15.07 | 启动前下载 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G15.07 | 启动前下载 | 通过 | [Wave 30 QA-v9](odin3-game-mode.zh-CN.md#wave-30-实机回填qa-v9) · 移走本地 `levelstats.vvv` 启动 `VVVVVV (70300)` 精准拦截弹出 `Steam 云冲突`（默认焦 `× 取消`）→ 创建回滚备份 → 从 Steam Cloud 逐字节拉回 `levelstats.vvv`（SHA-1 一致）并进游，VDF 0 新变动 |
 | G15.08 | 退出后上传 | 通过 | [Wave 28/29A QA-v8](odin3-game-mode.zh-CN.md#wave-2829a-实机回填qa-v8) · `VVVVVV (70300)` 启动退出弹出 `VVVVVV 的存档已上传至 Steam 云`，私有云缓存 `70300.json` 4 份文件 SHA-1 确认、`cloud-pending.json` 清空为 `[]`，0 改官方 `remotecache.vdf` |
 | G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G16.01 | 识别双端改动 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 Mock-Cloud E2E 准确识别 `2 conflicting files` |
@@ -868,7 +868,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.02 | Wine Cellar · 工具管理服务连接 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `NotLoaderOwned` 彻底消除，`aurora-decky-bridge: declared local bridge prepared/open/verify_backend declaration="wine-cellar-0.1.7-local-read" outcome="verified"`，`127.0.0.1:8887` WebSocket 实连成功 |
 | P05a.03 | Wine Cellar · 读取设置 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行「允许本次打开期间」后经 `127.0.0.1:8887` WebSocket 实收 4 次 `UpdateState`，`< Wine Cellar` 管理页展示真实状态与 `Dashboard / ProtonGE / Luxtorp / Installed` 无红字报错 |
-| P05a.04 | Wine Cellar · 保存设置 | 受阻 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · 工具管理服务与只读状态已连通，保存设置并读回尚未实机写入验证 |
+| P05a.04 | Wine Cellar · 保存设置 | 通过 | [Wave 30 QA-v9](odin3-game-mode.zh-CN.md#wave-30-实机回填qa-v9) · `aurora.wave30 + host.js.wave30` 实机经 `wine-cellar-0.1.7-local-read` 校验彻底突破 `Preparing...`，完整渲染 Dashboard 5 个已装兼容工具与 `Runner Actions`，持久化授权落盘重启回读无重复弹窗 |
 | P05a.05 | Wine Cellar · 可用版本列表 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `127.0.0.1:8887` 实收 10 个 `available_compat_tools`（`Proton 10.0/11.0/ARM64/Experimental/GE-Proton/Armada Proton/CachyOS`），`< Wine Cellar` 管理页 `Dashboard / ProtonGE / Luxtorp / Installed` 真实展示工具列表且无红字报错 |
 | P05a.06 | Wine Cellar · 后端恢复 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` 拒绝只读连接后优雅提示重开再询并稳定落回 `Manage`，零永久授权 |
 | P05b.01 | Wine Cellar · 指定Wine版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |

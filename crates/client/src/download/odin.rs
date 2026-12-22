@@ -53,6 +53,15 @@ impl Target {
         Ok(())
     }
 
+    /// A reconnect is not a request to refresh/rebind a drive. Check the same
+    /// pinned identity; a replaced or unavailable library requires manual review.
+    pub(super) fn check_reconnect(request: &InstallRequest) -> Result<(), StorageError> {
+        let old = request.target.as_ref().ok_or(StorageError::ConfirmationRequired)?;
+        if !old.restorable() { return Err(StorageError::ConfirmationRequired); }
+        old.verify_no_fallback(request)?;
+        old.check(request.app_id)
+    }
+
     /// Refresh only the identity of the original, explicitly reviewed library.
     /// Never infer a different install mode, directory, or fallback location.
     pub(super) fn review(request: &InstallRequest) -> Result<Self, StorageError> {
@@ -97,6 +106,24 @@ impl Target {
         let p = inspect(self.library.root(), app_id, self)?;
         p.guard.space().require_peak(Some(0))
     }
+}
+
+/// Checked again at dispatch: a delayed UI command cannot escape a window
+/// that closed after the reconnect event. The normal worker applies the live cap.
+pub(super) fn allows_network_recovery() -> bool {
+    let policy = super::active_throttle_policy();
+    if !policy.auto_updates_enabled { return false; }
+    let Some(window) = policy.allowed_window else { return true; };
+    let Some(unix) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|dt| libc::time_t::try_from(dt.as_secs()).ok()) else { return false; };
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // POSIX writes to our stack buffer and returns null on conversion failure.
+    let local = unsafe {
+        if libc::localtime_r(&unix, tm.as_mut_ptr()).is_null() { return false; }
+        tm.assume_init()
+    };
+    if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return false; }
+    window.start != window.end && window.contains(super::LocalClockTime::new(local.tm_hour as u8, local.tm_min as u8))
 }
 
 pub(super) struct Placement {

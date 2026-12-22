@@ -44,7 +44,7 @@ fn powered_output(data: &Value, virtual_output: bool) -> Option<&Value> {
     // or an unknown power state cannot confirm either presentation path.
     let outputs = data.as_array()?;
     // A mixed virtual/physical topology is not isolated per-output proof.
-    if outputs.iter().any(|o| o["active"] == true && o["power"] != false
+    if outputs.iter().any(|o| o["active"] != false && o["power"] != false
         && o["name"].as_str().is_none_or(|n| virtual_name(n) != virtual_output)) {
         return None;
     }
@@ -300,11 +300,6 @@ impl Request {
         }
         Some(Self { socket, pid, demo })
     }
-    #[allow(dead_code)]
-    pub(crate) async fn read(self) -> Option<View> {
-        parse(&self.outputs().await?, self.demo)
-    }
-
     pub(crate) async fn read_summary(self) -> Option<OutputSummary> {
         parse_summary(&self.outputs().await?, self.demo)
     }
@@ -355,6 +350,14 @@ mod tests {
         }
         assert!(p.as_object_mut().unwrap().remove("current_mode").is_some());
         assert_eq!(panel_hz(&json!([p])), None);
+    }
+
+    #[test]
+    fn w33_virtual_or_unknown_output_cannot_certify_physical_presentation() {
+        let panel = json!({"name":"DSI-1","active":true,"power":true});
+        let uncertain = json!({"name":"HEADLESS-1","power":true});
+        assert!(parse(&json!([panel.clone()]), false).is_none());
+        assert!(powered_output(&json!([panel, uncertain]), false).is_none());
     }
 
     #[test]

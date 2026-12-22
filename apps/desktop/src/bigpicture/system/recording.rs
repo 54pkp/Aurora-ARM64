@@ -285,13 +285,13 @@ enum Capture {
 impl Capture {
     fn running(&mut self) -> bool {
         match self {
-            Self::External(child) => matches!(child.try_wait(), Ok(None)),
+            Self::External(child) => matches!(wait_through_interrupt(|| child.try_wait()), Ok(None)),
             Self::Native(worker) => worker.running(),
         }
     }
     fn finish(&mut self) -> bool {
         match self {
-            Self::External(child) => { stop_child_gracefully(child); true }
+            Self::External(child) => stop_child_gracefully(child),
             Self::Native(worker) => worker.finish(),
         }
     }
@@ -2303,8 +2303,13 @@ fn terminate_and_reap(child: &mut std::process::Child) {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_child_gracefully(child: &mut std::process::Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
+    match wait_through_interrupt(|| child.try_wait()) {
+        Ok(Some(status)) => return status.success(),
+        Ok(None) => {}
+        // We cannot establish ownership of a live process from a failed wait.
+        Err(_) => return false,
+    }
     let pid = child.id() as libc::pid_t;
     if pid > 0 {
         // Send SIGINT so wf-recorder / gst-launch-1.0 -e finalizes the MP4 moov atom.
@@ -2314,13 +2319,18 @@ fn stop_child_gracefully(child: &mut std::process::Child) {
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
+        match wait_through_interrupt(|| child.try_wait()) {
+            Ok(Some(status)) => return status.success() || status.code() == Some(130) || {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal() == Some(libc::SIGINT)
+            },
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => break,
+            Err(_) => return false,
         }
     }
     terminate_and_reap(child);
+    // Forced termination reaps the process, but does not prove the encoder finalized its stream.
+    false
 }
 
 #[cfg(test)]

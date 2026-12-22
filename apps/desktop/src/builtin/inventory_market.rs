@@ -282,6 +282,7 @@ fn fee_notice(ui: &mut Ui, t: &Theme, gate: MarketFeeGate) -> bool {
 
 fn usable_rules(rules: &fees::Rules, game: f64) -> bool {
     (0.0..=1.0).contains(&rules.percent)
+        && (0.0..=1.0).contains(&rules.game_default)
         && (0.0..=1.0).contains(&game)
         && rules.minimum <= u32::MAX as u64
         && rules.base <= u32::MAX as u64
@@ -1637,5 +1638,18 @@ mod write_tests {
         assert_eq!(dialog.submit_step(review, 15, true, false, false), review);
         assert!(dialog.is_sending());
         assert_eq!(dialog.submit_step(review, 16, true, false, false), None);
+    }
+}
+
+
+#[cfg(test)]
+mod w33_fee_tests {
+    use super::*;
+    #[test]
+    fn item_override_cannot_hide_malformed_wallet_default() {
+        for game_default in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            let r = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default };
+            assert!(!usable_rules(&r, 0.10));
+        }
     }
 }

@@ -2,9 +2,10 @@
 //! never a filesystem path. This code neither evaluates JS nor contacts Loader.
 //! Only the desktop's trusted home and Linux /proc/self/fd are initial anchors.
 use super::inventory::{self, MAX_METADATA, MAX_PLUGINS, Plugin};
+#[cfg(test)]
+use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     ffi::{CString, OsStr, OsString},
     fmt,
     fs::{self, File, Metadata, OpenOptions},
@@ -22,9 +23,9 @@ use std::{
 };
 
 const MAX_SOURCE: u64 = 8 * 1024 * 1024;
-#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
+#[cfg(test)]
 const MAX_RESOURCE: u64 = 8 * 1024 * 1024;
-#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
+#[cfg(test)]
 const MAX_RESOURCES: usize = 512;
 const MAX_GRANT_DEPTH: usize = 16;
 const MAX_GRANT_DIRS: usize = 256;
@@ -50,9 +51,9 @@ pub(super) enum Issue {
     Ambiguous,
     Changed,
     ScanLimit,
-    #[allow(dead_code)] // Returned by Bundle::resource / resource_type for Decky frontend asset serving and tests.
+    #[cfg(test)]
     ResourcePath,
-    #[allow(dead_code)] // Returned by Bundle::resource for Decky frontend asset serving and tests.
+    #[cfg(test)]
     ResourceLimit,
 }
 
@@ -67,7 +68,9 @@ impl fmt::Display for Issue {
             Self::Ambiguous => f.write_str("Multiple Decky installations have this plugin name"),
             Self::Changed => f.write_str("Decky plugin changed. Refresh the plugin list and reopen it."),
             Self::ScanLimit => f.write_str("Cannot verify a unique Decky plugin within the scan limit"),
+            #[cfg(test)]
             Self::ResourcePath => f.write_str("Unsupported Decky plugin resource path"),
+            #[cfg(test)]
             Self::ResourceLimit => f.write_str("Too many distinct Decky plugin resource requests"),
         }
     }
@@ -78,7 +81,7 @@ pub(super) struct Bundle {
     pub source: String,
     pub sha256: String,
     installation: Installation,
-    #[allow(dead_code)] // Pinned asset digest cache used by Bundle::resource and unit tests.
+    #[cfg(test)]
     resources: Mutex<HashMap<String, (Key, [u8; 32])>>,
     grant: Mutex<GrantState>,
 }
@@ -108,12 +111,13 @@ impl fmt::Debug for Bundle {
     }
 }
 
-#[allow(dead_code)] // Returned by Bundle::resource for Decky frontend asset serving and unit tests.
+#[cfg(test)]
 pub(super) struct Resource {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
 }
 
+#[cfg(test)]
 impl fmt::Debug for Resource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resource")
@@ -144,6 +148,7 @@ pub(super) fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
         source,
         sha256,
         installation,
+        #[cfg(test)]
         resources: Mutex::default(),
         grant: Mutex::default(),
     })
@@ -175,7 +180,7 @@ impl Bundle {
 
     /// A single quoted JSON value for an isolated script, never executable
     /// source pasted into markup. JSON.parse recovers every original byte.
-    #[allow(dead_code)] // Retained for isolated Decky frontend script embedding and unit tests.
+    #[cfg(test)]
     pub fn source_json(&self) -> String {
         serde_json::to_string(&self.source)
             .expect("serializing a UTF-8 string is infallible")
@@ -189,7 +194,7 @@ impl Bundle {
     /// Dist-relative module or asset only. The caller must strip its own
     /// origin and reject encoded separators before passing a relative name.
     /// No external scheme, dot component, HTML document or host path is accepted.
-    #[allow(dead_code)] // Retained for Decky frontend dist/ asset serving and unit tests.
+    #[cfg(test)]
     pub fn resource(&self, path: &str) -> Result<Resource, Issue> {
         let mime = resource_type(path)?;
         let node = self.installation.resource(path)?;
@@ -539,7 +544,7 @@ fn open_file_rel(root: &Node, parts: &[OsString]) -> Result<Node, Issue> {
     dir.child(last, "grant file", false)
 }
 
-#[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset MIME validation and unit tests.
+#[cfg(test)]
 fn resource_type(path: &str) -> Result<&'static str, Issue> {
     if path.len() > 512
         || path.split('/').count() > 8
@@ -756,7 +761,7 @@ impl Installation {
 
     // Serving an asset must not rescan the plugin catalogue or accidentally
     // combine the old module with a newly installed version.
-    #[allow(dead_code)] // Used by Bundle::resource for Decky frontend asset serving and unit tests.
+    #[cfg(test)]
     fn resource(&self, path: &str) -> Result<Node, Issue> {
         let mut dist = self.open_verified()?.folder.dir("dist", "dist")?;
         let mut parts = path.rsplitn(2, '/');

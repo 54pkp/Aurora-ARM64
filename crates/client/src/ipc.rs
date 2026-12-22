@@ -29,6 +29,35 @@ pub struct Call {
     pub reply: oneshot::Sender<Reply>,
 }
 
+/// A token owns this watch sender through its slot. Removing the slot (or
+/// dropping the server) wakes every existing waiter, without polling a timer.
+pub(crate) type LaunchLease = (AppId, tokio::sync::watch::Receiver<()>);
+
+/// Only hand a still-live call to the session. In particular, an old Hello
+/// already queued before forget() must not be dispatched to a new session.
+pub struct LiveCalls {
+    rx: mpsc::UnboundedReceiver<Call>,
+    tokens: Tokens,
+}
+
+impl LiveCalls {
+    pub async fn recv(&mut self) -> Option<Call> {
+        while let Some(call) = self.rx.recv().await {
+            if self.tokens.lock().unwrap().get(&call.token).is_some_and(|s| s.app_id == call.app_id)
+                && !call.reply.is_closed()
+            {
+                return Some(call);
+            }
+            let _ = call.reply.send(retired_reply());
+        }
+        None
+    }
+}
+
+fn retired_reply() -> Reply {
+    Reply::Err { message: "unknown launch".into() }
+}
+
 pub struct Server {
     name: String,
     tokens: Tokens,
@@ -41,6 +70,7 @@ struct Slot {
     events: std::collections::VecDeque<(u128, GameEvent)>,
     text: TextRequests<(u128, GameEvent)>,
     next_event: u128,
+    lifetime: tokio::sync::watch::Sender<()>,
     // Every polling process rechecks its own mailbox; subscribing under the slot
     // lock prevents losing a targeted completion between checking and waiting.
     notify: tokio::sync::watch::Sender<()>,
@@ -51,7 +81,12 @@ impl Slot {
         Self {
             app_id, events: Default::default(), text: Default::default(), next_event: 0,
             notify: tokio::sync::watch::channel(()).0,
+            lifetime: tokio::sync::watch::channel(()).0,
         }
+    }
+
+    fn lease(&self) -> LaunchLease {
+        (self.app_id, self.lifetime.subscribe())
     }
 
     fn push_launch_event(&mut self, event: GameEvent) -> bool {
@@ -83,6 +118,8 @@ type Tokens = Arc<Mutex<HashMap<String, Slot>>>;
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Accepted pipe/TCP handlers are separate tasks from the listener.
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(t) = &self.task {
             t.abort();
         }
@@ -125,7 +162,7 @@ fn random_hex() -> String {
 
 impl Server {
     /// Start listening. Must run inside the tokio runtime.
-    pub fn start() -> (Server, mpsc::UnboundedReceiver<Call>) {
+    pub fn start() -> (Server, LiveCalls) {
         let tokens: Tokens = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         // Also the in-game overlay's pipe, which checks the same launch tokens.
@@ -134,7 +171,7 @@ impl Server {
         #[cfg(windows)]
         let task = {
             let t = tokens.clone();
-            let overlay = crate::ingame::accept(name.clone(), move |token| t.lock().unwrap().get(token).map(|s| s.app_id));
+            let overlay = crate::ingame::accept(name.clone(), move |token| t.lock().unwrap().get(token).map(Slot::lease));
             let games = accept(name.clone(), tokens.clone(), tx);
             Some(tokio::spawn(async move { tokio::join!(games, overlay) }).abort_handle())
         };
@@ -154,7 +191,7 @@ impl Server {
                 (Ok((listener, addr)), overlay) => {
                     let t = tokens.clone();
                     let (suffix, overlay) = match overlay {
-                        Ok((l, a)) => (format!("/{}", a.port()), Some(crate::ingame::accept_tcp(l, move |token| t.lock().unwrap().get(token).map(|s| s.app_id)))),
+                        Ok((l, a)) => (format!("/{}", a.port()), Some(crate::ingame::accept_tcp(l, move |token| t.lock().unwrap().get(token).map(Slot::lease)))),
                         Err(e) => {
                             tracing::warn!("overlay socket: {e}");
                             (String::new(), None)
@@ -177,7 +214,8 @@ impl Server {
                 }
             }
         };
-        (Server { name, tokens, task }, rx)
+        let calls = LiveCalls { rx, tokens: tokens.clone() };
+        (Server { name, tokens, task }, calls)
     }
 
     /// A new token for a game about to start.
@@ -325,20 +363,28 @@ where
     let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
     let reply = match (read, serde_json::from_str::<protocol::Envelope>(line.trim())) {
         (Ok(Ok(_)), Ok(env)) => {
-            let app_id = tokens.lock().unwrap().get(&env.token).map(|s| s.app_id);
-            match app_id {
-                None => Reply::Err { message: "unknown launch".into() },
-                Some(_) if matches!(env.req, Request::Poll) => Reply::Events { events: poll(&tokens, &env.token, env.pid).await },
-                Some(app_id) => {
+            let lease = tokens.lock().unwrap().get(&env.token).map(Slot::lease);
+            match lease {
+                None => retired_reply(),
+                Some((_, lifetime)) if matches!(env.req, Request::Poll) => {
+                    let events = poll(&tokens, &env.token, env.pid).await;
+                    if lifetime.has_changed().is_err() { retired_reply() } else { Reply::Events { events } }
+                }
+                Some((app_id, mut lifetime)) => {
                     let is_hello = matches!(env.req, Request::Hello);
                     let pid = env.pid;
                     let (rtx, rrx) = oneshot::channel();
                     // Workshop downloads can take long (big levels); the rest answer quickly.
                     let wait = if matches!(env.req, Request::UgcDownload { .. }) { Duration::from_secs(3600) } else { Duration::from_secs(40) };
                     let _ = tx.send(Call { app_id, token: env.token, pid, req: env.req, reply: rtx });
-                    let reply = match tokio::time::timeout(wait, rrx).await {
-                        Ok(Ok(r)) => r,
-                        _ => Reply::Err { message: "Aurora didn't answer".into() },
+                    let reply = tokio::select! {
+                        biased;
+                        _ = lifetime.changed() => retired_reply(),
+                        result = tokio::time::timeout(wait, rrx) => match result {
+                            Ok(Ok(r)) if lifetime.has_changed().is_ok() => r,
+                            Ok(Ok(_)) => retired_reply(),
+                            _ => Reply::Err { message: "Aurora didn't answer".into() },
+                        },
                     };
                     if is_hello {
                         let mode = if cfg!(windows) { "pipe" } else { "loopback-tcp" };
@@ -1693,6 +1739,49 @@ mod tests {
         let env = protocol::Envelope { token: "t".into(), pid: 1, req: Request::StoreStats { stats: vec![(4, 1)], crc: 9, reset: false } };
         let back: protocol::Envelope = serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
         assert!(matches!(back.req, Request::StoreStats { crc: 9, .. }));
+    }
+
+    #[tokio::test]
+    async fn w33_retiring_launch_drops_queued_calls_and_wakes_accepted_hello() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let tokens: Tokens = Arc::default();
+        let server = Server { name: String::new(), tokens: tokens.clone(), task: None };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut calls = LiveCalls { rx, tokens: tokens.clone() };
+        let old = server.register(480);
+        let neighbor = server.register(730);
+        let mut lease = tokens.lock().unwrap()[&old].lease().1;
+        let (w, queued) = oneshot::channel();
+        tx.send(Call { app_id: 480, token: old.clone(), pid: 11, req: Request::Hello, reply: w }).unwrap();
+        server.forget(&old);
+        lease.changed().await.unwrap_err();
+        let next = server.register(480);
+        let (w, _new_reply) = oneshot::channel();
+        tx.send(Call { app_id: 480, token: next.clone(), pid: 11, req: Request::Hello, reply: w }).unwrap();
+        let current = calls.recv().await.unwrap();
+        assert_eq!(current.token, next);
+        assert!(matches!(queued.await.unwrap(), Reply::Err { .. }));
+        assert!(tokens.lock().unwrap().contains_key(&neighbor));
+
+        // In-flight Hello on an already accepted transport must finish on
+        // retirement, without needing a reply or waiting out its timeout.
+        let (mut client, pipe) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(serve_one(pipe, tokens.clone(), tx));
+        let envelope = protocol::Envelope { token: next.clone(), pid: 14, req: Request::Hello };
+        let mut bytes = serde_json::to_vec(&envelope).unwrap(); bytes.push(b'\n');
+        client.write_all(&bytes).await.unwrap();
+        let outstanding = calls.recv().await.unwrap();
+        server.forget(&next);
+        let mut line = String::new();
+        let mut reader = BufReader::new(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+        assert!(matches!(serde_json::from_str::<Reply>(&line).unwrap(), Reply::Err { .. }));
+        handler.await.unwrap();
+        assert!(outstanding.reply.is_closed());
+        // Closing the whole IPC server retires still-live independent games.
+        let mut last = tokens.lock().unwrap()[&neighbor].lease().1;
+        drop(server);
+        last.changed().await.unwrap_err();
     }
 
     // Exercise the actual line framing and per-launch dispatch with synthetic CM

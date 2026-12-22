@@ -209,7 +209,7 @@ pub(in crate::bigpicture) fn execute_pulse(
     let Some(raw) = command("pactl", &["list","sink-inputs"]) else { return false };
     let observed = parse_pactl_list_sink_inputs(&raw);
     let applied = requested.min(clamp_safe_volume_ceiling(ceiling));
-    intent.visit.load(Ordering::Acquire) && intent.binding.verified_stream(Publication {
+    fresh() && intent.visit.load(Ordering::Acquire) && intent.binding.verified_stream(Publication {
         backend: StreamBackend::PulseSinkInput, streams: &observed,
     }).is_some_and(|stream| stream.volume_pct.abs_diff(applied) <= 1)
 }
@@ -935,6 +935,23 @@ mod tests {
             assert_eq!(calls[0], "pactl list sink-inputs");
             assert_eq!(calls.len(), 1 + expected_writes + usize::from(expected_success), "{calls:?}");
         }
+
+        // A final read can outlive the worker deadline without changing the
+        // focused game. Its apparently matching levels are not a fresh receipt.
+        let still_fresh = Cell::new(true);
+        let mut reads = 0;
+        assert!(!execute_pulse(&intent, 60, || still_fresh.get(), |cmd, args| {
+            assert_eq!(cmd, "pactl");
+            if args == ["list", "sink-inputs"] {
+                reads += 1;
+                if reads == 2 { still_fresh.set(false); }
+                Some(first.replace("26%", "60%"))
+            } else {
+                assert_eq!(args, ["set-sink-input-volume", "41", "60%"]);
+                Some(String::new())
+            }
+        }));
+        assert_eq!(reads, 2);
 
         // The queue was valid, but the drawer changed/closed while the worker
         // was obtaining its authoritative snapshot.

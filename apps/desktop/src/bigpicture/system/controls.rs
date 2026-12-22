@@ -128,7 +128,6 @@ impl Light {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RadioState {
     #[default]
@@ -138,7 +137,6 @@ pub enum RadioState {
     On,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RadioError {
     #[default]
@@ -150,13 +148,9 @@ pub enum RadioError {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Radios {
-    #[allow(dead_code)]
     pub wifi: RadioState,
-    #[allow(dead_code)]
     pub bluetooth: RadioState,
-    #[allow(dead_code)]
     pub airplane_mode: RadioState,
-    #[allow(dead_code)]
     pub ssh_active: bool,
 }
 
@@ -204,11 +198,8 @@ pub struct Controls {
     pub light_error: bool,
     pub unavailable: bool,
     pub loading: bool,
-    #[allow(dead_code)]
     pub radios: Radios,
-    #[allow(dead_code)]
     pub pending_radio: bool,
-    #[allow(dead_code)]
     pub radio_error: RadioError,
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
@@ -504,7 +495,7 @@ pub(crate) fn select_fallback_audio_output<'a>(
 }
 
 /// Snapshot of a display output observed during external monitor hotplug.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DisplayOutput {
     pub name: String,
@@ -514,7 +505,7 @@ pub(crate) struct DisplayOutput {
 
 /// User Auto-HDR and dock graphics configuration that external display hotplug
 /// transitions must preserve read-only without mutating or resetting.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DockGraphicsConfig {
     pub auto_hdr: bool,
@@ -526,7 +517,7 @@ pub(crate) struct DockGraphicsConfig {
 /// Resolve the active display output after an external monitor hotplug event
 /// without crashing on empty lists or mutating user Auto-HDR / dock graphics
 /// settings.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn resolve_display_hotplug<'a>(
     current: Option<&str>,
     outputs: &'a [DisplayOutput],
@@ -909,38 +900,127 @@ const DRAWER_LEVEL_BUDGET: Duration = Duration::from_millis(50);
 // The legacy Host expresses Bluetooth power as a class operation. Bind its
 // real command boundary to the onboard device without changing independent,
 // explicitly requested Wi-Fi/airplane controls.
-struct OnboardRadioExec<E>(E);
+struct OnboardRadioExec<E> {
+    inner: E,
+    request: Option<RadioRequest>,
+    refusal: Option<RadioError>,
+}
+
+impl<E: host::Executor> OnboardRadioExec<E> {
+    fn new(inner: E) -> Self { Self { inner, request: None, refusal: None } }
+
+    // An explicit disable needs positive evidence from both socket tables.
+    // A missing table is not proof of an active session, nor permission to write.
+    fn check_management_link(&mut self) -> Result<(), RadioError> {
+        if self.inner.ssh_env_active() { return Err(RadioError::SshSessionActive); }
+        let mut complete = true;
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            match self.inner.read_proc_net_tcp(path) {
+                Some(text) if host::proc_net_has_established_ssh(&text) =>
+                    return Err(RadioError::SshSessionActive),
+                Some(text) if text.lines().next().is_some_and(|header|
+                    header.split_whitespace().any(|key| key == "local_address")
+                    && header.split_whitespace().any(|key| key == "st")) => {}
+                _ => complete = false,
+            }
+        }
+        if complete { Ok(()) } else { Err(RadioError::Unconfirmed) }
+    }
+}
 impl<E: host::Executor> host::Executor for OnboardRadioExec<E> {
-    fn begin(&mut self, deadline: Instant) { self.0.begin(deadline); }
-    fn track_output_policy(&self) -> bool { self.0.track_output_policy() }
-    fn invalidate_radio_cache(&mut self) { self.0.invalidate_radio_cache(); }
-    fn sleep_settle(&mut self, t: Duration) { self.0.sleep_settle(t); }
-    fn ssh_env_active(&self) -> bool { self.0.ssh_env_active() }
-    fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> { self.0.read_proc_net_tcp(path) }
-    fn list_power_supplies(&mut self) -> Option<Vec<String>> { self.0.list_power_supplies() }
+    fn begin(&mut self, deadline: Instant) { self.inner.begin(deadline); }
+    fn track_output_policy(&self) -> bool { self.inner.track_output_policy() }
+    fn invalidate_radio_cache(&mut self) { self.inner.invalidate_radio_cache(); }
+    fn sleep_settle(&mut self, t: Duration) { self.inner.sleep_settle(t); }
+    fn ssh_env_active(&self) -> bool { self.inner.ssh_env_active() }
+    fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> { self.inner.read_proc_net_tcp(path) }
+    fn list_power_supplies(&mut self) -> Option<Vec<String>> { self.inner.list_power_supplies() }
     fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
-        self.0.read_power_supply_field(name, field)
+        self.inner.read_power_supply_field(name, field)
     }
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
         use super::bluez_manager as bt;
+        // Re-check each write, including every retry/fallback. SSH may become
+        // active after the UI and initial worker snapshots. A refusal is sticky
+        // for the current radio request, never for independent Bluetooth jobs.
+        let required = match (tool, args) {
+            ("/usr/bin/nmcli" | "nmcli", [.., "radio", "wifi", "off"]) |
+            ("rfkill", ["block", "wifi"]) => Some(RadioRequest::Wifi(false)),
+            ("/usr/bin/nmcli" | "nmcli", [.., "radio", "all", "off"]) |
+            ("rfkill", ["block", "all"]) => Some(RadioRequest::Airplane(true)),
+            ("bluetoothctl", ["power", "off"]) if self.request == Some(RadioRequest::Airplane(true)) =>
+                self.request,
+            _ => None,
+        };
+        if let Some(required) = required {
+            if self.request != Some(required) {
+                self.refusal = Some(RadioError::Unconfirmed);
+                return None;
+            }
+            if self.refusal.is_none() { self.refusal = self.check_management_link().err(); }
+            if self.refusal.is_some() { return None; }
+        }
         match (tool, args) {
             ("rfkill", ["block" | "unblock", "bluetooth"]) => {
-                let raw = self.0.command("rfkill", &["list", "0"])?;
+                let raw = self.inner.command("rfkill", &["list", "0"])?;
                 let entries = bt::parse_rfkill_list(&raw);
                 let cmd = bt::build_rfkill_bluetooth_cmd(args[0] == "block", bt::find_bluetooth_rfkill(&entries)).ok()?;
-                self.0.command("rfkill", &[&cmd.args[0], &cmd.args[1]])
+                self.inner.command("rfkill", &[&cmd.args[0], &cmd.args[1]])
             }
             ("bluetoothctl", ["power", "on" | "off"]) => {
                 let power = if args[1] == "on" { "true" } else { "false" };
-                self.0.command("/usr/bin/busctl", &["--system", "set-property", "org.bluez", "/org/bluez/hci0",
+                self.inner.command("/usr/bin/busctl", &["--system", "set-property", "org.bluez", "/org/bluez/hci0",
                     "org.bluez.Adapter1", "Powered", "b", power])
             }
             ("bluetoothctl", ["show"]) => {
-                let raw = self.0.command("/usr/bin/cat", &["/sys/class/bluetooth/hci0/address"])?;
+                let raw = self.inner.command("/usr/bin/cat", &["/sys/class/bluetooth/hci0/address"])?;
                 let mac = bt::normalize_mac(raw.trim()).ok()?;
-                self.0.command("bluetoothctl", &["show", &mac])
+                self.inner.command("bluetoothctl", &["show", &mac])
             }
-            _ => self.0.command(tool, args),
+            _ => self.inner.command(tool, args),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn onboard_job_rechecks_ssh_before_each_fallback_and_reports_the_cause() {
+    // Run the real worker dispatcher against an in-memory command sink only.
+    #[derive(Default)]
+    struct Fixture { drop_tcp6: bool, active: bool, attempts: Vec<String> }
+    impl host::Executor for Fixture {
+        fn ssh_env_active(&self) -> bool { self.active }
+        fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> {
+            (!self.drop_tcp6 || path != "/proc/net/tcp6")
+                .then(|| "sl local_address rem_address st\n".to_owned())
+        }
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            match (tool, args) {
+                ("rfkill", ["-n", "-o", "TYPE,SOFT,HARD"]) =>
+                    Some("wlan unblocked unblocked\nbluetooth unblocked unblocked\n".into()),
+                ("/usr/bin/nmcli", [.., "radio", "wifi"]) => Some("enabled\n".into()),
+                ("/usr/bin/cat", ["/sys/class/bluetooth/hci0/address"]) => Some("00:11:22:33:44:55".into()),
+                ("bluetoothctl", ["show", "00:11:22:33:44:55"]) => Some("Powered: yes\n".into()),
+                ("/usr/bin/nmcli", [.., "radio", "all" | "wifi", "off"]) => {
+                    self.attempts.push("first nmcli attempt (failed)".into());
+                    self.active = true; // a management session begins before the fallback
+                    None
+                }
+                _ => panic!("unexpected command at the physical boundary: {tool} {args:?}"),
+            }
+        }
+    }
+    for request in [RadioRequest::Wifi(false), RadioRequest::Airplane(true)] {
+        for missing in [false, true] {
+            let mut host = host::Host { exec: OnboardRadioExec::new(Fixture {
+                drop_tcp6: missing, ..Default::default()
+            }) };
+            let job = Job { radio: Some(request), ..Default::default() };
+            let report = execute_onboard(&mut host, &job, &|| true);
+            assert_eq!(report.radio_error, if missing { RadioError::Unconfirmed } else { RadioError::SshSessionActive });
+            assert_eq!(host.exec.inner.attempts.len(), usize::from(!missing));
+            assert_eq!(host.exec.request, None);
+            assert_eq!(host.exec.refusal, None);
         }
     }
 }
@@ -995,6 +1075,21 @@ fn execute_host<E: host::Executor>(host: &mut host::Host<E>, job: &Job, running:
         execute_with_audio(host, job, running, |h, req, muted, fresh|
             adjust_audio_with_standby(h, req, muted, fresh, standby_levels))
     }
+}
+
+// Scope refusals to a single job and return their exact reason even if a later
+// read succeeds or the connection has already closed by readback time.
+fn execute_onboard<E: host::Executor>(
+    host: &mut host::Host<OnboardRadioExec<E>>, job: &Job, running: &dyn Fn() -> bool,
+) -> Report {
+    host.exec.request = job.radio;
+    host.exec.refusal = None;
+    let mut report = execute_host(host, job, running);
+    if let Some(reason) = host.exec.refusal.take() {
+        report.radio_error = reason;
+    }
+    host.exec.request = None;
+    report
 }
 
 fn execute<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool) -> Report {
@@ -1585,7 +1680,12 @@ impl State {
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
 
-fn run<E: host::Executor>(shared: Shared, mut host: host::Host<E>) {
+#[cfg(test)]
+fn run<E: host::Executor>(shared: Shared, host: host::Host<E>) {
+    run_with(shared, host, execute_host);
+}
+
+fn run_with<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &Job, &dyn Fn() -> bool) -> Report) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
@@ -1598,7 +1698,7 @@ fn run<E: host::Executor>(shared: Shared, mut host: host::Host<E>) {
             }
             state.next()
         };
-        let result = execute_host(&mut host, &job, &|| lock.lock().unwrap_or_else(|e| e.into_inner()).running());
+        let result = run_job(&mut host, &job, &|| lock.lock().unwrap_or_else(|e| e.into_inner()).running());
         let ctx = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
@@ -1647,7 +1747,7 @@ fn run_fast<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &J
     }
 }
 
-fn run_slow(shared: Shared, mut host: impl Backend) {
+fn run_slow<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &Job, &dyn Fn() -> bool) -> Report) {
     let (lock, cv) = &*shared;
     loop {
         let (job, audio_gen, light_gen) = {
@@ -1660,7 +1760,7 @@ fn run_slow(shared: Shared, mut host: impl Backend) {
             }
             state.next_slow()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running());
+        let result = run_job(&mut host, &job, &|| lock.lock().unwrap_or_else(|e| e.into_inner()).running());
         let ctx = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
@@ -1753,19 +1853,19 @@ impl SystemMonitor {
             .name("bp-sys-ctrl".into())
             .spawn(move || {
                 if let Some(host) = host::Live::new() {
-                    let host = host::Host { exec: OnboardRadioExec(host.exec) };
+                    let host = host::Host { exec: OnboardRadioExec::new(host.exec) };
                     let fast_started = host::Live::new().is_some_and(|fast_host| {
-                        let fast_host = host::Host { exec: OnboardRadioExec(fast_host.exec) };
+                        let fast_host = host::Host { exec: OnboardRadioExec::new(fast_host.exec) };
                         let fast_shared = Arc::clone(&shared);
                         std::thread::Builder::new()
                             .name("bp-sys-fast".into())
-                            .spawn(move || run_fast(fast_shared, fast_host, execute_host))
+                            .spawn(move || run_fast(fast_shared, fast_host, execute_onboard))
                             .is_ok()
                     });
                     if fast_started {
-                        run_slow(shared, host);
+                        run_slow(shared, host, execute_onboard);
                     } else {
-                        run(shared, host);
+                        run_with(shared, host, execute_onboard);
                     }
                 } else {
                     let ctx = {
@@ -2243,7 +2343,6 @@ impl SystemMonitor {
         });
     }
 
-    #[allow(dead_code)]
     fn queue_radio(&mut self, req: RadioRequest, ctx: &egui::Context) {
         self.update(Some(ctx), |s| {
             if s.active.radio.is_some() || s.queued.radio.is_some() {
@@ -2266,12 +2365,11 @@ impl SystemMonitor {
         });
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_wifi(&mut self, enable: bool, ctx: &egui::Context) {
         self.queue_radio(RadioRequest::Wifi(enable), ctx);
     }
 
-    #[allow(dead_code)]
     pub fn set_bluetooth(&mut self, enable: bool, ctx: &egui::Context) {
         self.queue_radio(RadioRequest::Bluetooth(enable), ctx);
     }
@@ -2809,7 +2907,7 @@ mod drawer_level_tests {
             s.queued.read_audio = true;
         }
         let shared = monitor.shared.clone();
-        let slow = std::thread::spawn(move || run_slow(shared, Fixture { level: slow_level, gate: Some((entered, gate)) }));
+        let slow = std::thread::spawn(move || run_slow(shared, Fixture { level: slow_level, gate: Some((entered, gate)) }, |b, j, running| execute(b, j, running)));
         blocked.recv_timeout(Duration::from_secs(2)).expect("slow fixture entered telemetry");
         let shared = monitor.shared.clone();
         let level = fast_level.clone();

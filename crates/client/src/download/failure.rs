@@ -5,7 +5,6 @@
 use local::odin_storage::StorageError;
 use std::io;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureKind {
     /// Local storage / filesystem error (full, read-only, unmounted, changed, permission denied).
@@ -20,8 +19,6 @@ pub(crate) enum FailureKind {
     Network,
     /// I/O was interrupted; keep verified staging, without assuming network authority.
     InterruptedTransfer,
-    /// Clean pause suspension (never treated as a failure).
-    Paused,
     /// User-initiated cancellation.
     Cancelled,
     /// Other non-storage failure (manifest format, decryption, account exclusion, etc.).
@@ -32,13 +29,11 @@ pub(crate) enum FailureKind {
 #[error("{message}")]
 pub(crate) struct Failure {
     pub(crate) message: String,
-    #[allow(dead_code)]
     pub(crate) kind: FailureKind,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) storage: Option<StorageError>,
 }
 
-#[allow(dead_code)]
 impl Failure {
     #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
     pub(crate) fn storage_message(message: String) -> Self {
@@ -50,29 +45,22 @@ impl Failure {
         }
     }
 
-    pub(crate) fn paused() -> Self {
-        Self {
-            message: "Paused".to_owned(),
-            kind: FailureKind::Paused,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            storage: None,
-        }
-    }
-
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn is_storage(&self) -> bool {
         self.kind == FailureKind::Storage
     }
 
+    /// Only a transport failure can use a verified reconnection. An empty pool
+    /// can require a different region/proxy, and auth denials need user attention.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn is_transient_network(&self) -> bool {
-        matches!(
-            self.kind,
-            FailureKind::Network | FailureKind::NoEligibleServers
-        )
+        self.kind == FailureKind::Network
     }
 
     /// Whether this failure should be retained in resumable `held` state with
     /// `.sirpart` preserved on disk for manual Retry instead of being discarded
     /// into unrecoverable `failed`.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn is_resumable_hold(&self) -> bool {
         matches!(
             self.kind,
@@ -84,6 +72,7 @@ impl Failure {
         )
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn preserves_verified_files(&self) -> bool {
         self.kind != FailureKind::Cancelled
     }
@@ -192,17 +181,19 @@ impl From<io::Error> for Failure {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let is_storage = is_storage_io_error(&error);
         let kind = io_failure_kind(is_storage, error.kind());
-        Self {
-            // A retryable held record must not persist a raw endpoint or token.
-            message: if kind == FailureKind::Network {
-                "Download failed due to a network or server error.".into()
-            } else if kind == FailureKind::InterruptedTransfer {
-                super::PAUSED_FAILURE_NOTICE.into()
-            } else { error.to_string() },
-            kind,
+        let mut failure = Self {
+            message: String::new(), kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             storage,
-        }
+        };
+        // The worker also sends this string to desktop clients without the Odin queue.
+        // Never include a transport endpoint or token in a resumable failure.
+        failure.message = match failure.kind {
+            FailureKind::Network => "Download failed due to a network or server error.".into(),
+            FailureKind::InterruptedTransfer => super::PAUSED_FAILURE_NOTICE.into(),
+            _ => error.to_string(),
+        };
+        failure
     }
 }
 
@@ -374,6 +365,27 @@ mod classification_tests {
     }
 
     #[test]
+    fn wave33_only_typed_transport_failures_are_automatic_reconnects() {
+        assert!(Failure::from(depot::Error::NoServers).is_transient_network());
+        assert!(Failure::from(io::Error::from(io::ErrorKind::ConnectionReset)).is_transient_network());
+        let reasons = [
+            Failure::from("Download failed due to a network or server error."),
+            Failure::from(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Failure::from(io::Error::from(io::ErrorKind::Interrupted)),
+            Failure::from(io::Error::from(io::ErrorKind::TimedOut)),
+            Failure::from(depot::Error::NoEligibleServers {
+                cell_id: 47, total_returned: 0, https_only_filtered: 0,
+            }),
+            Failure::from(depot::Error::ManifestRequestCodeDenied {
+                depot: 42, gid: 1, eresult: 15,
+            }),
+        ];
+        for failure in reasons { assert!(!failure.is_transient_network()); }
+        assert_eq!(http_failure_kind(Some(408), false), FailureKind::Network);
+        assert_eq!(http_failure_kind(None, true), FailureKind::Network);
+    }
+
+    #[test]
     fn permanent_denials_are_not_automatic_network_retries() {
         for status in [401, 403] {
             assert_eq!(http_failure_kind(Some(status), true), FailureKind::CdnAuth);
@@ -442,9 +454,5 @@ mod classification_tests {
         assert!(mrc_denied.message.contains("EResult 15"));
         assert!(!mrc_denied.message.contains("Retrying on another server"));
 
-        let paused = Failure::paused();
-        assert_eq!(paused.kind, FailureKind::Paused);
-        assert!(!paused.is_resumable_hold());
-        assert!(paused.preserves_verified_files());
     }
 }

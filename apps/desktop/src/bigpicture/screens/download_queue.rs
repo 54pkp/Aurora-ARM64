@@ -51,7 +51,8 @@ impl Review {
             Event::DownloadQueue(_) => matches!(self.target, Target::Queued { .. }),
             Event::DownloadFinished { app_id, .. } => *app_id == self.id,
             Event::Link(link) => (*link == client::Link::Online) != self.online,
-            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. } => true,
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. }
+                | Event::LoginFailed(_) => true,
             _ => false,
         };
     }
@@ -238,7 +239,11 @@ fn transfer_state(target: Target, status: Option<&DownloadStatus>, online: bool,
         Target::Active { paused, .. } => {
             if let Some(d) = status.filter(|d| d.phase == model::DownloadPhase::Failed || d.error.is_some()) {
                 let error = d.error.as_deref().unwrap_or_default();
-                if crate::builtin::downloads::http_access_code(error) == Some(403) {
+                if paused {
+                    // The controller target captured user pause. A late error is
+                    // reviewable, not a new active or reconnecting transfer.
+                    QueueVisualState::PausedFailure
+                } else if matches!(crate::builtin::downloads::http_access_code(error), Some(401 | 403)) {
                     QueueVisualState::Forbidden
                 } else if retryable_connection_error(error) {
                     QueueVisualState::OfflineRetry
@@ -427,7 +432,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
             }, away_color,
         ),
         QueueVisualState::Forbidden => (
-            t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = 403).to_owned(), away_color,
+            status.and_then(|d| d.error.as_deref()).map(crate::builtin::downloads::format_download_error)
+                .unwrap_or_else(|| t!("The last download did not finish.").to_owned()), away_color,
         ),
         QueueVisualState::PausedFailure => (
             t!("Download failed while paused. Review before resuming.").to_owned(),
@@ -807,6 +813,19 @@ mod tests {
         assert_eq!(local.fraction, 0.5);
         assert!(local.bytes_line.starts_with("50%"));
         assert!(failed_detail(&d).ends_with(&local.bytes_line));
+    }
+
+    #[test]
+    fn wave33_disconnect_cannot_promote_paused_failures_or_revive_cancel() {
+        let mut d = DownloadStatus { app_id: 17, phase: Phase::Failed, ..Default::default() };
+        d.error = Some("download failed: request timed out".into());
+        assert_eq!(transfer_state(Target::Active { job: 9, paused: true }, Some(&d), false, false),
+            QueueVisualState::PausedFailure);
+        d.error = Some("HTTP 401 Unauthorized".into());
+        assert_eq!(transfer_state(Target::Active { job: 9, paused: false }, Some(&d), true, false),
+            QueueVisualState::Forbidden);
+        assert_eq!(cancel_decision(true, false, false, true, true, false), None);
+        assert_eq!(cancel_decision(false, false, true, true, true, true), Some(CancelDecision::Dismiss));
     }
 
     #[test]

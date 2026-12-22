@@ -562,6 +562,14 @@ pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, S
     Ok(staging_dir)
 }
 
+pub(crate) fn update_rehearsal_enabled() -> bool {
+    std::env::var_os("AURORA_QA_UPDATE_REHEARSAL").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+pub(crate) fn run_isolated_update_recovery_rehearsal() -> std::io::Result<()> {
+    recovery_rehearsal::run()
+}
+
 // Explicit QA only: no external directory argument, executable lookup or installer path.
 // The caller owns this fresh TempDir; published entries are non-executable fixture bytes.
 mod recovery_rehearsal {
@@ -662,6 +670,10 @@ mod recovery_rehearsal {
 
     pub(super) fn run() -> io::Result<()> {
         let dir = tempfile::Builder::new().prefix("aurora-qa-recovery-").tempdir()?;
+        rehearse_in(dir)
+    }
+
+    fn rehearse_in(dir: TempDir) -> io::Result<()> {
         fs::write(dir.path().join(PREVIOUS), GOOD)?;
         for rejected in [TORN, CORRUPT] {
             fs::write(dir.path().join(CURRENT), rejected)?;
@@ -689,6 +701,19 @@ mod recovery_rehearsal {
                 assert!(!recover(&dir).unwrap());
             }
             run().unwrap();
+        }
+
+        #[test]
+        fn successful_rehearsal_removes_the_owned_directory_and_leaves_its_parent_untouched() {
+            let parent = tempfile::tempdir().unwrap();
+            let dir = tempfile::Builder::new().prefix("aurora-qa-recovery-").tempdir_in(parent.path()).unwrap();
+            let path = dir.path().to_owned();
+            let sentinel = parent.path().join("do-not-touch");
+            fs::write(&sentinel, b"unchanged").unwrap();
+            rehearse_in(dir).unwrap();
+            assert!(!path.exists());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
         }
 
         #[test]
@@ -767,10 +792,10 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
         ui.separator();
         ui.add_space(8.0);
         // Opt-in AND an explicit click, never part of startup or the normal update check.
-        if std::env::var_os("AURORA_QA_UPDATE_REHEARSAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if update_rehearsal_enabled() {
             let id = ui.make_persistent_id("isolated-update-rehearsal-result");
             if ui.button(t!("Test interrupted update recovery in a temporary folder")).clicked() {
-                let ok = recovery_rehearsal::run().is_ok();
+                let ok = run_isolated_update_recovery_rehearsal().is_ok();
                 ui.ctx().data_mut(|d| d.insert_temp(id, ok));
             }
             if let Some(ok) = ui.ctx().data(|d| d.get_temp::<bool>(id)) {

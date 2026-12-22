@@ -19,6 +19,7 @@ mod util;
 #[path = "../../steamclient/src/overlay/vulkan.rs"]
 mod overlay_vulkan;
 
+use crate::ipc::LaunchLease;
 use model::AppId;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -150,6 +151,8 @@ pub struct Conn {
     pub size: (u32, u32),
     pub from_game: std::sync::mpsc::Receiver<FromGame>,
     to_game: Arc<Outbound>,
+    // Remains attached to exactly the launching token, not just a reusable pid/app.
+    lifetime: tokio::sync::watch::Receiver<()>,
 }
 
 impl Conn {
@@ -157,6 +160,7 @@ impl Conn {
     /// Mesh-only frames coalesce into a single latest-frame slot so a stalled
     /// game never causes unbounded memory growth.
     pub fn send(&self, m: &ToGame) -> bool {
+        if self.is_closed() { return false }
         let body = m.encode();
         match m {
             ToGame::Frame { set, free, .. } if set.is_empty() && free.is_empty() => {
@@ -171,11 +175,11 @@ impl Conn {
 
     /// Queue an already encoded message.
     pub fn send_encoded(&self, body: Vec<u8>) -> bool {
-        self.to_game.push_reliable(body, false)
+        !self.is_closed() && self.to_game.push_reliable(body, false)
     }
 
     pub fn is_closed(&self) -> bool {
-        self.to_game.is_closed()
+        self.lifetime.has_changed().is_err() || self.to_game.is_closed()
     }
 }
 
@@ -196,7 +200,7 @@ fn wake() {
 
 /// Connections made since the last call.
 pub fn take_new() -> Vec<Conn> {
-    std::mem::take(&mut *NEW.lock().unwrap())
+    std::mem::take(&mut *NEW.lock().unwrap()).into_iter().filter(|c| !c.is_closed()).collect()
 }
 
 /// Take pending connections for one retiring game, preserving other handshakes.
@@ -215,16 +219,18 @@ fn take_matching(queue: &mut Vec<Conn>, app_id: AppId) -> Vec<Conn> {
 
 /// A game connected and nobody picked it up yet.
 pub fn has_new() -> bool {
-    !NEW.lock().unwrap().is_empty()
+    let mut queue = NEW.lock().unwrap();
+    queue.retain(|c| !c.is_closed());
+    !queue.is_empty()
 }
 
 /// Accept overlay connections on `<pipe>-overlay`. `app_for` checks a
 /// launch token (the same tokens as the steamclient pipe).
 #[cfg(windows)]
-pub async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<AppId> + Send + Sync + 'static) {
+pub(crate) async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<LaunchLease> + Send + Sync + 'static) {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = wire::pipe_name(&pipe);
-    let app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync> = Arc::new(app_for);
+    let app_for: Arc<dyn Fn(&str) -> Option<LaunchLease> + Send + Sync> = Arc::new(app_for);
     let mut first = true;
     loop {
         let server = match ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true).create(&name) {
@@ -245,8 +251,8 @@ pub async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<AppId> + Send
 
 /// Accept overlay connections from Proton games on a loopback socket.
 #[cfg(not(windows))]
-pub async fn accept_tcp(listener: tokio::net::TcpListener, app_for: impl Fn(&str) -> Option<AppId> + Send + Sync + 'static) {
-    let app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync> = Arc::new(app_for);
+pub(crate) async fn accept_tcp(listener: tokio::net::TcpListener, app_for: impl Fn(&str) -> Option<LaunchLease> + Send + Sync + 'static) {
+    let app_for: Arc<dyn Fn(&str) -> Option<LaunchLease> + Send + Sync> = Arc::new(app_for);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
@@ -276,7 +282,7 @@ async fn read_message(r: &mut (impl tokio::io::AsyncRead + Unpin), max_bytes: us
     Ok(body)
 }
 
-async fn serve<S>(pipe: S, app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync>)
+async fn serve<S>(pipe: S, app_for: Arc<dyn Fn(&str) -> Option<LaunchLease> + Send + Sync>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
@@ -284,30 +290,40 @@ where
     let (mut r, mut w) = tokio::io::split(pipe);
     let hello = tokio::time::timeout(std::time::Duration::from_secs(10), read_message(&mut r, MAX_HELLO_BYTES)).await;
     let Ok(Ok(Ok(FromGame::Hello { token, pid, width, height }))) = hello.map(|m| m.map(|b| FromGame::decode(&b))) else { return };
-    let Some(app_id) = app_for(&token) else {
+    let Some((app_id, mut lifetime)) = app_for(&token) else {
         tracing::warn!("overlay: connection with an unknown launch token");
         return;
     };
     tracing::info!("in-game overlay: app {app_id} (pid {pid}) draws it, {width}x{height}");
     let (in_tx, in_rx) = std::sync::mpsc::channel();
     let outbound = Outbound::new();
-    NEW.lock().unwrap().push(Conn { app_id, pid, size: (width, height), from_game: in_rx, to_game: outbound.clone() });
+    NEW.lock().unwrap().push(Conn {
+        app_id, pid, size: (width, height), from_game: in_rx, to_game: outbound.clone(), lifetime: lifetime.clone(),
+    });
     wake();
     let writer_out = outbound.clone();
+    let mut writer_lifetime = lifetime.clone();
     let writer = tokio::spawn(async move {
-        while let Some(body) = writer_out.recv().await {
-            let mut buf = Vec::with_capacity(body.len() + 4);
-            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&body);
-            if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
-                break;
-            }
+        tokio::select! {
+            biased;
+            _ = writer_lifetime.changed() => {},
+            _ = async {
+                while let Some(body) = writer_out.recv().await {
+                    let mut buf = Vec::with_capacity(body.len() + 4);
+                    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&body);
+                    if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+                        break;
+                    }
+                }
+            } => {},
         }
         writer_out.close();
     });
     loop {
         let body = tokio::select! {
             biased;
+            _ = lifetime.changed() => break,
             _ = outbound.wait_closed() => break,
             res = read_message(&mut r, MAX_FROM_GAME_BYTES) => match res {
                 Ok(b) => b,
@@ -315,6 +331,8 @@ where
             },
         };
         match FromGame::decode(&body) {
+            // The handshake belongs to this connection only.
+            Ok(FromGame::Hello { .. }) => break,
             Ok(m) => {
                 if in_tx.send(m).is_err() {
                     break;
@@ -325,6 +343,9 @@ where
         }
     }
     outbound.close();
+    // If the UI never picked up the connection, do not keep an EOF handle in
+    // the queue. Match the actual connection, not a pid reused by the next game.
+    NEW.lock().unwrap().retain(|c| !Arc::ptr_eq(&c.to_game, &outbound));
     writer.abort();
     let _ = writer.await;
     // Dropping `r`, `w`, and `in_tx` closes both transport halves and tells the UI the game is gone.
@@ -772,16 +793,53 @@ mod tests {
 
     #[test]
     fn retiring_game_preserves_other_handshakes_in_order() {
+        let (live, _) = tokio::sync::watch::channel(());
         let conn = |app_id, pid| Conn {
             app_id, pid, size: (1, 1),
             from_game: std::sync::mpsc::channel().1,
-            to_game: Outbound::new(),
+            to_game: Outbound::new(), lifetime: live.subscribe(),
         };
         let mut queue = vec![conn(2, 10), conn(1, 11), conn(3, 12), conn(1, 13)];
         let ids = |items: &[Conn]| items.iter().map(|c| c.pid).collect::<Vec<_>>();
         assert_eq!(ids(&take_matching(&mut queue, 1)), [11, 13]);
         assert!(take_matching(&mut queue, 1).is_empty());
         assert_eq!(ids(&queue), [10, 12]);
+    }
+
+    #[tokio::test]
+    async fn w33_overlay_forgets_live_pipe_on_retirement_even_when_peer_stays_open() {
+        use tokio::io::AsyncWriteExt;
+        use std::time::Duration;
+        let app = 4_000_033;
+        let (owner, lease) = tokio::sync::watch::channel(());
+        let (mut client, server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(serve(server, Arc::new(move |token| {
+            (token == "fixture-a").then(|| (app, lease.clone()))
+        })));
+        let hello = FromGame::Hello { token: "fixture-a".into(), pid: 73, width: 16, height: 16 }.encode();
+        client.write_u32_le(hello.len() as u32).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        let old = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(c) = take_for(app).pop() { break c }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(!old.is_closed());
+        drop(owner);
+        // The old UI handle is invalid even before the background task is scheduled.
+        assert!(old.is_closed());
+        assert!(!old.send_encoded(vec![1]));
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(matches!(old.from_game.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        // A distinct token with a reused app id/pid is not closed with the old one.
+        let (next_owner, next) = tokio::sync::watch::channel(());
+        let next = Conn { app_id: app, pid: 73, size: (16, 16), from_game: std::sync::mpsc::channel().1,
+            to_game: Outbound::new(), lifetime: next };
+        assert!(!next.is_closed());
+        assert!(next.send_encoded(vec![2]));
+        drop(next_owner);
+        assert!(next.is_closed());
     }
 
     #[test]
@@ -796,7 +854,7 @@ mod tests {
             let seen2 = seen.clone();
             let task = tokio::spawn(serve(server, Arc::new(move |_| {
                 seen2.store(true, std::sync::atomic::Ordering::SeqCst);
-                Some(480)
+                None
             })));
             let big_hello = FromGame::Hello { token: "t".repeat(600), pid: 1, width: 800, height: 600 }.encode();
             assert!(big_hello.len() > 512);
@@ -810,7 +868,8 @@ mod tests {
 
             // 2. Valid Hello (<= 512 bytes) followed by > 64 KiB FromGame frame must fail closed.
             let (mut client2, server2) = tokio::io::duplex(128 * 1024);
-            let task2 = tokio::spawn(serve(server2, Arc::new(|tok| (tok == "ok-tok").then_some(730))));
+            let (live, _) = tokio::sync::watch::channel(());
+            let task2 = tokio::spawn(serve(server2, Arc::new(move |tok| (tok == "ok-tok").then(|| (730, live.subscribe())))));
             let ok_hello = FromGame::Hello { token: "ok-tok".into(), pid: 42, width: 1280, height: 720 }.encode();
             assert!(ok_hello.len() <= 512);
             let mut framed2 = Vec::new();

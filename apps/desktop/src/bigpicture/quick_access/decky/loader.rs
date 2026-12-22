@@ -34,6 +34,8 @@ static CONNECT_BACKOFF: StdMutex<ReconnectBackoff> = StdMutex::new(ReconnectBack
 pub(super) struct Loaded {
     pub name: String,
     pub version: Option<String>,
+    /// Raw get_plugins metadata, not a substitute for a confirmed lifecycle event.
+    /// Keep this mandatory: a missing target or flag is not an enabled plugin.
     pub disabled: bool,
 }
 

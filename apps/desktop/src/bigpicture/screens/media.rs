@@ -1834,7 +1834,7 @@ impl Gallery {
     }
 
     fn media_modal_open(&self) -> bool {
-        self.confirm.is_some() || self.trim.is_some() || self.filter_dropdown_open || self.pending_playback.is_some()
+        self.has_open_confirm() || self.filter_dropdown_open || self.pending_playback.is_some()
     }
 
     pub(in crate::bigpicture) fn can_switch_tabs(&self) -> bool {
@@ -1858,13 +1858,12 @@ impl Gallery {
     }
 
     /// Returns `true` while a Delete/Share confirmation or Clip Trim modal is open.
-    #[allow(dead_code)]
     pub(crate) fn has_open_confirm(&self) -> bool {
         self.confirm.is_some() || self.trim.is_some()
     }
 
     fn take_carousel_steps(&mut self) -> (i8, i8, Option<usize>) {
-        if self.confirm.is_some() || self.trim.is_some() {
+        if self.media_modal_open() {
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
@@ -1888,6 +1887,9 @@ impl Gallery {
     }
 
     fn cancel_confirm(&mut self, focus: &mut super::super::focus::Focus) {
+        self.step = 0;
+        self.page_step = 0;
+        self.select_index = None;
         let target = self.confirm.take().map_or_else(shot_focus_id, |c| c.return_focus);
         self.pending_focus = Some(target);
         restore_focus(focus, target);
@@ -1904,6 +1906,9 @@ impl Gallery {
     }
 
     fn cancel_trim(&mut self, focus: &mut super::super::focus::Focus) {
+        self.step = 0;
+        self.page_step = 0;
+        self.select_index = None;
         let target = self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus);
         self.pending_focus = Some(target);
         restore_focus(focus, target);
@@ -2042,6 +2047,15 @@ impl Gallery {
             return;
         }
         let fresh = !self.same_scope(app, id);
+        // Keep the modal's original item stable, including against an album reply
+        // already in flight when it opened. Account/game changes must still retire it.
+        if !fresh && self.has_open_confirm() {
+            if self.pending.take().is_some() { self.refresh = true; }
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            return;
+        }
         let switch = id != 0 && toggle && !fresh;
         if fresh || switch {
             // Drop the previous receiver, directory, texture, preview and confirm state together.
@@ -4084,6 +4098,13 @@ mod tests {
         assert_eq!(gallery.step, 0);
         assert_eq!(gallery.page_step, 0);
         assert_eq!(gallery.select_index, None);
+        // A queued arrow arriving on the Cancel frame cannot act on the restored album.
+        gallery.step = -1;
+        gallery.page_step = 1;
+        gallery.select_index = Some(1);
+        gallery.cancel_confirm(&mut bp.focus);
+        assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+        assert_eq!(bp.focus.current, Some(control_id(3)));
     }
 
     #[test]

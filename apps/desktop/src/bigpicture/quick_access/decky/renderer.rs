@@ -193,13 +193,15 @@ pub(super) mod presentation {
     pub(super) fn fit_in_drawer(clip: Rect, start_y: f32, surface: [usize; 2], scale: f32) -> Rect {
         let m = FocusMetrics::for_scale(scale);
         let inset = m.focus_inset();
-        let avail_w = (clip.width() - inset * 2.0).max(1.0);
+        let avail_w = (clip.width() - inset * 2.0).max(0.0);
+        let floor = (clip.bottom() - m.bottom_margin - inset).max(clip.top());
         let top = if start_y.is_finite() {
             start_y.max(clip.top() + inset)
         } else {
             clip.top() + inset
         };
-        let avail_h = (clip.bottom() - top - m.bottom_margin).max(1.0);
+        let top = top.min(floor);
+        let avail_h = (floor - top).max(0.0);
         let sw = surface[0].max(1) as f32;
         let sh = surface[1].max(1) as f32;
         let fit = (avail_w / sw).min(avail_h / sh).max(0.0);
@@ -1164,6 +1166,16 @@ mod tests {
         let aspect_in = surface[0] as f32 / surface[1] as f32;
         let aspect_out = fitted.width() / fitted.height();
         assert!((aspect_in - aspect_out).abs() < 0.01);
+    }
+
+    #[test]
+    fn exhausted_drawer_has_no_surface_below_safe_floor() {
+        use presentation::{FocusMetrics, fit_in_drawer};
+        let clip = egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(380.0, 720.0));
+        let m = FocusMetrics::for_scale(1.5);
+        let rect = fit_in_drawer(clip, 800.0, [400, 320], 1.5);
+        assert_eq!(rect.height(), 0.0);
+        assert!(rect.bottom() + m.focus_inset() <= clip.bottom() - m.bottom_margin + 0.01);
     }
 
     #[test]

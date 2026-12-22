@@ -1585,8 +1585,9 @@ pub fn verified_arm_guest_dll(app_id: AppId, is64: bool) -> Option<PathBuf> {
 /// - Only applies to Windows x86/x64 executables running under Proton,
 /// - Respects explicit env opt-out (`AURORA_ARM_GUEST_STEAMCLIENT=0` / `STEAMINRUST_PROTON_CLIENT=0`),
 /// - Requires a valid offline-verified 32/64-bit DLL pair beside Aurora.
-#[cfg_attr(windows, allow(dead_code))]
-#[allow(dead_code)]
+// The production selector checks the launch plan before resolving a guest;
+// this helper exercises the individual gate decisions without a real launch.
+#[cfg(test)]
 pub(super) fn arm_guest_dll_for_launch(
     app_id: AppId,
     exe: &Path,
@@ -2508,7 +2509,8 @@ pub(super) fn classify_launch_error_core(error: &str) -> LaunchFailureDiagnostic
         || lower.contains("conflicting frame-generation")
     {
         OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions
-    } else if lower.contains("executable")
+    } else if lower.starts_with("program file unavailable:")
+        || lower.contains("executable")
         || lower.contains("working folder")
         || lower.contains("working directory")
         || lower.contains("game files")

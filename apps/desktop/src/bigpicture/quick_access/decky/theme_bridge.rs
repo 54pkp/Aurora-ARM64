@@ -292,6 +292,12 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
         scroll_behavior = scroll_behavior,
     );
 
+    // An outline paints outside its node. Scroll margins alone cannot reveal
+    // the last row beyond the document end. Reserve real, non-compounding
+    // space based on the current stylesheet (including accessibility scale).
+    css.push_str("html { scroll-padding-block: 1rem; }\n");
+    css.push_str("body { box-sizing: border-box; padding-inline: calc(var(--gpFocus-Outline-Width) + var(--gpFocus-Outline-Offset)); padding-block-start: calc(var(--gpFocus-Outline-Width) + var(--gpFocus-Outline-Offset)); padding-block-end: calc(1rem + var(--gpFocus-Outline-Width) + var(--gpFocus-Outline-Offset)); }\n");
+
     // Standardized gamepad focus ring and scroll-margin rules for @decky/ui
     // and generic interactive elements across any third-party plugin.
     let _ = writeln!(
@@ -302,8 +308,8 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          input,\n\
          select,\n\
          [tabindex]:not([tabindex=\"-1\"]) {{\n\
-         \x20\x20scroll-margin-block: 24px;\n\
-         \x20\x20scroll-margin-inline: 16px;\n\
+         \x20\x20scroll-margin-block: 1.5rem;\n\
+         \x20\x20scroll-margin-inline: 1rem;\n\
          }}\n\
          .Focusable:focus,\n\
          .Focusable:focus-visible,\n\
@@ -788,6 +794,17 @@ mod tests {
         }
 
         assert_balanced_js_delimiters(js);
+    }
+
+    #[test]
+    fn accessibility_gutter_tracks_both_live_skins_without_double_scaling() {
+        for skin in [DeckySkinTheme::SteamGameMode, DeckySkinTheme::AuroraDefault] {
+            let css = DeckyVisualPrefs::new(skin, true, true, 150).render_css_variables();
+            assert_eq!(css.matches("font-size: 150%").count(), 1);
+            assert!(css.contains("scroll-padding-block: 1rem"));
+            assert!(css.contains("scroll-margin-block: 1.5rem"));
+            assert!(css.contains("padding-block-end: calc(1rem + var(--gpFocus-Outline-Width) + var(--gpFocus-Outline-Offset))"));
+        }
     }
 
     #[test]

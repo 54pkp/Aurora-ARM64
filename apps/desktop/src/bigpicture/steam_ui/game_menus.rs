@@ -933,19 +933,11 @@ pub(crate) fn draw_gear_menu(
             paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
                 t!("Local only"), scope_font, ink, max_w);
         }
-        paint::line(
-            p,
-            pos2(text_x, if local_scope && !inline_scope { cy - 8.0 * s } else { cy }),
-            Align2::LEFT_CENTER,
-            &row.label,
-            if hit.focused {
-                w::font_semibold(SpTypography::FIELD_LABEL * s)
-            } else {
-                w::font(SpTypography::FIELD_LABEL * s)
-            },
-            ink,
-            max_w,
-        );
+        let font = if hit.focused { w::font_semibold(SpTypography::FIELD_LABEL * s) }
+            else { w::font(SpTypography::FIELD_LABEL * s) };
+        let bottom = if local_scope && !inline_scope { cy + 1.0 * s } else { rect.bottom() };
+        let cell = Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_x + max_w, bottom));
+        super::chrome::paint_cell_label(p, cell, &row.label, font, ink);
 
         let next = rows.get(idx + 1);
         if flat && gear_gap_after(&rows, idx, view) {

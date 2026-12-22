@@ -81,6 +81,15 @@ pub(crate) enum ChordTrigger {
     SaveClip,
 }
 
+/// A retiring drawer and a logged Guide press belong to the same InputPlumber
+/// stream as its held chords. A new owner must inherit none of these clocks.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn interrupt_session(retiring: &mut bool, guide_down: &mut bool, invalidate: impl FnOnce()) {
+    invalidate();
+    *retiring = false;
+    *guide_down = false;
+}
+
 /// Per-trigger debounce guard that rejects microswitch contact bounce and
 /// accidental rapid double-triggers on the same chord while allowing immediate
 /// intentional transitions to a different chord (e.g. Guide -> Guide+X or
@@ -148,6 +157,20 @@ impl ChordDebouncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupt_clears_retirement_and_guide_and_does_not_replay_a_chord() {
+        let now = Instant::now();
+        let (mut retiring, mut guide) = (true, true);
+        let mut d = ChordDebouncer::new();
+        assert!(d.try_accept(ChordTrigger::Guide, now));
+        assert!(!d.try_accept(ChordTrigger::Guide, now));
+        interrupt_session(&mut retiring, &mut guide, || d.reset());
+        assert!(!retiring && !guide);
+        assert!(d.try_accept(ChordTrigger::Guide, now));
+        assert!(!d.try_accept(ChordTrigger::Guide, now));
+        assert!(d.try_accept(ChordTrigger::QuickAccess, now));
+    }
 
     #[test]
     fn menu_controller_env_enabled_for_drm_and_stripped_for_virtual() {

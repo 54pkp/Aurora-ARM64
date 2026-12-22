@@ -13,7 +13,6 @@
 //!   is unavailable.
 
 #[path = "../../steamclient/src/pads_shm.rs"]
-#[allow(dead_code)]
 mod shm;
 
 pub use crate::input_config::{active_game_app_id, set_active_game_app_id};
@@ -271,6 +270,42 @@ pub(crate) fn should_publish_to_shm(
         return false;
     }
     true
+}
+
+// Packet numbers belong to the published slot, not the physical pad. On
+// replacement, suppress pre-held digital controls until each is released.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default)]
+struct PublishedSlot {
+    last: Option<shm::State>,
+    packet: u32,
+    held: u16,
+    paddles: u8,
+}
+
+#[cfg(any(windows, test))]
+impl PublishedSlot {
+    fn release(&mut self) {
+        self.last = None;
+        self.held = 0;
+        self.paddles = 0;
+    }
+
+    fn next(&mut self, mut state: shm::State) -> shm::State {
+        if self.last.is_none_or(|prior| prior.device_id != state.device_id) {
+            self.held = state.buttons;
+            self.paddles = state.paddles;
+        }
+        self.held &= state.buttons;
+        self.paddles &= state.paddles;
+        state.buttons &= !self.held;
+        state.paddles &= !self.paddles;
+        state.packet = self.packet;
+        if Some(state) != self.last { self.packet = self.packet.wrapping_add(1); }
+        state.packet = self.packet;
+        self.last = Some(state);
+        state
+    }
 }
 
 static SETTINGS: OnceLock<Mutex<Arc<ControllerSettings>>> = OnceLock::new();
@@ -1828,9 +1863,63 @@ pub(crate) fn stop_virtual_pads(include_xbox: bool) {
     }
 }
 
+type PassiveListener = dyn Fn(&DetectionSnapshot) + Send + Sync;
+
+#[derive(Default)]
+struct PassiveBus {
+    callbacks: Mutex<Vec<std::sync::Weak<PassiveListener>>>,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl PassiveBus {
+    fn attach(&self, callback: Arc<PassiveListener>) -> PassiveReader<'_> {
+        let mut observers = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        observers.push(Arc::downgrade(&callback));
+        self.active.store(true, std::sync::atomic::Ordering::Release);
+        PassiveReader { bus: self, callback }
+    }
+
+    fn notify(&self, frame: &DetectionSnapshot) {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) { return; }
+        let observers: Vec<_> = self.callbacks.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().filter_map(std::sync::Weak::upgrade).collect();
+        for callback in observers { callback(frame); }
+    }
+}
+
+struct PassiveReader<'a> { bus: &'a PassiveBus, callback: Arc<PassiveListener> }
+
+impl Drop for PassiveReader<'_> {
+    fn drop(&mut self) {
+        let id = Arc::downgrade(&self.callback);
+        let mut observers = self.bus.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        observers.retain(|cb| !cb.ptr_eq(&id));
+        self.bus.active.store(!observers.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+static PASSIVE_BUS: OnceLock<PassiveBus> = OnceLock::new();
+
+impl DetectionSnapshot {
+    /// A read-only tap: does not replace an inspection, suspend launcher frames,
+    /// claim an input device, or change any binding/target. Drop stops observation.
+    pub fn observe_inputs(callback: impl Fn(&Self) + Send + Sync + 'static) -> impl Drop + Send + Sync {
+        let guard = PASSIVE_BUS.get_or_init(PassiveBus::default).attach(Arc::new(callback));
+        platform::ensure_ui_reader();
+        guard
+    }
+}
+
+fn publish_pad_snapshot(next: DetectionSnapshot) {
+    if let Some(bus) = PASSIVE_BUS.get() { bus.notify(&next); }
+    inspection::publish(next);
+}
+
 fn ui_active() -> bool {
     let last = UI_LAST_POLL_MS.load(std::sync::atomic::Ordering::Relaxed);
-    inspection::active() || (last != 0 && shm::now_ms().saturating_sub(last) < 2000)
+    inspection::active()
+        || PASSIVE_BUS.get().is_some_and(|bus| bus.active.load(std::sync::atomic::Ordering::Acquire))
+        || (last != 0 && shm::now_ms().saturating_sub(last) < 2000)
 }
 
 pub fn poll_ui() -> DetectionSnapshot {
@@ -2153,7 +2242,6 @@ mod platform {
         product: u16,
         mapping: Option<String>,
         has_gyro: bool,
-        last_shm: State,
         rumble: (u16, u16),
         rumbled: Instant,
         vpad: Option<crate::vpad::VirtualXboxPad>,
@@ -2261,6 +2349,7 @@ mod platform {
         let mut last_families: Option<FamilyToggles> = None;
         let mut summary_dirty = true;
         let mut scanned: Option<Instant> = None;
+        let mut published = [super::PublishedSlot::default(); shm::SLOTS];
         let mut real_xinput_count = 0usize;
         loop {
             if !reader_needed() {
@@ -2363,7 +2452,6 @@ mod platform {
                         product,
                         mapping,
                         has_gyro,
-                        last_shm: State::default(),
                         rumble: (0, 0),
                         rumbled: Instant::now(),
                         vpad: None,
@@ -2482,12 +2570,7 @@ mod platform {
                     && super::should_publish_to_shm(o.family, o.has_hid_path, &cfg.families, real_xinput_count, &mut xbox_skipped);
                 if want_shm {
                     if let Some(s) = shared {
-                        let mut calibrated = raw_state;
-                        calibrated.packet = o.last_shm.packet;
-                        if calibrated != o.last_shm {
-                            calibrated.packet = calibrated.packet.wrapping_add(1);
-                        }
-                        o.last_shm = calibrated;
+                        let calibrated = published[shm_idx].next(raw_state);
                         s.slots[shm_idx].write(Some(calibrated));
                         let raw_want = s.slots[shm_idx].rumble();
                         let want = super::scale_rumble_motors(
@@ -2602,6 +2685,7 @@ mod platform {
 
             if let Some(s) = shared {
                 for slot in shm_idx..shm::SLOTS {
+                    published[slot].release();
                     s.slots[slot].write(None);
                 }
                 if game_active {
@@ -2609,7 +2693,7 @@ mod platform {
                 }
             }
             if ui_on {
-                super::inspection::publish(DetectionSnapshot {
+                super::publish_pad_snapshot(DetectionSnapshot {
                     backend: "SDL3",
                     controllers: ui_list,
                     note: None,
@@ -2790,7 +2874,7 @@ mod platform {
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: total, pads: launcher_pads });
             let interval = if total == 0 { 100 } else { 16 };
             if ui_on {
-                super::inspection::publish(DetectionSnapshot {
+                super::publish_pad_snapshot(DetectionSnapshot {
                     backend: "XInput",
                     controllers: list,
                     note: Some("SDL3.dll is missing next to Aurora; only Xbox XInput controllers are visible.".into()),
@@ -3934,7 +4018,7 @@ mod platform {
                 last_activity = Some(now);
             }
             if ui_on {
-                super::inspection::publish(DetectionSnapshot {
+                super::publish_pad_snapshot(DetectionSnapshot {
                     backend: "SDL3",
                     controllers: ui_list,
                     note: pair.note(),
@@ -4788,7 +4872,7 @@ mod platform {
                 } else {
                     "libSDL3.so.0 not found next to Aurora; using basic Linux evdev/js fallback.".to_string()
                 });
-                super::inspection::publish(DetectionSnapshot {
+                super::publish_pad_snapshot(DetectionSnapshot {
                     backend: "Linux evdev/js",
                     controllers: list,
                     note: match (note, pair.note()) {
@@ -4866,6 +4950,43 @@ mod platform {
 mod tests {
     use super::*;
     use shm::FAMILY_ALL;
+
+    #[test]
+    fn passive_observers_do_not_evict_one_another_and_drop_stops_delivery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bus = PassiveBus::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        let callback = |n: Arc<AtomicUsize>| Arc::new(move |_: &DetectionSnapshot| {
+            n.fetch_add(1, Ordering::Relaxed);
+        }) as Arc<PassiveListener>;
+        let a = bus.attach(callback(n.clone()));
+        let b = bus.attach(callback(n.clone()));
+        bus.notify(&DetectionSnapshot::default());
+        drop(a);
+        bus.notify(&DetectionSnapshot::default());
+        drop(b);
+        bus.notify(&DetectionSnapshot::default());
+        assert_eq!(n.load(Ordering::Relaxed), 3);
+        assert!(!bus.active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn replacement_or_reconnect_releases_preheld_buttons_without_replaying_them() {
+        let state = |id, buttons, paddles| shm::State { device_id: id, buttons, paddles, ..Default::default() };
+        let mut slot = PublishedSlot::default();
+        slot.next(state(4, 0, 0));
+        let old = slot.next(state(4, 3, 1));
+        assert_eq!(old.buttons, 3);
+        let new = slot.next(state(7, 3, 1));
+        assert_ne!(old.packet, new.packet);
+        assert_eq!((new.buttons, new.paddles), (0, 0));
+        assert_eq!(slot.next(state(7, 6, 3)).buttons, 4);
+        slot.next(state(7, 0, 0));
+        assert_eq!(slot.next(state(7, 2, 1)).buttons, 2);
+        slot.release();
+        assert_eq!(slot.next(state(7, 2, 1)).buttons, 0);
+    }
+
 
     #[test]
     fn touchpad_pulse_routes_each_strength_to_requested_motors() {

@@ -1,6 +1,6 @@
 //! User-visible, account-local downloads awaiting an explicit decision.
-//! Worker failures enter here only via Failure.storage. Persisted text is
-//! display-only and never authorizes a retry.
+//! Only typed transport failures receive a reconnect ticket. Persisted detail
+//! text, including an old transfer-only snapshot, never authorizes a retry.
 use super::{AppId, InstallRequest, PauseOrigin, odin::Target};
 use super::auto_guard::{Release, blocked};
 use local::odin_storage::StorageError;
@@ -73,6 +73,8 @@ pub struct Row {
     pub ticket: u64,
     pub commit_failed: bool,
     prompt: u64,
+    // Distinct from the human review ticket. Never persist a process ticket.
+    network_ticket: Option<u64>,
 }
 
 pub(crate) fn ticket() -> u64 {
@@ -83,6 +85,15 @@ pub(crate) fn ticket() -> u64 {
 }
 
 impl Row {
+    /// One capability for this particular failed attempt. A user review,
+    /// cancellation or replacement worker revokes it.
+    pub fn reconnect_ticket(&self) -> Option<u64> {
+        if matches!((&self.reason, &self.step), (Reason::Transfer(_), Step::Idle))
+            && !self.commit_failed && frozen(&self.request).is_some() {
+            self.network_ticket
+        } else { None }
+    }
+
     pub fn step(&self, visit: u64) -> &Step {
         if self.prompt == visit { &self.step } else { &Step::Idle }
     }
@@ -302,7 +313,7 @@ impl Queue {
     /// Reviewing a storage location never grants permission to retry a
     /// skipped version. A changed release needs a separate user decision.
     pub(crate) fn review_current(&mut self, key: u64, apps: &std::collections::HashMap<AppId, model::OwnedApp>) -> bool {
-        let Some(index) = self.rows.iter().position(|row| row.ticket == key) else { return false };
+        let Some(index) = self.rows.iter().position(|row| row.ticket == key || row.reconnect_ticket() == Some(key)) else { return false };
         let req = &self.rows[index].request;
         let now = self.release(req, apps.get(&req.app_id));
         if self.allowed(req, now.as_ref(), false) { return true; }
@@ -327,6 +338,7 @@ impl Queue {
         // cannot remove/requeue this job, even if the same page is still displayed.
         for row in self.rows.iter_mut().filter(|r| r.request.app_id == req.app_id) {
             row.step = Step::Idle;
+            row.network_ticket = None;
             row.ticket = ticket();
         }
         if let Some(mark) = self.dismissed.get_mut(&req.app_id) {
@@ -367,24 +379,29 @@ impl Queue {
         result: Result<(), &super::Failure>) {
         if !self.worker.as_ref().is_some_and(|w| w.app_id == id) { return; }
         let paused = self.manually_paused(id);
-        let previous = self.paused.take().filter(|(app, _)| *app == id).map(|(_, e)| e);
+        let previous = if self.paused.is_some_and(|(app, _)| app == id) {
+            self.paused.take().map(|(_, e)| e)
+        } else { None };
         self.finish(id, req, result.is_ok());
         if let (Err(failure), Some(req)) = (result, req.filter(|r| r.app_id == id)) {
             let storage = failure.storage;
-            if failure.kind == super::failure::FailureKind::Paused {
-                self.hold(req.clone(), Reason::Paused);
-            } else if paused {
-                if failure.kind != super::failure::FailureKind::Cancelled {
+            // A clean pause stays in the running worker or the persisted queue;
+            // only a real worker error enters this branch.
+            if paused {
+                if failure.preserves_verified_files() {
                     // Report this attempt's actual cause before an older storage warning.
                     let detail = storage.map(|e| e.to_string())
                         .or_else(|| failure.is_resumable_hold().then(|| failure.message.clone()))
                         .or_else(|| previous.map(|e| e.to_string()));
                     self.hold(req.clone(), Reason::PausedFailure(detail));
                 }
-            } else if let Some(error) = storage {
-                self.hold(req.clone(), Reason::Storage(error.to_string()));
+            } else if failure.is_storage() {
+                self.hold(req.clone(), Reason::Storage(storage.map_or_else(|| failure.message.clone(), |e| e.to_string())));
             } else if failure.is_resumable_hold() {
                 self.hold(req.clone(), Reason::Transfer(failure.message.clone()));
+                if failure.is_transient_network() {
+                    if let Some(row) = self.rows.last_mut() { row.network_ticket = Some(ticket()); }
+                }
             } else {
                 self.failed.insert(id, frozen(req).cloned());
             }
@@ -461,7 +478,7 @@ impl Queue {
         if let Some(t) = request.target.as_mut() { t.retry = None; }
         let reason = if request.target.is_none() { Reason::Legacy } else { reason };
         let row_id = ticket();
-        self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0 });
+        self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0, network_ticket: None });
     }
 
     pub(crate) fn load(input: std::io::Result<Vec<u8>>) -> Self {
@@ -533,7 +550,12 @@ impl Queue {
                 Some(value) => Reason::Storage(value.as_str().map(str::to_owned)
                     .unwrap_or_else(|| StorageError::ConfirmationRequired.to_string())),
             };
+            let resumable_network = matches!(&reason, Reason::Transfer(_))
+                && item.get("retry_on_reconnect").and_then(Value::as_bool) == Some(true);
             state.hold(req, reason);
+            if resumable_network {
+                state.rows.last_mut()?.network_ticket = Some(ticket());
+            }
         }
         for mark in state.dismissed.values_mut() {
             mark.metadata.dedup();
@@ -568,6 +590,9 @@ impl Queue {
                 Reason::Transfer(reason) => {
                     item["held"] = "transfer".into();
                     item["transfer_error"] = reason.clone().into();
+                    if row.reconnect_ticket().is_some() {
+                        item["retry_on_reconnect"] = true.into();
+                    }
                 }
                 Reason::ReleaseChanged => item["held"] = "version".into(),
                 Reason::Storage(reason) => item["held"] = reason.clone().into(),
@@ -611,7 +636,8 @@ impl Queue {
             skip.ticket = ticket();
             skip.commit_failed = true;
         }
-        if let Some(row) = self.rows.iter_mut().find(|row| row.ticket == key) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.ticket == key || row.network_ticket == Some(key)) {
+            row.network_ticket = None;
             row.ticket = ticket();
             row.commit_failed = true;
         }
@@ -637,7 +663,30 @@ impl Queue {
             skip.ticket = ticket();
             return false;
         }
+        // Reconnect uses the same transaction/rollback, release check and worker
+        // pump as an explicit Confirm, but cannot approve a storage rebind.
+        if action == Action::Confirm && let Some(i) = self.rows.iter().position(|r| r.reconnect_ticket() == Some(key)) {
+            let req = &self.rows[i].request;
+            let id = req.app_id;
+            if !ready || !self.catalog_ready || !super::odin::allows_network_recovery() || self.unreadable || self.damaged || self.unsaved
+                || self.rows.iter().filter(|r| r.request.app_id == id).count() != 1
+                || self.worker.is_some() || !queue.is_empty() || !self.allowed(req, frozen(req), false) {
+                return false;
+            }
+            if let Err(reason) = Target::check_reconnect(req) {
+                let row = &mut self.rows[i];
+                row.reason = Reason::Storage(reason.to_string());
+                row.network_ticket = None;
+                row.ticket = ticket();
+            } else {
+                queue.push_back(self.rows.remove(i).request);
+                self.refresh_queue_revision();
+            }
+            return true;
+        }
         let Some(index) = self.rows.iter().position(|r| r.ticket == key) else { return false };
+        // Human action supersedes any pending automatic reconnection.
+        self.rows[index].network_ticket = None;
         if matches!(action, Action::Review | Action::Confirm)
             && self.worker.as_ref().is_some_and(|w| w.app_id == self.rows[index].request.app_id)
         { return false; }
@@ -1462,6 +1511,43 @@ mod tests {
     }
 
     #[test]
+    fn wave33_reconnect_tickets_belong_to_one_attempt_and_never_come_from_display_text() {
+        let game = app("public", 13);
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let mut q = live();
+        let mut req = request("public");
+        q.pin(&mut req, Some(&game));
+        assert!(q.dispatch(&mut req, &game));
+        q.complete(17, Some(&req), Err(&net));
+        let first = q.rows[0].reconnect_ticket().unwrap();
+        assert_ne!(first, q.rows[0].ticket);
+        let mut r = restart(&q, &VecDeque::new());
+        let second = r.rows[0].reconnect_ticket().unwrap();
+        assert_ne!(first, second);
+        let visit = r.visit();
+        let mut queue = VecDeque::new();
+        // Offline, ordinary restoration, and the old ticket grant no dispatch.
+        assert!(!r.resolve(second, visit, Action::Confirm, false, &mut queue));
+        assert!(!r.resolve(first, visit, Action::Confirm, true, &mut queue));
+        r.restore(&mut queue, |_| true);
+        assert!(queue.is_empty());
+        let apps = std::collections::HashMap::from([(17, app("public", 14))]);
+        r.catalog_ready = true;
+        assert!(!r.review_current(second, &apps));
+        assert!(matches!(r.rows[0].reason, Reason::ReleaseChanged));
+        assert!(r.rows[0].reconnect_ticket().is_none());
+
+        let mut old = live();
+        old.hold(req.clone(), Reason::Transfer(net.message.clone()));
+        assert!(restart(&old, &queue).rows[0].reconnect_ticket().is_none());
+        let mut paused = live();
+        assert!(paused.dispatch(&mut req, &game));
+        paused.manual_control(17, true);
+        paused.complete(17, Some(&req), Err(&net));
+        assert!(restart(&paused, &queue).rows[0].reconnect_ticket().is_none());
+    }
+
+    #[test]
     fn wave22_offline_timeout_and_interrupt_preserve_transfer_row_and_manual_hold() {
         use std::io::{Error, ErrorKind};
         for kind in [ErrorKind::ConnectionReset, ErrorKind::NetworkUnreachable, ErrorKind::TimedOut, ErrorKind::Interrupted] {
@@ -1523,14 +1609,15 @@ mod tests {
             assert!(matches!(&reloaded.rows[0].reason, Reason::Transfer(msg) if !msg.is_empty()));
         }
 
-        // Clean pause outcome never becomes PausedFailure even when manual_pause is set.
+        // A clean user pause is persisted by the session, not reported as an
+        // artificial terminal worker error. A recovered pause never gets a ticket.
         q.rows.clear();
         assert!(q.dispatch(&mut req, &current));
         q.manual_control(17, true);
-        let paused = super::super::Failure::paused();
-        q.complete(17, Some(&req), Err(&paused));
-        assert_eq!(q.rows.len(), 1);
-        assert!(matches!(q.rows[0].reason, Reason::Paused));
-        assert!(!q.rows[0].reason.is_paused_failure());
+        let bytes = q.encode(Some(&req), q.manually_paused(17), &VecDeque::new()).unwrap();
+        let restored = Queue::load(Ok(bytes));
+        assert_eq!(restored.rows.len(), 1);
+        assert!(matches!(restored.rows[0].reason, Reason::Paused));
+        assert!(restored.rows[0].reconnect_ticket().is_none());
     }
 }

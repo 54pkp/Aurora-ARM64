@@ -343,6 +343,12 @@ impl Session {
         let app = match self.owner { Owner::Game(id) => Some(id), _ => None };
         let v = focused_app(&tree, matches!(self.owner, Owner::Demo), app)
             .ok_or("no unique focused game window")?;
+        // A container/PID pair alone cannot distinguish two X11 clients
+        // replaced in place. Keep geometry/focus discovery separate from
+        // permission to type when the compositor cannot identify that client.
+        if v.shell == TargetShell::XWayland && v.xid.is_none() {
+            return Err("unverified X11 input target".into());
+        }
         let started = process_start(v.pid).ok_or("unavailable input process")?;
         let valid = match self.owner {
             Owner::Demo => fs::read_link(format!("/proc/{}/exe", v.pid))? == Path::new("/app/odin3-present"),
@@ -537,7 +543,26 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
     })
 }
 
+// Once a checked target is lost, a later matching IPC sample cannot renew its
+// lease. Only a new keyboard request may capture a new target.
+#[derive(Default)]
+struct InputLease(std::sync::atomic::AtomicBool);
+
+impl InputLease {
+    fn live(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn observe(&self, stable: bool) -> bool {
+        if !stable {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.live()
+    }
+}
+
 pub(crate) struct Guard {
+    lease: InputLease,
     rt: Runtime,
     session: Session,
     initial: OwnedWindow,
@@ -571,12 +596,30 @@ impl Guard {
         eprintln!("aurora-osk: target={}", match initial.map(|w| w.view.shell) {
             Some(TargetShell::Wayland) => "wayland", Some(TargetShell::XWayland) => "xwayland", None => "unverified",
         });
-        Ok((initial.map(|initial| Self { rt, session, initial, ticket }), conn))
+        Ok((initial.map(|initial| Self { rt, session, initial, ticket, lease: InputLease::default() }), conn))
+    }
+
+    fn owns_ticket(&self) -> bool {
+        self.ticket == 0 || RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|r| r.ticket == self.ticket && r.retired.is_none()
+                && r.original == Some(self.initial))
+    }
+
+    fn observe_target(&self, stable: bool) -> bool {
+        let live = self.lease.observe(stable && self.owns_ticket());
+        if !live && self.ticket != 0 {
+            if let Some(r) = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                && r.ticket == self.ticket {
+                r.original = None;
+            }
+        }
+        live
     }
 
     pub(crate) fn can_locate_floating(&self, pid: u32) -> bool {
         let Owner::Game(app) = self.session.owner else { return false; };
-        self.initial.view.pid == pid && owned_window_start(pid, app) == Some(self.initial.started)
+        self.lease.live() && self.owns_ticket() && self.initial.view.pid == pid
+            && owned_window_start(pid, app) == Some(self.initial.started)
     }
 
     /// Rendering metadata only; this does not grant permission to deliver input.
@@ -598,7 +641,9 @@ impl Guard {
                 // Bracket both trees, not just the first, with the output sample.
                 let after = ipc::outputs(&mut socket).await?;
                 let check = |scene: &Value| {
-                    if focused_app(scene, false, Some(app))? != self.initial.view { return None; }
+                    if !self.observe_target(focused_app(scene, false, Some(app)) == Some(self.initial.view)) {
+                        return None;
+                    }
                     floating_placement_from_tree(self.initial.view, pid, layer_output, scene, &before, &after)
                 };
                 Ok::<_, Box<dyn std::error::Error>>(stable_placement(check(&tree), check(&latest)))
@@ -607,11 +652,14 @@ impl Guard {
             .ok()?
             .ok()?
         })?;
-        (owned_window_start(pid, app) == Some(self.initial.started)).then_some(placement)
+        self.can_locate_floating(pid).then_some(placement)
     }
 
     pub(crate) fn unchanged(&self) -> bool {
-        self.rt.block_on(async {
+        if !self.lease.live() || !self.owns_ticket() {
+            return self.lease.observe(false);
+        }
+        let stable = self.rt.block_on(async {
             // A Proton child or a native transient can share a PID with its
             // predecessor. Require the exact container, shell and process
             // generation to survive both seat samples within one total budget.
@@ -619,7 +667,10 @@ impl Guard {
                 if self.session.view().await? != self.initial { return Ok(false); }
                 Ok::<_, Box<dyn std::error::Error>>(self.session.view().await? == self.initial)
             }).await.is_ok_and(|result| result.unwrap_or(false))
-        })
+        });
+        // A newer request can have acquired the same game window while the
+        // two queries were in flight. It must not inherit this editor's text.
+        self.observe_target(stable)
     }
 }
 
@@ -642,6 +693,17 @@ fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u
         retired: original.is_none().then(std::time::Instant::now),
     });
     ticket
+}
+
+#[cfg(test)]
+#[test]
+fn w33_observed_focus_loss_cannot_revive_old_input_lease() {
+    let lease = InputLease::default();
+    assert!(lease.observe(true));
+    assert!(!lease.observe(false));
+    // Returning to the original con or a same-title replacement does not revive it.
+    assert!(!lease.observe(true));
+    assert!(InputLease::default().observe(true));
 }
 
 impl Drop for Guard {

@@ -1137,6 +1137,7 @@ pub(crate) mod native {
     }
 
     fn device_path(adapter: &str, mac: &str) -> Result<String, String> {
+        if adapter != "/org/bluez/hci0" { return Err("Not the onboard Bluetooth controller".into()); }
         let mac = normalize_mac(mac).map_err(|e| e.to_string())?;
         Ok(format!("{adapter}/dev_{}", mac.replace(':', "_")))
     }
@@ -1402,6 +1403,9 @@ pub(crate) mod native {
             assert_eq!(device_path("/org/bluez/hci0","aa:bb:cc:dd:ee:ff").unwrap(),
                 "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
             assert!(device_path("/org/bluez/hci0","bad").is_err());
+            for foreign in ["/org/bluez/hci1", "/org/bluez/phy0", "/org/bluez/hci0/other"] {
+                assert!(device_path(foreign, "aa:bb:cc:dd:ee:ff").is_err());
+            }
         }
     }
 }

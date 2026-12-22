@@ -411,14 +411,14 @@ impl BackendHealthTracker {
 
 /// Separation between strictly read-only status checks (`RequestState`) and
 /// mutating compatibility-tool actions (`Task`).
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BridgeRequest {
     ReadOnlyStatus,
     Mutating(CompatWriteAction),
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl BridgeRequest {
     pub(super) fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnlyStatus)
@@ -430,7 +430,7 @@ impl BridgeRequest {
 }
 
 /// Policy decision separating read-only status queries from validated writes.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RequestDecision {
     AllowReadOnlyStatus,
@@ -752,7 +752,7 @@ pub(super) fn parse_task(data: &str) -> Result<CompatWriteAction, TaskParseError
 
 /// Classify one page-originated frame, strictly separating read-only status
 /// queries (`RequestState`) from mutating compatibility-tool operations (`Task`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn classify_client_request(data: &str) -> Result<BridgeRequest, TaskParseError> {
     match protocol::client_frame(data) {
         Ok(protocol::ClientFrame::RequestState) => Ok(BridgeRequest::ReadOnlyStatus),
@@ -1398,7 +1398,7 @@ pub(super) fn validate_tool_selection_localized(
 
 /// Evaluate any incoming Wine Cellar client frame, keeping read-only status
 /// requests (`RequestState`) strictly separate from write-gated mutations (`Task`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn evaluate_request(
     ctx: &CompatWriteContext,
     data: &str,

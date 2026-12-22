@@ -602,7 +602,15 @@ fn finish_target_change(result: std::io::Result<std::process::ExitStatus>, repro
     }
 }
 
-type TargetReceipt = std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>;
+// Restore the observed pre-switch targets, never a guessed configuration.
+// The post-switch endpoint receipt still gates every restore across restarts.
+#[derive(Debug)]
+struct ObservedSwitch {
+    applied_endpoints: Vec<String>,
+    original_types: Vec<String>,
+}
+
+type TargetReceipt = std::sync::Arc<std::sync::Mutex<Option<ObservedSwitch>>>;
 
 fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
     use super::controller_target::diagnostics;
@@ -630,9 +638,17 @@ fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
             eprintln!("aurora-menu-input: no consistent live target inventory; skipping write");
             return;
         };
-        let wanted = args[8..].to_vec();
         let owned = receipt.lock().unwrap_or_else(|e| e.into_inner()).take();
-        match target_write_plan(apply, owned.as_deref(), &live.endpoints, &live.types, &wanted) {
+        // An unsuccessful or unverified apply has no authority to restore.
+        if !apply {
+            let Some(prior) = owned.as_ref() else { return; };
+            args.truncate(8);
+            args[7] = prior.original_types.len().to_string();
+            args.extend(prior.original_types.iter().cloned());
+        }
+        let wanted = args[8..].to_vec();
+        let endpoints = owned.as_ref().map(|prior| prior.applied_endpoints.as_slice());
+        match target_write_plan(apply, endpoints, &live.endpoints, &live.types, &wanted) {
             TargetWrite::Unchanged => return, // avoid tearing down a healthy live input stream
             TargetWrite::Superseded => {
                 eprintln!("aurora-menu-input: target restore no longer owned; leaving live endpoints alone");
@@ -656,7 +672,10 @@ fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
                     let Some(after) = diagnostics::live_targets() else { continue; };
                     if after.owner != live.owner { break; }
                     if target_write_plan(true, None, &after.endpoints, &after.types, &wanted) == TargetWrite::Unchanged {
-                        *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(after.endpoints);
+                        *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(ObservedSwitch {
+                            applied_endpoints: after.endpoints,
+                            original_types: live.types.clone(),
+                        });
                         break;
                     }
                 }
@@ -703,7 +722,7 @@ where
     let previous = read_previous_target_or_default(conf_path);
     let switch_argv =
         build_set_target_devices_argv_preserving_xb360(composite_path, target, preserve_xb360);
-    dispatch(switch_argv);
+    if !switch_argv.is_empty() { dispatch(switch_argv); }
     TargetSwitchGuard::from_previous_target_preserving_xb360(
         composite_path,
         previous,
@@ -711,7 +730,7 @@ where
         preserve_xb360,
         move |path, prev_targets| {
             let restore_argv = build_set_target_devices_argv_from_slice(path, prev_targets);
-            dispatch(restore_argv);
+            if !restore_argv.is_empty() { dispatch(restore_argv); }
         },
     )
 }
@@ -1144,10 +1163,10 @@ impl Lease {
                         if !matches!(timeout(Duration::from_secs(1), owner(&self.bus)).await,
                             Ok(Ok(live)) if live == new_owner) { continue; }
                     }
-                    gate.invalidate();
+                    crate::bigpicture::quick_access::chord_bridge::interrupt_session(
+                        &mut retiring, &mut guide_logged_down, || gate.invalidate());
                     target_pad = None;
                     shadow_retry = None;
-                    guide_logged_down = false;
                     self.owns_mode = false;
                     if new_owner.is_empty() {
                         // Service stopped (e.g. systemctl restart or sleep bounce);
@@ -1202,10 +1221,10 @@ impl Lease {
                             timeout(Duration::from_secs(1), channel.write_u8(INVALIDATED)).await??;
                             continue;
                         }
-                        gate.invalidate();
+                        crate::bigpicture::quick_access::chord_bridge::interrupt_session(
+                            &mut retiring, &mut guide_logged_down, || gate.invalidate());
                         target_pad = None;
                         shadow_retry = None;
-                        guide_logged_down = false;
                         paused = command == PAUSE;
                         // Use the existing lease exclusively when healthy; on RESYNC
                         // after an InputPlumber restart or target refresh, cleanly rebind

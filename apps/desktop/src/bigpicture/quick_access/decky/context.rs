@@ -499,7 +499,15 @@ pub(super) fn main_running_app_from_snapshot(snapshot: &Value) -> Option<Value> 
         "display_name": ctx.display_name,
         "displayName": ctx.display_name,
     });
-    if let Some(launcher)=snapshot.get("game").and_then(launcher_class){out["launcher"]=json!(launcher);}
+    // Unknown app types are not projected; expose a public class, never a command or path.
+    if matches!(game.get("app_type").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+                Some(GAME | DEMO | SHORTCUT)) {
+        out["launcher"] = json!(match ctx.kind {
+            RunningGameKind::NonSteamShortcut => "non_steam_shortcut",
+            RunningGameKind::SteamProton => "steam_proton",
+            RunningGameKind::SteamNative => "steam",
+        });
+    }
     if let Some(app_type) = game.get("app_type").and_then(Value::as_u64) {
         out["app_type"] = json!(app_type);
     }
@@ -1047,7 +1055,6 @@ pub(super) fn read_launch_options(f: &mut Frame<'_>, app_id: Option<AppId>) -> O
 
 /// Read-only runtime classification of the currently running game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by D03 runtime context projections and unit tests.
 pub(super) enum RunningGameKind {
     SteamNative,
     SteamProton,
@@ -1057,14 +1064,12 @@ pub(super) enum RunningGameKind {
 /// Sanitized read-only running-game summary derived strictly from the host's
 /// allowlisted snapshot. Never carries account tokens, credentials, or paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by D03 runtime context projections and unit tests.
 pub(super) struct RunningGameContext {
     pub app_id: AppId,
     pub display_name: String,
     pub kind: RunningGameKind,
 }
 
-#[allow(dead_code)]
 impl RunningGameContext {
     pub(super) fn from_snapshot(snapshot: &Value) -> Option<Self> {
         if snapshot.get("readOnly") != Some(&Value::Bool(true)) {

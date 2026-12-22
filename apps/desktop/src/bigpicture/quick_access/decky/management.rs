@@ -525,7 +525,34 @@ fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)>
     out
 }
 
+#[cfg(test)]
+mod lifecycle_display_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_verified_target_replaces_stale_warning_while_mutations_remain_blocked() {
+        let mut page = Management::default();
+        page.notice = Notice::ReadbackMismatch;
+        page.readback_mismatch = Some(manage::LiveMismatch {
+            name: "Selected".into(), loader_version: "v3.3.1".into(),
+            expected_disabled: true, observed_disabled: Some(false),
+        });
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(Pending { task: tokio::spawn(async {}), rx, writing: true });
+        tx.send(Ok(Reply::VerifiedEntry(manage::Entry {
+            name: "Selected".into(), version: Some("1".into()), hidden: false, disabled: true,
+        }))).unwrap_or_else(|_| panic!("pending UI disconnected"));
+        assert!(!page.collect(), "final metadata has not arrived");
+        assert!(page.pending.is_some() && page.catalog.is_none());
+        assert!(page.verified_entry.as_ref().is_some_and(|p| p.name == "Selected" && p.disabled));
+        assert!(page.readback_mismatch.is_none());
+        assert_eq!(page.notice, Notice::Verified);
+    }
+}
+
 enum Reply {
+    // Display-only lifecycle receipt; fresh local metadata follows on the same job.
+    VerifiedEntry(manage::Entry),
     ReadbackMismatch(manage::LiveMismatch),
     Read(Catalog, bool),
     Queued,
@@ -636,6 +663,7 @@ pub(super) struct Management {
     notice: Notice,
     stage_receipt: StageReceipt,
     readback_mismatch: Option<manage::LiveMismatch>,
+    verified_entry: Option<manage::Entry>,
     refresh_error: Option<Failure>,
     moved_row: Option<Id>,
     suppress: bool,
@@ -1365,6 +1393,7 @@ impl Management {
         self.stage_review = None;
         self.selected = None;
         let writing = plan.is_some();
+        self.verified_entry = None;
         self.refresh_error = None;
         // A second A press from the confirmation frame must not activate
         // the newly focused Back button and abort the in-flight change.
@@ -1381,6 +1410,7 @@ impl Management {
                     return Err(Failure::Session);
                 }
                 if let Some(plan) = plan {
+                    let lifecycle_name = plan.lifecycle_name().map(str::to_owned);
                     let reload_name = plan.reload_name().map(str::to_owned);
                     let state = match plan.apply_confirmed().await? {
                         Outcome::Verified(state) => state,
@@ -1394,6 +1424,15 @@ impl Management {
                         guard.on_plugin_reload(&name);
                         drop(guard);
                         super::host::reset_verified_plugin_backoff(&name);
+                    }
+                    // Show only the freshly verified target, not stale privileged local data.
+                    if let Some(name) = lifecycle_name
+                        && let Some(entry) = state.plugins().iter().find(|entry| entry.name == name)
+                    {
+                        if tx.send(Ok(Reply::VerifiedEntry(entry.clone()))).is_err() {
+                            return Err(Failure::Interrupted);
+                        }
+                        ctx.request_repaint();
                     }
                     // Reuse the existing Loader readback. Refresh local metadata only.
                     let local = scan_local().await.unwrap_or_else(|_| Inventory {
@@ -1820,16 +1859,26 @@ impl Management {
 
     fn collect(&mut self) -> bool {
         let Some(pending) = &self.pending else { return false };
-        let result = match pending.rx.try_recv() {
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) if pending.writing => Ok(Reply::Unknown),
-            Err(TryRecvError::Disconnected) => Err(Failure::Interrupted),
-            Ok(result) => result,
+        let result = loop {
+            match pending.rx.try_recv() {
+                Ok(Ok(Reply::VerifiedEntry(entry))) => {
+                    self.verified_entry = Some(entry);
+                    self.readback_mismatch = None;
+                    self.notice = Notice::Verified;
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) if pending.writing => break Ok(Reply::Unknown),
+                Err(TryRecvError::Disconnected) => break Err(Failure::Interrupted),
+                Ok(result) => break result,
+            }
         };
         let writing = pending.writing;
         self.pending = None;
+        self.verified_entry = None;
         self.notice = match result {
+            Ok(Reply::VerifiedEntry(_)) => unreachable!("handled while the job is still active"),
             Ok(Reply::Read(catalog, armada_tweaks_active)) => {
+                self.readback_mismatch = None;
                 self.catalog = Some(catalog);
                 self.armada_tweaks_active = armada_tweaks_active;
                 if writing { Notice::Verified } else { Notice::Ready }
@@ -2268,6 +2317,10 @@ impl Management {
             return None;
         }
         if let Some(job) = &self.pending {
+            if let Some(entry) = &self.verified_entry {
+                controls::show_verified_entry(rows, entry);
+                return None; // Report the accepted state; keep all actions gated until scans finish.
+            }
             rows.note(if job.writing {
                 t!("Applying the confirmed change…")
             } else {

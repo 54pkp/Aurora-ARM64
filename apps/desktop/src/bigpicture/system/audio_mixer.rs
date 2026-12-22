@@ -383,12 +383,13 @@ impl WpctlStatusSnapshot {
     pub(crate) fn matches_route(&self, source: bool, id: &str, name: &str, default: bool) -> bool {
         // The node number is transient across daemon restarts. A torn status
         // (one id in two roles, or two default stars) cannot attest a write.
-        if name.trim().is_empty() || !id.parse::<u32>().is_ok_and(|n| n != u32::MAX) {
+        let Ok(node) = id.parse::<u32>() else { return false };
+        if name.trim().is_empty() || node == u32::MAX || node.to_string() != id {
             return false;
         }
         let rows = if source { &self.sources } else { &self.sinks };
         let unique_id = self.sinks.iter().chain(&self.sources).chain(&self.streams)
-            .filter(|row| row.id == id).take(2).count() == 1;
+            .filter(|row| row.id.parse::<u32>() == Ok(node)).take(2).count() == 1;
         unique_id && (!default || rows.iter().filter(|row| row.is_default).take(2).count() == 1)
             && rows.iter().any(|row| row.id == id && row.friendly_name == name && (!default || row.is_default))
     }
@@ -405,6 +406,12 @@ fn route_receipt_rejects_reused_or_ambiguous_nodes() {
     assert!(!snap.matches_route(false, "31", "HDMI", false));
     snap.sinks[0].is_default = true;
     assert!(snap.matches_route(false, "31", "Headphones", true));
+    let mut alias = row.clone();
+    alias.id = "031".into();
+    snap.sources.push(alias);
+    assert!(!snap.matches_route(false, "31", "Headphones", true));
+    assert!(!snap.matches_route(true, "031", "Headphones", false));
+    snap.sources.clear();
     snap.sinks.push(row);
     assert!(!snap.matches_route(false, "31", "Headphones", false));
 }

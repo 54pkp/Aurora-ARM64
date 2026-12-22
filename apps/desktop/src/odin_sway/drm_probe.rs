@@ -10,6 +10,8 @@
 //! mode, closes its read-only DRM file descriptor immediately before Sway
 //! starts, and never changes the display state. The prelaunch sysfs readiness
 //! poll is deadline-bounded and cancellable by its caller.
+#![cfg(target_os = "linux")]
+
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -47,14 +49,12 @@ const fn drm_ioc<T>(dir: u32, nr: u32) -> libc::Ioctl {
 }
 
 // Fields match the Linux DRM UAPI struct layouts read/written by ioctl.
-#[allow(dead_code)]
 #[repr(C)]
 struct DrmSetClientCap {
     capability: u64,
     value: u64,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 struct DrmModeGetPlaneRes {
     plane_id_ptr: u64,
@@ -62,7 +62,6 @@ struct DrmModeGetPlaneRes {
     _pad: u32,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 struct DrmModeObjGetProperties {
     props_ptr: u64,
@@ -73,7 +72,6 @@ struct DrmModeObjGetProperties {
     _pad: u32,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
 struct DrmModeGetProperty {
     values_ptr: u64,

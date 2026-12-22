@@ -22,7 +22,8 @@ impl CaptureKey {
 
 
     pub(super) fn for_game(game: AppId, owner: u32, active: Option<(AppId, std::time::Instant)>) -> Option<Self> {
-        if owner == 0 || active.map_or(0, |(id, _)| id) != game { return None; }
+        if owner == 0 || active.is_some_and(|(id, _)| id == 0)
+            || active.map_or(0, |(id, _)| id) != game { return None; }
         Some(Self { game, owner, launch: active.map(|(_, t)| t) })
     }
 }
@@ -91,6 +92,8 @@ fn g17_screenshot_receipt_rejects_stale_launch_and_deduplicates_vulkan_wayland()
     assert!(CaptureKey::for_game(7, 11, Some((8, t))).is_none());
     assert!(CaptureKey::for_game(7, 0, Some((7, t))).is_none());
     assert!(CaptureKey::for_game(7, 11, None).is_none());
+    assert!(CaptureKey::for_game(0, 11, Some((0, t))).is_none());
+    assert!(CaptureKey::for_game(0, 11, None).is_some());
     let mut gate = CaptureGate::default();
     assert!(gate.claim(k, false, t)); // Vulkan
     assert!(!gate.claim(k, false, t + Duration::from_millis(10))); // Same key, Wayland
@@ -314,6 +317,8 @@ impl ReceiptLog {
     }
 
     fn push(&mut self, receipt: ScreenshotReceipt) {
+        // An anonymous receipt has no session owner. The caller can still show an immediate error.
+        if receipt.account_id == 0 { return; }
         if self.entries.len() >= MAX_RECEIPTS {
             self.entries.pop_front();
         }
@@ -1240,6 +1245,8 @@ mod tests {
         assert!(log.latest_for(730, 1001).is_none());
         assert!(log.latest_for(440, 2002).is_none());
 
+        log.record_failed(730, 0, "no active account");
+        assert!(log.latest_for(730, 0).is_none());
         log.record_failed(730, 1001, "disk unavailable");
         let latest = log.latest_for(730, 1001).unwrap();
         assert_eq!(latest.upload, UploadDisposition::LocalOnly);

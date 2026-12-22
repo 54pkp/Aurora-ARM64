@@ -123,17 +123,9 @@ pub(crate) fn draw_navigation(
             steam_skin_panels::paint_qam_field_surface(&p, rect, focused, s);
             let inset = (8.0 * s).min(rect.width() * 0.1);
             let width = (rect.width() - 2.0 * inset).max(1.0);
-            let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), palette.text_primary, width);
-            job.wrap.max_rows = 2;
-            job.wrap.overflow_character = Some('…');
-            let height = p.layout_job(job).size().y;
-            if height <= rect.height() {
-                paint::wrapped(&p, egui::pos2(rect.left() + inset, rect.center().y - height * 0.5),
-                    label, font, palette.text_primary, width, 2);
-            } else {
-                paint::line(&p, egui::pos2(rect.left() + inset, rect.center().y),
-                    egui::Align2::LEFT_CENTER, label, font, palette.text_primary, width);
-            }
+            let cell = Rect::from_min_size(
+                egui::pos2(rect.left() + inset, rect.top()), egui::vec2(width, rect.height()));
+            super::super::chrome::paint_cell_label(&p, cell, label, font, palette.text_primary);
         } else {
             steam_skin_panels::paint_qam_action_row(&p, rect, icon, label, icons::CARET_RIGHT,
                 focused, false, s, &palette);

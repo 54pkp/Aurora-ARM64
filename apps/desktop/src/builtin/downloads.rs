@@ -99,7 +99,45 @@ struct PageListCache {
     recent_idx: Vec<usize>,
 }
 
+// A fresh Online event after an observed loss for the SAME account is the
+// authority for a bounded sweep. Ordinary startup, ticks and error strings
+// never grant it. Only tickets from the observed batch can be consumed.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ReconnectSweep {
+    offline: Option<u64>,
+    online: Option<u64>,
+    collect: bool,
+    in_flight: Option<(model::AppId, u64)>,
+    pending: std::collections::VecDeque<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_check: Option<std::time::Instant>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReconnectSweep {
+    fn link(&mut self, owner: u64, online: bool, worker: Option<(model::AppId, u64)>) {
+        if owner == 0 { return; }
+        if !online {
+            if self.offline != Some(owner) {
+                *self = Self { offline: Some(owner), in_flight: worker, ..Default::default() };
+            }
+        } else if self.offline.take() == Some(owner) {
+            self.online = Some(owner);
+            self.collect = true;
+        } else if self.online != Some(owner) {
+            *self = Self::default();
+        }
+    }
+
+    fn remember(&mut self, ticket: u64) {
+        if !self.pending.contains(&ticket) { self.pending.push_back(ticket); }
+    }
+}
+
 pub struct Downloads {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    reconnect: ReconnectSweep,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     queue_owner: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -260,6 +298,9 @@ pub(crate) fn format_download_error(error: &str) -> String {
         if storage != trimmed {
             return i18n::tr_dyn(&storage);
         }
+    }
+    if trimmed == client::download::PAUSED_FAILURE_NOTICE {
+        return t!("Download paused after an error. Resume or review in Downloads.").to_owned();
     }
     if lower.contains("no eligible") || lower.contains("no https content servers") {
         return t!(
@@ -611,7 +652,10 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
+        Self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            reconnect: Default::default(),
+            flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_owner: 0,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -700,7 +744,19 @@ impl Extension for Downloads {
         vec![PageSpec::new("downloads", "Downloads", icons::DOWNLOAD).hidden().order(900)]
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn tick(&mut self, ctx: &mut Ctx) {
+        self.retry_after_reconnect(ctx);
+    }
+
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        match event {
+            client::Event::Link(link) => self.reconnect.link(
+                ctx.state.steam_id, *link == client::Link::Online, ctx.state.held.worker()),
+            client::Event::LoggedOut { .. } => self.reconnect = Default::default(),
+            _ => {}
+        }
         if self.cancel_review.is_some_and(|r| match event {
             client::Event::DownloadQueue(_) => r.row == CancelRow::Queued,
             client::Event::DownloadFinished { app_id, .. } | client::Event::VerifyFinished { app_id, .. } => *app_id == r.id,
@@ -905,6 +961,53 @@ impl Downloads {
             ctx.send(client::Command::ProbeRegions);
         }
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retry_after_reconnect(&mut self, ctx: &Ctx) {
+        if self.reconnect.online.is_none() { return; }
+        if self.reconnect.online != Some(ctx.state.steam_id) {
+            self.reconnect = Default::default();
+            return;
+        }
+        if !region_online(ctx.state) || !ctx.state.held.catalog_ready { return; }
+        let held = &ctx.state.held;
+        if std::mem::take(&mut self.reconnect.collect) {
+            for key in held.rows.iter().filter_map(|r| r.reconnect_ticket()) {
+                self.reconnect.remember(key);
+            }
+        }
+        // A worker may finish reporting its network failure after the link
+        // already recovered. Follow just that worker, never a replacement.
+        if let Some(job) = self.reconnect.in_flight {
+            if let Some(row) = held.rows.iter().find(|r| r.request.app_id == job.0) {
+                if let Some(key) = row.reconnect_ticket() { self.reconnect.remember(key); }
+                self.reconnect.in_flight = None;
+            } else if held.worker() != Some(job) { self.reconnect.in_flight = None; }
+        }
+        if self.reconnect.pending.is_empty() {
+            if self.reconnect.in_flight.is_none() { self.reconnect.online = None; }
+            return;
+        }
+        if held.unsaved || held.unreadable || held.damaged || held.worker().is_some() || !ctx.state.download_queue.is_empty()
+            || self.reconnect.last_check.is_some_and(|t| t.elapsed().as_secs() < 5) { return; }
+        self.reconnect.last_check = Some(std::time::Instant::now());
+        if !self.flags.lock().is_ok_and(|f| f.auto_updates) { return; }
+        if let Some(window) = self.settings.auto_window() {
+            let (hm, _) = crate::bigpicture::system::local_clock_hm();
+            if !admits_update(Some(window), &hm) { return; }
+        }
+        self.sync_limits(ctx);
+        // Do not replay a new failure from this attempt or a human review
+        // ticket. Busy rows may be retried; one cannot starve another.
+        while let Some(key) = self.reconnect.pending.pop_front() {
+            if held.rows.iter().any(|r| r.reconnect_ticket() == Some(key)) {
+                self.reconnect.pending.push_back(key);
+                ctx.send(client::Command::HeldDownload { ticket: key, visit: held.visit(),
+                    action: client::download::held::Action::Confirm });
+                break;
+            }
+        }
     }
 
     fn sync_policy(&self) {
@@ -1985,6 +2088,23 @@ pub(crate) fn download_step(presets: &[u32], current: u32, delta: i32) -> u32 {
 #[cfg(test)]
 mod download_policy_tests {
     use super::*;
+
+    #[test]
+    fn wave33_network_sweep_requires_an_observed_same_account_edge_and_deduplicates() {
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(9, true, None);
+        assert_eq!(sweep.online, None); // Ordinary startup must not resume held content.
+        sweep.link(9, false, Some((17, 31)));
+        sweep.link(9, false, None); // Duplicate offline event keeps the original worker.
+        sweep.link(8, true, None);
+        assert_eq!(sweep.online, None);
+        sweep.link(9, false, Some((17, 31)));
+        sweep.link(9, true, None);
+        assert!(sweep.collect);
+        assert_eq!(sweep.in_flight, Some((17, 31)));
+        sweep.remember(7); sweep.remember(9); sweep.remember(7);
+        assert_eq!(sweep.pending.into_iter().collect::<Vec<_>>(), vec![7, 9]);
+    }
 
     #[test]
     fn w3_cancel_review_requires_fresh_contiguous_frame() {

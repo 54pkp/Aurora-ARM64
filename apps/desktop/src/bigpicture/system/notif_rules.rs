@@ -225,8 +225,11 @@ pub(crate) fn live_policy() -> NotificationPolicy {
 
 pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > MAX_POLICY_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid notification policy file"));
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::Other, "Notification policy path is not a regular file"));
+    }
+    if meta.len() > MAX_POLICY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Notification policy exceeds limit"));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     std::fs::File::open(path)?.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;

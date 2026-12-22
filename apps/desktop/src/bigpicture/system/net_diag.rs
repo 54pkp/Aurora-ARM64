@@ -1214,6 +1214,17 @@ IP4.DNS[2]:8.8.8.8
     }
 
     #[test]
+    fn offline_diagnostics_use_cached_inventory_and_never_keep_the_previous_lease() {
+        let args = build_nmcli_wifi_scan_args(false);
+        assert!(args.windows(2).any(|pair| pair == ["--rescan", "no"]));
+        assert!(!args.iter().any(|arg| matches!(arg.as_str(), "up" | "connect" | "disconnect" | "delete")));
+        let offline = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:30\nIP4.GATEWAY:10.0.0.1\nIP4.DNS[1]:1.1.1.1\n";
+        assert_eq!(parse_nmcli_wifi_readback(offline), WifiLinkReadback::Offline);
+        assert!(parse_nmcli_device_detail(offline).is_none());
+        assert!(parse_nmcli_device_detail("").is_none());
+    }
+
+    #[test]
     fn portal_limited_and_dns_configuration_require_current_evidence() {
         let base = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\nIP4.GATEWAY:--\nIP4.ADDRESS[1]:bad/44\nIP4.DNS[1]:0.0.0.0\n";
         let read = |extra: &str| parse_nmcli_wifi_readback(&format!("{base}{extra}"));

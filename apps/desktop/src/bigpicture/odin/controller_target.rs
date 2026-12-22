@@ -255,8 +255,10 @@ pub fn build_set_target_devices_argv_from_slice<S: AsRef<str>>(
     let path = if trimmed_path.is_empty() {
         DEFAULT_COMPOSITE_DEVICE_PATH
     } else {
-        trimmed_path
+        composite_path
     };
+    // A nonempty invalid path must never be silently mapped to device zero.
+    if !valid_object_path(path) { return Vec::new(); }
     let mut argv = Vec::with_capacity(9 + targets.len());
     argv.push("busctl".to_owned());
     argv.push("--system".to_owned());
@@ -271,6 +273,11 @@ pub fn build_set_target_devices_argv_from_slice<S: AsRef<str>>(
         argv.push(target.as_ref().to_owned());
     }
     argv
+}
+
+fn valid_object_path(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|tail| !tail.is_empty() && tail.split('/').all(|part|
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
 }
 
 /// Parsed read-only view of `/etc/armada/controller.conf`.
@@ -1029,6 +1036,14 @@ mod tests {
             assert_eq!((target.native_paddle_count(), target.supports_gyro()), (paddles, gyro));
             assert!(target.supports_rumble_probe()); // independent of the live endpoint
         }
+    }
+
+    #[test]
+    fn invalid_set_target_object_never_falls_back_to_another_pad() {
+        for path in ["/a//b", "relative", "/wrong-name", "/trailing/", "/with space", "/bad.thing", " /pad", "/pad "] {
+            assert!(build_set_target_devices_argv_from_slice(path, &["xb360"]).is_empty());
+        }
+        assert!(!build_set_target_devices_argv_from_slice("/device_1/pad2", &["deck-uhid"]).is_empty());
     }
 
     #[test]

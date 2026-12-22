@@ -20,6 +20,8 @@ const MAX_TOAST_BODY_CHARS: usize = 160;
 pub(super) struct Notifications {
     session: Option<(AppId, u64)>,
     last_since: u64,
+    // Stored events may have no generation token. Reject known pre-launch timestamps.
+    stored_since: u64,
     next_poll: Option<Instant>,
     seen: HashSet<u32>,
     seen_keys: HashSet<String>,
@@ -121,6 +123,7 @@ impl Notifications {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         // The IPC poll reply echoes seconds, not a request ID. Do not accept a
         // previous generation's reply if two starts land in the same second.
+        self.stored_since = since;
         self.last_since = since.max(self.last_since.saturating_add(1));
         self.session = Some((app_id, self.last_since));
     }
@@ -137,6 +140,7 @@ impl Notifications {
             // CheckAchievementUnlocks compares inclusive, whole-second timestamps.
             // Skip the muted interval, including the ambiguous transition second.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            self.stored_since = self.stored_since.max(now.saturating_add(1));
             *since = (*since).max(now.saturating_add(1));
             self.last_since = self.last_since.max(*since);
         }
@@ -190,6 +194,7 @@ impl Notifications {
             return;
         }
         for a in achievements {
+            if a.unlock_time != 0 && a.unlock_time < self.stored_since { continue; }
             match achievement_dedup_key(a) {
                 Some(key) => {
                     if !self.seen_keys.insert(key) {
@@ -428,6 +433,22 @@ mod tests {
         n.start(8);
         n.enqueue_stored(8, &[Achievement::default()]);
         assert!(n.queue.is_empty());
+    }
+
+    #[test]
+    fn dated_stored_unlock_is_scoped_to_game_and_current_launch_before_dedup() {
+        let mut notices = Notifications::default();
+        notices.start(440);
+        notices.stored_since = 20;
+        let row = |at| Achievement { name: "Unlocked".into(), unlock_time: at, ..Achievement::default() };
+        notices.enqueue_stored(440, &[row(19)]);
+        notices.enqueue_stored(730, &[row(20)]);
+        assert!(notices.queue.is_empty());
+        notices.enqueue_stored(440, &[row(20)]);
+        assert_eq!(notices.queue.len(), 1);
+        notices.start(0);
+        notices.enqueue_stored(440, &[row(21)]);
+        assert!(notices.queue.is_empty());
     }
 
     #[test]

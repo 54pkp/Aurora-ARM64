@@ -32,7 +32,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 657/845 (77.8%).** 2 failed, 173 blocked, 13 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 659/845 (78.0%).** 2 failed, 171 blocked, 13 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -40,19 +40,19 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Wayland, direct scanout and HDR | 108 | 99 | 0 | 8 | 1 | 0 |
 | Accounts, offline mode and Chinese support | 84 | 77 | 0 | 7 | 0 | 0 |
 | Home, library and installation | 97 | 91 | 0 | 6 | 0 | 0 |
-| Game launch, overlay and cloud saves | 115 | 94 | 0 | 21 | 0 | 0 |
+| Game launch, overlay and cloud saves | 115 | 95 | 0 | 20 | 0 | 0 |
 | Controllers and in-game keyboard | 40 | 32 | 2 | 6 | 0 | 0 |
 | System controls, performance and suspend | 82 | 69 | 0 | 13 | 0 | 0 |
 | Store, social features and community | 79 | 67 | 0 | 12 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 36 | 0 | 4 | 0 | 0 |
-| Plugin features and interoperability | 159 | 54 | 0 | 93 | 12 | 0 |
-| **Total** | 845 | 657 | 2 | 173 | 13 | 0 |
+| Plugin features and interoperability | 159 | 55 | 0 | 92 | 12 | 0 |
+| **Total** | 845 | 659 | 2 | 171 | 13 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
 ### Scenario acceptance
 
-**67/118 acceptance checks passed (56.8%).** 32 in development, 1 untested and 18 with known gaps.
+**69/118 acceptance checks passed (58.5%).** 30 in development, 1 untested and 18 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -60,13 +60,13 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Wayland, direct scanout and HDR | 23 | 18 | 4 | 0 | 1 |
 | Accounts, offline mode and Chinese support | 11 | 8 | 3 | 0 | 0 |
 | Home, library and installation | 11 | 8 | 3 | 0 | 0 |
-| Game launch, overlay and cloud saves | 17 | 11 | 4 | 1 | 1 |
+| Game launch, overlay and cloud saves | 17 | 12 | 3 | 1 | 1 |
 | Controllers and in-game keyboard | 5 | 2 | 3 | 0 | 0 |
 | System controls, performance and suspend | 9 | 6 | 3 | 0 | 0 |
 | Store, social features and community | 8 | 3 | 5 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 5 | 1 | 0 | 0 |
-| Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
-| **Total** | 118 | 67 | 32 | 1 | 18 |
+| Plugin features and interoperability | 21 | 2 | 3 | 0 | 16 |
+| **Total** | 118 | 69 | 30 | 1 | 18 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 

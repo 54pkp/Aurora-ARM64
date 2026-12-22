@@ -146,6 +146,11 @@ fn status(entry: &Entry) -> &'static str {
     }
 }
 
+pub(super) fn show_verified_entry(rows: &mut DrawerRows<'_>, entry: &Entry) {
+    rows.note(t!("Decky Loader confirmed the change."));
+    rows.note(&format!("{}: {}", entry.name, status(entry)));
+}
+
 pub(super) fn show_live_mismatch(rows: &mut DrawerRows<'_>, receipt: &manage::LiveMismatch) {
     let label = |disabled| if disabled { t!("Disabled") } else { t!("Enabled") };
     rows.note(&format!("{} · {}", receipt.name, t!("Decky Loader {version}", version = &receipt.loader_version)));

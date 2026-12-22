@@ -63,13 +63,48 @@ pub(crate) fn header_height(screen: Rect, scale: f32) -> f32 {
 /// Scaled logical height of the `40px` SteamOS Bottom Action Bar, clamped to `25%` of `screen.height()`.
 pub(crate) fn footer_height(screen: Rect, scale: f32) -> f32 {
     let s = primitives::sanitize_scale(scale);
-    let base = SpMetrics::FOOTER_HEIGHT * s;
+    // Reserve the touch height in the layout itself on compact screens:
+    // expanding only the interaction rectangle would steal hits above the bar.
+    let natural = SpMetrics::FOOTER_HEIGHT * s;
+    let base = if screen.width() <= 720.0 { natural.max(paint::MIN_HIT_TARGET_PX) } else { natural };
     let max_h = if screen.height().is_finite() && screen.height() > 0.0 {
         screen.height() * 0.25
     } else {
         base
     };
     base.min(max_h).max(0.0)
+}
+
+/// Lay out the whole localized string within its own action cell. Prefer
+/// wrapping at the normal font size; only fit down if height is exhausted.
+pub(super) fn paint_cell_label(p: &Painter, cell: Rect, label: &str, font: FontId, ink: Color32) {
+    if !cell.is_positive() || label.is_empty() { return; }
+    let layout = |size: f32| {
+        let mut f = font.clone();
+        f.size = size;
+        p.layout(label.to_owned(), f, ink, cell.width())
+    };
+    let fits = |size: egui::Vec2| size.x <= cell.width() && size.y <= cell.height();
+    let mut galley = layout(font.size);
+    if !fits(galley.size()) {
+        let (mut lo, mut hi) = (0.5_f32.min(font.size), font.size);
+        for _ in 0..8 {
+            let mid = (lo + hi) * 0.5;
+            if fits(layout(mid).size()) { lo = mid; } else { hi = mid; }
+        }
+        galley = layout(lo);
+    }
+    let origin = Align2::LEFT_CENTER.anchor_size(cell.left_center(), galley.size()).min;
+    p.with_clip_rect(cell.intersect(p.clip_rect())).galley(origin, galley, ink);
+}
+
+#[cfg(test)]
+#[test]
+fn w33_compact_footer_reserves_touch_height_in_layout() {
+    for scale in [0.67, 1.0, 1.5] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        assert!(footer_height(screen, scale) >= paint::MIN_HIT_TARGET_PX);
+    }
 }
 
 // ---------- Pure Top Bar Geometry & Painter (headlessly unit-testable) ----------

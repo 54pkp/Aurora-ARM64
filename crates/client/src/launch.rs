@@ -164,7 +164,8 @@ fn linux_non_host_mode(
             Ok(LaunchMode::Aurora)
         }
         Ok(p) => Ok(LaunchMode::NoSteam { reason: p.describe() }),
-        Err(e) if standalone_arm => Err(e),
+        Err(e) if standalone_arm || proton_preflight::missing_compat_tool_name(&e).is_some()
+            || e == odin_launch::MISSING_TOOL || e == odin_launch::MISSING_GLOBAL => Err(e),
         Err(_) => Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }),
     }
 }
@@ -250,6 +251,9 @@ pub fn localized_launch_guidance_zh(diag: &runtime_config::LaunchFailureDiagnost
     match diag.fault {
         OrdinaryLaunchFault::OfflineUnavailable => {
             "当前处于离线状态，所需网络服务不可用。普通本地启动不会切到官方 Steam，请检查网络连接后重试，或选择支持离线运行的游戏。".into()
+        }
+        OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions if diag.message.contains("引号") => {
+            "非 Steam 启动参数的引号或空字符无效。请使用成对的引号分组参数，中文不用转义。".into()
         }
         OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions => {
             "已保存的兼容性或启动偏好已失效。普通启动错误不会切到官方 Steam，请打开「属性 → 兼容性」重新选择有效的已安装平台或 Proton 版本。".into()
@@ -1447,11 +1451,54 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
     { spawn_non_steam_inner(exe, args, steam_app_id, start_dir) }
 }
 
+// A .vdf shortcut may surround a path containing spaces with one pair of
+// double quotes. Do not silently repair a damaged field into a different path.
+fn shortcut_path_text(raw: &str) -> Result<&str, String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Ok(inner)
+    } else if s.starts_with('"') || s.ends_with('"') {
+        Err("非 Steam 快捷方式路径的双引号不成对，请检查可执行文件或工作目录（working directory）。".into())
+    } else {
+        Ok(s)
+    }
+}
+
+fn shortcut_working_dir(exe: &Path, raw: &str) -> Result<PathBuf, String> {
+    let parent = exe.parent().unwrap_or(Path::new("."));
+    let start = shortcut_path_text(raw)?;
+    let cwd = if start.is_empty() { parent.to_owned() } else { parent.join(start) };
+    if !cwd.is_dir() {
+        return Err("working directory not found: 非 Steam 工作目录不存在或不可访问，请检查快捷方式。".into());
+    }
+    Ok(cwd)
+}
+
+#[cfg(any(not(windows), test))]
+fn windows_shortcut_tool_pin(raw: Option<&str>) -> Result<Option<&str>, &'static str> {
+    match raw {
+        Some(name) if name.trim().eq_ignore_ascii_case(NATIVE) => {
+            Err("Windows 快捷方式不能使用原生 Linux 工具。请在兼容性设置中选择已安装的 Proton（compatibility tool）。")
+        }
+        Some(name) if name.trim().eq_ignore_ascii_case(DEFAULT_PROTON) => Ok(None),
+        // Leave validation (including control characters/invalid names) to
+        // the normal strict compatibility-tool resolver.
+        value => Ok(value),
+    }
+}
+
+fn validate_shortcut_args(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') || shell_words_with_quote(raw).1.is_some() {
+        return Err("非 Steam 启动参数包含空字符或引号未闭合。请用成对引号括住含空格的参数；中文无需转义（launch options）。".into());
+    }
+    Ok(())
+}
+
 fn spawn_non_steam_inner(
     exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] wrappers: &GamePluginWrappers,
 ) -> Result<Option<Child>, String> {
-    let trimmed = exe.trim().trim_matches('"');
+    let trimmed = shortcut_path_text(exe)?;
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
@@ -1465,9 +1512,13 @@ fn spawn_non_steam_inner(
     }
     let exe = PathBuf::from(trimmed);
     if !exe.is_file() {
-        return Err(format!("program file unavailable: {}", exe.display()));
+        return Err("program file unavailable: 未找到非 Steam 游戏可执行文件，请检查快捷方式。".into());
     }
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    // Resolve the executable before changing cwd; a relative executable must
+    // not be looked up in a different folder on Windows vs Linux.
+    let exe = std::path::absolute(exe).map_err(|e| format!("无法解析游戏可执行文件（executable）：{e}"))?;
+    let cwd = shortcut_working_dir(&exe, start_dir)?;
+    validate_shortcut_args(args)?;
     // The existing player-approved launch options carry this shortcut's
     // choices. Plugin metadata does not grant permission to start an exe.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1476,11 +1527,6 @@ fn spawn_non_steam_inner(
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let start = start_dir.trim().trim_matches('"');
-        let cwd = if start.is_empty() { dir } else { dir.join(start) };
-        if !cwd.is_dir() {
-            return Err(format!("working directory not found: {}", cwd.display()));
-        }
         let mut cmd = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
         if STANDALONE_ARM {
             apply_sdl_controller_env(&mut cmd, false);
@@ -1524,11 +1570,10 @@ fn spawn_non_steam_inner(
     }
     #[cfg(windows)]
     {
-        let _ = start_dir;
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
-            cmd.args(&opts.args).current_dir(&dir);
+            cmd.args(&opts.args).current_dir(&cwd);
             let mut cmd = opts.wrap(cmd);
             crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
             if let Some(id) = steam_app_id.filter(|&id| id != 0) {
@@ -1553,7 +1598,7 @@ fn spawn_non_steam_inner(
         if !opts.args_only() {
             tracing::warn!("launch options: variables and wrappers don't apply to {} (opened through the Windows shell)", exe.display());
         }
-        win::shell_open(&exe, &opts.args_line(), &dir).map(|()| None)
+        win::shell_open(&exe, &opts.args_line(), &cwd).map(|()| None)
     }
 }
 
@@ -2133,9 +2178,28 @@ impl UserOptions {
     }
 
     /// The game arguments as one command line (for the Windows shell).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     fn args_line(&self) -> String {
-        self.args.iter().map(|a| if a.is_empty() || a.contains(char::is_whitespace) { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+        // ShellExecute receives a single command line, not Vec<OsString>.
+        // Escape inner quotes and backslashes before a closing quote so this
+        // fallback has the same argument boundaries as Command::args.
+        self.args.iter().map(|arg| {
+            if !arg.is_empty() && !arg.contains(|c: char| c.is_whitespace() || c == '"') {
+                return arg.clone();
+            }
+            let mut out = String::from("\"");
+            let mut slashes = 0;
+            for ch in arg.chars() {
+                if ch == '\\' { slashes += 1; continue; }
+                let n = if ch == '"' { 2 * slashes + 1 } else { slashes };
+                out.extend(std::iter::repeat_n('\\', n));
+                out.push(ch);
+                slashes = 0;
+            }
+            out.extend(std::iter::repeat_n('\\', 2 * slashes));
+            out.push('"');
+            out
+        }).collect::<Vec<_>>().join(" ")
     }
 
     /// The finished game command with the player's variables on top
@@ -2177,6 +2241,10 @@ fn is_env_name(n: &str) -> bool {
 /// everything literally, double quotes group words (both can sit inside a
 /// word: `WINEDLLOVERRIDES="dinput8=n,b"`).
 fn shell_words(s: &str) -> Vec<String> {
+    shell_words_with_quote(s).0
+}
+
+fn shell_words_with_quote(s: &str) -> (Vec<String>, Option<char>) {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut word = false;
@@ -2204,7 +2272,7 @@ fn shell_words(s: &str) -> Vec<String> {
     if word {
         out.push(cur);
     }
-    out
+    (out, quote)
 }
 
 /// Kill a process and everything it started.
@@ -2303,8 +2371,7 @@ fn post_exit_grace(initial_lifetime: Duration, descendant_lifetime: Option<Durat
 /// (even outside `install_dir`) keep IPC and shared controller publishing
 /// alive through launcher handoff. Also check the install directory when the job
 /// is empty, since a launcher can spawn the game before job assignment.
-#[cfg(test)]
-#[allow(dead_code)]
+#[cfg(all(test, windows))]
 pub fn wait_in_dir(app_id: AppId, install_dir: &Path, child: Child) -> AppId {
     wait_in_dir_cancellable(app_id, install_dir, child, None)
 }
@@ -4998,10 +5065,12 @@ mod linux {
         let is_native = choice.is_some_and(|name| name.eq_ignore_ascii_case(super::NATIVE));
         let is_default_proton = choice.is_some_and(|name| name.eq_ignore_ascii_case(super::DEFAULT_PROTON));
         let explicit = choice.filter(|_| !is_native && !is_default_proton);
-        // On Odin an explicit choice is resolved once, below. Legacy desktop
-        // builds still ignore a missing preferred tool and use automatic mode.
-        let own = explicit.filter(|_| !super::STANDALONE_ARM)
-            .and_then(|name| root.as_deref().and_then(|r| compat::named_tool(r, name)));
+        // A user pin is not permission to launch a different runtime. Odin
+        // additionally validates the selected tool/script below.
+        let own = explicit.filter(|_| !super::STANDALONE_ARM).map(|name| {
+            root.as_deref().and_then(|r| compat::named_tool(r, name))
+                .ok_or_else(|| super::proton_preflight::format_missing_compat_tool(name))
+        }).transpose()?;
         let forced = !is_native && (
             is_default_proton || own.is_some() || (super::STANDALONE_ARM && explicit.is_some())
                 || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id))
@@ -5022,9 +5091,10 @@ mod linux {
         let tool = if super::STANDALONE_ARM {
             odin_launch::tool(explicit, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, app.app_id))?
         } else {
-            own.or_else(|| global.and_then(|name| compat::named_tool(&root, &name)))
-                .or_else(|| compat::tool_for(&root, app.app_id))
-                .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
+            match own {
+                Some(tool) => tool,
+                None => odin_launch::tool(None, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, app.app_id))?,
+            }
         };
         if !install_dir.join(normalize(&windows.executable)).exists() {
             return Err(format!("{} isn't installed completely", app.name));
@@ -5109,13 +5179,11 @@ mod linux {
             });
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
             let global = super::proton_override();
-            let tool = if super::STANDALONE_ARM {
-                odin_launch::tool(None, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?
-            } else {
-                global.and_then(|name| compat::named_tool(&root, &name))
-                    .or_else(|| compat::tool_for(&root, id))
-                    .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
-            };
+            // Use a shortcut's saved pin only when the caller supplied that
+            // shortcut's id, never one guessed from an executable or a path hash.
+            let saved = steam_app_id.filter(|id| *id != 0).and_then(super::app_proton);
+            let pinned = super::windows_shortcut_tool_pin(saved.as_deref())?;
+            let tool = odin_launch::tool(pinned, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?;
             let runtime = runtime_for(&tool, &root)?;
             super::preflight_proton_tool_with_probe(
                 &tool.name,
@@ -6683,6 +6751,41 @@ mod tests {
         drop(f);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "777\n");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn w33_shortcut_validates_cwd_quotes_and_chinese_before_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("中文 工作");
+        std::fs::create_dir(&dir).unwrap();
+        let exe = tmp.path().join("游戏.exe");
+        assert_eq!(shortcut_working_dir(&exe, r#""中文 工作""#).unwrap(), dir);
+        assert_eq!(shortcut_working_dir(&exe, "").unwrap(), tmp.path());
+        assert!(windows_shortcut_tool_pin(Some(NATIVE)).unwrap_err().contains("选择"));
+        assert_eq!(windows_shortcut_tool_pin(Some(DEFAULT_PROTON)), Ok(None));
+        assert_eq!(windows_shortcut_tool_pin(Some("已移除的工具")), Ok(Some("已移除的工具")));
+        let missing = shortcut_working_dir(&exe, "已移动").unwrap_err();
+        assert!(missing.contains("工作目录"));
+        let bad_path = shortcut_working_dir(&exe, "\"不完整").unwrap_err();
+        assert!(bad_path.contains("引号"));
+        let args = r#"--名字 "红 伞" '' '他说"好"' "C:\中文 目录\""#;
+        assert!(validate_shortcut_args(args).is_ok());
+        assert_eq!(UserOptions::parse(args).args, ["--名字", "红 伞", "", "他说\"好\"", "C:\\中文 目录\\"]);
+        assert_eq!(UserOptions::parse(args).args_line(), r#"--名字 "红 伞" "" "他说\"好\"" "C:\中文 目录\\""#);
+        assert!(validate_shortcut_args("--名字 \"红 伞").unwrap_err().contains("引号未闭合"));
+        assert!(validate_shortcut_args("甲\0乙").is_err());
+    }
+
+    #[test]
+    fn w33_shortcut_errors_at_public_entry_before_starting_a_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("测试程序.exe");
+        std::fs::write(&exe, []).unwrap();
+        let exe = exe.to_str().unwrap();
+        let bad_cwd = spawn_non_steam(exe, "", None, "已删除").unwrap_err();
+        assert!(bad_cwd.contains("工作目录"));
+        let bad_args = spawn_non_steam(exe, "--名字 \"未闭合", None, "").unwrap_err();
+        assert!(bad_args.contains("引号未闭合"));
     }
 
     #[test]

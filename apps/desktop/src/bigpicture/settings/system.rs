@@ -180,9 +180,18 @@ impl SystemGroup {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+// Compatibility projection for tests of the normal (no QA action) layout.
+#[cfg(test)]
 pub(super) fn system_update_summary_rows(
-    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool, gap2_system: bool,
+    device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5], steam_launcher: bool, gap2_system: bool,
+) -> Vec<Row> {
+    update_summary_with_rehearsal(device, legacy_before, policy, manual, steam_launcher, gap2_system, Vec::new())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn update_summary_with_rehearsal(
+    mut device: Vec<Row>, legacy_before: usize, policy: Row, manual: [Row; 5],
+    steam_launcher: bool, gap2_system: bool, rehearsal: Vec<Row>,
 ) -> Vec<Row> {
     let [repo, branch, archive, pending, system_owner] = manual;
     if steam_launcher {
@@ -193,6 +202,7 @@ pub(super) fn system_update_summary_rows(
             policy,
             system_owner,
         ];
+        grouped.extend(rehearsal);
         // Package state belongs with client updates, not below hardware diagnostics.
         // Move the two existing facts; never duplicate them or expose an install button.
         let late_package = if gap2_system {
@@ -207,10 +217,85 @@ pub(super) fn system_update_summary_rows(
         if let Some(package) = late_package { grouped.extend(package); }
         grouped
     } else {
-        device.insert(legacy_before.min(device.len()), policy);
+        let at = legacy_before.min(device.len());
+        device.splice(at..at, std::iter::once(policy).chain(rehearsal));
         device.extend([repo, branch, archive, pending, system_owner]);
         device
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn rehearsal_receipt(ok: bool) -> &'static str {
+    if ok { t!("Temporary rollback verified") } else { t!("Temporary rollback not verified") }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn activate_update_rehearsal(ctx: &egui::Context, id: egui::Id, run: fn() -> std::io::Result<()>) -> Action {
+    let ok = run().is_ok();
+    ctx.data_mut(|d| d.insert_temp(id, ok));
+    Action::Toast(rehearsal_receipt(ok).into())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn update_rehearsal_rows(
+    ctx: &egui::Context, enabled: bool, in_game: bool, demo: bool, run: fn() -> std::io::Result<()>,
+) -> Vec<Row> {
+    if !enabled || in_game || demo { return Vec::new(); }
+    let id = egui::Id::new("bp-system-update-rehearsal-result");
+    let mut rows = vec![Row::Button {
+        key: "sys-update-rehearsal".into(), icon: icons::REFRESH,
+        label: t!("Test interrupted update recovery in a temporary folder").into(),
+        danger: false, checked: false,
+        act: act(move |bp, f, ctx| {
+            // A queued controller action must not survive switching to a game/demo.
+            if !bp.in_game() && !f.app.demo {
+                f.actions.push(activate_update_rehearsal(ctx, id, run));
+            }
+        }),
+    }];
+    if let Some(ok) = ctx.data(|d| d.get_temp::<bool>(id)) {
+        rows.push(Row::Info { label: rehearsal_receipt(ok).into(), value: String::new() });
+    }
+    rows
+}
+
+#[cfg(test)]
+#[test]
+fn update_rehearsal_is_opt_in_and_receipts_are_session_only() {
+    let ctx = egui::Context::default();
+    let success = || Ok(());
+    for (enabled, game, demo) in [(false, false, false), (true, true, false), (true, false, true)] {
+        assert!(update_rehearsal_rows(&ctx, enabled, game, demo, success).is_empty());
+    }
+    let rows = update_rehearsal_rows(&ctx, true, false, false, success);
+    assert!(matches!(&rows[..], [Row::Button { key, label, .. }] if key == "sys-update-rehearsal"
+        && label == t!("Test interrupted update recovery in a temporary folder")));
+    let id = egui::Id::new("bp-system-update-rehearsal-result");
+    for (run, expected) in [
+        (success as fn() -> std::io::Result<()>, true),
+        ((|| Err(std::io::Error::other("fixture rejected"))) as fn() -> std::io::Result<()>, false),
+    ] {
+        assert!(matches!(activate_update_rehearsal(&ctx, id, run), Action::Toast(msg) if msg == rehearsal_receipt(expected)));
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(id)), Some(expected));
+        let rows = update_rehearsal_rows(&ctx, true, false, false, run);
+        assert!(matches!(&rows[..], [Row::Button { .. }, Row::Info { label, .. }] if label == rehearsal_receipt(expected)));
+    }
+    assert!(update_rehearsal_rows(&ctx, false, false, false, success).is_empty());
+}
+
+// Exercise the same runner used by the live Odin settings button, without frame,
+// network, updater installation, device access or a process-global env change.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn odin_update_rehearsal_button_runs_isolated_fixture() {
+    let ctx = egui::Context::default();
+    let run = crate::updater::run_isolated_update_recovery_rehearsal;
+    let rows = update_rehearsal_rows(&ctx, true, false, false, run);
+    assert!(matches!(rows.as_slice(), [Row::Button { .. }]));
+    let id = egui::Id::new("bp-system-update-rehearsal-result");
+    assert!(matches!(activate_update_rehearsal(&ctx, id, run), Action::Toast(msg) if msg == rehearsal_receipt(true)));
+    assert!(matches!(update_rehearsal_rows(&ctx, true, false, false, run).as_slice(),
+        [Row::Button { .. }, Row::Info { label, .. }] if label == rehearsal_receipt(true)));
 }
 
 // Gap2: session-only clock zone. Offsets are explicitly fixed, not claims
@@ -372,7 +457,9 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         // prefix plus batteries/network; insert policy after it.
         out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
-        out = system_update_summary_rows(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system);
+        let rehearsal = update_rehearsal_rows(ctx, crate::updater::update_rehearsal_enabled(), bp.in_game(), f.app.demo,
+            crate::updater::run_isolated_update_recovery_rehearsal);
+        out = update_summary_with_rehearsal(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system, rehearsal);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if let Some(pct) = bp.sys_status.battery_percent {

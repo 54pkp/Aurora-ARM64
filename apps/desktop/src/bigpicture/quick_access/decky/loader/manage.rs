@@ -41,7 +41,7 @@ struct Settings {
 pub(in super::super) struct Snapshot {
     version: String,
     plugins: Vec<Entry>,
-    // UI merges saved flags with runtime flags; a lifecycle receipt must not.
+    // Raw get_plugins bits: retain target membership and compare every sibling independently.
     memory_disabled: std::collections::BTreeMap<String, bool>,
     settings: Settings,
 }
@@ -252,6 +252,13 @@ impl Snapshot {
 }
 
 impl Plan {
+    pub(in super::super) fn lifecycle_name(&self) -> Option<&str> {
+        match &self.change {
+            Change::Lifecycle(target) => Some(&target.name),
+            _ => None,
+        }
+    }
+
     pub(in super::super) fn reload_name(&self) -> Option<&str> {
         match &self.change {
             Change::Lifecycle(target) if target.operation == Operation::Reload => Some(&target.name),
@@ -266,22 +273,34 @@ impl Plan {
             let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
             let result = self.apply_on(&mut ws, self.check_local(), WRITE_TIMEOUT, EVENT_TIMEOUT).await;
             close(&mut ws).await;
-            result.map(|outcome| self.confirm_runtime_receipt(outcome))
+            result
         })
         .await
     }
 
-    // Only the public confirmed entry point delivers an operation result to the UI.
-    // A null reply, saved setting, or matching event alone is not an in-memory receipt.
-    fn confirm_runtime_receipt(&self, outcome: Outcome) -> Outcome {
-        let Outcome::Verified(after) = outcome else { return outcome; };
-        if let Change::Lifecycle(t) = &self.change {
-            let disabled = t.operation == Operation::Disable;
-            if after.memory_disabled.get(&t.name) != Some(&disabled)
-                || after.memory_disabled.len() != self.before.memory_disabled.len()
-                || self.before.memory_disabled.iter().any(|(name, old)|
-                    name != &t.name && after.memory_disabled.get(name) != Some(old))
-            { return t.mismatch(&after); }
+    // One terminal check for both the native UI and the WebSocket replay. An RPC ack
+    // is not lifecycle evidence. Decky 3.3.1 can keep the pre-disable bit in
+    // get_plugins after delivering disable_plugin and persisting disabled_plugins.
+    fn confirm_runtime_receipt(&self, after: Snapshot, observed_lifecycle_event: bool) -> Outcome {
+        let Change::Lifecycle(target) = &self.change else {
+            return if self.matches(&after) { Outcome::Verified(after) } else { Outcome::Unknown };
+        };
+        let raw_before = self.before.memory_disabled.get(&target.name).copied();
+        let raw_after = after.memory_disabled.get(&target.name).copied();
+        let raw_target_ok = match target.operation {
+            Operation::Disable => raw_after == Some(true)
+                || (raw_before == Some(false) && raw_after == Some(false)),
+            Operation::Enable | Operation::Reload => raw_after == Some(false),
+        };
+        if !observed_lifecycle_event || !is_supported_loader_version(&after.version)
+            || !self.matches(&after) || raw_before.is_none() || !raw_target_ok
+            || !after.plugins.iter().any(|p| p.name == target.name && p.version.as_ref() == Some(&target.version))
+            || after.memory_disabled.len() != self.before.memory_disabled.len()
+            || self.before.memory_disabled.iter().any(|(name, old)| {
+                name != &target.name && after.memory_disabled.get(name) != Some(old)
+            })
+        {
+            return target.mismatch(&after);
         }
         Outcome::Verified(after)
     }
@@ -346,7 +365,7 @@ impl Plan {
                 // reload_plugin puts an item on a queue. Its null reply alone
                 // is never evidence of a completed import.
                 let wait = async {
-                    while !wire.observed {
+                    while !wire.observed && wire.expected.is_some() {
                         wire.receive(None).await?;
                     }
                     Ok::<_, Failure>(())
@@ -354,18 +373,15 @@ impl Plan {
                 match timeout(event_limit, wait).await {
                     Ok(result) => result?,
                     Err(_) if target.operation == Operation::Reload => return Ok(Outcome::Queued),
-                    Err(_) => return Err(Failure::Timeout),
+                    // An acknowledged enable/disable without the event cannot pass.
+                    // Still read the inventory once, to report the mismatch without retrying.
+                    Err(_) => {},
                 }
                 wire.expected = None;
             }
+            let observed_lifecycle_event = wire.observed;
             let after = wire.snapshot().await?;
-            if self.matches(&after) {
-                Ok(Outcome::Verified(after))
-            } else if let Change::Lifecycle(target) = &self.change {
-                Ok(target.mismatch(&after))
-            } else {
-                Ok(Outcome::Unknown)
-            }
+            Ok(self.confirm_runtime_receipt(after, observed_lifecycle_event))
         };
         Ok(match timeout(write_limit, write).await {
             Ok(Ok(outcome)) => outcome,
@@ -380,8 +396,18 @@ impl Plan {
             Change::Hidden(names) => expected.hidden.clone_from(names),
             Change::Alphabetical(value) => expected.alphabetical = *value,
             Change::Lifecycle(target) => match target.operation {
-                Operation::Disable => expected.disabled.push(target.name.clone()),
-                Operation::Enable => expected.disabled.retain(|name| name != &target.name),
+                Operation::Disable if !expected.disabled.contains(&target.name) => {
+                    // Decky may insert the new name anywhere. Siblings retain exact order.
+                    let mut saved = after.settings.disabled.clone();
+                    let Some(i) = saved.iter().position(|name| name == &target.name) else { return false; };
+                    saved.remove(i);
+                    if saved != expected.disabled { return false; }
+                    expected.disabled.clone_from(&after.settings.disabled);
+                }
+                Operation::Enable if expected.disabled.contains(&target.name) => {
+                    expected.disabled.retain(|name| name != &target.name);
+                }
+                Operation::Disable | Operation::Enable => return false,
                 Operation::Reload => {}
             },
         }
@@ -914,7 +940,11 @@ impl Wire<'_> {
                     || msg["args"][0] != target.name
                     || (target.operation != Operation::Disable && msg["args"][1] != target.version)
                 {
-                    return Err(Failure::Interrupted);
+                    // Another lifecycle event makes causality unknowable. Disarm the
+                    // receipt and gather readback only; a later event cannot redeem it.
+                    self.expected = None;
+                    self.observed = false;
+                    return Ok(None);
                 }
                 self.observed = true;
             }
@@ -957,7 +987,7 @@ mod stage_inventory_receipt_tests {
     }
 
     #[test]
-    fn lifecycle_receipts_require_live_target_and_unchanged_siblings_not_only_merged_settings() {
+    fn lifecycle_receipts_require_the_matching_event_exact_persistence_and_unchanged_siblings() {
         for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
             let mut before = inventory("v3.3.1", &["Selected", "Sibling"]);
             let original = operation == Operation::Enable;
@@ -972,17 +1002,145 @@ mod stage_inventory_receipt_tests {
             after.memory_disabled.insert("Selected".into(), disabled);
             let target = Target { operation, name: "Selected".into(), version: "1".into(), root: false, api: Some(1) };
             let plan = Plan { before, change: Change::Lifecycle(target) };
-            assert!(plan.matches(&after));
-            assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(after.clone())), Outcome::Verified(_)));
-            for (name, flag) in [("Selected", !disabled), ("Sibling", false)] {
-                let mut stale = after.clone();
-                stale.memory_disabled.insert(name.into(), flag);
-                assert!(plan.matches(&stale), "the merged settings alone look correct");
-                assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(stale)), Outcome::ReadbackMismatch(_)));
-            }
+            assert!(matches!(plan.confirm_runtime_receipt(after.clone(), true), Outcome::Verified(_)));
+            assert!(matches!(plan.confirm_runtime_receipt(after.clone(), false), Outcome::ReadbackMismatch(_)));
+            let mut lag = after.clone();
+            lag.memory_disabled.insert("Selected".into(), !disabled);
+            let result = plan.confirm_runtime_receipt(lag, true);
+            assert!(if disabled { matches!(result, Outcome::Verified(_)) } else { matches!(result, Outcome::ReadbackMismatch(_)) });
+            let mut sibling = after.clone();
+            sibling.memory_disabled.insert("Sibling".into(), false);
+            assert!(matches!(plan.confirm_runtime_receipt(sibling, true), Outcome::ReadbackMismatch(_)));
+            let mut settings_drift = after.clone();
+            settings_drift.settings.hidden.push("Sibling".into());
+            assert!(matches!(plan.confirm_runtime_receipt(settings_drift, true), Outcome::ReadbackMismatch(_)));
+            let mut bad_version = after.clone();
+            bad_version.version = "v3.3.0".into();
+            assert!(matches!(plan.confirm_runtime_receipt(bad_version, true), Outcome::ReadbackMismatch(_)));
             after.memory_disabled.remove("Selected");
-            assert!(matches!(plan.confirm_runtime_receipt(Outcome::Verified(after)), Outcome::ReadbackMismatch(_)));
+            assert!(matches!(plan.confirm_runtime_receipt(after, true), Outcome::ReadbackMismatch(_)));
         }
+    }
+
+    // Raw, in-process WS peers: never resolve a loader address or touch the handheld.
+    // get_plugins deliberately stays false for the selected plugin in both directions.
+    #[tokio::test]
+    async fn qa_v8_static_get_plugins_round_trip_and_fail_closed_replays() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        async fn next(peer: &mut Socket) -> Value {
+            let frame = peer.next().await.unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        async fn send(peer: &mut Socket, value: Value) {
+            peer.send(Message::Text(value.to_string().into())).await.unwrap();
+        }
+        async fn expect(peer: &mut Socket, route: &str, args: Value) -> u64 {
+            let value = next(peer).await;
+            let id = value["id"].as_u64().unwrap();
+            assert_eq!(value, json!({"type":0,"id":id,"route":route,"args":args}));
+            id
+        }
+        async fn reply(peer: &mut Socket, id: u64, result: Value) {
+            send(peer, json!({"type":1,"id":id,"result":result})).await;
+            assert_eq!(next(peer).await, json!({"type":3,"id":id}));
+        }
+        async fn snapshot(peer: &mut Socket, s: &Snapshot) {
+            let raw: Vec<_> = s.plugins.iter().filter_map(|p| {
+                s.memory_disabled.get(&p.name).map(|bit| {
+                    json!({"name":p.name,"version":p.version,"load_type":1,"disabled":bit})
+                })
+            }).collect();
+            for (route, args, result) in [
+                ("updater/get_version_info", json!([]), json!({"current":s.version})),
+                ("loader/get_plugins", json!([]), json!(raw)),
+                ("utilities/settings/get", json!(["pluginOrder",[]]), json!(s.settings.order)),
+                ("utilities/settings/get", json!(["hiddenPlugins",[]]), json!(s.settings.hidden)),
+                ("utilities/settings/get", json!(["disabled_plugins",[]]), json!(s.settings.disabled)),
+                ("utilities/settings/get", json!(["sortPlugins",false]), json!(s.settings.alphabetical)),
+            ] {
+                let id = expect(peer, route, args).await;
+                reply(peer, id, result).await;
+            }
+        }
+
+        #[derive(Copy, Clone)]
+        enum Event { Match, Missing, WrongTarget }
+
+        async fn replay(before: &Snapshot, after: &Snapshot, op: Operation, event: Event) -> Outcome {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+            let (client, server) = (client.unwrap(), server.unwrap().0);
+            client.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
+            let mut socket = Socket::from_raw_socket(client, Role::Client, None).await;
+            let mut peer = Socket::from_raw_socket(server, Role::Server, None).await;
+            let target = Target { operation: op, name:"Selected".into(), version:"1".into(), root:false, api:Some(1) };
+            let plan = Plan { before: before.clone(), change: Change::Lifecycle(target) };
+            let server = async {
+                snapshot(&mut peer, before).await;
+                let (route, ext, args) = match op {
+                    Operation::Disable => ("utilities/disable_plugin", "loader/disable_plugin", json!(["Selected"])),
+                    Operation::Enable => ("utilities/enable_plugin", "loader/import_plugin", json!(["Selected","1"])),
+                    Operation::Reload => ("loader/reload_plugin", "loader/import_plugin", json!(["Selected","1"])),
+                };
+                let id = expect(&mut peer, route, json!(["Selected"])).await;
+                match event {
+                    Event::Match => send(&mut peer, json!({"type":5,"event":ext,"args":args})).await,
+                    Event::WrongTarget => send(&mut peer, json!({"type":5,"event":ext,"args":["Sibling"]})).await,
+                    Event::Missing => {},
+                }
+                reply(&mut peer, id, Value::Null).await;
+                snapshot(&mut peer, after).await;
+            };
+            let run = plan.apply_on(&mut socket, async { Ok(()) }, Duration::from_secs(3), Duration::from_millis(100));
+            let (outcome, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, server) })
+                .await.expect("offline lifecycle replay stalled");
+            outcome.unwrap()
+        }
+
+        let mut enabled = inventory("v3.3.1", &["Selected", "Sibling"]);
+        for p in &mut enabled.plugins { p.version = Some("1".into()); p.disabled = false; }
+        for bit in enabled.memory_disabled.values_mut() { *bit = false; }
+        let mut disabled = enabled.clone();
+        disabled.settings.disabled.push("Selected".into());
+        disabled.plugins[0].disabled = true;
+        let Outcome::Verified(receipt) = replay(&enabled, &disabled, Operation::Disable, Event::Match).await else {
+            panic!("verified event and exact persisted disable must win over the stale target bit");
+        };
+        assert_eq!(receipt, disabled);
+        let Outcome::Verified(back) = replay(&receipt, &enabled, Operation::Enable, Event::Match).await else {
+            panic!("exact import and persisted enable did not round trip");
+        };
+        assert_eq!(back, enabled);
+        assert!(matches!(replay(&back, &enabled, Operation::Reload, Event::Match).await, Outcome::Verified(_)));
+        assert!(matches!(replay(&enabled, &disabled, Operation::Disable, Event::Missing).await, Outcome::ReadbackMismatch(_)));
+        assert!(matches!(replay(&enabled, &disabled, Operation::Disable, Event::WrongTarget).await, Outcome::ReadbackMismatch(_)));
+        assert!(matches!(replay(&enabled, &enabled, Operation::Disable, Event::Match).await, Outcome::ReadbackMismatch(_)));
+        let mut drift = disabled.clone();
+        drift.memory_disabled.insert("Sibling".into(), true);
+        assert!(matches!(replay(&enabled, &drift, Operation::Disable, Event::Match).await, Outcome::ReadbackMismatch(_)));
+        drift = disabled.clone();
+        drift.settings.hidden.push("Sibling".into());
+        assert!(matches!(replay(&enabled, &drift, Operation::Disable, Event::Match).await, Outcome::ReadbackMismatch(_)));
+        drift = disabled;
+        drift.memory_disabled.remove("Selected");
+        assert!(matches!(replay(&enabled, &drift, Operation::Disable, Event::Match).await, Outcome::ReadbackMismatch(_)));
+
+        // Even a pre-built plan for the protected plugin cannot emit a single WS frame.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let mut socket = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+        let mut peer = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+        for op in [Operation::Enable, Operation::Disable, Operation::Reload] {
+            let plan = Plan { before: enabled.clone(), change: Change::Lifecycle(Target {
+                operation: op, name: "Odin3 NPU Power".into(), version: "1".into(), root: false, api: Some(1),
+            }) };
+            assert!(matches!(plan.apply_on(&mut socket, async { Ok(()) }, READ_TIMEOUT, EVENT_TIMEOUT).await,
+                Err(Failure::Rejected)));
+        }
+        assert!(timeout(Duration::from_millis(25), peer.next()).await.is_err());
     }
 
     #[test]
