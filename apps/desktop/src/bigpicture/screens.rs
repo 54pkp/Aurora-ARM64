@@ -5416,7 +5416,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mut f32) {
-    use client::odin_display::{self as display, Choice, Support};
+    use client::odin_display::{self as display, Choice, Support, XwaylandAvailability};
     let Some(game) = bp.installation(f.app, id) else { return };
     let Some(app) = f.app.state.apps.as_ref().and_then(|games| games.get(&id)) else { return };
     let supported = match bp.odin_display_cache {
@@ -5432,17 +5432,41 @@ fn display_preference(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, y: &mu
     let width = (f.view.width() - 2.0 * f.pad).min(950.0 * s);
     *y += 16.0 * s;
     heading(ui, f, y, t!("Game display"));
-    let note = match supported {
-        Support::ProtonWayland => t!("This Proton build has a Wayland driver. Display changes apply on the next launch."),
-        Support::ProtonLegacy => t!("No compatible Wayland driver was found for this Proton build. The current tool stays selected."),
-        Support::InputRequested => t!("This Proton build may disable Steam Input on Wayland. Your controller settings take priority."),
-        Support::TranslatedSdl => t!("This SDL game can request Wayland through FEX. Only this launch uses the graphics profile."),
-        Support::Custom => t!("Your custom FEX profile takes priority. Aurora will leave it unchanged."),
-        Support::Other => t!("No verified display override for this game. Its launch settings stay unchanged."),
-    };
-    let text = paint::wrapped(ui.painter(), pos2(left, *y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
-    *y = text.bottom() + 18.0 * s;
     let choice = display::choice(id);
+    // Do not promise next-launch application for a stored Xwayland choice:
+    // this status describes only the session, not the effective game driver.
+    if choice != Choice::Xwayland || !matches!(supported, Support::ProtonWayland | Support::TranslatedSdl) {
+        let note = match supported {
+            Support::ProtonWayland => t!("This Proton build has a Wayland driver. Display changes apply on the next launch."),
+            Support::ProtonLegacy => t!("No compatible Wayland driver was found for this Proton build. The current tool stays selected."),
+            Support::InputRequested => t!("This Proton build may disable Steam Input on Wayland. Your controller settings take priority."),
+            Support::TranslatedSdl => t!("This SDL game can request Wayland through FEX. Only this launch uses the graphics profile."),
+            Support::Custom => t!("Your custom FEX profile takes priority. Aurora will leave it unchanged."),
+            Support::Other => t!("No verified display override for this game. Its launch settings stay unchanged."),
+        };
+        let text = paint::wrapped(ui.painter(), pos2(left, *y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
+        *y = text.bottom() + 18.0 * s;
+    }
+    if choice == Choice::Xwayland {
+        let (status, detail) = match display::xwayland_availability() {
+            XwaylandAvailability::NoDisplay => (
+                t!("Unavailable"),
+                t!("This session did not supply an X11 display. Aurora will not request a switch to Xwayland."),
+            ),
+            XwaylandAvailability::LocalAddress => (
+                t!("Not verified"),
+                t!("A local X11 address was supplied. Xwayland operation and the game's display driver are not verified."),
+            ),
+            XwaylandAvailability::Unverified => (
+                t!("Not verified"),
+                t!("No local X11 address from the managed session could be confirmed. A switch to Xwayland is not guaranteed."),
+            ),
+        };
+        let note = format!("{} · {}\n{}: {}\n{}", t!("Saved"), t!("Use Xwayland (X11)"),
+            t!("Current session"), status, detail);
+        let text = paint::wrapped(ui.painter(), pos2(left, *y), &note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
+        *y = text.bottom() + 18.0 * s;
+    }
     if !matches!(supported, Support::ProtonWayland | Support::TranslatedSdl) && choice == Choice::default() {
         return;
     }
