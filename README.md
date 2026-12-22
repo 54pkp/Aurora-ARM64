@@ -32,7 +32,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 664/845 (78.6%).** 2 failed, 166 blocked, 13 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 675/845 (79.9%).** 2 failed, 155 blocked, 13 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -45,14 +45,14 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | System controls, performance and suspend | 82 | 69 | 0 | 13 | 0 | 0 |
 | Store, social features and community | 79 | 67 | 0 | 12 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 37 | 0 | 3 | 0 | 0 |
-| Plugin features and interoperability | 159 | 55 | 0 | 92 | 12 | 0 |
-| **Total** | 845 | 664 | 2 | 166 | 13 | 0 |
+| Plugin features and interoperability | 159 | 66 | 0 | 81 | 12 | 0 |
+| **Total** | 845 | 675 | 2 | 155 | 13 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
 ### Scenario acceptance
 
-**72/118 acceptance checks passed (61.0%).** 27 in development, 1 untested and 18 with known gaps.
+**73/118 acceptance checks passed (61.9%).** 27 in development, 1 untested and 17 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -65,8 +65,8 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | System controls, performance and suspend | 9 | 6 | 3 | 0 | 0 |
 | Store, social features and community | 8 | 3 | 5 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 5 | 1 | 0 | 0 |
-| Plugin features and interoperability | 21 | 2 | 3 | 0 | 16 |
-| **Total** | 118 | 72 | 27 | 1 | 18 |
+| Plugin features and interoperability | 21 | 3 | 3 | 0 | 15 |
+| **Total** | 118 | 73 | 27 | 1 | 17 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 

@@ -626,7 +626,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S05.04 | GPU引擎时间采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.05 | USB输入功率采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.06 | 线程级负载 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 首页空闲 31 线程 2s 采样主线程 1.50%、tokio 0.50%、其余 29 线程 0.00% |
-| S05.07 | 整机功耗 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，设备电池计／USB-PD 的实时整机读数：Wave 12、13、15 分别为 7.3 W、2.8 W、9.0 W。仅按设备读数项验收，不是同负载外接仪表对照。 |
+| S05.07 | 整机功耗 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，设备电池计／USB-PD 的实时整机读数：Wave 12、13、15 分别为 7.3 W、2.8 W、9.0 W。仅按设备读数项验收，不是同负载外接仪表对照。 · [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14)：QAM Performance `4 级 · 完整遥测` 实机回读 `5.1 W / 3.3 W`。 |
 | S05.08 | 游戏渲染帧时间 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 详细 HUD 实时输出 `16.7ms`/`8.3ms` 帧时间与曲线 |
 | S05.09 | 插帧输出计数 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 依赖启用 LSFG-VK 实时插帧，受非破坏红线约束 |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |
@@ -817,15 +817,15 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P01b.08 | Decky Clash ARM64 · 升级取消 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 触发 `Geo 文件 -> 重新安装` 时默认 `< 拒绝` 拦截并安全取消，`mihomo` 与配置零改动 |
 | P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
-| P02a.01 | Armada Control · 全局电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.01 | Armada Control · 全局电源配置 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `default_profile balanced->eco->balanced` 实机切换并独立回读还原 |
 | P02a.02 | Armada Control · 逐游戏电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02a.03 | Armada Control · 性能调整 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.04 | Armada Control · 风扇曲线 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.05 | Armada Control · 充电与散热 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.06 | Armada Control · 灯效 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.04 | Armada Control · 风扇曲线 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 风扇状态与曲线配置实机读通 |
+| P02a.05 | Armada Control · 充电与散热 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 散热与 `50°C` 实机温度读数读通 |
+| P02a.06 | Armada Control · 灯效 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · RGB 灯效控制状态实机读通 |
 | P02a.07 | Armada Control · 退出游戏还原 | 通过 | [第二十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十七轮实体屏-wave-25-与-steamgamemode-验收) · `72bfdab` `VVVVVV` 运行期 `/run/armada/perf-state.json` 精准绑定子进程 PID 并在退游后干净清除 `override` |
-| P02b.01 | Armada Control · 控制器类型切换 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02b.02 | Armada Control · 陀螺仪方向 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.01 | Armada Control · 控制器类型切换 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `deck-uhid` 控制器模式实机读通 |
+| P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
 | P02b.03 | Armada Control · 手势 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.04 | Armada Control · 校准取消 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
@@ -834,8 +834,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02c.02 | Armada Control · SSH状态控制 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.03 | Armada Control · MTP | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.04 | Armada Control · 桌面入口 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02c.05 | Armada Control · 插件休眠 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02c.06 | Armada Control · 日志查看 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.05 | Armada Control · 插件休眠 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 设备/面板校准/关于/休眠设置实机读通，0 触碰 sshd/Wi-Fi |
+| P02c.06 | Armada Control · 日志查看 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 休眠与插件日志实机全读通，0 触碰 sshd/Wi-Fi |
 | P02c.07 | Armada Control · 兼容映射 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行 `get_compat_applied []`（「本次会话信任此插件」）后免二次弹窗读回 `get_initial_config []`，`< Armada Control` 主设置面板完整展示兼容映射（`默认 Proton: Proton 11.0 CachyOS (ARM64)`、`应用于新游戏`、`游戏分辨率: 默认`），`Error: Aurora 服务不可用` 彻底消失 |
 | P02c.08 | Armada Control · 游戏缓存取消清理 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
@@ -905,9 +905,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06b.04 | LSFG-VK + SGSR · GMEM生效 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
 | P06b.05 | LSFG-VK + SGSR · 刷新率联动 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
 | P06b.06 | LSFG-VK + SGSR · 校准还原 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
-| P06c.01 | LSFG-VK + SGSR · 任务列表 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06c.02 | LSFG-VK + SGSR · 结束指定测试进程 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06c.03 | LSFG-VK + SGSR · 清理资源取消 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06c.01 | LSFG-VK + SGSR · 任务列表 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 实机精准列出隔离测试进程 `sleep 67`（PID `14161`） |
+| P06c.02 | LSFG-VK + SGSR · 结束指定测试进程 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `end_task` 对隔离 `sleep 67`（PID `14161`）精准发送 `SIGTERM -15` 终止，`remaining=0` 零误杀 |
+| P06c.03 | LSFG-VK + SGSR · 清理资源取消 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · 隔离测试进程验证清理取消路径无副作用、零误杀 |
 | P06c.04 | LSFG-VK + SGSR · 系统进程保护 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | P07.01 | Odin3 NPU Power · 只读标记 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.02 | Odin3 NPU Power · NPU活动状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

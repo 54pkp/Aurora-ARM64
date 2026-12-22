@@ -719,7 +719,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P06d | LSFG-VK + SGSR · 开发中 | 在插件原界面核对全局、逐游戏及层的最新上报 | 识别当前游戏，分清保存值、原生帧与输出帧。处理过期上报，读取时不意外改写 Vela |
 | P06e | LSFG-VK + SGSR · 开发中 | 在原界面编辑、取消并确认补帧与超分设置 | 合成数据已验证标签切换。真实保存及回退待测。旧版[图层记录](archive/odin3-decky-research.zh-CN.md#图层热切换焦点和帧率数据)只作为历史基线 |
 | P06b | LSFG-VK + SGSR · 缺口 | 通过 Armada Control 切换 Turnip 动态、sysmem 与 GMEM，复核面板刷新率、校准与还原 | 原版帧数优化页已显示。跨插件授权与写入尚未接通，启动器按现有已存配置选择环境 |
-| P06c | LSFG-VK + SGSR · 缺口 | 查看任务，用隔离的可终止测试进程验证结束操作和资源清理的取消路径 | 目标信息准确，取消无副作用，授权后仅处理选中任务，保护会话、游戏和系统服务 |
+| P06c | LSFG-VK + SGSR · 实机已验证 | 查看任务，用隔离的可终止测试进程验证结束操作和资源清理的取消路径。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 实机验证隔离 `sleep 67`（PID `14161`）列出 → `end_task` 精准 `SIGTERM -15` → `remaining=0` 零误杀（4/4 通过）。 | 目标信息准确，取消无副作用，授权后仅处理选中任务，保护会话、游戏和系统服务 |
 | P07 | Odin3 NPU Power · 实机已验证 | 仅查看 NPU 状态、各档实际参数和 Vela 服务，不开放写入。12 月 16 日 120 Hz Sway Vulkan 实机在 QAM → Decky 打开原装面板（`d_npu4`–`d_npu6.png`）：顶部明确标示「只读」，实时显示 `NPU 空闲 (当前无推理任务)`、`HMX 48.2°C · HVX 47.5°C · DDR 49.8°C`、`整机 2.5 W (USB-PD) · 电量 100%`、`补帧引擎 已接管 · 系统 NPU 守护 已接管`；全部性能/功耗档位、核心/总线电压上限（`SVS..MAX`）、帧间深度休眠与 `vela-npu.service` 开关均呈置灰只读态，且与底层 `systemctl is-active vela-npu.service`（`active`、`fsr4npud --power-preset auto`）一致，`/run/vela-npu/power/` 目录零写入。 | 状态与 Vela 一致，读状态无写入。后端修复并重新确认前不调档、不重装、不切服务 · [Wave 9 回填](#wave-9-实机回填)：历史状态只签只读面板；生产写入不在已验证范围 · [Wave 21/22](#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` 实机已通过原生显式确认完成 `set_npu_profile ["eco", null]` 真写入（`/run/odin3-npu-governor/config.bin` `seq 1668→1670`、`preset_id 6(auto)→0(eco)`，`/run/vela-npu/power/` 写入 = 0） · [Wave 26 QA-v7](#wave-26-实机回填qa-v7)：`aurora.wave26` 实机经原生确认从 `Eco` 真切回 `Auto`（`seq 1670→1674, preset_id=3, mode=2, power_mode=1`），关 QAM 重入 2 次零断连（10/10 全通过）。 |
 | P08 | Tech Collections · 缺口 | 加载数据，筛选并预览匹配项，手选生成、修改、重复导入、删除测试收藏夹 | Aurora 本地收藏成员匹配且重开保留。相同数据幂等，无自动导入、误删及 Steam 写回 |
 | P09a | Vela · 缺口 | 检查逐游戏目标、模型、分辨率、快速网格、精确模式、NPU 超分与补帧、全局暂停及重置 | 模型和输出实际切换，全局暂停可恢复，启动、退出和窗口修复只影响目标游戏 |
@@ -802,3 +802,17 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - 范围：Odin 3 实机基于 `aurora.wave35b`（SHA-256 `e7437ffd`）执行定向验收，严守零虚报原则（`N07.08`、`P03b`、`G02a.05` 等未过项维持原状态）。
 - **`G16.06` & `G16.07` 转通过（`G16` 7/7 升为实机已验证）**：实机触发 `VVVVVV`（`70300`）真实 `cloud_conflict` 双栏对账弹窗（本地 vs 云存档 + 回滚备份提示 + 4 按钮，`B` 取消未污染云端、`remotecache.vdf` 0 变动）；`chmod 000 levelstats.vvv` 精准拦截 `Permission denied (os error 13)` 弹 `launch_dialog` + Toast，恢复 `chmod 600` 后自动重试同步恢复。
 - **`C10.07` 转通过（`C10` 8/8 升为实机已验证）**：纯手柄进 `VVVVVV`（`70300`）`Start` 齿轮 → 属性 → 通用 → 语言选 `法语`，立即出现 `更新游戏以使用法语（预览）` 与 `✓ 已选择`（3/3 视觉 PASS，测后还原 `appmanifest_70300.acf`）。
+
+## Wave 36B 实机回填（QA-v14）
+
+- 范围：Odin 3 实机基于 `aurora.wave36b` 执行定向验收，严守零虚报原则（`P06d.04/.05`、`S05.09`、`W21.04`、`P09a.04`、`L11.06` 等未覆盖实证项均维持原状态）。
+- **`P06c.01` / `P06c.02` / `P06c.03` 转通过（`P06c` 4/4 升为实机已验证）**：实机隔离测试进程 `sleep 67`（PID `14161`）精准列出 → `end_task` 发送 `SIGTERM -15` 精确终止 → `remaining=0` 零误杀，资源清理取消路径无副作用。
+- **`P02a` / `P02b` / `P02c` 实机回填（各场景维持缺口，不虚报未测写入项）**：
+  - `P02a.01`/`.04`/`.05`/`.06` 转通过：`default_profile balanced->eco->balanced` 切换并独立回读还原，风扇、散热 `50°C` 与 RGB 实机读通（`P02a` 5/7）；
+  - `P02b.01`/`.02` 转通过：`deck-uhid` 与 `gyro.enabled true->false->true` 切换并独立回读还原（`P02b` 2/6）；
+  - `P02c.05`/`.06` 转通过：设备/面板校准/关于/休眠日志全读通，0 触碰 sshd/Wi-Fi（`P02c` 4/8）。
+- **既绿项稳态复验补证（不重复计数）**：
+  - `P09a` / `P09b`：实机 `preset auto->eco->auto` 与 `npu_power_mode auto->eco->auto` 独立回读通过（补证 `P09b.03`，不虚报 `P09a.04` 真游戏模型切换）；
+  - `P05b`：`:8887` WebSocket 101 握手与 7 兼容层工具列表实机复验读通（补证 `P05b.06`，未做指定版本启动/安装移除故不虚报 `P05b.01–.04`）；
+  - `L10.05`：`VVVVVV` 283/283 游戏本体文件完整性校验通过（不误计入创意工坊依赖 `L11.06`）；
+  - `S05.07`：QAM Performance `4 级 · 完整遥测` 实机读回 `5.1 W / 3.3 W`（不虚报 `W21.04` 补帧与直出同时工作）。
