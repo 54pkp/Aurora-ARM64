@@ -707,7 +707,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P01a | Decky Clash ARM64 · 缺口 | 查看核心、配置与连接状态，切换测试配置，检查仪表板和外部访问开关 | 显示与核心一致，开关实际生效并能恢复。仪表板可操作，日志中无代理或授权信息 |
 | P01b | Decky Clash ARM64 · 缺口 | 使用隔离样本测试订阅导入、编辑、复制、排序、更新、删除、地理数据、升级取消和 WebDAV 备份恢复 | 选中项准确，失败可回退，备份可还原。外部请求另获用户许可，地址和凭据不公开 |
 | P02a | Armada Control · 实机已验证 | 切换全局和游戏电源配置、性能调整、风扇曲线、充电散热与灯效。[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 补通 `P02a.02`：TUNIC 保留启动选项直启、逐游戏 Performance override 与退游 Balanced 回退均实机一致，7/7 全通过。 | 指定配置可读回，实际状态一致。切换游戏恢复原配置，温度和风扇更新可靠 |
-| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`（4/6）；[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 仅补证 RGB 只读与审阅窗，官方 `P02b.05` 所要求的屏幕刷新率弹窗未测，维持受阻；`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
+| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`（4/6）；[Wave 42A DSH QA](#wave-42a-实机回填dsh-qa) 中设置页加载被确认超时/未批准阻断，官方 `P02b.05` 所要求的屏幕刷新率弹窗仍未测，维持受阻；`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
 | P02c | Armada Control · 实机已验证 | 检查 SSH、MTP、桌面、休眠及日志、兼容映射和游戏缓存维护（`P02c.01–P02c.08` 8/8 全通过）。[Wave 21/22](#wave-2122-块-a--插件大考实机回填) 打通 `P02c.01/.07`，[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 打通 `P02c.05/.06`，[Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 实机补通 `P02c.02/.03/.04/.08`（常规服务开关、风扇/充电最低风扇/性能二级页读回，及休眠日志写入与 100% 还原）。 | 不误关远程管理连接。重启和会话切换逐次确认，缓存与前缀按目标区分，取消后未删除数据 |
 | P03a | Armada Emulation · 缺口 | 浏览目录和安装状态，测试模拟器安装、替换、更新、取消、卸载和配置重置 | 任务可追踪和取消，失败保留可用版本，配置重置不牵连游戏或存档 |
 | P03b | Armada Emulation · 缺口 | 为隔离样本建立快捷方式、实际启动并移除，检查重载与桌面入口 | Aurora 中存在可运行条目，仅清理本次由插件创建的条目，不改原 Steam 库 |
@@ -716,7 +716,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P05a | Wine Cellar · 实机已验证 | 测试设置读取与保存、工具管理服务连接、版本列表和后端恢复。[Wave 21/22](#wave-2122-块-a--插件大考实机回填)已实机打通本地声明式桥接与 `127.0.0.1:8887` WebSocket 连接、4 次 `UpdateState` 读取及 10 个 `available_compat_tools` 列表展示（`P05a.01–.03/.05–.06` 通过）；[Wave 30 QA-v9](#wave-30-实机回填qa-v9) 完成 `P05a.04` 持久化授权落盘重启回读与 Dashboard 完整渲染（6/6 通过）。 | 断线可重试，实际工具目录与展示一致。读写设置成功不代替版本管理 |
 | P05b | Wine Cellar · 缺口 | 为测试游戏选择不同 Wine 或 Proton 版本，测试安装、移除和全局默认检测 | 实际进程使用目标版本，正在使用的工具受保护。失效选择有明确提示，原 Steam 配置不变 |
 | P06a | LSFG-VK + SGSR · 实机已验证 | 设置全局与逐游戏超分、补帧、帧率优化、分区覆盖与重置，检查语言和 DLL 重扫。[Wave 40A QA-v17](#wave-40a-实机回填qa-v17) 实机闭环 `P06a.01–.05`（全局档位核对、纯手柄切 `关闭补帧1× 原生画面`、实时落盘、重启持久化回读与快照 0 差异还原，9/9 通过）。 | 游戏启动参数和实际输出匹配，真实帧率与补帧后输出分列，切换游戏不串配置 |
-| P06d | LSFG-VK + SGSR · 开发中 | 在插件原界面核对全局、逐游戏及层的最新上报 | 识别当前游戏，分清保存值、原生帧与输出帧。处理过期上报，读取时不意外改写 Vela |
+| P06d | LSFG-VK + SGSR · 开发中 | 在插件原界面核对全局、逐游戏及层的最新上报。[Wave 42A DSH QA](#wave-42a-实机回填dsh-qa) 已补通 `P06d.05` 的真实游戏原生/输出帧成对读数；`P06d.04` 独立逐游戏配置与读回仍未完成，场景不升级。 | 识别当前游戏，分清保存值、原生帧与输出帧。处理过期上报，读取时不意外改写 Vela |
 | P06e | LSFG-VK + SGSR · 实机已验证 | 在原界面编辑、取消并确认补帧与超分设置。[Wave 39B QA-v16](#wave-39b-实机回填qa-v16) 闭环 `P06e.01/.04/.05`，[Wave 40A QA-v17](#wave-40a-实机回填qa-v17) 实机闭环 SGSR `边缘方向抗锯齿滤波` 编辑保存与 `< 拒绝` 0 写入（5/5 通过）。 | 原装面板编辑、取消、确认保存与还原全部闭环。旧版[图层记录](archive/odin3-decky-research.zh-CN.md#图层热切换焦点和帧率数据)只作为历史基线 |
 | P06b | LSFG-VK + SGSR · 缺口 | 通过 Armada Control 切换 Turnip 动态、sysmem 与 GMEM，复核面板刷新率、校准与还原 | 原版帧数优化页已显示。跨插件授权与写入尚未接通，启动器按现有已存配置选择环境 |
 | P06c | LSFG-VK + SGSR · 实机已验证 | 查看任务，用隔离的可终止测试进程验证结束操作和资源清理的取消路径。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 实机验证隔离 `sleep 67`（PID `14161`）列出 → `end_task` 精准 `SIGTERM -15` → `remaining=0` 零误杀（4/4 通过）。 | 目标信息准确，取消无副作用，授权后仅处理选中任务，保护会话、游戏和系统服务 |
@@ -851,8 +851,8 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **Wave 41A `slot-01`（`Inventory::as_any`）100% 实机 PASS**：纯手柄进入库存不再锁死顶栏 3 图标，0 触控直达 TF2 钥匙与 `重试`。
 - **`N07.08` 仍 FAIL（维持原状态）**：掌机侧 `curl` 请求 `priceoverview` 0.66s 返回 HTTP 200，但社区市场出售界面仍报 `无法确认市场手续费，暂时无法出售`。
 - **`launch_failure` 根因 100% 实机复现**：确认启动选项被写入 `/usr/libexec/armada/armada-game-launch %command%`，清除后 `TUNIC` 6s 秒启；Wave 41B `a0fccea8` 已白名单接入并编绿上机 `aurora.wave41b`。
-- **Wave 40B `W40B-02` 未闭环（维持原状态）**：虽已注入 `PROTON_NO_WM_DECORATION=1`，但在 Proton 11 CachyOS 下 `Tunic.exe`（`app_id=steam_app_553420`）顶部蓝色 Wine CSD 标题栏仍存在。
-- **Wave 40B `W40B-01` 视觉层 PASS / 输入层待续修（维持原状态）**：退游后右侧 QAM 抽屉彻底消失、无双底栏重叠、`org.armada.Power` 自动回退 `Balanced`；但退游后主窗手柄输入响应仍待续修（`PAD_RESPONSIVE_AFTER_EXIT=False`）。
+- **Wave 40B `W40B-02` 未闭环（当时维持原状态）**：虽已注入 `PROTON_NO_WM_DECORATION=1`，但在 Proton 11 CachyOS 下 `Tunic.exe`（`app_id=steam_app_553420`）顶部蓝色 Wine CSD 标题栏仍存在；[Wave 42A](#wave-42a-实机回填dsh-qa) 撤销自动注入后仍未闭环。
+- **Wave 40B `W40B-01` 视觉层 PASS / 输入层待续修（当时维持原状态）**：退游后右侧 QAM 抽屉彻底消失、无双底栏重叠、`org.armada.Power` 自动回退 `Balanced`；但退游后主窗手柄输入响应仍待续修（`PAD_RESPONSIVE_AFTER_EXIT=False`）。该缺陷后续已在 [Wave 42A](#wave-42a-实机回填dsh-qa) 实机闭环。
 - **三红线与稳定性记录**：704 `.vdf` 0 改动、正式包 0 改动、活 Sway PID `61791` 与双保活锁全程在线；01:13:58 Home 导航期出现 6 条 `no encoder found for crtc 0`（无黑屏、无 LUT 锁死，已如实记录）。
 
 ## Wave 41B 实机回填（DSH QA）
@@ -863,3 +863,14 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`D04.10` 与 `D04.12` 转通过，`D04.11` 转失败，`D04` 维持开发中**：`agy-test-dummy` 1.0.0 → 2.0.0 升级成功；坏 v3 升级删除 v2 后导入失败且未自动回滚，手工 DOWNGRADE 不算失败回滚；`agy-test-crash` 崩溃隔离时 Loader MainPID 1892 与 9 个真实插件保持在线。
 - **异常披露**：P02b 期间一次 InputPlumber `CompositeDevice.SendEvent` 探测产生 2 条 `tokio-runtime-worker` panic；服务保持 active、同 PID、`InterceptMode=0`，无重启、无 DPU 错误，该探测路径已停止，不据此虚报输入路径已修复。
 - **末态与红线**：DPU/LUT/enc35 增量 0；704 份 VDF、4085 份 userdata、421 份 remote saves diff=0；正式包 84 文件及 SDDM/Loader manifest diff=0；Sway PID 61791 不变，测试插件与临时授权已清零。
+
+## Wave 42A 实机回填（DSH QA）
+
+- 范围：qa-dsh2 在 `aurora.wave41b` 与 `aurora.wave42a` 上定向复核，最终以 wave42a（源码 `46b57ddd`，SHA-256 `3f35eec92ea95efe61b37611507dd8ec36971fa2634f4c2a77986dd1ef4118a5`）为准；证据根为 `D:\Aurora-Tools\qa-evidence\qa-dsh2\`。
+- **`P06d.05` 转通过，`P06d` 维持开发中**：TUNIC 运行中 `status-553420.json` 在 wave41b 与 wave42a 均取得原生/输出成对读数；wave42a 为 `native_fps≈60.09`、`output_fps≈120.18`，`fg_active=true`、`multiplier=2`、`dll_loaded=true`，`actual_gen_frames` 递增。`P06d.04` 独立逐游戏配置/读回未做，不升级场景。
+- **`W40B-01` 已实机闭环**：wave42a 上 Alt+F4 退游后 `InterceptMode=0`、`ProfileName=Default`、Armada Power 与 powerd 均回退 Balanced，`PAD_RESPONSIVE_AFTER_EXIT=True`，QAM 视觉仅单底栏。本轮未抓到 `game_idle: controller released` 日志，但总线、输入与视觉结果均为正向；`W40B` 整体因 `.02` 未闭环而不计完成。
+- **`W40B-02` 仍 FAIL，不计 PASS**：三个装饰相关 env 已不再自动注入，`PROTON_ENABLE_WAYLAND=1` 保留，但 TUNIC 顶部 0–28px 仍显示“Secret Legend” CSD 标题栏；UseXwayland 受控对照未执行，不能把撤注入等同于标题栏消除。
+- **`P02b.05` 保持受阻**：Armada Control 设置页报“确认已超时”，重试后“未批准”，未见刷新率/显示/校准行，`PanelCalibrationModal` 未打开且 0 写入；`set_companion_locked` 弹窗已拒绝。官方屏幕刷新率口径仍未验证。
+- **`N07.08` 保持受阻**：导航未进入库存，0 交易、0 市场读取，费用确认没有新增实机证据。
+- **LSFG 镜像漂移与还原**：发现持久化配置与 `/tmp`/cache 派生 live mirror 的既有漂移；测试仅同步派生镜像以验证热加载，持久化配置未改，结束后两个派生镜像已按快照逐字节还原。此记录不单独构成产品代码 PASS/FAIL。
+- **末态与红线**：wave42a PID 160079、Sway PID 61791 不变，state Home、`modal=null`、`running_game=null`；DPU/LUT/enc35=0，VDF 704、remote saves 421、正式包 84 文件与默认开机项均 0 差异，相关配置基线已恢复。

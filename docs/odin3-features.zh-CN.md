@@ -741,7 +741,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.06 | 我的挂单加载 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「在售」加载正常，零 404 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.08 | 费用确认预览 | 受阻 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) · 费用不可用 |
+| N07.08 | 费用确认预览 | 受阻 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · 未进入库存，0 交易、0 市场读取，费用确认仍未验证 |
 | N07.09 | 求购管理 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「求购订单」加载正常，零 404 |
 | N07.10 | 交易历史 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「市场历史记录」真实成交加载正常，零 404 |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -828,7 +828,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
 | P02b.03 | Armada Control · 手势 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回 |
 | P02b.04 | Armada Control · 校准取消 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 陀螺仪 UI 关闭 -> 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` -> UI 开启恢复 `ARMADA_GYRO=1` 100% 还原 |
-| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · RGB 只读与 30 秒审阅窗已通，但屏幕刷新率弹窗未测，不能计 PASS；sticky 亦未做独立滚动对照 |
+| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · 设置页加载被“确认已超时”/“未批准”阻断，未见刷新率行、PanelCalibrationModal 未打开，0 写入，不能计 PASS |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
 | P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
 | P02c.02 | Armada Control · SSH状态控制 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`，0 碰 sshd/Wi-Fi |
@@ -891,7 +891,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 通过 | [Wave 21 块 D 实机回填](odin3-game-mode.zh-CN.md#wave-21-块-d-实机回填) · `aurora.wave21` 实机在活动游戏 `The Witness` 下打开 Tab 3 `Odin3`，准确识别单游戏目标 `The Witness`（跟随全局）。 |
 | P06d.03 | LSFG-VK + SGSR · 全局状态 | 通过 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · w19-01/02 实屏：SGSR 独立模式、补帧关闭、输出 1920 × 1080／原生直出，运行库等待 Vulkan 层。 |
 | P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 下方逐游戏配置区可见，但无独立配置样本或运行中游戏的状态读回。 |
-| P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 当前等待画面，未取得运行中游戏原生帧与补帧后输出的成对读数。 |
+| P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 通过 | [Wave 42A DSH QA](odin3-game-mode.zh-CN.md#wave-42a-实机回填dsh-qa) · TUNIC 运行中 `status-553420.json` 成对上报 `native_fps≈60.09` / `output_fps≈120.18`，`fg_active=true`、`multiplier=2`，`actual_gen_frames` 持续递增 |
 | P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 原装 `LSFG-VK + SGSR` 中文面板手柄按 `A` 切补帧为 `关闭`（`LSFG 3× -> LSFG 关`），Wave 37A `ToggleField`/`focus.js` 焦点丝滑下移不再卡死 |
