@@ -960,3 +960,10 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`P08.06` PASS（删除测试收藏）**：当前视图 receipt id73 经一次确认删除（`p08-delete`→确认 A）：gen11 [69,73] → gen12 [69]，group 69 JSON 逐字节不变；重载后消失且无 receipt 行。**子项「未签发/跨视图删除」未构造、BLOCKED（不算新场景、不增 PASS）**；按 QA 判定主场景 PASS。
 - **清理与红线**：shelf 回基线 `e16a0927…` gen5；`hiddenPlugins` 回 `["Tech Collections"]`（`5bceaa98…`）；runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 287820）；Sway PID 61791 未变（未重启）；DPU 0、VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`f41767ee…`→`3cb6ba9d…`，legacy 条目未变，非 QA 编辑）；保留 `42f/42g/42h` 三版。
 - **QA 事件**：两次重复导入导航探针 rc=3 为设计性自检（旧候选未刷新不可选，0 变更）；首次 App ID 加改误落 `p08-remove` 对非成员 41900 为 no-op；指针点 OSK EN 未切拼音布局，未依赖。
+
+## Wave 42H qa-dsh12 回填
+
+- 范围：qa-dsh12 基于 `aurora.wave42h`（SHA-256 `57fe446305690574202b4172fcafcbb41c065f7cc49100340e6a39e25ef60f3a`，84,666,280 B，07:03–07:11；commit `43ef928b` / `0cebe792`，CI 51184234764）只测 `P08.02`、`P08.03`；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh12\`（`00-session-summary.json` + `manifest/P08.02.json`、`P08.03.json`）。**`P08.03` 新 PASS（受阻→通过，703→704），`P08.02` 仍受阻/PARTIAL；4 fail / 124 blocked / 13 untested；场景 79/118 不变。**
+- **`P08.03` PASS（候选分组级手选）**：原生审核候选只有分组级按钮、无逐游戏 toggle；手选 Deck Playable（3900）+ Deck Verified（2770）两组，UI selected candidates=2 / unique=6670（视觉复核确认）；清选回 0 且 shelf 不写（`e16a0927…` gen5 不变）；再选后 `p08-import` 写入本地 shelf `dfafdacafd7214c1c4daabc50fed4973a37f16b6f7985e178cc6967e3335316a` gen7 ids[69,70]，union 6670、overlap 0；refresh 与关闭/重开读回同 sha/gen/计数；测后恢复基线。
+- **`P08.02` 仍受阻 / PARTIAL（数据覆盖限制）**：`p08-next-category` / `p08-next-min` / `p08-hide` 三个原生筛选控件均操作生效、基线扫描全程不写 shelf（结束 All/min0/hide off，`e16a0927…` gen5 字节一致）；post-import `p08-hide` 有证 2/2→0/2→2/2（existing=2，shelf sha/gen 不变）。但现场仅 Deck Playable / Deck Verified 两个同类别（Steam Deck）候选，next-min 上限 50，category/min 无法让 visible 计数下降，不能判 PASS；未注入测试数据、未用 TextEdit 路径。
+- **清理与红线**：shelf 回 `e16a0927…` gen5；`hiddenPlugins` 回 `["Tech Collections"]`（`5bceaa98…`）；runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 296567）；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`8d5e317f…`→`c34659bd…`，legacy 条目未变，非 QA 编辑）。
