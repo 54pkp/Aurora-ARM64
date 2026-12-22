@@ -17,11 +17,11 @@
 use crate::net::shared;
 use crate::wire::{Input, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-static ACTIVE_WINDOW: AtomicU64 = AtomicU64::new(0);
-static SURFACE_IS_WAYLAND: AtomicBool = AtomicBool::new(false);
+static TARGET: Mutex<CaptureTarget> = Mutex::new(CaptureTarget { generation: 0, kind: None });
 static OUR_DISPLAY: AtomicUsize = AtomicUsize::new(0);
 static PREV_ERR_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static OUR_LAST_X11_ERR: AtomicU32 = AtomicU32::new(0);
@@ -32,20 +32,34 @@ pub enum SurfaceKind {
     Wayland,
 }
 
-/// Record the game's active window/surface target.
-pub fn set_surface(kind: SurfaceKind) {
-    match kind {
-        SurfaceKind::X11(win) => {
-            SURFACE_IS_WAYLAND.store(false, Ordering::Relaxed);
-            if win != 0 {
-                ACTIVE_WINDOW.store(win, Ordering::Relaxed);
-            }
-        }
-        SurfaceKind::Wayland => {
-            SURFACE_IS_WAYLAND.store(true, Ordering::Relaxed);
-            ACTIVE_WINDOW.store(0, Ordering::Relaxed);
+// Changing owners (including retirement and reuse of the same XID) invalidates
+// all outstanding grabs and hotkey state. Publish kind and generation together.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CaptureTarget {
+    generation: u64,
+    kind: Option<SurfaceKind>,
+}
+
+impl CaptureTarget {
+    fn x11(self) -> Window {
+        match self.kind {
+            Some(SurfaceKind::X11(win)) => win as Window,
+            _ => 0,
         }
     }
+
+    fn replace(&mut self, kind: Option<SurfaceKind>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.kind = kind;
+    }
+}
+
+fn current_target() -> CaptureTarget {
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_surface(kind: Option<SurfaceKind>) {
+    TARGET.lock().unwrap_or_else(|e| e.into_inner()).replace(kind);
 }
 
 /// Start the background input capture thread once.
@@ -1011,7 +1025,7 @@ fn wait_native_wayland(logged_once: &mut bool) {
         *logged_once = true;
     }
     while !shared().is_shutdown() {
-        if !SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) != 0 {
+        if current_target().x11() != 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1066,11 +1080,12 @@ fn input_loop() {
     };
 
     let mut latch = HotkeyLatch::default();
+    let mut last_focused = None;
 
     while !shared().is_shutdown() {
         // Select backend from the live surface even while closed so native
         // Wayland games never stay stuck in X11 hotkey polling.
-        if SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
+        if current_target().kind == Some(SurfaceKind::Wayland) {
             wait_native_wayland(&mut wayland_logged);
             continue;
         }
@@ -1078,8 +1093,15 @@ fn input_loop() {
 
         // While closed, poll XQueryKeymap at ~60Hz for the overlay & screenshot hotkeys.
         while !shared().is_open() && !shared().is_shutdown() {
-            if SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
+            if current_target().kind == Some(SurfaceKind::Wayland) {
                 break;
+            }
+            let target = current_target();
+            let window = target.x11();
+            if window == 0 || !window_has_focus(&x11, dpy, window, 0) {
+                last_focused = None;
+                std::thread::sleep(Duration::from_millis(32));
+                continue;
             }
             refresh_keys(&mut cur_ov, &mut cur_sh);
             let mut keymap = [0u8; 32];
@@ -1089,7 +1111,11 @@ fn input_loop() {
             let esc_down = key_down(&keymap, kc_esc);
             let shot_down = combo_matches(&keymap, cur_sh.0, cur_sh.2, mods_kc);
             let (ov_rise, _, shot_rise) = latch.poll(ov_down, esc_down, shot_down);
-            let focused = (ov_rise || shot_rise) && window_has_focus(&x11, dpy, ACTIVE_WINDOW.load(Ordering::Relaxed) as Window, 0);
+            // The first sample after focus/owner changes is a baseline, not
+            // a fresh press: a key held in another app must not trigger here.
+            let continuous = last_focused.replace(target) == Some(target);
+            let focused = continuous && (ov_rise || shot_rise) && current_target() == target
+                && window_has_focus(&x11, dpy, window, 0);
             if shot_rise && focused {
                 shared().request_screenshot();
             }
@@ -1104,14 +1130,16 @@ fn input_loop() {
             break;
         }
 
-        let is_wayland = SURFACE_IS_WAYLAND.load(Ordering::Relaxed);
-        let mut win = ACTIVE_WINDOW.load(Ordering::Relaxed) as Window;
-        if is_wayland && win == 0 {
+        let target = current_target();
+        let win = target.x11();
+        if target.kind == Some(SurfaceKind::Wayland) {
             wait_native_wayland(&mut wayland_logged);
             continue;
         }
 
         if win == 0 {
+            if shared().is_open() { shared().notify_opened(false); }
+            last_focused = None;
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -1138,7 +1166,7 @@ fn input_loop() {
         // override-redirect window on root) so we intercept pointer events and
         // show a visible cursor without stealing top-level WM focus or blocking
         // GNOME's `_NET_WM_PING` responsiveness check.
-        let mut shield = unsafe { create_shield(&x11, dpy, win, win_w, win_h, arrow_cursor) };
+        let shield = unsafe { create_shield(&x11, dpy, win, win_w, win_h, arrow_cursor) };
         let ptr_mask = POINTER_MOTION_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK;
         let (mut ptr_grabbed, mut ptr_code) = unsafe { try_grab_ptr(&x11, dpy, shield, win, ptr_mask, arrow_cursor) };
         let (mut kbd_grabbed, mut kbd_code) = unsafe { try_grab_kbd(&x11, dpy, shield, win) };
@@ -1176,49 +1204,21 @@ fn input_loop() {
         let mut last_poll_mask: c_uint = 0;
         let mut xi2_saw_raw_ptr = false;
         let mut ticks = 0u32;
-        let mut unfocused_checks = 0u32;
+        let mut close_after_release = false;
 
         while shared().is_open() && !shared().is_shutdown() {
             refresh_keys(&mut cur_ov, &mut cur_sh);
             ticks = ticks.wrapping_add(1);
 
-            // Transition cleanly if the game switched to a native Wayland surface.
-            if SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
+            // This session only owns the window it opened on. A switch,
+            // revocation, or loss of focus releases it; never hand a still-held
+            // button or an outstanding grab to another window.
+            if current_target() != target || !window_has_focus(&x11, dpy, win, shield) {
+                last_focused = None;
+                close_after_release = true;
                 break;
             }
-
-            let cur_win = ACTIVE_WINDOW.load(Ordering::Relaxed) as Window;
-            if cur_win != 0 && cur_win != win {
-                // Flush held UI inputs before switching target windows.
-                let (sx, sy) = scale_point_f32(virt_cursor.x, virt_cursor.y, win_w, win_h);
-                shared().send_input(0, held.release_all(sx, sy));
-                if ptr_grabbed {
-                    unsafe { (x11.XUngrabPointer)(dpy, CURRENT_TIME) };
-                }
-                if kbd_grabbed {
-                    unsafe { (x11.XUngrabKeyboard)(dpy, CURRENT_TIME) };
-                }
-                if shield != 0 {
-                    if let Some(destroy_fn) = x11.XDestroyWindow {
-                        unsafe { destroy_fn(dpy, shield) };
-                    }
-                }
-                unsafe {
-                    x11.sync_or_flush(dpy);
-                    x11.drain_pending(dpy);
-                }
-                win = cur_win;
-                (win_w, win_h) = query_geom(win);
-                shield = unsafe { create_shield(&x11, dpy, win, win_w, win_h, arrow_cursor) };
-                (ptr_grabbed, ptr_code) = unsafe { try_grab_ptr(&x11, dpy, shield, win, ptr_mask, arrow_cursor) };
-                (kbd_grabbed, kbd_code) = unsafe { try_grab_kbd(&x11, dpy, shield, win) };
-                virt_cursor.set_clamped(virt_cursor.x, virt_cursor.y, win_w, win_h);
-                eprintln!(
-                    "[aurora-vk-overlay] window changed: win=0x{win:x} shield=0x{shield:x} geom={win_w}x{win_h} ptr_grab={ptr_grabbed}({ptr_code}:{}) kbd_grab={kbd_grabbed}({kbd_code}:{})",
-                    grab_status_name(ptr_code),
-                    grab_status_name(kbd_code),
-                );
-            } else if ticks % 30 == 0 {
+            if ticks % 30 == 0 {
                 let geom = query_geom(win);
                 if geom.0 > 0 && geom.1 > 0 && geom != (win_w, win_h) {
                     (win_w, win_h) = geom;
@@ -1230,21 +1230,6 @@ fn input_loop() {
                     }
                 }
             }
-            // If focus leaves the game (Alt+Tab, Super, compositor dialog),
-            // release grabs and close the overlay so we never freeze or trigger
-            // Mutter's "not responding" dialog.
-            if ticks > 25 && ticks % 8 == 0 {
-                if window_has_focus(&x11, dpy, win, shield) {
-                    unfocused_checks = 0;
-                } else {
-                    unfocused_checks += 1;
-                    if unfocused_checks >= 2 {
-                        shared().notify_opened(false);
-                        break;
-                    }
-                }
-            }
-
             let mut keymap = [0u8; 32];
             unsafe { (x11.XQueryKeymap)(dpy, keymap.as_mut_ptr().cast()) };
             let mut mod_sides = [
@@ -1448,7 +1433,7 @@ fn input_loop() {
             }
 
             if close_requested {
-                shared().notify_opened(false);
+                close_after_release = true;
                 break;
             }
             if !events.is_empty() {
@@ -1523,6 +1508,7 @@ fn input_loop() {
             x11.sync_or_flush(dpy);
             x11.drain_pending(dpy);
         }
+        if close_after_release && shared().is_open() { shared().notify_opened(false); }
     }
 
     unsafe { (x11.XCloseDisplay)(dpy) };
@@ -1531,6 +1517,19 @@ fn input_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reacquiring_the_same_window_does_not_restore_an_old_grab() {
+        let mut target = CaptureTarget::default();
+        target.replace(Some(SurfaceKind::X11(12)));
+        let old = target;
+        target.replace(None);
+        assert_eq!(target.x11(), 0);
+        target.replace(Some(SurfaceKind::X11(12)));
+        assert!(old != target);
+        target.replace(Some(SurfaceKind::Wayland));
+        assert_eq!(target.x11(), 0);
+    }
 
     #[test]
     fn grab_status_names_and_xi2_version_check() {

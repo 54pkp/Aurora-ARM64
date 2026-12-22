@@ -214,6 +214,15 @@ pub mod plugin_fields {
         Some(raw.to_owned())
     }
 
+    /// Collision key for *validated metadata*, not authority to open or launch
+    /// a file. Keep exact validated argument spelling, including quote boundaries.
+    pub fn desktop_profile_key<'a>(plugin: &'a str, entry: &'a str, args: &'a str)
+        -> Option<(&'a str, &'a str, &'a str)>
+    {
+        let name = entry.rsplit('/').next()?;
+        (!name.is_empty()).then_some((plugin, name, args))
+    }
+
     fn has_traversal_segment(s: &str) -> bool {
         s.split(['/', '\\']).any(|seg| seg == "..")
     }
@@ -495,7 +504,12 @@ mod private_plugin_store {
                 // A stale/uninstalled desktop file is not currently projectable.
                 let Some(path) = home.and_then(|h| desktop(h, &r.desktop_entry)) else { continue };
                 let name = path.file_name().and_then(OsStr::to_str).ok_or_else(bad)?.to_owned();
-                if !entries.insert((r.plugin.clone(), name.clone())) { return Err(bad()); }
+                // The file has just been pinned and verified; never deduplicate
+                // by display name or normalized whitespace across argv boundaries.
+                let (plugin, entry, args) = plugin_fields::desktop_profile_key(
+                    &r.plugin, &name, &r.launch_options,
+                ).ok_or_else(bad)?;
+                if !entries.insert((plugin.to_owned(), entry.to_owned(), args.to_owned())) { return Err(bad()); }
                 name
             };
             projected.push((Shortcut { name: r.name, exe: r.exe, start_dir: r.start_dir,
@@ -916,6 +930,19 @@ pub fn resolve_cover_url(stored: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validated_desktop_profile_keys_preserve_argument_boundaries_and_plugin() {
+        use super::plugin_fields::{desktop_profile_key as key, validate_launch_options};
+        let args = r#"--title "中文 游戏""#;
+        assert_eq!(validate_launch_options(args).as_deref(), Some(args));
+        let row = key("Armada Store", "sample.desktop", args);
+        assert_eq!(row, key("Armada Store", "/test/.local/share/applications/sample.desktop", args));
+        assert_ne!(row, key("Armada Store", "sample.desktop", "--title 中文 游戏"));
+        assert_ne!(key("Armada Store", "sample.desktop", "--title"), key("Armada Store", "sample.desktop", r#"--title """#));
+        assert_ne!(row, key("Armada Store", "other.desktop", args));
+        assert_ne!(row, key("Armada Emulation", "sample.desktop", args));
+        assert!(key("Armada Store", "", args).is_none());
+    }
     /// A `shortcuts.vdf` the way Steam writes it.
     fn sample() -> Vec<u8> {
         let mut v = Vec::new();

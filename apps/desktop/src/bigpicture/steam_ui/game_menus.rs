@@ -4652,6 +4652,8 @@ mod tests {
                 let library = profile.path().join("fixture-library");
                 let install_dir = library.join("steamapps").join("common").join(name);
                 std::fs::create_dir_all(&install_dir).unwrap();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _ = local::load(Some(library.clone()));
                 app.local.libraries.push(library.clone());
                 app.local.games.push(model::InstalledGame {
                     app_id: id, name: name.into(), install_dir, library,

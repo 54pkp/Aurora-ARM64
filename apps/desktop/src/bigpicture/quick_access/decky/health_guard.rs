@@ -189,6 +189,20 @@ pub(crate) const WINDOW: Duration = Duration::from_secs(WINDOW_SECS);
 pub(crate) const QUARANTINE_NOTICE_KEY: &str =
     "This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually.";
 
+/// Short bursts remain telemetry. Six spaced observations span at least half a window.
+const MIN_TIMEOUT_OBSERVATIONS: usize = 6;
+pub(crate) const RPC_QUARANTINE_NOTICE_KEY: &str =
+    "Repeated RPC timeouts paused this plugin. Review the failure before retrying.";
+
+fn record_timeout_vote(votes: &mut VecDeque<Instant>, now: Instant, window: Duration) -> bool {
+    let gap = (window / 10).max(Duration::from_millis(1));
+    if votes.back().is_none_or(|&last| now.saturating_duration_since(last) >= gap) {
+        if votes.len() >= MIN_TIMEOUT_OBSERVATIONS { votes.pop_front(); }
+        votes.push_back(now);
+    }
+    votes.len() >= MIN_TIMEOUT_OBSERVATIONS
+}
+
 /// Kind of fault recorded against a Decky plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FaultKind {
@@ -223,7 +237,10 @@ impl PluginHealth {
 struct PluginRecord {
     crashes: VecDeque<Instant>,
     rpc_timeouts: VecDeque<Instant>,
-    quarantined_at: Option<Instant>,
+    // Burst telemetry may roll over many times during one sustained outage.
+    // Retain six independent, spaced votes irrespective of the burst rate.
+    timeout_votes: VecDeque<Instant>,
+    quarantined_at: Option<(Instant, FaultKind)>,
 }
 
 impl PluginRecord {
@@ -238,8 +255,8 @@ impl PluginRecord {
     fn prune(&mut self, now: Instant, window: Duration) {
         self.crashes
             .retain(|&ts| now.saturating_duration_since(ts) <= window);
-        self.rpc_timeouts
-            .retain(|&ts| now.saturating_duration_since(ts) <= window);
+        self.rpc_timeouts.retain(|&ts| now.saturating_duration_since(ts) <= window);
+        self.timeout_votes.retain(|&ts| now.saturating_duration_since(ts) <= window);
     }
 
     fn snapshot(&self) -> PluginHealth {
@@ -248,7 +265,10 @@ impl PluginRecord {
             crashes_in_window: self.crashes.len(),
             rpc_timeouts_in_window: self.rpc_timeouts.len(),
             quarantined,
-            notice: quarantined.then_some(QUARANTINE_NOTICE_KEY),
+            notice: self.quarantined_at.map(|(_, cause)| match cause {
+                FaultKind::RendererCrash => QUARANTINE_NOTICE_KEY,
+                FaultKind::RpcTimeout => RPC_QUARANTINE_NOTICE_KEY,
+            }),
         }
     }
 }
@@ -326,11 +346,14 @@ impl HealthGuard {
             FaultKind::RendererCrash => {
                 PluginRecord::append_bounded(&mut entry.crashes, now, self.max_crashes.max(SAMPLE_CAP));
                 if entry.crashes.len() >= self.max_crashes && entry.quarantined_at.is_none() {
-                    entry.quarantined_at = Some(now);
+                    entry.quarantined_at = Some((now, kind));
                 }
             }
             FaultKind::RpcTimeout => {
                 PluginRecord::append_bounded(&mut entry.rpc_timeouts, now, SAMPLE_CAP);
+                if entry.quarantined_at.is_none() && record_timeout_vote(&mut entry.timeout_votes, now, self.window) {
+                    entry.quarantined_at = Some((now, kind));
+                }
             }
         }
         entry.snapshot()
@@ -369,7 +392,7 @@ impl HealthGuard {
 
     /// Returns the actionable notice key if `plugin` is quarantined.
     pub(crate) fn quarantine_notice(&self, plugin: &str) -> Option<&'static str> {
-        self.is_quarantined(plugin).then_some(QUARANTINE_NOTICE_KEY)
+        self.plugins.get(plugin).and_then(|record| record.snapshot().notice)
     }
 
     /// Returns a sorted list of currently quarantined plugin names.
@@ -408,13 +431,15 @@ impl HealthGuard {
     ///
     /// Returns `true` if `plugin` was quarantined prior to retry.
     pub(crate) fn on_user_retry(&mut self, plugin: &str) -> bool {
-        self.reset_plugin(plugin)
+        self.is_quarantined(plugin) && self.reset_plugin(plugin)
     }
 
-    /// Clears quarantine and fault history when `plugin` is reloaded.
+    /// A reviewed reload resets crash history; a sustained RPC outage still requires manual retry.
     ///
     /// Returns `true` if `plugin` was quarantined prior to reload.
     pub(crate) fn on_plugin_reload(&mut self, plugin: &str) -> bool {
+        // A lifecycle receipt alone does not establish an RPC backend's recovery.
+        if self.quarantine_notice(plugin) == Some(RPC_QUARANTINE_NOTICE_KEY) { return false; }
         self.reset_plugin(plugin)
     }
 
@@ -723,6 +748,29 @@ mod tests {
 #[cfg(test)]
 mod wave4_budget_tests {
     use super::*;
+    #[test]
+    fn sustained_rpc_outage_pauses_only_its_owner_until_explicit_retry() {
+        let t = Instant::now();
+        let mut g = HealthGuard::new();
+        for i in 0..5 {
+            for _ in 0..300 {
+                assert!(g.record_rpc_timeout_at("Sample", t + Duration::from_secs(12 * i)).can_load());
+            }
+        }
+        assert!(!g.on_user_retry("Sample")); // an unrelated or stale review cannot erase a healthy budget
+        let stopped = g.record_rpc_timeout_at("Sample", t + Duration::from_secs(60));
+        assert_eq!(stopped.notice, Some(RPC_QUARANTINE_NOTICE_KEY));
+        assert!(!stopped.can_load());
+        assert!(g.can_load("Sibling"));
+        let later = g.health_at("Sample", t + Duration::from_secs(600));
+        assert_eq!(later.rpc_timeouts_in_window, 0);
+        assert_eq!(later.notice, stopped.notice); // the reason outlives the sliding window
+        assert!(!g.on_plugin_reload("Sample"));
+        assert!(!g.can_load("Sample"));
+        assert!(g.on_user_retry("Sample"));
+        assert!(g.can_load("Sample") && !g.on_user_retry("Sample"));
+    }
+
     #[test]
     fn timeout_telemetry_stays_bounded_without_releasing_a_crash_quarantine() {
         let mut guard = HealthGuard::with_limits(2, Duration::from_secs(10));

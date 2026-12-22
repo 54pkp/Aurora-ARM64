@@ -459,7 +459,16 @@ impl Editor {
         if sw.placement == placement {
             return false;
         }
+        let had_placement = sw.placement.is_some();
         sw.placement = placement;
+        // A press begun on the old dock must not commit a different key after
+        // a resize/focus change. This retires input, not the user's draft.
+        if had_placement {
+            self.release_input();
+        }
+        // This avoid rect was painted for the predecessor geometry. Do not
+        // advertise its replacement as "used" before a frame accepts it.
+        self.osk.avoid_rect = None;
         true
     }
 
@@ -874,9 +883,10 @@ impl Editor {
             return;
         }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
+            self.osk.avoid_rect = None;
             // A transient empty layer configure must not replay a held action.
             keys.clear();
-            self.osk.discard_presses();
+            self.release_input();
             return;
         }
         self.sync_osk_preferences(ui.ctx());
@@ -1373,6 +1383,16 @@ mod tests {
             for band in bands {
                 assert!(!band.intersect(expected_field).is_positive(), "painted over the input field");
             }
+            let moved = FloatingPlacement { window_origin_px: [origin[0] + 1, origin[1]], ..placement };
+            editor.draft = "unsent".into();
+            editor.osk.shift = true;
+            editor.osk.set_confirm_down(true);
+            assert!(editor.set_floating_placement(&request, Some(moved)));
+            assert!(!editor.osk.shift);
+            assert_eq!(editor.draft, "unsent");
+            assert!(editor.take_submission().is_none());
+            assert!(editor.osk.avoid_rect.is_none());
+            assert_eq!(editor.used_floating_placement(), None);
             assert!(editor.set_floating_placement(&request, None));
         }
     }

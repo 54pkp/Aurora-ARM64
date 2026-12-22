@@ -209,9 +209,6 @@ fn persist_controller_order_after_move(
 
 /// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
 pub(super) fn stick_curve_row(left: bool) -> Row {
-    if PADDLE_EDITOR_OPEN.get() {
-        return paddle_choice(if left { Paddle::Paddle1 } else { Paddle::Paddle2 });
-    }
     let profile = ergonomics_profile();
     let current = if left { profile.left_stick.curve } else { profile.right_stick.curve };
     let idx = StickResponseCurve::ALL
@@ -247,9 +244,6 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
 
 /// Interactive dual-stage trigger threshold selector (soft pull or full pull).
 pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
-    if PADDLE_EDITOR_OPEN.get() {
-        return paddle_choice(if full_pull { Paddle::Paddle4 } else { Paddle::Paddle3 });
-    }
     const SOFT_STEPS: [u8; 8] = [10, 20, 25, 35, 45, 55, 70, 85];
     const FULL_STEPS: [u8; 7] = [55, 65, 75, 85, 90, 95, 100];
     let profile = ergonomics_profile();
@@ -546,54 +540,38 @@ fn paddle_save_notice(result: std::io::Result<()>) -> Option<extensions::Action>
     })
 }
 
-// Only the presentation mode lives on the UI thread. Bindings live in the
-// client. Reuse the four existing ergonomics positions as a distinct editor
-// bank, so devices retain their own focus keys and player-slot order is untouched.
-thread_local! {
-    static PADDLE_EDITOR_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Stable choices in the controller root, independent of attached devices.
+pub(super) fn back_paddle_rows() -> [Row; 4] {
+    Paddle::ALL.map(paddle_choice)
 }
 
 fn paddle_key(paddle: Paddle) -> &'static str {
     ["ctrl-paddle-1", "ctrl-paddle-2", "ctrl-paddle-3", "ctrl-paddle-4"][paddle.index()]
 }
 
-fn select_editor(bp: &mut super::BigPicture, ctx: &Context, target: Option<Paddle>) {
-    PADDLE_EDITOR_OPEN.set(target.is_some());
-    let id = super::controller_calibration_row_id(target.map(paddle_key).unwrap_or("ctrl-curve-left"));
-    bp.focus.current = Some(id);
-    bp.focus.by_pointer = false;
-    bp.settings.last_focus = Some(id);
-    bp.settings.rows_paused = None;
-    ctx.request_repaint();
+// Read at activation, not menu creation: a stale menu must not overwrite other
+// global or per-game edits. The client replaces the file before publishing it.
+pub(super) fn save_global_paddle(paddle: Paddle, change: ChoiceChange) -> std::io::Result<()> {
+    let mut cfg = client::pads::paddle_config();
+    let old = cfg.global.get(paddle);
+    let next = match change {
+        ChoiceChange::Pick(i) => PaddleAction::ALL.get(i).copied().unwrap_or(old),
+        ChoiceChange::Step(delta) => next_paddle_action(old, delta),
+    };
+    if next == old { return Ok(()); }
+    cfg.global.set(paddle, next);
+    client::pads::reload_paddle_config(cfg)
 }
 
 fn paddle_choice(paddle: Paddle) -> Row {
     let current = client::pads::global_paddle_mapping().get(paddle);
     let choices = PaddleAction::ALL;
-    let mut menu: Vec<_> = choices.iter().map(|a| (a.label().to_owned(), action_label(*a).to_owned())).collect();
-    menu.push(("back".into(), t!("Back").into()));
+    let menu: Vec<_> = choices.iter().map(|a| (a.label().to_owned(), action_label(*a).to_owned())).collect();
     choice(paddle_key(paddle), paddle_label(paddle),
-        t!("Global binding. Left/Right changes it; Confirm goes back or opens the action list."),
+        t!("Rear button mapping"),
         action_label(current).into(), false, false,
-        keyed_menu_step(menu, choices.iter().position(|&a| a == current), move |bp, f, ctx, change| {
-            // Every row can leave the bank, even if the originating pad was unplugged.
-            let leave = match change {
-                ChoiceChange::Pick(i) => i == choices.len(),
-                ChoiceChange::Step(d) => d > 1,
-            };
-            if leave {
-                select_editor(bp, ctx, None);
-                return;
-            }
-            let mut cfg = client::pads::paddle_config();
-            let old = cfg.global.get(paddle);
-            let next = match change {
-                ChoiceChange::Pick(i) => choices.get(i).copied().unwrap_or(old),
-                ChoiceChange::Step(delta) => next_paddle_action(old, delta),
-            };
-            if old == next { return; }
-            cfg.global.set(paddle, next); // retain every per-game override
-            f.actions.extend(paddle_save_notice(client::pads::reload_paddle_config(cfg)));
+        keyed_menu_step(menu, choices.iter().position(|&a| a == current), move |_, f, ctx, change| {
+            f.actions.extend(paddle_save_notice(save_global_paddle(paddle, change)));
             ctx.request_repaint();
         }),
     )
@@ -607,17 +585,11 @@ fn editable_details(ctx: &Context, key: String, label: &str, entries: &[(&str, &
     let (value, note) = entries[page];
     let menu = entries.iter().enumerate().map(|(i, (value, _))|
         (format!("detail-{i}"), (*value).to_owned())
-    ).chain(Paddle::ALL.into_iter().map(|p| (p.label().to_owned(), paddle_label(p).to_owned())));
-    choice(key, label, note, value.into(), page == 0, false,
-        keyed_menu_step(menu, Some(page), move |bp, _, ctx, change| {
+    );
+    choice(key, label, note, value.into(), page == 0, page + 1 == n,
+        keyed_menu_step(menu, Some(page), move |_, _, ctx, change| {
             let current = current_page(ctx, id, n);
-            let target = change.index(n + Paddle::ALL.len(), current);
-            if let Some(paddle) = target.checked_sub(n).and_then(Paddle::from_index) {
-                // Selecting an editor never writes or changes a binding.
-                select_editor(bp, ctx, Some(paddle));
-            } else {
-                store_page(ctx, id, current, target);
-            }
+            store_page(ctx, id, current, change.index(n, current));
         }))
 }
 
@@ -917,19 +889,15 @@ mod tests {
         let Row::Choice { step, .. } = editable_details(&ctx, "ctrl-detail-test".into(), "Pad", &entries)
             else { panic!() };
         let options = step.menu.unwrap().entries;
-        PADDLE_EDITOR_OPEN.set(true);
-        let rows = [stick_curve_row(true), stick_curve_row(false),
-            trigger_threshold_row(false), trigger_threshold_row(true)];
-        PADDLE_EDITOR_OPEN.set(false);
-        for (i, (p, row)) in Paddle::ALL.into_iter().zip(rows).enumerate() {
-            assert_eq!(options[i + entries.len()].1, paddle_label(p));
+        assert_eq!(options.len(), entries.len());
+        for (p, row) in Paddle::ALL.into_iter().zip(back_paddle_rows()) {
             let Row::Choice { key, label, step, .. } = row else { panic!() };
             assert_eq!(key, paddle_key(p));
             assert_eq!(label, paddle_label(p));
             let menu = step.menu.unwrap();
             assert!(menu.entries.iter().take(9).map(|(_, text)| text.as_str())
                 .eq(PaddleAction::ALL.map(action_label)));
-            assert_eq!(menu.entries.last().unwrap().1, t!("Back"));
+            assert_eq!(menu.entries.len(), PaddleAction::ALL.len());
         }
         for (i, current) in PaddleAction::ALL.into_iter().enumerate() {
             let next = next_paddle_action(current, 1);

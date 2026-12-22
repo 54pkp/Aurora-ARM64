@@ -8,13 +8,14 @@ const MAX_DRAFT_CHARS: usize = 4096;
 
 fn is_disallowed_control(ch: char) -> bool {
     (ch.is_control() && ch != '\n' && ch != '\t')
-        || matches!(ch, '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        || matches!(ch, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
 fn needs_sanitize(text: &str) -> bool {
     let mut count = 0usize;
     for ch in text.chars() {
-        if ch == '\r' || is_disallowed_control(ch) {
+        if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') || is_disallowed_control(ch) {
             return true;
         }
         count += 1;
@@ -38,8 +39,8 @@ fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
         if count >= MAX_DRAFT_CHARS {
             break;
         }
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
+        if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
             out.push('\n');
@@ -66,6 +67,7 @@ fn has_visible_content(text: &str) -> bool {
 /// Two simultaneous editors must not overwrite an unseen newer checkpoint.
 struct DraftDisk {
     dir: std::path::PathBuf,
+    generation: u64,
     seen: String,
     checked: Option<std::time::Instant>,
 }
@@ -103,18 +105,60 @@ impl DraftDisk {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
         }
-        Ok(Self { dir, seen: String::new(), checked: None })
+        let generation = Self::current_generation(&dir)?;
+        Ok(Self { dir, generation, seen: String::new(), checked: None })
+    }
+
+    // Generation zero keeps the previous opt-in recovery format. Switching
+    // accounts atomically retires that generation without deleting user files.
+    fn current_generation(dir: &std::path::Path) -> std::io::Result<u64> {
+        use std::io::{ErrorKind, Read as _};
+        let path = dir.join("generation-v1");
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+            Ok(m) if m.is_file() && m.len() <= 20 => {}
+            Err(e) => return Err(e),
+            _ => return Err(ErrorKind::InvalidData.into()),
+        }
+        let mut raw = String::new();
+        std::fs::File::open(path)?.take(21).read_to_string(&mut raw)?;
+        if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        raw.parse::<u64>().ok().filter(|n| *n != 0).ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
+    fn retire(&self) -> std::io::Result<()> {
+        use std::io::{ErrorKind, Write as _};
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(self.dir.join("checkpoint.lock"))?;
+        if lock.try_lock().is_err() { return Err(ErrorKind::WouldBlock.into()); }
+        let current = Self::current_generation(&self.dir)?;
+        // Another surface already retired this exact generation. Never retire
+        // its replacement, which may contain newly typed drafts.
+        if current != self.generation { return Ok(()); }
+        let next = current.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        write!(temp, "{next}")?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.dir.join("generation-v1")).map_err(|err| err.error)?;
+        Ok(())
     }
 
     fn file(&self, target: ChatTarget) -> std::path::PathBuf {
-        self.dir.join(match target {
+        let name = match target {
             ChatTarget::Friend(id) => format!("friend-{id}.draft"),
             ChatTarget::Group(group, room) => format!("group-{group}-{room}.draft"),
-        })
+        };
+        if self.generation == 0 { self.dir.join(name) }
+        else { self.dir.join(format!("g{}-{name}", self.generation)) }
     }
 
     fn read(&self, target: ChatTarget) -> std::io::Result<String> {
         use std::io::Read as _;
+        if Self::current_generation(&self.dir)? != self.generation {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let path = self.file(target);
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
@@ -167,38 +211,57 @@ impl DraftDisk {
     }
 }
 
+// Room numbers and friend IDs are not identities across sign-ins. Carry the
+// account on every retained draft/confirmation, not just on the live editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DraftKey {
+    owner: SteamId,
+    target: ChatTarget,
+}
+
 #[derive(Default)]
 pub(super) struct Drafts {
     owner: SteamId,
     disk: Option<DraftDisk>,
+    // If a private recovery directory is locked/unwritable during sign-out,
+    // never reopen that prior account's unretired data within this process.
+    blocked_recovery: std::collections::BTreeSet<SteamId>,
     target: Option<ChatTarget>,
     pub(super) text: String,
     // A local queue rejection belongs to the editable draft, never to a
     // different room or to a later sign-in. No extra text snapshot is kept.
     rejected: bool,
-    saved: Vec<(ChatTarget, String, bool, Option<String>)>,
+    saved: Vec<(DraftKey, String, bool, Option<String>)>,
     // No editor is shown for a missing room. Keep its committed draft
     // separate from the physical input buffer until the room returns.
     suspended: Option<(String, usize)>,
-    rendered: Option<ChatTarget>,
-    pending: Option<(ChatTarget, String)>,
+    rendered: Option<DraftKey>,
+    pending: Option<(DraftKey, String)>,
+    // A late OSK Enter on an offline frame must not become the first online send.
+    offline: bool,
     system_preedit: bool,
 }
 
 impl Drafts {
+    fn key(&self, target: ChatTarget) -> DraftKey { DraftKey { owner: self.owner, target } }
+
     /// True when an existing identity lost the view. No old scope or send confirmation is restored.
     pub(super) fn bind(&mut self, owner: SteamId) -> bool {
         if self.owner == owner {
             if owner == 0 {
-                *self = Self::default();
+                let blocked_recovery = std::mem::take(&mut self.blocked_recovery);
+                *self = Self { blocked_recovery, ..Self::default() };
             }
             return false;
         }
         let switched = self.owner != 0;
-        self.checkpoint(true);
+        let mut blocked_recovery = std::mem::take(&mut self.blocked_recovery);
+        if switched && self.disk.as_ref().is_some_and(|disk| disk.retire().is_err()) {
+            blocked_recovery.insert(self.owner);
+        }
+        let disk = if blocked_recovery.contains(&owner) { None } else { DraftDisk::for_owner(owner) };
         *self = Self {
-            owner,
-            disk: DraftDisk::for_owner(owner),
+            owner, disk, blocked_recovery,
             ..Self::default()
         };
         switched
@@ -274,7 +337,8 @@ impl Drafts {
         let prior_seen = self.disk.as_ref().map(|disk| disk.seen.clone());
         let recovered = next.and_then(|target| self.disk.as_mut().map(|disk| disk.open(target)));
         let (restored, rejected) = next.and_then(|target| {
-            let index = self.saved.iter().position(|(key, ..)| *key == target)?;
+            let scope = self.key(target);
+            let index = self.saved.iter().position(|(key, ..)| *key == scope)?;
             let (_, mut text, rejected, expected) = self.saved.remove(index);
             sanitize_in_place(&mut text);
             if let (Some(expected), Some(disk)) = (expected, self.disk.as_mut()) {
@@ -295,7 +359,7 @@ impl Drafts {
             if self.saved.len() == PARKED {
                 self.saved.remove(0);
             }
-            self.saved.push((key, old, was_rejected, prior_seen));
+            self.saved.push((self.key(key), old, was_rejected, prior_seen));
         }
         self.target = next;
     }
@@ -308,7 +372,7 @@ impl Drafts {
             let text = self.suspended.as_ref().map_or(&self.text, |(draft, _)| draft);
             has_visible_content(text)
         } else {
-            self.saved.iter().any(|(key, text, ..)| *key == target && has_visible_content(text))
+            self.saved.iter().any(|(key, text, ..)| *key == self.key(target) && has_visible_content(text))
         }
     }
 
@@ -317,14 +381,15 @@ impl Drafts {
     }
 
     pub(super) fn rendered(&mut self, target: ChatTarget) {
-        if self.owner != 0 {
-            self.rendered = Some(target);
+        if self.owner != 0 && !self.offline && self.target == Some(target) {
+            self.rendered = Some(self.key(target));
         }
     }
 
     /// Physical Enter arrives before painting, OSK submit can arrive after it.
     /// Neither may consume a draft while the session is disconnected.
     pub(super) fn render_connected(&mut self, target: ChatTarget, online: bool) {
+        self.offline = !online;
         if self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
         }
@@ -340,10 +405,10 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if self.owner != 0 && self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() {
+        if !self.offline && self.owner != 0 && self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() {
             sanitize_in_place(&mut self.text);
             if has_visible_content(&self.text) {
-                self.pending = Some((target, self.text.clone()));
+                self.pending = Some((self.key(target), self.text.clone()));
             }
         }
     }
@@ -373,14 +438,15 @@ impl Drafts {
         composing: bool,
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
-        if confirmed_target != target
+        let scope = DraftKey { owner, target };
+        if self.offline || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
             || self.suspended.is_some()
             || owner == 0
             || owner != self.owner
             || self.target != Some(target)
-            || self.rendered != Some(target)
+            || self.rendered != Some(scope)
             || !unblocked
             || composing
             || !has_visible_content(&self.text)
@@ -545,6 +611,47 @@ mod tests {
         d.rendered(Friend(2));
         d.request(Friend(2));
         assert!(d.take_send(1, Friend(2), true, false).is_some());
+    }
+
+    #[test]
+    fn wave24_offline_osk_request_is_not_promoted_by_reconnect_without_navigation() {
+        for target in [Friend(2), Group(2, 2)] {
+            let mut d = Drafts::default();
+            d.bind(42);
+            d.select(Some(target));
+            d.text = "  keep 离线\\nline  ".into();
+            let original = d.text.clone();
+            d.render_connected(target, false);
+            d.request(target);
+            d.render_connected(target, true); // no select()/navigation between frames
+            assert!(d.take_send(42, target, true, false).is_none());
+            assert_eq!(d.text, original);
+            d.request(target);
+            assert!(d.take_send(42, target, true, false).is_some());
+        }
+    }
+
+    #[test]
+    fn wave24_parked_and_confirmed_keys_include_owner_even_for_the_same_room() {
+        for room in [Friend(2), Group(2, 2)] {
+            let mut d = Drafts::default();
+            d.bind(11);
+            d.select(Some(room));
+            d.text = "private synthetic draft".into();
+            d.render_connected(room, true);
+            d.request(room);
+            let stale = d.pending.clone().unwrap();
+            d.select(None);
+            assert_eq!(d.saved[0].0, DraftKey { owner: 11, target: room });
+            assert!(d.bind(22));
+            d.select(Some(room));
+            assert!(d.saved.is_empty() && d.pending.is_none() && d.text.is_empty());
+            d.text = stale.1.clone();
+            d.render_connected(room, true);
+            d.pending = Some(stale); // simulate an out-of-order callback from 11
+            assert!(d.take_send(22, room, true, false).is_none());
+            assert_eq!(d.text, "private synthetic draft");
+        }
     }
 
     #[test]
@@ -866,6 +973,57 @@ mod tests {
         session.text.clear();
         session.select(None);
         assert!(first.open(a).is_empty());
+    }
+
+    #[test]
+    fn wave24_switch_retires_opt_in_recovery_without_deleting_files_or_another_owners_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let room = Group(2, 3);
+        let mut first = DraftDisk::at(temp.path(), 11).unwrap();
+        first.open(room);
+        first.checkpoint(room, "old private fixture", true).unwrap();
+        let old_file = first.file(room);
+        let mut other = DraftDisk::at(temp.path(), 22).unwrap();
+        other.open(room);
+        other.checkpoint(room, "other owner", true).unwrap();
+        let mut d = Drafts::default();
+        d.bind(11);
+        d.disk = Some(DraftDisk::at(temp.path(), 11).unwrap());
+        d.select(Some(room));
+        assert_eq!(d.text, "old private fixture");
+        d.render_connected(room, true);
+        d.request(room);
+        assert!(d.bind(22));
+        assert!(d.text.is_empty() && d.saved.is_empty() && d.pending.is_none());
+        assert!(old_file.is_file()); // no removal or recursive cleanup
+        let mut fresh = DraftDisk::at(temp.path(), 11).unwrap();
+        assert!(fresh.open(room).is_empty());
+        assert!(first.checkpoint(room, "stale writer", true).is_err());
+        fresh.checkpoint(room, "new edit", true).unwrap();
+        first.retire().unwrap(); // delayed old window cannot invalidate the new generation
+        assert_eq!(DraftDisk::at(temp.path(), 11).unwrap().open(room), "new edit");
+        assert_eq!(other.open(room), "other owner");
+    }
+
+    #[test]
+    fn wave24_locked_or_corrupt_recovery_never_revives_a_draft_implicitly() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = DraftDisk::at(temp.path(), 9).unwrap();
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(disk.dir.join("checkpoint.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut session = Drafts::default();
+        session.bind(9);
+        session.disk = Some(disk);
+        assert!(session.bind(0));
+        session.bind(0);
+        assert!(session.blocked_recovery.contains(&9));
+        session.bind(9);
+        assert!(session.disk.is_none() && session.text.is_empty());
+        drop(lock);
+        let disk = DraftDisk::at(temp.path(), 9).unwrap();
+        std::fs::write(disk.dir.join("generation-v1"), "broken").unwrap();
+        assert!(DraftDisk::at(temp.path(), 9).is_err());
     }
 
     #[test]

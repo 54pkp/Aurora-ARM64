@@ -5,7 +5,7 @@ import * as jsx from "react/jsx-runtime";
 import * as ReactDOM from "react-dom";
 import {createRoot} from "react-dom/client";
 import {components, move, setView, change, focusFirst, pointer, back as closePopup, RouteParamsContext} from "./ui.jsx";
-import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus} from "./ui/focus.js";
+import {captureRouteFocus,prepareRouteFocus,recoverRouteFocus,setQaFocusReporter,reportQaFocus} from "./ui/focus.js";
 import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import * as transportMod from "./transport.js";
@@ -30,6 +30,7 @@ const sendRpc=message=>{
 const rpc=requests(sendRpc), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
+let qaFocusEnabled=false;
 let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
@@ -820,6 +821,10 @@ async function boot(data){
   started=true;
   const {source,storage,...config}=data;
   context=Object.freeze(config);
+  qaFocusEnabled=config.qaFocusExport===true;
+  if (qaFocusEnabled) setQaFocusReporter(({activeText,activeTab})=>{
+    if (alive && !failed) send({type:"warning",code:"qa_focus",activeText,activeTab});
+  });
   unhookStorage=installStorageSync(storage);
   bind();
   const css=document.createElement("style");css.textContent=style;document.head.appendChild(css);
@@ -836,6 +841,7 @@ async function boot(data){
   render();
   if(!alive||failed)return;
   ready=true;
+  if (qaFocusEnabled) reportQaFocus();
   observer=new MutationObserver(records=>{recoverRouteFocus(records);changed()});
   observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   for(const evt of ["scroll","input","change","focusin","focusout"])document.addEventListener(evt,changed,true);
@@ -863,6 +869,7 @@ let releasedReceipt;
 function release(){
   if(released)return releasedReceipt;
   released=true;
+  if (qaFocusEnabled) {qaFocusEnabled=false;setQaFocusReporter(null);}
   clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastQueue.length=0;toastListeners.clear();
   for(const entry of injectedCss.values())entry.el?.parentNode?.removeChild?.(entry.el);
   injectedCss.clear();

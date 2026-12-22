@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
+const MAX_PREVIEW_CHARS: usize = 160;
 /// Maximum elapsed seconds between consecutive messages from the same sender
 /// on the same local calendar day to collapse into a single visual bubble group.
 pub(super) const BUBBLE_GROUP_WINDOW_SECS: u64 = 300;
@@ -256,6 +257,29 @@ pub(super) fn group_message_bubbles(
     out
 }
 
+/// Common row plan for direct and group transcripts. Both skins use the same
+/// boundaries; a missing timestamp does not imply an epoch date or a new day.
+pub(super) fn transcript_rows(
+    messages: &[(model::SteamId, u64)], now: u64, tz: i64, lang: i18n::Lang,
+) -> Vec<(BubbleGroupMeta, Option<String>)> {
+    group_message_bubbles(messages, tz).into_iter().zip(messages).map(|(meta, &(_, time))| {
+        let separator = if meta.day_changed { format_day_separator_for_lang(time, now, tz, lang) } else { None };
+        (meta, separator)
+    }).collect()
+}
+
+/// Add break opportunities only to the layout, not to the copyable text or URL.
+/// Ordinary prose uses word boundaries. Long unbroken IDs and CJK runs can wrap
+/// at any glyph instead of forcing a bubble wider than its viewport.
+pub(super) fn transcript_layout_job(
+    text: &str, font: egui::FontId, color: egui::Color32, width: f32,
+) -> egui::text::LayoutJob {
+    let width = if width.is_finite() { width.max(1.0) } else { 1.0 };
+    let mut job = egui::text::LayoutJob::simple(sanitize_display_text(text), font, color, width);
+    job.wrap.break_anywhere = job.text.split_whitespace().any(|word| word.chars().nth(63).is_some());
+    job
+}
+
 /// Compute per-corner radius for a chat bubble based on its group position and direction.
 #[allow(dead_code)]
 pub(super) fn bubble_corner_radius(
@@ -292,12 +316,20 @@ pub(super) fn pane_surfaces(steam_skin: bool) -> (egui::Color32, egui::Color32) 
 /// N05.08 privacy-redacted preview helper: redacts non-empty previews when
 /// `hide_chat_previews` is enabled, and sanitizes control/bidi chars otherwise.
 pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
-    let clean = sanitize_display_text(raw);
-    if hide_chat_previews && !clean.trim().is_empty() {
-        i18n::t!("Message preview hidden").to_owned()
-    } else {
-        clean
+    if hide_chat_previews {
+        return if has_display_text(raw) {
+            i18n::t!("Message preview hidden").to_owned()
+        } else { String::new() };
     }
+    // This budget belongs only to a preview, never the opened message or Copy.
+    let clean = sanitize_display_text(raw);
+    let mut out = String::new();
+    let mut chars = clean.split_whitespace().flat_map(|word| {
+        std::iter::once(' ').chain(word.chars())
+    }).skip(1);
+    for ch in chars.by_ref().take(MAX_PREVIEW_CHARS) { out.push(ch); }
+    if chars.next().is_some() { out.pop(); out.push('…'); }
+    out
 }
 
 /// Scene 8 QoL: default Friends focus lands on the first non-collapsed
@@ -369,11 +401,12 @@ pub(super) fn caret_alpha(now: f64, focused: bool, reduced_motion: bool) -> f32 
 
 pub(super) fn is_stripped_control(ch: char) -> bool {
     (ch.is_control() && ch != '\n' && ch != '\t')
-        || matches!(ch, '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        || matches!(ch, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
 pub(super) fn has_display_text(text: &str) -> bool {
-    text.chars().any(|ch| !is_stripped_control(ch))
+    text.chars().any(|ch| !ch.is_whitespace() && !is_stripped_control(ch))
 }
 
 /// Sanitize incoming or formatted chat text for Big Picture layout:
@@ -383,7 +416,7 @@ pub(super) fn sanitize_display_text(raw: &str) -> String {
     let mut needs_clean = false;
     let mut count = 0usize;
     for ch in raw.chars() {
-        if ch == '\r' || is_stripped_control(ch) {
+        if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') || is_stripped_control(ch) {
             needs_clean = true;
             break;
         }
@@ -401,8 +434,8 @@ pub(super) fn sanitize_display_text(raw: &str) -> String {
     let mut truncated = false;
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
+        if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
             if written >= MAX_DISPLAY_CHARS {
@@ -704,7 +737,7 @@ pub(super) fn header(
     bind_draft_view(bp, state);
     if opened {
         enter_draft_target(bp, target);
-        super::chat_invites::returned_to_history(bp, ui);
+        super::chat_invites::returned_to_history(bp, ui, state.steam_id, target);
     }
     if let Some(caret) = bp.drafts.resume() {
         bp.osk.reset_focus();
@@ -1174,6 +1207,27 @@ mod tests {
     }
 
     #[test]
+    fn wave24_shared_transcript_groups_local_days_and_wraps_without_changing_copy() {
+        let day = 25_000 * 86_400;
+        let messages = [(1, day - 1), (1, day), (1, day + 1), (2, day + 2), (2, 0)];
+        let row = transcript_rows(&messages, day + 900, 0, i18n::Lang::English);
+        assert_eq!(row[0].1.as_deref(), Some("Yesterday"));
+        assert_eq!(row[1].1.as_deref(), Some("Today"));
+        assert_eq!(row[1].0.position, BubblePosition::First);
+        assert_eq!(row[2].0.position, BubblePosition::Last);
+        assert!(row[2..].iter().all(|(_, day)| day.is_none()));
+        let long = "星🌙".repeat(80);
+        let raw = format!("{long}\u{2029}x\u{200f}\u{061c}");
+        let job = transcript_layout_job(&raw, egui::FontId::default(), egui::Color32::WHITE, f32::NAN);
+        assert_eq!(job.wrap.max_width, 1.0);
+        assert!(job.wrap.break_anywhere);
+        assert_eq!(job.text, format!("{long}\nx"));
+        assert_eq!(preview_text(&raw, false).chars().count(), MAX_PREVIEW_CHARS);
+        assert!(preview_text(&raw, false).ends_with('…'));
+        assert!(preview_text("\u{2067}\u{200E}\t ", true).is_empty());
+    }
+
+    #[test]
     fn steam_skin_presence_colors_and_bubbles_match_spec() {
         let theme = ui::Theme::default();
         let in_game = model::Persona {
@@ -1258,7 +1312,7 @@ mod tests {
         assert!(!redacted.contains("Secret"));
         assert!(!redacted.contains("1234"));
         assert_eq!(redacted, i18n::t!("Message preview hidden"));
-        assert_eq!(preview_text("   ", true), "   ");
+        assert!(preview_text("   ", true).is_empty());
         assert_eq!(preview_text("hello\0world", false), "helloworld");
 
         // Reduced-motion caret: hidden unfocused, steady 1.0 under reduced motion.

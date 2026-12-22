@@ -2761,7 +2761,8 @@ fn odin3_perceptual_backlight_curve_is_monotonic_and_sublinear() {
         assert!(raw >= prev, "non-monotonic at {pct}%: {raw} < {prev}");
         prev = raw;
         let light = Light { id: panel.clone(), raw, writable: true };
-        assert_eq!(light.percent(), pct);
+        // Anti-blackout floor (raw >= 1) never reports a false 0%.
+        assert_eq!(light.percent(), pct.max(1));
     }
 }
 

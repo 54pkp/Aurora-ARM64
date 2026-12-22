@@ -331,3 +331,105 @@ mod persistence_tests {
         assert!(apply_family_change(&mut owner, FamilyChange::Wake, |_| Ok(())).is_none());
     }
 }
+
+// Projection and presentation of the existing Security rows; never create a new PIN action.
+pub(super) fn gap19_security_order(row: &Row) -> u8 {
+    match row {
+        Row::Info { .. } => 0,
+        Row::Toggle { key, .. } if key == "sec-pin-wake" => 1,
+        Row::Toggle { key, .. } if key == "sec-pin-desktop" => 2,
+        _ => 3,
+    }
+}
+
+// Do not fold a new/unknown warning or action under the local disclosure.
+pub(super) fn w201_security_role(row: &Row) -> u8 {
+    match gap19_security_order(row) {
+        3 if !matches!(gap8_download_key(row), "sec-pin-set" | "sec-pin-lock" | "sec-pin-unlock"
+            | "sec-pin-remove" | "sec-pin-login" | "sec-pin-restrict") => 4,
+        role => role,
+    }
+}
+
+/// Keep native row objects (including their values, focus keys and actions).
+/// Only collapse known page shapes, with one readout and one of each primary switch.
+pub(super) fn project<T>(rows: &mut Vec<T>, open: bool, rank: impl Fn(&T) -> u8) -> bool {
+    let mut counts = [0usize; 4];
+    for row in rows.iter() {
+        let Some(n) = counts.get_mut(usize::from(rank(row))) else { return false; };
+        *n += 1;
+    }
+    rows.sort_by_key(&rank);
+    if counts[..3] != [1, 1, 1] || counts[3] == 0 { return false; }
+    if !open { rows.retain(|row| rank(row) < 3); }
+    true
+}
+
+pub(super) fn summary_height(unit: f32, wrapped_text_height: f32) -> f32 {
+    (84.0 * unit).max(wrapped_text_height + 16.0 * unit)
+}
+
+#[cfg(test)]
+#[test]
+fn w201_projection_preserves_state_order_and_unknown_rows() {
+    let source = [(3, "set", false), (2, "desktop", false), (3, "login", true),
+        (1, "wake", true), (0, "configured", true)];
+    let mut rows = source.to_vec();
+    assert!(project(&mut rows, false, |r| r.0));
+    assert_eq!(rows, [source[4], source[3], source[1]]);
+    let mut rows = source.to_vec();
+    assert!(project(&mut rows, true, |r| r.0));
+    assert_eq!(rows, [source[4], source[3], source[1], source[0], source[2]]);
+    for shape in [vec![0, 0, 1, 2, 3], vec![0, 1, 3], vec![0, 1, 2], vec![0, 1, 2, 4]] {
+        let mut rows = shape.clone();
+        assert!(!project(&mut rows, false, |r| *r));
+        assert_eq!(rows, shape);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w201_security_card_uses_real_frame_height_and_grows_when_wrapped() {
+    assert_eq!(summary_height(1.0, 30.0), 84.0);
+    assert_eq!(summary_height(0.5, 15.0), 42.0);
+    assert_eq!(summary_height(1.0, 98.0), 114.0);
+}
+
+/// The reference card is y262..345 at 1080p; permit growth for translations and real notices.
+pub(super) fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
+    value: &str, open: bool, focused: bool) -> Rect {
+    let inset = 23.0 * unit;
+    let gap = 16.0 * unit;
+    let room = (width - 2.0 * inset - gap).max(2.0);
+    let right_room = (room * 0.40).max(1.0);
+    let left_room = (room - right_room).max(1.0);
+    let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
+    let left = layout_wrapped(p, t!("Choose when to show the lock screen."), w::font(23.0 * unit), ink, left_room, usize::MAX);
+    let legend = format!("{} · {}  {}", value, t!("Local PIN settings"),
+        if open { "−" } else { "+" });
+    let right = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, right_room, usize::MAX);
+    let h = summary_height(unit, left.size().y.max(right.size().y));
+    let r = Rect::from_min_size(at, vec2(width, h));
+    let qp = p.with_clip_rect(r.intersect(p.clip_rect()));
+    qp.rect_filled(r, paint::radius(3.0 * unit), if focused { Color32::from_rgb(56, 58, 65) }
+        else { Color32::from_rgb(35, 38, 46) });
+    qp.galley(pos2(r.left() + inset, r.center().y - left.size().y * 0.5), left, ink);
+    qp.galley(pos2(r.right() - inset - right.size().x, r.center().y - right.size().y * 0.5), right, ink);
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn security_boundary_keeps_unrecognized_real_rows_and_never_activates_them() {
+    let no_op = || act(|_, _, _| panic!("presentation may not execute actions"));
+    let mut rows = vec![
+        toggle("sec-pin-wake", "wake", "", true, no_op()),
+        Row::Info { label: "state".into(), value: "fixture".into() },
+        toggle("sec-pin-desktop", "desktop", "", false, no_op()),
+        toggle("future-warning", "new warning", "", true, no_op()),
+    ];
+    assert!(!project(&mut rows, false, w201_security_role));
+    assert!(matches!(&rows[..], [Row::Toggle { key: wake, on: true, .. }, Row::Info { value, .. },
+        Row::Toggle { key: desktop, on: false, .. }, Row::Toggle { key: future, on: true, .. }]
+        if wake == "sec-pin-wake" && value == "fixture" && desktop == "sec-pin-desktop" && future == "future-warning"));
+}

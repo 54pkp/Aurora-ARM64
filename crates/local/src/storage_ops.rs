@@ -510,6 +510,37 @@ const PROTECTED_PATTERNS: &[&str] = &[
     "*.vdf",
 ];
 
+/// Repair reviews have positive depot evidence, but ownership is not permission
+/// to replace a save. Unknown existing content is always retained by the plan.
+pub fn protected_repair_path(relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/").to_ascii_lowercase();
+    let mut parts = normalized.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if !crate::is_valid_folder_name(part) || part.chars().any(char::is_control)
+            || matches!(part, "userdata" | "compatdata" | "saved" | "save" | "saves" | "savegames"
+                | "savegame" | "savedgames" | "profiles" | "remote" | "steamapps" | "config")
+            || part.starts_with("libraryfolders.vdf") || part.starts_with("appmanifest_") { return true; }
+        if parts.peek().is_none() && (part.ends_with(".sav") || part.ends_with(".save") || part.ends_with(".savegame")
+            || part.ends_with(".acf") || part.ends_with(".vdf") || part.ends_with(".bak")) { return true; }
+    }
+    normalized.is_empty()
+}
+
+/// Reconcile a completed selected-copy removal against the whole same-app list,
+/// not the primary game row. Missing/incomplete scans are never success evidence.
+pub fn selected_copy_reconciled(complete: bool, selected: (&Path, &Path), before: &[(PathBuf, PathBuf)],
+    after: &[(PathBuf, PathBuf)], manifest_present: bool, directory_present: bool) -> bool {
+    if !complete || manifest_present || directory_present { return false; }
+    let target = (selected.0.to_path_buf(), selected.1.to_path_buf());
+    let mut expected = before.to_vec();
+    if expected.iter().filter(|p| *p == &target).count() != 1 { return false; }
+    expected.retain(|p| p != &target);
+    expected.sort();
+    let mut actual = after.to_vec();
+    actual.sort();
+    !expected.windows(2).any(|p| p[0] == p[1]) && actual == expected
+}
+
 /// Returns `true` if `path` matches a protected save, base-game, VDF, or
 /// unsafe traversal path that must NEVER be deleted by cache cleanup.
 pub fn is_path_protected_from_cleanup(path: &Path) -> bool {
@@ -1572,5 +1603,32 @@ mod tests {
         assert_eq!(plan.mount_point, PathBuf::from("/run/media/odin/My SD"));
         assert_eq!(plan.argv, vec!["umount", "--", "/run/media/odin/My SD"]);
         assert!(plan.steam_vdf_untouched);
+    }
+}
+
+#[cfg(test)]
+mod wave24_storage_tests {
+    use super::*;
+    #[test]
+    fn saves_structural_manifests_and_unsafe_components_are_never_repair_targets(){
+        for p in ["../original","../","userdata/42/save.dat","CONFIG/custom","game/SAVED/GAMES/a",
+            "bin/libraryfolders.vdf","appmanifest_42.acf","profile.SAV","foo.vdf","file.BAK",""]{
+            assert!(protected_repair_path(p),"{p}");
+        }
+        assert!(!protected_repair_path("assets/first.dat"));
+    }
+    #[test]
+    fn both_directions_of_dual_library_retirement_reconcile_only_the_selected_copy(){
+        let a=(PathBuf::from("internal"),PathBuf::from("internal/common/game"));
+        let b=(PathBuf::from("card"),PathBuf::from("card/common/game"));let before=[a.clone(),b.clone()];
+        for (sel,keep) in [(&a,&b),(&b,&a)]{
+            assert!(selected_copy_reconciled(true,(&sel.0,&sel.1),&before,std::slice::from_ref(keep),false,false));
+            for (complete,acf,dir) in [(false,false,false),(true,true,false),(true,false,true)]{
+                assert!(!selected_copy_reconciled(complete,(&sel.0,&sel.1),&before,std::slice::from_ref(keep),acf,dir));
+            }
+            assert!(!selected_copy_reconciled(true,(&sel.0,&sel.1),&before,&[],false,false));
+            assert!(!selected_copy_reconciled(true,(&sel.0,&sel.1),&before,&before,false,false));
+            assert!(!selected_copy_reconciled(true,(&sel.0,&sel.1),&[sel.clone(),sel.clone()],&[],false,false));
+        }
     }
 }

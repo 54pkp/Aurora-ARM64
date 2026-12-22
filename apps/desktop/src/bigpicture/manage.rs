@@ -264,6 +264,8 @@ pub(crate) struct GearUninstallRequest {
     pub(crate) app_id: AppId,
     library: PathBuf,
     install_dir: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    volume: Option<local::odin_storage::LibraryId>,
 }
 
 impl GearUninstallRequest {
@@ -273,6 +275,8 @@ impl GearUninstallRequest {
             app_id: game.app_id,
             library: game.library.clone(),
             install_dir: game.install_dir.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            volume: local::odin_storage::scanned_library(&game.library).ok(),
         }
     }
 }
@@ -282,6 +286,10 @@ impl GearUninstallRequest {
 pub struct ManageState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     review: Option<move_ui::Review>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    repair: Option<install::RepairPanel>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retire: Option<install::RetirePanel>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     next_focus: Option<Id>,
     pub(crate) launch: Option<LaunchEdit>,
@@ -349,6 +357,8 @@ impl ManageState {
         {
             return false;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if request.volume != local::odin_storage::scanned_library(&request.library).ok() {return false;}
         self.native_review = Some(request);
         self.property_tab = GamePropertiesTab::InstalledFiles;
         self.confirm_uninstall = true;
@@ -383,7 +393,7 @@ impl ManageState {
         );
         if app_changed {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { self.review = None; self.next_focus = None; }
+            { self.review = None; self.next_focus = None; self.repair = None; }
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
@@ -443,6 +453,17 @@ impl ManageState {
     /// (e.g. `BigPicture::back()`) stay on the Manage page instead of exiting
     /// with destructive flags left armed.
     pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.retire.as_ref().is_some_and(install::RetirePanel::committed) { return true; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.retire = None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(panel) = self.repair.take() {
+            focus.current = Some(Id::unique(("bp-repair-audit", panel.app())));
+            focus.by_pointer = false;
+            focus.pause_frame();
+            return true;
+        }
         #[cfg(target_os = "linux")]
         if let Some(sheet) = self.gap5_tools.take() {
             let target = Id::unique(("bp-manage-compat-tool", sheet.id));
@@ -586,7 +607,18 @@ pub(crate) fn retry_show(
     y: &mut f32,
     width: f32,
 ) -> bool {
-    retry::show(bp, ui, f, id, reviewed, busy, y, width)
+    if reviewed || bp.manage.repair.is_some() {
+        let blocked = busy || progress::worker_active(&f.app.state, id)
+            || f.app.state.playing == Some(id) || f.app.state.launching == Some(id);
+        if move_ui::missing_source_before_actions(bp, ui, f, id, blocked, y, width) {
+            bp.manage.repair = None;
+            return true;
+        }
+        return install::repair_review(bp, ui, f, id, blocked, y, width);
+    }
+    // An ordinary failed transfer can still use Retry. A verify report never
+    // flows into its whole-game Update action.
+    retry::show(bp, ui, f, id, false, busy, y, width)
 }
 
 #[cfg(target_os = "linux")]
@@ -709,17 +741,49 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         bp.focus.by_pointer = false;
         f.view.top() - scroll.pos
     } else { top };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.manage.confirm_uninstall || bp.manage.retire.is_some() {
+        return install::retirement(bp,ui,f,top,id);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let opened_copy = bp.installation(f.app,id).cloned().map(|g|{
+        let volume=local::odin_storage::scanned_library(&g.library).ok(); (g,volume)
+    });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (top,extra_height)=if bp.slot.active(id) && opened_copy.as_ref().is_some_and(|(g,_)|
+        !f.app.local.games.iter().any(|p|p.app_id==id && p.library==g.library && p.install_dir==g.install_dir)) {
+        let shifted=install::secondary_retirement_row(bp,ui,f,id,top);
+        if bp.manage.confirm_uninstall {
+            bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
+            if bp.manage.retire.is_none(){bp.manage.cancel_inline_confirm(&mut bp.focus);}
+            return f.view.height();
+        }
+        (shifted,shifted-top)
+    }else{(top,0.0)};
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let extra_height=0.0;
     let height = if bp.is_steam_skin() {
         super::steam_ui::game_menus::draw_properties(bp, ui, f, top, id)
     } else {
         draw_aurora_properties(bp, ui, f, top, id)
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.manage.confirm_uninstall {
+        // Capture before a subsequent scan can nominate a different primary.
+        // The original skin only opened its Cancel-default sheet in this pass.
+        bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
+        if bp.manage.retire.is_none() {
+            bp.manage.cancel_inline_confirm(&mut bp.focus);
+            f.actions.push(extensions::Action::Toast(t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries.").into()));
+        }
+        ui.ctx().request_repaint();
+    }
     if let Some((_, _, row, _)) = back && bp.focus.exists(row) {
         bp.focus.current = Some(row);
         bp.preferred = Some(row);
         bp.focus.moved = false; // Host reveal must not scroll an already restored opener.
     }
-    height
+    height + extra_height
 }
 
 /// Native review uses the normal warning and pills; only its disclosure scrolls.
@@ -942,7 +1006,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let row_step = row_h + (8.0 * s).max(6.0);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if retry::show(bp, ui, f, id, snap.verify_report.is_some_and(|(_, _, healthy)| !healthy), op_busy, &mut y, width) {
+    if retry_show(bp, ui, f, id, snap.verify_report.is_some_and(|(_, _, healthy)| !healthy), op_busy, &mut y, width) {
         return y - top;
     }
 

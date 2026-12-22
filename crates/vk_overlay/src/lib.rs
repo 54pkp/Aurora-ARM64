@@ -38,11 +38,8 @@ mod layer {
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Instant;
 
-    #[derive(Clone, Copy)]
-    enum SurfaceTarget {
-        X11(u64),
-        Wayland,
-    }
+    // WSI handles are scoped to their VkInstance, not the process.
+    type SurfaceKey = (usize, VkSurfaceKHR);
 
     struct QueueInfo {
         gate: Arc<Mutex<()>>,
@@ -74,7 +71,7 @@ mod layer {
 
     type ChainKey = (usize, VkSwapchainKHR);
     struct Entry {
-        surface: VkSurfaceKHR,
+        surface: SurfaceKey,
         retired: AtomicBool,
         state: Mutex<SwapchainState>,
     }
@@ -85,10 +82,32 @@ mod layer {
     struct Swapchains {
         live: HashMap<ChainKey, Arc<Entry>>,
         retired: HashMap<ChainKey, Arc<Entry>>,
+        input_owner: Option<ChainKey>,
     }
 
     impl Swapchains {
+        fn release_input(&mut self, key: ChainKey) {
+            if self.input_owner == Some(key) {
+                self.input_owner = None;
+                input::set_surface(None);
+            }
+        }
+
+        fn publish_input(&mut self, key: ChainKey, entry: &Arc<Entry>, target: SurfaceKind) {
+            // A present may have cloned the entry just before retirement.
+            // Never republish it, even if the driver has recycled its handle.
+            if self.input_owner != Some(key)
+                && self.live.get(&key).is_some_and(|live| Arc::ptr_eq(live, entry))
+            {
+                let same_surface = self.input_owner.and_then(|old| self.live.get(&old))
+                    .is_some_and(|old| old.surface == entry.surface);
+                self.input_owner = Some(key);
+                if !same_surface { input::set_surface(Some(target)); }
+            }
+        }
+
         fn retire(&mut self, key: ChainKey) {
+            self.release_input(key);
             if let Some(entry) = self.live.remove(&key) {
                 entry.retired.store(true, Ordering::Release);
                 self.retired.insert(key, entry);
@@ -96,12 +115,13 @@ mod layer {
         }
 
         fn take(&mut self, key: ChainKey) -> Option<Arc<Entry>> {
+            self.release_input(key);
             let entry = self.live.remove(&key).or_else(|| self.retired.remove(&key))?;
             entry.retired.store(true, Ordering::Release);
             Some(entry)
         }
 
-        fn retire_surface(&mut self, surface: VkSurfaceKHR) {
+        fn retire_surface(&mut self, surface: SurfaceKey) {
             let keys: Vec<_> = self.live.iter().filter_map(|(&k, e)| (e.surface == surface).then_some(k)).collect();
             for key in keys { self.retire(key); }
         }
@@ -135,7 +155,7 @@ mod layer {
     static INSTANCES: LazyLock<Mutex<HashMap<usize, InstanceDispatch>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static DEVICES: LazyLock<Mutex<HashMap<usize, DeviceState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static QUEUES: LazyLock<Mutex<HashMap<usize, QueueInfo>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    static SURFACES: LazyLock<Mutex<HashMap<VkSurfaceKHR, SurfaceTarget>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static SURFACES: LazyLock<Mutex<HashMap<SurfaceKey, SurfaceKind>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static SWAPCHAINS: LazyLock<Mutex<Swapchains>> = LazyLock::new(|| Mutex::new(Swapchains::default()));
     static FPS: LazyLock<Mutex<Option<FpsTracker>>> = LazyLock::new(|| Mutex::new(None));
     static LAST_FPS: AtomicU32 = AtomicU32::new(0);
@@ -253,7 +273,7 @@ mod layer {
         if res == VK_SUCCESS && !p_create_info.is_null() && !p_surface.is_null() {
             let win = unsafe { (*p_create_info).window as u64 };
             let surf = unsafe { *p_surface };
-            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert(surf, SurfaceTarget::X11(win));
+            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert((key, surf), SurfaceKind::X11(win));
         }
         res
     }
@@ -271,7 +291,7 @@ mod layer {
         if res == VK_SUCCESS && !p_create_info.is_null() && !p_surface.is_null() {
             let win = unsafe { (*p_create_info).window as u64 };
             let surf = unsafe { *p_surface };
-            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert(surf, SurfaceTarget::X11(win));
+            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert((key, surf), SurfaceKind::X11(win));
         }
         res
     }
@@ -288,7 +308,7 @@ mod layer {
         let res = unsafe { f(instance, p_create_info, p_allocator, p_surface) };
         if res == VK_SUCCESS && !p_surface.is_null() {
             let surf = unsafe { *p_surface };
-            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert(surf, SurfaceTarget::Wayland);
+            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert((key, surf), SurfaceKind::Wayland);
         }
         res
     }
@@ -298,9 +318,10 @@ mod layer {
         surface: VkSurfaceKHR,
         p_allocator: *const c_void,
     ) {
-        SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface);
-        SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface);
         let key = unsafe { dispatch_key(instance) };
+        let surface_key = (key, surface);
+        SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface_key);
+        SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface_key);
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.destroy_surface);
         if let Some(f) = f {
             unsafe { f(instance, surface, p_allocator) };
@@ -462,10 +483,15 @@ mod layer {
         // Remove matching swapchains under the map lock, then destroy their renderers outside it.
         let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).take_device(key);
         for entry in removed { teardown(entry); }
-        QUEUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, info| info.device_key != key);
         let state = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(state) = state {
-            unsafe { (state.dd.destroy_device)(device, p_allocator) };
+            // Renderer teardown above may wait on an individual queue. Do not
+            // acquire all its gates until those renderer drops have completed.
+            with_device_queues(key, || {
+                // Remove old gates before the downstream driver recycles any handles.
+                QUEUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, info| info.device_key != key);
+                unsafe { (state.dd.destroy_device)(device, p_allocator) }
+            });
         }
     }
 
@@ -481,6 +507,7 @@ mod layer {
             unsafe { f(device, queue_family_index, queue_index, p_queue) };
             if !p_queue.is_null() {
                 let q = unsafe { *p_queue } as usize;
+                if q == 0 { return; }
                 QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(q).or_insert_with(|| QueueInfo { gate: Arc::default(), family: queue_family_index, device_key: key });
             }
         }
@@ -497,6 +524,7 @@ mod layer {
             unsafe { f(device, p_queue_info, p_queue) };
             if !p_queue.is_null() && !p_queue_info.is_null() {
                 let q = unsafe { *p_queue } as usize;
+                if q == 0 { return; }
                 let fam = unsafe { (*p_queue_info).queueFamilyIndex };
                 QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(q).or_insert_with(|| QueueInfo { gate: Arc::default(), family: fam, device_key: key });
             }
@@ -548,7 +576,7 @@ mod layer {
             let sw = unsafe { *p_swapchain };
             if sw != 0 {
                 SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).live.insert((dev_key, sw), Arc::new(Entry {
-                    surface: ci.surface,
+                    surface: (inst_key, ci.surface),
                     retired: AtomicBool::new(false),
                     state: Mutex::new(SwapchainState {
                         device, device_key: dev_key, format: ci.imageFormat,
@@ -649,11 +677,10 @@ mod layer {
                 return None;
             }
 
-            if let Some(&target) = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&sw_entry.surface) {
-                input::set_surface(match target {
-                    SurfaceTarget::X11(win) => SurfaceKind::X11(win),
-                    SurfaceTarget::Wayland => SurfaceKind::Wayland,
-                });
+            let target = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&sw_entry.surface).copied();
+            if let Some(target) = target {
+                SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner())
+                    .publish_input((dev_key, sw_handle), &sw_entry, target);
             }
             input::ensure_started();
             net::shared().update_size(sw.width, sw.height);
@@ -760,6 +787,44 @@ mod layer {
                 unsafe { *p.pResults = VK_ERROR_OUT_OF_DATE_KHR; *p.pResults.add(1) = VK_SUCCESS; }
                 VK_ERROR_OUT_OF_DATE_KHR
             } else { VK_SUCCESS }
+        }
+
+        #[test]
+        fn device_idle_gates_are_ordered_unique_and_exclude_other_devices() {
+            let a: Arc<Mutex<()>> = Arc::default();
+            let b: Arc<Mutex<()>> = Arc::default();
+            let other: Arc<Mutex<()>> = Arc::default();
+            let mut queues = HashMap::new();
+            for (raw, dev, gate) in [(8, 1, &a), (2, 2, &other), (4, 1, &b), (9, 1, &a)] {
+                queues.insert(raw, QueueInfo { family: 0, device_key: dev, gate: gate.clone() });
+            }
+            let gates = device_gates(&queues, 1);
+            assert_eq!(gates.len(), 2);
+            assert!(Arc::as_ptr(&gates[0]) < Arc::as_ptr(&gates[1]));
+            assert!(gates.iter().all(|g| !Arc::ptr_eq(g, &other)));
+        }
+
+        #[test]
+        fn surface_retirement_is_instance_scoped_and_device_drain_is_idempotent() {
+            let mut chains = Swapchains::default();
+            let make = |instance| Arc::new(Entry {
+                surface: (instance, 99), retired: AtomicBool::new(false),
+                state: Mutex::new(SwapchainState {
+                    device: ptr::null_mut(), device_key: 7, format: 0, can_copy_src: false,
+                    width: 0, height: 0, renderer: None, init_failed: false,
+                }),
+            });
+            let a = make(1);
+            let b = make(2);
+            chains.live.insert((7, 10), a.clone());
+            chains.live.insert((8, 10), b.clone());
+            chains.retire_surface((1, 99));
+            chains.retire_surface((1, 99));
+            assert!(a.retired.load(Ordering::Acquire));
+            assert!(!b.retired.load(Ordering::Acquire));
+            assert_eq!(chains.take_device(7).len(), 1);
+            assert!(chains.take_device(7).is_empty());
+            assert!(chains.take((8, 10)).is_some());
         }
 
         #[test]
@@ -886,11 +951,22 @@ mod layer {
         let key = unsafe { dispatch_key(device) };
         let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|s| s.dd.device_wait_idle);
         let Some(f) = f else { return -3 };
-        let mut gates: Vec<_> = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).iter()
-            .filter(|(_, q)| q.device_key == key).map(|(&raw, q)| (raw, q.gate.clone())).collect();
-        gates.sort_unstable_by_key(|(raw, _)| *raw);
-        let _guards: Vec<_> = gates.iter().map(|(_, gate)| gate.lock().unwrap_or_else(|e| e.into_inner())).collect();
-        unsafe { f(device) }
+        with_device_queues(key, || unsafe { f(device) })
+    }
+
+    // Snapshot before blocking. No driver or entry teardown runs under the queue
+    // registry lock, and overlapping idle/destroy operations take gates in one order.
+    fn with_device_queues<T>(key: usize, f: impl FnOnce() -> T) -> T {
+        let gates = device_gates(&QUEUES.lock().unwrap_or_else(|e| e.into_inner()), key);
+        let _guards: Vec<_> = gates.iter().map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner())).collect();
+        f()
+    }
+
+    fn device_gates(queues: &HashMap<usize, QueueInfo>, key: usize) -> Vec<Arc<Mutex<()>>> {
+        let mut gates: Vec<_> = queues.values().filter(|q| q.device_key == key).map(|q| q.gate.clone()).collect();
+        gates.sort_unstable_by_key(|gate| Arc::as_ptr(gate) as usize);
+        gates.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        gates
     }
 
     fn queue_proc(name: &[u8]) -> Option<*const ()> {

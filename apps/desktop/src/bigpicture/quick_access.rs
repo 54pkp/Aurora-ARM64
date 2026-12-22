@@ -593,6 +593,22 @@ impl QuickAccess {
         }
     }
 
+    /// Read without changing focus, requesting input or waking any plugin.
+    pub(super) fn qa_snapshot(&self) -> (Section,Option<Id>,Option<Rect>,Option<String>) {
+        if self.closing.is_some() {return (self.section,None,None,None);}
+        #[cfg(target_os="linux")]
+        if self.section==Section::Decky && self.decky.editing(){return (self.section,None,None,None);}
+        let f=self.active_focus();
+        #[cfg(target_os="linux")]
+        let plugin=if self.section==Section::Decky && !self.help_active && !self.decky.editing() &&
+            self.decky.subpage_default_focus()==Some(qa_id("decky-back")) {
+            super::qa_state::qa_decky_plugin()
+        }else{None};
+        #[cfg(not(target_os="linux"))]
+        let plugin=None;
+        (self.section,f.current,f.focused().map(|f|f.0),plugin)
+    }
+
     fn active_focus(&self) -> &Focus {
         if self.help_active {
             &self.help_state.focus

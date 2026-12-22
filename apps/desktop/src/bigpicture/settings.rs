@@ -16,6 +16,9 @@ use gap1a::rail::{
     steam_settings_paint_layout, steam_settings_heading_geometry,
     paint_steam_settings_columns, paint_unavailable_settings_category,
 };
+/// Stateless settings presentation. Its implementations live in the existing Steam settings-pages
+/// module, not in a second renderer. Keep legacy entry points for callers shared by both skins.
+struct SettingsPageLayout;
 mod account;
 use account::*;
 pub(crate) use account::{
@@ -57,8 +60,9 @@ use system::{
     recording_mode_label, recording_quality_label, format_clock_diag_status, bluetooth_overview_cache,
     internet_account_row, draw_cached_network_details, internet_wifi_notice, aurora_default_wifi_rows,
 };
+pub(super) use display::{persist_display_color_parts, report_display_color_save};
 use display::{
-    save_display_color_to_path, load_accessibility_from_disk,
+    display_color_labels, load_accessibility_from_disk,
     ensure_display_color_loaded, accessibility_rows,
     DISPLAY_COLOR_DISCLOSURE, display_color_group_member,
 };
@@ -90,10 +94,13 @@ use downloads::{
     summarize_libraries, format_storage_detail, usable_storage_cache, storage_top_app_rows,
     open_storage_top_app_with, storage_details_entry_row, storage_details_view,
 };
-use security::family_pin_rows;
+use security::{family_pin_rows, w201_security_role, w201_security_summary};
+#[cfg(test)]
+use security::{self as gap19_presentation, gap19_security_order};
 #[cfg(test)]
 use display::{
-    steam_display_rows, steam_display_with_color_disclosure, load_display_color_from_path,
+    steam_display_rows, steam_display_with_color_disclosure, load_display_color_from_path, save_display_color_to_path,
+    DisplayColorPersist, DISPLAY_COLOR_FILENAME, display_color_action_field,
     dock_scaling_label, display_resolution_rows,
 };
 #[cfg(test)]
@@ -319,14 +326,6 @@ struct BluetoothProbeSnapshot {
     available: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct DisplayColorPersist {
-    color_settings: color_pass::DisplayColorSettings,
-    night_mode: display_ergonomics::NightModeConfig,
-}
-
-const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
 const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 const STORAGE_PREFS_FILENAME: &str = "storage_prefs.json";
@@ -340,67 +339,77 @@ fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-pub(super) fn persist_display_color_parts(
-    color_settings: color_pass::DisplayColorSettings,
-    night_mode: display_ergonomics::NightModeConfig,
-) -> std::io::Result<()> {
-    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    let data = DisplayColorPersist {
-        color_settings,
-        night_mode,
-    };
-    save_display_color_to_path(&path, &data)
+pub(crate) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
+    SettingsPageLayout::steam_rail_width(total_w, s)
 }
-
-/// The live display setting is already applied. Only persistence changes the notice.
-pub(super) fn report_display_color_save(result: std::io::Result<()>, actions: &mut Vec<Action>) -> bool {
-    if let Err(err) = result {
-        tracing::warn!(kind = ?err.kind(), "failed to persist display color and night mode settings");
-        actions.push(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
-        return false;
-    }
-    true
+pub(crate) fn nav_column_width(total_w: f32, s: f32) -> f32 {
+    SettingsPageLayout::nav_column_width(total_w, s)
 }
-
-#[test]
-fn display_color_parts_returns_io_failure_and_emits_one_toast() {
-    // The preview root is process-wide. Run only this case in a child so no
-    // other test or real profile can see the fixture, on Windows or Unix.
-    const CHILD: &str = "AURORA_DISPLAY_COLOR_SAVE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = concat!(module_path!(), "::display_color_parts_returns_io_failure_and_emits_one_toast");
-        let name = name.split_once("::").unwrap().1; // libtest omits the crate name
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success() && stdout.contains("1 passed"),
-            "isolated test did not pass: {stdout} {}", String::from_utf8_lossy(&child.stderr));
-        return;
-    }
-    let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
-        .unwrap().expect("isolated preview profile");
-    assert_eq!(client::store::config_dir(), profile.path());
-    let path = profile.path().join(DISPLAY_COLOR_FILENAME);
-    let mut actions = Vec::new();
-    let mut color = color_pass::DisplayColorSettings::default();
-    let mut night = display_ergonomics::NightModeConfig::default();
-    assert!(report_display_color_save(persist_display_color_parts(color, night), &mut actions));
-    assert!(actions.is_empty());
-    let previous = std::fs::read(&path).unwrap();
-
-    // An existing directory at the atomic writer's next temporary filename fails
-    // even as root / Administrator and never truncates the prior good config.
-    std::fs::create_dir(path.with_extension(format!("{}.1.tmp", std::process::id()))).unwrap();
-    color.set_temperature_k(4200);
-    night.enabled = true;
-    let write = persist_display_color_parts(color, night);
-    assert!(write.is_err());
-    assert!(!report_display_color_save(write, &mut actions));
-    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
-        if message == t!("Settings applied for this session, but failed to save to disk.")));
-    assert_eq!(std::fs::read(path).unwrap(), previous);
-    assert_eq!(color.temperature_k, 4200);
-    assert!(night.enabled);
+fn default_settings_columns(view: Rect, pad: f32, scale: f32) -> (Rect, Rect) {
+    SettingsPageLayout::default_settings_columns(view, pad, scale)
+}
+fn settings_detail_row(span: egui::Rangef, top: f32, height: f32, scale: f32) -> Rect {
+    SettingsPageLayout::settings_detail_row(span, top, height, scale)
+}
+fn settings_picker_fits(screen: Rect, scale: f32) -> bool {
+    SettingsPageLayout::settings_picker_fits(screen, scale)
+}
+pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
+    SettingsPageLayout::compute_row_height(label_h, note_h, has_note, s)
+}
+fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
+    SettingsPageLayout::steam_field_height(label_h, note_h, has_note, s)
+}
+fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
+    SettingsPageLayout::steam_settings_control_scale(scale, launcher)
+}
+fn steam_settings_card_gap(s: f32) -> f32 {
+    SettingsPageLayout::steam_settings_card_gap(s)
+}
+pub(crate) fn resolve_row_focus(current: Option<Id>, rendered: &[Id], fallback_index: Option<usize>) -> Option<Id> {
+    SettingsPageLayout::resolve_row_focus(current, rendered, fallback_index)
+}
+fn layout_wrapped(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, max_width: f32, max_rows: usize) -> std::sync::Arc<egui::Galley> {
+    SettingsPageLayout::layout_wrapped(painter, text, font, color, max_width, max_rows)
+}
+fn launcher_settings_unit(screen: Rect, view: Rect, scale: f32) -> Option<f32> {
+    SettingsPageLayout::launcher_settings_unit(screen, view, scale)
+}
+fn follow_row(paused: &mut Option<Id>, row: Option<(Id, f32, f32)>, manual: bool, navigating: bool) -> Option<(f32, f32)> {
+    SettingsPageLayout::follow_row(paused, row, manual, navigating)
+}
+fn adjust_first_row_reveal(reveal: Option<(f32, f32)>, focused: Option<Id>, first_row: Option<(Id, f32, f32)>, view: f32) -> Option<(f32, f32)> {
+    SettingsPageLayout::adjust_first_row_reveal(reveal, focused, first_row, view)
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn steam_system_group_rect(origin: egui::Pos2, width: f32, scale: f32) -> Rect {
+    SettingsPageLayout::steam_system_group_rect(origin, width, scale)
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn layout_steam_system_status(p: &Painter, label: &str, value: &str, width: f32, scale: f32) -> SteamSystemStatus {
+    SettingsPageLayout::layout_steam_system_status(p, label, value, width, scale)
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_steam_system_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
+    SettingsPageLayout::paint_steam_system_status(p, row, status)
+}
+fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
+    SettingsPageLayout::steam_wrapped_info_row_height(label_h, value_h, s)
+}
+fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
+    SettingsPageLayout::settings_action_card_height(label_h, scale)
+}
+fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
+    SettingsPageLayout::settings_action_field(row, scale)
+}
+fn paint_settings_action_field(p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>, title_color: Color32, button: &str, focused: bool, s: f32) {
+    SettingsPageLayout::paint_settings_action_field(p, field, leading_icon, title, title_color, button, focused, s)
+}
+fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
+    SettingsPageLayout::steam_step_value_font(steam_skin, scale)
+}
+fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -> f32 {
+    SettingsPageLayout::gap2_system_card_height(measured, control_scale, time_zone)
 }
 
 /// What Big Picture's settings remember while open (including cached probes).
@@ -846,10 +855,6 @@ const RECORDING_QUALITIES: [recording::RecordingQuality; 3] = [
 ];
 const RECORDING_BUFFER_STEPS_MIN: [u16; 7] = [5, 15, 30, 45, 60, 90, 120];
 const RECORDING_STORAGE_STEPS_GB: [u16; 7] = [1, 4, 8, 16, 32, 48, 64];
-const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
-    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
-];
-const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
 const AUDIO_OUTPUT_KINDS: [audio_mixer::AudioDeviceKind; 5] = [
     audio_mixer::AudioDeviceKind::BuiltInSpeakers,
     audio_mixer::AudioDeviceKind::WiredHeadphones,
@@ -871,15 +876,6 @@ pub(crate) fn disabled_toggle_toast(note: &str) -> String {
         t!("This setting is currently locked and cannot be changed.")
         .to_string()
     }
-}
-
-/// PagedSettingsDialog (sp.css 91371): use the 20vw column, with a 240 logical
-/// px minimum. On very narrow/high-zoom windows, preserve the detail pane.
-pub(crate) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
-    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
-    // total_w is already in viewport points: only the CSS px minimum scales.
-    (total_w * 0.20).max(steam_skin_settings::MIN_RAIL_WIDTH * s).min(total_w * 0.34)
 }
 
 const SPEEDS_KBPS: [u32; 7] = [1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
@@ -1044,121 +1040,6 @@ pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
 // Recording sliders represent persistent limits, not cyclic menu choices. Row
 // activation and focus changes are deliberately not value-editing inputs.
 
-/// Responsive section rail width: keeps Chinese and English section names
-/// readable while preserving right-column space at 150% UI scale.
-pub(crate) fn nav_column_width(total_w: f32, s: f32) -> f32 {
-    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
-    let max_w = (total_w * 0.32).min(380.0 * s);
-    let min_w = (240.0 * s).min(max_w);
-    (total_w * 0.26).clamp(min_w, max_w)
-}
-
-/// AuroraDefault keeps its usual rail, 30px gutter and capped content width when
-/// there is room. In a narrow resize, padding and gutter yield to the actual pane.
-fn default_settings_columns(view: Rect, pad: f32, scale: f32) -> (Rect, Rect) {
-    let s = primitives::sanitize_scale(scale);
-    let pad = pad.max(0.0).min(view.width().max(0.0) * 0.12);
-    let left = view.left() + pad;
-    let inner = (view.width() - 2.0 * pad).max(0.0);
-    let nav = nav_column_width(inner, s);
-    let remaining = (inner - nav).max(0.0);
-    let gap = (30.0 * s).min(remaining * 0.25);
-    let x = left + nav + gap;
-    let width = (remaining - gap).min(1120.0 * s);
-    (
-        Rect::from_min_max(pos2(left, view.top()), pos2(left + nav, view.bottom())),
-        Rect::from_min_max(pos2(x, view.top()), pos2(x + width, view.bottom())),
-    )
-}
-
-/// Shared by the read-only network and storage detail pages so their rows
-/// and controller/pointer targets use the same content span and height floor.
-fn settings_detail_row(span: egui::Rangef, top: f32, height: f32, scale: f32) -> Rect {
-    Rect::from_min_max(
-        pos2(span.min, top),
-        pos2(span.max.max(span.min), top + paint::row_height(height, scale)),
-    )
-}
-
-/// A clipped picker must still have room for its header and one selectable row.
-fn settings_picker_fits(screen: Rect, scale: f32) -> bool {
-    let s = primitives::sanitize_scale(scale);
-    primitives::rect_is_finite(screen) && screen.width() >= 120.0 * s && screen.height() >= 135.0 * s
-}
-
-/// Compute row height from wrapped label and note heights so multi-line
-/// Chinese labels and descriptions never clip or truncate at 150% scale.
-pub(crate) fn compute_row_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
-    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let min_h = (if has_note { 98.0 } else { 76.0 } * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-    let content_h = if has_note {
-        16.0 * s + label_h + 6.0 * s + note_h + 16.0 * s
-    } else {
-        18.0 * s + label_h + 18.0 * s
-    };
-    content_h.max(min_h)
-}
-
-/// Described Steam fields fit a 40px control plus 12px above/below it.
-/// Short single-line rows keep their own density and absolute hit floor.
-fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 {
-    let content = label_h + if has_note { 6.0 * s + note_h } else { 0.0 };
-    let (padding, minimum) = if has_note {
-        let reference = steam_settings_reference_scale(s);
-        (2.0 * steam_skin_settings::SETTINGS_FIELD_PAD * reference, 64.0 * reference)
-    } else {
-        (20.0 * s, 48.0 * s)
-    };
-    (padding + content).max(minimum).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-}
-
-/// Use the rail/selector calibration only for matching Steam launcher fields.
-/// In-game Settings keeps its existing density and AuroraDefault never uses it.
-fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
-    if launcher {
-        primitives::sanitize_scale(steam_settings_reference_scale(scale))
-    } else {
-        primitives::sanitize_scale(scale)
-    }
-}
-
-fn steam_settings_card_gap(s: f32) -> f32 {
-    steam_skin_settings::SETTINGS_CARD_GAP * steam_settings_reference_scale(s)
-}
-
-/// Preserve gamepad focus inside the right-hand settings pane across value,
-/// scale, theme, and hint updates, falling back to the nearest surviving row
-/// if a conditional or theme-option row disappears.
-pub(crate) fn resolve_row_focus(
-    current: Option<Id>,
-    rendered: &[Id],
-    fallback_index: Option<usize>,
-) -> Option<Id> {
-    if let Some(id) = current && rendered.contains(&id) {
-        return Some(id);
-    }
-    if rendered.is_empty() {
-        return None;
-    }
-    let idx = fallback_index.unwrap_or(0).min(rendered.len() - 1);
-    Some(rendered[idx])
-}
-
-fn layout_wrapped(
-    painter: &egui::Painter,
-    text: &str,
-    font: egui::FontId,
-    color: Color32,
-    max_width: f32,
-    max_rows: usize,
-) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
-    job.wrap.max_rows = max_rows;
-    job.wrap.overflow_character = Some('…');
-    painter.layout_job(job)
-}
-
 /// Flip one of the app's on/off settings.
 fn flag(get: fn(&mut AppFlags) -> &mut bool) -> Act {
     act(move |_, f, _| {
@@ -1239,17 +1120,6 @@ fn action_row(key: &str, icon: &'static str, label: &str, action: Act) -> Row {
     Row::Button { key: key.into(), icon, label: label.into(), danger: false, checked: false, act: action }
 }
 
-/// A Steam launcher surface may use these metrics on any device or aspect ratio.
-/// Keep accessible and in-game layouts separate. No device, DPI, or reference-size gate.
-fn launcher_settings_unit(screen: Rect, view: Rect, scale: f32) -> Option<f32> {
-    if !screen.is_finite() || !screen.is_positive() || !view.is_finite()
-        || !view.is_positive() || !scale.is_finite() || scale <= 0.0 { return None; }
-    let available = view.intersect(screen);
-    if !available.is_positive() { return None; }
-    let unit = (available.width() / 1920.0).min(screen.height() / 1080.0).min(scale);
-    (unit.is_finite() && unit > 0.0).then_some(unit)
-}
-
 pub(super) fn gap7_view_unit(bp: &mut BigPicture, ctx: &egui::Context, view: Rect, scale: f32) -> Option<f32> {
     if !bp.is_steam_skin() || bp.in_game() { return None; }
     let unit = launcher_settings_unit(ctx.content_rect(), view, scale)?;
@@ -1300,73 +1170,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsColumnMove { Stay, ReturnToRail, EnterRows }
 
-fn settings_column_move(
-    dir: Option<Dir>, source: Option<Id>, source_is_nav: bool, rows: &[Id],
-    step_left: bool, root: bool,
-) -> SettingsColumnMove {
-    if !root { return SettingsColumnMove::Stay; }
-    match (dir, source) {
-        (Some(Dir::Left), Some(id)) if !step_left
-            && (rows.contains(&id) || (!source_is_nav && !super::is_bar_id(id))) =>
-                SettingsColumnMove::ReturnToRail,
-        (Some(Dir::Right), Some(_)) if source_is_nav => SettingsColumnMove::EnterRows,
-        _ => SettingsColumnMove::Stay,
-    }
-}
-
 fn nav_id(i: usize) -> Id {
     Id::unique(("bp-set-nav", i))
-}
-
-/// Keep an assigned row visible through resizes and asynchronous row changes.
-/// A wheel, stick or pointer can deliberately scroll away from that row.
-fn follow_row(
-    paused: &mut Option<Id>,
-    row: Option<(Id, f32, f32)>,
-    manual: bool,
-    navigating: bool,
-) -> Option<(f32, f32)> {
-    let Some((id, top, bottom)) = row else {
-        *paused = None;
-        return None;
-    };
-    if navigating || *paused != Some(id) {
-        *paused = None;
-    }
-    if manual {
-        *paused = Some(id);
-    }
-    paused.is_none().then_some((top, bottom))
-}
-
-/// When focus returns to the first actionable row, extend the reveal span to
-/// `0.0` so leading non-focusable `Row::Info` cards above it are never clipped
-/// at the top edge—provided `0.0..=bottom` fits within the viewport.
-fn adjust_first_row_reveal(
-    reveal: Option<(f32, f32)>,
-    focused: Option<Id>,
-    first_row: Option<(Id, f32, f32)>,
-    view: f32,
-) -> Option<(f32, f32)> {
-    let (a, b) = reveal?;
-    if let Some((first_id, _, _)) = first_row
-        && focused == Some(first_id)
-        && a > 0.0
-        && b.is_finite()
-        && view.is_finite()
-        && b <= view
-    {
-        return Some((0.0, b));
-    }
-    Some((a, b))
-}
-
-/// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
-/// label + multi-line value) while preserving the minimum row/touch height.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn steam_system_group_rect(origin: egui::Pos2, width: f32, scale: f32) -> Rect {
-    let s = primitives::sanitize_scale(scale);
-    Rect::from_min_size(origin + vec2(0.0, 24.0 * s), vec2(width, 24.0 * s))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1379,77 +1184,6 @@ struct SteamSystemStatus {
     stacked: bool,
     gap: f32,
     height: f32,
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn layout_steam_system_status(
-    p: &Painter, label: &str, value: &str, width: f32, scale: f32,
-) -> SteamSystemStatus {
-    let s = primitives::sanitize_scale(scale);
-    let pad = steam_skin_settings::settings_field_inset(width, s);
-    let inner = (width - 2.0 * pad).max(1.0);
-    let stacked = !value.is_empty() && inner < 320.0 * s;
-    let gap = if stacked { 4.0 * s } else { 16.0 * s };
-    let (label_width, value_width) = if value.is_empty() {
-        (inner, 0.0)
-    } else if stacked {
-        (inner, inner)
-    } else {
-        let value_width = inner * 0.50;
-        ((inner - value_width - gap).max(1.0), value_width)
-    };
-    let layout = |text: &str, col, max_width, max_rows, break_anywhere| {
-        let mut job = egui::text::LayoutJob::simple(text.into(), w::font(16.0 * s), col, max_width);
-        job.wrap.max_rows = max_rows;
-        job.wrap.break_anywhere = break_anywhere;
-        job.wrap.overflow_character = Some('…');
-        p.layout_job(job)
-    };
-    let label = layout(label, steam_skin_settings::COLOR_SETTING_LABEL, label_width, 2, true);
-    let value = (!value.is_empty()).then(|| {
-        layout(value, steam_skin_settings::COLOR_SETTING_SECONDARY, value_width, if stacked { 4 } else { 3 }, false)
-    });
-    let label_h = label.size().y;
-    let value_h = value.as_ref().map_or(0.0, |g| g.size().y);
-    let content_h = if stacked { label_h + gap + value_h } else { label_h.max(value_h) };
-    let height = (content_h + 22.0 * s).max(47.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-    SteamSystemStatus { label, value, pad, label_width, value_width, stacked, gap, height }
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn paint_steam_system_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
-    let label_h = status.label.size().y;
-    let left = row.left() + status.pad;
-    let right = row.right() - status.pad;
-    let value_h = status.value.as_ref().map_or(0.0, |g| g.size().y);
-    let label_top = if status.stacked {
-        row.center().y - (label_h + status.gap + value_h) * 0.5
-    } else {
-        row.center().y - label_h * 0.5
-    };
-    let label_right = if status.stacked { right } else { (left + status.label_width).min(right) };
-    let label_clip = Rect::from_min_max(pos2(left, row.top()), pos2(label_right, row.bottom()));
-    p.with_clip_rect(label_clip).galley(
-        pos2(left, label_top), status.label, steam_skin_settings::COLOR_SETTING_LABEL,
-    );
-    if let Some(value) = status.value {
-        let value_top = if status.stacked { label_top + label_h + status.gap } else { row.center().y - value_h * 0.5 };
-        let value_left = if status.stacked { left } else { right - status.value_width };
-        let text_x = if status.stacked { left } else { (right - value.size().x).max(value_left) };
-        let value_clip = Rect::from_min_max(pos2(value_left, row.top()), pos2(right, row.bottom()));
-        p.with_clip_rect(value_clip).galley(
-            pos2(text_x, value_top), value, steam_skin_settings::COLOR_SETTING_SECONDARY,
-        );
-    }
-}
-
-fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
-    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    let min_h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
-        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-    let label_h = if label_h.is_finite() { label_h.max(0.0) } else { 0.0 };
-    let value_h = if value_h.is_finite() { value_h.max(0.0) } else { 0.0 };
-    (label_h + 6.0 * s + value_h + 24.0 * s).max(min_h)
 }
 
 fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
@@ -1580,69 +1314,6 @@ struct SettingsActionField {
     icon: egui::Pos2,
 }
 
-fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
-    let s = primitives::sanitize_scale(scale);
-    (label_h + 24.0 * s).max(64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-}
-
-fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
-    let s = primitives::sanitize_scale(scale);
-    // Keep the existing single-column layout on narrow screens rather than
-    // leave room for neither a localized title nor a usable action label.
-    if !row.is_positive() || row.width() < 240.0 * s {
-        return None;
-    }
-    let pad = steam_skin_settings::settings_field_inset(row.width(), s);
-    let button_w = (160.0 * s).min(row.width() * 0.40);
-    let button_h = (40.0 * s).min(row.height());
-    let button = Rect::from_min_size(
-        pos2(row.right() - pad - button_w, row.center().y - button_h * 0.5),
-        vec2(button_w, button_h),
-    );
-    let title = Rect::from_min_max(
-        pos2(row.left() + pad + 32.0 * s, row.top()),
-        pos2(button.left() - 12.0 * s, row.bottom()),
-    );
-    title.is_positive().then_some(SettingsActionField {
-        title,
-        button,
-        icon: pos2(row.left() + pad + 12.0 * s, row.center().y),
-    })
-}
-
-fn paint_settings_action_field(
-    p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
-    title_color: Color32, button: &str, focused: bool, s: f32,
-) {
-    if !title.job.text.is_empty() {
-        p.text(field.icon, Align2::CENTER_CENTER, leading_icon, w::font(24.0 * s), title_color);
-        p.with_clip_rect(field.title.intersect(p.clip_rect())).galley(
-            pos2(field.title.left(), field.title.center().y - title.size().y * 0.5),
-            title.clone(), title_color,
-        );
-    }
-    let (fill, ink) = if focused {
-        (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
-    } else {
-        (steam_skin_settings::COLOR_SETTING_SELECTOR, steam_skin_settings::COLOR_SETTING_LABEL)
-    };
-    let p = p.with_clip_rect(field.button.intersect(p.clip_rect()));
-    p.rect_filled(field.button, paint::radius(2.0 * s), fill);
-    paint::line(&p, field.button.center(), Align2::CENTER_CENTER, button, w::font(16.0 * s),
-        ink, (field.button.width() - 16.0 * s).max(0.0));
-}
-
-fn display_color_labels<'a>(key: &str, label: &'a str) -> Option<(&'static str, &'a str)> {
-    display_color_action_field(key, label).map(|button| (t!("Display colors"), button))
-}
-
-fn display_color_action_field<'a>(key: &str, label: &'a str) -> Option<&'a str> {
-    (key == DISPLAY_COLOR_DISCLOSURE).then_some(label)
-}
-
-fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
-    if steam_skin { w::font(16.0 * scale) } else { w::font_medium(22.0 * scale) }
-}
 
 // Gap2: session-only clock zone. Offsets are explicitly fixed, not claims
 // about a city's future DST rules. Index zero always delegates to the OS.
@@ -1686,12 +1357,6 @@ fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
     if matches!(rows.get(i + 1), Some(Row::SystemGroupHeading { group: SystemGroup::Device })) {
         rows.insert(i, Row::SystemGroupHeading { group: SystemGroup::Clock });
     }
-}
-
-/// Existing W10/ref rasters: update cards occupy 122 px, the time-zone card
-/// 183 px at the 1.9 control scale. Wrapped content remains the lower bound.
-fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -> f32 {
-    measured.max((if time_zone { 96.0 } else { 64.0 }) * primitives::sanitize_scale(control_scale))
 }
 
 fn gap2_timezone_row(current: usize) -> Row {
@@ -1755,93 +1420,6 @@ fn settings_shell_reference(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32
 
 pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32, eligible: bool) -> Option<f32> {
     settings_shell_reference(bp, ui, view, scale, eligible).map(|r| r.unit)
-}
-
-fn gap19_security_order(row: &Row) -> u8 {
-    match row {
-        Row::Info { .. } => 0,
-        Row::Toggle { key, .. } if key == "sec-pin-wake" => 1,
-        Row::Toggle { key, .. } if key == "sec-pin-desktop" => 2,
-        _ => 3,
-    }
-}
-
-// Do not fold a new/unknown warning or action under the local disclosure.
-fn w201_security_role(row: &Row) -> u8 {
-    match gap19_security_order(row) {
-        3 if !matches!(gap8_download_key(row), "sec-pin-set" | "sec-pin-lock" | "sec-pin-unlock"
-            | "sec-pin-remove" | "sec-pin-login" | "sec-pin-restrict") => 4,
-        role => role,
-    }
-}
-
-mod gap19_presentation {
-    /// Keep native row objects (including their values, focus keys and actions).
-    /// Only collapse known page shapes, with one readout and one of each primary switch.
-    pub(super) fn project<T>(rows: &mut Vec<T>, open: bool, rank: impl Fn(&T) -> u8) -> bool {
-        let mut counts = [0usize; 4];
-        for row in rows.iter() {
-            let Some(n) = counts.get_mut(usize::from(rank(row))) else { return false; };
-            *n += 1;
-        }
-        rows.sort_by_key(&rank);
-        if counts[..3] != [1, 1, 1] || counts[3] == 0 { return false; }
-        if !open { rows.retain(|row| rank(row) < 3); }
-        true
-    }
-
-    pub(super) fn summary_height(unit: f32, wrapped_text_height: f32) -> f32 {
-        (84.0 * unit).max(wrapped_text_height + 16.0 * unit)
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn w201_projection_preserves_state_order_and_unknown_rows() {
-        let source = [(3, "set", false), (2, "desktop", false), (3, "login", true),
-            (1, "wake", true), (0, "configured", true)];
-        let mut rows = source.to_vec();
-        assert!(project(&mut rows, false, |r| r.0));
-        assert_eq!(rows, [source[4], source[3], source[1]]);
-        let mut rows = source.to_vec();
-        assert!(project(&mut rows, true, |r| r.0));
-        assert_eq!(rows, [source[4], source[3], source[1], source[0], source[2]]);
-        for shape in [vec![0, 0, 1, 2, 3], vec![0, 1, 3], vec![0, 1, 2], vec![0, 1, 2, 4]] {
-            let mut rows = shape.clone();
-            assert!(!project(&mut rows, false, |r| *r));
-            assert_eq!(rows, shape);
-        }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn w201_security_card_uses_real_frame_height_and_grows_when_wrapped() {
-        assert_eq!(summary_height(1.0, 30.0), 84.0);
-        assert_eq!(summary_height(0.5, 15.0), 42.0);
-        assert_eq!(summary_height(1.0, 98.0), 114.0);
-    }
-}
-
-/// The reference card is y262..345 at 1080p; permit growth for translations and real notices.
-fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
-    value: &str, open: bool, focused: bool) -> Rect {
-    let inset = 23.0 * unit;
-    let gap = 16.0 * unit;
-    let room = (width - 2.0 * inset - gap).max(2.0);
-    let right_room = (room * 0.40).max(1.0);
-    let left_room = (room - right_room).max(1.0);
-    let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
-    let left = layout_wrapped(p, t!("Choose when to show the lock screen."), w::font(23.0 * unit), ink, left_room, usize::MAX);
-    let legend = format!("{} · {}  {}", value, t!("Local PIN settings"),
-        if open { "−" } else { "+" });
-    let right = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, right_room, usize::MAX);
-    let h = gap19_presentation::summary_height(unit, left.size().y.max(right.size().y));
-    let r = Rect::from_min_size(at, vec2(width, h));
-    let qp = p.with_clip_rect(r.intersect(p.clip_rect()));
-    qp.rect_filled(r, paint::radius(3.0 * unit), if focused { Color32::from_rgb(56, 58, 65) }
-        else { Color32::from_rgb(35, 38, 46) });
-    qp.galley(pos2(r.left() + inset, r.center().y - left.size().y * 0.5), left, ink);
-    qp.galley(pos2(r.right() - inset - right.size().x, r.center().y - right.size().y * 0.5), right, ink);
-    r
 }
 
 fn gap8_download_key(row: &Row) -> &str {
@@ -1971,7 +1549,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let was = if root_owns_input { source.or(bp.settings.last_focus) } else { bp.settings.last_focus };
     let from_row = was.is_some() && !is_nav(was) && !is_tab(was)
         && !(root_owns_input && was.is_some_and(super::is_bar_id));
-    let column_move = settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
+    let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
         was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
     // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
@@ -2085,7 +1663,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     let security_more_id = Id::unique("bp-w201-security-local-options");
     let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
-    let security_grouped = gap19_security && gap19_presentation::project(&mut list_rows, security_more_open, w201_security_role);
+    let security_grouped = gap19_security && security::project(&mut list_rows, security_more_open, w201_security_role);
     if steam_skin && steam_launcher && bp.settings.section == SETTINGS_HOME {
         w198_home_controls(&mut list_rows, f.app.prefs.bp_home_large_art, f.app.prefs.bp_home_updates_only);
     }
@@ -2877,37 +2455,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         (None, None) => {}
     }
     f.view.height()
-}
-
-#[cfg(test)]
-mod wave6_column_tests {
-    use super::*;
-    #[test]
-    fn settings_every_root_category_uses_real_source_and_respects_steppers_and_overlays() {
-        // Include the appended read-only Remote Play category, not only the
-        // 14 categories in the device acceptance matrix.
-        assert!(sections().len() >= 14);
-        for section in 0..=REMOTE_READOUT {
-            let rail = nav_id(section);
-            let row = Id::unique(("bp-set-row", section, "fixture-control"));
-            let top = super::super::top_search_id();
-            let rows = [row];
-            for (dir, source, step, open, expected) in [
-                (Dir::Left, row, false, false, SettingsColumnMove::ReturnToRail),
-                (Dir::Right, rail, false, false, SettingsColumnMove::EnterRows),
-                (Dir::Left, row, true, false, SettingsColumnMove::Stay),
-                (Dir::Right, row, true, false, SettingsColumnMove::Stay),
-                (Dir::Left, top, false, false, SettingsColumnMove::Stay),
-                (Dir::Down, rail, false, false, SettingsColumnMove::Stay),
-                (Dir::Up, row, false, false, SettingsColumnMove::Stay),
-                (Dir::Left, row, false, true, SettingsColumnMove::Stay),
-                (Dir::Right, rail, false, true, SettingsColumnMove::Stay),
-            ] {
-                assert_eq!(settings_column_move(Some(dir), Some(source), source == rail, &rows,
-                    step, !open), expected, "section {section}, {dir:?}");
-            }
-        }
-    }
 }
 
 // The desktop fixture must not start the Odin host's resume monitor. Exercise the

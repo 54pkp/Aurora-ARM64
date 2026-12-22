@@ -20,6 +20,7 @@ const bundle = buildSync({
     resolveDir: decky,
     contents: `
       export * from "./ui.jsx";
+      export {setQaFocusReporter,reportQaFocus} from "./ui/focus.js";
       export {createElement as h, useState} from "react";
       export {createRoot} from "react-dom/client";
       export {flushSync} from "react-dom";
@@ -1667,7 +1668,7 @@ const hostScript = new Script(buildSync({
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function routePanel(t, factory, {failed = false, beforeBoot} = {}) {
+async function routePanel(t, factory, {failed = false, beforeBoot, qaFocusExport} = {}) {
   const {env, document, host} = createDOM();
   const packets = [];
   let notify;
@@ -1692,7 +1693,7 @@ async function routePanel(t, factory, {failed = false, beforeBoot} = {}) {
   const bridge = env.AuroraDecky;
   t.after(() => bridge.dispose());
   beforeBoot?.(bridge);
-  await bridge.boot({name: "fixture", source: "", language: "schinese"});
+  await bridge.boot({name: "fixture", source: "", language: "schinese", ...(qaFocusExport === true ? {qaFocusExport:true} : {})});
   await settle();
   const sent = type => packets.filter(packet => packet.type === type);
   if (!failed) {
@@ -2672,4 +2673,42 @@ test("wrapped grid chooses a nearby ragged row before a farther aligned card and
   move("right"); assert.equal(active(),b); move("down"); assert.equal(active(),c);
   assert.equal(reveal.block,"nearest"); assert.equal(reveal.inline,"nearest"); assert.equal(reveal.behavior,"instant");
   move("right"); assert.equal(active(),c); move("down"); assert.equal(active(),d);
+});
+
+test("opt-in QA focus is deduplicated, bounded and never reads editable or hidden text", async t => {
+  const {h,mount,document,setQaFocusReporter,reportQaFocus}=setup(t);
+  const received=[];
+  mount(h("button",{"aria-label":"Safe Control"},"fallback"));
+  reportQaFocus(); await settle(); assert.deepEqual(received,[]);
+  setQaFocusReporter(data=>received.push({...data}));
+  reportQaFocus();reportQaFocus();await settle();
+  assert.deepEqual(received,[{activeText:"Safe Control",activeTab:null}]);
+  reportQaFocus();await settle();assert.equal(received.length,1);
+  const long="可见".repeat(110);
+  mount(h("button",{role:"tab","aria-selected":"true","aria-label":long},"short"));
+  reportQaFocus();await settle();
+  assert.deepEqual(received.at(-1),{activeText:[...long].slice(0,120).join(""),activeTab:[...long].slice(0,64).join("")});
+  mount(h("input",{type:"password",value:"synthetic-only",readOnly:true}));
+  const field=document.querySelector("input");
+  Object.defineProperty(field,"value",{configurable:true,get(){throw Error("QA must not inspect editable values")}});
+  reportQaFocus();await settle();assert.deepEqual(received.at(-1),{activeText:null,activeTab:null});
+  delete field.value;
+  mount(h("button",null,"Apply",h("span",{hidden:true},"synthetic-private")));
+  reportQaFocus();await settle();assert.equal(received.at(-1).activeText,"Apply");
+  const n=received.length;reportQaFocus();setQaFocusReporter(null);await settle();
+  assert.equal(received.length,n);
+});
+
+test("host forwards opt-in QA focus only until disposal; normal boot is silent", async t => {
+  const sample=(h,ui)=>({content:h(ui.DialogButton,{"aria-label":"Synthetic action"},"Synthetic action")});
+  const normal=await routePanel(t,sample);
+  const qa=p=>p.sent("warning").filter(m=>m.code==="qa_focus");
+  assert.deepEqual(qa(normal),[]);
+  const active=await routePanel(t,sample,{qaFocusExport:true});
+  const actual=qa(active);
+  assert.ok(actual.some(m=>m.activeText==="Synthetic action"));
+  assert.ok(actual.every(m=>Object.keys(m).sort().join(",")==="activeTab,activeText,code,type"));
+  const count=actual.length;
+  await settle();assert.equal(qa(active).length,count);
+  active.bridge.dispose();await settle();assert.equal(qa(active).length,count);
 });

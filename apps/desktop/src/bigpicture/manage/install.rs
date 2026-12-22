@@ -457,7 +457,7 @@ pub(crate) fn locations(
             *y = paint::wrapped(
                 ui.painter(),
                 pos2(left, *y),
-                t!("Selected location is missing. Reinsert the drive, recheck storage, or choose another location."),
+                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."),
                 w::font(18.0 * s),
                 c_dim,
                 width,
@@ -508,6 +508,260 @@ pub(crate) fn locations(
     }
     let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
     confirmation(targets.selected, active && shown && !changed && *app == id && path == chosen, *shortcut, platform)
+}
+
+type CopyRows = Vec<(PathBuf,PathBuf)>;
+fn copy_rows(f:&Frame,id:AppId)->CopyRows {
+    f.app.local.installations.iter().filter(|g|g.app_id==id)
+        .map(|g|(g.library.clone(),g.install_dir.clone())).collect()
+}
+enum Retirement {
+    Loading(std::sync::mpsc::Receiver<Result<local::manage::ReviewedRetirement,String>>),
+    Ready(local::manage::ReviewedRetirement),
+    Running(std::sync::mpsc::Receiver<Result<PathBuf,String>>),
+    Checking(PathBuf), Verifying(PathBuf,std::sync::mpsc::Receiver<Result<local::odin_storage::UninstallResidue,local::odin_storage::StorageError>>),
+    Failed(String), Complete(PathBuf),
+}
+pub(super) struct RetirePanel {
+    owner:model::SteamId, game:model::InstalledGame, volume:local::odin_storage::LibraryId, before:CopyRows,
+    before_volumes:Vec<(PathBuf,local::odin_storage::LibraryId)>, state:Retirement, fresh:bool,
+}
+impl RetirePanel {
+    pub(super) fn committed(&self)->bool {matches!(self.state,Retirement::Running(_))}
+    pub(super) fn open(bp:&BigPicture,f:&Frame,id:AppId,opened:Option<(model::InstalledGame,Option<local::odin_storage::LibraryId>)>,
+        ctx:&egui::Context)->Option<Self>{
+        let (game,volume)=opened?; let volume=volume?;
+        if f.app.demo || f.app.exiting || f.app.state.phase!=client::state::Phase::LoggedIn || f.app.state.steam_id==0
+            || !f.app.local.incomplete_scans.is_empty() || is_soundtrack_app(&f.app.state,&f.app.local,id)
+            || !local::odin_verify::manual_targets(id,&f.app.local.installations).any(|g|g.library==game.library&&g.install_dir==game.install_dir)
+            || bp.manage.native_review.as_ref().is_some_and(|r|r.owner!=f.app.state.steam_id || r.volume.as_ref()!=Some(&volume)
+                ||r.install_dir!=game.install_dir ||r.library!=game.library) {return None;}
+        let before=copy_rows(f,id);
+        let before_volumes=before.iter().map(|(root,_)|Some((root.clone(),local::odin_storage::scanned_library(root).ok()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let (tx,rx)=std::sync::mpsc::channel();let (g,v,repaint)=(game.clone(),volume.clone(),ctx.clone());
+        std::thread::Builder::new().name("aurora-review-retirement".into()).spawn(move||{
+            let _=tx.send(local::manage::review_retirement(&g,&v));repaint.request_repaint_of(egui::ViewportId::ROOT);
+        }).ok()?;
+        Some(Self{owner:f.app.state.steam_id,game,volume,before,before_volumes,state:Retirement::Loading(rx),fresh:true})
+    }
+}
+// Legacy properties hides Uninstall for a non-primary copy. Only expose this
+// scoped review when the user has explicitly selected that copy in the picker.
+pub(super) fn secondary_retirement_row(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id:AppId,top:f32)->f32{
+    let mut y=top+f.pad;let row=Id::unique(("bp-manage-uninst",id));
+    if repair_row(bp,ui,f,&mut y,f.view.width()-2.0*f.pad,row,t!("Unregister this copy and retain files"),
+        !f.app.demo && !f.app.exiting && !f.app.state.download_held(id)){
+        super::remember_review_row(bp,f.app.state.steam_id,id,row);
+        bp.manage.confirm_uninstall=true;ui.ctx().request_repaint();
+    }
+    y
+}
+fn retirement_error(detail:&str)->String{
+    if let Some((_,retained))=detail.split_once(" Recovery: "){
+        return format!("{}: {}",t!("Some library files could not be read. Check the drive and rescan."),retained);
+    }
+    match detail {
+        "Cannot verify exclusive ownership of the selected installation."=>t!("Cannot verify exclusive ownership of the selected installation.").into(),
+        "The selected installation changed. Recheck storage."=>t!("The selected installation changed. Recheck storage.").into(),
+        _=>t!("Some library files could not be read. Check the drive and rescan.").into(),
+    }
+}
+pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:AppId)->f32 {
+    use std::sync::mpsc::TryRecvError;
+    let (width,mut y)=(f.view.width()-f.pad*2.0,top+f.pad);
+    let Some(mut panel)=bp.manage.retire.take() else{
+        bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
+    };
+    if id!=panel.game.app_id || f.app.state.steam_id!=panel.owner {
+        // If already dispatched, never retarget it or show private paths to a new account.
+        if let Retirement::Running(rx)=&panel.state {
+            if matches!(rx.try_recv(),Err(TryRecvError::Empty)){bp.manage.retire=Some(panel);ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));return f.view.height();}
+            f.actions.push(extensions::Action::ReloadLocal);
+        }
+        bp.manage.confirm_uninstall=false;
+        return f.view.height();
+    }
+    let exact=local::odin_storage::scanned_library(&panel.game.library).as_ref()==Ok(&panel.volume);
+    let scanned=f.app.local.incomplete_scans.is_empty();
+    let same_volumes=panel.before_volumes.iter().all(|(lib,v)|f.app.local.libraries.contains(lib)
+        && local::odin_storage::scanned_library(lib).as_ref()==Ok(v));
+    let idle=!f.app.demo&&!f.app.exiting && f.app.state.phase==client::state::Phase::LoggedIn && scanned && exact && same_volumes
+        && f.app.state.playing!=Some(id)&&f.app.state.launching!=Some(id)&& !f.app.state.download_held(id)
+        && !super::progress::worker_active(&f.app.state,id) && !is_soundtrack_app(&f.app.state,&f.app.local,id)
+        && !f.app.state.restoring.as_ref().is_some_and(|r|r.app_id==id)
+        && with_library(f.app,f.actions,|lib,cx|!lib.is_app_busy(cx,id)&&!lib.launch_dialog_pending()).unwrap_or(false);
+    let mut now=copy_rows(f,id);let mut then=panel.before.clone();now.sort();then.sort();
+    if matches!(&panel.state,Retirement::Ready(_)|Retirement::Loading(_)) && (!idle || now!=then
+        || !bp.installation(f.app,id).is_some_and(|g|g.library==panel.game.library&&g.install_dir==panel.game.install_dir&&g.last_updated==panel.game.last_updated)){
+        panel.state=Retirement::Failed(t!("The selected installation changed. Recheck storage.").into());panel.fresh=true;
+    }
+    let mut next=None;
+    match &panel.state {
+        Retirement::Loading(rx)=>match rx.try_recv(){
+            Ok(Ok(review))=>next=Some(Retirement::Ready(review)),Ok(Err(e))=>next=Some(Retirement::Failed(retirement_error(&e))),
+            Err(TryRecvError::Disconnected)=>next=Some(Retirement::Failed(t!("Busy").into())),_=>{}
+        },
+        Retirement::Running(rx)=>match rx.try_recv(){
+            Ok(Ok(path))=>{ f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Checking(path)); }
+            Ok(Err(e))=>{ f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Failed(retirement_error(&e))); }
+            Err(TryRecvError::Disconnected)=>{f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Failed(t!("Recheck storage").into()));},_=>{}
+        },
+        Retirement::Checking(path)=>{
+            if local::storage_ops::selected_copy_reconciled(scanned&&exact&&same_volumes,
+                (&panel.game.library,&panel.game.install_dir),&panel.before,&now,false,false){
+                let(tx,rx)=std::sync::mpsc::channel();
+                let (v,dir,ctx)=(panel.volume.clone(),panel.game.install_dir.clone(),ui.ctx().clone());
+                if std::thread::Builder::new().name("aurora-retirement-readback".into()).spawn(move||{
+                    let _=tx.send(local::odin_storage::uninstall_residue_selected(&v,id,&dir));
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }).is_ok(){next=Some(Retirement::Verifying(path.clone(),rx));}
+                else{next=Some(Retirement::Failed(t!("Recheck storage").into()));}
+            }
+        },
+        Retirement::Verifying(path,rx)=>match rx.try_recv(){
+            Ok(Ok(left)) if local::storage_ops::selected_copy_reconciled(scanned&&exact&&same_volumes,
+                (&panel.game.library,&panel.game.install_dir),&panel.before,&now,left.manifest,left.install_dir)=>{
+                    next=Some(Retirement::Complete(path.clone()));
+                }
+            Err(TryRecvError::Empty)=>{}
+            _=>{next=Some(Retirement::Failed(format!("{}: {}",t!("Recheck storage"),path.display())));}
+        },_=>{}
+    }
+    if let Some(next)=next{panel.state=next;panel.fresh=true;}
+    let fresh=std::mem::take(&mut panel.fresh);
+    let cancel=Id::unique(("bp-manage-uninst-cancel",id));
+    if fresh{bp.focus.take_press();bp.focus.current=Some(cancel);bp.preferred=Some(cancel);bp.focus.pause_frame();ui.ctx().request_repaint();}
+    repair_text(ui,f,&mut y,width,&format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display()));
+    repair_text(ui,f,&mut y,width,&format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display()));
+    repair_text(ui,f,&mut y,width,t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed."));
+    let running=panel.committed();
+    if repair_row(bp,ui,f,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running){
+        bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
+    }
+    match &panel.state {
+        Retirement::Ready(_)=>if repair_row(bp,ui,f,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh){
+            let old=std::mem::replace(&mut panel.state,Retirement::Failed(t!("Busy").into()));
+            if let Retirement::Ready(review)=old{
+                let(tx,rx)=std::sync::mpsc::channel();let repaint=ui.ctx().clone();
+                if std::thread::Builder::new().name("aurora-retain-selected".into()).spawn(move||{
+                    let _=tx.send(review.retain_and_unregister());repaint.request_repaint_of(egui::ViewportId::ROOT);
+                }).is_ok(){panel.state=Retirement::Running(rx);}
+                panel.fresh=true;
+            }
+        },
+        Retirement::Checking(path)|Retirement::Complete(path)=>{
+            let done=matches!(&panel.state,Retirement::Complete(_));
+            repair_text(ui,f,&mut y,width,if done{t!("Selected copy removed; other installations verified.")}else{t!("Awaiting a complete library rescan.")});
+            repair_text(ui,f,&mut y,width,&path.display().to_string());
+            if !done && repair_row(bp,ui,f,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh){
+                f.actions.push(extensions::Action::ReloadLocal);
+            }
+        }
+        Retirement::Failed(e)=>{repair_text(ui,f,&mut y,width,e);if repair_row(bp,ui,f,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh){f.actions.push(extensions::Action::ReloadLocal);}}
+        _=>repair_text(ui,f,&mut y,width,t!("Checking…")),
+    }
+    bp.manage.retire=Some(panel);(y-top).max(f.view.height())
+}
+
+type RepairPlan = local::manage::ScopedRepairPlan<local::odin_storage::LibraryId>;
+pub(super) struct RepairPanel {
+    owner: model::SteamId, game: model::InstalledGame, volume: local::odin_storage::LibraryId,
+    progress: std::sync::Arc<local::manage::Progress>, rx: Option<std::sync::mpsc::Receiver<Result<RepairPlan,String>>>,
+    plan: Option<RepairPlan>, confirming: bool, approved: bool, failed: bool, fresh: bool, page: usize,
+}
+impl Drop for RepairPanel {
+    fn drop(&mut self) { self.progress.cancel.store(true, std::sync::atomic::Ordering::Release); }
+}
+impl RepairPanel {
+    pub(super) fn app(&self) -> AppId { self.game.app_id }
+    fn audit(&mut self, steam_root: PathBuf, ctx: egui::Context) {
+        let (tx,rx)=std::sync::mpsc::channel(); self.rx=Some(rx);
+        let (owner,g,v,p)=(self.owner,self.game.clone(),self.volume.clone(),self.progress.clone());
+        if std::thread::Builder::new().name("aurora-repair-audit".into()).spawn(move || {
+            let r=local::manage::audit_scoped_repair(owner,&steam_root,&g,&v,&p);
+            let _=tx.send(r); ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }).is_err(){ self.rx=None; self.failed=true; }
+    }
+    fn poll(&mut self) {
+        let Some(r)=self.rx.as_ref().map(|rx|rx.try_recv()) else{return};
+        if matches!(r,Err(std::sync::mpsc::TryRecvError::Empty)){return;}
+        self.rx=None;self.fresh=true;
+        match r {
+            Ok(Ok(next))=>{
+                self.approved=self.confirming && self.plan.as_ref().is_some_and(|old|old.explicitly_confirmed(true,&next));
+                self.plan=Some(next);self.page=0;
+            }
+            _=>{self.plan=None;self.approved=false;self.failed=true;}
+        }
+        self.confirming=false;
+    }
+}
+fn repair_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool)->bool{
+    let rect=Rect::from_min_size(pos2(f.view.left()+f.pad,*y),vec2(width,(54.0*f.s).max(44.0)));
+    let hit=compact_row(bp,ui,f,row,rect,icons::SHIELD,label,if enabled{""}else{t!("Busy")});
+    *y=rect.bottom()+6.0*f.s;
+    enabled && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog && bp.menu.is_none()
+        && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx()) && ui.ctx().current_pass_index()==0 && hit.activated
+}
+fn repair_text(ui:&Ui,f:&Frame,y:&mut f32,width:f32,text:&str){
+    *y=paint::wrapped(ui.painter(),pos2(f.view.left()+f.pad,*y),text,w::font(17.0*f.s),f.t.text_dim,width,usize::MAX)
+        .bottom()+8.0*f.s;
+}
+pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,busy:bool,y:&mut f32,width:f32)->bool{
+    use local::manage::RepairFileState;
+    let owner=f.app.state.steam_id;
+    let game=bp.installation(f.app,id).cloned();
+    let volume=game.as_ref().and_then(|g|local::odin_storage::scanned_library(&g.library).ok());
+    let allowed=!busy && owner!=0 && !f.app.demo && !f.app.exiting
+        && f.app.state.phase==client::state::Phase::LoggedIn && !f.app.state.download_held(id);
+    if bp.manage.repair.as_ref().is_some_and(|p| !allowed || p.owner!=owner || !game.as_ref().is_some_and(|g|
+        g.app_id==p.game.app_id && g.library==p.game.library && g.install_dir==p.game.install_dir && g.last_updated==p.game.last_updated)
+        || volume.as_ref()!=Some(&p.volume)) {
+        bp.manage.repair=None;bp.focus.pause_frame();ui.ctx().request_repaint();
+    }
+    let open=Id::unique(("bp-repair-audit",id));
+    let (Some(g),Some(v))=(game,volume) else{
+        repair_text(ui,f,y,width,t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries."));
+        if repair_row(bp,ui,f,y,width,open,t!("Rescan libraries"),allowed){ f.actions.push(extensions::Action::ReloadLocal); }
+        return true;
+    };
+    if bp.manage.repair.is_none(){
+        if repair_row(bp,ui,f,y,width,open,t!("Review exact repair files"),allowed){
+            let mut panel=RepairPanel{owner,game:g,volume:v,progress:Default::default(),rx:None,plan:None,
+                confirming:false,approved:false,failed:false,fresh:true,page:0};
+            panel.audit(f.app.local.steam_root.clone(),ui.ctx().clone());
+            bp.manage.repair=Some(panel);ui.ctx().request_repaint();
+        }
+        return false;
+    }
+    let mut panel=bp.manage.repair.take().unwrap();
+    panel.poll();let fresh=std::mem::take(&mut panel.fresh);
+    let cancel=Id::unique(("bp-repair-cancel",id));
+    if fresh {bp.focus.take_press();bp.focus.current=Some(cancel);bp.preferred=Some(cancel);bp.focus.pause_frame();ui.ctx().request_repaint();}
+    repair_text(ui,f,y,width,&format!("{} · {}",panel.game.library.display(),panel.game.install_dir.display()));
+    if repair_row(bp,ui,f,y,width,cancel,if panel.approved{t!("Done")}else{t!("Cancel")},!fresh){
+        bp.focus.current=Some(open);bp.focus.pause_frame();return true;
+    }
+    if panel.rx.is_some(){repair_text(ui,f,y,width,t!("Checking…"));}
+    else if panel.failed{repair_text(ui,f,y,width,t!("No complete repair file list is available. Recheck storage and verify again."));}
+    else if let Some(plan)=panel.plan.as_ref(){
+        let files=plan.files();let pages=files.len().div_ceil(8);let page=panel.page.min(pages.saturating_sub(1));
+        repair_text(ui,f,y,width,&format!("{}/{} · {}",page+1,pages,files.len()));
+        for (path,state) in files.iter().skip(page*8).take(8) {
+            let kind=match state {RepairFileState::Missing=>t!("Missing"),RepairFileState::DamagedKeepOriginal=>t!("Damaged file (original kept)"),
+                RepairFileState::Protected=>t!("Protected file (not changed)")};
+            repair_text(ui,f,y,width,&format!("{kind}: {path}"));
+        }
+        if page>0 && repair_row(bp,ui,f,y,width,open.with("prev"),t!("Previous"),!fresh){panel.page-=1;}
+        if page+1<pages && repair_row(bp,ui,f,y,width,open.with("next"),t!("Next"),!fresh){panel.page+=1;}
+        if panel.approved {repair_text(ui,f,y,width,t!("Repair plan confirmed. File-scoped downloads are unavailable; no files were changed."));}
+        else if page+1==pages && repair_row(bp,ui,f,y,width,open.with("confirm"),t!("Confirm this file list (no changes)"),!fresh){
+            panel.confirming=true;panel.audit(f.app.local.steam_root.clone(),ui.ctx().clone());
+            panel.fresh=true;ui.ctx().request_repaint();
+        }
+    }
+    bp.manage.repair=Some(panel);true
 }
 
 #[cfg(test)]

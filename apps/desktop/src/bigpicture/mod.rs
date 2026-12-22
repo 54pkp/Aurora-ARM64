@@ -2395,6 +2395,7 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool, zoom: f32) -> f32 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     app.bigpicture.guard_decky(false, &app.state);
+    qa_state::login(ui.ctx());
     login::show(app, ui);
 }
 
@@ -2409,7 +2410,20 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // The launcher drains account events again between App::logic and App::ui.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ui.ctx(), true, &app.state);
+    let qa = qa_state::ui_enabled(ui.ctx());
+    if qa {
+        paint::qa_begin_frame(qa_state::may_capture(&bp));
+        let title_id = match bp.stack.last() {
+            Some(Page::Game(id)|Page::StoreApp(id)|Page::GameManage(id)) => Some(*id),
+            _ => app.state.playing,
+        };
+        paint::qa_allow_game_title(title_id.filter(|id| *id > 0 && *id < 0x8000_0000).and_then(|id| app.state.app_name(id)));
+    }
     bp.frame(app, ui, actions);
+    if qa {
+        qa_state::publish_frame(&bp, app, ui.ctx());
+        paint::qa_begin_frame(false);
+    }
     if bp.active {
         let plan = bp.active_color_pass_plan(ui.ctx());
         color_pass::paint_tier2_color_pass(ui.ctx(), &plan);
@@ -6442,4 +6456,413 @@ mod layout_tests {
         assert!(bp.library_filter_drawer.is_none());
         assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LeftSteamMenu);
     }
+}
+
+mod qa_state {
+    // Self-contained filesystem policy shared by the writer and the synthetic tests.
+    mod qa_io {
+        use std::{ffi::OsStr, fs, io::{self, Write}, path::{Component, Path, PathBuf}};
+        fn reject() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "invalid QA state target") }
+        fn linked(m: &fs::Metadata) -> bool {
+            #[cfg(windows)] {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 { return true; }
+            }
+            m.file_type().is_symlink()
+        }
+        fn plain_chain(parent: &Path) -> bool {
+            parent.ancestors().all(|p| fs::symlink_metadata(p).is_ok_and(|m| !linked(&m) && m.is_dir()))
+        }
+        fn plain_target(path: &Path) -> bool {
+            match fs::symlink_metadata(path) {
+                Ok(m) => !linked(&m) && m.is_file(),
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        fn linux_root(path: &Path, runtime: Option<&Path>) -> bool {
+            use std::os::unix::fs::MetadataExt;
+            if ["/etc","/var","/home","/usr","/run/vela-npu","/root","/dev","/sys","/proc"]
+                .iter().any(|deny| path.starts_with(deny)) { return false; }
+            // A writable unowned parent could exchange the staging entry between close and rename.
+            // The sticky system /tmp itself is safe; below it use only trusted, non-writable ancestry.
+            let uid=unsafe{libc::geteuid()};
+            if path.ancestors().any(|p|!fs::symlink_metadata(p).is_ok_and(|m|
+                (m.uid()==0 || m.uid()==uid) && (m.mode() & 0o022 == 0 ||
+                 (p==Path::new("/tmp") && m.uid()==0 && m.mode() & 0o1000 != 0)))) {return false;}
+            if path.starts_with("/tmp") { return true; }
+            runtime.filter(|root| root.is_absolute() && root.parent().is_some() && plain_chain(root))
+                .and_then(|root| Some((root.canonicalize().ok()?, fs::symlink_metadata(root).ok()?)))
+                .is_some_and(|(root, meta)| path.starts_with(root) && meta.mode() & 0o077 == 0 &&
+                    meta.uid() == unsafe { libc::geteuid() })
+        }
+        pub(super) fn validate(path: &Path) -> Option<PathBuf> {
+            if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) ||
+                path.extension() != Some(OsStr::new("json")) { return None; }
+            let name=path.file_name()?.to_str()?;
+            if name.len()>200 || name.contains([':', '\\', '/', '\0']) || name.chars().any(char::is_control) { return None; }
+            #[cfg(windows)] {
+                // Reject alternate streams, DOS aliases and device namespaces.
+                let stem=name.split('.').next()?.trim_end().to_ascii_uppercase();
+                if ["CON","NUL","PRN","AUX","CLOCK$","CONIN$","CONOUT$"].contains(&stem.as_str()) ||
+                    (["COM","LPT"].iter().any(|p| stem.starts_with(p)) &&
+                     stem[3..].chars().any(|c| c.is_numeric())) { return None; }
+            }
+            let parent=path.parent()?;
+            if !plain_chain(parent) || !plain_target(path) { return None; }
+            let canonical=parent.canonicalize().ok()?;
+            #[cfg(target_os = "linux")]
+            let allowed=linux_root(&canonical, std::env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new));
+            #[cfg(windows)]
+            let allowed=std::env::temp_dir().canonicalize().is_ok_and(|tmp| canonical.starts_with(tmp));
+            #[cfg(not(any(target_os = "linux", windows)))]
+            let allowed=false;
+            if !allowed {return None;}
+            Some(canonical.join(name))
+        }
+        #[cfg(target_os = "linux")]
+        fn pin(parent: &Path) -> io::Result<fs::File> {
+            use std::{ffi::CString, os::{fd::{AsRawFd,FromRawFd},unix::ffi::OsStrExt}};
+            let mut dir=fs::File::open("/")?;
+            for component in parent.components() {
+                let Component::Normal(name)=component else {
+                    if component==Component::RootDir {continue;} return Err(reject());
+                };
+                let name=CString::new(name.as_bytes()).map_err(|_|reject())?;
+                let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDONLY|libc::O_CLOEXEC|libc::O_DIRECTORY|libc::O_NOFOLLOW)};
+                if fd<0 {return Err(io::Error::last_os_error());}
+                dir=unsafe{fs::File::from_raw_fd(fd)};
+            }
+            Ok(dir)
+        }
+        fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+            let target=validate(path).ok_or_else(reject)?;
+            let parent=target.parent().ok_or_else(reject)?;
+            let name=target.file_name().and_then(OsStr::to_str).ok_or_else(reject)?;
+            #[cfg(target_os = "linux")]
+            let _pinned=pin(parent)?;
+            #[cfg(target_os = "linux")]
+            let anchor={ use std::os::fd::AsRawFd; PathBuf::from(format!("/proc/self/fd/{}",_pinned.as_raw_fd())) };
+            #[cfg(not(target_os = "linux"))]
+            let anchor=parent.to_path_buf();
+            let dst=anchor.join(name);
+            let tmp=anchor.join(format!(".{name}.tmp.{}", std::process::id()));
+            let mut opts=fs::OpenOptions::new(); opts.write(true).create_new(true);
+            #[cfg(target_os = "linux")] {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC);
+            }
+            let mut file=opts.open(&tmp)?; // Never truncate/remove a pre-existing temporary.
+            let result=(|| {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                drop(file);
+                if validate(path).as_ref()!=Some(&target) || !plain_target(&dst) { return Err(reject()); }
+                #[cfg(target_os = "linux")] {
+                    use std::os::unix::fs::MetadataExt;
+                    let a=_pinned.metadata()?;let b=fs::symlink_metadata(parent)?;
+                    if a.dev()!=b.dev() || a.ino()!=b.ino() { return Err(reject()); }
+                }
+                fs::rename(&tmp,&dst)
+            })();
+            if result.is_err() {let _=fs::remove_file(&tmp);}
+            result
+        }
+        pub(super) fn write_changed(path: &Path, json: String, last_json: &mut Option<String>) -> io::Result<bool> {
+            if last_json.as_ref()==Some(&json) {return Ok(false);}
+            replace(path,json.as_bytes())?;
+            *last_json=Some(json);
+            Ok(true)
+        }
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            struct Sandbox(PathBuf);
+            impl Sandbox {
+                fn new()->Self {
+                    static N:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                    let n=N.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    let p=std::env::temp_dir().join(format!("aurora-qa-test-{}-{n}",std::process::id()));
+                    fs::create_dir(&p).unwrap();Self(p)
+                }
+            }
+            impl Drop for Sandbox {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+            #[test] fn only_absolute_json_in_scoped_directory() {
+                let d=Sandbox::new();let p=d.0.join("state.json");
+                assert!(validate(&p).is_some());
+                assert!(validate(Path::new("state.json")).is_none());
+                assert!(validate(&d.0.join("..").join("elsewhere.json")).is_none());
+                assert!(validate(&p.with_extension("vdf")).is_none());
+                assert!(validate(&d.0.join("private:stream.json")).is_none());
+                assert!(validate(&d.0.join("missing").join("qa.json")).is_none());
+                for forbidden in ["/etc/a.json","/var/a.json","/home/a.json","/usr/a.json","/run/vela-npu/a.json"] {
+                    assert!(validate(Path::new(forbidden)).is_none());
+                }
+            }
+            #[test] fn only_replace_on_change_and_preserve_existing_temporary() {
+                let d=Sandbox::new();let p=d.0.join("qa.json");let mut last=None;
+                assert!(write_changed(&p,"one".into(),&mut last).unwrap());
+                let temp=d.0.join(format!(".qa.json.tmp.{}",std::process::id()));
+                fs::write(&temp,"untouched").unwrap();
+                assert!(!write_changed(&p,"one".into(),&mut last).unwrap());
+                assert!(write_changed(&p,"two".into(),&mut last).is_err());
+                assert_eq!(fs::read_to_string(&temp).unwrap(),"untouched");
+                assert_eq!(fs::read_to_string(&p).unwrap(),"one");
+                assert_eq!(last.as_deref(),Some("one"));
+                fs::remove_file(&temp).unwrap();
+                assert!(write_changed(&p,"two".into(),&mut last).unwrap());
+                assert_eq!(fs::read_to_string(&p).unwrap(),"two");assert!(!temp.exists());
+            }
+            #[cfg(windows)]
+            #[test] fn rejects_junction_parent_and_preserves_locked_target() {
+                use std::os::windows::fs::OpenOptionsExt;
+                let d=Sandbox::new();let target=d.0.join("actual");fs::create_dir(&target).unwrap();
+                // Constant arguments in a private synthetic directory: no user paths or mount setup.
+                let j=std::process::Command::new("cmd.exe").args(["/d","/c","mklink /J junction actual"])
+                    .current_dir(&d.0).output().unwrap();
+                assert!(j.status.success());let link=d.0.join("junction");
+                assert!(validate(&link.join("qa.json")).is_none());fs::remove_dir(link).unwrap();
+                let p=target.join("qa.json");write_changed(&p,"old".into(),&mut None).unwrap();
+                let guard=fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+                assert!(write_changed(&p,"new".into(),&mut None).is_err());drop(guard);
+                assert_eq!(fs::read_to_string(&p).unwrap(),"old");
+                assert!(!target.join(format!(".qa.json.tmp.{}",std::process::id())).exists());
+            }
+            #[cfg(target_os="linux")]
+            #[test] fn rejects_links_and_exports_owner_only() {
+                use std::os::unix::fs::{symlink,MetadataExt};
+                let d=Sandbox::new();let p=d.0.join("qa.json");let link=d.0.join("linked");
+                symlink(&d.0,&link).unwrap();assert!(validate(&link.join("qa.json")).is_none());
+                symlink(d.0.join("not-there"),&p).unwrap();assert!(validate(&p).is_none());
+                fs::remove_file(&p).unwrap();write_changed(&p,"{}".into(),&mut None).unwrap();
+                assert_eq!(fs::metadata(p).unwrap().mode()&0o777,0o600);
+            }
+        }
+    }
+    mod qa_text {
+        // Never turn user input, credentials, codes, paths or account identifiers into a QA label.
+        pub(super) fn label(raw: &str, limit: usize) -> Option<String> {
+            if raw.len()>2048 {return None;}
+            let cleaned:String=raw.chars().filter(|c| !c.is_control() && !matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')).collect();
+            let s=cleaned.trim();
+            if s.is_empty() || s.contains(['@','\\','/','=', '\u{2022}','\u{2023}']) {return None;}
+            let low=s.to_lowercase();
+            if ["password","passcode","passwd","activation","activate a product","product key","redeem code","steam guard",
+                "authorization","bearer ","private key","secret","token","username","email","sign in","login","密码","密碼","口令","激活","啟用碼","激活码","验证码","驗證碼","暗証","パスワード","認証コード","비밀번호","인증 코드"].iter().any(|w| low.contains(*w)) ||
+                low.split(|c:char|!c.is_alphanumeric()).any(|word|matches!(word,"pin"|"otp"|"2fa"|"totp"|"auth")) {return None;}
+            if s.split(|c:char|!c.is_ascii_digit()).any(|d|d.len()>=4) ||
+                s.split(|c:char| !c.is_ascii_alphanumeric()).any(|w|w.len()>=16 && w.bytes().any(|b|b.is_ascii_digit())) ||
+                s.split_whitespace().any(|w|w.split('-').filter(|p|p.len()>=4 && p.chars().all(|c|c.is_ascii_alphanumeric())).count()>=3) {return None;}
+            Some(s.chars().take(limit).collect())
+        }
+        #[cfg(test)] mod tests {
+            use super::*;
+            #[test] fn secrets_and_codes_are_never_labels(){
+                for bad in ["PIN","password entry","Activation code","激活码","A@B.invalid","Secret","ABCD-EFGH-IJKL","4321","/private/file","password\u{200b}"]{
+                    assert_eq!(label(bad,120),None,"{bad}");
+                }
+            }
+            #[test] fn sanitizes_controls_and_limits_unicode_scalars(){
+                assert_eq!(label(" \nPlay\u{202e}\t ",120).as_deref(),Some("Play"));
+                assert_eq!(label(&"画".repeat(200),120).unwrap().chars().count(),120);
+                assert_eq!(label(&"画".repeat(200),64).unwrap().chars().count(),64);
+            }
+        }
+    }
+    // END QA PURE
+    use super::{BigPicture, Page, SteamApp, Tab, paint, settings};
+    use std::{path::PathBuf, sync::{OnceLock, mpsc::{self, SyncSender}}};
+    use serde::Serialize;
+
+    static REQUEST: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static TARGET: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static WRITER: OnceLock<Option<SyncSender<Snapshot>>> = OnceLock::new();
+    fn requested() -> Option<&'static PathBuf> {
+        REQUEST.get_or_init(|| std::env::var_os("AURORA_QA_STATE_FILE").filter(|p| !p.is_empty()).map(PathBuf::from)).as_ref()
+    }
+    pub(in crate::bigpicture) fn qa_state_target() -> Option<&'static PathBuf> {
+        TARGET.get_or_init(|| qa_io::validate(requested()?)).as_ref()
+    }
+    // No disk access, channel, allocation or repaint on the normal (unset) frame path.
+    pub(super) fn ui_enabled(ctx: &egui::Context) -> bool {
+        if requested().is_none() {return false;}
+        WRITER.get_or_init(|| {
+            let (tx,rx)=mpsc::sync_channel::<Snapshot>(1);
+            let ctx=ctx.clone();
+            std::thread::Builder::new().name("bp-qa-state".into()).spawn(move || {
+                let Some(path)=qa_state_target() else {return;};
+                ctx.request_repaint();
+                let mut last_json=None;
+                while let Ok(mut current)=rx.recv() {
+                    while let Ok(next)=rx.try_recv() {current=next;}
+                    if let Ok(json)=serde_json::to_string(&current) {let _=qa_io::write_changed(path,json,&mut last_json);}
+                }
+            }).ok()?;
+            Some(tx)
+        }).is_some() && TARGET.get().is_some_and(Option::is_some)
+    }
+    fn submit(s:Snapshot,ctx:&egui::Context) {
+        if let Some(Some(writer))=WRITER.get() {
+            if matches!(writer.try_send(s),Err(mpsc::TrySendError::Full(_))) {ctx.request_repaint_after(std::time::Duration::from_millis(35));}
+        }
+    }
+    #[derive(Serialize)]
+    struct Game {app_id:u32,name:String}
+    #[derive(Serialize)]
+    struct Snapshot {
+        screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
+        modal:Option<&'static str>,decky_plugin:Option<String>,running_game:Option<Game>,
+    }
+    pub(super) fn login(ctx:&egui::Context) {
+        if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
+            modal:None,decky_plugin:None,running_game:None},ctx);}
+    }
+    fn modal(bp:&BigPicture,page:&Page)->Option<&'static str> {
+        if bp.pin_modal_open() {Some("pin_modal")}
+        else if bp.activate_product.is_open() {Some("activate_product")}
+        else if (matches!(page,Page::GameManage(id) if bp.manage.launch.as_ref().is_some_and(|v|v.app==*id))) ||
+            (matches!(page,Page::Search) && bp.search_osk_open) || (matches!(page,Page::Chat(_)) && bp.chat_keys) ||
+            (page.library_field() && bp.library_search_open) || bp.profile.active_text_open(page) {Some("osk")}
+        else if bp.shortcut_picker.is_some(){Some("shortcut_picker")}
+        else if bp.cloud_conflict.is_open(){Some("cloud_conflict")}
+        else if bp.quick_access.is_some(){Some("quick_access")}
+        else if bp.menu.is_some(){Some("left_menu")}
+        else if bp.launch_dialog {Some("launch_dialog")}
+        else if bp.game_gear_menu.is_some(){Some("game_gear_menu")}
+        else if bp.library_filter_drawer.is_some(){Some("library_filter")}
+        else if settings::settings_dropdown_visible(bp){Some("settings_dropdown")} else {None}
+    }
+    fn public_screen(page:&Page)->bool {
+        matches!(page,Page::Tab(Tab::Home|Tab::Library|Tab::Store|Tab::Downloads)|Page::Game(_)|Page::GameManage(_)|
+            Page::GameLanguage(_)|Page::Controller(_)|Page::Settings|Page::StoreApp(_)|Page::DiscoveryQueue(_)|Page::Install(_))
+    }
+    pub(super) fn may_capture(bp:&BigPicture)->bool {
+        let fallback=Page::Tab(bp.tab);let page=bp.stack.last().unwrap_or(&fallback);
+        let m=modal(bp,page);
+        !matches!(m,Some("pin_modal"|"activate_product"|"osk"|"shortcut_picker"|"cloud_conflict")) &&
+            (public_screen(page) || matches!(m,Some("quick_access"|"left_menu")))
+    }
+    // Store view metadata only for the lifetime of the native view that owns the reporter.
+    #[cfg(target_os="linux")]
+    struct DeckyFocus {token:u64,plugin:String,text:Option<String>,tab:Option<String>}
+    #[cfg(target_os="linux")]
+    static QA_DECKY_FOCUS:std::sync::Mutex<Option<DeckyFocus>>=std::sync::Mutex::new(None);
+    #[cfg(target_os="linux")]
+    pub(in crate::bigpicture) struct QaDeckyLease(u64);
+    #[cfg(target_os="linux")]
+    impl QaDeckyLease {
+        pub(in crate::bigpicture) fn begin(token:u64,plugin:&str)->Option<Self>{
+            qa_state_target()?;
+            let plugin=qa_text::label(plugin,120)?;
+            *QA_DECKY_FOCUS.lock().ok()?=Some(DeckyFocus{token,plugin,text:None,tab:None});
+            Some(Self(token))
+        }
+        pub(in crate::bigpicture) fn publish_qa_decky_focus_update(&self,text:Option<&str>,tab:Option<&str>){
+            if let Ok(mut state)=QA_DECKY_FOCUS.lock() {
+                if let Some(s)=state.as_mut().filter(|s|s.token==self.0) {
+                    s.text=text.and_then(|v|qa_text::label(v,120));s.tab=tab.and_then(|v|qa_text::label(v,64));
+                }
+            }
+        }
+    }
+    #[cfg(target_os="linux")]
+    impl Drop for QaDeckyLease {
+        fn drop(&mut self){if let Ok(mut s)=QA_DECKY_FOCUS.lock(){if s.as_ref().is_some_and(|v|v.token==self.0){*s=None;}}}
+    }
+    #[cfg(target_os="linux")]
+    pub(in crate::bigpicture) fn qa_decky_plugin()->Option<String>{
+        Some(QA_DECKY_FOCUS.try_lock().ok()?.as_ref()?.plugin.clone())
+    }
+    #[cfg(target_os="linux")]
+    fn qa_decky_labels(plugin:&str)->Option<(Option<String>,Option<String>)>{
+        let guard=QA_DECKY_FOCUS.try_lock().ok()?;let d=guard.as_ref().filter(|v|v.plugin==plugin)?;
+        Some((d.text.clone(),d.tab.clone()))
+    }
+    pub(super) fn publish_frame(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context){
+        let fallback=Page::Tab(bp.tab);let page=bp.stack.last().unwrap_or(&fallback);
+        let modal=modal(bp,page);
+        let mut tab=Some(format!("{:?}",match page {Page::Tab(t)=>*t,_=>bp.tab}));
+        let mut decky_plugin=None;
+        let (mut id,mut rect,mut label)=(None,None,None);
+        if may_capture(bp) {
+            let focus=match modal {
+                Some("game_gear_menu")=>bp.game_gear_menu.as_ref().map(|m|&m.focus),
+                Some("library_filter")=>bp.library_filter_drawer.as_ref().map(|m|&m.focus),
+                None|Some("settings_dropdown"|"launch_dialog")=>Some(&bp.focus),
+                _=>None,
+            };
+            if let Some(f)=focus { id=f.current;rect=f.focused().map(|v|v.0); }
+            if modal==Some("quick_access") {
+                if let Some(q)=bp.quick_access.as_ref() {
+                    let(section,focus,area,plugin)=q.qa_snapshot();
+                    tab=Some(format!("{section:?}"));id=focus;rect=area;decky_plugin=plugin;
+                    #[cfg(target_os="linux")]
+                    if let Some((text,active_tab))=decky_plugin.as_deref().and_then(qa_decky_labels){
+                        label=text;if active_tab.is_some(){tab=active_tab;}
+                    }
+                }
+            }
+            if label.is_none(){label=rect.and_then(|r|paint::qa_lookup_label(r).or_else(||{
+                let id=paint::qa_lookup_catalog(r)?;qa_text::label(app.state.app_name(id)?,120)
+            }));}
+        }
+        // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
+        let running_game=app.state.playing.map(|app_id|Game{app_id,name:(app_id>0 && app_id<0x8000_0000).then(||app.state.app_name(app_id)).flatten()
+            .and_then(|name|qa_text::label(name,120)).unwrap_or_else(||"Game".to_owned())});
+        submit(Snapshot{screen:screen(page),tab,focused_id:id.map(|v|format!("0x{:016x}",v.value())),
+            focused_label:label,modal,decky_plugin,running_game},ctx);
+    }
+    fn screen(page:&Page)->&'static str {
+        match page {
+            Page::Tab(..) => "Tab",
+            Page::Game(..) => "Game",
+            Page::GameManage(..) => "GameManage",
+            Page::GameLanguage(..) => "GameLanguage",
+            Page::HiddenGames(..) => "HiddenGames",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::LocalCollections(..) => "LocalCollections",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::DeviceCollections(..) => "DeviceCollections",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::Workshop(..) => "Workshop",
+            Page::LanguageUpdate(..) => "LanguageUpdate",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::CancelDownload(..) => "CancelDownload",
+            Page::Controller(..) => "Controller",
+            Page::Notifications => "Notifications",
+            #[cfg(target_os = "linux")]
+            Page::Compatibility(..) => "Compatibility",
+            Page::StoreApp(..) => "StoreApp",
+            Page::DiscoveryQueue(..) => "DiscoveryQueue",
+            Page::Cart => "Cart",
+            Page::Wishlist => "Wishlist",
+            Page::Market(..) => "Market",
+            Page::Review(..) => "Review",
+            Page::News(..) => "News",
+            Page::Search => "Search",
+            Page::Shots(..) => "Shots",
+            #[cfg(target_os = "linux")]
+            Page::Media(..) => "Media",
+            Page::Settings => "Settings",
+            Page::Friend(..) => "Friend",
+            Page::Profile(..) => "Profile",
+            Page::ProfileGames(..) => "ProfileGames",
+            Page::ProfileBadges(..) => "ProfileBadges",
+            Page::ProfileCards(..) => "ProfileCards",
+            Page::ProfileReviews(..) => "ProfileReviews",
+            Page::ProfileGroups(..) => "ProfileGroups",
+            Page::ProfileEdit => "ProfileEdit",
+            Page::Group(..) => "Group",
+            Page::Chat(..) => "Chat",
+            Page::Support(..) => "Support",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::Broadcasts(..) => "Broadcasts",
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::CommunityNews(..) => "CommunityNews",
+            Page::Embedded(..) => "Embedded",
+            Page::Video(..) => "Video",
+            Page::Install(..) => "Install",
+        }
+    }
+    pub(super) fn safe_title(s:&str)->Option<String>{qa_text::label(s,120)}
 }

@@ -139,12 +139,18 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     if let Some(panel) = current_controller_panel(bp) {
         return controller_panel_rows(bp, ctx, panel);
     }
-    let p = &f.app.prefs;
+    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+    controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices)
+}
+
+// Keep presentation independent of hardware discovery. Both skins build the
+// same actionable rows from one observed snapshot, including when no pad is attached.
+fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bool,
+    p: &crate::app::Prefs, cfg: &client::ControllerSettings, devices: &client::DetectionSnapshot,
+) -> Vec<Row> {
     let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
     let hints = p.bigpicture_hints;
-    let cfg = client::controller_settings();
     let cal = cfg.calibration.clamped();
-    let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
     let mut out = vec![
         Row::Info {
             label: t!("Controllers connected").to_string(),
@@ -205,7 +211,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             "ctrl-osk-haptics",
             t!("Keyboard touchpad haptics"),
             t!("Subtle vibration when moving across on-screen keyboard keys with touchpads."),
-            f.app.prefs.osk_touchpad_haptics,
+            p.osk_touchpad_haptics,
             act(|_, f, _| f.app.prefs.osk_touchpad_haptics = !f.app.prefs.osk_touchpad_haptics),
         ),
         controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
@@ -213,9 +219,9 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     if !bp.in_game() {
         out.insert(2, pad_details::shortcuts(ctx, swap));
     }
-    out.splice(2..2, pad_test::rows(bp, &devices));
+    out.splice(2..2, pad_test::rows(bp, devices));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if steam_skin { out.splice(2..2, odin_diagnostic_rows(bp, &devices, ctx)); }
+    out.splice(2..2, odin_diagnostic_rows(bp, devices, ctx));
 
     if cal.gyro_enabled {
         let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
@@ -321,6 +327,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     } else {
         out.extend(order_rows);
     }
+    out.extend(pad_details::back_paddle_rows());
     out.extend([
         Row::Button {
             key: "ctrl-reset".into(),
@@ -417,8 +424,14 @@ pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: 
             matches!(r, Row::Choice { key, .. } if !key.starts_with("ctrl-order-")))
     {
         let refresh = rows.remove(1);
-        rows.insert(first_choice - 1, refresh);
-        rows.insert(first_choice, calibration);
+        // gap18 keeps rows before Refresh on the actual inventory; append the
+        // four mappings after device rows without replacing either curve row.
+        let tail = rows.split_off(first_choice - 1);
+        let (paddles, rest): (Vec<_>, Vec<_>) = tail.into_iter().partition(|r|
+            matches!(r, Row::Choice { key, .. } if key.starts_with("ctrl-paddle-")));
+        rows.extend(paddles);
+        rows.extend([refresh, calibration]);
+        rows.extend(rest);
     } else {
         rows.insert(0, calibration);
     }
@@ -877,6 +890,75 @@ mod qam_reorder_tests {
         let inventory = gap18_inventory::project(ordered, false);
         assert!(inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-order-pad-a")));
         assert!(!inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-hints")));
+    }
+
+    #[test]
+    fn both_skins_expose_all_paddles_and_atomic_edits_preserve_game_overrides() {
+        use client::pads::reorder::{Paddle, PaddleAction, PaddleConfig, PaddleMapping};
+        // Isolate the client's process-wide snapshot and profile, as on the real
+        // path; don't replace files in a developer's own config or poll devices.
+        const CHILD: &str = "AURORA_W24A_PADDLE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(module_path!(), "::both_skins_expose_all_paddles_and_atomic_edits_preserve_game_overrides");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1, "--test-threads=1"])
+                .env(CHILD, "1").env_remove("AURORA_ODIN_SESSION").output().unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out} {}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+            .unwrap().expect("isolated private config");
+        assert_eq!(client::store::config_dir(), profile.path());
+        let path = profile.path().join("paddle_config.json");
+        let binding = PaddleMapping::new(PaddleAction::R3, PaddleAction::L3, PaddleAction::Rb, PaddleAction::Lb);
+        let mut initial = PaddleConfig::default();
+        initial.set_app_override(570, binding).unwrap();
+        client::pads::reload_paddle_config(initial.clone()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            let steam = skin.is_steam_game_mode();
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+            bp.sync_skin_with_ctx(&ctx);
+            let rows = controller_root_rows(&mut bp, &ctx, steam, &Default::default(),
+                &Default::default(), &Default::default());
+            let pos = |needle: &str| rows.iter().position(|r| matches!(r,
+                Row::Choice { key, .. } | Row::Button { key, .. } if key == needle)).unwrap();
+            let (curve, trigger, first, last, reset) = (pos("ctrl-curve-left"), pos("ctrl-trig-soft"),
+                pos("ctrl-paddle-1"), pos("ctrl-paddle-4"), pos("ctrl-reset"));
+            assert!(curve < first && trigger < first && first + 3 == last && last < reset);
+            let rows = settings_rows_for_skin(&bp, rows, steam);
+            let rows = if steam { gap18_inventory::project(rows, false) } else { rows };
+            let keys: Vec<_> = rows.iter().filter_map(|r| match r {
+                Row::Choice { key, step, .. } if key.starts_with("ctrl-paddle-") => {
+                    assert_eq!(step.menu.as_ref().unwrap().entries.len(), PaddleAction::ALL.len());
+                    Some(key.as_str())
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(keys, ["ctrl-paddle-1", "ctrl-paddle-2", "ctrl-paddle-3", "ctrl-paddle-4"]);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original, "rendering alone must not persist");
+        for (i, paddle) in Paddle::ALL.into_iter().enumerate() {
+            pad_details::save_global_paddle(paddle, ChoiceChange::Pick(i + 1)).unwrap();
+            let disk = PaddleConfig::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(disk.global.get(paddle), PaddleAction::ALL[i + 1]);
+            assert_eq!(disk.per_game, initial.per_game);
+            assert_eq!(disk, client::pads::paddle_config());
+        }
+        // Atomic writer rejects invalid profiles without replacing the last good file
+        // or publishing a different binding to an active client.
+        let before = std::fs::read(&path).unwrap();
+        let active = client::pads::paddle_config();
+        let mut invalid = active.clone();
+        invalid.version += 1;
+        assert!(client::pads::reload_paddle_config(invalid).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(client::pads::paddle_config(), active);
     }
 
     #[test]

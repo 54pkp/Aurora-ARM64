@@ -55,6 +55,30 @@ struct Session {
     gap7_deferred_osk: bool,
     gap7_entry: bool,
     opened_frame: u64,
+    return_focus: Option<Id>,
+    back_frame: Option<u64>,
+    submit_frame: Option<u64>,
+    connection: ActivationConnection,
+}
+
+// A disconnected event may arrive before the frame's link snapshot changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationConnection {
+    Ready,
+    AwaitOffline,
+    SawOffline,
+}
+
+impl ActivationConnection {
+    fn disconnect(&mut self) {
+        if *self == Self::Ready { *self = Self::AwaitOffline; }
+    }
+
+    fn observe(&mut self, online: bool) -> bool {
+        if !online { *self = Self::SawOffline; }
+        else if *self == Self::SawOffline { *self = Self::Ready; }
+        online && *self == Self::Ready
+    }
 }
 
 impl Session {
@@ -69,6 +93,10 @@ impl Session {
             gap7_deferred_osk: false,
             gap7_entry: false,
             opened_frame: frame,
+            return_focus: None,
+            back_frame: None,
+            submit_frame: None,
+            connection: ActivationConnection::Ready,
         }
     }
 
@@ -79,6 +107,10 @@ impl Session {
     fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
         self.owner != 0
             && !self.busy
+            && !self.osk_open
+            && self.connection == ActivationConnection::Ready
+            && self.submit_frame != Some(frame)
+            && self.back_frame != Some(frame)
             && !matches!(self.result.as_ref(), Some(Ok(_)))
             && self.key.trim().len() >= MIN_KEY_LEN
             && online
@@ -150,7 +182,7 @@ impl Session {
                         }
                     }
                     ModalControl::Activate => {
-                        if self.retry_entry() { return ModalOutcome::OpenOsk; }
+                        if online && !demo && self.retry_entry() { return ModalOutcome::OpenOsk; }
                         if self.can_submit(online, demo, frame) {
                             ModalOutcome::Submit
                         } else {
@@ -214,13 +246,14 @@ impl ActivateProductModal {
 
     /// Native input maps both physical Escape and gamepad B to Back. A cancel in the
     /// same batch wins over Enter/A and over the deferred opening of the keyboard.
-    fn close_on_back(&mut self, presses: &[(Press, bool)], native_escape: bool) -> bool {
-        if self.is_open() && (native_escape || presses.iter().any(|(press, _)| *press == Press::B)) {
-            self.close();
-            true
-        } else {
-            false
-        }
+    fn close_on_back(&mut self, presses: &[(Press, bool)], native_escape: bool, frame: u64) -> bool {
+        let Some(s) = self.session.as_mut() else { return false };
+        if s.back_frame == Some(frame) { return true; }
+        if !native_escape && !presses.iter().any(|(press, _)| *press == Press::B) { return false; }
+        s.back_frame = Some(frame);
+        s.gap7_deferred_osk = false;
+        if !self.close_osk() { self.close(); }
+        true
     }
 
     pub(super) fn defer_gap7_osk(&mut self) {
@@ -307,6 +340,8 @@ impl ActivateProductModal {
         if account_changed {
             self.close();
             self.outstanding = false;
+        } else if let Some(s) = self.session.as_mut() {
+            s.connection.disconnect();
         }
         // Link loss alone is not a failed activation receipt. Keep an issued
         // request locked until its result or an actual login/account boundary.
@@ -337,6 +372,7 @@ impl ActivateProductModal {
         let key = s.key.trim().to_string();
         self.outstanding = true;
         s.busy = true;
+        s.submit_frame = Some(frame);
         s.osk_open = false;
         s.result = None;
         client.send(client::Command::ActivateKey { key });
@@ -371,6 +407,30 @@ fn cancel_btn_id() -> Id {
     Id::unique("bp-activate-product-cancel")
 }
 
+fn sync_keyboard_layer(bp: &mut BigPicture) {
+    use super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+    match (bp.activate_product.osk_open(), bp.focus_arbitrator.active_layer()) {
+        (true, ForegroundLayer::ModalDialog) => { bp.apply_focus_event(FocusEvent::OpenOsk); }
+        (false, ForegroundLayer::OnScreenKeyboard) => { bp.apply_focus_event(FocusEvent::CloseTopOverlay); }
+        _ => {}
+    }
+}
+
+fn finish_modal(bp: &mut BigPicture, focus: Option<Id>) {
+    bp.activate_product.close();
+    bp.osk.reset_focus();
+    if let Some(id) = focus {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.preferred = Some(id);
+    }
+    sync_keyboard_layer(bp);
+    if bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::ModalDialog {
+        bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+    }
+}
+
 /// Draw the Big Picture "Activate a product on Steam" modal overlay and handle
 /// gamepad, keyboard, and pointer interactions.
 pub(crate) fn show(
@@ -383,21 +443,36 @@ pub(crate) fn show(
     if !bp.activate_product.is_open() {
         return;
     }
-    let owner = bp.activate_product.session.as_ref().map_or(0, |s| s.owner);
-    if owner != 0 && f.app.state.steam_id != owner {
-        bp.activate_product.close();
+    sync_keyboard_layer(bp);
+    let session = bp.activate_product.session.as_mut().expect("checked open");
+    let owner = session.owner;
+    if session.return_focus.is_none() { session.return_focus = bp.focus.current.or(bp.preferred); }
+    let return_focus = session.return_focus;
+    if f.app.state.steam_id != owner {
+        // Never restore an account-specific focus id in a different account.
+        bp.focus.current = None;
+        bp.preferred = None;
+        finish_modal(bp, None);
+        f.actions.push(extensions::Action::Toast(t!("Product key entry closed because the account changed.").into()));
         return;
     }
 
     let frame = ui.ctx().cumulative_frame_nr();
-    let online = f.app.state.online();
+    let live = owner != 0 && f.app.state.online() && f.app.state.phase == client::state::Phase::LoggedIn;
+    let online = bp.activate_product.session.as_mut().is_some_and(|s| s.connection.observe(live));
     let demo = f.app.demo;
     let window_focused = handoff::focused(ui.ctx()) && ui.is_enabled()
         && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
     let native_escape = window_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if window_focused && bp.activate_product.close_on_back(presses, native_escape) {
+    if window_focused && bp.activate_product.close_on_back(presses, native_escape, frame) {
+        if bp.activate_product.is_open() {
+            bp.osk.reset_focus();
+            sync_keyboard_layer(bp);
+        } else {
+            finish_modal(bp, return_focus);
+        }
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         ui.ctx().request_repaint();
         return;
@@ -425,7 +500,7 @@ pub(crate) fn show(
     let controller_submit = outcome == ModalOutcome::Submit;
     match outcome {
         ModalOutcome::Close => {
-            bp.activate_product.close();
+            finish_modal(bp, return_focus);
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
             ui.ctx().request_repaint();
             return;
@@ -447,7 +522,7 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     let can_submit = bp.activate_product.can_submit(online, demo, frame);
-    let retry = session.can_retry_entry();
+    let retry = online && !demo && session.can_retry_entry();
     let busy = bp.activate_product.is_busy();
     let osk_is_open = session.osk_open && !busy;
     let focused = session.focused;
@@ -647,7 +722,7 @@ pub(crate) fn show(
     // Inline status / validation / result area.
     if status_h > 0.0 {
         let status_y = y;
-        if busy {
+        if busy && online && !demo {
             let spinner_rect = Rect::from_min_size(pos2(left_x, status_y + 2.0 * s), vec2(22.0 * s, 22.0 * s));
             ui.scope_builder(egui::UiBuilder::new().max_rect(spinner_rect), |ui| {
                 ui.add(egui::Spinner::new().size(20.0 * s).color(accent));
@@ -802,10 +877,11 @@ pub(crate) fn show(
             ui.ctx().request_repaint();
         }
     } else if pointer_close {
-        bp.activate_product.close();
+        finish_modal(bp, return_focus);
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         ui.ctx().request_repaint();
     }
+    if bp.activate_product.is_open() { sync_keyboard_layer(bp); }
 }
 
 fn compute_status_height(
@@ -908,13 +984,55 @@ mod tests {
                 let back = (Press::B, keyboard);
                 let accept = (Press::A, keyboard);
                 let batch = if back_first { [back, accept] } else { [accept, back] };
-                assert!(modal.close_on_back(&batch, false));
+                assert!(modal.close_on_back(&batch, false, 2));
                 assert!(modal.key_mut().is_none());
                 assert!(!modal.open_deferred_osk(2));
                 assert!(!modal.submit_with(&client, true, false, 2));
                 assert!(commands.try_recv().is_err());
             }
         }
+    }
+
+    #[test]
+    fn wave24_keyboard_back_is_two_stage_and_same_frame_inputs_cannot_submit() {
+        for physical in [false, true] {
+            let (client, mut commands) = fake_client();
+            let mut modal = ActivateProductModal::default();
+            modal.open(1, 1);
+            *modal.key_mut().unwrap() = "FIXTURE-KEY".into();
+            assert!(modal.open_osk());
+            let batch = [(Press::A, physical), (Press::B, physical)];
+            assert!(modal.close_on_back(&batch, physical, 2));
+            assert!(modal.field_focused() && !modal.osk_open());
+            assert_eq!(modal.key_mut().unwrap(), "FIXTURE-KEY");
+            assert!(!modal.submit_with(&client, true, false, 2));
+            assert!(modal.close_on_back(&batch, physical, 2));
+            assert!(modal.is_open());
+            assert!(modal.close_on_back(&batch, physical, 3));
+            assert!(!modal.is_open());
+            assert!(!modal.submit_with(&client, true, false, 3));
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn wave24_connection_edge_and_rejection_cannot_rearm_same_frame() {
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(1, 1);
+        *modal.key_mut().unwrap() = "FIXTURE-KEY".into();
+        modal.on_disconnect_or_account_change(false);
+        assert!(!modal.submit_with(&client, true, false, 2));
+        let session = modal.session.as_mut().unwrap();
+        assert!(!session.connection.observe(true)); // stale snapshot
+        assert!(!session.connection.observe(false));
+        assert!(session.connection.observe(true));
+        assert!(modal.submit_with(&client, true, false, 3));
+        modal.on_key_activated(&Err("fixture".into()));
+        assert!(!modal.submit_with(&client, true, false, 3));
+        modal.on_disconnect_or_account_change(true);
+        assert!(!modal.submit_with(&client, true, false, 4));
+        assert!(commands.try_recv().is_ok() && commands.try_recv().is_err());
     }
 
     #[test]
@@ -954,13 +1072,13 @@ mod tests {
         let mut modal = ActivateProductModal::default();
         modal.open(7, 1);
         *modal.key_mut().unwrap() = "SYNTHETIC-ONE".into();
-        assert!(modal.close_on_back(&[(Press::A, true)], true));
+        assert!(modal.close_on_back(&[(Press::A, true)], true, 2));
         assert!(!modal.submit_with(&client, true, false, 2));
         assert!(rx.try_recv().is_err());
         modal.open(7, 3);
         *modal.key_mut().unwrap() = "SYNTHETIC-TWO".into();
         assert!(modal.submit_with(&client, true, false, 4));
-        assert!(modal.close_on_back(&[(Press::B, false)], false));
+        assert!(modal.close_on_back(&[(Press::B, false)], false, 4));
         modal.open(7, 5);
         modal.on_disconnect_or_account_change(false);
         assert!(modal.is_busy() && !modal.can_submit(true, false, 6));

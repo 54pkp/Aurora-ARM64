@@ -661,6 +661,8 @@ struct View {
     transport: Option<client::ConnectionKind>,
     has_rumble: bool,
     pulse_requested: bool,
+    last_probe: Option<Instant>,
+    probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
     seen: Buttons,
     disconnected: bool,
@@ -694,6 +696,28 @@ fn profile_allows_probe(profile: EmulatedDevice) -> bool {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = profile; true } // Other platforms use the observed endpoint alone.
+}
+
+const PROBE_COOLDOWN: Duration = Duration::from_millis(600);
+const PROBE_RECEIPT_TTL: Duration = Duration::from_secs(8);
+const PROBE_REQUEST_TTL: Duration = Duration::from_secs(2);
+const PROBE_Y: u32 = 0x8000;
+
+// A dispatch attempt is not evidence of motor motion. In particular, Windows
+// provides no driver receipt: show Requested briefly, then return to Unverified.
+fn recent_probe_feedback(age: Option<Duration>, requested: bool,
+    measured: impl FnOnce() -> Option<client::pads::haptics::PulseFeedback>,
+) -> Option<client::pads::haptics::PulseFeedback> {
+    use client::pads::haptics::PulseFeedback;
+    let age = age.filter(|age| *age < PROBE_RECEIPT_TTL)?;
+    if !requested { return Some(PulseFeedback::NotDelivered); }
+    measured().or_else(|| (age < PROBE_REQUEST_TTL).then_some(PulseFeedback::Requested))
+}
+
+fn probe_ready(read_only: bool, leaving: bool, endpoint: bool, enabled: bool,
+               last: Option<Instant>, now: Instant) -> bool {
+    !read_only && !leaving && endpoint && enabled
+        && last.is_none_or(|at| now.saturating_duration_since(at) >= PROBE_COOLDOWN)
 }
 
 impl View {
@@ -747,7 +771,22 @@ impl View {
             }
             self.transport = Some(pad.connection);
             self.has_rumble = pad.has_rumble;
-            if !pad.has_rumble { self.pulse_requested = false; }
+            if !pad.has_rumble {
+                self.pulse_requested = false;
+                self.last_probe = None;
+                self.probe_key_edge = false;
+            } else {
+                let bits = Buttons::from_live(&pad.live).0;
+                if self.selected_back_only || bits & !PROBE_Y != 0 {
+                    // A chord that arrives before the next repaint cancels the edge.
+                    self.probe_key_edge = false;
+                } else if bits == PROBE_Y
+                    && self.live.as_ref().is_some_and(|last| Buttons::from_live(last).0 == 0) {
+                    // Only neutral -> Y on this endpoint; never a held-on-entry Y,
+                    // another pad, or the tail of a Guide/Back/paddle chord.
+                    self.probe_key_edge = true;
+                }
+            }
             let pressed = Buttons::from_live(&pad.live);
             // A held confirm or stuck button on entry must not mark that
             // control as tested or prevent checking other buttons.
@@ -774,6 +813,8 @@ impl View {
             self.transport = None;
             self.has_rumble = false;
             self.pulse_requested = false;
+            self.last_probe = None;
+            self.probe_key_edge = false;
             self.live = None;
             self.motion_capture.stop();
             self.seen = Buttons::default();
@@ -1128,10 +1169,11 @@ fn input_test_at(
     }
 
     let test = bp.settings.input_test.as_mut().unwrap();
-    let (view, sample) = {
+    let (view, sample, pad_probe) = {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         let sample = reader.motion_capture.take();
-        (reader.clone(), sample)
+        let edge = std::mem::take(&mut reader.probe_key_edge);
+        (reader.clone(), sample, edge)
     };
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
         // A sample from the old stream can never finish or persist a calibration.
@@ -1175,41 +1217,47 @@ fn input_test_at(
         bias: test.gyro_calibrator.bias(),
         can_calibrate,
     });
-    // Only the reader can confirm that Back stayed down. A repaint
-    // after a stalled or disconnected sample is not a fresh observation.
-    // Reserve a distinct strip instead of covering P1-P4, calibration, or Back.
-    let rect = ui.max_rect();
-    let footer = (rect.height() * 0.065).clamp(20.0, 54.0).min(rect.height().max(0.0));
-    let mut canvas = rect;
-    canvas.max.y -= footer;
-    let mut device_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
-    let (clicked, calibrate_clicked) =
-        display::draw_with_gyro(&mut device_ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap, gyro_ui);
-    if !test.leaving && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
-        let mut strip = rect;
-        strip.min.y = canvas.max.y;
-        let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let enabled = test.calibration.rumble_enabled;
-        let receipt = ProbeReceipt::observed(view.has_rumble, enabled,
-            if view.pulse_requested { backend_feedback(&bound.id) } else { None });
-        footer_ui.label(format!("{}: {}", t!("Vibration test"), receipt.label()));
-        if matches!(receipt, ProbeReceipt::Feedback(_)) {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
+    // Never authorize a pulse from the calibration snapshot captured on entry.
+    let enabled = client::controller_settings().calibration.rumble_enabled;
+    let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
+        && view.transport.is_some() && test._subscription.is_some()
+        && view.bound.as_ref().is_some_and(|p| owned_target(p).is_none_or(profile_allows_probe));
+    let age = view.last_probe.map(|at| now.saturating_duration_since(at));
+    let feedback = recent_probe_feedback(age, view.pulse_requested, ||
+        view.bound.as_ref().and_then(|pad| backend_feedback(&pad.id)));
+    if let Some(age) = age.filter(|age| *age < PROBE_RECEIPT_TTL) {
+        let mut delay = PROBE_RECEIPT_TTL - age;
+        if age < PROBE_COOLDOWN { delay = delay.min(PROBE_COOLDOWN - age); }
+        if age < PROBE_REQUEST_TTL && feedback == Some(client::pads::haptics::PulseFeedback::Requested) {
+            delay = delay.min(Duration::from_millis(150)).min(PROBE_REQUEST_TTL - age);
         }
-        if !test.read_only && view.has_rumble && enabled && test._subscription.is_some()
-            && footer_ui.small_button(t!("Test a short vibration pulse")).clicked()
-            && backend_feedback(&bound.id).is_none()
-        {
-            let address = ProbeAddress { pad: (**bound).clone(), transport };
-            if address.request() {
-                let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-                if current.bound.as_ref() == Some(bound) && current.transport == Some(transport) {
-                    current.pulse_requested = true;
-                }
-                ui.ctx().request_repaint();
-            }
+        ui.ctx().request_repaint_after(delay);
+    }
+    let can_probe = probe_ready(test.read_only, test.leaving || view.held.is_some(),
+        endpoint, enabled, view.last_probe, now);
+    let actions = display::TestControls {
+        gyro: gyro_ui,
+        can_probe,
+        receipt: ProbeReceipt::observed(endpoint, enabled, feedback),
+    };
+    let (clicked, calibrate_clicked, probe_clicked) =
+        display::draw_with_gyro(ui, theme, s, &test.pad, &view, test.calibration,
+                                test.leaving, swap, Some(actions));
+    let keyboard_probe = presses.iter().any(|(p, keyboard)| *keyboard && *p == Press::Y)
+        && ui.input(|input| input.modifiers.is_none());
+    if can_probe && !clicked && !calibrate_clicked && (probe_clicked || pad_probe || keyboard_probe)
+        && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
+        // Never hold the reader mutex across a backend call. request() repolls
+        // the actual endpoint, transport, target capability and rumble switch.
+        let address = ProbeAddress { pad: (**bound).clone(), transport };
+        let accepted = address.request();
+        let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.disconnected && current.has_rumble && current.bound.as_ref() == Some(bound)
+            && current.transport == Some(transport) {
+            current.last_probe = Some(now);
+            current.pulse_requested = accepted;
         }
+        ui.ctx().request_repaint();
     }
     if calibrate_clicked && can_calibrate {
         test.gyro_calibrator.set_has_imu(true);
@@ -1365,6 +1413,40 @@ mod selection_tests {
         pad.has_rumble = true;
         pad.has_gyro = true;
         pad
+    }
+
+    #[test]
+    fn probe_requires_live_enabled_writer_and_rearms_after_cooldown() {
+        let at = Instant::now();
+        assert!(probe_ready(false, false, true, true, None, at));
+        assert!(!probe_ready(false, false, true, true, Some(at), at + Duration::from_millis(599)));
+        assert!(probe_ready(false, false, true, true, Some(at), at + PROBE_COOLDOWN));
+        for (read_only, leaving, endpoint, enabled) in [(true,false,true,true),
+            (false,true,true,true), (false,false,false,true), (false,false,true,false)] {
+            assert!(!probe_ready(read_only, leaving, endpoint, enabled, None, at));
+        }
+        let mut pad = odin_deck("sdl-1#ip=odin-0");
+        let device = Device::from(&pad);
+        let mut view = View::default();
+        for (bits, edge) in [(0x8000,false), (0,false), (0x8400,false),
+                             (0x8000,false), (0,false), (0x8000,true), (0x8000,false)] {
+            pad.live.raw_buttons = bits;
+            view.ingest_pads(&device, std::slice::from_ref(&pad), false, at);
+            assert_eq!(std::mem::take(&mut view.probe_key_edge), edge);
+        }
+    }
+
+    #[test]
+    fn probe_receipts_do_not_turn_absent_feedback_into_physical_success() {
+        use client::pads::haptics::PulseFeedback::*;
+        assert_eq!(recent_probe_feedback(None, true, || panic!("no attempt")), None);
+        assert_eq!(recent_probe_feedback(Some(PROBE_RECEIPT_TTL), true, || panic!("expired")), None);
+        assert_eq!(recent_probe_feedback(Some(Duration::ZERO), false, || panic!("not queued")), Some(NotDelivered));
+        assert_eq!(recent_probe_feedback(Some(Duration::ZERO), true, || None), Some(Requested));
+        assert_eq!(recent_probe_feedback(Some(PROBE_REQUEST_TTL), true, || None), None);
+        for result in [Requested, DriverAccepted, NotDelivered] {
+            assert_eq!(recent_probe_feedback(Some(PROBE_COOLDOWN), true, || Some(result)), Some(result));
+        }
     }
 
     #[test]

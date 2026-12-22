@@ -16,6 +16,20 @@ pub(super) struct GyroCalUi {
     pub(super) can_calibrate: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TestControls {
+    pub(super) gyro: Option<GyroCalUi>,
+    pub(super) can_probe: bool,
+    pub(super) receipt: super::ProbeReceipt,
+}
+
+// Positions in the 1280x720 design canvas. The same transform drives
+// rendering, hit testing and the two DPI/skin regression cases below.
+const FOOTER_X: [f32; 3] = [235., 640., 1045.];
+const FOOTER_Y: f32 = 659.;
+const FOOTER_W: f32 = 375.;
+const FOOTER_H: f32 = 54.;
+
 fn sanitize_axis(v: f32) -> f32 {
     if !v.is_finite() {
         return 0.0;
@@ -131,6 +145,25 @@ impl Canvas<'_> {
     }
     fn box_at(&self, x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect::from_center_size(self.point(x, y), vec2(width, height) * self.s)
+    }
+    fn action(&self, ui: &Ui, id: &'static str, slot: usize, label: &str, enabled: bool) -> bool {
+        let cx = FOOTER_X[slot];
+        let rect = self.box_at(cx, FOOTER_Y, FOOTER_W, FOOTER_H);
+        let hit = ui.interact(rect, Id::unique(id), if enabled { Sense::click() } else { Sense::hover() });
+        let hot = enabled && (hit.hovered() || hit.has_focus());
+        let (bg, fg) = if hot && self.steam_skin {
+            (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+        } else if hot {
+            (self.accent_color(), self.t.on_accent)
+        } else {
+            (self.raised_color(), if enabled { self.text_color() } else { self.text_dim_color() })
+        };
+        let radius = if self.steam_skin { CornerRadius::same(4) } else { paint::radius(11. * self.s) };
+        self.p.rect_filled(rect, radius, bg);
+        self.p.rect_stroke(rect, radius, Stroke::new(1.5 * self.s,
+            if hot { self.accent_color() } else { self.t.border }), StrokeKind::Inside);
+        self.center(cx, FOOTER_Y, FOOTER_W - 20., label, fg, 19.);
+        enabled && hit.clicked()
     }
     #[allow(clippy::too_many_arguments)]
     fn text(&self, x: f32, y: f32, width: f32, align: Align2, label: &str, color: Color32, sz: f32) {
@@ -382,8 +415,9 @@ pub(super) fn draw_with_gyro(
     c: PadCalibration,
     leaving: bool,
     swap: bool,
-    gyro: Option<GyroCalUi>,
-) -> (bool, bool) {
+    controls: Option<TestControls>,
+) -> (bool, bool, bool) {
+    let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
     let steam_skin = ui
         .ctx()
@@ -456,30 +490,8 @@ pub(super) fn draw_with_gyro(
                         let bias_txt = format!("Bias ({bx:+.2}, {by:+.2}, {bz:+.2})");
                         d.center(640., 590., 350., &bias_txt, dim_col, 13.);
                     }
-                    let cal_btn_h = 44.0_f32.max(36.0 * s) / s;
-                    let cal_rect = d.box_at(640., 659., 316., cal_btn_h.min(62.0));
-                    let cal_hit = ui.interact(cal_rect, Id::unique("calibrate-gyro-drift"), Sense::click());
-                    let btn_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(11. * s) };
-                    let (btn_bg, btn_fg) = if cal_hit.hovered() {
-                        if steam_skin {
-                            (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
-                        } else {
-                            (accent_col, t.on_accent)
-                        }
-                    } else {
-                        (d.raised_color(), text_col)
-                    };
-                    d.p.rect_filled(cal_rect, btn_rad, btn_bg);
-                    if steam_skin && cal_hit.hovered() {
-                        d.p.rect_stroke(
-                            cal_rect,
-                            btn_rad,
-                            Stroke::new(1.5, accent_col),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    d.center(640., 659., 300., t!("Calibrate Gyro Zero-Drift"), btn_fg, 17.);
-                    calibrate_clicked = cal_hit.clicked();
+                    calibrate_clicked = d.action(ui, "calibrate-gyro-drift", 0,
+                        t!("Calibrate Gyro Zero-Drift"), !leaving);
                 }
                 _ => {}
             }
@@ -501,44 +513,21 @@ pub(super) fn draw_with_gyro(
     } else {
         t!("A dot marks each button you have pressed. No settings will change.")
     };
-    let notice_max_w = if gyro.is_some_and(|g| g.can_calibrate) { 420. } else { 830. };
-    d.text(44., 659., notice_max_w, Align2::LEFT_CENTER, notice, dim_col, 19.);
-    let finish = d.box_at(1074., 659., 328., 62.);
-    let hit = ui.interact(finish, Id::unique("close-controller-test"), Sense::click());
-    let finish_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(13. * s) };
-    let (finish_bg, finish_fg) = if hit.hovered() {
-        if steam_skin {
-            (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
-        } else {
-            (accent_col, t.on_accent)
-        }
-    } else {
-        (d.raised_color(), text_col)
-    };
-    d.p.rect_filled(finish, finish_rad, finish_bg);
-    if steam_skin && hit.hovered() {
-        d.p.rect_stroke(
-            finish,
-            finish_rad,
-            Stroke::new(1.5, accent_col),
-            StrokeKind::Inside,
-        );
-    }
+    d.text(44., 619., 1192., Align2::LEFT_CENTER, notice, dim_col, 16.);
+    let (receipt, can_probe) = controls.map(|a| (a.receipt, a.can_probe))
+        .unwrap_or((super::ProbeReceipt::NoEndpoint, false));
+    let probe_label = format!("Y · {}", t!("Test vibration"));
+    let rumble_clicked = d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
+    // Keep the receipt's subject clear even for short localized values like "Off".
+    d.center(640., 703., 1180., &format!("{}: {}", t!("Vibration test"), receipt.label()), dim_col, 17.);
     let button = if swap { "A" } else { "B" };
     let label = if leaving {
         t!("Returning…").to_string()
     } else {
         t!("Hold {button} to return", button = button)
     };
-    d.center(
-        1074.,
-        659.,
-        314.,
-        &label,
-        finish_fg,
-        21.,
-    );
-    (hit.clicked(), calibrate_clicked)
+    let close_clicked = d.action(ui, "close-controller-test", 2, &label, !leaving);
+    (close_clicked, calibrate_clicked, rumble_clicked)
 }
 
 #[cfg(test)]
@@ -553,6 +542,37 @@ mod tests {
         fonts.families.insert(ui::widgets::font_semibold(14.).family, fallback);
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn three_real_footer_hitboxes_fit_in_both_skins_at_native_and_scaled_dpi() {
+        let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
+            vendor: 1, product: 2, has_gyro: true };
+        let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }),
+            ..Default::default() };
+        let controls = TestControls {
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+                bias: GyroBias::default(), can_calibrate: true }),
+            can_probe: true, receipt: super::super::ProbeReceipt::Unverified,
+        };
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            for (width, height, dpi) in [(1280., 720., 1.), (1280., 720., 1.5), (1920., 1080., 1.5)] {
+                let ctx = test_context();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / dpi, height / dpi));
+                let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    assert_eq!(draw_with_gyro(ui, &Theme::default(), 1., &pad, &view,
+                        PadCalibration::default(), false, false, Some(controls)), (false, false, false));
+                });
+                // Inspect registered interactions, not a second copy of the geometry formula.
+                let rects = ["calibrate-gyro-drift", "pad-test-vibration", "close-controller-test"]
+                    .map(|id| ctx.read_response(Id::unique(id)).expect("live Canvas action").rect);
+                assert!(rects.iter().all(|r| r.is_positive() && screen.contains_rect(*r)));
+                for (i, rect) in rects.iter().enumerate() {
+                    assert!(rects[i + 1..].iter().all(|other| !rect.intersects(*other)));
+                }
+            }
+        }
     }
 
     #[test]

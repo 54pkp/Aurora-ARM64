@@ -1091,3 +1091,106 @@ mod refresh_subtitle_tests {
         assert_eq!(refresh_calibration_subtitle(None), t!("Read-only · Standard panel timing"));
     }
 }
+
+// Display settings schema, atomic-writer bridge and color disclosure labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct DisplayColorPersist {
+    pub(super) color_settings: color_pass::DisplayColorSettings,
+    pub(super) night_mode: display_ergonomics::NightModeConfig,
+}
+
+pub(super) const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
+
+pub(in crate::bigpicture) fn persist_display_color_parts(
+    color_settings: color_pass::DisplayColorSettings,
+    night_mode: display_ergonomics::NightModeConfig,
+) -> std::io::Result<()> {
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    let data = DisplayColorPersist {
+        color_settings,
+        night_mode,
+    };
+    save_display_color_to_path(&path, &data)
+}
+
+/// The live display setting is already applied. Only persistence changes the notice.
+pub(in crate::bigpicture) fn report_display_color_save(result: std::io::Result<()>, actions: &mut Vec<Action>) -> bool {
+    if let Err(err) = result {
+        tracing::warn!(kind = ?err.kind(), "failed to persist display color and night mode settings");
+        actions.push(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
+        return false;
+    }
+    true
+}
+
+#[test]
+fn display_color_parts_returns_io_failure_and_emits_one_toast() {
+    // The preview root is process-wide. Run only this case in a child so no
+    // other test or real profile can see the fixture, on Windows or Unix.
+    const CHILD: &str = "AURORA_DISPLAY_COLOR_SAVE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::display_color_parts_returns_io_failure_and_emits_one_toast");
+        let name = name.split_once("::").unwrap().1; // libtest omits the crate name
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"),
+            "isolated test did not pass: {stdout} {}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+        .unwrap().expect("isolated preview profile");
+    assert_eq!(client::store::config_dir(), profile.path());
+    let path = profile.path().join(DISPLAY_COLOR_FILENAME);
+    let mut actions = Vec::new();
+    let mut color = color_pass::DisplayColorSettings::default();
+    let mut night = display_ergonomics::NightModeConfig::default();
+    assert!(report_display_color_save(persist_display_color_parts(color, night), &mut actions));
+    assert!(actions.is_empty());
+    let previous = std::fs::read(&path).unwrap();
+
+    // An existing directory at the atomic writer's next temporary filename fails
+    // even as root / Administrator and never truncates the prior good config.
+    std::fs::create_dir(path.with_extension(format!("{}.1.tmp", std::process::id()))).unwrap();
+    color.set_temperature_k(4200);
+    night.enabled = true;
+    let write = persist_display_color_parts(color, night);
+    assert!(write.is_err());
+    assert!(!report_display_color_save(write, &mut actions));
+    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+        if message == t!("Settings applied for this session, but failed to save to disk.")));
+    assert_eq!(std::fs::read(path).unwrap(), previous);
+    assert_eq!(color.temperature_k, 4200);
+    assert!(night.enabled);
+}
+
+const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
+    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
+];
+const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
+
+
+pub(super) fn display_color_labels<'a>(key: &str, label: &'a str) -> Option<(&'static str, &'a str)> {
+    display_color_action_field(key, label).map(|button| (t!("Display colors"), button))
+}
+
+pub(super) fn display_color_action_field<'a>(key: &str, label: &'a str) -> Option<&'a str> {
+    (key == DISPLAY_COLOR_DISCLOSURE).then_some(label)
+}
+
+#[cfg(test)]
+#[test]
+fn display_boundary_keeps_disclosure_identity_and_returns_the_same_live_values() {
+    let caption = String::from("fixture button");
+    let (title, button) = display_color_labels(DISPLAY_COLOR_DISCLOSURE, &caption).unwrap();
+    assert_eq!(title, t!("Display colors"));
+    assert!(std::ptr::eq(button, caption.as_str()));
+    assert!(display_color_labels("disp-color-reset", &caption).is_none());
+    let mut stored = DisplayColorPersist::default();
+    stored.color_settings.set_temperature_k(4200);
+    stored.night_mode.enabled = true;
+    let encoded = serde_json::to_vec(&stored).unwrap();
+    let restored: DisplayColorPersist = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored, stored);
+}

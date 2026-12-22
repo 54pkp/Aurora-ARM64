@@ -155,6 +155,50 @@ pub struct VerifyReport {
     pub(crate) source: Option<(crate::odin_storage::LibraryId, PathBuf, Option<u64>)>,
 }
 
+/// A read-only, user-reviewable description. Even an explicitly confirmed
+/// plan is NOT a broad download or a credential for writing existing files.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedRepairPlan<V> {
+    owner: u64, app: AppId, library: PathBuf, dir: PathBuf,
+    updated: Option<u64>, volume: V, witness: Option<[(u64,u64,i64,i64); 2]>,
+    entries: Vec<(String, RepairFileState)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairFileState { Missing, DamagedKeepOriginal, Protected }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<V: PartialEq> ScopedRepairPlan<V> {
+    fn from_audit(owner: u64, game: &InstalledGame, volume: V, report: &VerifyReport) -> Option<Self> {
+        if owner == 0 || game.app_id == 0 || !game.library.is_absolute() || !matches!(game.state, InstallState::Installed | InstallState::UpdateRequired)
+            || game.library.components().any(|part|matches!(part,Component::ParentDir))
+            || game.install_dir.parent() != Some(game.library.join("steamapps/common").as_path())
+            || !game.install_dir.file_name()?.to_str().is_some_and(crate::is_valid_folder_name) { return None; }
+        let paths = crate::odin_verify::repair_files(report)?;
+        if paths.is_empty() { return None; }
+        let missing = report.missing.iter().map(|v| v.replace('\\', "/")).collect::<HashSet<_>>();
+        let entries = paths.into_iter().map(|path| {
+            let state = if crate::storage_ops::protected_repair_path(&path) { RepairFileState::Protected }
+                else if missing.contains(&path) { RepairFileState::Missing }
+                else { RepairFileState::DamagedKeepOriginal };
+            (path, state)
+        }).collect();
+        Some(Self { owner, app: game.app_id, library: game.library.clone(), dir: game.install_dir.clone(),
+            updated: game.last_updated, volume, witness: None, entries })
+    }
+
+    pub fn files(&self) -> &[(String, RepairFileState)] { &self.entries }
+    pub fn matches_copy(&self, owner: u64, game: &InstalledGame, volume: &V) -> bool {
+        self.owner == owner && self.app == game.app_id && self.library == game.library
+            && self.dir == game.install_dir && self.updated == game.last_updated && &self.volume == volume
+    }
+    /// Cancel is the default. A fresh second audit must agree on every name,
+    /// classification, selected volume, account and installed build marker.
+    pub fn explicitly_confirmed(&self, yes: bool, fresh: &Self) -> bool { yes && self == fresh }
+}
+
 impl VerifyReport {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn applies_to(&self, game: &InstalledGame) -> bool {
@@ -238,6 +282,191 @@ pub fn verify_selected(
     }
     result.source = Some((id, game.install_dir.clone(), game.last_updated));
     result
+}
+
+/// Pins the selected directory and ACF while a read-only operation is in flight.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn repair_witness(game: &InstalledGame, selection: &crate::odin_storage::LibraryId)
+    -> Result<(std::fs::File, std::fs::File, [(u64,u64,i64,i64); 2]), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let changed = || "The selected installation changed. Recheck storage.".to_string();
+    let folder = game.install_dir.file_name().and_then(|v| v.to_str()).ok_or_else(changed)?;
+    let pin = crate::odin_storage::recheck(&game.library, Some(selection)).map_err(|_| changed())?;
+    if game.install_dir.parent() != Some(game.library.join("steamapps/common").as_path()) { return Err(changed()); }
+    let dir = pin.check_game(folder, crate::odin_storage::GameTarget::Existing).map_err(|_| changed())?.ok_or_else(changed)?;
+    let path = format!("/proc/self/fd/{}/appmanifest_{}.acf", pin.steamapps().as_raw_fd(), game.app_id);
+    let file = fs::OpenOptions::new().read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(&path).map_err(|_| changed())?;
+    let stat = |m: fs::Metadata| (m.dev(),m.ino(),m.ctime(),m.ctime_nsec());
+    let m = file.metadata().map_err(|_| changed())?;
+    if !m.is_file() || m.len() > 4*1024*1024 { return Err(changed()); }
+    let stamp = [stat(dir.metadata().map_err(|_| changed())?),stat(m)];
+    let mut text=String::new();
+    (&file).take(4*1024*1024+1).read_to_string(&mut text).map_err(|_| changed())?;
+    if text.len() > 4*1024*1024 { return Err(changed()); }
+    let doc=vdf::parse(&text).map_err(|_| changed())?;
+    let st=selected_app_state(&doc,game.app_id,folder).ok_or_else(changed)?;
+    fn unique<'a>(obj:&'a vdf::Obj, key:&str)->Option<&'a vdf::Value> {
+        let mut hits=obj.iter().filter(|(k,_)| k.eq_ignore_ascii_case(key));
+        let (_,v)=hits.next()?; hits.next().is_none().then_some(v)
+    }
+    let updated=if st.get("LastUpdated").is_some() {
+        Some(unique(st,"LastUpdated").and_then(|v|v.as_str()).and_then(|v|v.trim().parse::<u64>().ok()).filter(|v|*v>0).ok_or_else(changed)?)
+    } else {None};
+    if updated != game.last_updated {return Err(changed());}
+    let deps=unique(st,"InstalledDepots").and_then(|v|v.as_obj()).ok_or_else(changed)?;
+    let mut seen=HashSet::new();
+    for (key, val) in deps.iter() {
+        let id=key.parse::<u32>().map_err(|_|changed())?;
+        if id==0 || !seen.insert(id) || val.as_obj().and_then(|v|unique(v,"manifest"))
+            .and_then(|v|v.as_str()).and_then(|v|v.trim().parse::<u64>().ok()).is_none_or(|v|v==0) {return Err(changed());}
+    }
+    if seen.is_empty() || stat(fs::symlink_metadata(path).map_err(|_| changed())?)!=stamp[1] {return Err(changed());}
+    Ok((dir,file,stamp))
+}
+
+/// Re-audit rather than borrowing app-only UI counts or selecting a new volume.
+/// No transfer or writer is reachable from this entry point.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn audit_scoped_repair(owner:u64, root:&Path, game:&InstalledGame, volume:&crate::odin_storage::LibraryId,
+    progress:&Progress) -> Result<ScopedRepairPlan<crate::odin_storage::LibraryId>, String> {
+    let original=repair_witness(game,volume)?;
+    let report=verify_selected(root,game,progress,Ok(volume.clone()));
+    if !report.applies_to(game) || repair_witness(game,volume)?.2!=original.2 {
+        return Err("The selected installation changed. Recheck storage.".into());
+    }
+    let mut plan=ScopedRepairPlan::from_audit(owner,game,volume.clone(),&report)
+        .ok_or_else(|| "No complete repair file list is available.".to_string())?;
+    plan.witness=Some(original.2);
+    Ok(plan)
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RetireStep { StageManifest, CheckGame, StageGame, CheckBoth, ReturnGame, ReturnManifest }
+
+/// Retire exactly two names; rollback never replaces an existing path.
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn retire_steps(mut op:impl FnMut(RetireStep)->Result<(),String>,recovery:&Path)->Result<(),String>{
+    use RetireStep::*;
+    op(StageManifest)?;
+    let mut moved=false;
+    let result=(||{op(CheckGame)?;op(StageGame)?;moved=true;op(CheckBoth)})();
+    if let Err(e)=result{
+        let a=!moved || op(ReturnGame).is_ok();
+        let b=op(ReturnManifest).is_ok();
+        if !a||!b{return Err(format!("{e} Recovery: {}",recovery.display()));}
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// A missing or unparsable sibling ACF cannot prove that the folder is exclusive.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn retirement_claims(apps:&Path,app:AppId,folder:&str)->Result<(),String>{
+    use std::os::unix::fs::OpenOptionsExt;
+    let unsafe_copy=||"Cannot verify exclusive ownership of the selected installation.".to_string();
+    let own=format!("appmanifest_{app}.acf");
+    for entry in fs::read_dir(apps).map_err(|_|unsafe_copy())? {
+        let entry=entry.map_err(|_|unsafe_copy())?;let name=entry.file_name();
+        let name=name.to_str().ok_or_else(unsafe_copy)?;let lower=name.to_ascii_lowercase();
+        let Some(id)=lower.strip_prefix("appmanifest_").and_then(|s|s.strip_suffix(".acf"))else{continue};
+        if name==own{continue;}
+        let id=id.parse::<AppId>().ok().filter(|id|*id!=0&&*id!=app).ok_or_else(unsafe_copy)?;
+        let file=fs::OpenOptions::new().read(true)
+            .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+            .open(entry.path()).map_err(|_|unsafe_copy())?;
+        if !file.metadata().is_ok_and(|m|m.is_file()&&m.len()<=4*1024*1024){return Err(unsafe_copy());}
+        let mut text=String::new();
+        file.take(4*1024*1024+1).read_to_string(&mut text).map_err(|_|unsafe_copy())?;
+        if text.len()>4*1024*1024{return Err(unsafe_copy());}
+        let doc=vdf::parse(&text).map_err(|_|unsafe_copy())?;
+        let other=doc.obj("AppState").and_then(|app|app.str("installdir")).ok_or_else(unsafe_copy)?;
+        if selected_app_state(&doc,id,other).is_none() || other.eq_ignore_ascii_case(folder){return Err(unsafe_copy());}
+    }
+    Ok(())
+}
+
+/// The reviewed inode and mount are capabilities for precisely one visible copy.
+/// Keep the original handles open through confirmation (inode numbers cannot be reused).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub struct ReviewedRetirement {
+    volume: crate::odin_storage::LibraryId, game: InstalledGame, stamps: [(u64,u64,i64,i64);2],
+    _handles: (fs::File,fs::File),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn review_retirement(game:&InstalledGame, volume:&crate::odin_storage::LibraryId)->Result<ReviewedRetirement,String>{
+    if !matches!(game.state,InstallState::Installed|InstallState::UpdateRequired) || game.app_id==0 {
+        return Err("The selected installation changed. Recheck storage.".into());
+    }
+    ensure_not_soundtrack(game,false,"uninstall")?;
+    let (dir,acf,stamps)=repair_witness(game,volume)?;
+    Ok(ReviewedRetirement{volume:volume.clone(),game:game.clone(),stamps,_handles:(dir,acf)})
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ReviewedRetirement {
+    /// No recursion, unlink, replacement or VDF write. Move both selected names
+    /// into a new same-volume recovery folder, keeping even unrecognized saves.
+    pub fn retain_and_unregister(self)->Result<PathBuf,String>{
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt};
+        let game=&self.game;
+        let changed=|| "The selected installation changed. Recheck storage.".to_string();
+        let pin=crate::odin_storage::recheck(&game.library,Some(&self.volume)).map_err(|_|changed())?;
+        let apps=pin.steamapps();
+        let common=pin.common().ok_or_else(changed)?;
+        let fdpath=|f:&fs::File|PathBuf::from(format!("/proc/self/fd/{}",f.as_raw_fd()));
+        let folder=game.install_dir.file_name().and_then(|v|v.to_str()).ok_or_else(changed)?;
+        let manifest=format!("appmanifest_{}.acf",game.app_id);
+        retirement_claims(&fdpath(apps),game.app_id,folder)?;
+        let check=||->Result<(),String>{
+            if repair_witness(game,&self.volume)?.2!=self.stamps {return Err(changed());}
+            Ok(())
+        };
+        check()?;
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|changed())?.as_nanos();
+        let saved=format!(".aurora-retained-{}-{}-{nonce}",game.app_id,std::process::id());
+        let retained=self.volume.root().join("steamapps").join(&saved);
+        let via_fd=fdpath(apps).join(&saved);
+        // create_dir is exclusive. Never reuse or clean an existing name.
+        fs::DirBuilder::new().mode(0o700).create(&via_fd).map_err(|e|e.to_string())?;
+        let backup=fs::OpenOptions::new().read(true)
+            .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32)
+            .open(&via_fd).map_err(|e|e.to_string())?;
+        let mv=|from:&fs::File,a:&str,to:&fs::File,b:&str|->std::io::Result<()> {
+            // All directories are pinned; never replace a name on success or rollback.
+            rustix::fs::renameat_with(from, a, to, b, rustix::fs::RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)
+        };
+        let correct=|dir:&fs::File,name:&str,i:usize|fs::symlink_metadata(fdpath(dir).join(name))
+            .is_ok_and(|m|(m.dev(),m.ino())==(self.stamps[i].0,self.stamps[i].1));
+        check()?;
+        use RetireStep::*;
+        retire_steps(|step|match step {
+            StageManifest=>mv(apps,&manifest,&backup,"manifest.acf").map_err(|e|e.to_string()),
+            CheckGame=>{
+                if !correct(&backup,"manifest.acf",1)||!correct(common,folder,0){return Err(changed());}
+                retirement_claims(&fdpath(apps),game.app_id,folder)
+            }
+            StageGame=>mv(common,folder,&backup,"game").map_err(|e|e.to_string()),
+            CheckBoth=>{
+                if !correct(&backup,"game",0)||!correct(&backup,"manifest.acf",1){return Err(changed());}
+                let m=fs::symlink_metadata(&via_fd).map_err(|_|changed())?;
+                let bm=backup.metadata().map_err(|_|changed())?;
+                if (m.dev(),m.ino())!=(bm.dev(),bm.ino()){return Err(changed());}
+                let left=crate::odin_storage::uninstall_residue_selected(&self.volume,game.app_id,&game.install_dir)
+                    .map_err(|_|changed())?;
+                if left.manifest||left.install_dir{Err(changed())}else{Ok(())}
+            }
+            ReturnGame=>mv(&backup,"game",common,folder).map_err(|e|e.to_string()),
+            ReturnManifest=>mv(&backup,"manifest.acf",apps,&manifest).map_err(|e|e.to_string()),
+        },&retained)?;
+        Ok(retained)
+    }
 }
 
 // InstalledDepots can include retained DLC as well as this install's
@@ -5369,5 +5598,80 @@ mod scoped_cleanup_tests {
         };
         assert!(delete_workshop_files(&escaped).is_err());
         assert_eq!(fs::read(outside_app.join("9002").join("keep.txt")).unwrap(), b"safe");
+    }
+}
+
+#[cfg(test)]
+mod wave24_scoped_tests {
+    use super::*;
+    fn game()->InstalledGame{
+        let library=std::env::temp_dir().join("synthetic-only-wave24");
+        InstalledGame{app_id:42,name:"fixture".into(),install_dir:library.join("steamapps/common/game"),
+            library,size_on_disk:10,last_updated:Some(3),last_update_bytes:None,last_played:None,
+            playtime_minutes:None,state:InstallState::Installed}
+    }
+    fn report()->VerifyReport{
+        VerifyReport{files:4,ok:1,missing:vec!["gfx/new".into(),"profiles/player.dat".into()],
+            corrupt:vec!["bin/local-mod".into()],..Default::default()}
+    }
+    #[test]
+    fn exact_list_keeps_existing_and_protected_files_even_if_sizes_match(){
+        use RepairFileState::*;
+        let p=ScopedRepairPlan::from_audit(9,&game(),1u8,&report()).unwrap();
+        assert_eq!(p.files(),[("bin/local-mod".into(),DamagedKeepOriginal),("gfx/new".into(),Missing),("profiles/player.dat".into(),Protected)]);
+        assert!(p.matches_copy(9,&game(),&1));
+        assert!(!p.files().iter().any(|(s,_)|s=="local-save-with-unknown-name"));
+        // No writer or overwrite capability is present in this plan.
+        assert!(!p.explicitly_confirmed(false,&p));
+    }
+    #[test]
+    fn fresh_confirm_rejects_same_count_changed_scope_volume_identity_owner_or_files(){
+        let g=game(); let p=ScopedRepairPlan::from_audit(9,&g,1u8,&report()).unwrap();
+        assert!(p.explicitly_confirmed(true,&p));
+        let mut r=report();r.missing[0]="gfx/other".into();
+        assert!(!p.explicitly_confirmed(true,&ScopedRepairPlan::from_audit(9,&g,1,&r).unwrap()));
+        for (o,v) in [(8,1),(9,2)] {
+            assert!(!p.explicitly_confirmed(true,&ScopedRepairPlan::from_audit(o,&g,v,&report()).unwrap()));
+        }
+        let mut other=p.clone();other.witness=Some([(1,2,3,4);2]);
+        assert!(!p.explicitly_confirmed(true,&other));
+        let mut g=g;g.last_updated=Some(4);assert!(!p.matches_copy(9,&g,&1));
+    }
+    #[test]
+    fn ambiguous_reports_and_untrusted_targets_are_refused(){
+        let g=game();assert!(ScopedRepairPlan::from_audit(0,&g,1,&report()).is_none());
+        for r in [VerifyReport{cancelled:true,..report()},VerifyReport{unchecked_depots:vec![88],..report()},
+            VerifyReport{files:5,..report()},VerifyReport{missing:vec!["GFX/A".into(),"gfx/a".into()],..report()},
+            VerifyReport{missing:vec!["../save".into(),"real".into()],..report()}]{
+            assert!(ScopedRepairPlan::from_audit(9,&g,1,&r).is_none());
+        }
+        let mut bad=g.clone();bad.install_dir=bad.library.join("userdata");
+        assert!(ScopedRepairPlan::from_audit(9,&bad,1,&report()).is_none());
+        bad=g;bad.state=InstallState::Downloading;assert!(ScopedRepairPlan::from_audit(9,&bad,1,&report()).is_none());
+    }
+    #[test]
+    fn synthetic_retirement_only_stages_the_two_selected_names_in_order(){
+        use RetireStep::*;let mut trace=vec![];
+        retire_steps(|s|{trace.push(s);Ok(())},Path::new("retained")).unwrap();
+        assert_eq!(trace,[StageManifest,CheckGame,StageGame,CheckBoth]);
+    }
+    #[test]
+    fn refusal_restores_original_names_without_touching_any_other_copy(){
+        use RetireStep::*;
+        for (fail,expected) in [
+            (StageManifest,vec![StageManifest]),(CheckGame,vec![StageManifest,CheckGame,ReturnManifest]),
+            (StageGame,vec![StageManifest,CheckGame,StageGame,ReturnManifest]),
+            (CheckBoth,vec![StageManifest,CheckGame,StageGame,CheckBoth,ReturnGame,ReturnManifest])]{
+            let mut trace=vec![];
+            assert!(retire_steps(|s|{trace.push(s);if s==fail{Err("blocked".into())}else{Ok(())}},Path::new("recovery")).is_err());
+            assert_eq!(trace,expected);
+        }
+    }
+    #[test]
+    fn occupied_rollback_target_reports_the_retained_copy(){
+        use RetireStep::*;let mut trace=vec![];
+        let e=retire_steps(|s|{trace.push(s);if matches!(s,CheckBoth|ReturnGame){Err("no replacement".into())}else{Ok(())}},
+            Path::new("retained-copy")).unwrap_err();
+        assert!(e.contains("retained-copy"));assert_eq!(trace.last(),Some(&ReturnManifest));
     }
 }

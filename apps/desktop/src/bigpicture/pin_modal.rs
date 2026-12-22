@@ -9,8 +9,8 @@
 //! - Masked 4-6 dot entry indicator (vector circles, zero glyph tofu).
 //! - Gamepad 3x4 numeric keypad (`1-9`, `Backspace`, `0`, `Cancel`) plus
 //!   full-width `Confirm` button, all with `>= 48px` hit targets.
-//! - `B` / `Esc` backspaces when digits are entered, or cancels cleanly when
-//!   the entry buffer is empty.
+//! - Physical B / Escape cancels before other input in the same frame. In
+//!   Quick-PIN mode D-pad Right or the on-screen B enters a stored B symbol.
 //! - Opening-frame guard prevents a stale `A` / `Enter` press from activating
 //!   a key on the frame the modal opens.
 //! - Zero plaintext PIN retention: drafts are wiped on submit, cancel, close,
@@ -184,6 +184,21 @@ enum PinFeedback {
     ProtectionRetained,
 }
 
+/// A PIN record is device-local. A successful unlock, its draft and its input
+/// queue are not portable to another signed-in session (even for the same ID).
+pub(crate) fn retire_session(bp: &mut super::BigPicture) {
+    let open = bp.pin_modal_open();
+    bp.close_pin_modal();
+    bp.pin_pending_toast = None;
+    if open {
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+    }
+    if let Some(ctrl) = &mut bp.pin_controller {
+        ctrl.lock(); // preserves failed attempts and a running cooldown
+    }
+}
+
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
 pub(crate) struct PinLockModal {
     purpose: PinModalPurpose,
@@ -200,6 +215,7 @@ pub(crate) struct PinLockModal {
     persist_to_disk: bool,
     persist_path: Option<std::path::PathBuf>,
     status_notice: Option<&'static str>,
+    bound_owner: Option<model::SteamId>,
     // IDs only: never keep entered symbols, credentials or paths in the bookmark.
     opener: Option<(usize, Id, Id)>,
 }
@@ -247,6 +263,7 @@ impl PinLockModal {
             persist_path: None,
             status_notice: None,
             opener: None,
+            bound_owner: None,
         }
     }
 
@@ -435,14 +452,22 @@ impl PinLockModal {
         }
     }
 
-    /// Handle `B` / `Esc`: backspace if digits are present, otherwise cancel cleanly.
+    /// Cancel clears both setup stages; X/Backspace still edits one symbol.
     pub(crate) fn handle_back(&mut self) -> PinModalOutcome {
-        if self.backspace() {
-            PinModalOutcome::Pending
-        } else {
-            self.wipe_draft();
-            PinModalOutcome::Cancelled
+        self.wipe_draft();
+        self.pending_presses.clear();
+        PinModalOutcome::Cancelled
+    }
+
+    fn accepts_session(&mut self, owner: Option<model::SteamId>, ctrl: &mut PinLockController) -> bool {
+        if let Some(owner) = owner && self.bound_owner.is_none_or(|bound| bound == owner) {
+            self.bound_owner = Some(owner);
+            return true;
         }
+        self.handle_back();
+        self.opener = None;
+        ctrl.lock();
+        false
     }
 
     fn is_in_cooldown(&self, ctrl: &PinLockController, now_secs: u64) -> bool {
@@ -608,6 +633,9 @@ impl PinLockModal {
         ctrl: &mut PinLockController,
         now_secs: u64,
     ) -> (PinModalOutcome, Option<Cue>) {
+        if matches!(press, Press::B) {
+            return (self.handle_back(), Some(Cue::Back));
+        }
         if matches!(press, Press::Select) {
             self.toggle_input_mode();
             return (PinModalOutcome::Pending, Some(Cue::FocusMove));
@@ -620,10 +648,6 @@ impl PinLockModal {
             Press::Move(dir) => {
                 self.focus = self.focus.move_dir(dir);
                 (PinModalOutcome::Pending, Some(Cue::FocusMove))
-            }
-            Press::B => {
-                let outcome = self.handle_back();
-                (outcome, Some(Cue::Back))
             }
             Press::X => {
                 let removed = self.backspace();
@@ -657,7 +681,8 @@ impl PinLockModal {
     ) -> (PinModalOutcome, Option<Cue>) {
         let quick_key = match press {
             Press::A => Some(PinInputKey::A),
-            Press::B => Some(PinInputKey::B),
+            // B is always Back. Right still allows entry of existing B-bearing codes.
+            Press::Move(Dir::Right) => Some(PinInputKey::B),
             Press::X => Some(PinInputKey::X),
             Press::Y => Some(PinInputKey::Y),
             Press::Lb => Some(PinInputKey::Lb),
@@ -688,8 +713,11 @@ impl PinLockModal {
             }
             Press::Move(Dir::Left) => self.clear_current_entry(),
             Press::L3 => {
-                let outcome = self.handle_back();
-                (outcome, Some(Cue::Back))
+                if self.backspace() {
+                    (PinModalOutcome::Pending, Some(Cue::Back))
+                } else {
+                    (self.handle_back(), Some(Cue::Back))
+                }
             }
             Press::R3 | Press::Guide => {
                 self.wipe_draft();
@@ -829,6 +857,11 @@ impl PinLockModal {
         ctrl: &mut PinLockController,
         now_secs: u64,
     ) -> PinModalOutcome {
+        if !self.accepts_session(crate::offline_ui::session_owner(&f.app.state), ctrl) {
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+            return PinModalOutcome::Cancelled;
+        }
         let outcome = self.show_inner(bp, ui, f, ctrl, now_secs);
         // The host already consumes status_notice for ConfigureNew. Its Disabled
         // branch uses a generic title, so deliver the failure via its toast queue.
@@ -836,6 +869,11 @@ impl PinLockModal {
         if let Some((section, row)) = self.return_row(outcome)
             && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
             bp.focus.current = Some(row);
+            bp.focus.by_pointer = false;
+        } else if outcome == PinModalOutcome::Cancelled {
+            // The opener vanished or the page changed. Let the current page choose
+            // its default instead of restoring a stale modal/previous-account ID.
+            bp.focus.current = None;
             bp.focus.by_pointer = false;
         }
         outcome
@@ -886,8 +924,15 @@ impl PinLockModal {
                 volume_percent: bp.sys_status.volume_percent,
             });
 
-        // 1. Process queued controller/keyboard directional/button presses.
+        // Cancel wins even if Confirm/input was queued earlier in this frame.
         let presses = std::mem::take(&mut self.pending_presses);
+        if armed && (presses.iter().any(|(p, _)| matches!(p, Press::B))
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+        {
+            nav_sound::play_with_policy(Cue::Back, nav_policy);
+            ctx.request_repaint();
+            return self.handle_back();
+        }
         for (press, _) in presses.into_iter().filter(|_| armed) {
             let (outcome, cue) = self.apply_press(press, ctrl, now_secs);
             if let Some(c) = cue {
@@ -899,14 +944,12 @@ impl PinLockModal {
             }
         }
 
-        // 2. Also accept direct physical keyboard digits (0-9), Backspace, Tab (mode switch),
-        //    and Escape (cancel in Quick-PIN mode) when armed.
+        // Also accept digits, Backspace, Delete and Tab while armed.
         if armed {
             let mut key_digits = Vec::new();
             let mut key_backspace = false;
             let mut clear_entry = false;
             let mut key_toggle_mode = false;
-            let mut key_escape_cancel = false;
             ctx.input(|i| {
                 for ev in &i.events {
                     let egui::Event::Key {
@@ -942,10 +985,6 @@ impl PinLockModal {
                             key_toggle_mode = true;
                             None
                         }
-                        egui::Key::Escape if self.input_mode == PinInputMode::QuickPin => {
-                            key_escape_cancel = true;
-                            None
-                        }
                         _ => None,
                     };
                     if let Some(d) = digit {
@@ -957,12 +996,6 @@ impl PinLockModal {
                 self.toggle_input_mode();
                 nav_sound::play_with_policy(Cue::FocusMove, nav_policy);
                 ctx.request_repaint();
-            }
-            if key_escape_cancel {
-                self.wipe_draft();
-                nav_sound::play_with_policy(Cue::Back, nav_policy);
-                ctx.request_repaint();
-                return PinModalOutcome::Cancelled;
             }
             for d in key_digits {
                 let ok = self.push_digit(d, ctrl, now_secs);
@@ -993,9 +1026,11 @@ impl PinLockModal {
             ctx.request_repaint();
         }
         let hint = if self.input_mode == PinInputMode::Numeric { "L3" } else { "←" };
+        let quick = if self.input_mode == PinInputMode::QuickPin { "    → = B" } else { "" };
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
         paint::line(ui.painter(), footer.center(), Align2::CENTER_CENTER,
-            &format!("{hint} / Del   {}", t!("Clear")), w::font_semibold(16.0 * s), f.t.text, footer.width());
+            &format!("{hint} / Del  {}    B / Esc  {}{quick}", t!("Clear"), t!("Cancel")),
+            w::font_semibold(16.0 * s), f.t.text, footer.width());
         // A Clear click must never also activate an overlapping control on a
         // constrained viewport or become the outside-dismiss click in either skin.
         let armed = armed && !clear_clicked;
@@ -1483,6 +1518,49 @@ mod tests {
     }
 
     #[test]
+    fn switching_owner_discards_grants_drafts_and_focus_but_keeps_the_cooldown() {
+        let mut ctrl = configured_controller("1234");
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        assert!(modal.accepts_session(Some(7), &mut ctrl));
+        for d in [1, 2, 3, 4] { assert!(modal.push_digit(d, &ctrl, 1)); }
+        assert_eq!(modal.submit(&mut ctrl, 1), PinModalOutcome::Unlocked);
+        assert_eq!(ctrl.state(), PinLockState::Unlocked);
+        modal.remember_settings_row(2, Id::unique("old-row"), Id::unique("old-next"));
+        assert!(modal.push_digit(1, &ctrl, 2));
+        modal.feed_presses(&[(Press::Y, false)], 2);
+        assert!(!modal.accepts_session(Some(8), &mut ctrl));
+        assert_eq!(ctrl.state(), PinLockState::Locked);
+        assert!(modal.digits.is_empty() && modal.pending_presses.is_empty() && modal.opener.is_none());
+
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 10);
+        assert!(modal.accepts_session(Some(8), &mut ctrl));
+        for now in [10, 11, 12] {
+            for _ in 0..4 { assert!(modal.push_digit(9, &ctrl, now)); }
+            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+        }
+        let before = ctrl.state();
+        assert!(matches!(before, PinLockState::CooldownUntil(_)));
+        assert!(!modal.accepts_session(None, &mut ctrl));
+        assert_eq!(ctrl.state(), before);
+        assert!(!modal.push_digit(1, &ctrl, 13));
+    }
+
+    #[test]
+    fn same_owner_reauthentication_also_retires_the_entire_pin_modal() {
+        let mut bp = crate::bigpicture::BigPicture::default();
+        let mut ctrl = configured_controller("1234");
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        for d in [1, 2, 3, 4] { assert!(modal.push_digit(d, &ctrl, 1)); }
+        assert_eq!(modal.submit(&mut ctrl, 1), PinModalOutcome::Unlocked);
+        bp.pin_controller = Some(ctrl);
+        bp.pin_modal = Some(modal);
+        bp.pin_pending_toast = Some("old session".into());
+        retire_session(&mut bp);
+        assert!(!bp.pin_modal_open() && bp.pin_pending_toast.is_none());
+        assert_eq!(bp.pin_controller.as_ref().unwrap().state(), PinLockState::Locked);
+    }
+
+    #[test]
     fn explicit_clear_preserves_confirmation_and_the_two_b_modes_stay_distinct() {
         let mut ctrl = PinLockController::unconfigured();
         let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
@@ -1491,7 +1569,7 @@ mod tests {
         assert!(matches!(&modal.stage, ConfigureStage::ConfirmSecond { first_digits } if first_digits.len() == MIN_PIN_LEN));
         assert!(modal.push_digit(2, &ctrl, 101));
         assert!(modal.push_digit(3, &ctrl, 101));
-        assert_eq!(modal.apply_press(Press::B, &mut ctrl, 101).0, PinModalOutcome::Pending);
+        assert_eq!(modal.apply_press(Press::X, &mut ctrl, 101).0, PinModalOutcome::Pending);
         assert_eq!(modal.entered_len(), 1);
         assert_eq!(modal.apply_press(Press::L3, &mut ctrl, 101).0, PinModalOutcome::Pending);
         assert_eq!(modal.entered_len(), 0);
@@ -1503,11 +1581,11 @@ mod tests {
 
         let mut quick = PinLockModal::open(PinModalPurpose::ConfigureNew, 102);
         quick.set_input_mode(PinInputMode::QuickPin);
-        assert_eq!(quick.apply_press(Press::B, &mut ctrl, 102).0, PinModalOutcome::Pending);
+        assert_eq!(quick.apply_press(Press::Move(Dir::Right), &mut ctrl, 102).0, PinModalOutcome::Pending);
         assert_eq!(quick.entered_len(), 1);
         assert_eq!(quick.apply_press(Press::Move(Dir::Left), &mut ctrl, 102).0, PinModalOutcome::Pending);
         assert_eq!(quick.entered_len(), 0);
-        assert_eq!(quick.apply_press(Press::B, &mut ctrl, 102).0, PinModalOutcome::Pending);
+        assert_eq!(quick.apply_press(Press::Move(Dir::Right), &mut ctrl, 102).0, PinModalOutcome::Pending);
         assert_eq!(quick.entered_len(), 1);
         assert!(!ctrl.is_configured());
     }
@@ -1560,12 +1638,9 @@ mod tests {
         assert!(modal.push_digit(2, &ctrl, 100));
         assert_eq!(modal.entered_len(), 2);
 
-        // First B backspaces instead of cancelling.
-        assert_eq!(modal.handle_back(), PinModalOutcome::Pending);
+        assert!(modal.backspace());
         assert_eq!(modal.entered_len(), 1);
-        assert_eq!(modal.handle_back(), PinModalOutcome::Pending);
-        assert_eq!(modal.entered_len(), 0);
-        // B when empty cancels cleanly.
+        // Back cancels in a single action, including with symbols still present.
         assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
         assert_eq!(modal.entered_len(), 0);
         assert!(modal.digits.is_empty());
@@ -1902,18 +1977,13 @@ mod tests {
     }
 
     #[test]
-    fn steam_pin_host_numeric_b_erases_before_cancelling_without_verification() {
+    fn steam_pin_host_numeric_b_cancels_without_verification() {
         let now = 100_u64;
         let mut controller = PinLockController::unconfigured();
         let mut modal = PinLockModal::open(PinModalPurpose::Unlock, now);
         assert!(modal.push_digit(1, &controller, now));
         assert!(modal.push_digit(2, &controller, now));
 
-        for expected in [1, 0] {
-            let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
-            assert_eq!(outcome, PinModalOutcome::Pending);
-            assert_eq!(modal.entered_len(), expected);
-        }
         let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
         assert_eq!(outcome, PinModalOutcome::Cancelled);
         assert_eq!(modal.entered_len(), 0);
@@ -1921,16 +1991,16 @@ mod tests {
     }
 
     #[test]
-    fn steam_pin_host_quick_b_is_a_token_until_explicit_cancel() {
+    fn quick_pin_keeps_the_b_symbol_and_physical_b_always_cancels() {
         let now = 100_u64;
         let mut controller = PinLockController::unconfigured();
         let mut modal = PinLockModal::open(PinModalPurpose::Unlock, now);
         modal.set_input_mode(PinInputMode::QuickPin);
 
-        let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
+        let (outcome, _) = modal.apply_press(Press::Move(Dir::Right), &mut controller, now);
         assert_eq!(outcome, PinModalOutcome::Pending);
         assert_eq!(modal.digits.as_slice(), &[PinInputKey::B]);
-        let (outcome, _) = modal.apply_press(Press::R3, &mut controller, now);
+        let (outcome, _) = modal.apply_press(Press::B, &mut controller, now);
         assert_eq!(outcome, PinModalOutcome::Cancelled);
         assert_eq!(modal.entered_len(), 0);
         assert!(!controller.is_configured());

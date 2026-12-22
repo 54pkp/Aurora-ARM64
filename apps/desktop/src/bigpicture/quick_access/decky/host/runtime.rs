@@ -2375,6 +2375,13 @@ async fn run_inner(
         info["lockScreenActive"] = Value::Bool(boot_lock_screen);
     }
     let mut data = info.clone();
+    // Only native opt-in may enable reporting; never inherit an untrusted plugin option.
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("qaFocusExport");
+        if crate::bigpicture::qa_state::qa_state_target().is_some() {
+            obj.insert("qaFocusExport".into(), Value::Bool(true));
+        }
+    }
     data["source"] = Value::String(source);
     if let Prepared::Ready(config) = &bridge {
         data["localBridge"] = config.advertisement();
@@ -2541,6 +2548,7 @@ async fn serve<'a>(
     let mut warnings = 0_u8;
     let mut storage_tx: Option<mpsc::Sender<Value>> = None;
     let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
     let mut http_streams = LoopbackHttpStreams::new();
     let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
     let mut last_theme_css = info["themeCss"].as_str().unwrap_or_default().to_owned();
@@ -2706,6 +2714,7 @@ async fn serve<'a>(
                     Some(Action::Page(mut value))=>{
                         if let Some(transition) = fence.apply_page_transition(&value) {
                             report_since_ms = clock_ms();
+                            if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
                             // D03: running game, detail-page game, or signed-in
                             // account changed. Immediately drop stale
                             // subscriptions, pending reviews, queued approvals,
@@ -3101,6 +3110,15 @@ async fn serve<'a>(
                         return Ok(())
                     }
                     Some("warning")=>{
+                        // QA packets are never visible warnings, even if the feature is off.
+                        if msg.get("code").and_then(Value::as_str)==Some("qa_focus") {
+                            if let Some(lease)=&qa_focus {
+                                lease.publish_qa_decky_focus_update(msg.get("activeText").and_then(Value::as_str),
+                                    msg.get("activeTab").and_then(Value::as_str));
+                                client.ctx.request_repaint();
+                            }
+                            continue;
+                        }
                         let socket=msg["code"]=="socket_unavailable";
                         let flag=if socket{1}else{2};
                         if warnings & flag==0{

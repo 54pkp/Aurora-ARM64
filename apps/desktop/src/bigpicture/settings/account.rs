@@ -154,7 +154,7 @@ pub(super) fn hidden_manager_row(owner: model::SteamId, available: bool) -> Row 
         key: "manage-hidden-games".into(), icon: icons::EYE, label: t!("Hidden Games").into(),
         danger: false, checked: false,
         act: act(move |bp, f, _| {
-            if !bp.in_game() && !f.app.demo && f.app.state.steam_id == owner {
+            if !bp.in_game() && !f.app.demo && crate::offline_ui::matches_session(&f.app.state, Some(owner)) {
                 bp.open(Page::HiddenGames(owner), f.now);
             }
         }),
@@ -273,6 +273,7 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         },
     ];
     out.push(library_product_row());
+    let expected = crate::offline_ui::session_owner(&f.app.state);
     let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
     if !rows.is_empty() {
         out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
@@ -288,7 +289,14 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
                 label: format!("{} · {}", t!("Manage"), row.label),
                 danger: false,
                 checked: false,
-                act: act(move |bp, f, _| bp.open(Page::GameManage(id), f.now)),
+                act: act(move |bp, f, _| {
+                    if !bp.in_game() && crate::offline_ui::matches_session(&f.app.state, expected)
+                        && crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local)
+                            .iter().any(|row| row.app == id && row.note.is_none())
+                    {
+                        bp.open(Page::GameManage(id), f.now);
+                    }
+                }),
             });
         }
     }
@@ -340,8 +348,20 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
     }
 }
 
+fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Option<&model::Persona> {
+    if !crate::offline_ui::matches_session(state, owner) { return None; }
+    state.me().filter(|m| Some(m.steam_id) == owner)
+}
+
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
-    let me = f.app.state.me().map(|m| m.state).unwrap_or(PersonaState::Online);
+    let demo = f.app.demo;
+    let owner = crate::offline_ui::session_owner(&f.app.state);
+    let persona = account_persona(&f.app.state, owner);
+    let me = persona.map(|m| m.state).unwrap_or(PersonaState::Offline);
+    // Prefer the owner-tagged persona, falling back only to the authenticated
+    // account name from LoggedIn (never an untagged prior display name).
+    let name = persona.map(|m| m.name.as_str()).filter(|s| !s.is_empty())
+        .or_else(|| owner.map(|_| f.app.state.account.as_str())).unwrap_or_default().to_owned();
     let status_idx = STATUSES.iter().position(|s| *s == me).unwrap_or(0);
     let signout_ctx = ConfirmContext {
         account: f.app.state.steam_id,
@@ -362,16 +382,16 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         bp.settings.confirm_until = 0.0;
         bp.settings.signout_guard = None;
     }
-    let balance = f
-        .app
-        .state
-        .wallet
+    // market_currency is retired on each login until this session receives
+    // a new wallet snapshot. A leftover balance alone proves no ownership.
+    let balance = f.app.state.wallet
+        .filter(|(_, c)| owner.is_some() && f.app.state.market_currency() == Some(*c))
         .map(|(b, c)| model::format_money(b, c))
         .unwrap_or_else(|| "—".into());
-    let friend_code = (f.app.state.steam_id & 0xFFFF_FFFF).to_string();
+    let friend_code = owner.map(|id| (id & 0xFFFF_FFFF).to_string()).unwrap_or_else(|| "—".into());
     let online = f.app.state.online();
     let mut out = vec![
-        Row::Info { label: t!("Profile name").to_string(), value: f.app.state.persona_name.clone() },
+        Row::Info { label: t!("Profile name").to_string(), value: name },
         Row::Info { label: t!("Wallet balance").to_string(), value: balance },
         Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
         choice(
@@ -382,18 +402,21 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
             status_idx == 0,
             status_idx + 1 >= STATUSES.len(),
             menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), STATUSES.iter().position(|state| *state == me), move |_, f, _, change| {
-                f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
+                if crate::offline_ui::matches_session(&f.app.state, owner) {
+                    f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
+                }
             }),
         ),
     ];
-    if !f.app.demo && f.app.state.steam_id != 0 {
+    if !f.app.demo && let Some(expected_owner) = owner {
         out.push(Row::Button {
             key: "acct-support".into(),
             icon: icons::SHIELD,
             label: t!("Privacy and security").into(),
             danger: false,
             checked: false,
-            act: act(|bp, f, _| {
+            act: act(move |bp, f, _| {
+                if !crate::offline_ui::matches_session(&f.app.state, Some(expected_owner)) { return; }
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;
                 bp.open(Page::Support(f.app.state.steam_id, None), f.now);
@@ -406,7 +429,8 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         label: t!("Activate a product…").into(),
         danger: false,
         checked: false,
-        act: act(|bp, f, ctx| {
+        act: act(move |bp, f, ctx| {
+            if !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
             bp.settings.confirm_until = 0.0;
             bp.settings.signout_guard = None;
             bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
@@ -419,6 +443,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
             t!("Disconnect from Steam and play installed games offline."),
             !online,
             act(move |_, f, _| {
+                if !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
                 if !f.app.login.offline_once.protected() {
                     f.app.prefs.wants_offline = online;
                 }
@@ -455,6 +480,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         danger: true,
         checked: false,
         act: act(move |bp, f, ctx| {
+            if !(demo && f.app.demo) && !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
             let live_ctx = ConfirmContext {
                 account: f.app.state.steam_id,
                 active_download: active_download_id(&f.app.state),
@@ -469,6 +495,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;
                 if confirmed {
+                    super::super::pin_modal::retire_session(bp);
                     bp.leave(ctx);
                     if !f.app.demo {
                         f.app.client.send(Command::LogOut);
@@ -483,6 +510,22 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         }),
     });
     out
+}
+
+#[cfg(test)]
+#[test]
+fn account_readback_rejects_stale_row_and_mismatched_payload_owner() {
+    let mut state = client::State::default();
+    let login = |steam_id| client::Event::LoggedIn { steam_id, account: format!("account-{steam_id}") };
+    state.apply(&login(7));
+    state.personas.insert(7, model::Persona { steam_id: 7, name: "first".into(), ..Default::default() });
+    assert_eq!(account_persona(&state, Some(7)).unwrap().name, "first");
+    state.apply(&login(8));
+    assert!(account_persona(&state, Some(7)).is_none());
+    state.personas.insert(8, model::Persona { steam_id: 7, ..Default::default() });
+    assert!(account_persona(&state, Some(8)).is_none());
+    state.apply(&client::Event::LoggedOut { reason: String::new() });
+    assert!(!crate::offline_ui::matches_session(&state, Some(8)));
 }
 
 pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {

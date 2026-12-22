@@ -47,6 +47,15 @@ mod bigpicture {
             Err("collections unavailable in offline host check")
         }
     }
+
+    pub(crate) mod qa_state {
+        pub(crate) fn qa_state_target() -> Option<std::path::PathBuf> { None }
+        pub(crate) struct QaDeckyLease;
+        impl QaDeckyLease {
+            pub(crate) fn begin(_view_token: u64, _plugin_name: &str) -> Option<Self> { None }
+            pub(crate) fn publish_qa_decky_focus_update(&self, _text: Option<&str>, _tab: Option<&str>) {}
+        }
+    }
 }
 
 mod theme_bridge {

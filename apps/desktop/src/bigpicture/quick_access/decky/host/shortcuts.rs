@@ -17,7 +17,7 @@ use local::shortcuts::{
     MAX_PLUGIN_FILE_BYTES as MAX_FILE_BYTES,
 };
 use local::shortcuts::plugin_fields::{
-    has_invisible, validate_desktop_entry, validate_exe, validate_icon, validate_launch_options, validate_start_dir,
+    desktop_profile_key, has_invisible, validate_desktop_entry, validate_exe, validate_icon, validate_launch_options, validate_start_dir,
 };
 #[cfg(test)]
 use local::shortcuts::plugin_fields::{MAX_PATH_BYTES, MAX_ARGS_BYTES, MAX_ARGS_TOKENS};
@@ -401,13 +401,6 @@ impl Context {
                     }
                     return Ok(json!(appid));
                 }
-                // The shared read projection admits exactly one row per owned
-                // desktop entry. Different argv is not a replay: require an
-                // explicit Update rather than overwrite it or break Reload.
-                if !desktop_entry.is_empty() && file.records.iter().any(|r| r.is_owned_by(&self.plugin_name)
-                    && same_desktop_reference(&r.desktop_entry, &desktop_entry, self.user_home.as_deref())) {
-                    return Err(Error::Invalid);
-                }
                 let plugin_count = file
                     .records
                     .iter()
@@ -578,14 +571,19 @@ impl Context {
             else { return Err(Error::NotOwned) };
         let mut next = file.records[idx].clone();
         apply(&mut next);
+        if !next.desktop_entry.is_empty() {
+            // Individual setters do not carry a new desktop_entry. Revalidate the
+            // retained reference, too, before changing one of its profiles.
+            let path = validate_user_desktop_entry(self.user_home.as_deref().ok_or(Error::Invalid)?, &next.desktop_entry)
+                .ok_or(Error::Invalid)?;
+            next.desktop_entry = path.file_name().and_then(|name| name.to_str()).ok_or(Error::Invalid)?.to_owned();
+        }
         if next == file.records[idx] { return Ok(Value::Bool(true)); }
         // The exact same rule applies to the bulk update and individual setters.
         // Sibling plugins and old/unattributed rows confer no ownership.
-        if file.records.iter().any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name)
-            && ((!next.desktop_entry.is_empty()
-                && same_desktop_reference(&r.desktop_entry, &next.desktop_entry, self.user_home.as_deref()))
-                || shortcut_identity_matches(r, &self.plugin_name, &next.exe, &next.launch_options,
-                    &next.desktop_entry, self.user_home.as_deref()))) {
+        if file.records.iter().any(|r| r.appid != appid
+            && shortcut_identity_matches(r, &self.plugin_name, &next.exe, &next.launch_options,
+                &next.desktop_entry, self.user_home.as_deref())) {
             return Err(Error::Invalid);
         }
         file.records[idx] = next;
@@ -933,7 +931,7 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
     }
     let mut ids = HashSet::with_capacity(file.records.len());
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    let mut desktop_entries: HashSet<(&str, &str)> = HashSet::new();
+    let mut desktop_entries = HashSet::new();
     for r in &file.records {
         // Preserve legacy rows in the private file, but never turn a missing
         // source tag into authority to list, overwrite or delete that row.
@@ -952,7 +950,9 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
         {
             return Err(());
         }
-        if !r.desktop_entry.is_empty() && !desktop_entries.insert((r.plugin.as_str(), r.desktop_entry.as_str())) {
+        if let Some(key) = desktop_profile_key(&r.plugin, &r.desktop_entry, &r.launch_options)
+            && !desktop_entries.insert(key)
+        {
             return Err(());
         }
         let count = counts.entry(r.plugin.as_str()).or_insert(0);
@@ -2402,6 +2402,91 @@ mod tests {
         assert_eq!(ctx.execute(Operation::Remove { appid:id }), Ok(json!(true)));
         assert_eq!(ctx.execute(Operation::Remove { appid:id }), Err(Error::NotOwned));
         assert_eq!(peer.execute(Operation::Reload).unwrap()[0]["appid"], sibling);
+    }
+
+    #[test]
+    fn desktop_profiles_roundtrip_without_collapsing_argv_or_expanding_ownership() {
+        let tmp = private_root();
+        let host = test_ctx(tmp.path(), 42, "Armada Emulation");
+        let peer = test_ctx(tmp.path(), 42, "Armada Store");
+        let other = test_ctx(tmp.path(), 43, "Armada Emulation");
+        let entry = "armada-emu-1.desktop";
+        let absolute = tmp.path().join(".local/share/applications").join(entry);
+        let add = |ctx: &Context, entry: &str, args: &str| ctx.execute(parse_request("add_shortcut",
+            &json!({"name":"Profile", "exe":"/usr/bin/flatpak", "desktop_entry":entry, "launch_options":args})).unwrap());
+        let a = r#"--title "中文 游戏""#;
+        let b = "--title 中文 游戏";
+        let first = add(&host, entry, a).unwrap();
+        let second = add(&host, entry, b).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(add(&host, absolute.to_str().unwrap(), a), Ok(first.clone()));
+        assert_eq!(add(&host, entry, b), Ok(second.clone()));
+        // The two launch profiles survive the shared reader with their exact
+        // argument strings and provenance. Reload is metadata-only.
+        let store = tmp.path().join("decky-shortcuts").join(format!("{}.json", owner_hash(42)));
+        let before = fs::read(&store).unwrap();
+        let listed = host.execute(Operation::Reload).unwrap();
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (id, argv) in [(&first, a), (&second, b)] {
+            let row = rows.iter().find(|row| &row["appid"] == id).unwrap();
+            assert_eq!(row["launch_options"], argv);
+            assert_eq!(row["desktop_entry"], entry);
+            assert_eq!(row["source_plugin"], "Armada Emulation");
+        }
+        assert_eq!(fs::read(&store).unwrap(), before);
+        let sibling = add(&peer, entry, a).unwrap();
+        let second_id = second.as_u64().unwrap() as u32;
+        assert_eq!(host.execute(Operation::SetLaunchOptions { appid: second_id, launch_options:a.into() }), Err(Error::Invalid));
+        let duplicate = parse_request("update_shortcut", &json!({"appid":second, "desktop_entry":entry,
+            "launch_options":a})).unwrap();
+        let before = fs::read(&store).unwrap();
+        assert_eq!(host.execute(duplicate), Err(Error::Invalid));
+        assert_eq!(fs::read(&store).unwrap(), before);
+        let update = parse_request("update_shortcut", &json!({"appid":second, "desktop_entry":entry,
+            "name":"Adjusted", "launch_options":"--alt"})).unwrap();
+        assert_eq!(host.execute(update.clone()), Ok(json!(true)));
+        assert_eq!(host.execute(update), Ok(json!(true)));
+        assert_eq!(add(&host, entry, "--alt"), Ok(second));
+        assert_eq!(host.execute(Operation::Reload).unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(peer.execute(Operation::Reload).unwrap()[0]["appid"], sibling);
+        assert_eq!(other.execute(Operation::Reload), Ok(json!([])));
+        for ctx in [&other, &peer] {
+            assert_eq!(ctx.execute(Operation::Remove { appid:second_id }), Err(Error::NotOwned));
+        }
+        // Uninstalling one desktop entry filters every profile tied to it,
+        // not the whole account. The read does not purge or rewrite the store.
+        let kept = add(&host, "armada-emu-2.desktop", "--keep").unwrap();
+        let stored = fs::read(&store).unwrap();
+        fs::remove_file(&absolute).unwrap();
+        let listed = host.execute(Operation::Reload).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["appid"], kept);
+        assert_eq!(fs::read(&store).unwrap(), stored);
+        assert_eq!(host.execute(Operation::SetLaunchOptions { appid:second_id, launch_options:"--changed".into() }), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn private_store_rejects_duplicate_verified_entry_and_exact_argv_on_both_read_paths() {
+        let tmp = private_root();
+        let ctx = test_ctx(tmp.path(), 42, "Armada Emulation");
+        let entry = "armada-emu-1.desktop";
+        let op = parse_request("add_shortcut", &json!({"name":"Profile", "exe":"/usr/bin/flatpak",
+            "desktop_entry":entry, "launch_options":"--one"})).unwrap();
+        ctx.execute(op).unwrap();
+        let path = tmp.path().join("decky-shortcuts").join(format!("{}.json", owner_hash(42)));
+        let mut file: StoredFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut duplicate = file.records[0].clone();
+        duplicate.appid = if duplicate.appid == 0x8000_0001 { 0x8000_0002 } else { 0x8000_0001 };
+        // Different spelling, same pinned .desktop reference.
+        duplicate.desktop_entry = tmp.path().join(".local/share/applications").join(entry)
+            .to_str().unwrap().to_owned();
+        file.records.push(duplicate);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(ctx.list_owned(), Err(Error::Storage)));
+        assert_eq!(ctx.execute(Operation::Reload), Err(Error::Storage));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

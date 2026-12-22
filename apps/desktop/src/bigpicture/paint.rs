@@ -171,6 +171,69 @@ fn track_bg(t: &Theme) -> Color32 {
     }
 }
 
+// QA is off by default. Never buffer arbitrary painter strings: line/wrapped are also used for
+// conversations, account names and editable controls. Unknown text deliberately yields null.
+enum QaPaintLabel { Control(String), Catalog(u32) }
+thread_local! {
+    static QA_PAINT_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QA_PAINT: std::cell::RefCell<Vec<(Rect,QaPaintLabel)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static QA_GAME_TITLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn qa_begin_frame(enabled: bool) {
+    let was=QA_PAINT_ON.with(|v|v.replace(enabled));
+    if was || enabled {QA_PAINT.with(|v|v.borrow_mut().clear());QA_GAME_TITLE.with(|v|*v.borrow_mut()=None);}
+}
+pub(super) fn qa_allow_game_title(title: Option<&str>) {
+    if QA_PAINT_ON.with(|v|v.get()) {
+        QA_GAME_TITLE.with(|s|*s.borrow_mut()=title.and_then(super::qa_state::safe_title));
+    }
+}
+fn qa_record(p:&Painter,rect:Rect,text:&str) {
+    if !QA_PAINT_ON.with(|v|v.get()) {return;}
+    let clipped=rect.intersect(p.clip_rect());
+    if !clipped.is_positive() || text.is_empty() || text.len()>2048 {return;}
+    // Only fixed application labels or authenticated public catalog artwork names, never page bodies.
+    const CONTROL:&[&str]=&["Home","Library","Store","Downloads","Friends","Settings","System","Performance",
+        "Notifications","Media","Help","Quick Access","Quick Settings","Brightness","Volume","Audio","Display",
+        "Bluetooth","Wi-Fi","Network","Color","Controller","Gamepad","Keyboard","Accessibility","General",
+        "Power","Sleep","Restart","Shut Down","Desktop","Return to Gaming Mode","Play","Resume","Pause","Stop",
+        "Install","Uninstall","Update","Launch","Cancel","Close","OK","Back","Select","Open","Apply","Save",
+        "Done","Continue","Yes","No","Confirm","Default","Automatic","Auto","On","Off","Enable","Disable",
+        "Manage","Properties","Compatibility","Updates","Storage","Manage plugins","Plugins","Decky",
+        "Installed","All Games","Favorites","Collections","Search","Filter","Sort","Sort by","Language","Details",
+        "Overview","Controller Settings","Game Settings","More","Advanced","Graphics","Battery","Refresh Rate","Frame Limit"];
+    let allowed=CONTROL.iter().any(|key| text==*key || text==i18n::tr(key)) ||
+        QA_GAME_TITLE.with(|v|v.borrow().as_deref()==Some(text));
+    if !allowed {return;}
+    let Some(label)=super::qa_state::safe_title(text) else {return;};
+    QA_PAINT.with(|v| {let mut items=v.borrow_mut();if items.len()<512 {items.push((clipped,QaPaintLabel::Control(label)));}});
+}
+fn qa_catalog_art(urls:&[&str])->Option<u32> {
+    // Match *only* known public Steam CDN app directories (not private/local artwork or arbitrary URLs).
+    urls.iter().find_map(|url| {
+        let Some((host,path))=url.strip_prefix("https://").and_then(|x|x.split_once('/')) else {return None;};
+        if !matches!(host,"cdn.akamai.steamstatic.com"|"cdn.cloudflare.steamstatic.com"|"shared.akamai.steamstatic.com"|
+            "shared.cloudflare.steamstatic.com"|"cdn.fastly.steamstatic.com"|"shared.fastly.steamstatic.com") {return None;}
+        let Some(rest)=path.strip_prefix("steam/apps/").or_else(||path.strip_prefix("store_item_assets/steam/apps/")) else {return None;};
+        rest.split_once('/')?.0.parse::<u32>().ok().filter(|id|*id>0 && *id<0x8000_0000)
+    })
+}
+fn qa_lookup<T>(focus_rect:Rect, get:impl FnOnce(&QaPaintLabel)->Option<T>)->Option<T> {
+    if !QA_PAINT_ON.with(|v|v.get()) || !focus_rect.is_positive(){return None;}
+    QA_PAINT.with(|v| {
+        let items=v.borrow();
+        items.iter().rev().filter(|(r,_)|focus_rect.contains(r.center()) || r.contains(focus_rect.center()))
+            .min_by(|(a,_),(b,_)|a.center().distance_sq(focus_rect.center()).total_cmp(&b.center().distance_sq(focus_rect.center())))
+            .and_then(|(_,label)|get(label))
+    })
+}
+pub(super) fn qa_lookup_label(rect:Rect)->Option<String> {
+    qa_lookup(rect,|v|if let QaPaintLabel::Control(s)=v {Some(s.clone())}else{None})
+}
+pub(super) fn qa_lookup_catalog(rect:Rect)->Option<u32> {
+    qa_lookup(rect,|v|if let QaPaintLabel::Catalog(id)=v {Some(*id)}else{None})
+}
+
 /// One line of text, cut with "…" to fit `max_width`. Returns its rect.
 pub fn line(p: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32, max_width: f32) -> Rect {
     let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
@@ -179,6 +242,7 @@ pub fn line(p: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId, col
     job.wrap.overflow_character = Some('…');
     let galley = p.layout_job(job);
     let rect = align.anchor_size(pos, galley.size());
+    qa_record(p,rect,text);
     p.galley(rect.min, galley, color);
     rect
 }
@@ -190,6 +254,7 @@ pub fn wrapped(p: &Painter, pos: Pos2, text: &str, font: FontId, color: Color32,
     job.wrap.overflow_character = Some('…');
     let galley = p.layout_job(job);
     let rect = Rect::from_min_size(pos, galley.size());
+    qa_record(p,rect,text);
     p.galley(pos, galley, color);
     rect
 }
@@ -292,6 +357,13 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
         1.0 + 0.07 * hit.glow
     };
     let shown = grow(rect, growth);
+    if QA_PAINT_ON.with(|v|v.get()) {
+        let area=shown.intersect(ui.clip_rect());
+        if let Some(id)=qa_catalog_art(urls).filter(|_|area.is_positive()){
+            // Hold only the public AppID. Never copy an alias from the tile's caller.
+            QA_PAINT.with(|v|{let mut v=v.borrow_mut();if v.len()<512 {v.push((area,QaPaintLabel::Catalog(id)));}});
+        } else {qa_record(ui.painter(),shown,title);}
+    }
     shadow(ui.painter(), shown, r, s, 0.35 + 0.65 * hit.glow, Color32::from_black_alpha(200));
     if !w::paint_cover_first(ui, shown, urls, r_corner) {
         // Loading, or no art at all: the name on a gradient (like the library's tiles).
@@ -318,6 +390,7 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
 
 /// Art-less card: the title on the theme's gradient.
 pub fn title_card(p: &Painter, t: &Theme, rect: Rect, title: &str, s: f32) {
+    qa_record(p,rect,title);
     if is_steam_skin_ctx(p.ctx()) {
         let r = 4.0 * s;
         let r_corner = radius(r);
@@ -375,6 +448,7 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
     } else {
         grow(rect, 1.0 + 0.04 * hit.glow)
     };
+    qa_record(p,shown,label);
     let r = if steam { 4.0 * s } else { shown.height() / 2.0 };
     let r_corner = radius(r);
     let (fill, text) = if steam {

@@ -97,6 +97,8 @@ pub(super) enum Step {
 #[derive(Default, Debug)]
 pub(super) struct Gate {
     held: u32,
+    // Physical edges still owned after close; never count them as live UI input.
+    drain_held: u32,
     blocked: u32,
     captured: bool,
     draining: bool,
@@ -127,7 +129,7 @@ impl Gate {
     /// Cancel every deadline, including the long-Guide escape and pending
     /// mapping ACK. A release from this generation must never open a drawer.
     pub fn invalidate(&mut self) {
-        let blocked = self.blocked | self.held;
+        let blocked = self.blocked | self.held | self.drain_held;
         *self = Self { blocked, ..Self::default() };
     }
 
@@ -152,13 +154,15 @@ impl Gate {
             return self.event(action, value, now);
         }
         let bit = Key::Keyboard.mask();
+        if self.draining {
+            return self.drain_edge(Key::Keyboard, value >= 0.5);
+        }
         if value < 0.5 {
             self.blocked &= !bit;
             self.held &= !bit;
-            if self.draining && self.held == 0 { return self.release(); }
             return Step::Ignore;
         }
-        if self.draining || self.held & bit != 0 || self.blocked & (bit | Key::Guide.mask()) != 0 {
+        if self.held & bit != 0 || self.blocked & (bit | Key::Guide.mask()) != 0 {
             return Step::Ignore;
         }
         if !self.captured {
@@ -211,7 +215,7 @@ impl Gate {
         if !down {
             self.target_held &= !mask;
             if partner == Key::R1 && std::mem::take(&mut self.shadow_rb_drain)
-                && self.draining && self.held == 0
+                && self.draining && self.drain_held == 0
             {
                 return self.release();
             }
@@ -237,6 +241,8 @@ impl Gate {
     fn emit_shadow(&mut self, partner: Key, now: Instant) -> Step {
         self.pending_guide = None;
         self.guide_chord = true;
+        // Keep physical levels but do not borrow this chord's pre-press again.
+        self.target_down_at = [None; 3];
         self.shadow_echo = Some((partner, now + GUIDE_CHORD_WINDOW));
         if partner == Key::West {
             self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
@@ -254,12 +260,15 @@ impl Gate {
     pub fn profile_event_with_target_chords(
         &mut self, action: &str, value: f64, now: Instant, snapshot: Option<(bool, bool, bool)>,
     ) -> Step {
+        let fresh_guide = action == "ui_guide" && (0.5..=1.0).contains(&value)
+            && (self.held | self.blocked) & Key::Guide.mask() == 0;
         let step = self.profile_event(action, value, now);
-        if step != Step::Acquire {
-            return step;
+        if step == Step::Acquire {
+            self.capture_by = Some(now + CAPTURE_ACK_LIMIT);
         }
-        self.capture_by = Some(now + CAPTURE_ACK_LIMIT);
-        if action != "ui_guide" {
+        // An already mapped drawer owns mode 3: a face-button edge may still
+        // precede Guide there. Duplicated Guide levels are not new chords.
+        if !fresh_guide || !self.captured || self.draining || self.guide_chord {
             return step;
         }
         let levels = snapshot.map(|(x, south, tr)| [x, south, tr]);
@@ -277,6 +286,9 @@ impl Gate {
             {
                 if level == Some(true) {
                     self.target_held |= key.mask();
+                }
+                if self.capture_by.is_none() {
+                    return self.emit_shadow(key, now);
                 }
                 self.pending_shadow.get_or_insert(key);
             }
@@ -361,8 +373,11 @@ impl Gate {
         let Some(key) = Key::from_action(action) else {
             return Step::Ignore;
         };
-        let down = key.is_down(value, self.held | self.blocked);
+        let down = key.is_down(value, self.held | self.drain_held | self.blocked);
         let mask = key.mask();
+        if self.draining {
+            return self.drain_edge(key, down);
+        }
         if down
             && self.blocked & Key::Guide.mask() != 0
             && matches!(key, Key::South | Key::East | Key::West | Key::North | Key::R1 | Key::Select)
@@ -374,13 +389,6 @@ impl Gate {
                 self.blocked &= !mask;
             }
             return Step::Ignore;
-        }
-        if key == Key::R1 && !down && std::mem::take(&mut self.shadow_rb_drain) {
-            // Mode changes can move the release from evdev to D-Bus.
-            self.target_held &= !Key::R1.mask();
-            if self.draining && self.held == 0 {
-                return self.release();
-            }
         }
         if (self.held & mask != 0) == down {
             return Step::Ignore;
@@ -416,12 +424,6 @@ impl Gate {
                 self.repeat = None;
             }
         }
-        if self.draining {
-            if self.held == 0 && !self.shadow_rb_drain {
-                return self.release();
-            }
-            return Step::Ignore;
-        }
         if let Some((partner, until)) = self.shadow_echo {
             if now >= until || (key == partner && !down) {
                 self.shadow_echo = None;
@@ -446,10 +448,10 @@ impl Gate {
             if std::mem::take(&mut self.guide_chord) || self.held & Key::Quick.mask() != 0 {
                 return Step::Ignore;
             }
-            if !self.visible
-                && !self.open_sent
-                && held_for.is_some_and(|held| held < GUIDE_CHORD_HOLD)
-            {
+            // A mapped menu receives the same out-of-order face-button reports
+            // as an unmapped one. Do not dispatch its Guide/close action until
+            // an intentional short tap can be distinguished from Guide+X/A.
+            if !self.open_sent && held_for.is_some_and(|held| held < GUIDE_CHORD_HOLD) {
                 self.pending_guide = Some(now + GUIDE_CHORD_WINDOW);
                 return Step::Ignore;
             }
@@ -567,13 +569,7 @@ impl Gate {
         if !self.visible && !self.open_sent {
             // Screenshot does not open an interactive drawer: emit Key::Screenshot
             // and immediately enter drain so releasing Guide+RB restores InterceptMode = 0.
-            self.repeat = None;
-            self.opening = None;
-            self.escape = None;
-            self.open_sent = false;
-            self.visible = false;
-            self.draining = true;
-            self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
+            self.begin_drain(now);
             return Step::Key(Key::Screenshot);
         }
         self.send(Key::Screenshot, now)
@@ -590,13 +586,7 @@ impl Gate {
         if !self.visible && !self.open_sent {
             // SaveClip does not open an interactive drawer: emit Key::SaveClip
             // and immediately enter drain so releasing Guide+Select restores InterceptMode = 0.
-            self.repeat = None;
-            self.opening = None;
-            self.escape = None;
-            self.open_sent = false;
-            self.visible = false;
-            self.draining = true;
-            self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
+            self.begin_drain(now);
             return Step::Key(Key::SaveClip);
         }
         self.send(Key::SaveClip, now)
@@ -625,7 +615,7 @@ impl Gate {
     /// `Step::Ignore` when interception is already active).
     pub fn acquire(&mut self, now: Instant) -> Step {
         let was_captured = self.captured;
-        self.blocked |= self.held;
+        self.blocked |= self.held | std::mem::take(&mut self.drain_held);
         self.held = 0;
         self.captured = true;
         self.draining = false;
@@ -669,6 +659,12 @@ impl Gate {
         if self.held == 0 {
             return self.release();
         }
+        self.begin_drain(now);
+        Step::Ignore
+    }
+
+    fn begin_drain(&mut self, now: Instant) {
+        self.drain_held = std::mem::take(&mut self.held);
         self.repeat = None;
         self.opening = None;
         self.escape = None;
@@ -681,6 +677,15 @@ impl Gate {
         self.visible = false;
         self.draining = true;
         self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
+    }
+
+    // Continue consuming releases, but never dispatch a UI action, extend the
+    // bounded drain deadline or let a late ACK recreate the retired capture.
+    fn drain_edge(&mut self, key: Key, down: bool) -> Step {
+        if !down {
+            return self.cancel_held_keys(key.mask());
+        }
+        self.drain_held |= key.mask();
         Step::Ignore
     }
 
@@ -711,25 +716,33 @@ impl Gate {
         self.release()
     }
 
-    /// Clear held keys belonging to a controller that disconnected mid-press.
-    /// Unlike normal key-up, unplugging a held `Guide` or `Quick` button never
-    /// synthesizes an open tap, and immediately releases grab if draining or
-    /// still waiting on an unmapped transient capture.
-    #[cfg(test)]
+    /// Retire removed controller levels or physical releases during a grab
+    /// drain. Neither can synthesize Guide/Quick; the last level restores pass.
     pub fn cancel_held_keys(&mut self, released_mask: u32) -> Step {
         if released_mask == 0 {
             return Step::Ignore;
         }
         self.held &= !released_mask;
+        self.drain_held &= !released_mask;
         self.blocked &= !released_mask;
         if released_mask & Key::Guide.mask() != 0 {
             self.escape = None;
+            self.guide_down_at = None;
+            self.pending_guide = None;
             self.guide_chord = false;
+            self.pending_shadow = None;
+            self.pending_action = None;
+            self.target_down_at = [None; 3];
+        }
+        if released_mask & Key::R1.mask() != 0 && std::mem::take(&mut self.shadow_rb_drain) {
+            // Mode changes can move the physical release from evdev to D-Bus.
+            self.target_held &= !Key::R1.mask();
         }
         if self.repeat.is_some_and(|(held, _)| released_mask & held.mask() != 0) {
             self.repeat = None;
         }
-        if self.captured && self.held == 0 && (self.draining || (!self.visible && !self.open_sent)) {
+        if self.captured && self.held == 0 && self.drain_held == 0 && !self.shadow_rb_drain
+            && (self.draining || (!self.visible && !self.open_sent)) {
             return self.release();
         }
         Step::Ignore
@@ -737,7 +750,7 @@ impl Gate {
 
     fn release(&mut self) -> Step {
         *self = Self {
-            blocked: self.blocked | self.held,
+            blocked: self.blocked | self.held | self.drain_held,
             debouncer: self.debouncer,
             // The same fd survives drawer close: retain levels, not edges.
             target_held: self.target_held,
@@ -1032,6 +1045,66 @@ impl MultiPadRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_guide_waits_for_the_late_partner_and_close_drains_once() {
+        let t = Instant::now();
+        for (action, expected) in [("ui_action", Key::Keyboard), ("ui_accept", Key::Quick)] {
+            let mut g = Gate::default();
+            assert_eq!(g.acquire(t), Step::Acquire);
+            g.mapped();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., t, None), Step::Ignore);
+            let up = t + Duration::from_millis(35);
+            assert_eq!(g.profile_event("ui_guide", 0., up), Step::Ignore);
+            let edge = up + GUIDE_CHORD_WINDOW - Duration::from_millis(1);
+            assert_eq!(g.profile_event(action, 1., edge), Step::Key(expected));
+            assert_eq!(g.due(up + GUIDE_CHORD_WINDOW), Step::Ignore);
+            assert_eq!(g.closed(edge), Step::Ignore);
+            assert_eq!(g.profile_event(action, 0., edge + GUIDE_CHORD_WINDOW), Step::Release);
+            assert_eq!(g.held_mask(), 0);
+            assert_eq!(g.deadline(), None);
+        }
+        let mut g = Gate::default();
+        assert_eq!(g.acquire(t), Step::Acquire);
+        g.mapped();
+        assert_eq!(g.profile_event("ui_guide", 1., t), Step::Ignore);
+        assert_eq!(g.profile_event("ui_guide", 0., t), Step::Ignore);
+        assert_eq!(g.due(t + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+        assert_eq!(g.closed(t + GUIDE_CHORD_WINDOW), Step::Release);
+    }
+
+    #[test]
+    fn mapped_prepress_uses_established_grab_not_a_second_capture() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        assert_eq!(g.acquire(t), Step::Acquire);
+        g.mapped();
+        assert_eq!(g.target_x_shadow(true, t), Step::Ignore);
+        let edge = t + Duration::from_millis(8);
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., edge, Some((true, false, false))), Step::Key(Key::Keyboard));
+        assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., edge, None), Step::Ignore);
+        assert_eq!(g.captured_chord(edge), Step::Ignore);
+        assert_eq!(g.profile_event("ui_action", 1., edge), Step::Ignore);
+        assert_eq!(g.closed(edge), Step::Ignore);
+        assert_eq!(g.held_mask(), 0);
+        assert_eq!(g.profile_event("ui_guide", 0., edge), Step::Ignore);
+        assert_eq!(g.profile_event("ui_action", 0., edge), Step::Release);
+        assert_eq!(g.due(edge + GUIDE_CHORD_WINDOW), Step::Ignore);
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn unplug_during_mapped_short_guide_never_dispatches_stale_menu() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        assert_eq!(g.acquire(t), Step::Acquire);
+        g.mapped();
+        assert_eq!(g.event("ui_guide", 1., t), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0., t), Step::Ignore);
+        assert_eq!(g.cancel_held_keys(Key::Guide.mask()), Step::Ignore);
+        assert_eq!(g.due(t + GUIDE_CHORD_WINDOW), Step::Ignore);
+        assert_eq!(g.closed(t + GUIDE_CHORD_WINDOW), Step::Release);
+    }
 
     #[test]
     fn w20a_keyboard_edge_on_either_side_of_ack_owns_the_short_tap() {

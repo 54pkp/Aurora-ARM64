@@ -58,13 +58,7 @@ fn bare_link(text: &str, app: AppId) -> Option<(&str, &str)> {
 }
 
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
-    redacted_preview(state, text, invite, false)
-}
-
-/// Sanitize both previews and transcript bodies on the same path. Privacy masking
-/// belongs to previews; conversation bodies still redact launch arguments.
-pub(super) fn redacted_preview(state: &client::State, text: &str, invite: Option<&GameInvite>, hide_chat_previews: bool) -> String {
-    let display = |value: &str| super::chat_history::preview_text(value, hide_chat_previews);
+    let display = super::chat_history::sanitize_display_text;
     let Some(invite) = invite else {
         return display(text);
     };
@@ -93,6 +87,19 @@ pub(super) fn redacted_preview(state: &client::State, text: &str, invite: Option
         format!("{text}\n{label}")
     };
     display(&out)
+}
+
+/// Previews are not the transcript. Fail closed before looking up the game or
+/// formatting an invite payload, even for a structured invite with empty text.
+pub(super) fn redacted_preview(
+    state: &client::State, text: &str, invite: Option<&GameInvite>, hide_chat_previews: bool,
+) -> String {
+    if hide_chat_previews {
+        return if invite.is_some() { t!("Message preview hidden").to_owned() }
+            else { super::chat_history::preview_text(text, true) };
+    }
+    if invite.is_none() { return super::chat_history::preview_text(text, false); }
+    super::chat_history::preview_text(&body(state, text, invite), false)
 }
 
 pub(super) fn visible(m: &model::GroupMessage) -> bool {
@@ -262,6 +269,7 @@ struct InviteGuard {
     decided: Option<(Id, InviteDecision)>,
     focus_keys: Option<(Id, Id)>,
     presented: Option<(Id, u64)>,
+    history_focus: Option<Id>,
     feedback: Option<(Id, std::time::Instant)>,
 }
 
@@ -347,8 +355,8 @@ fn anchor_invite(bp: &mut BigPicture, key: Id) {
     bp.focus.by_pointer = false;
 }
 
-fn restore_focus_after_invite(bp: &mut BigPicture, has_history: bool) {
-    let target = if !bp.chat_follow && has_history {
+fn restore_focus_after_invite(bp: &mut BigPicture, has_history: bool, prior: Option<Id>) {
+    let target = if let Some(id) = prior.filter(|_| has_history) { id } else if !bp.chat_follow && has_history {
         super::chat_history_id()
     } else {
         super::chat_input_id()
@@ -370,22 +378,58 @@ fn fold_invite_loop(stack: &mut Vec<Page>, from: SteamId) {
     }
 }
 
-// Back restores the chat's existing scroller, but opening the page normally
-// enables follow-tail. Remember a single opaque focus key per surface, never
-// an account, message or launch argument.
+// Only opaque widget and scope IDs, plus the local scroll offsets. A bookmark
+// is consumed once; an unrelated room/account/surface must never inherit it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReaderReturn {
+    scope: Id,
+    via: Id,
+    focus: Id,
+    follow: bool,
+    position: f32,
+    target_position: f32,
+}
+
 fn return_key(in_game: bool) -> Id {
     Id::unique(("bp-chat-invite-return", in_game))
 }
 
-fn restore_reader(ctx: &egui::Context, in_game: bool, current: Option<Id>) -> bool {
-    let prior = ctx.data_mut(|d| d.remove_temp::<Option<Id>>(return_key(in_game))).flatten();
-    prior.is_some() && prior == current
+fn take_reader(ctx: &egui::Context, in_game: bool, scope: Id, current: Option<Id>) -> Option<ReaderReturn> {
+    ctx.data_mut(|d| {
+        let key = return_key(in_game);
+        let saved = d.get_temp::<ReaderReturn>(key);
+        d.remove::<ReaderReturn>(key);
+        saved
+    })
+        .filter(|saved| saved.scope == scope && Some(saved.via) == current)
 }
 
-pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui) {
-    if restore_reader(ui.ctx(), bp.in_game(), bp.focus.current) {
-        bp.chat_follow = false;
+fn remember_history_focus(bp: &BigPicture, target: ChatTarget, guard: &mut InviteGuard) {
+    let Some(current) = bp.focus.current else { return };
+    if guard.owns_focus(Some(current)) { return; }
+    if current == super::chat_history_id() || current == super::chat_input_id()
+        || bp.chat_layout_cache.as_ref().is_some_and(|cache| cache.target == target &&
+            cache.laid.iter().any(|(at, _, _, _, time)|
+                Id::unique(("bp-message", target, *time, at.to_bits())) == current))
+    {
+        guard.history_focus = Some(current);
     }
+}
+
+pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui, owner: SteamId, target: ChatTarget) {
+    let Some(saved) = take_reader(ui.ctx(), bp.in_game(), Id::unique((owner, target)), bp.focus.current)
+        else { return };
+    restore_reader_state(bp, target, saved);
+}
+
+fn restore_reader_state(bp: &mut BigPicture, target: ChatTarget, saved: ReaderReturn) {
+    bp.chat_follow = saved.follow;
+    if !saved.follow {
+        let scroller = bp.scroller(&format!("chat-{target:?}"));
+        scroller.pos = saved.position;
+        scroller.target = saved.target_position;
+    }
+    restore_focus_after_invite(bp, true, Some(saved.focus));
 }
 
 fn steam_invite_row_colors(
@@ -448,12 +492,13 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let tail_id = invite_id(state, target);
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
     let allowed = guard.allow(scope, online, tail_id);
+    if online { remember_history_focus(bp, target, &mut guard); }
     let has_history = area.height() >= 40.0 * s;
     let hide = |bp: &mut BigPicture, guard: &mut InviteGuard| {
         guard.presented = None;
         if guard.owns_focus(bp.focus.current) {
             guard.focus_keys = None;
-            restore_focus_after_invite(bp, has_history);
+            restore_focus_after_invite(bp, has_history, guard.history_focus);
         } else {
             guard.focus_keys = None;
             if !bp.chat_follow && !bp.chat_keys && has_history {
@@ -494,6 +539,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let secondary_key = Id::unique(("bp-invite-dismiss", state.steam_id, target, card));
     guard.focus_keys = Some((key, secondary_key));
 
+    // Both skins draw the same preview string. The open transcript remains readable.
+    let preview = raw_tail(state, target).map(|(_, _, _, invite)|
+        redacted_preview(state, "", Some(invite), f.app.prefs.hide_chat_previews)).unwrap_or_default();
     let action = primary_action_label(status, decision);
     let secondary_label = secondary_action_label(status, decision);
     let preferred_w = super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s;
@@ -547,11 +595,11 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             }
             hit
         };
-        let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action, Some(accent));
+        let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &preview, action, Some(accent));
         let sec_hit = paint_steam_row(bp, secondary_key, secondary_rect, icons::X, secondary_label, "", None);
         (main_hit, sec_hit)
     } else {
-        let main_hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action);
+        let main_hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &preview, action);
         let sec_hit = compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, "");
         (main_hit, sec_hit)
     };
@@ -574,7 +622,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         guard.record(id, next_decision);
         guard.focus_keys = None;
         bp.drafts.cancel_confirmation();
-        restore_focus_after_invite(bp, area.height() >= 40.0 * s);
+        restore_focus_after_invite(bp, area.height() >= 40.0 * s, guard.history_focus);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         ui.ctx().request_repaint();
         return false;
@@ -584,7 +632,10 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         bp.drafts.cancel_confirmation();
         anchor_invite(bp, key);
-        let reader = (!bp.chat_follow).then_some(key);
+        let follow = bp.chat_follow;
+        let focus = guard.history_focus.unwrap_or(if follow { key } else { super::chat_history_id() });
+        let sc = bp.scroller(&format!("chat-{target:?}"));
+        let reader = ReaderReturn { scope, via: key, focus, follow, position: sc.pos, target_position: sc.target };
         ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         match invite_destination(&card, status) {
             InviteTarget::Friend(from) => {
@@ -652,15 +703,36 @@ mod tests {
         let ctx = egui::Context::default();
         let old = Id::unique(("invite", 1_u64, 7_u64));
         let other = Id::unique(("invite", 2_u64, 7_u64));
-        ctx.data_mut(|d| d.insert_temp(return_key(true), Some(old)));
-        assert!(!restore_reader(&ctx, false, Some(old)));
-        assert!(restore_reader(&ctx, true, Some(old)));
-        assert!(!restore_reader(&ctx, true, Some(old)));
-        ctx.data_mut(|d| d.insert_temp(return_key(true), Some(old)));
-        assert!(!restore_reader(&ctx, true, Some(other)));
-        assert!(!restore_reader(&ctx, true, Some(old)));
-        ctx.data_mut(|d| d.insert_temp(return_key(true), None::<Id>));
-        assert!(!restore_reader(&ctx, true, None));
+        let room = Id::unique((1_u64, ChatTarget::Group(3, 7)));
+        let wrong_room = Id::unique((1_u64, ChatTarget::Friend(7)));
+        let wrong_owner = Id::unique((2_u64, ChatTarget::Group(3, 7)));
+        let saved = ReaderReturn { scope: room, via: old, focus: Id::unique("exact-fixture-row"),
+            follow: false, position: 152.5, target_position: 160.0 };
+        ctx.data_mut(|d| d.insert_temp(return_key(true), saved));
+        assert!(take_reader(&ctx, false, room, Some(old)).is_none());
+        assert_eq!(take_reader(&ctx, true, room, Some(old)), Some(saved));
+        assert!(take_reader(&ctx, true, room, Some(old)).is_none());
+        for (scope, via) in [(wrong_room, Some(old)), (wrong_owner, Some(old)), (room, Some(other)), (room, None)] {
+            ctx.data_mut(|d| d.insert_temp(return_key(true), saved));
+            assert!(take_reader(&ctx, true, scope, via).is_none());
+            assert!(take_reader(&ctx, true, room, Some(old)).is_none());
+        }
+    }
+
+    #[test]
+    fn wave24_restore_exact_reader_id_and_fractional_scroll_for_friend_and_group() {
+        for target in [ChatTarget::Friend(9), ChatTarget::Group(9, 1)] {
+            let mut bp = BigPicture::default();
+            let id = Id::unique(("fixture history item", target));
+            let saved = ReaderReturn { scope: Id::unique((7_u64,target)), via: Id::unique("fixture invite"),
+                focus: id, follow: false, position: 217.5, target_position: 240.25 };
+            restore_reader_state(&mut bp, target, saved);
+            assert_eq!(bp.focus.current, Some(id));
+            assert_eq!(bp.preferred, Some(id));
+            assert!(bp.focus.moved && !bp.focus.by_pointer && !bp.chat_follow);
+            let scroll = bp.scroller(&format!("chat-{target:?}"));
+            assert_eq!((scroll.pos, scroll.target), (217.5, 240.25));
+        }
     }
 
     #[test]
@@ -963,12 +1035,12 @@ mod tests {
         bp.focus.current = Some(dismiss_key);
         assert!(guard.owns_focus(bp.focus.current));
         bp.chat_follow = true;
-        restore_focus_after_invite(&mut bp, true);
+        restore_focus_after_invite(&mut bp, true, None);
         assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
         assert!(!bp.focus.by_pointer && bp.focus.moved);
 
         bp.chat_follow = false;
-        restore_focus_after_invite(&mut bp, true);
+        restore_focus_after_invite(&mut bp, true, None);
         assert_eq!(bp.focus.current, Some(super::super::chat_history_id()));
     }
 
@@ -1063,6 +1135,22 @@ mod tests {
         let non_friend_card = Card { friend: false, ..card };
         assert_eq!(invite_status(&non_friend_card, GameAccess::Ready), InviteStatus::ViewGame);
         assert_eq!(invite_destination(&non_friend_card, InviteStatus::ViewGame), InviteTarget::Game(42));
+    }
+
+    #[test]
+    fn wave24_preview_masks_both_kinds_before_format_and_keeps_open_transcript_readable() {
+        let state = client::State::default();
+        let inv = GameInvite { app_id: 42, connect: "+private_fixture".into() };
+        let raw = "一句密语".repeat(80);
+        for invite in [None, Some(&inv)] {
+            let shown = redacted_preview(&state, &raw, invite, false);
+            assert_eq!(shown.chars().count(), 160);
+            assert!(shown.ends_with('…'));
+            assert_eq!(redacted_preview(&state, &raw, invite, true), t!("Message preview hidden"));
+            assert!(body(&state, &raw, invite).contains(&raw));
+        }
+        assert_eq!(redacted_preview(&state, "", Some(&inv), true), t!("Message preview hidden"));
+        assert!(redacted_preview(&state, "\u{200f}\t", None, true).is_empty());
     }
 
     #[test]

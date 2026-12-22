@@ -150,6 +150,13 @@ pub(super) fn show_live_mismatch(rows: &mut DrawerRows<'_>, receipt: &manage::Li
 }
 
 pub(super) fn quarantine_reason(health: super::PluginHealth) -> String {
+    use super::super::health_guard::{QUARANTINE_NOTICE_KEY, RPC_QUARANTINE_NOTICE_KEY};
+    if health.notice == Some(RPC_QUARANTINE_NOTICE_KEY) {
+        return t!("Repeated RPC timeouts paused this plugin. Review the failure before retrying.").into();
+    }
+    if health.quarantined && health.crashes_in_window == 0 {
+        return i18n::tr(QUARANTINE_NOTICE_KEY).into();
+    }
     t!("This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
         crashes = health.crashes_in_window, timeouts = health.rpc_timeouts_in_window)
 }
@@ -1020,7 +1027,8 @@ impl Review {
         match (self.choice, selected) {
             (Choice::ClearQuarantine, _) => {
                 let PendingChange::ClearQuarantine(ticket) = &self.plan else { return Decision::Cancel };
-                if !ticket.current(catalog) { return Decision::Cancel; }
+                if !ticket.current(catalog) || staging::is_npu_locked(&ticket.name)
+                    || !super::plugin_is_quarantined(&ticket.name) { return Decision::Cancel; }
                 detail_text(rows, &ticket.name);
                 rows.note(&quarantine_reason(super::plugin_health(&ticket.name)));
                 rows.note(t!("Clear fault history for this plugin and allow it to load again? No other plugin is affected."));

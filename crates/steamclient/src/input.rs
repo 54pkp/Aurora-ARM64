@@ -102,6 +102,7 @@ struct Group {
 #[derive(Default, Debug)]
 pub struct Bindings {
     groups: HashMap<String, Group>,
+    target_hint: Option<i32>,
     /// Action set or layer name → (source, group id) when it's active.
     presets: HashMap<String, Vec<(String, String)>>,
     layers: Vec<String>,
@@ -124,7 +125,8 @@ impl Bindings {
 
     fn compile(doc: &LayoutDocument) -> Option<Bindings> {
         let m = doc.mappings();
-        let mut b = Bindings::default();
+        let mut b = Bindings { target_hint: layout_target(m.str("controller_type").unwrap_or_default()), ..Default::default() };
+        let mut order = Vec::new();
         for (k, v) in m.iter() {
             let Some(o) = v.as_obj() else { continue };
             match k.to_ascii_lowercase().as_str() {
@@ -160,22 +162,26 @@ impl Bindings {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    b.first.get_or_insert_with(|| name.clone());
+                    if name.is_empty() { continue; }
+                    order.push(name.clone());
                     b.presets.insert(name, list);
                 }
                 "action_layers" => b.layers.extend(o.iter().map(|(n, _)| n.to_string())),
                 _ => {}
             }
         }
+        b.first = order.into_iter().find(|name| !b.layers.contains(name));
         b.overrides = doc.overrides().collect();
-        (!b.presets.is_empty()).then_some(b)
+        b.first.is_some().then_some(b)
     }
 
     /// Active (source, group) for a set plus layers (a layer's sources win).
     fn active(&self, set: &str, layers: &[String]) -> Vec<(&str, &Group)> {
         let mut by_source: HashMap<&str, &Group> = HashMap::new();
-        let first = self.presets.get(set).or_else(|| self.first.as_ref().and_then(|name| self.presets.get(name)));
-        for preset in first.into_iter().chain(layers.iter().filter_map(|l| self.presets.get(l))) {
+        let name = if set.is_empty() { self.first.as_deref().unwrap_or_default() } else { set };
+        let Some(base) = self.presets.get(name) else { return Vec::new() };
+        let overlays = layers.iter().filter(|l| self.layers.contains(l)).filter_map(|l| self.presets.get(l));
+        for preset in std::iter::once(base).chain(overlays) {
             for (source, gid) in preset {
                 if let Some(g) = self.groups.get(gid) {
                     by_source.insert(source.as_str(), g);
@@ -189,13 +195,21 @@ impl Bindings {
 // Digital directions and analog actions share the same radial response.
 // Camera inversion and scaling belong to analog output only.
 fn stick_value(x: i16, y: i16, deadzone: f32, calibrated: bool) -> (f32, f32) {
+    if !calibrated && !deadzone.is_finite() { return (0.0, 0.0); }
     let axis = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
     pads_shm::apply_stick_f32(axis(x), axis(y), if calibrated { 0.0 } else { deadzone })
 }
 
+fn trigger_value(raw: u8, threshold: f32, calibrated: bool) -> f32 {
+    let value = f32::from(raw) / 255.0;
+    if calibrated { value }
+    else if threshold.is_finite() { pads_shm::apply_trigger_f32(value, threshold) }
+    else { 0.0 }
+}
+
 /// Is `input` of a group on `source` pressed?
 fn pressed(p: &Pad, source: &str, mode: &str, input: &str, cal: &PadCalibration, calibrated: bool) -> bool {
-    let trigger_edge = || if calibrated { 0 } else { (cal.trigger_threshold * 255.0).round().max(1.0) as u8 };
+    let trigger = |v| trigger_value(v, cal.trigger_threshold, calibrated);
     let dir = |(x, y): (f32, f32), input: &str| match input {
         "dpad_north" => y > 0.5,
         "dpad_south" => y < -0.5,
@@ -222,22 +236,22 @@ fn pressed(p: &Pad, source: &str, mode: &str, input: &str, cal: &PadCalibration,
         ("right_joystick", "click") => b(RS),
         ("left_joystick", i) if mode != "trigger" => dir(stick_value(p.lx, p.ly, cal.left_deadzone, calibrated), i),
         ("right_joystick", i) => dir(stick_value(p.rx, p.ry, cal.right_deadzone, calibrated), i),
-        ("left_trigger", "click") => p.lt > 216,
-        ("right_trigger", "click") => p.rt > 216,
-        ("left_trigger", "edge") => p.lt > trigger_edge(),
-        ("right_trigger", "edge") => p.rt > trigger_edge(),
+        ("left_trigger", "click") => trigger(p.lt) > 216.0 / 255.0,
+        ("right_trigger", "click") => trigger(p.rt) > 216.0 / 255.0,
+        ("left_trigger", "edge") => trigger(p.lt) > 0.0,
+        ("right_trigger", "edge") => trigger(p.rt) > 0.0,
         _ => false,
     }
 }
 
 /// (EInputSourceMode, x, y) of a source driving an analog action.
 fn analog_value(p: &Pad, source: &str, mode: &str, cal: &PadCalibration, already_calibrated: bool) -> (i32, f32, f32) {
-    let trig_th = if already_calibrated { 0.0 } else { cal.trigger_threshold };
+    let trigger = |v| trigger_value(v, cal.trigger_threshold, already_calibrated);
     let (x, y) = match source {
         "left_joystick" => stick_value(p.lx, p.ly, cal.left_deadzone, already_calibrated),
         "right_joystick" => stick_value(p.rx, p.ry, cal.right_deadzone, already_calibrated),
-        "left_trigger" => (pads_shm::apply_trigger_f32(p.lt as f32 / 255.0, trig_th), 0.0),
-        "right_trigger" => (pads_shm::apply_trigger_f32(p.rt as f32 / 255.0, trig_th), 0.0),
+        "left_trigger" => (trigger(p.lt), 0.0),
+        "right_trigger" => (trigger(p.rt), 0.0),
         "dpad" => (((p.buttons & RIGHT != 0) as i32 - (p.buttons & LEFT != 0) as i32) as f32, ((p.buttons & UP != 0) as i32 - (p.buttons & DOWN != 0) as i32) as f32),
         _ => (0.0, 0.0),
     };
@@ -259,57 +273,92 @@ fn origin(source: &str, input: &str) -> i32 {
         ("button_diamond", "button_y") => 117,
         ("switch", "left_bumper") => 118,
         ("switch", "right_bumper") => 119,
-        ("switch", "button_escape") => 124,
-        ("switch", "button_menu") => 125,
-        ("left_trigger", "click") => 127,
-        ("left_trigger", _) => 126,
-        ("right_trigger", "click") => 129,
-        ("right_trigger", _) => 128,
-        ("left_joystick", "click") => 131,
-        ("left_joystick", "dpad_north") => 132,
-        ("left_joystick", "dpad_south") => 133,
-        ("left_joystick", "dpad_west") => 134,
-        ("left_joystick", "dpad_east") => 135,
-        ("left_joystick", _) => 130,
-        ("right_joystick", "click") => 137,
-        ("right_joystick", "dpad_north") => 138,
-        ("right_joystick", "dpad_south") => 139,
-        ("right_joystick", "dpad_west") => 140,
-        ("right_joystick", "dpad_east") => 141,
-        ("right_joystick", _) => 136,
-        ("dpad", "dpad_north") => 142,
-        ("dpad", "dpad_south") => 143,
-        ("dpad", "dpad_west") => 144,
-        ("dpad", "dpad_east") => 145,
-        ("dpad", _) => 146,
+        ("switch", "button_escape") => 120,
+        ("switch", "button_menu") => 121,
+        ("left_trigger", "click") => 123,
+        ("left_trigger", _) => 122,
+        ("right_trigger", "click") => 125,
+        ("right_trigger", _) => 124,
+        ("left_joystick", "click") => 127,
+        ("left_joystick", "dpad_north") => 128,
+        ("left_joystick", "dpad_south") => 129,
+        ("left_joystick", "dpad_west") => 130,
+        ("left_joystick", "dpad_east") => 131,
+        ("left_joystick", _) => 126,
+        ("right_joystick", "click") => 133,
+        ("right_joystick", "dpad_north") => 134,
+        ("right_joystick", "dpad_south") => 135,
+        ("right_joystick", "dpad_west") => 136,
+        ("right_joystick", "dpad_east") => 137,
+        ("right_joystick", _) => 132,
+        ("dpad", "dpad_north") => 138,
+        ("dpad", "dpad_south") => 139,
+        ("dpad", "dpad_west") => 140,
+        ("dpad", "dpad_east") => 141,
+        ("dpad", _) => 142,
         _ => 0,
     }
 }
 
+// Shared layout positions in EXboxOrigin order (plus analog d-pad at index 28).
+// Numbers are Steamworks EInputActionOrigin constants, *not* XInput masks or
+// bitness-dependent SteamController legacy constants. https://partner.steamgames.com/doc/api/ISteamInput
+const ORIGINS: &[(i32, [i32; 29])] = &[
+    (2,  [153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181]), // xb360
+    (3,  [114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142]),
+    (5,  [50,51,53,52,54,55,56,57,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,103]),
+    (10, [193,192,195,194,196,197,198,199,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,225]),
+    (13, [258,259,261,260,262,263,264,265,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,312]), // ds5
+    (14, [333,334,335,336,337,338,339,340,355,356,357,358,359,360,361,362,363,364,366,367,368,369,370,371,378,379,380,381,377]), // deck-uhid
+];
+
+fn origin_position(o: i32) -> Option<(i32, usize)> {
+    ORIGINS.iter().find_map(|(kind, row)| row.iter().position(|&v| v == o).map(|i| (*kind, i)))
+}
+
+fn origin_at(kind: i32, pos: usize) -> i32 {
+    // With an unknown/generic target the bridge provides Xbox-shaped logical
+    // controls. Never assume a physical model from a slot number or face label.
+    let target = match kind { 0 | 4 => 3, 12 => 5, other => other };
+    ORIGINS.iter().find(|(t, _)| *t == target).and_then(|(_, row)| row.get(pos)).copied().unwrap_or(0)
+}
+
+fn translate(kind: i32, o: i32) -> i32 {
+    origin_position(o).map_or(0, |(_, pos)| origin_at(kind, pos))
+}
+
+fn layout_target(name: &str) -> Option<i32> {
+    match name {
+        "xb360" | "controller_xbox360" => Some(2),
+        "ds5" | "controller_ps5" => Some(13),
+        "deck-uhid" | "controller_neptune" | "controller_steamdeck" => Some(14),
+        _ => None,
+    }
+}
+
+fn reported_type(family: u8, layout: Option<i32>) -> i32 {
+    let coarse = family_input_type(family);
+    match (coarse, layout) {
+        (3, Some(2)) => 2,
+        (5, Some(13)) => 13,
+        (0 | 4, Some(14)) => 14,
+        _ => coarse,
+    }
+}
+
 fn origin_text(o: i32) -> &'static str {
-    match o {
-        114 => "A Button",
-        115 => "B Button",
-        116 => "X Button",
-        117 => "Y Button",
-        118 => "Left Bumper",
-        119 => "Right Bumper",
-        124 => "Menu Button",
-        125 => "View Button",
-        126 => "Left Trigger",
-        127 => "Left Trigger Click",
-        128 => "Right Trigger",
-        129 => "Right Trigger Click",
-        130 => "Left Stick",
-        131 => "Left Stick Click",
-        136 => "Right Stick",
-        137 => "Right Stick Click",
-        142 => "D-Pad Up",
-        143 => "D-Pad Down",
-        144 => "D-Pad Left",
-        145 => "D-Pad Right",
-        146 => "D-Pad",
-        132..=135 | 138..=141 => "Stick Direction",
+    let Some((kind, pos)) = origin_position(o) else { return "" };
+    if matches!(kind, 5 | 13) && pos < 4 {
+        return ["Cross", "Circle", "Square", "Triangle"][pos];
+    }
+    if kind == 10 && pos < 4 { return ["B Button", "A Button", "Y Button", "X Button"][pos]; }
+    match pos {
+        0 => "A Button", 1 => "B Button", 2 => "X Button", 3 => "Y Button",
+        4 => "Left Bumper", 5 => "Right Bumper", 6 => "Menu Button", 7 => "View Button",
+        8 => "Left Trigger", 9 => "Left Trigger Click", 10 => "Right Trigger", 11 => "Right Trigger Click",
+        12 => "Left Stick", 13 => "Left Stick Click", 18 => "Right Stick", 19 => "Right Stick Click",
+        14..=17 | 20..=23 => "Stick Direction",
+        24 => "D-Pad Up", 25 => "D-Pad Down", 26 => "D-Pad Left", 27 => "D-Pad Right", 28 => "D-Pad",
         _ => "",
     }
 }
@@ -358,24 +407,70 @@ fn cal(s: &mut Input) -> PadCalibration {
     *s.cal.get_or_insert_with(crate::pads::calibration)
 }
 
-fn read_bounded_text(path: &std::path::Path, cap: u64) -> Option<String> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.take(cap + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > cap {
-        return None;
+// Validate the already-open file, not a second lookup of a pathname that can
+// be replaced between canonicalize() and open(). Missing handle evidence is
+// a failure, not permission to read outside the manifest directory.
+#[cfg(windows)]
+fn opened_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(h: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32;
     }
+    let handle = file.as_raw_handle();
+    let len = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if len == 0 || len > 32768 { return None; }
+    let mut wide = vec![0; len as usize];
+    let n = unsafe { GetFinalPathNameByHandleW(handle, wide.as_mut_ptr(), len, 0) };
+    if n == 0 || n >= len { return None; }
+    Some(std::ffi::OsString::from_wide(&wide[..n as usize]).into())
+}
+
+#[cfg(unix)]
+fn opened_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")] let prefix = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))] let prefix = "/dev/fd";
+    std::fs::canonicalize(std::path::Path::new(prefix).join(file.as_raw_fd().to_string())).ok()
+}
+
+fn read_bounded_text(path: &std::path::Path, root: Option<&std::path::Path>, budget: &mut u64) -> Option<String> {
+    use std::io::Read;
+    let cap = MAX_MANIFEST_BYTES.min(*budget);
+    if cap == 0 { return None; }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > cap { return None; }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux O_NONBLOCK: don't hang if a just-checked file becomes a FIFO.
+        options.custom_flags(0x800);
+    }
+    let f = options.open(path).ok()?;
+    let opened = f.metadata().ok()?;
+    if !opened.is_file() || opened.len() > cap { return None; }
+    if let Some(root) = root {
+        let resolved = opened_path(&f)?;
+        if !resolved.starts_with(root) || resolved == root { return None; }
+    }
+    let mut buf = Vec::new();
+    let result = f.take(cap + 1).read_to_end(&mut buf);
+    *budget = budget.saturating_sub(buf.len() as u64);
+    if result.is_err() || buf.len() as u64 > cap { return None; }
     String::from_utf8(buf).ok()
 }
 
 /// Resolve a relative VDF path referenced by a manifest strictly inside `dir`.
 fn safe_manifest_child(dir: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
     use std::path::Component;
-    if rel.is_empty() {
-        return None;
-    }
-    let rel_path = std::path::Path::new(rel);
+    if rel.is_empty() || rel.chars().any(|ch| ch.is_control() || ch == ':') { return None; }
+    // Manifests move between Windows and Proton: parse both separator styles,
+    // retaining component boundaries instead of trusting the host's parser.
+    let portable = rel.replace('\\', "/");
+    if portable.starts_with('/') || portable.split('/').any(|part| part == "..") { return None; }
+    let rel_path = std::path::Path::new(&portable);
     if rel_path.is_absolute()
         || !rel_path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
@@ -383,7 +478,7 @@ fn safe_manifest_child(dir: &std::path::Path, rel: &str) -> Option<std::path::Pa
     }
     let canon_dir = std::fs::canonicalize(dir).ok()?;
     let canon_child = std::fs::canonicalize(dir.join(rel_path)).ok()?;
-    canon_child.starts_with(&canon_dir).then_some(canon_child)
+    (canon_child.starts_with(&canon_dir) && canon_child.is_file()).then_some(canon_child)
 }
 
 /// Try to load an Xbox-compatible `controller_mappings` VDF referenced by a
@@ -391,20 +486,24 @@ fn safe_manifest_child(dir: &std::path::Path, rel: &str) -> Option<std::path::Pa
 /// `configuration` / `default_bindings` entries in the same directory).
 fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
     let path = std::path::Path::new(manifest_path);
-    let text = read_bounded_text(path, MAX_MANIFEST_BYTES)?;
+    let mut budget = MAX_MANIFEST_BYTES * 4; // includes the manifest and all attempted bindings
+    let text = read_bounded_text(path, None, &mut budget)?;
     if let Some(b) = Bindings::parse(&text) {
         return Some(b);
     }
-    let dir = path.parent()?;
+    let parent = path.parent()?;
+    let dir = std::fs::canonicalize(if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent }).ok()?;
     let doc = vdf::parse(&text).ok()?;
     let root = doc.obj("In Game Actions").or_else(|| doc.obj("actions"))?;
     let mut candidates: Vec<(usize, std::path::PathBuf)> = Vec::new();
     if let Some(cfg) = root.obj("configuration").or_else(|| root.obj("default_bindings")) {
-        for (_, v) in cfg.iter() {
+        // Bound candidate enumeration and aggregate manifest I/O independently
+        // of the individual file-size limit.
+        for (_, v) in cfg.iter().take(64) {
             if let Some(o) = v.as_obj() {
                 let ctype = o.str("controller_type").unwrap_or_default();
                 let rel = o.str("path").unwrap_or_default();
-                let Some(child) = safe_manifest_child(dir, rel) else { continue };
+                let Some(child) = safe_manifest_child(&dir, rel) else { continue };
                 let rank = match ctype {
                     "controller_xboxone" => 0,
                     "controller_xbox360" => 1,
@@ -415,15 +514,18 @@ fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
                 };
                 candidates.push((rank, child));
             } else if let Some(rel) = v.as_str()
-                && let Some(child) = safe_manifest_child(dir, rel)
+                && let Some(child) = safe_manifest_child(&dir, rel)
             {
                 candidates.push((5, child));
             }
         }
     }
     candidates.sort_by_key(|(r, _)| *r);
+    let mut seen = std::collections::HashSet::new();
     for (_, p) in candidates {
-        if let Some(vdf_text) = read_bounded_text(&p, MAX_MANIFEST_BYTES)
+        if budget == 0 { break; }
+        if !seen.insert(p.clone()) { continue; }
+        if let Some(vdf_text) = read_bounded_text(&p, Some(&dir), &mut budget)
             && let Some(b) = Bindings::parse(&vdf_text)
         {
             return Some(b);
@@ -579,6 +681,7 @@ fn replace(text: &str, source: &str) -> bool {
     state.polled = None;
     // Interned handles and game-selected active set/layers survive reloads.
     state.bindings = bindings;
+    state.reconcile_layers();
     if !source.is_empty() {
         crate::log!("input: loaded controller layout from {source}");
     }
@@ -612,7 +715,12 @@ fn action_input(handle: u64) -> Option<MutexGuard<'static, Input>> {
     Some(s)
 }
 
+fn named(names: &[String], handle: u64) -> Option<&String> {
+    names.get(usize::try_from(handle.checked_sub(1)?).ok()?).filter(|n| !n.is_empty())
+}
+
 fn intern(list: &mut Vec<String>, name: &str) -> u64 {
+    if name.is_empty() { return 0; }
     match list.iter().position(|n| n == name) {
         Some(i) => i as u64 + 1,
         None => {
@@ -637,6 +745,9 @@ fn current_slot(handle: u64) -> Option<usize> {
 }
 
 const ALL: u64 = u64::MAX;
+// Set handles are one-based. Zero means invalid; a layer activated before any
+// explicit base set applies to the layout default, never whichever name was interned first.
+const IMPLICIT_SET: u64 = u64::MAX;
 const MAX_ACTIVE_LAYERS: usize = 16; // STEAM_INPUT_MAX_ACTIVE_LAYERS in ISteamInput.
 
 #[derive(Clone, Copy)]
@@ -683,7 +794,7 @@ impl Input {
                 *current = set;
                 layers.clear();
             }
-            Activate(layer) if !layers.contains(&layer) => layers.push(layer),
+            Activate(layer) if layer != 0 && layers.len() < MAX_ACTIVE_LAYERS && !layers.contains(&layer) => layers.push(layer),
             Deactivate(layer) => layers.retain(|&l| l != layer),
             ClearLayers => layers.clear(),
             _ => {}
@@ -693,15 +804,27 @@ impl Input {
             // Keep the shared default and each controller's overrides in sync.
             // A set change clears only the controllers switching sets.
             if activating {
-                self.active.entry(ALL).or_insert((1, Vec::new()));
+                self.active.entry(ALL).or_insert((IMPLICIT_SET, Vec::new()));
             }
             self.active.values_mut().for_each(apply);
         } else if let Some(state) = self.active.get_mut(&handle) {
             apply(state);
-        } else if let Some(mut state) = self.active.get(&ALL).cloned().or_else(|| activating.then(|| (1, Vec::new()))) {
+        } else if let Some(mut state) = self.active.get(&ALL).cloned().or_else(|| activating.then(|| (IMPLICIT_SET, Vec::new()))) {
             // A first per-device edit inherits the last broadcast, including layers.
             apply(&mut state);
             self.active.insert(handle, state);
+        }
+    }
+
+    fn reconcile_layers(&mut self) {
+        // A changed manifest may remove a layer or reuse its name as a base
+        // preset. Keep interned IDs, but discard the obsolete activation.
+        let valid: std::collections::HashSet<u64> = active_bindings(self).into_iter()
+            .flat_map(|b| self.sets.iter().enumerate().filter_map(move |(i, name)|
+                (b.layers.contains(name) && b.presets.contains_key(name)).then_some(i as u64 + 1)))
+            .collect();
+        for (_, layers) in self.active.values_mut() {
+            layers.retain(|h| valid.contains(h));
         }
     }
 
@@ -719,9 +842,14 @@ fn context(s: &mut Input, handle: u64) -> Option<(Pad, bool, PadCalibration, Str
     if !entry.calibrated && c.nintendo_layout {
         entry.pad.buttons = pads_shm::swap_nintendo_buttons(entry.pad.buttons);
     }
-    let (set, layers) = s.action_state(handle).cloned().unwrap_or((1, Vec::new()));
-    let name = |h: u64| s.sets.get(h.saturating_sub(1) as usize).cloned().unwrap_or_default();
-    Some((entry.pad, entry.calibrated, c, name(set), layers.into_iter().map(name).collect()))
+    let (set_name, layers) = match s.action_state(handle) {
+        Some((set, layers)) => {
+            let base = if *set == IMPLICIT_SET { String::new() } else { named(&s.sets, *set)?.clone() };
+            (base, layers.iter().filter_map(|h| named(&s.sets, *h).cloned()).collect())
+        }
+        None => (String::new(), Vec::new()),
+    };
+    Some((entry.pad, entry.calibrated, c, set_name, layers))
 }
 
 // ----------------------------------------------------------------- exports
@@ -754,12 +882,14 @@ extern "C" fn set_manifest_path(_t: This, path: *const c_char) -> bool {
         crate::log!("input: loaded fallback bindings from manifest {p}: {} group(s), {} set(s)/layer(s)", b.groups.len(), b.presets.len());
         s.manifest_path = Some(p);
         s.manifest_bindings = Some(b);
+        s.reconcile_layers();
         s.polled = None;
         LOAD_CV.notify_all();
         true
     } else {
         s.manifest_path = Some(p);
         s.manifest_bindings = None;
+        s.reconcile_layers();
         false
     }
 }
@@ -811,17 +941,24 @@ extern "C" fn set_handle(_t: This, name: *const c_char) -> u64 {
 
 extern "C" fn activate_set(_t: This, handle: u64, set: u64) {
     if let Some(mut s) = action_input(handle) {
-        s.update_actions(handle, ActionUpdate::Set(set));
+        // Invalid or removed sets must stay neutral, not fall back to the first layout.
+        let base = named(&s.sets, set).filter(|name| active_bindings(&s)
+            .is_none_or(|b| !b.layers.contains(name) && b.presets.contains_key(*name))).map_or(0, |_| set);
+        s.update_actions(handle, ActionUpdate::Set(base));
     }
 }
 
 extern "C" fn current_set(_t: This, handle: u64) -> u64 {
-    action_input(handle).and_then(|s| s.action_state(handle).map(|a| a.0)).unwrap_or(0)
+    action_input(handle).and_then(|s| s.action_state(handle).map(|a| a.0)).filter(|h| *h != IMPLICIT_SET).unwrap_or(0)
 }
 
 extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
     if let Some(mut s) = action_input(handle) {
-        s.update_actions(handle, ActionUpdate::Activate(layer));
+        if let Some(name) = named(&s.sets, layer)
+            && active_bindings(&s).is_none_or(|b| b.layers.contains(name) && b.presets.contains_key(name))
+        {
+            s.update_actions(handle, ActionUpdate::Activate(layer));
+        }
     }
 }
 
@@ -860,7 +997,7 @@ extern "C" fn analog_handle(_t: This, name: *const c_char) -> u64 {
 
 fn read_digital_data(handle: u64, action: u64) -> (bool, bool) {
     let mut s = st();
-    let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
+    let Some(name) = named(&s.actions, action).cloned() else { return (false, false) };
     let (mut state, mut active) = (false, false);
     if let Some((pad, calibrated, cal, set, layers)) = context(&mut s, handle) {
         if let Some(b) = active_bindings(&s) {
@@ -896,7 +1033,7 @@ extern "C" fn digital_data(_t: This, handle: u64, action: u64) -> crate::vt::Dig
 
 fn read_analog_data(handle: u64, action: u64) -> Option<(i32, f32, f32)> {
     let mut s = st();
-    let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
+    let name = named(&s.actions, action)?.clone();
     let (pad, calibrated, cal, set, layers) = context(&mut s, handle)?;
     let bind = active_bindings(&s)?;
     // The strongest source wins when several drive the action.
@@ -930,15 +1067,20 @@ extern "C" fn analog_data(_t: This, handle: u64, action: u64) -> crate::vt::Anal
 }
 
 /// Origins bound to an action in a set (at most 8, like k_unMaxOrigins).
-fn origins(set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
+fn origins(handle: u64, set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
     if !crate::pads::steam_input_enabled() {
         st().clear_actions();
         return 0;
     }
-    let s = st();
-    let (Some(b), Some(set), Some(name)) = (active_bindings(&s), s.sets.get(set.saturating_sub(1) as usize), s.actions.get(action.saturating_sub(1) as usize)) else { return 0 };
+    let Some(s) = action_input(handle) else { return 0 };
+    let (Some(b), Some(set_name), Some(name)) = (active_bindings(&s), named(&s.sets, set), named(&s.actions, action)) else { return 0 };
+    let Some(pad) = slot_for(&s.pads, handle).and_then(|i| s.pads[i]) else { return 0 };
+    let kind = reported_type(pad.family, b.target_hint);
+    let layers: Vec<String> = s.action_state(handle).filter(|(active, _)| *active == set
+        || (*active == IMPLICIT_SET && b.first.as_deref() == Some(set_name.as_str())))
+        .into_iter().flat_map(|(_, layers)| layers).filter_map(|&h| named(&s.sets, h).cloned()).collect();
     let mut list = Vec::new();
-    for (source, g) in b.active(set, &[]) {
+    for (source, g) in b.active(set_name, &layers) {
         if analog && g.analog.contains(name) {
             list.push(origin(source, ""));
         }
@@ -946,7 +1088,9 @@ fn origins(set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
             list.extend(g.inputs.iter().filter(|(_, a)| a.contains(name)).map(|(i, _)| origin(source, i)));
         }
     }
+    for o in &mut list { *o = translate(kind, *o); }
     list.retain(|o| *o != 0);
+    list.sort_unstable();
     list.dedup();
     list.truncate(8);
     for (i, o) in list.iter().enumerate() {
@@ -957,16 +1101,16 @@ fn origins(set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
     list.len() as i32
 }
 
-extern "C" fn digital_origins(_t: This, _handle: u64, set: u64, action: u64, out: *mut i32) -> i32 {
-    origins(set, action, false, out)
+extern "C" fn digital_origins(_t: This, handle: u64, set: u64, action: u64, out: *mut i32) -> i32 {
+    origins(handle, set, action, false, out)
 }
 
-extern "C" fn analog_origins(_t: This, _handle: u64, set: u64, action: u64, out: *mut i32) -> i32 {
-    origins(set, action, true, out)
+extern "C" fn analog_origins(_t: This, handle: u64, set: u64, action: u64, out: *mut i32) -> i32 {
+    origins(handle, set, action, true, out)
 }
 
 extern "C" fn action_name(_t: This, action: u64) -> *const c_char {
-    let n = st().actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
+    let n = named(&st().actions, action).cloned().unwrap_or_default();
     lock().intern(&n)
 }
 
@@ -1036,7 +1180,7 @@ extern "C" fn input_type(_t: This, handle: u64) -> i32 {
     }
     let mut s = st();
     poll(&mut s);
-    slot_for(&s.pads, handle).and_then(|i| s.pads[i]).map_or(0, |p| family_input_type(p.family))
+    slot_for(&s.pads, handle).and_then(|i| s.pads[i]).map_or(0, |p| reported_type(p.family, active_bindings(&s).and_then(|b| b.target_hint)))
 }
 
 extern "C" fn for_index(_t: This, i: i32) -> u64 {
@@ -1120,13 +1264,15 @@ mod identity_tests {
 }
 
 /// EXboxOrigin → EInputActionOrigin (A, B, X, Y, LB, RB, Menu, View, LT pull/click, RT…).
-extern "C" fn from_xbox_origin(_t: This, _handle: u64, x: i32) -> i32 {
-    const MAP: [i32; 33] = [114, 115, 116, 117, 118, 119, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 0, 0, 0, 0, 0];
-    MAP.get(x.max(0) as usize).copied().unwrap_or(0)
+extern "C" fn from_xbox_origin(_t: This, handle: u64, x: i32) -> i32 {
+    if !(0..28).contains(&x) { return 0; }
+    let Some(s) = action_input(handle) else { return 0 };
+    let Some(pad) = slot_for(&s.pads, handle).and_then(|i| s.pads[i]) else { return 0 };
+    origin_at(reported_type(pad.family, active_bindings(&s).and_then(|b| b.target_hint)), x as usize)
 }
 
-extern "C" fn translate_origin(_t: This, _kind: i32, o: i32) -> i32 {
-    o
+extern "C" fn translate_origin(_t: This, kind: i32, o: i32) -> i32 {
+    translate(kind, o)
 }
 
 #[cfg(test)]
@@ -1216,6 +1362,78 @@ mod tests {
 }"##;
 
     #[test]
+    fn invalid_handles_and_removed_sets_do_not_reactivate_other_actions() {
+        let names = vec!["old".into()];
+        assert!(named(&names, 0).is_none() && named(&names, u64::MAX).is_none());
+        assert_eq!(named(&names, 1).map(String::as_str), Some("old"));
+        let b = Bindings::parse(CONFIG).unwrap();
+        assert!(b.active("removed", &["Aim".into()]).is_empty());
+        assert!(b.active("InGame", &["Menu".into()]).iter().all(|(_, g)| !g.inputs.iter().any(|(_, a)| a.contains(&"select".to_owned()))));
+        assert!(!b.active("", &[]).is_empty());
+        let actions_for = |layer: &[String]| b.active("InGame", layer).into_iter()
+            .filter(|(s, _)| *s == "button_diamond").flat_map(|(_, g)| g.inputs.iter())
+            .flat_map(|(_, a)| a.iter().cloned()).collect::<Vec<_>>();
+        assert_eq!(actions_for(&[]), ["jump"]);
+        assert_eq!(actions_for(&["Aim".into()]), ["select"]);
+        assert_eq!(actions_for(&[]), ["jump"]);
+    }
+
+    #[test]
+    fn activating_a_layer_first_does_not_choose_the_first_interned_name_as_a_set() {
+        let mut s = Input::default();
+        let aim = intern(&mut s.sets, "Aim");
+        s.update_actions(1, ActionUpdate::Activate(aim));
+        assert_eq!(s.action_state(1).unwrap().0, IMPLICIT_SET);
+        s.bindings = Bindings::parse(CONFIG);
+        s.reconcile_layers();
+        assert_eq!(s.reported_layers(1), &[aim]);
+        s.bindings.as_mut().unwrap().layers.clear();
+        s.reconcile_layers();
+        assert!(s.reported_layers(1).is_empty());
+    }
+
+    #[test]
+    fn corrupt_calibration_is_neutral() {
+        let pad = Pad { lx: 12000, lt: 255, ..Default::default() };
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cal = PadCalibration { left_deadzone: bad, trigger_threshold: bad, ..Default::default() };
+            assert_eq!(analog_value(&pad, "left_joystick", "joystick_move", &cal, false), (6, 0.0, 0.0));
+            assert_eq!(analog_value(&pad, "left_trigger", "trigger", &cal, false), (10, 0.0, 0.0));
+            assert!(!pressed(&pad, "left_trigger", "trigger", "edge", &cal, false));
+            assert!(!pressed(&pad, "left_trigger", "trigger", "click", &cal, false));
+        }
+    }
+
+    #[test]
+    fn opened_binding_must_remain_under_the_root_and_within_the_shared_budget() {
+        let dir = std::env::temp_dir().join(format!("aurora-bound-child-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        let root = std::fs::canonicalize(dir.join("inside")).unwrap();
+        let child = root.join("config.vdf");
+        let outside = dir.join("sibling.vdf");
+        std::fs::write(&child, b"yes").unwrap();
+        std::fs::write(&outside, b"no").unwrap();
+        let mut budget = 5;
+        assert_eq!(read_bounded_text(&outside, Some(&root), &mut budget), None);
+        assert_eq!(read_bounded_text(&child, Some(&root), &mut budget).as_deref(), Some("yes"));
+        assert_eq!(budget, 2);
+        assert_eq!(read_bounded_text(&child, Some(&root), &mut budget), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn child_paths_are_portable_relative_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("aurora-child-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("test.vdf"), b"ok").unwrap();
+        assert!(safe_manifest_child(&dir, r"sub\test.vdf").is_some());
+        for bad in [r"..\outer.vdf", "../outer.vdf", "/outside", r"C:\outside", r"\\server\path", "a:b", "sub", "sub\n"] {
+            assert!(safe_manifest_child(&dir, bad).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stick_directions_follow_each_sides_radial_deadzone() {
         let cal = PadCalibration { left_deadzone: 0.25, right_deadzone: 0.10, ..Default::default() };
         for (x, y, direction) in [
@@ -1246,6 +1464,26 @@ mod tests {
     }
 
     #[test]
+    fn common_origin_positions_round_trip_across_xb360_ds5_and_deck() {
+        for (target, family, south, west, right_click, east) in [
+            ("xb360", pads_shm::SLOT_FAMILY_XBOX, 153, 155, 164, 180),
+            ("ds5", pads_shm::SLOT_FAMILY_PLAYSTATION, 258, 261, 291, 307),
+            ("deck-uhid", pads_shm::SLOT_FAMILY_GENERIC, 333, 335, 358, 381),
+        ] {
+            let kind = reported_type(family, layout_target(target));
+            for (src, dst) in [(114, south), (116, west), (125, right_click), (141, east)] {
+                assert_eq!(translate(kind, src), dst);
+                assert_eq!(translate(3, dst), src);
+            }
+            assert_eq!(translate(kind, -1), 0);
+            assert_eq!(origin_at(kind, usize::MAX), 0);
+            assert_eq!(translate(kind, 147), 0); // Share has no common EXboxOrigin
+        }
+        assert_eq!(reported_type(pads_shm::SLOT_FAMILY_XBOX, layout_target("ds5")), 3);
+        assert_eq!(origin_text(261), "Square");
+    }
+
+    #[test]
     fn maps_pad_to_actions() {
         let b = Bindings::parse(CONFIG).unwrap();
         assert_eq!(b.layers, vec!["Aim"]);
@@ -1265,7 +1503,7 @@ mod tests {
         // The layer replaces button_diamond: A now selects.
         let layered = b.active("InGame", &["Aim".to_string()]);
         assert!(layered.iter().any(|(s, g)| *s == "button_diamond" && g.inputs.iter().any(|(_, a)| a.contains(&"select".to_string()))));
-        assert_eq!(origin("right_trigger", "click"), 129);
+        assert_eq!(origin("right_trigger", "click"), 125);
     }
 
     #[test]

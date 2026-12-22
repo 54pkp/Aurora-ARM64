@@ -180,7 +180,7 @@ fn floating_placement_from_tree(
         } else {
             in_output
         };
-        if in_output && node["id"].as_u64() == Some(window.con)
+        if in_output && keyboard_view(node, false, None) == Some(window)
             && node["focused"] == true && node["visible"] == true
         {
             return Some(node);
@@ -224,6 +224,11 @@ fn floating_placement_from_tree(
         window_size_px: client.size,
         max_game_pixel_scale: scale.ceil() as u32,
     })
+}
+
+fn stable_placement(first: Option<FloatingPlacement>, last: Option<FloatingPlacement>) -> Option<FloatingPlacement> {
+    let first = first?;
+    (last == Some(first)).then_some(first)
 }
 
 fn in_game_scope(cgroup: &str, app: u32, owner: u32) -> bool {
@@ -556,8 +561,8 @@ impl Guard {
     }
 
     pub(crate) fn can_locate_floating(&self, pid: u32) -> bool {
-        matches!(self.session.owner, Owner::Game(_))
-            && self.initial.view.pid == pid
+        let Owner::Game(app) = self.session.owner else { return false; };
+        self.initial.view.pid == pid && owned_window_start(pid, app) == Some(self.initial.started)
     }
 
     /// Rendering metadata only; this does not grant permission to deliver input.
@@ -566,28 +571,40 @@ impl Guard {
     }
 
     pub(crate) fn floating_placement(&self, pid: u32, layer_output: &str) -> Option<FloatingPlacement> {
-        if !self.can_locate_floating(pid) || process_start(pid) != Some(self.initial.started) {
-            return None;
-        }
-        self.rt.block_on(async {
+        let Owner::Game(app) = self.session.owner else { return None; };
+        if !self.can_locate_floating(pid) { return None; }
+        let placement = self.rt.block_on(async {
             timeout(Duration::from_millis(35), async {
                 let mut socket = self.session.connect(&self.session.path).await?;
                 let before = ipc::outputs(&mut socket).await?;
                 let tree = ipc::window_tree(&mut socket).await?;
+                // An output can stay unchanged while a Proton dialog changes
+                // focus, location or owner. Re-sample the actual focused client.
+                let latest = ipc::window_tree(&mut socket).await?;
+                // Bracket both trees, not just the first, with the output sample.
                 let after = ipc::outputs(&mut socket).await?;
-                Ok::<_, Box<dyn std::error::Error>>(floating_placement_from_tree(
-                    self.initial.view, pid, layer_output, &tree, &before, &after,
-                ))
+                let check = |scene: &Value| {
+                    if focused_app(scene, false, Some(app))? != self.initial.view { return None; }
+                    floating_placement_from_tree(self.initial.view, pid, layer_output, scene, &before, &after)
+                };
+                Ok::<_, Box<dyn std::error::Error>>(stable_placement(check(&tree), check(&latest)))
             })
             .await
             .ok()?
             .ok()?
-        })
+        })?;
+        (owned_window_start(pid, app) == Some(self.initial.started)).then_some(placement)
     }
 
     pub(crate) fn unchanged(&self) -> bool {
         self.rt.block_on(async {
-            matches!(timeout(Duration::from_millis(300),self.session.view()).await,Ok(Ok(v)) if v==self.initial)
+            // A Proton child or a native transient can share a PID with its
+            // predecessor. Require the exact container, shell and process
+            // generation to survive both seat samples within one total budget.
+            timeout(Duration::from_millis(300), async {
+                if self.session.view().await? != self.initial { return Ok(false); }
+                Ok::<_, Box<dyn std::error::Error>>(self.session.view().await? == self.initial)
+            }).await.is_ok_and(|result| result.unwrap_or(false))
         })
     }
 }
@@ -730,6 +747,18 @@ mod tests {
         assert_eq!(floating_placement_from_tree(target, 124, "fixture-panel", &tree, &outputs, &outputs), None);
         assert_eq!(floating_placement_from_tree(target, 123, "other-panel", &tree, &outputs, &outputs), None);
 
+        // A transient can keep its parent's PID and field coordinates while
+        // changing container or switching between Wayland and XWayland.
+        for member in ["id", "shell", "pid"] {
+            let mut latest = tree.clone();
+            latest["nodes"][0]["nodes"][0][member] = match member {
+                "id" => json!(18), "shell" => json!("xwayland"), _ => json!(124),
+            };
+            assert_eq!(stable_placement(
+                floating_placement_from_tree(target, 123, "fixture-panel", &tree, &outputs, &outputs),
+                floating_placement_from_tree(target, 123, "fixture-panel", &latest, &outputs, &outputs),
+            ), None);
+        }
         let mut other_tree = tree.clone();
         other_tree["nodes"][0]["nodes"][0]["id"] = json!(18);
         assert_eq!(floating_placement_from_tree(target, 123, "fixture-panel", &other_tree, &outputs, &outputs), None);
@@ -760,6 +789,18 @@ mod tests {
         assert!(floating_placement_from_tree(target, 123, "fixture-panel", &xtree, &scaled, &scaled).is_none());
         second.as_array_mut().unwrap().push(outputs[0].clone());
         assert!(floating_placement_from_tree(target, 123, "fixture-panel", &tree, &second, &second).is_none());
+    }
+
+    #[test]
+    fn floating_geometry_must_survive_the_second_focus_and_size_sample() {
+        let a = FloatingPlacement {
+            output_size_px: [1920, 1080], window_origin_px: [32, 48],
+            window_size_px: [640, 400], max_game_pixel_scale: 2,
+        };
+        assert_eq!(stable_placement(Some(a), Some(a)), Some(a));
+        assert_eq!(stable_placement(Some(a), None), None);
+        assert_eq!(stable_placement(None, Some(a)), None);
+        assert_eq!(stable_placement(Some(a), Some(FloatingPlacement { window_origin_px: [36, 48], ..a })), None);
     }
 
     #[test]

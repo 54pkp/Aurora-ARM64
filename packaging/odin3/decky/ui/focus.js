@@ -28,6 +28,61 @@ const scope = () => layers.at(-1)?.node ?? document.querySelector(".plugin-conte
 const available = node => !!node?.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true],:disabled,[aria-disabled=true]")
   && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
 
+// Off unless the native host explicitly enabled its local QA export. Never
+// retain a DOM node in a packet, observe keystrokes, or read form field values.
+let qaReporter = null, qaGeneration = 0, qaQueued = false, qaText, qaTab;
+export function setQaFocusReporter(fn) {
+  qaReporter = typeof fn === "function" ? fn : null;
+  qaGeneration++; qaQueued = false; qaText = qaTab = undefined;
+}
+const qaPrivate = /(?:\b(?:account|profile|chat|message|username|email|contact|authentication|credential)\b)|账号|帳號|聊天|邮件|郵件|password|passphrase|passcode|(?:\bpin\b)|activation|product[-_ ]?key|one[-_ ]?time|secret|token|steam[-_ ]?guard|recovery[-_ ]?code|密码|口令|激活|验证码|密钥|парол|contrase[ñn]a|mot de passe/i;
+function qaLabel(node, limit) {
+  if (!node || !available(node) || node.closest("input,textarea,select,[contenteditable],[data-private],[data-sensitive]")) return null;
+  if (node.querySelector("input,textarea,select,[contenteditable],[data-private],[data-sensitive]")) return null;
+  const role = node.getAttribute("role");
+  if (!["BUTTON","A","LABEL"].includes(node.tagName) &&
+      !["button","tab","menuitem","switch","checkbox","radio","slider","option"].includes(role)) return null;
+  for (let p=node;p;p=p.parentElement) {
+    for (const attr of ["aria-label","id","name","autocomplete","type"]) {
+      if (qaPrivate.test(p.getAttribute?.(attr) ?? "")) return null;
+    }
+  }
+  let label = node.getAttribute("aria-label") ?? "";
+  if (!label) {
+    // textContent on a container includes invisible descendants and editable
+    // text. Walk only visible text leaves of this confirmed control.
+    const stack = [node]; let count = 0;
+    while (stack.length && count++ < 64 && label.length < 512) {
+      const n=stack.pop();
+      if (n.nodeType===3) { label+=(n.nodeValue ?? "").slice(0,512-label.length); continue; }
+      if (n.nodeType!==1 || !available(n)) continue;
+      const kids=n.childNodes ?? n.children ?? [];
+      for(let i=Math.min(kids.length,64)-1;i>=0;i--) stack.push(kids[i]);
+    }
+  }
+  if (!label || label.length>2048 || qaPrivate.test(label) || /(?:\S+@\S+|https?:\/\/|[A-Z0-9]{5}(?:-[A-Z0-9]{5}){2,}|(?:^|\s)\d{4,8}(?:\s|$))/i.test(label)) return null;
+  return [...label.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g," ").trim()].slice(0,limit).join("") || null;
+}
+export function reportQaFocus() {
+  if (!qaReporter || qaQueued) return;
+  const generation=qaGeneration; qaQueued=true;
+  queueMicrotask(()=>{
+    if (generation!==qaGeneration || !qaReporter) return;
+    qaQueued=false;
+    let text=null, tab=null;
+    const root=visible ? scope() : null;
+    if (root) {
+      const active=currentFocus(root);
+      if (active && root.contains(active)) text=qaLabel(active,120);
+      const selected=Array.from(root.querySelectorAll("[role=tab]")).find(el=>el.getAttribute("aria-selected")==="true" && available(el));
+      tab=qaLabel(selected,64);
+    }
+    if (qaText===text && qaTab===tab) return;
+    qaText=text; qaTab=tab;
+    try { qaReporter({activeText:text,activeTab:tab}); } catch {}
+  });
+}
+
 // Explicitly opting out of pad focus still allows taps and focusable children.
 const usable = node => available(node) && !node.hasAttribute("data-decky-no-pad");
 
@@ -100,6 +155,7 @@ function cancelRouteRecovery() {
 
 // Reuse the host observer for asynchronously inserted native controls too.
 export function recoverRouteFocus(records) {
+  if (qaReporter && records.some(r=>r.type==="childList" || r.type==="characterData" || r.attributeName==="aria-selected" || r.attributeName==="aria-label")) reportQaFocus();
   if (!pendingFocus() || !visible) return;
   if (records.some(r => r.type === "childList" || r.attributeName === "id")) scheduleFocus();
 }
@@ -114,6 +170,7 @@ function mark(node, virtual = false, blurPrevious = virtualFocus) {
   const previous = marked;
   previous?.removeAttribute("data-decky-focus");
   marked = node;
+  if (qaReporter) reportQaFocus();
   rememberPanelTarget(node);
   virtualFocus = virtual;
   node?.setAttribute("data-decky-focus", "");
@@ -148,6 +205,7 @@ function observeFocus(root) {
   }, true);
   root.addEventListener("focusin", event => {
     if (!visible || scope() !== root || !usable(event.target)) return;
+    if (qaReporter) reportQaFocus();
     const attempt = focusAttempt?.root === root ? focusAttempt : null;
     if (attempt?.node === event.target) attempt.nativeFocused = true;
     const blurPrevious = attempt && attempt.previous === marked ? !attempt.nativeBlurred : virtualFocus;
@@ -272,6 +330,7 @@ export function enterLayer(node, cancel, dismiss) {
 export function setView(value) {
   if (visible === !!value) return;
   updateVisibility(!!value);
+  if (qaReporter) reportQaFocus();
   editing = null;
   cancelPress();
   if (!visible) {

@@ -260,6 +260,21 @@ pub(super) struct StagedPlan {
     staging_root: PathBuf,
     staged_dir: Option<PathBuf>,
     backup_id: Option<String>,
+    generation: Option<u64>,
+    live_id: Option<(u64, u64)>,
+}
+
+fn next_review_generations(current: Option<&PluginRecord>, expected: Option<u64>) -> Result<(u64, u64), StageError> {
+    if current.map(|r| r.transition_count) != expected { return Err(StageError::PreconditionChanged); }
+    let transition = current.map_or(0, |r| r.transition_count).checked_add(1).ok_or(StageError::StateCorrupt)?;
+    let epoch = current.map_or(0, |r| r.grant_epoch).checked_add(1).ok_or(StageError::StateCorrupt)?;
+    Ok((transition, epoch))
+}
+
+fn dir_id(path: &Path) -> Result<(u64, u64), StageError> {
+    let meta = fs::symlink_metadata(path).map_err(io_err)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err(StageError::PreconditionChanged); }
+    Ok((meta.dev(), meta.ino()))
 }
 
 impl Drop for StagedPlan {
@@ -306,6 +321,8 @@ impl StagedPlan {
         verify_plugins_root(&self.plugins_root)?;
 
         let mut state = load_state_locked(&locked.dir)?;
+        let (transition_count, grant_epoch) =
+            next_review_generations(state.plugins.get(&self.preview.plugin_name), self.generation)?;
         let staged_identity = if self.preview.operation == Operation::Uninstall {
             self.preview.target.clone()
         } else {
@@ -324,13 +341,9 @@ impl StagedPlan {
         };
 
         let live_dir = self.plugins_root.join(&self.preview.dir_name);
-        let dir_id = |path: &Path| -> Result<(u64, u64), StageError> {
-            let meta = fs::symlink_metadata(path).map_err(io_err)?;
-            if !meta.is_dir() || meta.file_type().is_symlink() { return Err(StageError::PreconditionChanged); }
-            Ok((meta.dev(), meta.ino()))
-        };
         let candidate_id = self.staged_dir.as_deref().map(&dir_id).transpose()?;
         let previous_id = if self.preview.operation == Operation::Install { None } else { Some(dir_id(&live_dir)?) };
+        if previous_id != self.live_id { return Err(StageError::PreconditionChanged); }
         let superseded_backup_id = state
             .plugins
             .get(&self.preview.plugin_name)
@@ -532,8 +545,6 @@ impl StagedPlan {
         }
 
         let prev_record = state.plugins.get(&self.preview.plugin_name);
-        let transition_count = prev_record.map_or(0, |r| r.transition_count).saturating_add(1);
-        let grant_epoch = prev_record.map_or(0, |r| r.grant_epoch).saturating_add(1);
         let mut cleared_owner_epochs = prev_record
             .map(|r| r.cleared_owner_epochs.clone())
             .unwrap_or_default();
@@ -654,8 +665,8 @@ impl PluginLifecycle {
         let mut dirty = false;
 
         for record in state.plugins.values_mut() {
-            let needs_owner_cleanup = record.pending_grant_invalidation
-                || record.cleared_owner_epochs.get(&tag).copied() != Some(record.grant_epoch);
+            // Pending work for another owner does not invalidate this owner's confirmed epoch.
+            let needs_owner_cleanup = record.cleared_owner_epochs.get(&tag).copied() != Some(record.grant_epoch);
             if !needs_owner_cleanup {
                 continue;
             }
@@ -675,8 +686,8 @@ impl PluginLifecycle {
                 GrantInvalidation::Incomplete { revoked, failed } => {
                     total_revoked = total_revoked.saturating_add(revoked);
                     total_failed = total_failed.saturating_add(failed);
+                    dirty |= !record.pending_grant_invalidation;
                     record.pending_grant_invalidation = true;
-                    dirty = true;
                 }
                 GrantInvalidation::DeferredNoOwner => {
                     total_failed = total_failed.saturating_add(1);
@@ -714,7 +725,7 @@ impl PluginLifecycle {
         }
 
         let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
-        let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
             .ok_or(StageError::PreconditionChanged)?;
         ensure_private_subdir(&self.staging_root, WORK_DIR)?;
         ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
@@ -736,11 +747,15 @@ impl PluginLifecycle {
         }
         ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, None)?;
 
+        let generation = load_state_locked(&locked.dir)?.plugins.get(&source_identity.name).map(|r| r.transition_count);
+        let live_id = None;
         let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
         let verified = stage_verified_tree(source_dir, &staged_dir, &source_identity)?;
 
         let requests_root = verified.root;
         Ok(StagedPlan {
+            generation,
+            live_id,
             preview: StagePreview {
                 operation: Operation::Install,
                 plugin_name: verified.name.clone(),
@@ -771,7 +786,7 @@ impl PluginLifecycle {
         }
 
         let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
-        let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
             .ok_or(StageError::PreconditionChanged)?;
         ensure_private_subdir(&self.staging_root, WORK_DIR)?;
         ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
@@ -807,12 +822,16 @@ impl PluginLifecycle {
         }
         ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, Some(dir_name))?;
 
+        let generation = load_state_locked(&locked.dir)?.plugins.get(&source_identity.name).map(|r| r.transition_count);
+        let live_id = Some(dir_id(&live_dir)?);
         let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
         let verified = stage_verified_tree(source_dir, &staged_dir, &source_identity)?;
 
         let requests_root = verified.root;
         let root_escalated = requests_root && !live_identity.root;
         Ok(StagedPlan {
+            generation,
+            live_id,
             preview: StagePreview {
                 operation: Operation::Upgrade,
                 plugin_name: verified.name.clone(),
@@ -838,6 +857,10 @@ impl PluginLifecycle {
             return Err(StageError::PreconditionChanged);
         }
         let backup = failed.backup.as_ref().ok_or(StageError::NoRollbackBackup)?;
+        if failed.active.name != failed.plugin_name || backup.identity.name != failed.plugin_name
+            || backup.dir_name != failed.dir_name || !valid_dir_name(&failed.dir_name) {
+            return Err(StageError::PreconditionChanged);
+        }
         let plan = self.preview_rollback(&failed.plugin_name)?;
         if plan.backup_id.as_deref() != Some(backup.backup_id.as_str())
             || plan.preview.dir_name != failed.dir_name
@@ -895,6 +918,8 @@ impl PluginLifecycle {
             return Err(StageError::PluginIdentityMismatch);
         }
 
+        if live_identity != record.active { return Err(StageError::PreconditionChanged); }
+        let live_id = Some(dir_id(&live_dir)?);
         let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&backup.backup_id);
         match fs::symlink_metadata(&backup_dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -918,6 +943,8 @@ impl PluginLifecycle {
         let requests_root = verified.root;
         let root_escalated = requests_root && !live_identity.root;
         Ok(StagedPlan {
+            generation: Some(record.transition_count),
+            live_id,
             preview: StagePreview {
                 operation: Operation::Rollback,
                 plugin_name: verified.name.clone(),
@@ -996,6 +1023,8 @@ impl PluginLifecycle {
 
         let requests_root = live_identity.root;
         Ok(StagedPlan {
+            generation: state.plugins.get(plugin_name).map(|r| r.transition_count),
+            live_id: Some(dir_id(&live_dir)?),
             preview: StagePreview {
                 operation: Operation::Uninstall,
                 plugin_name: live_identity.name.clone(),
@@ -1812,6 +1841,7 @@ fn invalidate_plugin_grants(
             failed: 1,
         };
     };
+    let had_matching = entries.iter().any(|entry| entry.name == plugin_name);
     let mut revoked = 0usize;
     let mut failed = 0usize;
     for entry in entries {
@@ -1823,6 +1853,13 @@ fn invalidate_plugin_grants(
             grants::RevokeOutcome::NotFound => {}
             grants::RevokeOutcome::Failed => failed = failed.saturating_add(1),
         }
+    }
+    // A removal acknowledgment alone does not establish that the owner's scoped grants are gone.
+    if had_matching && failed == 0 {
+        failed = match grant_store.list(owner) {
+            Some(current) => current.iter().filter(|entry| entry.name == plugin_name).count(),
+            None => 1,
+        };
     }
     if failed > 0 {
         GrantInvalidation::Incomplete { revoked, failed }
@@ -3582,6 +3619,54 @@ mod tests {
         });
         state.plugins.insert("Alpha".to_owned(), record);
         assert_state_load_error(state, StageError::ReadOnlyLocked);
+    }
+
+    #[test]
+    fn reviewed_generation_and_grant_readback_are_independent_receipts() {
+        #[derive(Default)] struct Receipt { remaining: std::cell::Cell<bool>, deny_readback: std::cell::Cell<bool>, calls: std::cell::Cell<usize> }
+        impl GrantStore for Receipt {
+            fn list(&self, owner: u64) -> Option<Vec<grants::Entry>> {
+                assert_eq!(owner, 41);
+                if self.calls.get() > 0 && self.deny_readback.get() { return None; }
+                let e = |name: &str, id: &str| grants::Entry { name:name.into(), id:id.into(), version:"1".into(), method:"fixture".into(), root:false };
+                let mut rows = vec![e("Sibling", "other")];
+                if self.calls.get() == 0 || self.remaining.get() { rows.push(e("Sample", "selected")); }
+                Some(rows)
+            }
+            fn revoke_outcome(&self, owner: u64, id: &str) -> grants::RevokeOutcome {
+                assert_eq!((owner,id), (41,"selected"));
+                self.calls.set(self.calls.get()+1);
+                grants::RevokeOutcome::Removed
+            }
+        }
+        assert_eq!(next_review_generations(None, None).unwrap(), (1,1));
+        assert!(matches!(next_review_generations(None, Some(1)), Err(StageError::PreconditionChanged)));
+        for (remaining, no_read, complete) in [(false,false,true),(true,false,false),(false,true,false)] {
+            let s = Receipt::default(); s.remaining.set(remaining); s.deny_readback.set(no_read);
+            let actual = invalidate_plugin_grants(41,"Sample",&s);
+            assert_eq!(actual, if complete { GrantInvalidation::Cleared { revoked:1 } }
+                else { GrantInvalidation::Incomplete { revoked:1, failed:1 } });
+            assert_eq!(s.calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn delayed_upgrade_review_does_not_replace_a_newer_lifecycle_even_if_original_bytes_return() {
+        let (dir, lifecycle) = setup_homebrew();
+        let grants = MockGrantStore::new();
+        let v1 = dir.path().join("sample-v1");
+        let v2 = dir.path().join("sample-v2");
+        write_plugin_fixture(&v1,"Sample","1",false,"first");
+        write_plugin_fixture(&v2,"Sample","2",false,"next");
+        let first = compute_package_digest(&v1).unwrap();
+        let next = compute_package_digest(&v2).unwrap();
+        lifecycle.preview_install(&v1,"sample",&first).unwrap().commit_with_grants(Some(41),&grants).unwrap();
+        let delayed = lifecycle.preview_upgrade(&v2,"sample",&next).unwrap();
+        let finished = lifecycle.preview_upgrade(&v2,"sample",&next).unwrap().commit_with_grants(Some(41),&grants).unwrap();
+        lifecycle.preview_failed_upgrade(&finished).unwrap().commit_with_grants(Some(41),&grants).unwrap();
+        assert!(matches!(delayed.commit_with_grants(Some(41),&grants),Err(StageError::PreconditionChanged)));
+        assert_eq!(compute_package_digest(&lifecycle.plugins_root.join("sample")).unwrap(), first);
+        assert_eq!(fs::read_dir(lifecycle.staging_root.join(WORK_DIR)).unwrap().count(),0);
     }
 
     #[test]

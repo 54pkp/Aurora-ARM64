@@ -20,6 +20,41 @@ use ui::{Theme, icons, widgets as w};
 
 const FORGET_CONFIRM_SECS: f64 = 4.0;
 
+// An interrupted authentication attempt resets the engine's remember flag.
+// On opt-out, put a cancellation barrier *before* setting the new policy:
+// the outgoing QR attempt then cannot consume the password attempt's policy.
+// LoginForm ignores unsolicited LoginCancelled acknowledgements.
+fn interactive_commands(remember: bool, command: client::Command) -> impl Iterator<Item = client::Command> {
+    (!remember).then_some(client::Command::CancelLogin).into_iter()
+        .chain([client::Command::SetRememberLogin(remember), command])
+}
+
+fn send_interactive(app: &SteamApp, cmd: client::Command) {
+    for command in interactive_commands(app.login.remember_me(), cmd) {
+        app.client.send(command);
+    }
+}
+
+fn retire_picker_draft(form: &mut crate::login::LoginForm) {
+    crate::login::wipe_secret(&mut form.account);
+    crate::login::wipe_secret(&mut form.password);
+    crate::login::wipe_secret(&mut form.code);
+    form.show_password = false;
+    form.password_error = None;
+    form.connection_error = None;
+    form.qr = Default::default();
+    form.bp_osk_open = false;
+    form.osk_field = None;
+    form.osk = Default::default();
+}
+
+fn retire_login_ui(bp: &mut BigPicture, app: &mut SteamApp) {
+    app.state.last_error = None;
+    app.state.guard_error = None;
+    bp.osk = Default::default();
+    bp.focus.current = None;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginScreen {
     Language,
@@ -129,9 +164,6 @@ fn form_account_id() -> Id {
 fn form_password_id() -> Id {
     Id::unique("bp-login-password")
 }
-fn form_eye_id() -> Id {
-    Id::unique("bp-login-eye")
-}
 fn form_remember_id() -> Id {
     Id::unique("bp-login-remember")
 }
@@ -152,6 +184,57 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
     show_inner(&mut bp, app, ui);
     bp.queued.append(&mut app.bigpicture.queued);
     app.bigpicture = bp;
+}
+
+#[cfg(test)]
+#[test]
+fn qr_refresh_password_retry_and_switch_respect_the_current_storage_choice() {
+    use crate::login::{LoginForm, RememberAction};
+    use client::{Command, Event};
+
+    let mut form = LoginForm::default();
+    form.set_remember_me(false);
+    let first = form.request_qr(&Phase::LoggedOut, false).unwrap();
+    let commands: Vec<_> = interactive_commands(form.remember_me(), first).collect();
+    assert!(matches!(commands.as_slice(),
+        [Command::CancelLogin, Command::SetRememberLogin(false), Command::LoginQr]));
+    form.receive_qr("old-challenge");
+    form.on_failed("The login session expired, try again", false);
+    let refresh = form.request_qr(&Phase::LoggedOut, true).unwrap();
+    let commands: Vec<_> = interactive_commands(form.remember_me(), refresh).collect();
+    assert!(matches!(commands.as_slice(),
+        [Command::CancelLogin, Command::SetRememberLogin(false), Command::LoginQr]));
+    assert!(!form.admit_event(&Event::QrChallenge { url: "old-challenge".into() }));
+    assert!(form.admit_event(&Event::QrChallenge { url: "fresh-challenge".into() }));
+    assert!(form.request_qr(&Phase::LoggedOut, true).is_none());
+
+    form.account = "old-user".into();
+    form.password = "first fixture".into();
+    let _ = form.submit_password();
+    form.on_failed("Wrong password", false);
+    assert!(form.password_error.is_some() && form.password.is_empty());
+    form.password = "retry fixture".into();
+    let retry = form.submit_password();
+    let commands: Vec<_> = interactive_commands(form.remember_me(), retry).collect();
+    assert!(matches!(commands.as_slice(),
+        [Command::CancelLogin, Command::SetRememberLogin(false), Command::LoginPassword { account, .. }]
+        if account == "old-user"));
+    let persistent: Vec<_> = interactive_commands(true, Command::LoginQr).collect();
+    assert!(matches!(persistent.as_slice(), [Command::SetRememberLogin(true), Command::LoginQr]));
+    assert_eq!(form.remember_action_for(&Event::LoggedIn { steam_id: 1, account: "old-user".into() }),
+        RememberAction::PurgeAndMarkEphemeral);
+
+    form.code = "ABCDE".into();
+    assert!(matches!(form.cancel_login(), Command::CancelLogin));
+    assert!(form.code.is_empty() && !form.remember_me());
+    assert!(!form.admit_event(&Event::LoggedIn { steam_id: 1, account: "old-user".into() }));
+    assert!(form.admit_event(&Event::LoginCancelled));
+    form.password_error = Some("previous error".into());
+    assert!(form.begin_saved("next-user".into(), 2, None, false).is_some());
+    retire_picker_draft(&mut form);
+    assert_eq!(form.signing_in.as_deref(), Some("next-user"));
+    assert!(form.account.is_empty() && form.password.is_empty() && form.code.is_empty());
+    assert!(form.password_error.is_none() && !form.bp_osk_open && !form.show_password);
 }
 
 fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
@@ -314,7 +397,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         let guard_code = screen_kind == LoginScreen::Guard;
         loop {
             let password = app.login.osk_field == Some(LoginField::Password);
-            let copy_allowed = !password || app.login.show_password;
+            let copy_allowed = !guard_code && !password;
             let field = if guard_code {
                 &mut app.login.code
             } else if password {
@@ -363,7 +446,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 }
                 true
             }
-            LoginScreen::Form if app.login.submitted => {
+            LoginScreen::Form if app.login.submitted || matches!(app.login.qr,
+                crate::login::LoginQr::Waiting | crate::login::LoginQr::Ready { .. } | crate::login::LoginQr::Unreadable) => {
                 app.client.send(app.login.cancel_login());
                 true
             }
@@ -387,15 +471,14 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         };
         if leaving {
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
-            app.state.last_error = None;
-            bp.focus.current = None;
+            retire_login_ui(bp, app);
             bp.focus.pause_frame();
             ctx.request_repaint();
             return;
         }
     }
     if screen_kind == LoginScreen::Form && let Some(cmd) = app.login.request_qr(&phase, false) {
-        app.client.send(cmd);
+        send_interactive(app, cmd);
     }
 
     let mut dir: Option<Dir> = None;
@@ -474,7 +557,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     if physical_enter && screen_kind == LoginScreen::Form {
         let busy = app.login.submitted && phase == Phase::Connecting;
         if let Some(cmd) = crate::login::apply_form_osk_key(&mut app.login, super::osk::Key::Go, busy) {
-            app.client.send(cmd);
+            send_interactive(app, cmd);
         } else if !app.login.bp_osk_open && app.login.osk_field == Some(LoginField::Password) {
             bp.focus.current = Some(form_password_id());
         }
@@ -612,9 +695,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             bp.osk.queue_function_key(action);
             let max_chars = (screen_kind == LoginScreen::Guard).then_some(5);
             let uppercase = screen_kind == LoginScreen::Guard;
-            let copy_allowed = !(screen_kind == LoginScreen::Form
-                && f.app.login.osk_field == Some(LoginField::Password)
-                && !f.app.login.show_password);
+            let copy_allowed = screen_kind == LoginScreen::Form
+                && f.app.login.osk_field != Some(LoginField::Password);
             let outcome = {
                 let target = match screen_kind {
                     LoginScreen::Guard => &mut f.app.login.code,
@@ -649,7 +731,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 match screen_kind {
                     LoginScreen::Form => {
                         if let Some(cmd) = crate::login::apply_form_osk_key(&mut f.app.login, super::osk::Key::Go, busy) {
-                            f.app.client.send(cmd);
+                            send_interactive(f.app, cmd);
                             f.app.login.bp_osk_open = false;
                         } else if f.app.login.osk_field == Some(LoginField::Password) {
                             bp.osk.sync_target(form_password_id(), &f.app.login.password);
@@ -1147,19 +1229,19 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
             StrokeKind::Inside,
         );
         // 5-slot display.
-        let chars: Vec<char> = f.app.login.code.chars().take(5).collect();
+        let entered = f.app.login.code.chars().take(5).count();
         let editing = osk_open || hit.focused;
         let slot_w = (box_w - 32.0 * s) / 5.0;
         let slot_start = code_r.left() + 16.0 * s;
         for idx in 0..5 {
             let sx = slot_start + (idx as f32 + 0.5) * slot_w;
             let sy = code_r.center().y;
-            if let Some(ch) = chars.get(idx) {
+            if idx < entered {
                 if editing && bp.osk.selected_all {
                     let selected = Rect::from_center_size(pos2(sx, sy), vec2(slot_w, box_h - 12.0 * s));
                     p.rect_filled(selected, 3.0, f.t.accent.gamma_multiply(0.30));
                 }
-                p.text(pos2(sx, sy), Align2::CENTER_CENTER, ch.to_string(), w::font_bold(30.0 * s), f.t.text);
+                p.text(pos2(sx, sy), Align2::CENTER_CENTER, "•", w::font_bold(30.0 * s), f.t.text);
             } else {
                 let underline = Rect::from_center_size(pos2(sx, sy + 14.0 * s), vec2(slot_w * 0.55, 2.5 * s));
                 p.rect_filled(underline, paint::radius(1.0), f.t.text_faint);
@@ -1167,7 +1249,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         }
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         if editing && !bp.osk.selected_all && (reduced_motion || (f.now * 2.0).fract() < 0.55) {
-            let x = slot_start + bp.osk.caret.min(chars.len()) as f32 * slot_w;
+            let x = slot_start + bp.osk.caret.min(entered) as f32 * slot_w;
             p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, f.t.accent));
         }
         if hit.focused {
@@ -1201,8 +1283,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         if let Some(cmd) = crate::login::guard_choice(&mut f.app.login, ready && (go || enter), cancel) {
             f.app.login.bp_osk_open = false;
             if matches!(cmd, client::Command::CancelLogin) {
-                f.app.state.last_error = None;
-                bp.focus.current = None;
+                retire_login_ui(bp, f.app);
             }
             f.app.client.send(cmd);
             ui.ctx().request_repaint();
@@ -1214,8 +1295,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let cancel_h = (54.0 * s).max(42.0);
         let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, cancel_h));
         if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
-            f.app.state.last_error = None;
-            bp.focus.current = None;
+            retire_login_ui(bp, f.app);
             f.app.client.send(f.app.login.cancel_login());
             ui.ctx().request_repaint();
         }
@@ -1484,8 +1564,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     });
     let cancel_clicked = pill_btn(bp, ui, f, splash_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary);
     if cancel_clicked {
-        f.app.state.last_error = None;
-        bp.focus.current = None;
+        retire_login_ui(bp, f.app);
         f.app.client.send(f.app.login.cancel_login());
         ui.ctx().request_repaint();
     } else if offline_clicked
@@ -1734,22 +1813,24 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             .is_some_and(|(a, id, expires)| a == &account && *id == owner && f.now < *expires);
         if confirmed {
             crate::login::forget_saved_account(f.app, &account, owner);
-            bp.focus.current = None;
+            retire_picker_draft(&mut f.app.login);
+            retire_login_ui(bp, f.app);
             ui.ctx().request_repaint();
         } else {
             f.app.login.bp_forget_confirm = Some((account, owner, f.now + FORGET_CONFIRM_SECS));
         }
     } else if let Some(SavedPick::Login(account, owner)) = pick {
         if let Some(cmd) = f.app.login.begin_saved(account.clone(), owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
+            retire_picker_draft(&mut f.app.login);
+            retire_login_ui(bp, f.app);
             let offline_ready = !f.app.login.loading_offline
                 && client::offline::inspect_account_for(owner, &account).is_ok();
             f.app.login.set_splash_offline_ready(offline_ready);
-            f.app.state.last_error = None;
             f.app.client.send(cmd);
         }
     } else if matches!(pick, Some(SavedPick::Add)) {
         f.app.login.open_add_account();
-        f.app.state.last_error = None;
+        retire_login_ui(bp, f.app);
     }
 
     (count > 0).then(|| saved_tile_id(accounts.get(first_row * per_row).map(|a| a.steam_id), offline)).or(Some(toggle_id))
@@ -1889,25 +1970,18 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
 
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Password"), w::font_medium(17.0 * s), f.t.text_dim, form_w);
     y += 22.0 * s;
-    let eye_w = 54.0 * s;
-    let pass_r = Rect::from_min_size(pos2(left, y), vec2(form_w - eye_w - 10.0 * s, 54.0 * s));
-    let eye_r = Rect::from_min_size(pos2(pass_r.right() + 10.0 * s, y), vec2(eye_w, 54.0 * s));
+    let pass_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 54.0 * s));
     let pass_active = f.app.login.osk_field == Some(LoginField::Password)
         && (osk_open || bp.focus.current == Some(form_password_id()));
-    let show_pw = f.app.login.show_password;
     let (pass_act, pass_foc) = {
         let fr: &Frame = &*f;
         let pass_caret = if pass_active { bp.osk.caret } else { fr.app.login.password.chars().count() };
-        text_box(bp, ui, fr, form_password_id(), pass_r, &fr.app.login.password, t!("Password"), !show_pw, pass_active, pass_caret, pass_active && bp.osk.selected_all)
+        text_box(bp, ui, fr, form_password_id(), pass_r, &fr.app.login.password, t!("Password"), true, pass_active, pass_caret, pass_active && bp.osk.selected_all)
     };
     if pass_act || (!osk_open && pass_foc && f.x) {
         f.app.login.osk_field = Some(LoginField::Password);
         f.app.login.bp_osk_open = true;
         bp.osk.reset_focus();
-    }
-    let eye_icon = if show_pw { icons::EYE_SLASH } else { icons::EYE };
-    if compact_btn(bp, ui, f, form_eye_id(), eye_r, Some(eye_icon), "", show_pw) {
-        f.app.login.show_password = !f.app.login.show_password;
     }
     y += 54.0 * s + 10.0 * s;
 
@@ -1945,9 +2019,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, sign_h));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
     if pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind) && ready && !busy {
-        f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
         let cmd = f.app.login.submit_password();
-        f.app.client.send(cmd);
+        send_interactive(f.app, cmd);
     }
     y += sign_h + 12.0 * s;
 
@@ -1972,8 +2045,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
             if let Some(cmd) = f.app.login.back_to_saved() {
                 f.app.client.send(cmd);
             }
-            f.app.state.last_error = None;
-            bp.focus.current = None;
+            retire_login_ui(bp, f.app);
             ui.ctx().request_repaint();
             return None;
         }
@@ -2017,7 +2089,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         {
             f.app.state.last_error = None;
             bp.focus.current = None;
-            f.app.client.send(cmd);
+            send_interactive(f.app, cmd);
             ui.ctx().request_repaint();
         }
     } else if f.app.login.qr.visible(phase) {

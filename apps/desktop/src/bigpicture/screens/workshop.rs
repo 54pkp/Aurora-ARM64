@@ -2271,6 +2271,9 @@ mod tests {
             let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);
             assert!(sent.is_empty() && armed.get(), "opening local removal never changes a subscription or files");
             assert_eq!(focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
+            // Paint the armed two-button modal once so focus registers its updated targets before Down.
+            let (_, no_send, _) = draw(&mut focus, None, false, vec![], true, 77, None);
+            assert!(no_send.is_empty());
             let (_, no_send, _) = draw(&mut focus, Some(Dir::Down), false, vec![], true, 77, None);
             assert!(no_send.is_empty());
             let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);

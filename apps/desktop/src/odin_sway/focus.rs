@@ -556,6 +556,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             if View::from(node) == Some(game) { workspace = ws; }
         });
         let workspace = workspace?;
+        if !std::ptr::eq(focus_search_root(root)?, workspace) { return None; }
         let output = workspace["output"].as_str()?;
         if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
             return None;
@@ -596,8 +597,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
 
     pub(super) fn refocus_confirmed(&self, tree: &Value, game: View) -> bool {
         if self.still_owned(game).is_none() { return false; }
+        let Some(active) = focus_search_root(tree) else { return false; };
         let mut confirmed = false;
-        visit_scene(tree, None, &mut |_, node| {
+        visit_scene(active, None, &mut |_, node| {
             if View::from(node) == Some(game) && node["focused"] == true
                 && node["visible"] == true && node["fullscreen_mode"] == 1
             {
@@ -700,15 +702,18 @@ fn is_harmless_refocus_companion<F: Fn(u32) -> Option<Process>>(
     key: View,
     game_scope: &str,
 ) -> bool {
-    if view["fullscreen_mode"] != 0 {
+    if view["fullscreen_mode"] != 0 || view["focused"] == true {
         return false;
     }
     if is_placeholder_surface(view) {
         return true;
     }
-    watch
-        .still_owned(key)
-        .is_some_and(|w| w.process.console && w.process.scope == game_scope)
+    // An owned configuration window can remain open behind the actual game.
+    // An urgent bit is not focus and grants no ownership; recheck the tracked
+    // generation and its current role instead of trusting title/class.
+    watch.still_owned(key).is_some_and(|w| w.process.scope == game_scope
+        && (w.process.console || (w.role == Some(SurfaceRole::Launcher)
+            && owned_role(view, &w.process, watch.launcher) == Some(SurfaceRole::Launcher))))
 }
 
 fn raw_size(value: &Value) -> Option<(u64, u64)> {
@@ -879,6 +884,45 @@ fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'
 #[path = "focus/split.rs"]
 pub(super) mod split;
 
+/// A seat may focus another workspace on the same output. Do not issue a
+/// focus/fullscreen command there based on a stale game-window event. A
+/// snapshot without a focused leaf is only unambiguous in a single workspace.
+fn focus_search_root(root: &Value) -> Option<&Value> {
+    let mut nodes = vec![(root, None)];
+    let mut active: Option<&Value> = None;
+    let mut focused_leaf = false;
+    let mut sole = None;
+    let mut count = 0;
+    while let Some((node, parent)) = nodes.pop() {
+        let workspace = if node["type"] == "workspace" {
+            // The i3 scratchpad is not a user workspace or a focus target.
+            if node["name"] == "__i3_scratch" { continue; }
+            count += 1;
+            sole = Some(node);
+            Some(node)
+        } else { parent };
+        if node["focused"] == true && (node["type"] == "workspace"
+            || node["pid"].is_number() || node["shell"].is_string())
+        {
+            if node["type"] != "workspace" && (node["visible"] == false
+                || std::mem::replace(&mut focused_leaf, true)) { return None; }
+            let next = workspace.unwrap_or(root);
+            if active.is_some_and(|ws| !std::ptr::eq(ws, next)) { return None; }
+            active = Some(next);
+        }
+        for key in ["nodes", "floating_nodes"] {
+            nodes.extend(node[key].as_array().into_iter().flatten().map(|child| (child, workspace)));
+        }
+    }
+    match (active, count) {
+        (Some(ws), _) if ws["visible"] != false => Some(ws),
+        (Some(_), _) => None,
+        (None, 0) => Some(root), // Flat synthetic/private tree.
+        (None, 1) => sole.filter(|ws| ws["visible"] != false),
+        _ => None,
+    }
+}
+
 /// Match a unique live game view independently of tree order, visibility,
 /// and fullscreen state. Native Wayland apps need not advertise a Steam ID:
 /// their surface PID can identify the exact Aurora launch scope instead.
@@ -892,7 +936,7 @@ fn find_game_focus_view(
         return None;
     }
     let app_id = app_id.filter(|&id| id != 0);
-    let mut nodes = vec![tree];
+    let mut nodes = vec![focus_search_root(tree)?];
     let mut processes = HashMap::new();
     let mut candidates = 0;
     let mut found = None;
@@ -902,6 +946,7 @@ fn find_game_focus_view(
         }
         if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
             || node["app_id"] == "SteamInRust"
+            || node["scratchpad_state"].as_str().is_some_and(|v| v != "none")
             || node["sticky"] == true
             || is_transient_or_placeholder_focus(node)
         {
@@ -1166,6 +1211,24 @@ mod robustness_tests {
             }]
         });
         assert_eq!(watch.select(&floating_tree, why, now), Some(GAME));
+
+        // The Witness-style config window stays behind the fullscreen game.
+        // Even an urgent helper is harmless only if it is tracked and still
+        // the same small launcher belonging to the exact same launch scope.
+        let mut companion = floating_tree["floating_nodes"][0].clone();
+        companion["id"] = json!(217);
+        companion["focused"] = json!(false);
+        companion["urgent"] = json!(true);
+        companion["window_properties"]["class"] = json!("steam_app_42");
+        companion["rect"] = json!({"width":480,"height":300});
+        companion["geometry"] = companion["rect"].clone();
+        let mut with_launcher = floating_tree;
+        with_launcher["floating_nodes"].as_array_mut().unwrap().push(companion.clone());
+        assert_eq!(watch.select(&with_launcher, why, now), None);
+        let _ = watch.event(&json!({"change":"new","container":companion}), now);
+        assert_eq!(watch.select(&with_launcher, why, now), Some(GAME));
+        with_launcher["floating_nodes"][1]["window_properties"]["class"] = json!("steam_app_99");
+        assert_eq!(watch.select(&with_launcher, why, now), None);
     }
 
     #[test]
@@ -1370,6 +1433,22 @@ mod robustness_tests {
         let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
         assert!(!ok);
         assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
+    }
+
+    #[test]
+    fn restore_never_follows_an_inactive_or_ambiguous_workspace() {
+        let home = json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+                          "app_id":"SteamInRust","urgent":true});
+        let game = json!({"id":12,"pid":8123,"type":"floating_con","shell":"xwayland","focused":false,
+                          "window_properties":{"class":"steam_app_42"},"rect":{"width":1280,"height":720}});
+        let identify = |pid| (pid == 8123).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 1));
+        let mut tree = json!({"type":"root","nodes":[{"type":"workspace","nodes":[home]},
+                                                  {"type":"workspace","floating_nodes":[game]}]});
+        assert_eq!(restore_trace(&tree, Some(42), identify), (false, vec![(FOCUS_GET_TREE, String::new())]));
+        tree["nodes"][1]["floating_nodes"][0]["focused"] = json!(true);
+        assert_eq!(find_game_focus_view(&tree, APP, Some(42), identify), None);
+        tree["nodes"][0]["nodes"][0]["focused"] = json!(false);
+        assert_eq!(find_game_focus_view(&tree, APP, Some(42), identify), Some(View { id:12, pid:8123 }));
     }
 
     #[test]

@@ -329,6 +329,11 @@ const SENSITIVE_LOG_KEYS: &[&str] = &[
     "bearer",
     "credential",
     "credentials",
+    "session_id",
+    "session_key",
+    "id_token",
+    "signed_url",
+    "jwt",
 ];
 
 const REPORT_USER_KEYS: &[&str] = &[
@@ -1255,8 +1260,13 @@ pub(super) fn format_rpc_diagnostic(plugin: &str, method: &str, args: &[Value], 
 /// paths, IPv4/IPv6 addresses, and SteamIDs.
 pub(super) fn redact_diagnostic_report(input: &str) -> RedactedReportPreview {
     let mut summary = RedactionSummary::default();
+    if input.len() > MAX_REPORT_BYTES || contains_bidi_or_zero_width(input) {
+        summary.urls_and_secrets = 1;
+        return RedactedReportPreview { preview_text: REDACTED.into(), summary };
+    }
     let step1 = redact_log_text_counted(input, &mut summary.urls_and_secrets);
-    let step2 = redact_home_paths(&step1, &mut summary.users_and_paths);
+    let paths = redact_report_paths(&step1, &mut summary.users_and_paths);
+    let step2 = redact_home_paths(&paths, &mut summary.users_and_paths);
     let step3 = redact_key_values(&step2, REPORT_USER_KEYS, REDACTED_USER, &mut summary.users_and_paths);
     let step4 = redact_key_values(&step3, REPORT_STEAMID_KEYS, REDACTED_STEAMID, &mut summary.steam_ids);
     let step5 = redact_steam_ids(&step4, &mut summary.steam_ids);
@@ -1268,14 +1278,98 @@ pub(super) fn redact_diagnostic_report(input: &str) -> RedactedReportPreview {
     }
 }
 
+const MAX_REPORT_BYTES: usize = 256 * 1024;
+const MAX_REPORT_NODES: usize = 8192;
+const MAX_REPORT_DEPTH: usize = 32;
+
+fn report_input_bounded(args: &[Value]) -> bool {
+    if args.len() > 64 { return false; }
+    let mut work: Vec<_> = args.iter().map(|v| (v, 0usize)).collect();
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some((v, depth)) = work.pop() {
+        nodes += 1;
+        if depth > MAX_REPORT_DEPTH || nodes > MAX_REPORT_NODES { return false; }
+        bytes = bytes.saturating_add(8);
+        match v {
+            Value::String(s) => bytes = bytes.saturating_add(s.len()),
+            Value::Array(items) => {
+                if items.len() > MAX_REPORT_NODES.saturating_sub(nodes + work.len()) { return false; }
+                work.extend(items.iter().map(|v| (v, depth + 1)));
+            }
+            Value::Object(fields) => {
+                if fields.len() > MAX_REPORT_NODES.saturating_sub(nodes + work.len()) { return false; }
+                for (k, v) in fields { bytes = bytes.saturating_add(k.len()); work.push((v, depth + 1)); }
+            }
+            _ => {}
+        }
+        if bytes > MAX_REPORT_BYTES { return false; }
+    }
+    true
+}
+
+fn report_path_key(key: &str) -> bool {
+    let key: String = key.bytes().filter(u8::is_ascii_alphanumeric).map(|b| (b as char).to_ascii_lowercase()).collect();
+    matches!(key.as_str(), "path" | "paths" | "file" | "filename" | "homedir" | "directory" | "logdir" | "reportdir" | "workdir" | "cachedir")
+        || key.ends_with("path") || key.ends_with("paths") || key.ends_with("directory")
+}
+
+fn mask_report_paths(v: &Value, summary: &mut RedactionSummary) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Array(xs) => Value::Array(xs.iter().map(|x| mask_report_paths(x, summary)).collect()),
+        _ => {
+            summary.users_and_paths = summary.users_and_paths.saturating_add(1);
+            Value::String("[REDACTED_PATH]".into())
+        }
+    }
+}
+
+fn next_report_field(rest: &[u8]) -> bool {
+    let n = rest.iter().take(65).take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'_' | b'-' | b'.')).count();
+    n > 0 && n <= 64 && rest.get(n).is_some_and(|b| matches!(b, b'=' | b':'))
+}
+
+fn redact_report_paths(text: &str, count: &mut usize) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev = i.checked_sub(1).map(|j| bytes[j]);
+        let boundary = prev.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'=' | b':' | b'"' | b'\'' | b'(' | b'[' | b','));
+        if boundary && !bytes[i].is_ascii_whitespace() && local_path_at_start(&text[i..]) {
+            let quote = prev.filter(|b| matches!(b, b'"' | b'\''));
+            let mut end = i;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if matches!(b, b'\n' | b'\r') || quote == Some(b) { break; }
+                if quote.is_none() && b.is_ascii_whitespace() {
+                    let mut next = end + 1;
+                    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') { next += 1; }
+                    if next_report_field(&bytes[next..]) { break; }
+                }
+                end += 1;
+            }
+            out.push_str("[REDACTED_PATH]");
+            *count = count.saturating_add(1);
+            i = end;
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            out.push(c); i += c.len_utf8();
+        }
+    }
+    out
+}
+
 // Opaque local path values in structured reports disclose more than a user
 // name: game names, filenames and removable-volume labels can also be private.
-fn local_path_value(text: &str) -> bool {
-    let trimmed = text.trim();
+fn local_path_value(text: &str) -> bool { local_path_at_start(text.trim()) }
+
+fn local_path_at_start(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     matches!(bytes, [drive,b':',b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-        || trimmed.starts_with("\\\\") || ["~/", "/home/", "/var/home/", "/Users/", "/run/media/",
-            "/mnt/", "/media/", "/tmp/", "/var/tmp/"].iter().any(|prefix| trimmed.starts_with(prefix))
+        || trimmed.starts_with("\\\\") || trimmed.starts_with("~/")
+        || (trimmed.starts_with('/') && trimmed.as_bytes().get(1).is_some_and(|b| !b.is_ascii_whitespace()))
+        || trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"))
 }
 
 fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Value {
@@ -1286,6 +1380,8 @@ fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Va
                 if is_sensitive_json_key(k) {
                     summary.urls_and_secrets = summary.urls_and_secrets.saturating_add(1);
                     out.insert(k.clone(), Value::String(REDACTED.to_owned()));
+                } else if report_path_key(k) {
+                    out.insert(k.clone(), mask_report_paths(v, summary));
                 } else if is_report_user_json_key(k) {
                     summary.users_and_paths = summary.users_and_paths.saturating_add(1);
                     out.insert(k.clone(), Value::String(REDACTED_USER.to_owned()));
@@ -1343,8 +1439,9 @@ fn report_keys_safe(value: &Value) -> bool {
 /// native confirmation preview for an outbound diagnostic report/upload call.
 /// Returns `None` if the input contains bidi/zero-width spoofing characters.
 pub(super) fn redact_report_args(args: &[Value]) -> Option<(Vec<Value>, RedactedReportPreview)> {
+    if !report_input_bounded(args) { return None; }
     let raw = serde_json::to_string(args).ok()?;
-    if contains_bidi_or_zero_width(&raw) || !args.iter().all(report_keys_safe) {
+    if raw.len() > MAX_REPORT_BYTES || contains_bidi_or_zero_width(&raw) || !args.iter().all(report_keys_safe) {
         return None;
     }
     let mut summary = RedactionSummary::default();
@@ -1683,6 +1780,32 @@ mod tests {
         let partial = redact_diagnostic_report("retained -----BEGIN PRIVATE KEY-----\nnot-a-real-partial");
         assert_eq!(partial.preview_text,"retained [REDACTED]");
         assert_eq!(partial.summary.urls_and_secrets,1);
+    }
+
+    #[test]
+    fn fictional_report_omits_complete_paths_relative_attachment_names_and_session_values() {
+        let args = [json!({
+            "plugin":"Vela", "version":"0.25.1",
+            "files":[{"reportPath":"fixture folder/fixture-note.txt"}],
+            "notes":r#"work="/opt/fixture folder/fixture name" version=0.25.1"#,
+            "status":"log=/tmp/fixture message.txt state=ready",
+            "session_id":"synthetic-marker-only", "details":{"jwt":"dummy-marker-only"}
+        })];
+        let (wire, shown) = redact_report_args(&args).unwrap();
+        let payload = serde_json::to_string(&wire).unwrap();
+        for output in [&payload, &shown.preview_text] {
+            for marker in ["fixture folder", "fixture-note", "fixture name", "fixture message", "synthetic-marker-only", "dummy-marker-only"] {
+                assert!(!output.contains(marker));
+            }
+            assert!(output.contains("0.25.1") && output.contains("state=ready"));
+        }
+        assert_eq!(wire[0]["files"][0]["reportPath"], "[REDACTED_PATH]");
+        assert_eq!(shown.summary.users_and_paths, 3);
+        assert_eq!(shown.summary.urls_and_secrets, 2);
+        let mut nested = json!(true);
+        for _ in 0..MAX_REPORT_DEPTH + 1 { nested = Value::Array(vec![nested]); }
+        assert!(redact_report_args(&[nested]).is_none());
+        assert!(redact_report_args(&[json!("x".repeat(MAX_REPORT_BYTES + 1))]).is_none());
     }
 
     #[test]

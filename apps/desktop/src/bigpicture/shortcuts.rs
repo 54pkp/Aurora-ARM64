@@ -699,12 +699,26 @@ pub(super) fn import_id() -> Id {
     Id::unique("bp-shortcut-import")
 }
 
+// A displayed identity and the Library extension may process a switch in
+// different frames. Require both to agree with the owner captured by the action.
+fn active_shortcut_count(
+    lib: &crate::builtin::library::Library,
+    state: &client::State,
+    owner: u64,
+) -> Option<usize> {
+    if super::identity::viewer(state) != Some(owner) {
+        return None;
+    }
+    lib.bp_shortcut_count_for(owner)
+}
+
 pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
     let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
         f.actions.push(Action::Toast(t!("Sign in to import your Steam shortcuts.").into()));
         return;
     };
-    let shortcuts = with_library(f.app, f.actions, |lib, ctx| lib.steam_shortcuts(ctx)).unwrap_or_default();
+    let Some(shortcuts) = with_library(f.app, f.actions, |lib, ctx|
+        active_shortcut_count(lib, ctx.state, owner).map(|_| lib.steam_shortcuts(ctx))).flatten() else { return };
     bp.shortcut_picker = Some(Picker::new(owner, shortcuts, std::mem::take(&mut bp.library_query)));
     bp.library_search_open = false;
     bp.focus.current = None;
@@ -865,6 +879,7 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
                 let raw = stored_path.to_string_lossy().into_owned();
                 let mut ok = false;
                 with_library(f.app, f.actions, |lib, ctx| {
+                    if active_shortcut_count(lib, ctx.state, picker.owner).is_none() { return; }
                     match apply_cover_update(lib, target_key, Some(&raw)) {
                         Ok(_) => {
                             ok = true;
@@ -907,7 +922,9 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
 
 pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut picker = bp.shortcut_picker.take().expect("picker is open");
-    if f.app.demo || super::identity::viewer(&f.app.state) != Some(picker.owner) {
+    if f.app.demo || with_library(f.app, f.actions, |lib, ctx|
+        active_shortcut_count(lib, ctx.state, picker.owner)).flatten().is_none()
+    {
         // Never restore another account's filter.
         bp.library_query.clear();
         bp.library_search_open = false;
@@ -971,7 +988,8 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         return 0.0;
     }
     if refresh && !selection_changed && !bp.library_search_open {
-        if let Some(fresh) = with_library(f.app, f.actions, |lib, ctx| lib.steam_shortcuts(ctx))
+        if let Some(fresh) = with_library(f.app, f.actions, |lib, ctx|
+            active_shortcut_count(lib, ctx.state, picker.owner).map(|_| lib.steam_shortcuts(ctx))).flatten()
             && let Some(hint) = picker.refresh(fresh, &query)
         {
             f.actions.push(Action::Toast(hint.into()));
@@ -1027,9 +1045,8 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     if confirm && count > 0 {
         let imported = with_library(f.app, f.actions, |lib, ctx| {
-            let Some(owner) = super::identity::viewer(ctx.state).filter(|&id| id == picker.owner) else {
-                return None;
-            };
+            let owner = picker.owner;
+            let first_new = active_shortcut_count(lib, ctx.state, owner)?;
             let fresh = lib.steam_shortcuts(ctx);
             let Some(picks) = picker.confirm(owner, &fresh) else {
                 picker.review_again(fresh, &query);
@@ -1038,7 +1055,6 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             };
             // Import appends to the local list. Carry its actual key through
             // sorting; names can collide and a previous filter may hide it.
-            let first_new = lib.shortcut_count();
             let n = lib.import_shortcuts(picks);
             if n == 0 {
                 picker.review_again(fresh, &query);
@@ -1244,10 +1260,13 @@ fn disambiguate_and_filter_rows(
 }
 
 pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
-    if f.app.demo || super::identity::viewer(&f.app.state).is_none() {
+    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
         return (Vec::new(), true);
-    }
-    let rows = with_library(f.app, f.actions, |lib, ctx| lib.shortcut_rows(ctx)).unwrap_or_default();
+    };
+    // A cached/offline viewer alone does not identify the library's active
+    // owner while its account-switch event is in flight.
+    let rows = with_library(f.app, f.actions, |lib, ctx|
+        active_shortcut_count(lib, ctx.state, owner).map(|_| lib.shortcut_rows(ctx))).flatten().unwrap_or_default();
     let no_games = rows.is_empty();
     let query = Query::new(&bp.library_query);
     (disambiguate_and_filter_rows(rows, &query), no_games)
@@ -1278,8 +1297,9 @@ pub(crate) fn launch_shortcut(
         }
     } else if !row.running && viewer != 0 {
         with_library(f.app, f.actions, |lib, ctx| {
+            if active_shortcut_count(lib, ctx.state, viewer).is_none() { return; }
             if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
-                tracing::warn!(error = %error, "Big Picture shortcut launch failed");
+                tracing::warn!("Big Picture shortcut launch failed");
                 ctx.toast(shortcut_error(&error));
             }
         });
@@ -1316,7 +1336,9 @@ pub(crate) fn open_cover_browser(
 
 /// Clear a custom cover from an imported non-Steam shortcut row.
 pub(crate) fn clear_shortcut_cover(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Id) {
+    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else { return };
     with_library(f.app, f.actions, |lib, ctx| {
+        if active_shortcut_count(lib, ctx.state, owner).is_none() { return; }
         match apply_cover_update(lib, key, None) {
             Ok(_) => ctx.toast(t!("Custom cover cleared.")),
             Err(err) => {
@@ -1403,43 +1425,13 @@ pub(super) fn games(
         if pending_for_viewer.is_some() {
             continue; // No click-through, including if the imported row was removed.
         }
+        // Both skins route writes and launches through the same owner checks.
         if pick_cover {
-            bp.shortcut_picker = Some(Picker::cover_browser(
-                viewer,
-                row.key,
-                row.name.clone(),
-                std::mem::take(&mut bp.library_query),
-            ));
-            bp.library_search_open = false;
-            bp.focus.current = None;
-            *bp.scroller("page") = Default::default();
-            ui.ctx().request_repaint();
-            return y - top + 30.0 * s;
+            if open_cover_browser(bp, ui, f, &row) { return y - top + 30.0 * s; }
         } else if clear_cover {
-            with_library(f.app, f.actions, |lib, ctx| {
-                match apply_cover_update(lib, row.key, None) {
-                    Ok(_) => ctx.toast(t!("Custom cover cleared.")),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to clear shortcut custom cover");
-                        ctx.toast(crate::builtin::library::format_generic_io_error(err));
-                    }
-                }
-            });
-            bp.focus.current = Some(row.key);
-            ui.ctx().request_repaint();
-        } else if clicked && bp.in_game() {
-            if row.running {
-                bp.leave(ui.ctx());
-            } else {
-                bp.open_menu(f.now);
-            }
-        } else if clicked && !row.running && viewer != 0 {
-            with_library(f.app, f.actions, |lib, ctx| {
-                if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
-                    tracing::warn!(error = %error, "Big Picture shortcut launch failed");
-                    ctx.toast(shortcut_error(&error));
-                }
-            });
+            clear_shortcut_cover(bp, ui, f, row.key);
+        } else if clicked {
+            launch_shortcut(bp, ui, f, &row);
         }
     }
     if pending_for_viewer.is_some() {
@@ -1898,6 +1890,12 @@ mod tests {
 
     #[test]
     fn shortcut_error_maps_known_failures_without_leaking_raw_paths() {
+        // A repair hint should distinguish fixing the executable from fixing
+        // the start directory; neither error should echo the user's path.
+        assert_eq!(shortcut_error(r#"program file unavailable: "/private/启动 'A'/game.exe""#),
+            t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.").to_string());
+        assert_eq!(shortcut_error(r#"working directory not found: "/private/启动 'A'/work dir""#),
+            t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.").to_string());
         for (raw, forbidden) in [
             ("program file unavailable: /secret/path/花生", "/secret/path"),
             ("working directory not found: /secret/dir", "/secret/dir"),
@@ -2036,7 +2034,13 @@ mod tests {
         state_b.apply(&login_b);
         {
             let mut ctx = extensions::Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            // The session switched before the Library's event was applied.
+            // Neither the old picker nor a new picker may use the old projection.
+            assert_eq!(active_shortcut_count(&reloaded, ctx.state, acct_a), None);
+            assert_eq!(active_shortcut_count(&reloaded, ctx.state, acct_b), None);
             reloaded.on_event(&login_b, &mut ctx);
+            assert_eq!(active_shortcut_count(&reloaded, ctx.state, acct_a), None);
+            assert_eq!(active_shortcut_count(&reloaded, ctx.state, acct_b), Some(0));
             assert_eq!(reloaded.shortcut_count(), 0);
             assert!(reloaded.shortcut_rows(&ctx).is_empty());
             let list_b = reloaded.steam_shortcuts(&ctx);

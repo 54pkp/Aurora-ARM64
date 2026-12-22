@@ -11,6 +11,21 @@ use std::borrow::Cow;
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
+/// Personal projections require a current authenticated owner, not an ID left in a snapshot.
+pub(crate) fn session_owner(state: &client::State) -> Option<model::SteamId> {
+    (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo")
+        .then_some(state.steam_id)
+}
+
+pub(crate) fn matches_session(state: &client::State, expected: Option<model::SteamId>) -> bool {
+    expected.is_some() && session_owner(state) == expected
+}
+
+fn owns_pending_save(state: &client::State, id: model::AppId) -> bool {
+    session_owner(state).is_some() && id != 0
+        && state.cloud_pending_owned.contains(&id) && state.cloud_pending.contains(&id)
+}
+
 /// A queue entry identifies an app, never permission to upload its saves.
 pub(crate) struct PendingSaveRow {
     pub app: model::AppId,
@@ -29,12 +44,10 @@ pub(crate) fn pending_save_rows(state: &client::State, local: &local::LocalState
 fn pending_save_rows_for(
     state: &client::State, games: &[model::InstalledGame], incomplete: &[std::path::PathBuf],
 ) -> Vec<PendingSaveRow> {
-    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo"
-        || state.cloud_pending_owned.is_empty()
-    {
+    if session_owner(state).is_none() || state.cloud_pending_owned.is_empty() {
         return Vec::new();
     }
-    state.cloud_pending_owned.iter().copied().filter(|id| *id != 0 && state.cloud_pending.contains(id)).map(|app| {
+    state.cloud_pending_owned.iter().copied().filter(|id| owns_pending_save(state, *id)).map(|app| {
         // Never consult local installation names, paths or cross-login name caches.
         let owned = state.apps.as_ref().and_then(|apps| apps.get(&app)).filter(|a| a.app_id == app);
         let mut label = t!("App {id}", id = app);
@@ -153,7 +166,7 @@ fn resolve_connection(
 ) -> Option<Command> {
     let current = login.connection_error.as_ref()?;
     if !current.account.eq_ignore_ascii_case(&shown.account)
-        || current.offline_ready != shown.offline_ready
+        || current.offline_ready != shown.offline_ready || current.message != shown.message
         || login.cancelling || login.signing_in.is_some()
         || (choice == ConnectionChoice::Offline && !current.offline_ready)
     {
@@ -165,6 +178,12 @@ fn resolve_connection(
         ConnectionChoice::Retry => Command::LoginSaved { account: account.clone() },
         ConnectionChoice::Back => {
             login.submitted = false;
+            login.manual_connection_retry = false;
+            login.loading_offline = false;
+            login.splash_offline_ready = false;
+            login.password_error = None;
+            crate::login::wipe_secret(&mut login.password);
+            crate::login::wipe_secret(&mut login.code);
             return None;
         }
     };
@@ -175,6 +194,14 @@ fn resolve_connection(
 }
 
 pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, choice: ConnectionChoice) {
+    // A button drawn for a removed/replaced saved account must never start it.
+    // Back remains available even if removal happened while the dialog was open.
+    if choice != ConnectionChoice::Back && (session_owner(&app.state).is_some()
+        || app.login.saved_focus.is_some_and(|expected| !app.saved.iter().any(|a|
+            a.steam_id == expected && a.account_name.eq_ignore_ascii_case(&shown.account))))
+    {
+        return;
+    }
     if let Some(cmd) = resolve_connection(&mut app.login, shown, choice) {
         app.client.send(cmd);
     }
@@ -191,6 +218,8 @@ fn connection_choice_is_local_single_use_and_never_falls_back_online() {
     let mut login = crate::login::LoginForm::default();
     login.connection_error = Some(second.clone());
     assert!(resolve_connection(&mut login, &first, ConnectionChoice::Retry).is_none());
+    let changed = ConnectionError { message: "new attempt".into(), ..second.clone() };
+    assert!(resolve_connection(&mut login, &changed, ConnectionChoice::Retry).is_none());
     assert!(resolve_connection(&mut login, &second, ConnectionChoice::Offline).is_none());
     assert!(login.signing_in.is_none() && login.connection_error.is_some());
     assert!(matches!(resolve_connection(&mut login, &second, ConnectionChoice::Retry),
@@ -198,7 +227,9 @@ fn connection_choice_is_local_single_use_and_never_falls_back_online() {
     assert!(resolve_connection(&mut login, &second, ConnectionChoice::Retry).is_none());
     login.signing_in = None;
     login.connection_error = Some(first.clone());
+    login.code = "ABCDE".into();
     assert!(resolve_connection(&mut login, &first, ConnectionChoice::Back).is_none());
+    assert!(login.code.is_empty() && !login.manual_connection_retry);
     assert!(login.connection_error.is_none() && login.signing_in.is_none());
     login.connection_error = Some(first.clone());
     assert!(matches!(resolve_connection(&mut login, &first, ConnectionChoice::Offline),
@@ -226,13 +257,12 @@ pub(crate) fn cloud_view() -> Option<client::cloud::CloudRuntimeView> {
 
 fn bind_cloud_event(app: &SteamApp, event: &Event) {
     let owner = match event {
-        Event::LoggedIn { steam_id, account } if !app.demo && account != "demo" => Some(*steam_id),
+        Event::LoggedIn { steam_id, account } if !app.demo && account != "demo" && *steam_id != 0 => Some(*steam_id),
         Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_) |
         Event::LoginCancelled | Event::Connecting | Event::ConnectionError { .. } => None,
         Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::Link(_) |
         Event::CloudSyncing { .. } | Event::CloudReport { .. }
-            if !app.demo && app.state.phase == client::state::Phase::LoggedIn && app.state.account != "demo"
-            => Some(app.state.steam_id),
+            if !app.demo => session_owner(&app.state),
         _ => return,
     };
     let view = owner.and_then(|id| {
@@ -251,7 +281,7 @@ fn bind_cloud_event(app: &SteamApp, event: &Event) {
 /// game may be used from the account-wide overview. Never fall back to a path.
 pub(crate) fn cloud_review_install(state: &client::State, local: &local::LocalState, id: model::AppId)
     -> Option<std::path::PathBuf> {
-    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo"
+    if session_owner(state).is_none() || id == 0
         || !state.apps.as_ref()?.get(&id).is_some_and(|a| a.app_id == id && a.cloud.is_some()) { return None }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let games = { if !local.incomplete_scans.is_empty() { return None } &local.installations };
@@ -265,6 +295,13 @@ pub(crate) fn cloud_review_install(state: &client::State, local: &local::LocalSt
 
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
+    // This hook runs on admitted events, before state.apply. Never carry a
+    // verification grant through a logout, direct replacement or same-ID relogin.
+    if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+        | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+    {
+        crate::bigpicture::pin_modal::retire_session(&mut app.bigpicture);
+    }
     bind_cloud_event(app, e);
     match e {
         Event::ConnectionError { account, message, offline_ready } => {
@@ -324,6 +361,7 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             }
         }
         Event::CloudSkipped { app_id } => {
+            if session_owner(&app.state).is_none() { return; }
             let name = app.state.app_name(*app_id).unwrap_or_default().to_string();
             app.toast(now, name, t!("Offline. Cloud check skipped."));
         }
@@ -584,8 +622,10 @@ pub(crate) struct PlayHistory {
 
 // Match the localconfig selected by LocalState::load. Installed files remain device-wide.
 pub(crate) fn owns_local_history(state: &client::State, accounts: &[model::LocalAccount]) -> bool {
-    let owner = accounts.iter().find(|a| a.most_recent).or(accounts.first());
-    state.steam_id != 0 && owner.is_some_and(|a| a.steam_id == state.steam_id)
+    let Some(current) = session_owner(state) else { return false };
+    let mut marked = accounts.iter().filter(|a| a.most_recent);
+    let owner = marked.next().or(accounts.first());
+    marked.next().is_none() && owner.is_some_and(|a| a.steam_id == current)
 }
 
 pub(crate) fn personal_games<'a>(state: &client::State, local: &'a local::LocalState) -> &'a [model::InstalledGame] {
@@ -599,7 +639,7 @@ pub(crate) fn play_history(
     id: model::AppId,
     installed: Option<&model::InstalledGame>,
 ) -> PlayHistory {
-    if state.steam_id == 0 {
+    if session_owner(state).is_none() || id == 0 {
         return PlayHistory::default();
     }
     let local = installed.filter(|g| g.app_id == id && owns_local_history(state, accounts));
@@ -630,14 +670,16 @@ pub(crate) fn indexed_play_history(
     local: Option<&model::InstalledGame>,
     remote: Option<&model::PlayerGame>,
 ) -> PlayHistory {
-    if state.steam_id == 0 {
+    if session_owner(state).is_none() || id == 0 {
         return PlayHistory::default();
     }
+    let remote = remote.filter(|g| g.app_id == id);
+    let local = local.filter(|g| g.app_id == id);
     let base = remote.map(|g| g.playtime_minutes).or_else(|| local.and_then(|g| g.playtime_minutes));
     let last = remote.and_then(|g| g.last_played).or_else(|| local.and_then(|g| g.last_played)).filter(|t| *t != 0);
     // The reported part can already be in the account total. Never add it again.
     let (total, pending) = state.offline_playtime.get(&id).copied().unwrap_or_default();
-    let extra = pending / 60;
+    let extra = pending.min(total) / 60;
     let minutes = base.or((extra > 0).then_some(0)).map(|n| n.saturating_add(extra));
     let never = minutes == Some(0) && last.is_none() && total == 0 && state.playing != Some(id);
     PlayHistory { minutes, last, never }
@@ -647,6 +689,20 @@ pub(crate) fn indexed_play_history(
 mod play_history_tests {
     use super::play_history;
     use client::{Event, State};
+
+    #[test]
+    fn retired_and_demo_sessions_do_not_project_history_or_pending_rows() {
+        let mut s = State::default();
+        s.steam_id = 42;
+        s.offline_playtime.insert(7, (3600, 3600));
+        assert_eq!(play_history(&s, &[], 7, None), Default::default());
+        s.phase = client::state::Phase::LoggedIn;
+        s.account = "demo".into();
+        s.cloud_pending_owned.insert(7);
+        s.cloud_pending.insert(7);
+        assert_eq!(play_history(&s, &[], 7, None), Default::default());
+        assert!(super::pending_save_rows_for(&s, &[], &[]).is_empty());
+    }
 
     #[test]
     fn account_history_and_pending_time_follow_the_game_and_login() {
@@ -661,8 +717,12 @@ mod play_history_tests {
         assert_eq!(play_history(&s, &[], 7, None).minutes, None);
         s.apply(&games(1, 40));
         s.apply(&Event::GameStarted { app_id: 7 });
-        s.apply(&Event::OfflinePlaytime(vec![(7, 600, 125), (8, 300, 300)]));
+        s.apply(&Event::Link(client::Link::Offline));
+        let snapshot = Event::OfflinePlaytime(vec![(7, 600, 125), (8, 300, 300)]);
+        s.apply(&snapshot);
+        s.apply(&snapshot); // repeated snapshots are balances, not increments
         s.apply(&Event::GameStopped { app_id: 7 });
+        s.apply(&Event::Link(client::Link::Online));
         s.apply(&login(1));
         let h = play_history(&s, &[], 7, None);
         assert_eq!((h.minutes, h.last, h.never), (Some(42), Some(123), false));
@@ -707,6 +767,8 @@ mod play_history_tests {
         scan.games.push(game.clone());
         assert!(super::personal_games(&s, &scan).is_empty());
         assert_eq!(scan.games.len(), 1);
+        scan.accounts = vec![account(1, true), account(2, true)];
+        assert!(super::personal_games(&s, &scan).is_empty());
         scan.accounts = owner.to_vec();
         assert_eq!(super::personal_games(&s, &scan)[0].app_id, 7);
         assert_eq!(play_history(&s, &other, 7, Some(&game)), Default::default());
@@ -951,7 +1013,7 @@ fn cloud_ownership_offers_restore_when_any_conflict_has_remote_copy() {
 
 /// Draw a small "cloud upload waiting" mark on a game page's play bar.
 pub fn cloud_pending(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId) {
-    if !state.cloud_pending.contains(&app_id) {
+    if !owns_pending_save(state, app_id) {
         return;
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
