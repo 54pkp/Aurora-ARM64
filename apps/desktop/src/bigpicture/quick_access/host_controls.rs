@@ -13,6 +13,67 @@ fn clamp_percent(percent: u8) -> u8 {
     percent.min(100)
 }
 
+// A zero on the perceptual scale can be a visible physical floor. Do not
+// invent a percentage or change the value used for the rail, step or write.
+fn special_level_readout(steam: bool, muted: bool, percent: Option<u8>, physical_raw: Option<u32>) -> Option<&'static str> {
+    if !steam { return None; }
+    if muted { return Some(t!("Muted")); }
+    (percent == Some(0) && physical_raw.is_some_and(|v| v > 0)).then(|| t!("Minimum"))
+}
+
+// The standard row owns all ordinary values and AuroraDefault. Only the two
+// special Steam values need the native painter's explicit right-hand readout.
+fn host_level(
+    rows: &mut DrawerRows<'_>, step: Step, key: &str, icon: &str, label: &str,
+    current: Option<u8>, minimum: u8, writable: bool, special: Option<&str>,
+) -> Option<u8> {
+    let Some(value_text) = special else { return level(rows, step, key, icon, label, current, minimum, writable) };
+    let rect = super::steam_qam_field_rect(rows, 64.0);
+    let item = qa_id(key);
+    let hit = (writable && current.is_some()).then(|| {
+        rows.focus.mark_steppable(item);
+        let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+        rows.focus.item(rows.ui, item, rect, clip, rows.place)
+    });
+    let glyph = super::QamLevelGlyph::for_host_level(key, icon);
+    let rail = if current.is_some() && glyph.is_some() { super::QamSliderRail::KnownHostLevel }
+        else { super::QamSliderRail::Standard };
+    let bar = super::paint_steam_sp_slider_row(rows.ui.painter(), rect, glyph, None, label, value_text,
+        f32::from(current.unwrap_or(0)) / 100.0, hit.as_ref().is_some_and(|h| h.focused),
+        rows.s, &SteamSkinPalette::steam_deck_dark(), rail);
+    let visible = rect.intersect(rows.clip);
+    let hit = hit.filter(|_| rows.active && visible.is_positive())?;
+    let dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
+    let pointer = hit.response.as_ref().filter(|r| r.clicked() || dragging)
+        .and_then(|r| r.interact_pointer_pos())
+        .or_else(|| dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
+    if let Some(p) = pointer && rect.contains(p) {
+        rows.focus.current = Some(item);
+        rows.focus.by_pointer = true;
+        let pct = (((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+        return Some(pct.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
+    }
+    let delta = step.for_item(item, hit.activated);
+    if delta == 0 { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if hit.response.as_ref().is_some_and(|r| r.clicked()) || (delta < 0 && current.is_some_and(|v| v <= minimum)) {
+        return None;
+    }
+    let pct = (i32::from(current?) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
+    Some(pct).filter(|pct| Some(*pct) != current)
+}
+
+#[test]
+fn drawer_readouts_distinguish_muted_floor_black_unknown_and_default() {
+    assert_eq!(special_level_readout(true, true, Some(72), None), Some(t!("Muted")));
+    assert_eq!(special_level_readout(true, false, Some(0), Some(1)), Some(t!("Minimum")));
+    for (pct, raw) in [(Some(0), Some(0)), (None, None), (Some(12), Some(3))] {
+        assert_eq!(special_level_readout(true, false, pct, raw), None);
+    }
+    assert_eq!(special_level_readout(false, true, Some(72), None), None);
+    assert_eq!(special_level_readout(false, false, Some(0), Some(1)), None);
+}
+
 // Two entries with the same routing target are indistinguishable to the
 // switch worker and would trap cycling on one physical destination.
 fn unique_targets(outputs: &[Output]) -> bool {
@@ -464,12 +525,13 @@ impl Panel {
         let rhythm = FrontLevelRhythm::new(rows, brightness_first, volume_first);
         let volume_icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
         let volume_intent = |rows: &mut DrawerRows<'_>| {
-            level(rows, step, "volume", volume_icon, t!("Volume"), volume, 0, sys.can_set_volume)
+            host_level(rows, step, "volume", volume_icon, t!("Volume"), volume, 0, sys.can_set_volume,
+                special_level_readout(is_steam_skin, sys.volume_muted, volume, None))
                 .filter(|_| same_output && volume_ready && Self::directed_at(rows, step, "volume"))
         };
         let brightness_intent = |rows: &mut DrawerRows<'_>, key: &Backlight| {
             let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-            let intent = level(
+            let intent = host_level(
                 rows,
                 step,
                 "brightness",
@@ -478,6 +540,8 @@ impl Panel {
                 brightness,
                 5,
                 sys.can_set_brightness,
+                special_level_readout(is_steam_skin, false, brightness,
+                    controls.light_raw.filter(|_| !controls.pending_light)),
             ).filter(|_| same_light && brightness_ready && Self::directed_at(rows, step, "brightness"))
                 .and_then(|value| key.level_target(brightness, value, pointer_active));
             if !sys.can_set_brightness {

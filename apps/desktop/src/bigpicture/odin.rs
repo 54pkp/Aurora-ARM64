@@ -311,6 +311,8 @@ struct Drawer {
     dirty: bool,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
+    // The initial QAM key is replayed after Configure. Do not prime it twice.
+    levels_primed_on_open: bool,
     pending_since: Option<Instant>,
     sheet: Box<BigPicture>,
     keyboard_focus: Option<bool>,
@@ -371,6 +373,31 @@ pub(super) fn resolve_game_keyboard_owner(probe: bool, playing: Playback, osk_en
     } else {
         None
     }
+}
+
+fn prime_qam_open(press: Press, prime: impl FnOnce()) -> bool {
+    if press != Press::QuickAccess { return false; }
+    prime();
+    true
+}
+
+/// A fresh or pooled runtime already primed before Configure consumes its first
+/// queued QAM key. Later Guide -> QAM switches need a new sample.
+fn prime_on_qam_frame(primed_on_open: &mut bool) -> bool {
+    !std::mem::take(primed_on_open)
+}
+
+#[test]
+fn pooled_reopen_primes_again_but_does_not_double_issue_the_open_key() {
+    let mut samples = 0;
+    for _visit in 0..2 { // cold open, then the same parked runtime shown again
+        let mut primed = prime_qam_open(Press::QuickAccess, || samples += 1);
+        assert!(!prime_on_qam_frame(&mut primed));
+        assert!(prime_on_qam_frame(&mut primed)); // subsequent in-layer switch
+    }
+    assert_eq!(samples, 2);
+    let mut guide = prime_qam_open(Press::Guide, || panic!("Guide must not prime"));
+    assert!(prime_on_qam_frame(&mut guide));
 }
 
 impl Drawer {
@@ -636,6 +663,7 @@ impl Drawer {
             dirty: true,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
+            levels_primed_on_open: false,
             pending_since: None,
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
@@ -682,6 +710,8 @@ impl Drawer {
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Message::Configure(size)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
+                    // Readback may already have arrived before Configure; reset damage
+                    // so the first drawable frame always samples the shared monitor.
                     self.size = Some(size);
                     self.damage.reset();
                     self.dirty = true;
@@ -923,6 +953,10 @@ impl Drawer {
                         bp.open_menu(opened);
                     }
                     Press::QuickAccess if bp.quick_access.is_none() => {
+                        if prime_on_qam_frame(&mut self.levels_primed_on_open) {
+                            // This is the root monitor swapped into the sheet above.
+                            bp.system.prime_drawer_levels(ui.ctx());
+                        }
                         super::nav_sound::play(super::nav_sound::Cue::Confirm, sound_enabled);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
                     }
@@ -2038,9 +2072,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
                     eprintln!("aurora-layer: drawer opened kind={key:?} bridge={from_bridge}");
-                    if key == Press::QuickAccess && let Some(rt) = drawer.runtime.as_ref() {
-                        // Prime the shared monitor before waiting for the first layer buffer.
-                        bp.system.prime_drawer_levels(&rt.ctx);
+                    if let Some(rt) = drawer.runtime.as_ref() {
+                        // Both cold and pooled runtimes arrive here, before the first layer buffer.
+                        drawer.levels_primed_on_open = prime_qam_open(key, || bp.system.prime_drawer_levels(&rt.ctx));
                     }
                     drawer.bridge_capture = capture;
                     if let Some(tl) = &mut layer.toast_layer
@@ -2723,6 +2757,7 @@ mod tests {
             dirty: false,
             events: Vec::new(),
             keys: Vec::new(),
+            levels_primed_on_open: false,
             pending_since: None,
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,

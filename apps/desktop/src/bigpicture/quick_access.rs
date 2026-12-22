@@ -15,7 +15,7 @@ use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_re
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
-use super::system::display_ergonomics::{HDR_NIGHT_MODE_BYPASS_NOTICE, NightModeConfig};
+use super::system::display_ergonomics::NightModeConfig;
 use super::system::recording::{RecordingManager, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
@@ -144,8 +144,23 @@ impl SteamRailTab {
     }
 }
 
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
+fn qam_color_preset_label(preset: ColorPreset) -> &'static str {
+    match preset {
+        ColorPreset::Native => t!("Native|color preset"),
+        ColorPreset::Srgb => t!("sRGB|color preset"),
+        ColorPreset::Boosted => t!("Boosted|color preset"),
+        ColorPreset::Custom => t!("Custom"),
+    }
+}
+
+fn qam_hdr_notice(guard: super::color_pass::HdrColorGuard) -> Option<&'static str> {
+    if guard.hdr_active {
+        Some(t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."))
+    } else if guard.auto_hdr_active {
+        Some(t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."))
+    } else {
+        None
+    }
 }
 
 fn perf_profile_app(playing: Option<AppId>, page: &Page) -> Option<AppId> {
@@ -3002,11 +3017,7 @@ fn system_rows(
             rows.note(reason);
         }
         RecordingState::Saving => {
-            rows.note(if is_zh_cn() {
-                "正在保存录像片段…"
-            } else {
-                "Saving recording clip…"
-            });
+            rows.note(t!("Saving recording clip…"));
             rows.ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         RecordingState::Recording { .. } => {
@@ -3118,11 +3129,7 @@ fn system_rows(
         rows.ui.ctx().request_repaint();
     }
     if nm_eval.is_hdr_bypassed() {
-        rows.note(if is_zh_cn() {
-            nm_eval.notice.unwrap_or(HDR_NIGHT_MODE_BYPASS_NOTICE)
-        } else {
-            "Night Mode paused while HDR is active."
-        });
+        rows.note(t!("Night Mode paused while HDR is active."));
     } else if night_mode.use_schedule {
         rows.note(&format!(
             "{} · {} · {}K",
@@ -3508,12 +3515,8 @@ fn performance_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     display_color.hdr_guard.hdr_active = hdr_env_active();
-    let hdr_notice = display_color.hdr_guard.localized_notice();
-    let preset_label = if is_zh_cn() {
-        display_color.settings.preset.label_zh()
-    } else {
-        display_color.settings.preset.label_en()
-    };
+    let hdr_notice = qam_hdr_notice(display_color.hdr_guard);
+    let preset_label = qam_color_preset_label(display_color.settings.preset);
     let color_delta = qa_choice(
         rows,
         step,
@@ -3602,11 +3605,8 @@ fn performance_rows(
         play_sound(bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
-    if let Some((notice_zh, notice_en)) = hdr_notice {
-        let notice = if is_zh_cn() { notice_zh } else { notice_en };
-        if !notice.is_empty() {
-            rows.note(notice);
-        }
+    if let Some(notice) = hdr_notice {
+        rows.note(notice);
     }
     #[cfg(target_os = "linux")]
     {
@@ -4337,6 +4337,17 @@ fn qam_banner_top(tabs_bottom: f32, pane_bottom: f32, s: f32, steam_skin: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qam_localized_presets_and_hdr_keep_the_display_contract() {
+        use super::super::color_pass::HdrColorGuard;
+        assert_eq!(ColorPreset::ALL.map(qam_color_preset_label),
+            [t!("Native|color preset"), t!("sRGB|color preset"), t!("Boosted|color preset"), t!("Custom")]);
+        assert_eq!(qam_hdr_notice(HdrColorGuard::SDR), None);
+        assert_ne!(qam_hdr_notice(HdrColorGuard::HDR_ACTIVE), qam_hdr_notice(HdrColorGuard::AUTO_HDR_ACTIVE));
+        assert_eq!(qam_hdr_notice(HdrColorGuard { hdr_active: true, auto_hdr_active: true }),
+            qam_hdr_notice(HdrColorGuard::HDR_ACTIVE));
+    }
 
     #[test]
     fn navigation_disarms_stop_without_suppressing_keyboard_or_pad() {

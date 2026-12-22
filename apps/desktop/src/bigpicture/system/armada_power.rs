@@ -172,16 +172,19 @@ pub(crate) mod npu_mode {
                 if m.uid() != 0 || m.gid() != 0 || m.mode() & 0o022 != 0 || m.nlink() != 1 {
                     return Err(Error::Unverified);
                 }
-                t.named()
+                t.named()?;
+                Ok((m.dev(), m.ino(), m.uid(), m.gid(), m.mode(), m.len()))
             };
             let read = || -> Result<[u8; 128], Error> {
                 t.bytes::<129>()?.try_into().map_err(|_| Error::Unverified)
             };
-            verify_owner()?;
+            let identity = verify_owner()?;
             let first = read()?;
+            let before = super::UpnoConfig::decode(&first)?; // odd seqlock: retry from the start
             let second = read()?;
-            verify_owner()?;
-            if super::verify_governor_readback(&first, &second)? { return Err(Error::Stale); }
+            let after = super::UpnoConfig::decode(&second)?;
+            if verify_owner()? != identity || before.seq != after.seq
+                || super::verify_governor_readback(&first, &second)? { return Err(Error::Stale); }
             Ok(second)
         }
 
@@ -292,14 +295,73 @@ pub(crate) mod npu_mode {
         (words[0] == 0x4F4E5055).then_some(words)
     }
 
-    /// Validate both envelopes, then compare all bytes, including reserved words.
-    /// A difference is an observation, not a successful profile/service receipt.
+    /// Little-endian v1 fields plus every reserved word. No unaligned native casts.
+    #[cfg(any(test, target_os = "linux"))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct UpnoConfig {
+        magic: u32, version: u32, seq: u32, mode: u32, preset_id: u32,
+        dcvs_enable: u32, power_mode: u32, sleep_disable: u32,
+        sleep_latency_us: u32, rpc_latency_us: u32, hmx_timeout_us: u32,
+        core_min: u32, core_target: u32, core_max: u32,
+        bus_min: u32, bus_target: u32, bus_max: u32, auto_target_pct: u32,
+        reserved: [u32; 14],
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    impl UpnoConfig {
+        fn decode(raw: &[u8; 128]) -> Result<Self, Error> {
+            let w = governor_words(raw).ok_or(Error::Unverified)?;
+            if w[1] != 1 { return Err(Error::Unverified); }
+            if w[2] & 1 != 0 { return Err(Error::Stale); }
+            if w[3] > 2 || w[4] > 7 || w[6] & !0x1d != 0 || w[7] > 1 {
+                return Err(Error::Unverified);
+            }
+            Ok(Self {
+                magic: w[0], version: w[1], seq: w[2], mode: w[3], preset_id: w[4],
+                dcvs_enable: w[5], power_mode: w[6], sleep_disable: w[7],
+                sleep_latency_us: w[8], rpc_latency_us: w[9], hmx_timeout_us: w[10],
+                core_min: w[11], core_target: w[12], core_max: w[13],
+                bus_min: w[14], bus_target: w[15], bus_max: w[16], auto_target_pct: w[17],
+                reserved: std::array::from_fn(|i| w[i + 18]),
+            })
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) struct ExpectedUpnoFields {
+        pub(crate) preset_id: u8, pub(crate) power_mode: Option<u8>,
+        pub(crate) core_max: Option<u8>, pub(crate) bus_max: Option<u8>,
+        pub(crate) sleep_disable: Option<bool>,
+    }
+
+    /// A semantic observation. Neither matching fields nor an increased sequence
+    /// identifies the writer or authorizes a Loader RPC.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn verify_profile_readback(before: &UpnoConfig, after: &UpnoConfig,
+                                          expected: &ExpectedUpnoFields) -> Result<(), Error> {
+        if after.seq < before.seq || (after != before && after.seq == before.seq) {
+            return Err(Error::Stale);
+        }
+        if expected.preset_id > 7 || after.preset_id != u32::from(expected.preset_id)
+            || expected.power_mode.is_some_and(|n| n == 0 || n & !0x1d != 0 || after.power_mode != u32::from(n))
+            || expected.core_max.is_some_and(|n| !(0x10..=0xa0).contains(&n) || after.core_max != u32::from(n))
+            || expected.bus_max.is_some_and(|n| !(0x10..=0xa0).contains(&n) || after.bus_max != u32::from(n))
+            || expected.sleep_disable.is_some_and(|b| after.sleep_disable != u32::from(b))
+        { Err(Error::Unverified) } else { Ok(()) }
+    }
+
+    /// For a single snapshot the expected preset is the first read, never a
+    /// caller-supplied write acknowledgement. A changed preset is not stable.
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn verify_governor_readback(before: &[u8; 128], after: &[u8; 128]) -> Result<bool, Error> {
-        governor_words(before).ok_or(Error::Unverified)?;
-        governor_words(after).ok_or(Error::Unverified)?;
+        let first = UpnoConfig::decode(before)?;
+        let last = UpnoConfig::decode(after)?;
+        let expected = ExpectedUpnoFields { preset_id: first.preset_id as u8, power_mode: None,
+            core_max: None, bus_max: None, sleep_disable: None };
+        verify_profile_readback(&first, &last, &expected)?;
         Ok(before != after)
     }
+
 
     /// Called only by the native adapter after explicit per-call approval.
     /// This production action retains a verified success; diagnostic Review
@@ -497,14 +559,45 @@ pub(crate) mod npu_mode {
         fn governor_readback_rejects_either_bad_header_and_observes_opaque_bytes() {
             let mut before = [0u8; 128];
             before[..4].copy_from_slice(b"UPNO");
+            before[4] = 1;
             let mut after = before;
             assert_eq!(verify_governor_readback(&before, &after), Ok(false));
-            after[127] = 1; // an unrelated change is observable, not a receipt
+            after[127] = 1; // unchanged seqlock cannot describe changed bytes
+            assert_eq!(verify_governor_readback(&before, &after), Err(Error::Stale));
+            after[8] = 2; // an advanced snapshot is still not a mutation receipt
             assert_eq!(verify_governor_readback(&before, &after), Ok(true));
             let mut bad = after;
             bad[..4].reverse();
             assert_eq!(verify_governor_readback(&bad, &after), Err(Error::Unverified));
             assert_eq!(verify_governor_readback(&before, &bad), Err(Error::Unverified));
+        }
+
+        #[test]
+        fn upno_seqlock_rejects_torn_or_wrong_semantics() {
+            let mut bytes = [0u8; 128];
+            bytes[..4].copy_from_slice(b"UPNO"); bytes[4] = 1;
+            bytes[8] = 8; bytes[16] = 3;
+            let old = UpnoConfig::decode(&bytes).unwrap();
+            bytes[8] = 9;
+            assert_eq!(UpnoConfig::decode(&bytes), Err(Error::Stale));
+            bytes[8] = 10; bytes[16] = 6; bytes[24] = 0x11;
+            bytes[28] = 1; bytes[52] = 0x80; bytes[64] = 0x60;
+            let new = UpnoConfig::decode(&bytes).unwrap();
+            let expected = ExpectedUpnoFields { preset_id: 6, power_mode: Some(0x11),
+                core_max: Some(0x80), bus_max: Some(0x60), sleep_disable: Some(true) };
+            assert_eq!(verify_profile_readback(&old, &new, &expected), Ok(()));
+            for offset in [16, 24, 28, 52, 64] {
+                let mut bad = bytes; bad[offset] = 0;
+                let other = UpnoConfig::decode(&bad).unwrap();
+                assert_eq!(verify_profile_readback(&old, &other, &expected), Err(Error::Unverified));
+            }
+            for seq in [6u8, 8] {
+                bytes[8] = seq;
+                let stale = UpnoConfig::decode(&bytes).unwrap();
+                assert_eq!(verify_profile_readback(&old, &stale, &expected), Err(Error::Stale));
+            }
+            bytes[4] = 2;
+            assert_eq!(UpnoConfig::decode(&bytes), Err(Error::Unverified));
         }
 
         #[test]

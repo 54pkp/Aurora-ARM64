@@ -497,6 +497,9 @@ mod bundle {
         })
     }
     impl Bundle {
+        // The isolated checker never measures an installed file or grants a writer.
+        pub(super) fn file_sha256(&self, _parts: &[&str]) -> Option<String> { None }
+
         /// The isolated check passes owner=None, so no grant is created or
         /// replayed here. Keep the production method available for compilation.
         pub(super) fn grant_fingerprint(&self) -> Option<String> {

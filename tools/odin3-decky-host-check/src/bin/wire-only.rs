@@ -37,6 +37,14 @@ mod inventory {
         pub(crate) unavailable: bool,
     }
 }
+// No filesystem surface for the memory-only loader fixture.
+mod bundle {
+    pub(super) struct Bundle;
+    pub(super) fn load(_: &super::inventory::Plugin) -> Result<Bundle, ()> { Err(()) }
+    impl Bundle {
+        pub(super) fn file_sha256(&self, _: &[&str]) -> Option<String> { None }
+    }
+}
 include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
 mod grants {
     pub(crate) fn is_npu_plugin(name: &str) -> bool {

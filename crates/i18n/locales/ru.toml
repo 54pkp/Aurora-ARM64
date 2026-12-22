@@ -5258,3 +5258,18 @@
 "Write a comment before posting" = "Сначала напишите комментарий"
 "Comment must be 1000 characters or fewer" = "Комментарий не должен превышать 1000 символов"
 "No additional badge details available" = "Дополнительных сведений о значке нет"
+
+# Wave 15 (slot-06: quick_access / screens / settings/system)
+"Added to Favorites" = "Добавлено в избранное"
+"Removed from Favorites" = "Удалено из избранного"
+"Saving recording clip…" = "Сохранение фрагмента записи…"
+"Night Mode paused while HDR is active." = "Ночной режим приостановлен, пока включён HDR."
+"Built-in Speakers" = "Встроенные динамики"
+"Wired Headphones" = "Проводные наушники"
+"HDMI / DisplayPort" = "Аудио по HDMI / DisplayPort"
+"Bluetooth Audio (A2DP)" = "Аудио Bluetooth (A2DP)"
+"Bluetooth Headset (HFP/HSP)" = "Гарнитура Bluetooth (HFP/HSP)"
+"USB Audio" = "USB-аудио"
+"High Fidelity (A2DP)" = "Высокое качество (A2DP)"
+"Handsfree (HFP/HSP)" = "Громкая связь (HFP/HSP)"
+"System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover." = "Системные часы рассинхронизированы (возможен сброс часов реального времени при холодном запуске), поэтому соединения HTTPS и Steam не работают. Выберите «Синхронизировать время по сети», чтобы восстановить подключения."

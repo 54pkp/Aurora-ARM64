@@ -740,11 +740,6 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-#[inline]
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
 fn is_high_contrast(f: &Frame) -> bool {
     f.app
         .shared_flags()
@@ -943,13 +938,7 @@ fn toggle_favorite_with_feedback(bp: &mut BigPicture, f: &mut Frame, id: AppId, 
         volume_percent: bp.sys_status.volume_percent,
     };
     super::nav_sound::play_with_policy(super::nav_sound::Cue::Confirm, policy);
-    let msg = if !was_fav {
-        if is_zh_cn() { "已添加到收藏" } else { "Added to Favorites" }
-    } else if is_zh_cn() {
-        "已从收藏中移除"
-    } else {
-        "Removed from Favorites"
-    };
+    let msg = if was_fav { t!("Removed from Favorites") } else { t!("Added to Favorites") };
     f.actions.push(extensions::Action::Toast(msg.into()));
 }
 

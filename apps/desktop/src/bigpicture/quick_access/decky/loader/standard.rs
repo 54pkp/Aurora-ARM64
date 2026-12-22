@@ -804,6 +804,33 @@ fn native_npu_adapter() -> Option<NativeNpuAdapter> {
     crate::bigpicture::system::process_guard::ProcessContext::native_npu_adapter()
 }
 
+// These pins identify on-disk files only. They do NOT identify the process
+// that PluginLoader would dispatch to, its imports, or the outcome of an RPC.
+const GOVERNOR_MAIN_SHA256: &str = "7bfc370a6121a9dec1e9d0d3da5ab558b314f1018ef5115fbc6eb9b299917a95";
+const GOVERNOR_MANIFEST_SHA256: &str = "e90ac7204628e34332115684b09a38b9bc8c404038620698474223ec416d7914";
+
+fn matching_governor_files(main: Option<&str>, manifest: Option<&str>) -> bool {
+    main == Some(GOVERNOR_MAIN_SHA256) && manifest == Some(GOVERNOR_MANIFEST_SHA256)
+}
+
+fn check_governor_installation(id: &Identity) -> Result<(), Failure> {
+    if id.name != NPU || id.version != HostSafetyPolicy::NPU_AUDITED_VERSION || id.api_version != 1 || !id.root {
+        return Err(Failure::Rejected);
+    }
+    // Use the existing native unique-installation lookup and descriptor-relative
+    // no-follow SHA-256 reader. Paths never come from the renderer or RPC args.
+    let expected = Plugin {
+        name: id.name.clone(), version: Some(id.version.clone()), api_version: Some(id.api_version),
+        root: id.root, status: Status::Unknown, loaded_version: None,
+    };
+    let installed = super::super::bundle::load(&expected).map_err(|_| Failure::Rejected)?;
+    let manifest = installed.file_sha256(&["plugin.json"]);
+    if manifest.as_deref() != Some(GOVERNOR_MANIFEST_SHA256) { return Err(Failure::Rejected); }
+    let main = installed.file_sha256(&["main.py"]);
+    if !matching_governor_files(main.as_deref(), manifest.as_deref()) { return Err(Failure::Rejected); }
+    Ok(())
+}
+
 static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
     attest: |id, change| match change {
         // The daemon's 0.22.0 is not the version of the Vela Decky frontend.
@@ -813,7 +840,7 @@ static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
         NpuChange::Profile { .. } | NpuChange::Service(_) =>
             id.name == NPU && id.root && id.api_version == 1 && id.version == HostSafetyPolicy::NPU_AUDITED_VERSION,
     },
-    write: |_, change| {
+    write: |identity, change| {
         let (set_mode, read_governor) = native_npu_adapter().ok_or(Failure::Unavailable)?;
         match change {
             NpuChange::Mode { mode, auto_eco: None } => {
@@ -829,8 +856,10 @@ static SYSTEM_NPU_WRITER: NpuWriter = NpuWriter {
             NpuChange::Profile { .. } | NpuChange::Service(_) => {
                 // Do not treat a readable UPNO header or advertised name/version
                 // as authorization to execute arbitrary installed Python as root.
-                // There is no identity-pinned root handler or exact field/rollback
-                // contract in this build. No generic PluginLoader fallback.
+                // The pinned Python updates user settings and two config files, or
+                // operates a system service. Neither a single config readback nor
+                // on-disk pins attest a live handler/rollback for those effects.
+                check_governor_installation(identity)?;
                 let _observed = read_governor().map_err(|e| match e {
                     std::io::ErrorKind::NotFound => Failure::Unavailable,
                     std::io::ErrorKind::InvalidData => Failure::Invalid,
@@ -908,6 +937,20 @@ impl Session {
         }
         let access = self.identity.access(method, args);
         let plugin = &self.identity;
+        // 0.25.1 update_state(auto=True) calls updater.check() by default:
+        // that branch can contact GitHub and persist a cache. Only literal
+        // false selects updater.state(), which reads the local cached state.
+        // Handle every shape before the generic reviewed-reads table.
+        if plugin.name == "Vela" && method == "update_state" {
+            if plugin.version != "0.25.1" || plugin.api_version != 1 || plugin.root || access == Access::Denied {
+                return Access::Denied;
+            }
+            return match args {
+                [Value::Bool(false)] => Access::ReadOnly,
+                [] | [Value::Bool(true)] => Access::Confirm,
+                _ => Access::Denied,
+            };
+        }
         if access == Access::Confirm
             && !plugin.root
             && args.is_empty()

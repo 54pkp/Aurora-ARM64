@@ -543,6 +543,83 @@ mod parked_ipc {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn late_native_self_unset_repromotes_twice_then_parks_and_restores_home() {
+        use std::time::Instant;
+
+        let (mut rig, mut events, mut watch) = rig();
+        let scene = split_tree(GAME, vec![]);
+        let tile = &scene["nodes"][1]["nodes"][0]["nodes"][1];
+        let mut full = tile.clone();
+        full["fullscreen_mode"] = json!(1);
+        // Seed a real fullscreen mapping in the past; the rest is the production
+        // event/debounce/command/lease path over in-memory Sway IPC.
+        assert_eq!(watch.event(&json!({"change":"new","container":full}),
+                               Instant::now() - Duration::from_secs(5)), None);
+        let leave = json!({"change":"fullscreen_mode","container":tile});
+        let enter = json!({"change":"fullscreen_mode","container":full});
+        let scenario = async {
+            for _ in 0..2 {
+                send(&mut rig.compositor, WINDOW, &leave).await;
+                tree(&mut rig.control, &scene).await;
+                tree(&mut rig.control, &scene).await;
+                command(&mut rig.control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                send(&mut rig.compositor, WINDOW, &enter).await;
+            }
+            send(&mut rig.compositor, WINDOW, &leave).await;
+            tree(&mut rig.control, &scene).await;
+            tree(&mut rig.control, &scene).await;
+            command(&mut rig.control, PARK_CMD).await;
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            restore_after(&mut rig, &parked_on("DSI-1"), "DSI-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("late park/restore timed out"),
+        }
+    }
+
+    #[test]
+    fn last_startup_edge_survives_debounce_but_not_a_return_to_fullscreen() {
+        let now = std::time::Instant::now();
+        let mut watch = Watch::new(LAUNCHER, identify);
+        let scene = split_tree(GAME, vec![]);
+        let tile = &scene["nodes"][1]["nodes"][0]["nodes"][1];
+        let mut full = tile.clone();
+        full["fullscreen_mode"] = json!(1);
+        let leave = json!({"change":"fullscreen_mode","container":tile});
+        let edge = now + super::super::STARTUP;
+        watch.event(&json!({"change":"new","container":full}), now);
+        assert_eq!(watch.split_trigger(&leave, edge), Some(GAME));
+        watch.event_inner(&leave, edge, false);
+        let dispatch = edge + Duration::from_millis(85);
+        assert!(watch.split_pair(&scene, GAME, dispatch).is_some());
+        watch.event(&json!({"change":"fullscreen_mode","container":full}), dispatch);
+        watch.event_inner(&leave, dispatch, false);
+        assert!(watch.split_pair(&scene, GAME, dispatch).is_none());
+    }
+
+    #[test]
+    fn witness_floating_setup_never_reserves_a_park_even_on_exit_edge() {
+        let now = std::time::Instant::now();
+        let mut node = floating(GAME.id, GAME.pid, true);
+        node["shell"] = json!("xwayland");
+        node["floating"] = json!("user_on");
+        node["rect"] = json!({"width":344,"height":372});
+        node["window_properties"] = json!({"class":"steam_app_210970","window_type":"normal","transient_for":null});
+        let mut watch = Watch::new(LAUNCHER, |pid| (pid == GAME.pid).then(||
+            Process::test_game("app.slice/app-aurora-game210970-99.scope", 44)));
+        node["fullscreen_mode"] = json!(1);
+        watch.event(&json!({"change":"new","container":node}), now);
+        node["fullscreen_mode"] = json!(0);
+        let leave = json!({"change":"fullscreen_mode","container":node});
+        for elapsed in [Duration::ZERO, Duration::from_secs(5)] {
+            assert_eq!(watch.split_trigger(&leave, now + elapsed), None);
+            assert!(!watch.mapped[&GAME.id].split_spent);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn parked_launcher_survives_focus_dialog_output_changes_and_restores() {
         let (mut rig, mut events, watch) = rig();
         let scenario = async {

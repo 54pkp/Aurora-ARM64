@@ -359,17 +359,34 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             return None;
         }
         let view = View::from(v)?;
-        let w = self.mapped.get_mut(&view.id)?;
-        if view != w.view || !w.fullscreen || w.process.console || w.split_spent || now.saturating_duration_since(w.mapped) > STARTUP {
+        let w = self.still_owned(view)?;
+        if !w.fullscreen || w.process.console || w.placeholder || w.split_spent
+            || v["shell"].as_str().is_some_and(|shell| shell != "xdg_shell")
+            || v["type"].as_str().is_some_and(|kind| kind != "con")
+            || matches!(v["floating"].as_str(), Some("user_on" | "auto_on"))
+        {
             return None;
         }
+        // Sparse startup events are hints only: both fresh trees must still prove the
+        // exact native pair. A late self-unset needs positive native-tile evidence.
+        if now.saturating_duration_since(w.mapped) > STARTUP
+            && (w.repromote_count < super::MAX_SELF_UNSET_REPROMOTES
+                || v["shell"] != "xdg_shell" || v["type"] != "con"
+                || super::owned_role(v, &w.process, self.launcher) != Some(super::SurfaceRole::Main))
+        {
+            return None;
+        }
+        let w = self.mapped.get_mut(&view.id)?;
         w.split_spent = true;
+        w.split_requested = Some(now);
         Some(view)
     }
 
     pub(crate) fn split_pair(&self, root: &Value, game: View, now: Instant) -> Option<Pair> {
         let w = self.still_owned(game)?;
-        if w.process.console || w.fullscreen || now.saturating_duration_since(w.mapped) > STARTUP {
+        // Measure freshness from the eligible edge, not map time: a 2s startup edge
+        // may be dispatched just after 2s, and a retry-exhausted late edge is valid too.
+        if w.process.console || w.fullscreen || now.saturating_duration_since(w.split_requested?) > STARTUP {
             return None;
         }
         let home = park_scene(root)?;
@@ -385,6 +402,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let (target, ui) = if native(left)? == game { (left, right) } else { (right, left) };
         let launcher = native(ui)?;
         if native(target)? != game
+            || matches!(target["floating"].as_str(), Some("user_on" | "auto_on"))
             || game.pid == self.launcher
             || game.id == launcher.id
             || launcher.pid != self.launcher

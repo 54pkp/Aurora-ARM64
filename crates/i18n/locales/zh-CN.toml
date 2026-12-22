@@ -5120,3 +5120,18 @@
 "Write a comment before posting" = "请输入评论内容后再发布"
 "Comment must be 1000 characters or fewer" = "评论内容不能超过 1000 个字符"
 "No additional badge details available" = "该徽章没有更多详情"
+
+# Wave 15 (slot-06: quick_access / screens / settings/system)
+"Added to Favorites" = "已添加到收藏"
+"Removed from Favorites" = "已从收藏中移除"
+"Saving recording clip…" = "正在保存录制片段…"
+"Night Mode paused while HDR is active." = "HDR 已启用，夜间模式已暂停。"
+"Built-in Speakers" = "内置扬声器"
+"Wired Headphones" = "有线耳机"
+"HDMI / DisplayPort" = "HDMI / DisplayPort 音频"
+"Bluetooth Audio (A2DP)" = "蓝牙音频 (A2DP)"
+"Bluetooth Headset (HFP/HSP)" = "蓝牙通话耳机 (HFP/HSP)"
+"USB Audio" = "USB 音频设备"
+"High Fidelity (A2DP)" = "高音质 (A2DP)"
+"Handsfree (HFP/HSP)" = "免提通话 (HFP/HSP)"
+"System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover." = "系统时间不同步（冷启动可能重置了实时时钟），导致 HTTPS/Steam 连接失败；请选择「同步网络时间」以恢复。"

@@ -5149,3 +5149,18 @@
 "Write a comment before posting" = "Escribe un comentario antes de publicarlo"
 "Comment must be 1000 characters or fewer" = "El comentario no puede superar los 1000 caracteres"
 "No additional badge details available" = "No hay más detalles sobre la insignia"
+
+# Wave 15 (slot-06: quick_access / screens / settings/system)
+"Added to Favorites" = "Añadido a favoritos"
+"Removed from Favorites" = "Eliminado de favoritos"
+"Saving recording clip…" = "Guardando el clip de la grabación…"
+"Night Mode paused while HDR is active." = "El modo nocturno está en pausa mientras el HDR está activo."
+"Built-in Speakers" = "Altavoces integrados"
+"Wired Headphones" = "Auriculares con cable"
+"HDMI / DisplayPort" = "Audio HDMI / DisplayPort"
+"Bluetooth Audio (A2DP)" = "Audio Bluetooth (A2DP)"
+"Bluetooth Headset (HFP/HSP)" = "Auriculares Bluetooth con micrófono (HFP/HSP)"
+"USB Audio" = "Audio USB"
+"High Fidelity (A2DP)" = "Alta fidelidad (A2DP)"
+"Handsfree (HFP/HSP)" = "Manos libres (HFP/HSP)"
+"System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover." = "El reloj del sistema no está sincronizado (puede que el RTC se haya restablecido al arrancar en frío), lo que impide la conexión a HTTPS y Steam. Selecciona «Sincronizar la hora de la red» para restablecerla."

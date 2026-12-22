@@ -7,7 +7,7 @@ use std::{
 };
 
 const MAX_WINDOWS: usize = 64;
-const MAX_SELF_UNSET_REPROMOTES: u8 = 3;
+const MAX_SELF_UNSET_REPROMOTES: u8 = 2;
 const STARTUP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,9 @@ struct Mapped {
     covered: Option<View>,
     corrected: bool,
     split_spent: bool,
+    // Date of the one actual exit edge reserved for a structural repair. A stale tree,
+    // repeated zero, or reconnect cannot create a new reservation.
+    split_requested: Option<Instant>,
     placeholder: bool,
     role: Option<SurfaceRole>,
     applied: Option<SurfaceRole>,
@@ -228,7 +231,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 view, process, mapped: known.map_or(now, |w| w.mapped),
                 fullscreen, ever_fullscreen: fullscreen || known.is_some_and(|w| w.ever_fullscreen),
                 repromote_count: known.map_or(0, |w| w.repromote_count), self_unset_pending: false,
-                covered: None, corrected: true, split_spent: true,
+                covered: None, corrected: true, split_spent: true, split_requested: None,
                 placeholder: is_placeholder_surface(node), role, applied: role,
             });
         });
@@ -274,6 +277,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                     w.covered = None;
                     w.split_spent = true;
+                    w.split_requested = None;
                     w.corrected |= w.process.console;
                 }
             }
@@ -314,6 +318,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         covered,
                         corrected: false,
                         split_spent: false,
+                        split_requested: None,
                         placeholder: is_placeholder_surface(window), role,
                         applied: if is_fullscreen { role } else { None },
                     },
@@ -358,6 +363,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             "fullscreen_mode" => {
                 let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                 if window["fullscreen_mode"] == 1 {
+                    previous.split_requested = None;
                     previous.self_unset_pending = false;
                     previous.fullscreen = true;
                     previous.ever_fullscreen = true;

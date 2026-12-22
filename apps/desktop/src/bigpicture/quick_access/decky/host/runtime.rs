@@ -1363,6 +1363,44 @@ async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -
     .await
 }
 
+// This future does not capture a Session and has no path to a Loader RPC.
+fn local_lsfg_call(req: &Request, info: &Value, report_since_ms: u64) -> CallFuture<'static> {
+    let id = req.id;
+    let appid = lsfg_panel_args(&req.args, scoped_game(info));
+    let now = clock_ms();
+    let fps = appid.map(|id| recent_panel_rates(info, id, report_since_ms, now)).unwrap_or([None, None]);
+    Box::pin(async move {
+        let Some(appid) = appid else { return (id, Err(CallError::Service(t!("Permission denied")))); };
+        let result = tokio::task::spawn_blocking(move || {
+            let layers = std::env::var_os("HOME").and_then(|home| installed_odin_layers(std::path::Path::new(&home)));
+            bounded_lsfg_panel(appid, fps, layers)
+        }).await.map_err(|_| CallError::Service(t!("Aurora service unavailable")));
+        (id, result)
+    })
+}
+
+// Reviewed first-screen query, not an instruction to check for updates. On
+// Vela 0.25.1 auto=true (also the default) may contact GitHub and write the
+// cache; false returns the existing state. Never rewrite an explicit update
+// action, a mounted-page request or a different identity/argument shape.
+fn initial_vela_poll(mounted: bool, method: &str, args: &[Value]) -> bool {
+    !mounted && method == "update_state" && matches!(args, [] | [Value::Bool(_)])
+}
+
+// These getters log the raw config, subscription URLs or a caller-selected
+// value inside the backend, before a host response filter could redact it.
+fn clash_logs_private(method: &str) -> bool {
+    matches!(method, "get_config" | "get_subscription_list" | "get_config_value")
+}
+
+fn clash_http_path(req: &LoopbackHttpRequest) -> Option<String> {
+    let t = local_bridge::parse_loopback_target(&req.url).ok()?;
+    (t.scheme == local_bridge::LoopbackScheme::Http && t.port == 9090
+        && req.method == "GET" && req.body.is_none()
+        && matches!(t.path.as_str(), "/version" | "/configs" | "/proxies" | "/traffic" | "/connections"))
+        .then_some(t.path)
+}
+
 fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str, info: &Value, report_since_ms: u64) -> CallFuture<'a> {
     let id = req.id;
     let current = scoped_game(info);
@@ -1371,17 +1409,7 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
     }
     let own = matches!(&req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy);
     if own && source == LSFG_PLUGIN && req.method == "get_panel_state" {
-        let appid = lsfg_panel_args(&req.args, current);
-        let now = clock_ms();
-        let fps = appid.map(|id| recent_panel_rates(info, id, report_since_ms, now)).unwrap_or([None, None]);
-        return Box::pin(async move {
-            let Some(appid) = appid else { return (id, Err(CallError::Service(t!("Permission denied")))); };
-            let result = tokio::task::spawn_blocking(move || {
-                let layers = std::env::var_os("HOME").and_then(|home| installed_odin_layers(std::path::Path::new(&home)));
-                bounded_lsfg_panel(appid, fps, layers)
-            }).await.map_err(|_| CallError::Service(t!("Aurora service unavailable")));
-            (id, result)
-        });
+        return local_lsfg_call(&req, info, report_since_ms);
     }
     if let RequestTarget::CrossPlugin { target_plugin, .. } = &req.target
         && (source == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN || req.method == "patch_tweaks"
@@ -1406,6 +1434,27 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
             (id, result)
         });
     }
+    let clash = source == redaction::CLASH_PLUGIN || matches!(&req.target,
+        RequestTarget::CrossPlugin {target_plugin,..} if target_plugin == redaction::CLASH_PLUGIN);
+    if own && source == redaction::CLASH_PLUGIN && req.method == "get_config" && req.args.is_empty() {
+        // Do not call get_config: its own backend logs the entire secret.
+        // get_core_status only reads the child process' return code; all
+        // other configuration fields stay unknown (absent), not guessed.
+        return Box::pin(async move {
+            let result = session.call("get_core_status",Vec::new(),approval).await.map_err(CallError::Loader)
+                .and_then(|v| v.as_bool().map(|b| json!({"status":b}))
+                    .ok_or(CallError::Service(t!("Aurora service unavailable"))));
+            (id,result)
+        });
+    }
+    if clash && (clash_logs_private(&req.method)
+        || (!matches!(req.method.as_str(),"get_core_status"|"get_version"|"get_dashboard_list")
+            && !(own && redaction::clash_control_ack(&req.method) && matches!(approval,Approval::Confirmed(_))))
+        || (!own && source == redaction::CLASH_PLUGIN)) {
+        return Box::pin(async move { (id,Err(CallError::Service(t!("Permission denied")))) });
+    }
+    let cached_vela = own && source == "Vela" && req.method == "update_state"
+        && matches!(req.args.as_slice(),[Value::Bool(false)]);
     let method = req.method;
     let args = req.args;
     let target = req.target;
@@ -1427,6 +1476,30 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str,
                 .await
                 .map_err(CallError::Loader),
         };
+        let res = if clash {
+            res.and_then(|v| {
+                let projected = redaction::project_clash_response(&method,&v);
+                let expected_null = matches!(method.as_str(),"restart_core"|"cancel_upgrade"|"set_external_status") && v.is_null();
+                if projected.is_null() && !expected_null { Err(CallError::Service(t!("Aurora service unavailable"))) }
+                else { Ok(projected) }
+            })
+        } else if cached_vela {
+            res.and_then(|v| {
+                if v["ok"].as_bool() != Some(true) || !v["data"].is_object() {
+                    return Err(CallError::Service(t!("Aurora service unavailable")));
+                }
+                let mut data = json!({"source":"local_cache","cache_only":true});
+                for k in ["available","enabled","managed_by_store"] {
+                    if let Some(b)=v["data"][k].as_bool() { data[k]=Value::Bool(b); }
+                }
+                for k in ["current","latest"] {
+                    let ver=redaction::project_clash_response("get_version",&v["data"][k]);
+                    if !ver.is_null() { data[k]=ver; }
+                }
+                if let Some(n)=v["data"]["checked_at"].as_u64() { data["checked_at"]=n.into(); }
+                Ok(json!({"ok":true,"data":data}))
+            })
+        } else { res };
         (id, res)
     })
 }
@@ -2242,7 +2315,7 @@ async fn run_inner(
         biased;
         _=client.events.closed()=>Ok(()),
         result=serve(
-            &plugin.name,
+            &plugin,
             owner,
             fixture,
             npu_locked,
@@ -2319,7 +2392,7 @@ fn teardown_view<'a>(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
-    plugin_name: &str,
+    plugin: &Plugin,
     owner: Option<u64>,
     fixture: bool,
     npu_locked: bool,
@@ -2335,6 +2408,9 @@ async fn serve<'a>(
     shortcut_ctx: Option<shortcuts::Context>,
     hooks: RuntimeHooks,
 ) -> R<()> {
+    let plugin_name = plugin.name.as_str();
+    let clash_status_view = plugin_name == redaction::CLASH_PLUGIN
+        && plugin.version.as_deref() == Some("1.3.4") && plugin.api_version == Some(1);
     // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
     // `bridge_out` carries page events, native status and authorization sheets
     // back through the same serve loop (one writer for the page channel).
@@ -2947,7 +3023,8 @@ async fn serve<'a>(
                         let id=msg["id"].as_u64().filter(|id| *id>0 && *id<=MAX_ID);
                         let url=msg["url"].as_str().filter(|url| !url.is_empty() && url.len()<=256).map(str::to_owned);
                         if let (Some(id),Some(url))=(id,url){
-                            let sent=bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
+                            let raw_clash = plugin_name == redaction::CLASH_PLUGIN;
+                            let sent=!raw_clash && bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
                             if sent{
                                 let _ = fence.subscribe(id);
                             }else{
@@ -3087,6 +3164,13 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
+                            let clash_path = if plugin_name == redaction::CLASH_PLUGIN {
+                                let Some(path) = clash_http_path(&req).filter(|_| clash_status_view && session.is_some()) else {
+                                    reply(write,id,Err(t!("Permission denied"))).await?;
+                                    continue;
+                                };
+                                Some(path)
+                            } else { None };
                             let fetch_plugin = plugin_name.to_owned();
                             next_call += 1;
                             call_ids.insert(id, next_call);
@@ -3099,20 +3183,25 @@ async fn serve<'a>(
                                         &req,
                                     )
                                         .await
-                                        .map(|resp| {
-                                            json!({
-                                                "status": resp.status,
-                                                "statusText": resp.status_text,
-                                                "headers": loopback_headers_json(&resp.headers),
-                                                "body": resp.body,
-                                            })
-                                        })
                                         .map_err(|err| {
                                             tracing::debug!(
                                                 code = err.redacted_code(),
                                                 "decky loopback_fetch blocked"
                                             );
                                             CallError::Service(t!("Loopback daemon request blocked by safety policy."))
+                                        }).and_then(|resp| {
+                                            if let Some(path) = clash_path {
+                                                if !(200..300).contains(&resp.status) { return Err(CallError::Service(t!("Aurora service unavailable"))); }
+                                                let raw: Value = serde_json::from_str(&resp.body)
+                                                    .map_err(|_| CallError::Service(t!("Aurora service unavailable")))?;
+                                                let safe = redaction::project_clash_response(&path,&raw);
+                                                if safe.is_null() { return Err(CallError::Service(t!("Aurora service unavailable"))); }
+                                                Ok(json!({"status":resp.status,"statusText":"OK","headers":{"content-type":"application/json"},
+                                                    "body":safe.to_string()}))
+                                            } else {
+                                                Ok(json!({"status":resp.status,"statusText":resp.status_text,
+                                                    "headers":loopback_headers_json(&resp.headers),"body":resp.body}))
+                                            }
                                         });
                                     (id, res)
                                 }),
@@ -3140,6 +3229,11 @@ async fn serve<'a>(
                             };
                             if calls.len() >= PENDING {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            // NDJSON chunks have no validated whole-object boundary here.
+                            if plugin_name == redaction::CLASH_PLUGIN {
+                                reply(write,id,Err(t!("Permission denied"))).await?;
                                 continue;
                             }
                             let ready_rx = match http_streams.spawn_open_stream(
@@ -3841,7 +3935,11 @@ async fn serve<'a>(
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?.to_owned();
                         let legacy = msg.get("legacy").and_then(Value::as_bool) == Some(true);
-                        let (args, target) = if legacy {
+                        let (args, target) = if legacy && plugin_name == LSFG_PLUGIN && method == "get_panel_state"
+                            && msg["args"].is_array() {
+                            let Value::Array(v) = msg["args"].take() else { return Err(Fault::Renderer) };
+                            (v,RequestTarget::LoaderLegacy)
+                        } else if legacy {
                             let kwargs = match msg["args"].take() {
                                 Value::Object(map) => Value::Object(map),
                                 Value::Null => json!({}),
@@ -3867,7 +3965,46 @@ async fn serve<'a>(
                             reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                             continue;
                         }
-                        let req=Request{id,method,args,target};
+                        let mut req=Request{id,method,args,target};
+                        if plugin_name == LSFG_PLUGIN && req.method == "get_panel_state" {
+                            // Owned Loader / LoaderLegacy only. requests.id and PENDING
+                            // already ran; retain cancellation, account/generation and reply fences.
+                            if fixture || npu_locked || fence.owner.is_none()
+                                || requests.is_denied(&req.method,&req.args)
+                                || s.access(&req.method,&req.args) == Access::Denied
+                                || lsfg_panel_args(&req.args,scoped_game(&info)).is_none() {
+                                reply(write,id,Err(t!("Permission denied"))).await?;
+                            } else {
+                                next_call+=1;
+                                call_ids.insert(id,next_call);
+                                call_gens.insert(next_call,fence.generation());
+                                calls.insert(next_call,local_lsfg_call(&req,&info,report_since_ms));
+                            }
+                            continue;
+                        }
+                        if plugin_name == "Vela" && req.method == "update_state" {
+                            if !matches!(&req.target,RequestTarget::Loader)
+                                || !matches!(req.args.as_slice(), [] | [Value::Bool(_)]) {
+                                reply(write,id,Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            if !fixture && !npu_locked && fence.owner.is_some()
+                                && !requests.is_denied(&req.method,&req.args)
+                                && !requests.is_denied(&req.method,&[Value::Bool(false)])
+                                && initial_vela_poll(mounted,&req.method,&req.args)
+                                && s.access("update_state",&[Value::Bool(false)]) == Access::ReadOnly {
+                                req.args = vec![Value::Bool(false)];
+                            }
+                        }
+                        if plugin_name == redaction::CLASH_PLUGIN && (!clash_status_view
+                            || !match req.method.as_str() {
+                                "get_core_status" | "get_config" | "get_dashboard_list" => req.args.is_empty(),
+                                "get_version" => matches!(req.args.as_slice(), [v] if matches!(v.as_str(),Some("plugin"|"core"))),
+                                method => redaction::clash_control_ack(method),
+                            }) {
+                            reply(write,id,Err(t!("Permission denied"))).await?;
+                            continue;
+                        }
                         let active_game_pid = info
                             .get("runtime")
                             .and_then(|r| r.get("pid"))
@@ -3877,6 +4014,14 @@ async fn serve<'a>(
                         let reviewed_power = power_view && per_request_power(plugin_name, &req, s);
                         let access = if reviewed_power {
                             Access::Confirm
+                        } else if plugin_name == "Vela" && req.method == "update_state" && !npu_locked
+                            && !matches!(req.args.as_slice(), [Value::Bool(false)]) {
+                            // True/default retains fresh review after mount, independent
+                            // of an accidental expansion of the lower-layer read table.
+                            match s.access(&req.method,&req.args) {
+                                Access::Denied => Access::Denied,
+                                _ => Access::Confirm,
+                            }
                         } else if npu_locked {
                             if req.method == "get_npu_status" && req.args.is_empty()
                                 && s.access(&req.method, &req.args) == Access::ReadOnly {
@@ -4126,6 +4271,10 @@ async fn serve<'a>(
                     return Ok(());
                 }
                 let mut event = event;
+                if plugin_name == redaction::CLASH_PLUGIN {
+                    // No reviewed schema for unsolicited events; status polls remain available.
+                    continue;
+                }
                 if plugin_name == LSFG_PLUGIN
                     && !filter_lsfg_report(&event.name, &mut event.args, scoped_game(&info), report_since_ms, clock_ms())
                 {
@@ -4337,6 +4486,33 @@ mod tests {
             args: vec![json!(1)],
             target: RequestTarget::Loader,
         }
+    }
+
+    #[test]
+    fn wave15a_prequeue_local_poll_bounds_and_cache_only_shape() {
+        assert_eq!(lsfg_panel_args(&[json!(5)],Some(5)),Some(5));
+        for args in [vec![json!(6)],vec![json!(-1)],vec![json!(1_u64<<32)],vec![json!(5),json!(5)]] {
+            assert_eq!(lsfg_panel_args(&args,Some(5)),None);
+        }
+        assert!(initial_vela_poll(false,"update_state",&[]));
+        assert!(initial_vela_poll(false,"update_state",&[json!(true)]));
+        assert!(!initial_vela_poll(true,"update_state",&[json!(true)]));
+        assert!(!initial_vela_poll(false,"update_check",&[]));
+        assert!(!initial_vela_poll(false,"update_state",&[json!(1)]));
+    }
+
+    #[test]
+    fn wave15a_one_shot_clash_read_schema_is_exact() {
+        let request = |url: &str, method: &str| LoopbackHttpRequest {
+            url:url.into(),method:method.into(),headers:vec![],body:None
+        };
+        assert_eq!(clash_http_path(&request("http://127.0.0.1:9090/configs","GET")).as_deref(),Some("/configs"));
+        for (u,m) in [("http://127.0.0.1:9090/configs","PATCH"),("http://127.0.0.1:9090/secret","GET"),
+            ("http://127.0.0.1:9090/configs?key=value","GET"),("http://localhost:8887/configs","GET")] {
+            assert!(clash_http_path(&request(u,m)).is_none());
+        }
+        assert!(clash_logs_private("get_subscription_list"));
+        assert!(!clash_logs_private("get_core_status"));
     }
 
     #[test]

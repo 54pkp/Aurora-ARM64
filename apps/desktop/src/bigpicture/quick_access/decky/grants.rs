@@ -745,20 +745,34 @@ const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
     ("Armada Store", "0.2.0", &["get_catalog", "get_status"]),
     ("Armada Emulation", "0.1.2", &["get_catalog", "get_status"]),
     ("Vela", "0.25.1", &["get_settings", "get_npu_update_status", "npu_update_status"]),
-    // No Clash result projection exists in the Loader reply route. Raw config,
-    // lists and IP lookups cannot be made safe by log redaction or empty args.
+    // Only manifest version and process status: the host substitutes the
+    // boolean status getter for get_config. The original config and subscription
+    // getters log unsanitized credential-bearing values *inside the plugin*.
+    // A response filter in the host does not fix that backend logging.
+    ("Decky Clash ARM64", "1.3.4", &["get_version","get_core_status","get_config"]),
 ];
 
 /// Coarse lookup for the runtime only. This predicate alone never grants.
 pub(super) fn is_read_poll_method(method: &str) -> bool {
-    REVIEWED_SESSION_READS.iter().any(|(_, _, reads)| reads.contains(&method))
+    method == "update_state" || REVIEWED_SESSION_READS.iter().any(|(_, _, reads)| reads.contains(&method))
 }
 
 fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]) -> bool {
     // Legacy empty kwargs are normalized by the host before this layer.
     // No variable poll argument is documented as irrelevant: do not discard
     // timestamps, paths, account/app ids, object keys, or unknown arguments.
-    scope.api_version == 1 && args.is_empty()
+    if scope.api_version != 1 { return false; }
+    if scope.name == "Decky Clash ARM64" {
+        return !scope.root && scope.version == "1.3.4"
+            && ((matches!(method,"get_config"|"get_core_status") && args.is_empty())
+                || (method == "get_version" && matches!(args,[val] if val.as_str() == Some("plugin"))));
+    }
+    if scope.name == "Vela" && method == "update_state" {
+        // Empty/default and true take the backend's network-and-save branch.
+        return !scope.root && scope.version == "0.25.1"
+            && matches!(args, [serde_json::Value::Bool(false)]);
+    }
+    args.is_empty()
         && REVIEWED_SESSION_READS.iter().any(|&(name, version, reads)| {
             name == scope.name && version == scope.version && reads.contains(&method)
         })
@@ -2577,12 +2591,24 @@ mod tests {
         }
         let clash = plugin("Decky Clash ARM64", Some("1.3.4"), false);
         let s = scope_at(dir.path(), owner, &clash, &code_a());
-        for m in ["get_config", "get_subscription_list", "get_dashboard_list", "get_ip",
+        for m in ["get_config_value", "get_subscription_list", "get_dashboard_list", "get_ip",
             "set_external_status", "upgrade_core", "get_webdav"] {
             assert!(!s.session_eligible(m, &[]));
             assert!(!s.bindable(m, &[]));
         }
-        assert!(!SessionGrants::new().approve_plugin_session(&s, &clash, &code_a(), 1));
+        assert!(SessionGrants::new().approve_plugin_session(&s, &clash, &code_a(), 1));
+        assert!(s.session_eligible("get_version", &[json!("plugin")]));
+        assert!(s.session_eligible("get_config", &[]));
+        assert!(s.session_eligible("get_core_status", &[]));
+        assert!(!s.session_eligible("get_config", &[json!("secret")]));
+        assert!(!s.bindable("get_config",&[]));
+        assert!(!s.session_eligible("get_version", &[json!("core")]));
+        let vela = plugin("Vela", Some("0.25.1"), false);
+        let v = scope_at(dir.path(), owner, &vela, &code_a());
+        assert!(v.session_eligible("update_state", &[json!(false)]));
+        for args in [vec![],vec![json!(true)],vec![json!("false")],vec![json!(0)]] {
+            assert!(!v.session_eligible("update_state", &args));
+        }
     }
 
     #[test]

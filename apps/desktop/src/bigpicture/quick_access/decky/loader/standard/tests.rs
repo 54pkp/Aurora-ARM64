@@ -812,6 +812,42 @@ async fn p01b_08_and_p09b_10_upgrade_and_report_methods_never_become_readonly() 
     session.close().await;
 }
 
+#[test]
+fn governor_installation_requires_both_exact_file_pins() {
+    assert!(matching_governor_files(Some(GOVERNOR_MAIN_SHA256), Some(GOVERNOR_MANIFEST_SHA256)));
+    for (main, manifest) in [
+        (None, Some(GOVERNOR_MANIFEST_SHA256)), (Some(GOVERNOR_MAIN_SHA256), None),
+        (Some(GOVERNOR_MANIFEST_SHA256), Some(GOVERNOR_MAIN_SHA256)),
+        (Some("wrong"), Some(GOVERNOR_MANIFEST_SHA256)), (Some(GOVERNOR_MAIN_SHA256), Some("wrong")),
+    ] { assert!(!matching_governor_files(main, manifest)); }
+}
+
+#[tokio::test]
+async fn vela_only_cached_update_state_is_an_automatic_positional_read() {
+    let (commands, _calls) = mpsc::channel(1);
+    let mut session = Session {
+        identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
+        reads: &[("Vela", "0.25.1", "update_state")], last_confirmation: AtomicU64::new(0),
+        commands, events: EventRing::new(), worker: tokio::spawn(std::future::pending()),
+    };
+    assert_eq!(session.access("update_state", &[Value::Bool(false)]), Access::ReadOnly);
+    assert_eq!(session.access("update_state", &[]), Access::Confirm);
+    assert_eq!(session.access("update_state", &[Value::Bool(true)]), Access::Confirm);
+    for bad in [vec![Value::Null], vec![json!("false")], vec![json!(false), json!(false)]] {
+        assert_eq!(session.access("update_state", &bad), Access::Denied);
+    }
+    let identity = Arc::get_mut(&mut session.identity).unwrap();
+    identity.root = true;
+    assert_eq!(session.access("update_state", &[json!(false)]), Access::Denied);
+    let identity = Arc::get_mut(&mut session.identity).unwrap();
+    identity.root = false; identity.api_version = 0;
+    assert_eq!(session.access("update_state", &[json!(false)]), Access::Denied);
+    let identity = Arc::get_mut(&mut session.identity).unwrap();
+    identity.api_version = 1; identity.version = "0.25.2".into();
+    assert_eq!(session.access("update_state", &[json!(false)]), Access::Denied);
+    session.close().await;
+}
+
 #[tokio::test]
 async fn call_legacy_plugin_method_uses_kwargs_route_and_enforces_npu_redline() {
     run(async {

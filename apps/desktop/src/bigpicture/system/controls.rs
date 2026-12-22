@@ -195,6 +195,7 @@ pub struct Controls {
     pub current: Option<Output>,
     pub outputs: Vec<Output>,
     pub light: Option<Backlight>,
+    pub light_raw: Option<u32>,
     pub raw_volume: Option<u16>,
     pub pending_audio: bool,
     pub pending_light: bool,
@@ -293,6 +294,7 @@ struct Job {
     radio: Option<RadioRequest>,
     mixer: Option<MixerRequest>,
     wifi: Option<WifiRequest>,
+    read_levels: bool,
     read_audio: bool,
     read_radios: bool,
     read_mixer: bool,
@@ -310,6 +312,7 @@ struct Job {
 impl Job {
     fn empty(&self) -> bool {
         !self.read_clock
+            && !self.read_levels
             && !self.read_audio
             && !self.read_sysfs
             && !self.read_radios
@@ -842,9 +845,37 @@ fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOut
     }
 }
 
+// The budget applies to the complete set of read-only audio commands, not once per child.
+const DRAWER_LEVEL_BUDGET: Duration = Duration::from_millis(50);
+
+struct LevelExec<'a, E>(&'a mut E);
+
+impl<E: host::Executor> host::Executor for LevelExec<'_, E> {
+    fn begin(&mut self, deadline: Instant) { self.0.begin(deadline); }
+
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        // Reuse the checked audio parser and its before/after identity check. In
+        // particular the Wire fallback must not spawn a full wpctl status walk.
+        match (tool, args) {
+            ("pactl", ["get-default-sink"] | ["--format=json", "list", "sinks"]
+                | ["list", "short", "sinks"] | ["get-sink-volume" | "get-sink-mute", _])
+            | ("wpctl", ["inspect" | "get-volume", _]) => self.0.command(tool, args),
+            _ => None,
+        }
+    }
+}
+
+fn execute_host<E: host::Executor>(host: &mut host::Host<E>, job: &Job, running: &dyn Fn() -> bool) -> Report {
+    if job.read_levels {
+        execute(&mut host::Host { exec: LevelExec(&mut host.exec) }, job, running)
+    } else {
+        execute(host, job, running)
+    }
+}
+
 fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
     let started = Instant::now();
-    backend.begin(started + Duration::from_secs(3));
+    backend.begin(started + if job.read_levels { DRAWER_LEVEL_BUDGET } else { Duration::from_secs(3) });
     let mut report = Report::default();
     if let Some((key, pct)) = &job.light {
         let queued = job.light_queued_at.or(job.queued_at).unwrap_or(started);
@@ -863,12 +894,12 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
             report.light = before;
             report.light_error = true;
         }
-    } else if job.read_sysfs {
+    } else if job.read_sysfs || job.read_levels {
         report.light = backend.light();
     }
     // Do not start an audio probe from a combined refresh revoked during
     // the panel operation. The next generation has its own fresh snapshot.
-    if (job.read_sysfs || job.light.is_some()) && !running() {
+    if (job.read_sysfs || job.read_levels || job.light.is_some()) && !running() {
         return report;
     }
     if let Some(req) = &job.audio {
@@ -877,10 +908,10 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         let (audio, ok) = adjust_audio(backend, req, job.require_muted, &audio_fresh);
         report.audio = audio;
         report.audio_error = !ok;
-    } else if job.read_audio {
+    } else if job.read_audio || job.read_levels {
         report.audio = backend.audio();
     }
-    if (job.read_audio || job.audio.is_some()) && !running() {
+    if (job.read_audio || job.read_levels || job.audio.is_some()) && !running() {
         return report;
     }
     if let Some(req) = job.radio {
@@ -1040,6 +1071,7 @@ impl State {
 
     fn has_fast_work(&self) -> bool {
         self.queued.read_clock
+            || self.queued.read_levels
             || self.queued.light.is_some()
             || self.queued.audio.is_some()
             || self.queued.mixer.is_some()
@@ -1059,6 +1091,9 @@ impl State {
         // The remaining job keeps its original age and its repaint subscribers.
         self.active = if std::mem::take(&mut self.queued.read_clock) {
             Job { read_clock: true, ..Job::default() }
+        } else if std::mem::take(&mut self.queued.read_levels) {
+            // Publish drawer readback separately, never after another queued operation.
+            Job { read_levels: true, ..Job::default() }
         } else {
             std::mem::take(&mut self.queued)
         };
@@ -1068,6 +1103,9 @@ impl State {
     fn next_fast(&mut self) -> Job {
         self.active_fast = if std::mem::take(&mut self.queued.read_clock) {
             Job { read_clock: true, ..Job::default() }
+        } else if std::mem::take(&mut self.queued.read_levels) {
+            // Publish drawer readback separately, never after another queued operation.
+            Job { read_levels: true, ..Job::default() }
         } else {
             let job = Job {
                 audio: self.queued.audio.take(),
@@ -1115,10 +1153,10 @@ impl State {
 
     fn complete_fast(&mut self, report: Report) {
         let job = std::mem::take(&mut self.active_fast);
-        if job.audio.is_some() {
+        if job.read_levels || job.audio.is_some() {
             self.audio_gen = self.audio_gen.wrapping_add(1);
         }
-        if job.light.is_some() {
+        if job.read_levels || job.light.is_some() {
             self.light_gen = self.light_gen.wrapping_add(1);
         }
         self.complete_job(job, report, None);
@@ -1133,9 +1171,10 @@ impl State {
         if !self.current() {
             return;
         }
+        let prior_levels = self.level_fields();
         let stale_audio = started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
         let stale_light = started_gens.is_some_and(|(_, lg)| lg != self.light_gen);
-        if (job.read_audio || job.audio.is_some()) && !stale_audio {
+        if (job.read_audio || job.read_levels || job.audio.is_some()) && !stale_audio {
             let had_audio = self.report.audio.is_some();
             let had_outputs = self.report.audio.as_ref().is_some_and(|a| !a.outputs.is_empty());
             // A held step can be queued against an optimistic level while
@@ -1175,6 +1214,12 @@ impl State {
             let now = Instant::now();
             self.audio_at = Some(now);
             // Bounded single fast recovery read if audio or its output list vanished mid-hotplug.
+            // A first desktop wake can legitimately miss its short deadline. A Wire
+            // levels read deliberately omits topology. Recover on the slow worker
+            // without retry-looping the fast thread or waiting for another open.
+            if job.read_levels && self.report.audio.as_ref().is_none_or(|a| a.outputs.is_empty()) {
+                self.queued.read_audio = true;
+            }
             let dropped_audio = self.report.audio.is_none() && had_audio;
             let dropped_outputs = had_outputs && self.report.audio.as_ref().is_some_and(|a| a.outputs.is_empty());
             self.audio_retry = if dropped_audio || dropped_outputs {
@@ -1182,7 +1227,9 @@ impl State {
             } else {
                 None
             };
-            if let Some(audio) = self.report.audio.clone() {
+            // An open is a level-only read. Leave hotplug preferences and guard history
+            // to full route refreshes; do not read settings or enqueue a write here.
+            if !job.read_levels && let Some(audio) = self.report.audio.clone() {
                 let prefs = self.live_audio_prefs();
                 let dev = output_to_mixer_device(&audio.current, audio.volume, audio.muted);
                 // Only auto-mute speakers on passive hotplug refreshes when user enabled auto_mute_on_unplug.
@@ -1217,7 +1264,7 @@ impl State {
                 self.report.wifi_status = report.wifi_status;
             }
         }
-        if (job.read_sysfs || job.light.is_some()) && !stale_light {
+        if (job.read_sysfs || job.read_levels || job.light.is_some()) && !stale_light {
             let had_light = self.report.light.is_some();
             // Compare physical levels: a successful 50% request can read
             // back as 57% on a seven-step panel.
@@ -1287,6 +1334,13 @@ impl State {
         if job.read_clock {
             self.report.clock = report.clock;
         }
+        let (light, audio) = self.level_fields();
+        if (light, audio) != prior_levels {
+            tracing::debug!(target: "aurora-controls",
+                light_raw = ?light.map(|v| v.0), light_max = ?light.map(|v| v.1),
+                light_pct = ?light.map(|v| v.2), audio_vol = ?audio.map(|v| v.0),
+                audio_muted = ?audio.map(|v| v.1), "host levels changed");
+        }
     }
 
     fn switching(&self) -> bool {
@@ -1295,13 +1349,19 @@ impl State {
             .any(|j| matches!(j.audio, Some(Request::Switch { .. })))
     }
 
+    fn level_fields(&self) -> (Option<(u32, u32, u8)>, Option<(u16, bool)>) {
+        (self.report.light.as_ref().map(|l| (l.raw, l.id.max, l.percent())),
+         self.report.audio.as_ref().map(|a| (a.volume, a.muted)))
+    }
+
     fn cached(&self) -> SystemStatus {
         let mut status = SystemStatus::default();
         self.report.health.apply(&mut status);
         let state = &mut status.controls;
         state.unavailable = self.unavailable;
         state.loading = self.refresh.last.is_none()
-            || (self.audio_at.is_none() && (self.queued.read_audio || self.active.read_audio));
+            || (self.audio_at.is_none() && (self.queued.read_audio || self.active.read_audio
+                || self.queued.read_levels || self.active.read_levels || self.active_fast.read_levels));
         state.audio_error = self.report.audio_error || self.report.mixer_error.unwrap_or(false);
         state.light_error = self.report.light_error;
         state.switching = self.switching();
@@ -1335,6 +1395,7 @@ impl State {
         state.pending_mixer = self.active_fast.mixer.is_some() || self.queued.mixer.is_some();
         if let Some(l) = &self.report.light {
             state.light = Some(l.id.clone());
+            state.light_raw = Some(l.raw);
             status.brightness_percent = Some(l.percent());
             status.can_set_brightness = l.writable && l.id.max > 0 && !self.unavailable;
         }
@@ -1366,7 +1427,7 @@ impl State {
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
 
-fn run(shared: Shared, mut host: impl Backend) {
+fn run<E: host::Executor>(shared: Shared, mut host: host::Host<E>) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
@@ -1379,7 +1440,7 @@ fn run(shared: Shared, mut host: impl Backend) {
             }
             state.next()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running());
+        let result = execute_host(&mut host, &job, &|| lock.lock().unwrap_or_else(|e| e.into_inner()).running());
         let ctx = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
@@ -1394,7 +1455,7 @@ fn run(shared: Shared, mut host: impl Backend) {
     }
 }
 
-fn run_fast(shared: Shared, mut host: impl Backend) {
+fn run_fast<B: Backend>(shared: Shared, mut host: B, run_job: impl Fn(&mut B, &Job, &dyn Fn() -> bool) -> Report) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
@@ -1407,13 +1468,15 @@ fn run_fast(shared: Shared, mut host: impl Backend) {
             }
             state.next_fast()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running_fast());
+        let result = run_job(&mut host, &job, &|| lock.lock().unwrap_or_else(|e| e.into_inner()).running_fast());
         let ctx = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 return;
             }
             state.complete_fast(result);
+            // A bounded levels probe may have requested an ordinary route refresh.
+            if state.has_slow_work() { cv.notify_all(); }
             if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
                 std::mem::take(&mut state.wake)
             } else {
@@ -1534,7 +1597,7 @@ impl SystemMonitor {
                         let fast_shared = Arc::clone(&shared);
                         std::thread::Builder::new()
                             .name("bp-sys-fast".into())
-                            .spawn(move || run_fast(fast_shared, fast_host))
+                            .spawn(move || run_fast(fast_shared, fast_host, execute_host))
                             .is_ok()
                     });
                     if fast_started {
@@ -1606,11 +1669,10 @@ impl SystemMonitor {
         }
     }
 
-    /// The first frame of each new layer may follow a recent failed probe.
-    /// Retry immediately on open; subsequent frames share the bounded retry.
+    /// Every visit requests fresh levels, even when a warm layer has a recent cache.
+    /// update registers this viewport and wakes the fast worker without waiting for I/O.
     pub(crate) fn prime_drawer_levels(&mut self, ctx: &egui::Context) {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).eager_light_at = None;
-        let _ = self.snapshot(true, Some(ctx));
+        self.update(Some(ctx), |s| s.queued.read_levels = true);
     }
 
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
@@ -1626,6 +1688,7 @@ impl SystemMonitor {
             s.queue_sysfs_snapshot(want_audio, now);
             if want_audio
                 && !s.active.read_audio
+                && !s.active.read_levels && !s.active_fast.read_levels && !s.queued.read_levels
                 && s.active.audio.is_none()
                 && s.active_fast.audio.is_none()
                 && (s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
@@ -2488,6 +2551,122 @@ fn s03_controls_invalidate_status_resets_cached_and_pending_state_on_wake() {
     assert!(s.audio_retry.is_none());
     assert!(s.light_retry.is_none());
     assert!(s.wake.is_empty());
+}
+
+#[cfg(test)]
+mod drawer_level_tests {
+    use super::*;
+    use std::sync::{atomic::AtomicU8, mpsc};
+
+    struct Fixture {
+        level: Arc<AtomicU8>,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+    impl Backend for Fixture {
+        fn audio(&mut self) -> Option<Audio> {
+            let value = self.level.load(Ordering::SeqCst);
+            let current = Output { target: Target::Pulse { name: "fixture".into(), index: 1 }, label: "Fixture".into() };
+            Some(Audio { current: current.clone(), outputs: vec![current], volume: value.into(), muted: value == 73 })
+        }
+        fn light(&mut self) -> Option<Light> {
+            Some(Light { id: Backlight { path: "panel".into(), max: 100 },
+                raw: self.level.load(Ordering::SeqCst).into(), writable: true })
+        }
+        fn telemetry(&mut self) -> Health {
+            let (entered, release) = self.gate.take().expect("fast level job must not run telemetry");
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).expect("test failed to release slow telemetry");
+            Health::default()
+        }
+        fn set_volume(&mut self, _: &Target, _: u8) -> bool { panic!("fixture must not write") }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool { panic!("fixture must not write") }
+        fn select(&mut self, _: &Target) -> bool { panic!("fixture must not write") }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool { panic!("fixture must not write") }
+        fn radios(&mut self) -> Radios { panic!("must not poll radios") }
+        fn mixer_snapshot(&mut self) -> MixerSnapshot { panic!("must not scan mixer") }
+    }
+
+    #[test]
+    fn blocked_slow_worker_does_not_delay_two_drawer_opens_or_repaint() {
+        let mut monitor = SystemMonitor::default();
+        monitor.started = true; // only the two fixture workers below may run
+        let ctx = egui::Context::default();
+        let (repaint_tx, repaints) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT { let _ = repaint_tx.send(()); }
+        });
+        let (entered, blocked) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let slow_level = Arc::new(AtomicU8::new(20));
+        let fast_level = Arc::new(AtomicU8::new(73));
+        {
+            let mut s = monitor.shared.0.lock().unwrap();
+            s.queued.read_sysfs = true;
+            s.queued.read_audio = true;
+        }
+        let shared = monitor.shared.clone();
+        let slow = std::thread::spawn(move || run_slow(shared, Fixture { level: slow_level, gate: Some((entered, gate)) }));
+        blocked.recv_timeout(Duration::from_secs(2)).expect("slow fixture entered telemetry");
+        let shared = monitor.shared.clone();
+        let level = fast_level.clone();
+        let fast = std::thread::spawn(move || run_fast(shared, Fixture { level, gate: None }, |b, j, running| {
+            assert!(j.read_levels && !j.read_sysfs && !j.read_audio && !j.read_radios && !j.read_mixer);
+            execute(b, j, running)
+        }));
+        let mut previous_audio_at = None;
+        for (visit, value) in [73u8, 36].into_iter().enumerate() {
+            fast_level.store(value, Ordering::SeqCst);
+            // Consume egui's startup/previous-frame repaints; only a new worker wake counts.
+            for _ in 0..3 { ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); }
+            while repaints.try_recv().is_ok() {}
+            let start = Instant::now();
+            monitor.prime_drawer_levels(&ctx);
+            repaints.recv_timeout(Duration::from_secs(2)).expect("readback woke this drawer before slow telemetry finished");
+            let s = monitor.shared.0.lock().unwrap();
+            let status = s.cached();
+            assert!(s.active.read_sysfs && s.wake.contains(&ctx));
+            assert_eq!(status.controls.light_raw, Some(value.into()));
+            assert_eq!(status.volume_percent, Some(value));
+            assert_eq!(status.volume_muted, value == 73);
+            assert!(s.audio_at > previous_audio_at);
+            previous_audio_at = s.audio_at;
+            assert_eq!((s.audio_gen, s.light_gen), (visit as u64 + 1, visit as u64 + 1));
+            eprintln!("synthetic drawer visit {visit}: {:?}", start.elapsed());
+        }
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while !monitor.shared.0.lock().unwrap().active.empty() {
+            assert!(Instant::now() < until, "slow fixture did not finish");
+            std::thread::yield_now();
+        }
+        {
+            let s = monitor.shared.0.lock().unwrap();
+            assert_eq!(s.cached().volume_percent, Some(36)); // stale 20 is rejected
+            assert_eq!(s.cached().controls.light_raw, Some(36));
+        }
+        drop(monitor);
+        fast.join().unwrap();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn fast_command_filter_never_forwards_inventory_or_mutations() {
+        use host::Executor;
+        #[derive(Default)]
+        struct Recorder(usize);
+        impl Executor for Recorder {
+            fn command(&mut self, _: &str, _: &[&str]) -> Option<String> { self.0 += 1; Some("fixture".into()) }
+        }
+        let mut recorder = Recorder::default();
+        let mut levels = LevelExec(&mut recorder);
+        for (tool, args) in [("wpctl", &["status", "-n"][..]), ("pactl", &["list", "cards"]),
+            ("nmcli", &["radio"]), ("bluetoothctl", &["show"]), ("pactl", &["set-sink-mute", "1", "1"])] {
+            assert!(levels.command(tool, args).is_none());
+        }
+        assert!(levels.command("wpctl", &["get-volume", "1"]).is_some());
+        assert_eq!(recorder.0, 1);
+        assert_eq!(DRAWER_LEVEL_BUDGET.as_millis(), 50);
+    }
 }
 
 #[test]

@@ -183,6 +183,30 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     out
 }
 
+fn audio_output_label(kind: audio_mixer::AudioDeviceKind) -> &'static str {
+    use audio_mixer::AudioDeviceKind::*;
+    match kind {
+        BuiltInSpeakers => t!("Built-in Speakers"),
+        WiredHeadphones => t!("Wired Headphones"),
+        HdmiDisplayPort => t!("HDMI / DisplayPort"),
+        BluetoothA2dp => t!("Bluetooth Audio (A2DP)"),
+        BluetoothHandsfree => t!("Bluetooth Headset (HFP/HSP)"),
+        UsbAudio => t!("USB Audio"),
+    }
+}
+
+// The backend classifies raw BlueZ profile names. Use its stable English key,
+// never the user's locale, to choose the catalog entry.
+fn audio_profile_label(key: &'static str) -> &'static str {
+    match key {
+        "High Fidelity (A2DP)" => t!("High Fidelity (A2DP)"),
+        "Handsfree (HFP/HSP)" => t!("Handsfree (HFP/HSP)"),
+        "Off" => t!("Off"),
+        "Default" => t!("Default"),
+        other => i18n::tr(other),
+    }
+}
+
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if drain_receipts(f, &AUDIO_RECEIPTS) {
         bp.settings.audio_rx = None;
@@ -236,7 +260,6 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bt_cards = probe_snap.bt_cards;
-    let zh = is_zh_cn();
     let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
     let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
         .iter()
@@ -287,7 +310,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             }),
         ));
     } else {
-        let supported = AUDIO_OUTPUT_KINDS.iter().map(|kind| kind.display_name(zh)).collect::<Vec<_>>().join(", ");
+        let supported = AUDIO_OUTPUT_KINDS.iter().copied().map(audio_output_label).collect::<Vec<_>>().join(", ");
         out.push(Row::Info { label: t!("Audio output").into(), value: format!("{} ({supported})", t!("Audio backend unavailable")) });
     }
 
@@ -315,7 +338,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: format!(
                 "{} · {}",
                 card.active_codec.label(),
-                card.active_mode_label(zh),
+                audio_profile_label(card.active_mode_label(false)),
             ),
         });
         if card.profiles.len() > 1 {
@@ -1467,11 +1490,10 @@ pub(super) fn format_clock_diag_status(bp: &BigPicture) -> String {
         let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
         let clock_plan = clock_diag.recovery_plan();
         if !clock_diag.is_healthy() {
-            if is_zh_cn() {
-                clock_plan.message_zh_cn.to_string()
-            } else {
-                clock_plan.message_en.to_string()
-            }
+            match clock_plan.message_en {
+                clock_recovery::CLOCK_RECOVERY_MSG_EN => t!("System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover."),
+                other => i18n::tr(other),
+            }.to_string()
         } else {
             t!("Healthy · Cold-boot RTC guard active").to_string()
         }
@@ -2383,6 +2405,16 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
 #[cfg(test)]
 mod wave8_settings_tests {
     use super::*;
+
+    #[test]
+    fn localized_audio_badges_distinguish_output_kinds_and_profile_fallback() {
+        use audio_mixer::AudioDeviceKind::*;
+        assert_eq!(audio_output_label(WiredHeadphones), t!("Wired Headphones"));
+        assert_eq!(audio_output_label(BluetoothHandsfree), t!("Bluetooth Headset (HFP/HSP)"));
+        assert_eq!(audio_profile_label("High Fidelity (A2DP)"), t!("High Fidelity (A2DP)"));
+        assert_eq!(audio_profile_label("Off"), t!("Off"));
+        assert_eq!(audio_profile_label("Unlisted vendor profile"), "Unlisted vendor profile");
+    }
 
     #[test]
     fn switching_recording_off_is_quiet_but_configuration_errors_are_never_hidden() {

@@ -11,6 +11,107 @@
 
 use serde_json::Value;
 
+/// Values, object keys, response headers and error text from a daemon can all
+/// contain credentials. Construct a new tree; never serialize the input tree.
+pub(super) const CLASH_PLUGIN: &str = "Decky Clash ARM64";
+
+// Existing native-confirmed controls get only their typed acknowledgment;
+/// this predicate is a response schema, not authorization to run a method.
+pub(super) fn clash_control_ack(method: &str) -> bool {
+    matches!(method, "set_core_status" | "kill_core" | "restart_core" | "cancel_upgrade" | "set_external_status")
+}
+
+pub(super) fn project_clash_response(route: &str, value: &Value) -> Value {
+    use serde_json::{Map, json};
+    const LIMIT: usize = 128;
+    fn version(v: &Value) -> Option<Value> {
+        let s = v.as_str()?;
+        let n = s.strip_prefix('v').unwrap_or(s);
+        let mut parts = n.split('.');
+        for _ in 0..3 {
+            let p = parts.next()?;
+            if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        }
+        parts.next().is_none().then(|| Value::String(s.to_owned()))
+    }
+    fn numbers(out: &mut Map<String, Value>, v: &Value, keys: &[&str], max: u64) {
+        for &k in keys {
+            if let Some(n) = v[k].as_u64().filter(|n| *n <= max) { out.insert(k.into(), n.into()); }
+        }
+    }
+    let mut out = Map::new();
+    match route {
+        "get_config" | "/configs" => {
+            for k in ["status","running","allow-lan","ipv6","override_dns","autostart",
+                      "allow_remote_access","skip_steam_download"] {
+                if let Some(b) = value[k].as_bool() { out.insert(k.into(), b.into()); }
+            }
+            numbers(&mut out, value, &["port","mixed-port","socks-port","redir-port","tproxy-port","controller_port"], 65535);
+            if let Some(mode @ ("rule"|"direct"|"global")) = value["mode"].as_str() {
+                out.insert("mode".into(), mode.into());
+            }
+            if let Some(mode @ ("fake-ip"|"redir-host")) = value["enhanced_mode"].as_str() {
+                out.insert("enhanced_mode".into(), mode.into());
+            }
+            if let Some(b) = value["tun"]["enable"].as_bool() { out.insert("tun".into(), json!({"enable":b})); }
+        }
+        "set_core_status" => return match value.as_array().map(Vec::as_slice) {
+            Some([Value::Bool(ok),_]) => json!([ok,Value::Null]), _ => Value::Null,
+        },
+        "get_core_status" | "kill_core" => return value.as_bool().map(Value::Bool).unwrap_or(Value::Null),
+        "get_version" => return version(value).unwrap_or(Value::Null),
+        "/version" => {
+            if let Some(v) = version(&value["version"]) { out.insert("version".into(),v); }
+        }
+        "/traffic" | "/connections" => {
+            numbers(&mut out,value,&["up","down","uploadTotal","downloadTotal"],u64::MAX);
+            if let Some(items) = value["connections"].as_array() {
+                out.insert("connection_count".into(), json!(items.len()));
+            }
+        }
+        "get_dashboard_list" => {
+            // Never relay an arbitrary directory name.
+            let Some(a) = value.as_array().filter(|a| a.len() <= LIMIT) else { return Value::Null };
+            return Value::Array(a.iter().filter_map(|i| match i.as_str()? {
+                name @ ("yacd"|"metacubexd"|"zashboard") => Some(Value::from(name)), _ => None,
+            }).collect())
+        }
+        "get_subscription_list" => {
+            let Some(entries) = value.as_object().filter(|m| m.len() <= LIMIT) else { return Value::Null };
+            // Free-form names can themselves be URLs/credentials. Supply display
+            // aliases only, not selectable backend identifiers or source URLs.
+            for (i, (_, sub)) in entries.iter().enumerate() {
+                let mut item = Map::new();
+                numbers(&mut item,sub,&["count","updated_at"],u64::MAX);
+                out.insert(format!("Subscription {}",i+1),Value::Object(item));
+            }
+        }
+        "/proxies" => {
+            let Some(entries) = value["proxies"].as_object().filter(|m| m.len() <= LIMIT) else { return Value::Null };
+            let mut groups = Map::new();
+            for (i, (_, group)) in entries.iter().enumerate() {
+                let Some(options) = group["all"].as_array().filter(|a| a.len() <= LIMIT) else { continue };
+                let label = |idx: usize| format!("Option {}",idx+1);
+                let mut safe = Map::new();
+                safe.insert("all".into(),Value::Array((0..options.len()).map(|n| Value::String(label(n))).collect()));
+                if let Some(selected) = group["now"].as_str()
+                    && let Some(idx) = options.iter().position(|item| item.as_str() == Some(selected)) {
+                    safe.insert("now".into(),label(idx).into());
+                }
+                if let Some(ms) = group["history"].as_array().and_then(|a| a.last())
+                    .and_then(|v| v["delay"].as_u64()).filter(|n| *n <= 60000) {
+                    safe.insert("delay".into(),ms.into());
+                }
+                groups.insert(format!("Group {}",i+1),Value::Object(safe));
+            }
+            out.insert("proxies".into(),Value::Object(groups));
+        }
+        _ => return Value::Null,
+    }
+    if !value.is_object() { return Value::Null; }
+    Value::Object(out)
+}
+
 const REDACTED: &str = "[REDACTED]";
 const REDACTED_URL: &str = "[REDACTED_URL]";
 const REDACTED_USER: &str = "[REDACTED_USER]";
@@ -1107,6 +1208,23 @@ pub(super) fn redact_report_args(args: &[Value]) -> Option<(Vec<Value>, Redacted
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clash_projection_never_copies_untrusted_keys_values_or_headers() {
+        use serde_json::{json, Value};
+        let raw = json!({"status":true,"mode":"rule","port":7890,"allow-lan":false,
+            "secret":"fixture-credential","tun":{"enable":true,"password":"fixture-credential"},
+            "authentication":["fixture-credential"],"server":"fixture-credential","version":{"secret":"fixture-credential"}});
+        assert_eq!(super::project_clash_response("/configs",&raw),
+            json!({"status":true,"mode":"rule","port":7890,"allow-lan":false,"tun":{"enable":true}}));
+        let subs = json!({"fixture-credential":{"count":2,"updated_at":100,"url":"fixture-credential"}});
+        assert_eq!(super::project_clash_response("get_subscription_list",&subs),
+            json!({"Subscription 1":{"count":2,"updated_at":100}}));
+        assert_eq!(super::project_clash_response("get_config_value",&raw), Value::Null);
+        assert_eq!(super::project_clash_response("get_version",&json!("Bearer fixture")), Value::Null);
+        let groups=json!({"proxies":{"fixture-credential":{"all":["fixture-credential"],"now":"fixture-credential"}}});
+        assert_eq!(super::project_clash_response("/proxies",&groups),json!({"proxies":{"Group 1":{"all":["Option 1"],"now":"Option 1"}}}));
+    }
+
     use super::*;
     use serde_json::json;
 

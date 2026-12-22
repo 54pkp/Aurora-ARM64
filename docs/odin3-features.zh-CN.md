@@ -84,8 +84,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | A04.03 | 独立Sway前台归属 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A04.04 | Aurora持有虚拟手柄 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | A04.05 | 独立游戏菜单来源 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
-| A04.06 | 独立桌面窗口归属 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
-| A04.07 | 独立桌面手柄持有者 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
+| A04.06 | 独立桌面窗口归属 | 受阻 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w13-08 仅证菜单有切换入口，未核查 Plasma 窗口归属及返回。 |
+| A04.07 | 独立桌面手柄持有者 | 受阻 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w13-08 未执行 Plasma 往返和座席/手柄持有者核对。 |
 | A05.01 | 冷启动进入独立会话 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
 | A05.02 | 注销重进正常亮屏 | 通过 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：连续两次注销重登后面板均正常亮起。 |
 | A05.03 | 移除一次性入口 | 通过 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) |
@@ -148,7 +148,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W08.02 | 预旋转EGL直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.03 | 真实游戏旋转平面 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W08.04 | Xwayland逐帧直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：全屏 vkcube 60/60 帧、plane=47。 |
-| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：两种逐帧 QA 工具已交叉编译并部署，实机呈现/平面对齐待测。 |
+| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · d48f5db6：120 Hz，单主平面 47、CRTC 257、FB 268 稳定；无同一客户反馈与连续 FB 翻页逐帧对照。 |
 | W08.06 | 无法直出时解释原因 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920` |
 | W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · 《TUNIC》/空载各 240 帧；缺同条件 KWin 帧间隔，已有 VVVVVV 资源基线不能替代。 |
 | W09.02 | 各合成器稳态游戏资源占用 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland`+Aurora+`VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`） |
@@ -162,7 +162,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Katana ZERO（SD/Win32 PE32）全屏可玩；Baba Is You（SD/FEX x86_64）全屏。未区分首页和详情启动入口。 |
 | W11.02 | 从首页启动后退出自动回前台 | 通过 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：首页启动后退出已实机自动回到首页前台。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
 | W11.03 | 从详情启动后退出自动回前台 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：《The Witness》小浮窗、主窗和退出回全屏；未区分启动入口。 |
-| W12.01 | 游戏上方菜单显示 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Megabonk 实屏：Sway tick 使原生 QAM 显示在 3D 游戏上；顶部遮罩断层仍待复测。 |
+| W12.01 | 游戏上方菜单显示 | 通过 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · Wave 10–11 的 Megabonk 已验证游戏上方 QAM；w13-06 图中为 TUNIC，右侧面板与顶部 40 px 遮罩衔接，不替代实体快捷键及电平复测。 |
 | W12.02 | 触摸返回关闭菜单 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.03 | 归还手柄拦截权 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W12.04 | 游戏收到回交后的实体确认键 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 10–11](odin3-game-mode.zh-CN.md#wave-1011-实机回填)：Megabonk 关闭 QAM 并还焦后，实体 A 键进入 3D 角色选择；打开 QAM 的 tick 不计作实体键。 |
@@ -569,9 +569,9 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G17.04 | 定位文件 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
 | G17.05 | 删除测试媒体 | 通过 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G17.06 | 未经确认禁止上传 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
-| G17.07 | 游戏录制 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
-| G17.08 | 回放 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
-| G17.09 | 剪辑 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
+| G17.07 | 游戏录制 | 通过 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w13b-02 显示后台录制、回放缓冲区已启用及红点；现场 QA 另记 262,144 B TS 切片与停录清理。仅签后台录制，不含回放、剪辑。 |
+| G17.08 | 回放 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · 4ccf31df 媒体页已有 ffplay 回退；指定游戏片段在 Odin 3 的解码、画面及返回仍待实测。 |
+| G17.09 | 剪辑 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · 已有本地 trim_clip_local 入口；待 Wave 14 实机核对源片不变、裁剪范围及生成片段。 |
 | G18.01 | 局域网发现 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
 | G18.02 | 配对 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
 | G18.03 | 画面接收 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
@@ -626,7 +626,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S05.04 | GPU引擎时间采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.05 | USB输入功率采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S05.06 | 线程级负载 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 首页空闲 31 线程 2s 采样主线程 1.50%、tokio 0.50%、其余 29 线程 0.00% |
-| S05.07 | 整机功耗 | 受阻 | [S05](odin3-game-mode.zh-CN.md#系统与性能) · 缺独立仪表 |
+| S05.07 | 整机功耗 | 受阻 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w12-01 与 w13-06 分别显示 7.3 W、2.8 W；仅证满电插电时可读，仍缺独立整机仪表。 |
 | S05.08 | 游戏渲染帧时间 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 详细 HUD 实时输出 `16.7ms`/`8.3ms` 帧时间与曲线 |
 | S05.09 | 插帧输出计数 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 依赖启用 LSFG-VK 实时插帧，受非破坏红线约束 |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：ds5 设备识别与还原；不替代本行原项验证。 |

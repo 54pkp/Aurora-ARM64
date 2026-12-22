@@ -900,11 +900,16 @@ impl<S: CommandSocket> Events<S> {
                     Some(Action::Focus(Reason::Console { .. } | Reason::Return { .. }))) => true,
                 _ => false,
             };
-            let reason = match (focus, split) {
-                (Some(_), _) if keep_park || preserve => None,
-                (Some(why), Some(_)) => Some(why),
-                (Some(why), None) => Some(why),
-                (None, split) => split.map(Action::Park),
+            // The edge is already reserved. Always update the watch above, but never
+            // replace its structural repair with a simultaneous presentation hint.
+            let reason = if keep_park {
+                None
+            } else if let Some(game) = split {
+                Some(Action::Park(game))
+            } else if preserve {
+                None
+            } else {
+                focus
             };
             if let Some(reason) = reason {
                 // Sway emits new before evaluating floating rules and
@@ -1023,7 +1028,12 @@ async fn park<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let reply = run_command(s, &pair.park_command()).await?;
-    Ok((reply[0]["success"] == true).then_some(lease))
+    if reply[0]["success"] == true {
+        eprintln!("aurora-sway: park-split con={} pid={}", game.id, game.pid);
+        Ok(Some(lease))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The game already owns focus. Only fullscreen the exact verified tile;
