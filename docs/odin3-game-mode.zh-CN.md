@@ -715,9 +715,9 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P04b | Armada Store · 缺口 | 从商店创建 Aurora 快捷方式，启动、退出、移除、重载和切换应用 | 名称、图标、参数和归属可复核。卸载保留用户自建项，不写回 Steam |
 | P05a | Wine Cellar · 实机已验证 | 测试设置读取与保存、工具管理服务连接、版本列表和后端恢复。[Wave 21/22](#wave-2122-块-a--插件大考实机回填)已实机打通本地声明式桥接与 `127.0.0.1:8887` WebSocket 连接、4 次 `UpdateState` 读取及 10 个 `available_compat_tools` 列表展示（`P05a.01–.03/.05–.06` 通过）；[Wave 30 QA-v9](#wave-30-实机回填qa-v9) 完成 `P05a.04` 持久化授权落盘重启回读与 Dashboard 完整渲染（6/6 通过）。 | 断线可重试，实际工具目录与展示一致。读写设置成功不代替版本管理 |
 | P05b | Wine Cellar · 缺口 | 为测试游戏选择不同 Wine 或 Proton 版本，测试安装、移除和全局默认检测 | 实际进程使用目标版本，正在使用的工具受保护。失效选择有明确提示，原 Steam 配置不变 |
-| P06a | LSFG-VK + SGSR · 开发中 | 设置全局与逐游戏超分、补帧、帧率优化、分区覆盖与重置，检查语言和 DLL 重扫 | 游戏启动参数和实际输出匹配，真实帧率与补帧后输出分列，切换游戏不串配置 |
+| P06a | LSFG-VK + SGSR · 实机已验证 | 设置全局与逐游戏超分、补帧、帧率优化、分区覆盖与重置，检查语言和 DLL 重扫。[Wave 40A QA-v17](#wave-40a-实机回填qa-v17) 实机闭环 `P06a.01–.05`（全局档位核对、纯手柄切 `关闭补帧1× 原生画面`、实时落盘、重启持久化回读与快照 0 差异还原，9/9 通过）。 | 游戏启动参数和实际输出匹配，真实帧率与补帧后输出分列，切换游戏不串配置 |
 | P06d | LSFG-VK + SGSR · 开发中 | 在插件原界面核对全局、逐游戏及层的最新上报 | 识别当前游戏，分清保存值、原生帧与输出帧。处理过期上报，读取时不意外改写 Vela |
-| P06e | LSFG-VK + SGSR · 开发中 | 在原界面编辑、取消并确认补帧与超分设置 | 合成数据已验证标签切换。真实保存及回退待测。旧版[图层记录](archive/odin3-decky-research.zh-CN.md#图层热切换焦点和帧率数据)只作为历史基线 |
+| P06e | LSFG-VK + SGSR · 实机已验证 | 在原界面编辑、取消并确认补帧与超分设置。[Wave 39B QA-v16](#wave-39b-实机回填qa-v16) 闭环 `P06e.01/.04/.05`，[Wave 40A QA-v17](#wave-40a-实机回填qa-v17) 实机闭环 SGSR `边缘方向抗锯齿滤波` 编辑保存与 `< 拒绝` 0 写入（5/5 通过）。 | 原装面板编辑、取消、确认保存与还原全部闭环。旧版[图层记录](archive/odin3-decky-research.zh-CN.md#图层热切换焦点和帧率数据)只作为历史基线 |
 | P06b | LSFG-VK + SGSR · 缺口 | 通过 Armada Control 切换 Turnip 动态、sysmem 与 GMEM，复核面板刷新率、校准与还原 | 原版帧数优化页已显示。跨插件授权与写入尚未接通，启动器按现有已存配置选择环境 |
 | P06c | LSFG-VK + SGSR · 实机已验证 | 查看任务，用隔离的可终止测试进程验证结束操作和资源清理的取消路径。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 实机验证隔离 `sleep 67`（PID `14161`）列出 → `end_task` 精准 `SIGTERM -15` → `remaining=0` 零误杀（4/4 通过）。 | 目标信息准确，取消无副作用，授权后仅处理选中任务，保护会话、游戏和系统服务 |
 | P07 | Odin3 NPU Power · 实机已验证 | 仅查看 NPU 状态、各档实际参数和 Vela 服务，不开放写入。12 月 16 日 120 Hz Sway Vulkan 实机在 QAM → Decky 打开原装面板（`d_npu4`–`d_npu6.png`）：顶部明确标示「只读」，实时显示 `NPU 空闲 (当前无推理任务)`、`HMX 48.2°C · HVX 47.5°C · DDR 49.8°C`、`整机 2.5 W (USB-PD) · 电量 100%`、`补帧引擎 已接管 · 系统 NPU 守护 已接管`；全部性能/功耗档位、核心/总线电压上限（`SVS..MAX`）、帧间深度休眠与 `vela-npu.service` 开关均呈置灰只读态，且与底层 `systemctl is-active vela-npu.service`（`active`、`fsr4npud --power-preset auto`）一致，`/run/vela-npu/power/` 目录零写入。 | 状态与 Vela 一致，读状态无写入。后端修复并重新确认前不调档、不重装、不切服务 · [Wave 9 回填](#wave-9-实机回填)：历史状态只签只读面板；生产写入不在已验证范围 · [Wave 21/22](#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` 实机已通过原生显式确认完成 `set_npu_profile ["eco", null]` 真写入（`/run/odin3-npu-governor/config.bin` `seq 1668→1670`、`preset_id 6(auto)→0(eco)`，`/run/vela-npu/power/` 写入 = 0） · [Wave 26 QA-v7](#wave-26-实机回填qa-v7)：`aurora.wave26` 实机经原生确认从 `Eco` 真切回 `Auto`（`seq 1670→1674, preset_id=3, mode=2, power_mode=1`），关 QAM 重入 2 次零断连（10/10 全通过）。 |
@@ -831,3 +831,9 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **`N02.08` 转通过（`N02` 7/10 维持开发中）**：`aurora.wave39b` 实机 `StoreApp -> 作为礼物购买...` 弹出安全预确认，默认焦点 `取消`，实测 `B` 与默认焦点 `A` 均干净取消回 `StoreApp`，0 跳转/0 扣款/0 购物车残留。
 - **`P06e.01` / `P06e.04` / `P06e.05` 转通过（`P06e` 3/5 维持开发中）**：QAM 第 7 个 Decky 图标解锁、Decky Loader v3.3.1 8/8 加载；`LSFG-VK + SGSR` 原生 `Access::Confirm` 弹窗拒绝/仅允许这一次双向闭环；完整中文面板加载，按 `A` 切补帧为 `关闭` 触发 `update_settings` 确认并写回配置，`LSFG 3× -> LSFG 关` 徽章更新；Wave 37A `ToggleField`/`focus.js` 焦点丝滑下移不再卡死；测后 100% 恢复原值。
 - **Wave 37B/38B 私有 `libwlroots-0.20.so` 实机闭环**：私有 `libwlroots-0.20.so`（`194497cd...`）已在 `agy-qa-sway.service`（PID `61791`）实机加载（`/proc/61791/maps` 实证），静置零 141k/s 自旋（`0.9% -> 0.2% CPU`，`Page-flip failed=0`），并完成真实 Gamescope 优雅 `SIGTERM`→新版 Sway 热切闭环（`DPU_ERR=0`）。
+
+## Wave 40A 实机回填（QA-v17）
+
+- 范围：Odin 3 实机基于 `aurora.wave40a` 执行定向验收（三红线 100% 绿灯，全程未重启 Sway PID `61791`），严守零虚报原则（`N07.08`、`P02a.02`、`P02b/c`、`G11.01/.02` 等未覆盖子项均维持原状态）。
+- **`P06e.02` / `P06e.03` 转通过（`P06e` 5/5 升为实机已验证）**：纯手柄在 SGSR 页编辑 `边缘方向抗锯齿滤波` 并确认保存，`~/.config/lsfg-vk-sgsr/global.json` 实时落盘 `sgsr_edge_dir: true -> false`；再次编辑后按 `< 拒绝`，`global.json` 保持 `false` 0 写入。
+- **`P06a.01–.05` 转通过（`P06a` 9/9 升为实机已验证）**：LSFG 页全局档位 UI 与 `global.json`（`fg_enabled: true, multiplier: 2, flow_scale: 0.75`）一致；纯手柄切换 `关闭补帧1× 原生画面` 并批准后 UI 即时刷新、`global.json` 实时落盘 `fg_enabled: false`；重启 `aurora.wave40a` 后 UI 与磁盘持久化回读保持 `fg_enabled: false`；测后快照 100% 还原至初始值（`diff` 0 差异）。

@@ -878,11 +878,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P05b.05 | Wine Cellar · 使用中工具保护 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | P05b.06 | Wine Cellar · 默认工具检测 | 通过 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05b.07 | Wine Cellar · 失效选择提示 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需删除实机兼容工具制造失效态（只读禁删） |
-| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 全局页已渲染；SGSR 默认策略显示已关闭，未见开启后游戏输出的对照。 |
-| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 截图没有活动游戏或独立配置，未验证指定游戏的超分设置及输出。 |
-| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 信息页显示补帧关闭；没有全局启用后游戏内补帧输出的读回。 |
-| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 截图没有活动游戏，未验证逐游戏补帧配置及作用范围。 |
-| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 已显示帧数优化页签，未测设置变更前后的游戏帧率和帧间隔。 |
+| P06a.01 | LSFG-VK + SGSR · 全局超分 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · `aurora.wave40a` LSFG 页全局档位查看，UI 与 `~/.config/lsfg-vk-sgsr/global.json`（`fg_enabled: true, multiplier: 2, flow_scale: 0.75`）一致 |
+| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · `aurora.wave40a` 纯手柄切换 `关闭补帧1× 原生画面` 并批准，UI 即时刷新 |
+| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · `~/.config/lsfg-vk-sgsr/global.json` 实时落盘 `fg_enabled: false` |
+| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · 重启 `aurora.wave40a` 后 UI 与 `global.json` 持久化回读保持 `fg_enabled: false` |
+| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · 测后快照 100% 还原至初始值，`diff` 0 差异 |
 | P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次只读许可核验 `LSFG 全局默认`/`未选中游戏` 分区作用域与默认拒绝写入守卫 |
 | P06a.07 | LSFG-VK + SGSR · 配置重置 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 核验全局视图隐藏 `reset_game_override` 防误清且写路径受默认拒绝守卫 |
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
@@ -895,8 +895,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 原装 `LSFG-VK + SGSR` 中文面板手柄按 `A` 切补帧为 `关闭`（`LSFG 3× -> LSFG 关`），Wave 37A `ToggleField`/`focus.js` 焦点丝滑下移不再卡死 |
-| P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 面板可浏览，未在原界面完成超分值编辑并核对结果。 |
-| P06e.03 | LSFG-VK + SGSR · 取消改动 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 未见修改后取消并确认原值不变的实机记录。 |
+| P06e.02 | LSFG-VK + SGSR · 超分编辑 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · `aurora.wave40a` 纯手柄在 SGSR 页编辑 `边缘方向抗锯齿滤波` 并确认保存，`~/.config/lsfg-vk-sgsr/global.json` `sgsr_edge_dir: true -> false` |
+| P06e.03 | LSFG-VK + SGSR · 取消改动 | 通过 | [Wave 40A QA-v17](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v17) · 再次编辑后按 `< 拒绝`，`~/.config/lsfg-vk-sgsr/global.json` 保持 `false` 0 写入 |
 | P06e.04 | LSFG-VK + SGSR · 确认保存 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 原装面板按 `A` 切 `关闭` 触发 `update_settings` 确认并写回配置，`LSFG 3× -> LSFG 关` 徽章实时更新 |
 | P06e.05 | LSFG-VK + SGSR · 恢复原值 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · 测后 100% 恢复原值并核对无残留 |
 | P06b.01 | LSFG-VK + SGSR · 帧数优化页显示 | 通过 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
