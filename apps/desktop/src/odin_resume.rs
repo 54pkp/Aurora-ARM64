@@ -306,7 +306,7 @@ mod live {
             self.tracker.observe(changed, stamp)
         }
 
-        #[allow(dead_code)]
+        #[cfg(test)]
         pub(crate) fn take_action(&mut self) -> Option<Action> {
             self.take_transition().map(|t| t.action)
         }
@@ -358,7 +358,7 @@ mod live {
         }
 
         /// For owners that must await completion before replacing a monitor.
-        #[allow(dead_code)] // Retained for callers and tests awaiting monitor teardown before replacement.
+        #[cfg(test)]
         pub(crate) async fn shutdown(mut self) {
             if let Some(task) = self.download_task.take() {
                 task.abort();
@@ -399,7 +399,6 @@ mod live {
     enum Endpoint {
         System,
         #[cfg(test)]
-        #[allow(dead_code)]
         Private {
             address: String,
             expected_uid: u32,
@@ -408,7 +407,6 @@ mod live {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn start_test(
         handle: &Handle,
         address: &str,

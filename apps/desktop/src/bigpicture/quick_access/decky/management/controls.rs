@@ -898,6 +898,18 @@ impl Catalog {
         };
         if let Some(hint) = plugin.wine_cellar_retry_hint() {
             rows.note(&hint);
+            let id = selected_id(entry).with("wine-cellar-default-diagnostic");
+            // Read the host filesystem only on explicit activation, not every UI frame.
+            if rows.button(id, icons::REFRESH, t!("Default Proton"), t!("Refresh"), false)
+                && let Some(message) = plugin.wine_cellar_default_diagnostic()
+            {
+                rows.ui.ctx().data_mut(|d| d.insert_temp(id, (Instant::now(), message)));
+            }
+            if let Some((at, message)) = rows.ui.ctx().data(|d| d.get_temp::<(Instant, String)>(id))
+                && at.elapsed().as_secs() < 15
+            {
+                rows.note(&message);
+            }
         }
         if plugin.root {
             rows.note(t!("This plugin requests root access."));

@@ -458,6 +458,24 @@ impl ExternalInput {
     }
 }
 
+/// A measured SGSR switch is independent of generation, requested scaling, and scanout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpscaleReadout {
+    pub active: Option<bool>,
+    pub render: Option<(u32, u32)>,
+    pub output: Option<(u32, u32)>,
+}
+
+impl UpscaleReadout {
+    pub(crate) fn text(self, lang: i18n::Lang, missing: &str) -> String {
+        let Some(active) = self.active else { return missing.to_owned() };
+        let state = if active { label_for!(lang, t!("On")) } else { label_for!(lang, t!("Off")) };
+        if self.render.is_none() && self.output.is_none() { return state.to_owned(); }
+        let size = |v: Option<(u32, u32)>| v.map_or_else(|| MISSING_METRIC.to_owned(), |(w,h)| format!("{w}×{h}"));
+        format!("{state} · {} → {}", size(self.render), size(self.output))
+    }
+}
+
 /// Telemetry snapshot consumed by the Performance Overlay HUD.
 ///
 /// `native_fps` and `framegen_output_fps` are strictly separate fields and are never
@@ -470,6 +488,7 @@ pub(crate) struct PerfHudSnapshot {
     pub framegen_output_fps: Option<f32>,
     /// Counter and physical direct-scanout receipt; neither is inferred from FPS or hook presence.
     pub generated_frames: Option<u64>,
+    pub upscale: UpscaleReadout,
     pub direct_scanout: Option<bool>,
     /// Current frametime in milliseconds.
     pub frametime_ms: Option<f32>,
@@ -824,6 +843,8 @@ fn layout_with_pack(
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         snapshot.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
         if snapshot.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+    let upscale = || HudSegment::new("SGSR", snapshot.upscale.text(locale.lang(), MISSING_METRIC),
+        if snapshot.upscale.active.is_some() { MetricTone::Normal } else { MetricTone::Muted });
     let scanout = || HudSegment::new(label_for!(locale.lang(), t!("Direct scanout")),
         match snapshot.direct_scanout { Some(true) => label_for!(locale.lang(), t!("Yes")),
             Some(false) => label_for!(locale.lang(), t!("No")), None => MISSING_METRIC }.to_owned(),
@@ -884,6 +905,7 @@ fn layout_with_pack(
                 label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
             rows.push(HudRow::single(counter()));
+            rows.push(HudRow::single(upscale()));
             rows.push(HudRow::single(cpu_seg));
             rows.push(HudRow::single(gpu_seg));
             rows.push(HudRow::single(HudSegment::new(
@@ -913,6 +935,7 @@ fn layout_with_pack(
                 label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
             rows.push(HudRow::single(counter()));
+            rows.push(HudRow::single(upscale()));
             let ft_summary = match snapshot.frametime_history.stats() {
                 Some(st) => format!("{:.1}/{:.1}/{:.1} ms", st.min_ms, st.avg_ms, st.max_ms),
                 None => MISSING_METRIC.to_string(),
@@ -986,6 +1009,30 @@ pub(super) struct HudObservation {
     pub output_mfps: Option<u32>,
     pub generated: Option<u64>,
     pub direct: Option<bool>,
+    pub upscale: UpscaleReadout,
+}
+
+type StampedHud = ((egui::ViewportId, u64), Option<HudObservation>);
+
+// Carry extra fields without conflating the standalone sampler with a QAM receipt.
+// Only the standalone paint scope can consume this viewport/frame's staged layer data.
+pub(super) fn stage_standalone_observation(ctx: &egui::Context, sample: Option<HudObservation>) {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| d.insert_temp(Id::unique("w35-standalone-layer"), (stamp, sample)));
+}
+
+pub(super) fn paint_with_staged_observation<R>(ctx: &egui::Context, paint: impl FnOnce() -> R) -> R {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let active = Id::unique("w35-standalone-paint");
+    ctx.data_mut(|d| {
+        let staged = Id::unique("w35-standalone-layer");
+        let receipt = d.get_temp::<StampedHud>(staged).filter(|(s, _)| *s == stamp).and_then(|(_, v)| v);
+        d.remove::<StampedHud>(staged);
+        d.insert_temp(active, (stamp, receipt));
+    });
+    let result = paint();
+    ctx.data_mut(|d| d.remove::<StampedHud>(active));
+    result
 }
 
 pub(super) fn publish_hud_observation(ctx: &egui::Context, sample: Option<HudObservation>) {
@@ -995,8 +1042,8 @@ pub(super) fn publish_hud_observation(ctx: &egui::Context, sample: Option<HudObs
 
 fn visible_hud_observation(ctx: &egui::Context, active_app: model::AppId) -> Option<HudObservation> {
     let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
-    let (written, value) = ctx.data(|d| d.get_temp::<((egui::ViewportId, u64), Option<HudObservation>)>(
-        Id::unique("w22-scoped-hud")))?;
+    let (written, value) = ctx.data(|d| d.get_temp::<StampedHud>(Id::unique("w35-standalone-paint"))
+        .or_else(|| d.get_temp::<StampedHud>(Id::unique("w22-scoped-hud"))))?;
     let value = value?;
     // The standalone overlay caller has no launch revision. Never reuse a
     // previous frame's QAM evidence, even when the AppId happens to match.
@@ -1021,6 +1068,7 @@ pub(crate) fn paint_perf_hud(
             if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
             s.framegen_output_fps = observed.output_mfps.map(|v| v as f32 / 1000.0);
             s.generated_frames = observed.generated;
+            s.upscale = observed.upscale;
             s.direct_scanout = observed.direct;
             s
         });
@@ -1246,6 +1294,7 @@ mod tests {
             native_fps: Some(59.6),
             framegen_output_fps: None,
             generated_frames: None,
+            upscale: Default::default(),
             direct_scanout: None,
             frametime_ms: Some(16.7),
             frametime_history: FrametimeRing::new(60),
@@ -1384,7 +1433,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut first = ctx.run_ui(egui::RawInput::default(), |ui| {
             let sample = HudObservation { launch: (7, 3), native_mfps: Some(50000), output_mfps: None,
-                generated: None, direct: None };
+                generated: None, direct: None, upscale: Default::default() };
             publish_hud_observation(ui.ctx(), Some(sample));
             assert_eq!(visible_hud_observation(ui.ctx(), 7).map(|s| s.launch), Some((7, 3)));
             assert!(visible_hud_observation(ui.ctx(), 8).is_none());
@@ -1395,6 +1444,40 @@ mod tests {
             assert!(visible_hud_observation(ui.ctx(), 7).is_none());
         });
         next.textures_delta.clear();
+    }
+
+    #[test]
+    fn w35_sgsr_is_an_independent_measured_row_in_each_detailed_hud() {
+        let mut snap = sample_snapshot();
+        snap.upscale = UpscaleReadout { active: Some(true), render: Some((1280,720)), output: Some((1920,1080)) };
+        snap.native_fps = Some(41.0);
+        for level in [PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+            let show = |s: &PerfHudSnapshot| flat_text(&compute_perf_hud_layout(level, s, viewport_1080p(), HudCorner::TopLeft, HudLocale::En).unwrap());
+            let text = show(&snap);
+            for value in ["Native FPS 41", "SGSR On · 1280×720 → 1920×1080", "Output FPS --", "Generated frames --", "Direct scanout --"] {
+                assert!(text.contains(value), "{text}");
+            }
+            assert!(show(&PerfHudSnapshot::default()).contains("SGSR --"));
+        }
+        assert_eq!(UpscaleReadout { active: Some(false), ..Default::default() }.text(i18n::Lang::English,"--"), "Off");
+    }
+
+    #[test]
+    fn w35_standalone_sgsr_receipt_is_consumed_only_inside_its_paint_scope() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let sample = HudObservation { launch: (7,3), native_mfps: Some(41000), output_mfps: None,
+                generated: None, direct: None, upscale: UpscaleReadout { active: Some(true), ..Default::default() } };
+            stage_standalone_observation(ctx, Some(sample));
+            assert!(visible_hud_observation(ctx, 7).is_none());
+            paint_with_staged_observation(ctx, || {
+                assert_eq!(visible_hud_observation(ctx, 7).unwrap().upscale.active, Some(true));
+                assert!(visible_hud_observation(ctx, 8).is_none());
+            });
+            assert!(visible_hud_observation(ctx, 7).is_none());
+            paint_with_staged_observation(ctx, || assert!(visible_hud_observation(ctx, 7).is_none()));
+        });
     }
 
     #[test]
@@ -1509,6 +1592,7 @@ mod tests {
             native_fps: Some(f32::NAN),
             framegen_output_fps: Some(f32::INFINITY),
             generated_frames: None,
+            upscale: Default::default(),
             direct_scanout: None,
             frametime_ms: Some(f32::NEG_INFINITY),
             frametime_history: FrametimeRing::new(16),

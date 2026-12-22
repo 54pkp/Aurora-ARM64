@@ -610,8 +610,8 @@ pub(crate) struct WishlistPageFocus {
 impl WishlistPageFocus {
     pub(crate) fn destination(self, owner: model::SteamId, view: egui::Id, frame: u64,
         explicit_navigation: bool, page_apps: &[model::AppId]) -> Option<egui::Id> {
-        if self.owner != owner || owner == 0 || self.view != view || explicit_navigation
-            || self.issued_frame.checked_add(1) != Some(frame) { return None; }
+        if self.owner != owner || self.view != view || explicit_navigation
+            || !matches!(frame.checked_sub(self.issued_frame), Some(1 | 2)) { return None; }
         let app = if self.first_app != 0 && page_apps.contains(&self.first_app) { self.first_app }
             else { page_apps.iter().copied().find(|id| *id != 0)? };
         Some(egui::Id::unique(("bp-wish-row", app)))
@@ -634,7 +634,7 @@ impl MarketFeeGate {
         let verified = rules.is_some_and(|r| (0.0..=1.0).contains(&r.percent)
             && (0.0..=1.0).contains(&r.game_default)
             && item_fee.is_none_or(|fee| (0.0..=1.0).contains(&fee))
-            && r.base <= u64::from(u32::MAX) && r.minimum <= u64::from(u32::MAX));
+            && r.base <= i32::MAX as u64 && r.minimum <= i32::MAX as u64);
         if can_query && !in_flight && verified { Self::ReviewOnly }
         else { Self::Missing { retry: can_query && !in_flight } }
     }
@@ -1398,10 +1398,17 @@ mod tests {
         assert_eq!(ticket.destination(19, view, 41, false, &[32, 31]), Some(row(31)));
         assert_eq!(ticket.destination(19, view, 41, false, &[32]), Some(row(32)));
         for (owner, dest, frame, moved) in [(20, view, 41, false), (19, egui::Id::NULL, 41, false),
-            (19, view, 40, false), (19, view, 42, false), (19, view, 41, true)] {
+            (19, view, 39, false), (19, view, 40, false), (19, view, 43, false), (19, view, 41, true)] {
             assert_eq!(ticket.destination(owner, dest, frame, moved, &[31]), None);
         }
+        assert_eq!(ticket.destination(19, view, 42, false, &[31]), Some(row(31)));
         assert_eq!(ticket.destination(19, view, 41, false, &[]), None);
+        let demo = WishlistPageFocus { owner: 0, ..ticket };
+        assert_eq!(demo.destination(0, view, 42, false, &[31]), Some(row(31)));
+        assert_eq!(demo.destination(19, view, 42, false, &[31]), None);
+        let end = WishlistPageFocus { issued_frame: u64::MAX-1, ..ticket };
+        assert_eq!(end.destination(19, view, u64::MAX, false, &[31]), Some(row(31)));
+        assert_eq!(end.destination(19, view, 0, false, &[31]), None);
     }
 
     #[test]
@@ -1423,6 +1430,21 @@ mod tests {
             assert!(gate.reason().is_some());
         }
         assert!(MarketFeeGate::retry_quote(&client::State::default(), 19, 7, "synthetic", None, false, false).is_none());
+    }
+
+    #[test]
+    fn w35_retry_only_constructs_a_scoped_full_read() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 19, account: "fixture".to_owned() });
+        state.apply(&client::Event::Wallet { balance: 0, pending: 0, currency: 23 });
+        state.country = "CN".to_owned();
+        let retry = |owner, restricted, flight| MarketFeeGate::retry_quote(&state, owner, 7, "fixture", None, restricted, flight);
+        assert!(matches!(retry(19, false, false), Some(client::Command::MarketPrice {
+            app_id: 7, hash_name, currency: 23, country, full: true
+        }) if hash_name == "fixture" && country == "CN"));
+        for (owner, restricted, flight) in [(20,false,false),(19,true,false),(19,false,true)] {
+            assert!(retry(owner, restricted, flight).is_none());
+        }
     }
 
     #[test]

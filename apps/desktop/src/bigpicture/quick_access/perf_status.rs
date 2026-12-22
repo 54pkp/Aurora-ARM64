@@ -2219,7 +2219,8 @@ impl Panel {
             let sample = current.filter(|_| !demo && !isolated && self.snapshot.is_some())
                 .map(|launch| HudObservation { launch, native_mfps: report.and_then(|r| r.native_mfps),
                     output_mfps: report.and_then(|r| r.output_mfps),
-                    generated: report.and_then(|r| r.generated_count), direct });
+                    generated: report.and_then(|r| r.generated_count), direct,
+                    upscale: report.map(|r| r.upscale()).unwrap_or_default() });
             publish_hud_observation(rows.ui.ctx(), sample);
         }
         let decky_text = format_decky_summary(view.decky);
@@ -2274,6 +2275,8 @@ impl Panel {
             status_row(rows, "perf-native-fps", icons::CHART_BAR, t!("Native FPS"), &native, false);
             status_row(rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
             status_row(rows, "perf-generated-frames", icons::SPARKLE, t!("Generated frames"), &count, false);
+            let upscale = report.map(|r| r.upscale()).unwrap_or_default().text(i18n::language(), t!("Not measured"));
+            status_row(rows, "perf-measured-sgsr", icons::MONITOR, "SGSR", &upscale, false);
             #[cfg(target_os = "linux")]
             {
                 use client::odin_turnip::Mode;

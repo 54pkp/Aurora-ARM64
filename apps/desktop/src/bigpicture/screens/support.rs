@@ -92,8 +92,35 @@ fn support_key(scope: (SteamId, Option<AppId>), tag: &'static str) -> Id {
     Id::unique(("support", scope, tag))
 }
 
-fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppId>)) {
-    bp.focus.current = Some(support_key(scope, "request"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupportTopic { General, Refund }
+
+impl SupportTopic {
+    fn row(self) -> &'static str {
+        match self { Self::General => "request", Self::Refund => "refund" }
+    }
+    fn title(self) -> &'static str {
+        match self { Self::General => t!("Steam Support"), Self::Refund => t!("Request a refund") }
+    }
+    fn url(self, app: Option<AppId>) -> Option<String> {
+        match self {
+            Self::General => destination(app),
+            Self::Refund => Some("https://help.steampowered.com/en/wizard/HelpWithPurchase".to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewAction { Cancel, Open, Copy }
+
+fn review_action(shown: u64, frame: u64, settled: bool, cancel: bool, open: bool, copy: bool) -> Option<ReviewAction> {
+    if cancel || (open && copy) { return Some(ReviewAction::Cancel); }
+    if !settled || frame <= shown { return None; }
+    if open { Some(ReviewAction::Open) } else if copy { Some(ReviewAction::Copy) } else { None }
+}
+
+fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppId>), topic: SupportTopic) {
+    bp.focus.current = Some(support_key(scope, topic.row()));
     bp.focus.by_pointer = false;
 }
 
@@ -249,16 +276,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         *y = r.bottom() + 14.0 * s;
     };
     let key = |tag: &'static str| support_key(scope, tag);
+    // Navigation/account hooks own support_pending. This small UI record only
+    // selects its destination; it cannot grant consent without a current latch.
+    let review_id = Id::unique("support-review-topic");
+    type Review = ((SteamId, Option<AppId>), u64, SupportTopic, Option<u64>);
     if let Some((_, first)) = bp.support_pending {
-        // Different IDs and a fresh frame separate the request from consent.
-        heading(ui, f, &mut y, t!("Open in browser"));
+        let Some((_, _, kind, painted)) = ui.data(|d| d.get_temp::<Review>(review_id))
+            .filter(|(owner_app, armed, _, _)| *owner_app == scope && *armed == first) else {
+                bp.support_pending = None;
+                ui.ctx().request_repaint();
+                return 0.0;
+            };
+        let shown = painted.unwrap_or(frame);
+        if painted.is_none() {
+            ui.data_mut(|d| d.insert_temp(review_id, (scope, first, kind, Some(frame))));
+        }
+        heading(ui, f, &mut y, if kind == SupportTopic::Refund { kind.title() } else { t!("Open in browser") });
         line(
             &mut y,
             t!(
                 "This opens Steam Support in your external browser. Check which account is signed in there. Aurora will not submit a request."
             ),
         );
-        let Some(url) = destination(app) else {
+        let Some(url) = kind.url(app) else {
             bp.support_pending = None;
             return 0.0;
         };
@@ -289,7 +329,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         )
         .activated;
         y += row_step;
-        let copy = support_row(
+        let copy = kind == SupportTopic::General && support_row(
             bp,
             ui,
             f,
@@ -301,13 +341,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         )
         .activated;
         let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
-        if (cancel || ((open || copy) && frame > first)) && settled {
+        if let Some(action) = review_action(shown, frame, settled, cancel, open, copy) {
             bp.support_pending = None;
-            restore_focus_after_consent(bp, scope);
-            if !cancel && open && !copy {
-                crate::links::open_support(ui.ctx(), &url);
-            } else if !cancel && copy && !open {
-                ui.ctx().copy_text(url);
+            restore_focus_after_consent(bp, scope, kind);
+            match action {
+                ReviewAction::Open => { crate::links::open_support(ui.ctx(), &url); }
+                ReviewAction::Copy => ui.ctx().copy_text(url),
+                ReviewAction::Cancel => {}
             }
             ui.ctx().request_repaint();
         }
@@ -421,24 +461,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if online && bp.in_game() {
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
     } else if online {
-        let request = support_row(
-            bp,
-            ui,
-            f,
-            key("request"),
-            row(y),
-            EntryKind::ExternalWeb.icon(icons::INFO),
-            t!("Steam Support"),
-            EntryKind::ExternalWeb.badge(""),
-        );
-        if request.activated && allow && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
-            bp.support_pending = Some((scope, frame));
-            bp.focus.current = Some(key("cancel"));
-            bp.focus.by_pointer = false;
-            bp.preferred = Some(key("cancel"));
-            ui.ctx().request_repaint();
+        for kind in [SupportTopic::General, SupportTopic::Refund] {
+            let request = support_row(bp, ui, f, key(kind.row()), row(y),
+                EntryKind::ExternalWeb.icon(icons::INFO), kind.title(), EntryKind::ExternalWeb.badge(""));
+            y += row_step;
+            if request.activated && allow && can_act {
+                ui.data_mut(|d| d.insert_temp(review_id, (scope, frame, kind, None::<u64>)));
+                bp.support_pending = Some((scope, frame));
+                bp.focus.current = Some(key("cancel"));
+                bp.focus.by_pointer = false;
+                bp.preferred = Some(key("cancel"));
+                ui.ctx().request_repaint();
+                break;
+            }
         }
-        y += row_step;
     }
     y - top + 20.0 * s
 }
@@ -456,7 +492,19 @@ mod tests {
     }
 
     #[test]
+    fn refund_review_requires_a_later_frame_and_only_one_deliberate_action() {
+        assert_eq!(review_action(4, 4, true, false, true, false), None);
+        assert_eq!(review_action(4, 5, false, false, true, false), None);
+        assert_eq!(review_action(4, 5, true, true, true, false), Some(ReviewAction::Cancel));
+        assert_eq!(review_action(4, 5, true, false, true, true), Some(ReviewAction::Cancel));
+        assert_eq!(review_action(4, 5, true, false, true, false), Some(ReviewAction::Open));
+    }
+
+    #[test]
     fn support_urls_only_take_numeric_games_or_the_account_topic() {
+        assert_eq!(SupportTopic::Refund.url(Some(42)).as_deref(),
+            Some("https://help.steampowered.com/en/wizard/HelpWithPurchase"));
+        assert_ne!(SupportTopic::General.row(), SupportTopic::Refund.row());
         assert_eq!(destination(Some(0)), None);
         assert_eq!(
             destination(Some(12)).as_deref(),
@@ -549,7 +597,7 @@ mod tests {
 
         // Dismissing browser consent restores controller focus to the Steam Support entry.
         bp.focus.by_pointer = true;
-        restore_focus_after_consent(&mut bp, (7, Some(42)));
+        restore_focus_after_consent(&mut bp, (7, Some(42)), SupportTopic::General);
         assert_eq!(bp.focus.current, Some(support_key((7, Some(42)), "request")));
         assert!(!bp.focus.by_pointer);
     }

@@ -253,7 +253,8 @@ fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
     if let Some(flag) = v.get("wallet_fee") {
         if flag.as_bool() != Some(true) && code(flag) != Some(1) { return None; }
     }
-    let currency = code(v.get("wallet_currency")?).filter(|c| known_currency(*c))?;
+    let currency = record_market_currency(&v)?;
+    if !known_currency(currency) { return None; }
     let rate = |k: &str| {
         let x = v.get(k)?;
         x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok()).filter(|v| (0.0..=1.0).contains(v))
@@ -270,8 +271,8 @@ fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
 // The overview and histogram are requested in a specific currency. Ignore
 // replies that explicitly contradict it, including malformed currency tags.
 fn matches_request(v: &Value, currency: i32) -> bool {
-    ["currency", "eCurrency", "ecurrency"].iter()
-        .all(|k| v.get(*k).is_none_or(|v| code(v) == Some(currency)))
+    known_currency(currency) && ["currency", "currencyid", "eCurrency", "ecurrency"].iter()
+        .all(|k| v.get(*k).is_none_or(|v| market_currency_tag(v) == Some(currency)))
 }
 
 pub fn parse_app_contexts(body: &str) -> Result<Vec<model::InventoryApp>, String> {
@@ -414,7 +415,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
     out.fee_rules = page.rules.filter(|(c, _)| *c == currency && web.is_some()).map(|(_, rules)| rules);
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
-        if book.get("eCurrency").and_then(code) == Some(currency) {
+        if book.get("eCurrency").and_then(market_currency_tag) == Some(currency) && matches_request(book, currency) {
             out.highest_buy = book.get("amtMaxBuyOrder").and_then(num);
             out.lowest_sell = book.get("amtMinSellOrder").and_then(num);
             out.buy_count = book.get("cBuyOrders").and_then(num);
@@ -424,7 +425,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         }
     }
     if let Some(h) = &page.history {
-        if h.get("ecurrency").and_then(code) == Some(currency) {
+        if h.get("ecurrency").and_then(market_currency_tag) == Some(currency) && matches_request(h, currency) {
             out.history = h
                 .get("prices")
                 .and_then(|p| p.as_array())
@@ -1012,8 +1013,8 @@ fn listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> 
         icon: str_of(a, "icon_url"),
         name_color: Some(str_of(a, "name_color")).filter(|c| !c.is_empty()),
         you_receive: receive,
-        buyer_pays: receive + fee,
-        currency: x.get("currencyid").and_then(code).and_then(|c| c.checked_sub(2000)).filter(|c| *c > 0).unwrap_or(0),
+        buyer_pays: receive.saturating_add(fee),
+        currency: record_market_currency(x).unwrap_or(0),
         amount: a.get("amount").and_then(num).unwrap_or(1).max(1),
         created: x.get("time_created").and_then(num).unwrap_or(0),
         status,
@@ -1028,11 +1029,7 @@ fn buy_order(x: &Value) -> Option<model::BuyOrder> {
         .filter(|n| !n.is_empty())
         .or_else(|| d.map(|d| str_of(d, "name")).filter(|n| !n.is_empty()))
         .unwrap_or_else(|| str_of(x, "hash_name"));
-    let currency = x
-        .get("wallet_currency")
-        .and_then(code)
-        .filter(|c| *c > 0)
-        .unwrap_or_else(|| decode_market_currency(x.get("currencyid")));
+    let currency = record_market_currency(x).unwrap_or(0);
     Some(model::BuyOrder {
         order_id: num(x.get("buy_orderid")?)?,
         app_id: x.get("appid").and_then(num).unwrap_or(0) as AppId,
@@ -1079,7 +1076,7 @@ fn ssr_listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListi
         .and_then(num)
         .unwrap_or(0);
     let fee = listing_fee(l);
-    let currency = decode_market_currency(l.get("currencyid").or_else(|| l.get("wallet_currency")));
+    let currency = record_market_currency(l).unwrap_or(0);
     let amount = a
         .and_then(|v| v.get("amount"))
         .or_else(|| l.get("original_amount_listed"))
@@ -1124,11 +1121,7 @@ fn ssr_buy_order(x: &Value) -> Option<model::BuyOrder> {
     let icon = non_empty_str(d, "icon_url")
         .or_else(|| non_empty_str(d, "icon_url_large"))
         .unwrap_or_default();
-    let currency = o
-        .get("wallet_currency")
-        .and_then(code)
-        .filter(|c| *c > 0)
-        .unwrap_or_else(|| decode_market_currency(o.get("currencyid")));
+    let currency = record_market_currency(o).unwrap_or(0);
     Some(model::BuyOrder {
         order_id,
         app_id,
@@ -1142,11 +1135,29 @@ fn ssr_buy_order(x: &Value) -> Option<model::BuyOrder> {
     })
 }
 
+// Steam returns both wallet codes and market codes (2000 + wallet code).
+// Reject the bare offset, double offsets, malformed tags and contradictory pairs.
+fn market_currency_tag(v: &Value) -> Option<i32> {
+    normalized_market_currency(code(v)?)
+}
+
+fn normalized_market_currency(raw: i32) -> Option<i32> {
+    let currency = if raw > 2000 { raw - 2000 } else { raw };
+    (1..2000).contains(&currency).then_some(currency)
+}
+
+fn record_market_currency(v: &Value) -> Option<i32> {
+    let mut agreed = None;
+    for value in [v.get("wallet_currency"), v.get("currencyid")].into_iter().flatten() {
+        let current = market_currency_tag(value)?;
+        if agreed.is_some_and(|c| c != current) { return None; }
+        agreed = Some(current);
+    }
+    agreed
+}
+
 fn decode_market_currency(v: Option<&Value>) -> i32 {
-    v.and_then(code)
-        .map(|c| if c >= 2000 { c - 2000 } else { c })
-        .filter(|c| *c > 0)
-        .unwrap_or(0)
+    v.and_then(market_currency_tag).unwrap_or(0)
 }
 
 fn lookup_history_asset<'a>(assets: Option<&'a Value>, app_id: AppId, context_id: &str, asset_id: &str) -> Option<&'a Value> {
@@ -1461,6 +1472,39 @@ pub async fn market_history(web: &Web, count: u64) -> Result<model::MarketHistor
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w35_currency_offset_applied_once_without_wraparound() {
+        for (raw, expected) in [(23, Some(23)), (2023, Some(23)), (2001, Some(1)),
+            (0,None), (-1,None), (2000,None), (4000,None), (4023,None), (i32::MAX,None)] {
+            assert_eq!(super::normalized_market_currency(raw), expected);
+        }
+    }
+
+    #[test]
+    fn w35_currency_envelopes_agree_for_wallet_overview_and_market_rows() {
+        use serde_json::json;
+        let wallet = |tag: &str| format!(r#"g_rgWalletInfo = {{{tag},"wallet_fee_minimum":1,"wallet_fee_base":0,"wallet_fee_percent":0.05,"wallet_publisher_fee_percent_default":0.10}};"#);
+        for tag in [r#""wallet_currency":"2023""#, r#""currencyid":2023"#, r#""wallet_currency":23,"currencyid":"2023""#] {
+            assert_eq!(super::wallet_rates(&wallet(tag)).unwrap().0, 23);
+        }
+        for tag in [r#""wallet_currency":23,"currencyid":2001"#, r#""wallet_currency":null,"currencyid":2023"#,
+                r#""wallet_currency":2000"#, r#""currencyid":4023"#, r#""wallet_currency":2999"#] {
+            assert!(super::wallet_rates(&wallet(tag)).is_none());
+        }
+        for raw in [json!(23), json!("2023")] {
+            let x = json!({"asset":{},"listingid":1,"buy_orderid":2,"currencyid":raw});
+            assert_eq!(super::listing(&x, model::ListingStatus::Active).unwrap().currency, 23);
+            assert_eq!(super::buy_order(&x).unwrap().currency, 23);
+            assert_eq!(super::ssr_buy_order(&x).unwrap().currency, 23);
+            assert!(super::matches_request(&json!({"eCurrency":23,"currencyid":raw}), 23));
+        }
+        for bad in [json!(0), json!(2000), json!("4023"), json!(-1), json!(23.5), json!("23x")] {
+            assert_eq!(super::decode_market_currency(Some(&bad)), 0);
+            assert!(!super::matches_request(&json!({"eCurrency":23,"currencyid":bad}), 23));
+        }
+        assert!(!super::matches_request(&json!({"eCurrency":23,"currencyid":2001}), 23));
+    }
+
     #[test]
     fn market_quote_wallet_metadata_requires_currency_and_complete_rates() {
         let raw = r#"var g_rgWalletInfo = {"wallet_currency":"23","wallet_fee_minimum":1,"wallet_fee_base":0,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.10"};"#;

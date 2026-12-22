@@ -353,7 +353,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let has_owned = owned.is_some();
     let options = owned.map(choices).unwrap_or_default();
     let extras = owned.map(in_game_only).unwrap_or_default();
-    let current_in_options = !current.is_empty() && options.iter().any(|c| c.eq_ignore_ascii_case(&current));
+    // Compare Steam keys even for older preferences/manifests stored as locale tags.
+    // The empty follow-game choice is an intentional sentinel, not a UI locale.
+    let current = client::game_language::canonical_token(&current).unwrap_or(current);
+    let current_in_options = options.contains(&current);
     let update = next_update(bp, f, id, &current, busy);
     let visit = Id::unique(("language-list", f.app.state.steam_id, id, bp.page_since.to_bits()));
     let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
@@ -421,7 +424,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += step;
     }
-    let installed = bp.manage.installed_language.clone();
+    let installed = bp.manage.installed_language.as_deref().and_then(client::game_language::canonical_token);
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
@@ -718,6 +721,17 @@ mod tests {
             let mut install = game.clone();
             install.install_dir = game.library.join("steamapps/common").join(invalid);
             assert!(Update::plan(&candidate, &install, "schinese", &state).is_none());
+        }
+        // Clear the per-game override: with the original mounted Japanese build,
+        // following the installed game must not stage any language or library move.
+        let mut lib = Library::default();
+        lib.set_game_language(42, &plan.language);
+        assert_eq!(lib.game_manage_snapshot(42).language, "schinese");
+        lib.set_game_language(42, "");
+        let restored = lib.game_manage_snapshot(42).language;
+        assert!(Update::plan(&app, &game, &restored, &state).is_none());
+        for menu in ["english", "zh-CN"] {
+            assert_eq!(client::game_language::resolve(Some(&app), &restored, state.installed_language.as_deref(), Some(menu)).current, "japanese");
         }
         let req = plan.request(&root);
         assert_eq!(req.library, card);

@@ -1024,11 +1024,12 @@ pub fn inspect_tool_selection(
     requested: &str,
     installed: &[CompatToolEntry],
 ) -> ToolHealth {
-    let fallback = pick_fallback_tool(installed, Some(requested));
+    // Ranking and deduplicating a fallback is unnecessary for a valid installed pin.
+    let fallback = || pick_fallback_tool(installed, Some(requested));
     if !is_valid_tool_name(requested) {
         let notice = build_fallback_notice(
             requested,
-            fallback,
+            fallback(),
             Vec::new(),
             false,
             &format!("Compatibility tool '{requested}' is invalid."),
@@ -1043,7 +1044,7 @@ pub fn inspect_tool_selection(
     } else {
         let notice = build_fallback_notice(
             requested,
-            fallback,
+            fallback(),
             Vec::new(),
             false,
             &format!("Compatibility tool '{requested}' is not installed or is missing."),
@@ -1815,6 +1816,21 @@ mod tests {
             ),
             Err(CompatWriteError::ActiveToolInUse { .. })
         ));
+    }
+
+    #[test]
+    fn refreshed_catalog_after_card_removal_only_suggests_a_fallback() {
+        let card_pin = "GE-Proton10-34";
+        let mut catalog = sample_tools(Path::new("/fixture/compatibilitytools.d"));
+        assert!(matches!(inspect_tool_selection(card_pin, &catalog), ToolHealth::Available { .. }));
+        catalog.retain(|tool| tool.name != card_pin);
+        let ToolHealth::MissingOrInvalid(notice) = inspect_tool_selection(card_pin, &catalog)
+            else { panic!("missing removable tool must be diagnosed"); };
+        assert_eq!(notice.fallback_tool.as_deref(), Some("proton-experimental-arm64"));
+        assert_eq!(notice.missing_tool, card_pin);
+        let ToolHealth::MissingOrInvalid(notice) = inspect_tool_selection(card_pin, &[])
+            else { panic!("no installed tool"); };
+        assert!(notice.fallback_tool.is_none());
     }
 
     #[test]

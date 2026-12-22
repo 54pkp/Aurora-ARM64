@@ -10,8 +10,8 @@
 //!    mode transitions arm a recovery deadline (`<= 1500ms`) that emits
 //!    [`SwapchainRecoveryAction::RequestCompositorRepaint`] if the launcher
 //!    fails to present a frame in time (or immediately on
-//!    [`PresentOutcome::BlankFrameDetected`]).
-//! 3. **Strict `ZERO_PANEL_DPU_ERRORS` verification**: [`PanelDpuLogAudit`]
+//!    `PresentOutcome::BlankFrameDetected`).
+//! 3. **Strict `ZERO_PANEL_DPU_ERRORS` verification**: `PanelDpuLogAudit` (test audit)
 //!    classifies real `msm_dpu` / MIPI DSI / DRM / vblank-timeout / underrun
 //!    kernel errors while ignoring benign initialization and status lines.
 
@@ -35,6 +35,7 @@ const TIMEOUT_FALLBACK_THRESHOLD: u32 = 3;
 
 /// Consecutive `OutOfDate` / `Suboptimal` outcomes before escalating from max
 /// backoff to safe 60Hz refresh when running above 60Hz.
+#[cfg(test)]
 const RECREATE_STORM_FALLBACK_THRESHOLD: u32 = 8;
 
 /// Outcome of a single compositor/Vulkan swapchain presentation attempt.
@@ -45,18 +46,18 @@ pub(crate) enum PresentOutcome {
     /// Compositor confirmed an owned foreground surface; no hardware timing sample.
     OkForeground,
     /// Swapchain is usable but no longer matches the surface properties exactly.
-    #[allow(dead_code)]
+    #[cfg(test)]
     Suboptimal,
     /// Swapchain is incompatible with the surface and must be recreated.
-    #[allow(dead_code)]
+    #[cfg(test)]
     OutOfDate,
     /// Presentation or acquire timed out waiting for the compositor / vblank.
     Timeout,
     /// Vulkan logical device was lost.
-    #[allow(dead_code)]
+    #[cfg(test)]
     DeviceLost,
     /// Compositor or capture probe detected a blank / unpresented frame.
-    #[allow(dead_code)]
+    #[cfg(test)]
     BlankFrameDetected,
 }
 
@@ -122,7 +123,6 @@ impl Default for WatchdogConfig {
 }
 
 /// Snapshot of rolling presentation health and recovery counters.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PresentationHealthSummary {
     pub health: PresentationHealth,
@@ -155,8 +155,6 @@ pub(crate) struct ScanoutWatchdog {
     total_recreate_events: u64,
     blank_frame_recoveries: u64,
     safe_refresh_60hz_active: bool,
-    #[allow(dead_code)]
-    last_healthy_present_ms: Option<u64>,
     last_observed_ms: Option<u64>,
     active_transition: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,
@@ -201,7 +199,6 @@ impl ScanoutWatchdog {
             total_recreate_events: 0,
             blank_frame_recoveries: 0,
             safe_refresh_60hz_active: config.target_refresh_hz <= 60,
-            last_healthy_present_ms: None,
             last_observed_ms: None,
             active_transition: None,
             transition_deadline_tripped: false,
@@ -369,7 +366,6 @@ impl ScanoutWatchdog {
                 self.healthy_presents = self.healthy_presents.saturating_add(1);
                 self.consecutive_recreate_events = 0;
                 self.consecutive_timeouts = 0;
-                self.last_healthy_present_ms = Some(now_ms);
                 // A successful local present is useful for liveness, but has no
                 // game surface, plane identity or per-frame presentation feedback.
                 if self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
@@ -390,6 +386,7 @@ impl ScanoutWatchdog {
 
                 SwapchainRecoveryAction::None
             }
+            #[cfg(test)]
             PresentOutcome::Suboptimal | PresentOutcome::OutOfDate => {
                 self.consecutive_recreate_events =
                     self.consecutive_recreate_events.saturating_add(1);
@@ -424,6 +421,7 @@ impl ScanoutWatchdog {
                     SwapchainRecoveryAction::BackoffMs(RECREATE_BACKOFF_SCHEDULE_MS[step_idx])
                 }
             }
+            #[cfg(test)]
             PresentOutcome::DeviceLost => {
                 self.record_drop();
                 if !self.safe_refresh_60hz_active {
@@ -433,6 +431,7 @@ impl ScanoutWatchdog {
                     SwapchainRecoveryAction::RecreateNow
                 }
             }
+            #[cfg(test)]
             PresentOutcome::BlankFrameDetected => {
                 self.explicit_blank = true;
                 self.record_drop();
@@ -497,12 +496,6 @@ impl ScanoutWatchdog {
         }
     }
 
-    /// Clears the 60Hz safe-refresh latch after an explicit mode restoration.
-    #[allow(dead_code)]
-    pub(crate) fn clear_safe_refresh_fallback(&mut self) {
-        self.safe_refresh_60hz_active = self.config.target_refresh_hz <= 60;
-    }
-
     fn record_drop(&mut self) {
         self.dropped_frames = self.dropped_frames.saturating_add(1);
         self.current_drop_streak = self.current_drop_streak.saturating_add(1);
@@ -514,7 +507,7 @@ impl ScanoutWatchdog {
 
 /// Classification of a real Odin 3 display / `msm_dpu` / MIPI DSI / DRM kernel
 /// error detected in `dmesg`.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DpuFaultKind {
     /// Display Pipeline Unit hardware underrun.
@@ -531,8 +524,8 @@ pub(crate) enum DpuFaultKind {
     DpuDriverError,
 }
 
-/// Single classified kernel log finding produced by [`PanelDpuLogAudit`].
-#[allow(dead_code)]
+/// Single classified kernel log finding produced by `PanelDpuLogAudit` (test audit).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DpuLogFinding {
     pub line_number: usize,
@@ -542,14 +535,14 @@ pub(crate) struct DpuLogFinding {
 
 /// Aggregate result of auditing a kernel `dmesg` buffer against the
 /// `ZERO_PANEL_DPU_ERRORS` verification contract.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PanelDpuAuditReport {
     pub lines_scanned: usize,
     pub findings: Vec<DpuLogFinding>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl PanelDpuAuditReport {
     /// Returns `true` iff zero real panel/DPU/DSI/DRM kernel errors were found.
     pub(crate) fn zero_panel_dpu_errors(&self) -> bool {
@@ -559,10 +552,10 @@ impl PanelDpuAuditReport {
 
 /// Kernel `dmesg` auditor enforcing the `ZERO_PANEL_DPU_ERRORS` verification
 /// contract on Odin 3 `msm_dpu`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct PanelDpuLogAudit;
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl PanelDpuLogAudit {
     /// Classifies a single kernel `dmesg` line.
     ///
@@ -644,12 +637,12 @@ impl PanelDpuLogAudit {
 }
 
 /// Convenience wrapper for [`PanelDpuLogAudit::classify_kernel_dmesg_line`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn classify_kernel_dmesg_line(line: &str) -> Option<DpuFaultKind> {
     PanelDpuLogAudit::classify_kernel_dmesg_line(line)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_display_subsystem_line(lower: &str) -> bool {
     const MARKERS: &[&str] = &[
         "msm_dpu",
@@ -683,7 +676,7 @@ fn is_display_subsystem_line(lower: &str) -> bool {
         || contains_word(lower, "panel")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_benign_zero_error_status(lower: &str) -> bool {
     const ZERO_STATUS: &[&str] = &[
         "0 errors",
@@ -701,12 +694,12 @@ fn is_benign_zero_error_status(lower: &str) -> bool {
     ZERO_STATUS.iter().any(|s| lower.contains(s))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn has_timeout_indicator(lower: &str) -> bool {
     lower.contains("timed out") || contains_word(lower, "timeout")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn has_generic_fault_indicator(lower: &str, has_drm_error_tag: bool) -> bool {
     has_drm_error_tag
         || has_timeout_indicator(lower)
@@ -724,7 +717,7 @@ fn has_generic_fault_indicator(lower: &str, has_drm_error_tag: bool) -> bool {
         || lower.contains("warn_on")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_vblank_timeout(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_vblank_related = lower.contains("vblank")
         || lower.contains("flip_done")
@@ -739,7 +732,7 @@ fn is_vblank_timeout(lower: &str, has_drm_error_tag: bool) -> bool {
         || (lower.contains("vblank") && (contains_word(lower, "failed") || contains_word(lower, "error")))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_dpu_underrun(lower: &str, has_drm_error_tag: bool) -> bool {
     if !lower.contains("underrun") {
         return false;
@@ -754,7 +747,7 @@ fn is_dpu_underrun(lower: &str, has_drm_error_tag: bool) -> bool {
     true
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_dsi_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_dsi = lower.contains("msm_dsi")
         || lower.contains("dsi_")
@@ -777,7 +770,7 @@ fn is_dsi_error(lower: &str, has_drm_error_tag: bool) -> bool {
         || contains_word(lower, "nak")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_panel_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_panel = lower.contains("panel-")
         || lower.contains("panel:")
@@ -794,7 +787,7 @@ fn is_panel_error(lower: &str, has_drm_error_tag: bool) -> bool {
         || contains_word(lower, "dead")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_drm_atomic_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_drm_atomic = lower.contains("[drm")
         || lower.contains("drm_")
@@ -815,7 +808,7 @@ fn is_drm_atomic_error(lower: &str, has_drm_error_tag: bool) -> bool {
     has_atomic_context && has_generic_fault_indicator(lower, has_drm_error_tag)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_general_dpu_error(lower: &str, has_drm_error_tag: bool) -> bool {
     let is_dpu = lower.contains("msm_dpu")
         || lower.contains("dpu_")
@@ -834,7 +827,7 @@ fn is_general_dpu_error(lower: &str, has_drm_error_tag: bool) -> bool {
 /// Checks whether `word` occurs in `haystack` bounded by non-alphanumeric
 /// ASCII characters (or string edges), avoiding substring false positives like
 /// `"change"` matching `"hang"` or `"default"` matching `"fault"`.
-#[allow(dead_code)]
+#[cfg(test)]
 fn contains_word(haystack: &str, word: &str) -> bool {
     if word.is_empty() || word.len() > haystack.len() {
         return false;

@@ -216,6 +216,10 @@ impl Check {
             || (self.issue == Some(Issue::Platform) && self.source.is_some()))
     }
 
+    fn reset_still_current(&self, fresh: &Self, current: &Option<String>) -> bool {
+        self.can_reset_pin() && self.choice == *current && self == fresh && fresh.source.is_some()
+    }
+
     fn prefer_choice(&self, choice: Option<&str>) -> bool {
         if self.can_reset_pin() { return false; } // The visible Reset row owns initial focus.
         if self.issue.is_some() { return choice.is_none(); }
@@ -588,7 +592,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             let reset_id = visit.with("reset-to-automatic");
             bp.preferred = Some(reset_id);
             if row(bp, ui, f, y, reset_id, icons::RESTORE, t!("Reset to Automatic"), "") {
-                if reset_to_automatic_with(&mut picker.saved, || {
+                // The named tool may have reappeared, the pin changed, or the SD
+                // library disappeared since this panel opened. Never clear a stale view.
+                let current = client::app_proton(id);
+                let fresh = Check::read(id, source(bp, f, id, dir), current.clone());
+                if !picker.saved.reset_still_current(&fresh, &current) {
+                    refresh = true;
+                } else if reset_to_automatic_with(&mut picker.saved, || {
                     client::runtime_config::set_compat_tool(id, None).is_ok()
                 }) {
                     refresh = true;
@@ -714,6 +724,19 @@ mod tests {
         assert_eq!(route(None, Some((false, true))), Route::Default);
         assert_eq!(route(Some(client::DEFAULT_PROTON), None), Route::Default);
         assert_eq!(route(Some("custom"), None), Route::Named("custom"));
+    }
+
+    #[test]
+    fn removed_card_disallows_a_reset_from_an_old_missing_tool_banner() {
+        let pin = Some("GE-On-Card".to_owned());
+        let saved = Check { choice: pin.clone(), tool: None, runtime: None,
+            linux: false, issue: Some(Issue::Missing), source: None };
+        let detached = Check::read(17, Err(storage_issue(StorageError::Unavailable)), pin.clone());
+        assert!(saved.can_reset_pin());
+        assert_eq!(detached.issue, Some(Issue::Library));
+        assert!(!saved.reset_still_current(&detached, &pin));
+        assert!(!detached.can_apply());
+        assert_eq!(detached.choice, pin);
     }
 
     #[test]

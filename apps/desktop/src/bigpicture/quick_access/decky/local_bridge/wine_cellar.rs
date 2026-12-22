@@ -37,6 +37,23 @@ pub(super) const WRITE_ENV: &str = "AURORA_DECKY_WINE_CELLAR_WRITE";
 /// Fixed loopback endpoint for the verified Wine Cellar FEX backend (`P05a`).
 pub(super) const BACKEND_ADDR: &str = "127.0.0.1:8887";
 impl super::super::inventory::Plugin {
+    /// Explicit native-panel inspection. No plugin receives this diagnostic and
+    /// a suggested fallback is never applied, persisted or launched.
+    pub(in super::super) fn wine_cellar_default_diagnostic(&self) -> Option<String> {
+        declaration::candidate(self)?;
+        let Some(root) = local::find_steam_root() else {
+            return Some(t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.").into());
+        };
+        let installed = installed_tools(None, Some(&root));
+        let detected = detect_global_default_tool(Some(&root), client::proton_override().as_deref(), &installed);
+        Some(match detected.warning {
+            Some(error) => error.actionable_warning(),
+            None => detected.display_name
+                .map(|name| format!("{}: {}", t!("Default Proton"), sanitize_tool_label(&name)))
+                .unwrap_or_else(|| t!("No compatible Proton installation was found. Check the library drive and installed tools.").into()),
+        })
+    }
+
     /// Navigation help only; seeing this hint never proves a live connection
     /// or grants access to the endpoint.
     pub(in super::super) fn wine_cellar_retry_hint(&self) -> Option<String> {
@@ -483,7 +500,6 @@ pub(super) struct CompatToolRemovalBlocked {
 
 /// Localized error for an invalid or missing compatibility tool selection that
 /// leaves original Steam VDF configs completely untouched.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LocalizedToolError {
     pub requested: String,
@@ -545,7 +561,6 @@ impl LocalizedToolError {
 }
 
 /// Source from which the global default compatibility tool was detected read-only (`P05b.06`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GlobalDefaultSource {
     /// Explicit Aurora global override (`client::proton_override()`).
@@ -559,7 +574,6 @@ pub(super) enum GlobalDefaultSource {
 }
 
 /// Result of read-only global default compatibility tool detection (`P05b.06`).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GlobalDefaultDetection {
     pub source: GlobalDefaultSource,
@@ -820,7 +834,6 @@ fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
 /// Audit `<steam_root>/compatibilitytools.d` directory entries strictly read-only,
 /// rejecting symlinks, non-directories, unsafe names, broken VDF layouts, and
 /// folders missing a valid regular `proton` launcher script.
-#[allow(dead_code)]
 pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, CompatWriteError> {
     let compat_root = match verified_compat_tools_dir(steam_root) {
         Ok(dir) => dir,
@@ -1301,7 +1314,6 @@ pub(super) fn removal_protection_notice_for(
 /// `CompatToolMapping["0"]`, and finally the automatic installed fallback.
 ///
 /// Never mutates Steam `config.vdf` or `compatibilitytools.d`.
-#[allow(dead_code)]
 pub(super) fn detect_global_default_tool(
     steam_root: Option<&Path>,
     aurora_override: Option<&str>,
@@ -1378,7 +1390,6 @@ pub(super) fn detect_global_default_tool(
 
 /// Validate a compatibility tool selection read-only and return a clear
 /// localized error when missing or invalid, without mutating Steam VDF files.
-#[allow(dead_code)]
 pub(super) fn validate_tool_selection_localized(
     installed: &[CompatToolEntry],
     requested: &str,

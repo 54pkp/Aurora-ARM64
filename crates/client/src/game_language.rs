@@ -343,6 +343,16 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_simplified_chinese_then_following_the_mount_is_reversible() {
+        let app = title(&["japanese", "schinese", "tchinese"]);
+        for ui in ["japanese", "zh-Hant", "zh-CN", "english"] {
+            assert_eq!(resolve(Some(&app), "zh-Hans-CN", Some("japanese"), Some(ui)).current, "schinese");
+            assert_eq!(resolve(Some(&app), "", Some("japanese"), Some(ui)).current, "japanese");
+            assert_eq!(for_runtime(Some(&app), Some("japanese"), Some(ui)).current, "japanese");
+        }
+    }
+
+    #[test]
     fn ui_changes_never_replace_explicit_or_manifest_only_game_language() {
         let app = title(&["english", "schinese", "japanese"]);
         for ui in ["english", "zh-CN", "japanese"] {

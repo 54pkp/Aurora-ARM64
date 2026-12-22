@@ -2,7 +2,9 @@
 //! probes, subscriptions, or user configuration writes are made here.
 use crate::bigpicture::{Frame, Playback, screens};
 use crate::builtin::library::Library;
-use model::{AppId, InstallState, SteamId};
+use model::{AppId, InstallState};
+#[cfg(test)]
+use model::SteamId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1108,7 +1110,7 @@ impl RunningGameContext {
 /// per-app state while a single identified game is running, or ambiguous
 /// when multiple/unidentified processes are active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by P02a.07 game-exit context restore and unit tests.
+#[cfg(test)]
 pub(super) enum TargetState {
     Global,
     RunningApp(AppId),
@@ -1120,7 +1122,7 @@ pub(super) enum TargetState {
 /// active in the same epoch; immediately invalidated on game exit, game
 /// switch, account switch, or plugin close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) struct PerAppOverrideScope {
     pub app_id: AppId,
     pub epoch: u64,
@@ -1129,7 +1131,7 @@ pub(super) struct PerAppOverrideScope {
 /// Outcome of restoring global/home target state when a running game exits
 /// (`running_app: Some(id) -> None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) struct GameExitRestore {
     pub previous_app_id: Option<AppId>,
     pub restored_epoch: u64,
@@ -1139,7 +1141,7 @@ pub(super) struct GameExitRestore {
 
 /// Verify that a serialized Decky context snapshot represents clean
 /// global/home state with no active running game.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn is_global_home_snapshot(snapshot: &Value) -> bool {
     snapshot.get("readOnly") == Some(&Value::Bool(true))
         && snapshot.get("game").is_some_and(Value::is_null)
@@ -1162,7 +1164,7 @@ pub(super) fn is_global_home_snapshot(snapshot: &Value) -> bool {
 /// stale per-app override keys while preserving safe global fields
 /// (`readOnly`, `language`, `locale`, `screen`, `apps`, `account`,
 /// `loginStore`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn restore_global_snapshot(previous: &Value) -> Value {
     let language = previous
         .get("language")
@@ -1195,7 +1197,7 @@ pub(super) fn restore_global_snapshot(previous: &Value) -> Value {
 /// playback target, selected detail-page game, and signed-in account state.
 /// Any change invalidates active subscriptions and in-flight RPC generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by D03 game-switch isolation guards and unit tests.
+#[cfg(test)]
 pub(super) struct GameScope {
     pub playback: Playback,
     pub detail: Option<AppId>,
@@ -1203,7 +1205,7 @@ pub(super) struct GameScope {
     pub logged_in: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl GameScope {
     pub(super) fn from_state(playback: Playback, detail: Option<AppId>, state: &client::State) -> Self {
         let logged_in = state.steam_id != 0 && matches!(state.phase, client::state::Phase::LoggedIn);
@@ -1345,7 +1347,7 @@ impl GameScope {
 
 /// Epoch-bound handle for a plugin subscription tied to a single `GameScope`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) struct SubscriptionToken {
     pub id: u64,
     pub epoch: u64,
@@ -1357,7 +1359,7 @@ pub(super) struct SubscriptionToken {
 /// approvals so slow replies from game A can never write or display against
 /// game B.
 #[derive(Debug)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) struct ContextTracker {
     epoch: u64,
     scope: Option<GameScope>,
@@ -1367,7 +1369,7 @@ pub(super) struct ContextTracker {
     next_sub: u64,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl ContextTracker {
     pub(super) fn new() -> Self {
         Self {

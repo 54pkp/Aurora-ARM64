@@ -6959,6 +6959,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
             bp.preferred = Some(id);
+            ui.ctx().request_repaint();
         }
     }
     if total_pages > 1 {
@@ -7034,6 +7035,152 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         else { d.remove::<super::steam_skin_store_extra::WishlistPageFocus>(focus_key); }
     });
     y - top + 60.0 * s
+}
+
+// A selection carries only a buyer-facing price and the identity needed for a read.
+#[derive(Clone, Copy)]
+struct MarketPreviewRow<'a> { buyer: u64, currency: i32, app: AppId, hash: &'a str }
+
+impl MarketPreviewRow<'_> {
+    fn retry_id(self, owner: model::SteamId, row_id: Id) -> Id {
+        Id::unique(("bp-market-fee-retry", owner, row_id, self.app, self.hash, self.currency))
+    }
+}
+
+fn market_history_buyer(entry: &model::MarketHistoryEntry) -> u64 {
+    // Sold history records the seller's receipt, not the historical buyer gross.
+    match entry.kind {
+        model::MarketHistoryKind::Listed | model::MarketHistoryKind::Cancelled
+        | model::MarketHistoryKind::Purchased => entry.price,
+        _ => 0,
+    }
+}
+
+fn market_preview_index(rows: impl Iterator<Item = (usize, bool, bool)>) -> Option<usize> {
+    let mut first_visible = None;
+    for (i, has_focus, visible) in rows {
+        if has_focus { return Some(i); }
+        if visible && first_visible.is_none() { first_visible = Some(i); }
+    }
+    first_visible
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarketReadKey { owner: model::SteamId, app: AppId, hash: String, currency: i32 }
+
+#[derive(Clone, Default)]
+struct MarketQuoteReads {
+    recent: std::collections::VecDeque<(MarketReadKey, f64)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum MarketRead { Send, Wait(f64), Hold }
+
+impl MarketQuoteReads {
+    // Remember attempted reads, including missing/error replies. A repaint, skin
+    // switch or focus bounce cannot resubmit them. A deliberate retry is rate-limited.
+    fn claim(&mut self, key: MarketReadKey, now: f64, retry: bool) -> MarketRead {
+        const ITEM_RETRY: f64 = 5.0;
+        const GLOBAL_GAP: f64 = 1.0;
+        if !now.is_finite() { return MarketRead::Hold; }
+        let old = self.recent.iter().position(|(k, _)| *k == key);
+        if let Some(i) = old {
+            if !retry || now - self.recent[i].1 < ITEM_RETRY { return MarketRead::Hold; }
+        }
+        if let Some((_, last)) = self.recent.back() {
+            let elapsed = now - last;
+            if elapsed < 0.0 { return MarketRead::Hold; }
+            if elapsed < GLOBAL_GAP { return MarketRead::Wait(GLOBAL_GAP - elapsed); }
+        }
+        if let Some(i) = old { self.recent.remove(i); }
+        if self.recent.len() >= 64 { self.recent.pop_front(); }
+        self.recent.push_back((key, now));
+        MarketRead::Send
+    }
+}
+
+fn market_fee_card(bp: &mut BigPicture, ui: &Ui, f: &Frame, row_id: Id,
+    row: MarketPreviewRow<'_>, left: f32, width: f32, y: f32, steam: bool) -> f32 {
+    use super::steam_skin::SpPalette;
+    use super::steam_skin_store_extra::MarketFeeGate as Gate;
+    let state = &f.app.state;
+    let owner = state.steam_id;
+    let gate = if f.app.demo || state.account == "demo" {
+        Gate::Missing { retry: false }
+    } else {
+        crate::builtin::inventory::Inventory::listing_preview_gate(state, row.app, row.hash, row.currency)
+    };
+    let fee = (gate == Gate::ReviewOnly).then(|| {
+        let rules = state.market_fee_rules(row.app, row.hash)?;
+        client::market::checked_seller_fee_preview(row.buyer, state.market_currency(), None, Some(&rules))
+            .ok().filter(|quote| quote.buyer_pays == row.buyer)
+    }).flatten();
+    let line = if let Some(q) = fee {
+        // A verified zero component is zero, not an unavailable price.
+        let money = |n: u64| format!("{} {}.{:02}", model::currency(row.currency).0, n / 100, n % 100);
+        format!("{}: {}   |   {}: {}   |   {}: {}   |   {}: {}",
+            t!("Buyer pays"), money(q.buyer_pays), t!("You receive"), money(q.you_receive),
+            t!("Steam fee"), money(q.steam_fee), t!("Game fee"), money(q.game_fee))
+    } else if gate != Gate::Restricted && state.market_currency() != Some(row.currency) {
+        Gate::wallet_unavailable_reason().to_owned()
+    } else { gate.reason().unwrap_or_else(|| t!("Market fees unavailable. Selling is disabled.")).to_owned() };
+    let s = f.s;
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, 56.0 * s));
+    if steam {
+        let rr = paint::radius(6.0 * s);
+        ui.painter().rect_filled(rect, rr, SpPalette::GREYNEUTRAL_6);
+        ui.painter().rect_stroke(rect, rr, egui::Stroke::new(s, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+    }
+    paint::line(ui.painter(), pos2(left + 16.0 * s, rect.center().y), Align2::LEFT_CENTER,
+        &line, w::font_medium(15.5 * s), if steam { SpPalette::GREYNEUTRAL_12 } else { f.t.text },
+        (width - 32.0 * s).max(1.0));
+    let mut bottom = rect.bottom() + 10.0 * s;
+    if gate == (Gate::Missing { retry: true }) {
+        let (r, hit) = button(bp, ui, f, row.retry_id(owner, row_id), pos2(left, bottom), 0.0,
+            Some(icons::REFRESH), t!("Retry"), Kind::Secondary, None);
+        bottom = r.bottom() + 10.0 * s;
+        // Validate the live item and wallet again. This sole command factory
+        // emits a full read with the live country and has no transaction path.
+        if state.market_currency() == Some(row.currency)
+            && let Some(read) = Gate::retry_quote(state, owner, row.app, row.hash, None, false, false) {
+            let key = MarketReadKey { owner, app: row.app, hash: row.hash.to_owned(), currency: row.currency };
+            let decision = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<MarketQuoteReads>(
+                Id::unique("bp-market-fee-reads")).claim(key, f.now, hit.activated));
+            match decision {
+                MarketRead::Send => { f.app.client.send(read); ui.ctx().request_repaint(); }
+                MarketRead::Wait(seconds) => ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(seconds)),
+                MarketRead::Hold => {}
+            }
+        }
+    }
+    bottom
+}
+
+// Choose before layout so AuroraDefault can put the card immediately below
+// the selected row, rather than below the entire market list. Retry retains its row.
+fn default_market_rows<'a, T>(bp: &mut BigPicture, ui: &Ui, f: &Frame, entries: &'a [T],
+    top: f32, left: f32, width: f32, icon: &str,
+    identify: impl Fn(usize, &'a T) -> (Id, MarketPreviewRow<'a>),
+    describe: impl Fn(&T) -> (String, String)) -> f32 {
+    let s = f.s;
+    let row_rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+    let clip = ui.clip_rect().intersect(f.view);
+    let owner = f.app.state.steam_id;
+    let selected = market_preview_index(entries.iter().enumerate().map(|(i, entry)| {
+        let (id, row) = identify(i, entry);
+        let current = bp.focus.current;
+        (i, current == Some(id) || current == Some(row.retry_id(owner, id)),
+            row_rect(top + i as f32 * 82.0 * s).intersect(clip).is_positive())
+    }));
+    let mut y = top;
+    for (i, entry) in entries.iter().enumerate() {
+        let (id, row) = identify(i, entry);
+        let (label, price) = describe(entry);
+        compact_row(bp, ui, f, id, row_rect(y), icon, &label, &price);
+        y += 82.0 * s;
+        if selected == Some(i) { y = market_fee_card(bp, ui, f, id, row, left, width, y, false); }
+    }
+    y
 }
 
 // Read-only Community Market view in Big Picture: Buy Orders, Transaction History, and Active Listings.
@@ -7116,7 +7263,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                     for entry in history.entries.iter().skip(start).take(STEAM_MARKET_PAGE_SIZE) {
                         let (title, price) = market_history_summary(entry);
                         row_owned.push((title, price, market_history_kind_label(entry.kind).to_string(), false));
-                        row_prices.push((entry.price, entry.currency, entry.app_id, entry.market_hash_name.clone()));
+                        row_prices.push((market_history_buyer(entry), entry.currency, entry.app_id, entry.market_hash_name.clone()));
                     }
                     if row_owned.is_empty() {
                         SteamMarketStatus::Empty(t!("No market history yet"))
@@ -7195,15 +7342,14 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             bp.replace_top(Page::Market(MarketTab::Listings), f.now);
             return layout.panel.bottom() - top + 24.0 * s;
         }
+        let displayed_page = page;
         let mut row_specs: Vec<ssse::MarketListingRowSpec<'_>> = Vec::with_capacity(row_owned.len());
-        let mut focused_row_idx: Option<usize> = None;
         for (i, (item_name, listing_price, status, highlight)) in row_owned.iter().enumerate() {
             let focused = layout
                 .row_rects
                 .get(i)
                 .is_some_and(|r| bp.focus.item(ui, Id::unique(("bp-market-steam-row", tab, page, i)), *r, clip, Place::Page).focused);
             if focused {
-                focused_row_idx = Some(i);
                 bp.focus.hide_ring();
             }
             row_specs.push(ssse::MarketListingRowSpec {
@@ -7364,52 +7510,21 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
         }
         ui.ctx().data_mut(|d| d.insert_temp(page_key, page));
 
-        // Read-only seller fee preview for the focused (or first visible) market item.
-        if let Some(preview_idx) = focused_row_idx.or_else(|| (!row_prices.is_empty()).then_some(0))
-            && let Some(&(buyer_price, currency, app_id, ref hash)) = row_prices.get(preview_idx)
-            && buyer_price > 0
-        {
-            // A wallet-wide default is not evidence for this listing. Only
-            // an authenticated item quote in the same live currency can supply a preview.
-            let rules = f.app.state.market_fee_rules(app_id, hash);
-            let gate = crate::builtin::inventory::Inventory::listing_preview_gate(&f.app.state, app_id, hash, currency);
-            let fee = rules.filter(|_| gate == ssse::MarketFeeGate::ReviewOnly)
-                .map(|r| client::market::preview_seller_fees(buyer_price, r.game_default, &r));
-            let card_rect = Rect::from_min_size(
-                pos2(layout.panel.left(), footer_y),
-                vec2(layout.panel.width(), 56.0 * s),
-            );
-            let rr = paint::radius(6.0 * s);
-            ui.painter().rect_filled(card_rect, rr, SpPalette::GREYNEUTRAL_6);
-            ui.painter().rect_stroke(
-                card_rect,
-                rr,
-                egui::Stroke::new(1.0 * s, SpPalette::GREYNEUTRAL_8),
-                egui::StrokeKind::Inside,
-            );
-            let line = if let Some(fee) = fee { format!(
-                "{}: {}   ·   {}: {}   ·   {}: {}   ·   {}: {}",
-                t!("Buyer pays"),
-                market_money(fee.buyer_pays, currency),
-                t!("You receive"),
-                market_money(fee.you_receive, currency),
-                t!("Steam fee"),
-                market_money(fee.steam_fee, currency),
-                t!("Game fee"),
-                market_money(fee.game_fee, currency),
-            ) } else if gate != ssse::MarketFeeGate::Restricted && f.app.state.market_currency() != Some(currency) {
-                ssse::MarketFeeGate::wallet_unavailable_reason().to_owned()
-            } else { gate.reason().unwrap_or_else(|| t!("Market fees unavailable. Selling is disabled.")).to_owned() };
-            paint::line(
-                ui.painter(),
-                pos2(card_rect.left() + 16.0 * s, card_rect.center().y),
-                Align2::LEFT_CENTER,
-                &line,
-                w::font_medium(15.5 * s),
-                SpPalette::GREYNEUTRAL_12,
-                (card_rect.width() - 32.0 * s).max(80.0),
-            );
-            footer_y = card_rect.bottom() + 14.0 * s;
+        let owner = f.app.state.steam_id;
+        let quote_row = |i: usize| {
+            let (buyer, currency, app, hash) = &row_prices[i];
+            (Id::unique(("bp-market-steam-row", tab, displayed_page, i)),
+             MarketPreviewRow { buyer: *buyer, currency: *currency, app: *app, hash: hash.as_str() })
+        };
+        let current = bp.focus.current;
+        let preview_idx = market_preview_index(layout.row_rects.iter().take(row_prices.len()).enumerate().map(|(i, rect)| {
+            let (id, row) = quote_row(i);
+            (i, current == Some(id) || current == Some(row.retry_id(owner, id)), rect.intersect(clip.intersect(f.view)).is_positive())
+        }));
+        // Paging changes at the footer; do not request an old row for the new page.
+        if page == displayed_page && let Some(i) = preview_idx {
+            let (id, row) = quote_row(i);
+            footer_y = market_fee_card(bp, ui, f, id, row, layout.panel.left(), layout.panel.width(), footer_y, true);
         }
 
         return footer_y - top + 24.0 * s;
@@ -7485,12 +7600,10 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 if data.buy_orders.is_empty() {
                     heading(ui, f, &mut y, t!("No buy orders right now"));
                 } else {
-                    for (i, order) in data.buy_orders.iter().enumerate() {
-                        let (title, price) = market_buy_order_summary(order);
-                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
-                        compact_row(bp, ui, f, Id::unique(("bp-market-order", i, order.order_id)), rect, icons::TAG, &title, &price);
-                        y += 82.0 * s;
-                    }
+                    y = default_market_rows(bp, ui, f, &data.buy_orders, y, left, width, icons::TAG,
+                        |i, o| (Id::unique(("bp-market-order", i, o.order_id)),
+                            MarketPreviewRow { buyer: o.price, currency: o.currency, app: o.app_id, hash: &o.market_hash_name }),
+                        market_buy_order_summary);
                 }
             }
         },
@@ -7506,12 +7619,10 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 if history.entries.is_empty() {
                     heading(ui, f, &mut y, t!("No market history yet"));
                 } else {
-                    for (i, entry) in history.entries.iter().enumerate() {
-                        let (title, price) = market_history_summary(entry);
-                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
-                        compact_row(bp, ui, f, Id::unique(("bp-market-hist", i, &entry.event_id)), rect, icons::CLOCK, &title, &price);
-                        y += 82.0 * s;
-                    }
+                    y = default_market_rows(bp, ui, f, &history.entries, y, left, width, icons::CLOCK,
+                        |i, e| (Id::unique(("bp-market-hist", i, &e.event_id)),
+                            MarketPreviewRow { buyer: market_history_buyer(e), currency: e.currency, app: e.app_id, hash: &e.market_hash_name }),
+                        market_history_summary);
                 }
             }
         },
@@ -7527,16 +7638,15 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                 if data.listings.is_empty() {
                     heading(ui, f, &mut y, t!("Nothing on the market"));
                 } else {
-                    for (i, l) in data.listings.iter().enumerate() {
-                        let price = if l.amount > 1 && l.buyer_pays > 0 {
-                            format!("{} × {}", l.amount, market_money(l.buyer_pays, l.currency))
-                        } else {
-                            market_money(l.buyer_pays, l.currency)
-                        };
-                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
-                        compact_row(bp, ui, f, Id::unique(("bp-market-list", i, l.listing_id)), rect, icons::STOREFRONT, &l.name, &price);
-                        y += 82.0 * s;
-                    }
+                    y = default_market_rows(bp, ui, f, &data.listings, y, left, width, icons::STOREFRONT,
+                        |i, l| (Id::unique(("bp-market-list", i, l.listing_id)),
+                            MarketPreviewRow { buyer: l.buyer_pays, currency: l.currency, app: l.app_id, hash: &l.market_hash_name }),
+                        |l| {
+                            let price = if l.amount > 1 && l.buyer_pays > 0 {
+                                format!("{} \u{00d7} {}", l.amount, market_money(l.buyer_pays, l.currency))
+                            } else { market_money(l.buyer_pays, l.currency) };
+                            (l.name.clone(), price)
+                        });
                 }
             }
         },
@@ -11944,6 +12054,47 @@ mod steam_skin_screens_tests {
         }
         assert_eq!(take_wishlist_focus(&mut Some(ticket), 7, view, 21, false, &[32]),
             Some(Id::unique(("bp-wish-row", 32u32))));
+    }
+
+    #[test]
+    fn w35_preview_tracks_focused_row_or_first_visible_and_retains_retry() {
+        assert_eq!(market_preview_index([(0,false,false),(1,false,true),(2,true,false)].into_iter()), Some(2));
+        assert_eq!(market_preview_index([(0,false,false),(1,false,true),(2,false,true)].into_iter()), Some(1));
+        assert_eq!(market_preview_index([(0,false,false)].into_iter()), None);
+        let row = MarketPreviewRow { buyer: 115, app: 7, hash: "fixture", currency: 23 };
+        let id = Id::unique(("listing", 1));
+        assert_ne!(row.retry_id(9, id), row.retry_id(10, id));
+        assert_ne!(row.retry_id(9, id), row.retry_id(9, Id::unique(("listing", 2))));
+        assert_ne!(row.retry_id(9, id), MarketPreviewRow { currency: 1, ..row }.retry_id(9, id));
+    }
+
+    #[test]
+    fn w35_read_claims_deduplicate_repaints_throttle_and_isolate_quote_identity() {
+        let key = MarketReadKey { owner: 9, app: 7, hash: "fixture".to_owned(), currency: 23 };
+        let mut q = MarketQuoteReads::default();
+        assert_eq!(q.claim(key.clone(), 0.0, false), MarketRead::Send);
+        assert_eq!(q.claim(key.clone(), 0.1, false), MarketRead::Hold);
+        assert_eq!(q.claim(key.clone(), 1.1, true), MarketRead::Hold);
+        let other = MarketReadKey { owner: 10, ..key.clone() };
+        assert_eq!(q.claim(other.clone(), 0.5, false), MarketRead::Wait(0.5));
+        assert_eq!(q.claim(other, 1.0, false), MarketRead::Send);
+        assert_eq!(q.claim(MarketReadKey { app: 8, ..key.clone() }, 2.0, false), MarketRead::Send);
+        assert_eq!(q.claim(MarketReadKey { hash: "another".into(), ..key.clone() }, 3.0, false), MarketRead::Send);
+        assert_eq!(q.claim(MarketReadKey { currency: 1, ..key.clone() }, 4.0, false), MarketRead::Send);
+        assert_eq!(q.claim(key.clone(), 5.0, true), MarketRead::Send);
+        assert_eq!(q.claim(key.clone(), 55.0, false), MarketRead::Hold);
+        assert_eq!(q.claim(key.clone(), f64::NAN, true), MarketRead::Hold);
+        for i in 0..100 {
+            assert_eq!(q.claim(MarketReadKey { app: 100+i, ..key.clone() }, 100.0+i as f64, false), MarketRead::Send);
+        }
+        assert_eq!(q.recent.len(), 64);
+    }
+
+    #[test]
+    fn w35_sold_receipt_is_not_a_buyer_quote() {
+        let entry = model::MarketHistoryEntry { price: 100, kind: model::MarketHistoryKind::Sold, ..Default::default() };
+        assert_eq!(market_history_buyer(&entry), 0);
+        assert_eq!(market_history_buyer(&model::MarketHistoryEntry { kind: model::MarketHistoryKind::Purchased, ..entry }), 100);
     }
 
     #[test]

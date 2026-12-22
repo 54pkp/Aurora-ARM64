@@ -1216,6 +1216,13 @@ impl Store {
             ctx.toast(t!("Store region or currency changed. Review your cart again."));
             return;
         }
+        // Revoke before region lookups as well as before a cart mutation.
+        if self.gift.is_some() && purchase_review_interrupted(ui) {
+            if let Some(source) = self.gift.take().and_then(|g| g.source) {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
+            return;
+        }
         // A relationship change can arrive without a cart or link event.
         if let Some(g) = &mut self.gift
             && let Some(id) = g.to
@@ -1563,10 +1570,13 @@ impl StoreLink {
 
 // Treat focus loss as cancellation even if focus returned in the same frame.
 fn purchase_review_interrupted(ui: &Ui) -> bool {
-    ui.input(|i| i.key_pressed(egui::Key::Escape)
-        || !i.viewport().focused.unwrap_or(i.raw.focused)
-        || i.viewport().minimized == Some(true)
-        || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+    ui.input(|i| review_interrupted(i.key_pressed(egui::Key::Escape), i.raw.focused,
+        i.viewport().focused, i.viewport().minimized,
+        i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))))
+}
+
+fn review_interrupted(escape: bool, focused: bool, viewport: Option<bool>, minimized: Option<bool>, lost: bool) -> bool {
+    escape || !focused || viewport == Some(false) || minimized == Some(true) || lost
 }
 
 fn confirm_cart_browser(
@@ -1602,6 +1612,25 @@ mod cart_review_tests {
         assert_eq!(state.cart.as_ref().unwrap().len(), 0);
         assert!(Arc::ptr_eq(&ticket, &state.cart_ticket().unwrap()));
         assert_eq!(super::StoreLink::Refund.url(), "https://help.steampowered.com/en/wizard/HelpWithPurchase");
+    }
+
+    #[test]
+    fn purchase_gift_refund_interruption_revokes_simultaneous_confirmation() {
+        use super::review_interrupted;
+        let live = Arc::new(());
+        for interrupted in [
+            review_interrupted(true, true, None, None, false),
+            review_interrupted(false, false, Some(true), None, false),
+            review_interrupted(false, true, Some(false), None, false),
+            review_interrupted(false, true, None, Some(true), false),
+            review_interrupted(false, true, Some(true), Some(false), true),
+        ] {
+            let mut pending = Some(live.clone());
+            assert!(interrupted);
+            assert!(!confirm_cart_browser(&mut pending, Some(live.clone()), true, interrupted));
+            assert!(!confirm_cart_browser(&mut pending, Some(live.clone()), true, false));
+        }
+        assert!(!review_interrupted(false, true, None, None, false));
     }
 
     #[test]

@@ -225,11 +225,23 @@ pub(crate) fn detect_framegen_live() -> FrameGenSnapshot {
 /// includes native frames; it is not the FPS of generated frames alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct LayerReport {
-    // The producer, not a reader-side mtime heuristic, identifies the launch.
+    // Cache ownership is always the current launch; legacy producers also need a trusted file window.
     launch: (model::AppId, u64),
+    legacy: bool,
+    pub sgsr_active: Option<bool>,
+    pub render_size: Option<(u32, u32)>,
+    pub output_size: Option<(u32, u32)>,
     pub native_mfps: Option<u32>,
     pub output_mfps: Option<u32>,
     pub generated_count: Option<u64>,
+}
+
+impl LayerReport {
+    pub(super) fn upscale(self) -> crate::bigpicture::perf_hud_layout::UpscaleReadout {
+        crate::bigpicture::perf_hud_layout::UpscaleReadout {
+            active: self.sgsr_active, render: self.render_size, output: self.output_size,
+        }
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -239,7 +251,14 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
     let report: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let expected = app.to_string();
     if report.get("app_id")?.as_str()? != expected.as_str() { return None; }
-    if report.get("launch_revision")?.as_u64()? != revision { return None; }
+    let producer_revision = report.get("launch_revision");
+    if producer_revision.is_some_and(|value| value.as_u64() != Some(revision)) { return None; }
+    let size = |width: &str, height: &str| {
+        let dimension = |key: &str| {
+            u32::try_from(report.get(key)?.as_u64()?).ok().filter(|&v| (1..=65535).contains(&v))
+        };
+        Some((dimension(width)?, dimension(height)?))
+    };
     let rate = |key: &str| {
         let fps = report.get(key)?.as_f64()?;
         (fps.is_finite() && (0.0..=9999.0).contains(&fps))
@@ -248,16 +267,32 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
     let fg = report.get("fg_active").and_then(|v| v.as_bool()) == Some(true);
     let values = LayerReport {
         launch,
+        legacy: producer_revision.is_none(),
+        sgsr_active: report.get("sgsr_active").and_then(|v| v.as_bool()),
+        render_size: size("render_width", "render_height"),
+        output_size: size("output_width", "output_height"),
         native_mfps: rate("native_fps"),
         output_mfps: if fg { rate("output_fps") } else { None },
         generated_count: if fg { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
     };
-    (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()).then_some(values)
+    (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()
+        || values.sgsr_active.is_some()).then_some(values)
+}
+
+/// A revisionless file can be accepted only from the current observation window.
+/// Refuse its first wall-clock second: a coarse timestamp cannot distinguish two launches there.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_current_file(raw: &[u8], launch: Launch, since: std::time::SystemTime,
+    when: std::time::SystemTime, now: std::time::SystemTime) -> Option<LayerReport> {
+    if when < since || now.duration_since(when).ok()? > HUD_MAX_AGE { return None; }
+    let r = parse_layer_report(raw, launch)?;
+    if r.legacy && when.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()
+        <= since.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() { return None; }
+    Some(r)
 }
 
 impl FrameGenSnapshot {
-    /// Check at consumption as well as collection. An mtime and app alone cannot
-    /// distinguish a delayed write from the preceding launch of the same game.
+    /// A cached sample is never carried across a revision or refreshed by repainting.
     pub(super) fn measured_for(
         &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
@@ -279,6 +314,81 @@ impl FrameGenSnapshot {
     }
 }
 
+/// An egid match alone does not prove a private group: shared primary groups
+/// and named POSIX ACL writers must not be allowed to supply measurements.
+#[cfg(any(test, target_os = "linux"))]
+fn trusted_mode(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32,
+    private_group_no_acl: impl FnOnce() -> bool) -> bool {
+    uid == euid && mode & 0o002 == 0
+        && (mode & 0o020 == 0 || (gid == egid && private_group_no_acl()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn local_user_private_group(nss: &str, passwd: &str, groups: &str, uid: u32, gid: u32) -> bool {
+    // Flat files can establish exclusive membership only when they are the authoritative
+    // account source. Non-local or ambiguous NSS configurations keep the owner-write rule.
+    for key in ["passwd", "group", "initgroups"] {
+        let mut rows = nss.lines().filter_map(|line| {
+            let (name, providers) = line.split('#').next()?.split_once(':')?;
+            (name.trim() == key).then_some(providers.trim())
+        });
+        match (key, rows.next(), rows.next()) {
+            ("initgroups", None, None) | (_, Some("files"), None) => {}
+            _ => return false,
+        }
+    }
+    let mut owner = None;
+    for row in passwd.lines().filter(|r| !r.is_empty() && !r.starts_with('#')) {
+        let mut f = row.split(':');
+        let (Some(name), Some(_), Some(id), Some(primary)) = (f.next(), f.next(), f.next(), f.next()) else { return false };
+        let (Ok(id), Ok(primary)) = (id.parse::<u32>(), primary.parse::<u32>()) else { return false };
+        if primary == gid || id == uid {
+            if id != uid || primary != gid || name.is_empty() || owner.replace(name).is_some() { return false; }
+        }
+    }
+    let Some(owner) = owner else { return false };
+    let mut found = false;
+    for row in groups.lines().filter(|r| !r.is_empty() && !r.starts_with('#')) {
+        let mut f = row.split(':');
+        let (Some(name), Some(_), Some(id), Some(members)) = (f.next(), f.next(), f.next(), f.next()) else { return false };
+        let Ok(id) = id.parse::<u32>() else { return false };
+        if name == owner || id == gid {
+            if found || name != owner || id != gid || f.next().is_some()
+                || (!members.is_empty() && !members.split(',').all(|member| member == owner)) { return false; }
+            found = true;
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn private_local_group(uid: u32, gid: u32) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    fn system_file(path: &str) -> Option<String> {
+        let f = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 { return None; }
+        const LIMIT: u64 = 1024 * 1024;
+        if meta.len() > LIMIT { return None; }
+        let mut text = String::new();
+        f.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+        (text.len() as u64 <= LIMIT).then_some(text)
+    }
+    let verified = || Some(local_user_private_group(&system_file("/etc/nsswitch.conf")?,
+        &system_file("/etc/passwd")?, &system_file("/etc/group")?, uid, gid));
+    verified() == Some(true)
+}
+
+#[cfg(target_os = "linux")]
+fn no_extended_access_acl(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is live and a zero-length buffer only asks for the attribute size.
+    let result = unsafe { libc::fgetxattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
+    result < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn read_layer_report(
     launch: (model::AppId, u64), since: std::time::SystemTime,
@@ -294,10 +404,14 @@ pub(super) fn read_layer_report(
     let dir = OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/tmp/lsfg-sgsr-live").ok()?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    // Usually neither file is group writable; do not touch account data in that case.
+    let private = std::cell::OnceCell::new();
+    let trusted = |f: &std::fs::File, m: &std::fs::Metadata| trusted_mode(m.uid(), m.gid(), m.mode(), uid, gid, ||
+        *private.get_or_init(|| private_local_group(uid, gid)) && no_extended_access_acl(f));
     let dm = dir.metadata().ok()?;
-    if dm.uid() != uid || dm.mode() & 0o022 != 0 { return None; }
+    if !dm.is_dir() || !trusted(&dir, &dm) { return None; }
     let app = launch.0;
     let path = format!("/proc/self/fd/{}/status-{app}.json", dir.as_raw_fd());
     let file = OpenOptions::new().read(true)
@@ -305,12 +419,16 @@ pub(super) fn read_layer_report(
         .open(path).ok()?;
     let m = file.metadata().ok()?;
     let when = m.modified().ok()?;
-    if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > 128 * 1024
+    if !m.is_file() || !trusted(&file, &m) || m.len() > 128 * 1024
         || when < since || SystemTime::now().duration_since(when).ok()? > HUD_MAX_AGE
     { return None; }
     let mut raw = Vec::new();
-    file.take(128 * 1024 + 1).read_to_end(&mut raw).ok()?;
-    Some((when, parse_layer_report(&raw, launch)?))
+    (&file).take(128 * 1024 + 1).read_to_end(&mut raw).ok()?;
+    // Refuse a mixed snapshot if the producer or its permissions changed during the read.
+    let end = file.metadata().ok()?;
+    if end.len() != m.len() || end.ctime() != m.ctime() || end.ctime_nsec() != m.ctime_nsec()
+        || end.modified().ok()? != when { return None; }
+    Some((when, parse_current_file(&raw, launch, since, when, SystemTime::now())?))
 }
 
 /// A saved launch configuration is evidence of intent, not proof of a
@@ -468,12 +586,19 @@ struct Observed {
 }
 
 impl Observed {
+    fn current(self, launch: Launch, now: std::time::Instant) -> bool {
+        self.launch == launch && now.checked_duration_since(self.at).is_some_and(|age| age <= HUD_MAX_AGE)
+    }
+
+    fn layer_for(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> Option<LayerReport> {
+        self.current(launch, now).then_some(())?;
+        self.layer.filter(|(ts, r)| r.launch == launch
+            && wall.duration_since(*ts).is_ok_and(|age| age <= HUD_MAX_AGE)).map(|(_, r)| r)
+    }
+
     fn for_launch(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> StandaloneMetrics {
-        if self.launch != launch || now.checked_duration_since(self.at).is_none_or(|age| age > HUD_MAX_AGE) {
-            return StandaloneMetrics::default();
-        }
-        let layer = self.layer.filter(|(ts, r)| r.launch == launch
-            && wall.duration_since(*ts).is_ok_and(|age| age <= HUD_MAX_AGE)).map(|(_, r)| r);
+        if !self.current(launch, now) { return StandaloneMetrics::default(); }
+        let layer = self.layer_for(launch, now, wall);
         StandaloneMetrics {
             output_fps: layer.and_then(|r| r.output_mfps).map(|n| n as f32 / 1000.0),
             generated: layer.and_then(|r| r.generated_count),
@@ -488,6 +613,7 @@ impl Observed {
 #[derive(Default)]
 pub(crate) struct StandaloneHudSampler {
     scope: Option<Launch>,
+    scope_started: Option<std::time::SystemTime>,
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
     pending: Option<(tokio::sync::oneshot::Receiver<Observed>, tokio::task::JoinHandle<()>)>,
@@ -496,6 +622,7 @@ pub(crate) struct StandaloneHudSampler {
 impl StandaloneHudSampler {
     pub(crate) fn hide(&mut self) {
         self.scope = None;
+        self.scope_started = None;
         self.observed = None;
         if let Some((_, task)) = self.pending.take() { task.abort(); }
     }
@@ -503,7 +630,13 @@ impl StandaloneHudSampler {
     pub(crate) fn sample(&mut self, launch: Option<Launch>, rt: &tokio::runtime::Runtime,
         ctx: &egui::Context) -> StandaloneMetrics {
         use tokio::sync::oneshot::error::TryRecvError;
-        if self.scope != launch { self.hide(); self.scope = launch; }
+        use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
+        stage_standalone_observation(ctx, None);
+        if self.scope != launch {
+            self.hide();
+            self.scope = launch;
+            self.scope_started = launch.map(|_| std::time::SystemTime::now());
+        }
         let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };
         if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         let now = std::time::Instant::now();
@@ -519,13 +652,21 @@ impl StandaloneHudSampler {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let ctx = ctx.clone();
             let viewport = ctx.viewport_id();
+            let Some(since) = self.scope_started else { return StandaloneMetrics::default() };
             let task = rt.spawn(async move {
-                let observed = collect_standalone(key, now).await;
+                let observed = collect_standalone(key, now, since).await;
                 if tx.send(observed).is_ok() { ctx.request_repaint_of(viewport); }
             });
             self.pending = Some((rx, task));
         }
-        self.observed.map(|v| v.for_launch(key, now, std::time::SystemTime::now())).unwrap_or_default()
+        let wall = std::time::SystemTime::now();
+        let metrics = self.observed.map(|v| v.for_launch(key, now, wall)).unwrap_or_default();
+        if let Some(r) = self.observed.and_then(|v| v.layer_for(key, now, wall)) {
+            stage_standalone_observation(ctx, Some(HudObservation { launch: key,
+                native_mfps: r.native_mfps, output_mfps: r.output_mfps, generated: r.generated_count,
+                upscale: r.upscale(), direct: metrics.direct }));
+        }
+        metrics
     }
 }
 
@@ -533,14 +674,11 @@ impl Drop for StandaloneHudSampler {
     fn drop(&mut self) { self.hide(); }
 }
 
-async fn collect_standalone(launch: Launch, at: std::time::Instant) -> Observed {
+async fn collect_standalone(launch: Launch, at: std::time::Instant, since: std::time::SystemTime) -> Observed {
     #[cfg(target_os = "linux")]
-    let layer = tokio::task::spawn_blocking(move || {
-        let since = std::time::SystemTime::now().checked_sub(HUD_MAX_AGE)?;
-        read_layer_report(launch, since)
-    }).await.ok().flatten();
+    let layer = tokio::task::spawn_blocking(move || read_layer_report(launch, since)).await.ok().flatten();
     #[cfg(not(target_os = "linux"))]
-    let layer = None;
+    let layer = { let _ = since; None };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let direct = {
         use crate::odin_sway::drm_probe::{LiveScanoutProbe, probe_live_planes_snapshot};
@@ -604,7 +742,7 @@ pub(crate) fn with_standalone_snapshot<R>(ctx: &egui::Context, paint: impl FnOnc
         d.remove::<Saved>(key);
         Some(v)
     });
-    let result = paint();
+    let result = crate::bigpicture::perf_hud_layout::paint_with_staged_observation(ctx, paint);
     if let Some(v) = saved {
         ctx.data_mut(|d| if d.get_temp::<Saved>(key).is_none() { d.insert_temp(key, v); });
     }
@@ -617,7 +755,7 @@ mod standalone_tests {
     #[test]
     fn zero_count_and_output_alone_are_measurements_not_generated_frames() {
         let base = LayerReport { launch: (0x8000_0001, 9), native_mfps: Some(60_000),
-            output_mfps: Some(60_000), generated_count: None };
+            output_mfps: Some(60_000), generated_count: None, ..Default::default() };
         for generated_count in [None, Some(0), Some(1)] {
             let row = LayerReport { generated_count, ..base };
             assert_eq!(observed_framegen(Some(row)), generated_count == Some(1));
@@ -631,7 +769,7 @@ mod standalone_tests {
         let now = Instant::now();
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let layer = LayerReport { launch: (7, 2), native_mfps: Some(41000), output_mfps: Some(82500),
-            generated_count: Some(9) };
+            generated_count: Some(9), ..Default::default() };
         let sample = Observed { launch: (7, 2), at: now, layer: Some((wall, layer)), direct: Some(false) };
         assert_eq!(sample.for_launch((7,2),now,wall), StandaloneMetrics {
             output_fps: Some(82.5), generated: Some(9), direct: Some(false) });
@@ -648,7 +786,7 @@ mod standalone_tests {
         let _ = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             publish_hud_observation(ctx, Some(HudObservation { launch: (7, 1), native_mfps: None,
-                output_mfps: Some(99999), generated: Some(77), direct: Some(true) }));
+                output_mfps: Some(99999), generated: Some(77), direct: Some(true), upscale: Default::default() }));
             let read = || ctx.data(|d| d.get_temp::<Saved>(egui::Id::unique("w22-scoped-hud")))
                 .and_then(|(_, v)| v).and_then(|v| v.generated);
             assert_eq!(with_standalone_snapshot(ctx, read), None);
@@ -767,6 +905,67 @@ mod tests {
     }
 
     #[test]
+    fn w35_report_scopes_legacy_and_revisioned_files_to_this_game_and_window() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let since = UNIX_EPOCH + Duration::from_millis(10_100);
+        let when = since + Duration::from_secs(1);
+        let legacy = br#"{"app_id":"7","native_fps":41,"fg_active":true,"output_fps":76,"actual_gen_frames":0}"#;
+        let parse = |bytes: &[u8], key, time, now| parse_current_file(bytes, key, since, time, now);
+        let key = (7, 11);
+        let r = parse(legacy, key, when, when + HUD_MAX_AGE).unwrap();
+        assert!(r.legacy);
+        assert_eq!((r.native_mfps, r.output_mfps, r.generated_count), (Some(41000), Some(76000), Some(0)));
+        assert_eq!(parse(legacy, (8, 11), when, when), None);
+        assert_eq!(parse(legacy, key, since - Duration::from_millis(1), since), None);
+        assert_eq!(parse(legacy, key, since + Duration::from_millis(3), when), None);
+        assert_eq!(parse(legacy, key, when, when + HUD_MAX_AGE + Duration::from_millis(1)), None);
+        assert_eq!(parse(legacy, key, when, since), None);
+        let explicit = br#"{"app_id":"7","launch_revision":11,"native_fps":41}"#;
+        assert!(!parse(explicit, key, since, since).unwrap().legacy);
+        assert_eq!(parse(explicit, (7, 12), when, when), None);
+        assert_eq!(parse(explicit, key, when, when + HUD_MAX_AGE + Duration::from_secs(1)), None);
+        for raw in ["null", "false", "10", r#""11""#] {
+            let payload = format!(r#"{{"app_id":"7","launch_revision":{raw},"sgsr_active":false}}"#);
+            assert_eq!(parse(payload.as_bytes(), key, when, when), None);
+        }
+    }
+
+    #[test]
+    fn w35_sgsr_dimensions_are_optional_and_never_imply_generated_frames() {
+        let r = parse_layer_report(br#"{"app_id":"7","sgsr_active":true,"render_width":1280,"render_height":720,"output_width":1920,"output_height":1080,"multiplier":4}"#, (7, 11)).unwrap();
+        assert_eq!((r.sgsr_active, r.render_size, r.output_size), (Some(true), Some((1280,720)), Some((1920,1080))));
+        assert_eq!((r.native_mfps,r.output_mfps,r.generated_count), (None,None,None));
+        assert!(!observed_framegen(Some(r)));
+        let off = parse_layer_report(br#"{"app_id":"7","sgsr_active":false,"render_width":1280,"output_width":0,"output_height":65536}"#, (7,11)).unwrap();
+        assert_eq!((off.sgsr_active,off.render_size,off.output_size), (Some(false),None,None));
+        assert!(parse_layer_report(br#"{"app_id":"7","sgsr_active":"true","multiplier":2}"#, (7,11)).is_none());
+    }
+
+    #[test]
+    fn w35_umask_same_private_group_only_and_never_world_or_foreign_owner() {
+        let local = "passwd: files\ngroup: files\n";
+        let users = "root:x:0:0::/:/bin/sh\nodin:x:1001:1002::/:/bin/sh";
+        let groups = "root:x:0:\nodin:x:1002:odin";
+        let private = |nss: &str, passwd: &str, group: &str| local_user_private_group(nss, passwd, group, 1001, 1002);
+        assert!(private(local, users, groups));
+        assert!(private(local, users, "odin:x:1002:"));
+        assert!(!private(local, users, "odin:x:1002:odin,other"));
+        assert!(!private(local, &format!("{users}\nother:x:1010:1002::/:/bin/sh"), groups));
+        assert!(!private(local, users, "users:x:1002:"));
+        assert!(!private("passwd: files sss\ngroup: files", users, groups));
+        assert!(!private("passwd: files\ngroup: files\ninitgroups: ldap", users, groups));
+        let mode = |owner, group, bits, verified| trusted_mode(owner, group, bits, 1001, 1002, || verified);
+        for bits in [0o775,0o664] {
+            assert!(mode(1001, 1002, bits, true));
+            assert!(!mode(1001, 1002, bits, false)); // unproven group, or an ACL
+            assert!(!mode(1001, 2000, bits, true));
+            assert!(!mode(1002, 1002, bits, true));
+            assert!(!mode(1001, 1002, bits | 0o002, true));
+        }
+        assert!(mode(1001, 2000, 0o644, false));
+    }
+
+    #[test]
     fn s05_09_stale_layer_report_clears_on_game_switch_or_exit() {
         use std::time::{Duration, SystemTime};
         let key = (7, 3);
@@ -798,7 +997,7 @@ mod tests {
         assert_eq!(snap.measured_for(None, now), None);
         assert_eq!(snap.measured_for(Some((7, 4)), now), None);
         assert_eq!(parse_layer_report(bytes, (7, 4)), None);
-        assert_eq!(parse_layer_report(br#"{"app_id":"7","native_fps":42}"#, (7, 3)), None);
+        assert!(parse_layer_report(br#"{"app_id":"7","native_fps":42}"#, (7, 3)).unwrap().legacy);
         for output in ["null", "-9", "10000", r#""inf""#] {
             let raw = format!(r#"{{"app_id":"7","launch_revision":3,"fg_active":true,"native_fps":50,"output_fps":{output},"multiplier":2}}"#);
             let partial = parse_layer_report(raw.as_bytes(), (7, 3)).unwrap();

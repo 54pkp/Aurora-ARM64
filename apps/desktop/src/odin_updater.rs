@@ -111,14 +111,13 @@ pub const fn apply_pending_on_start() -> bool {
 
 /// Read-only invariant for the Odin 3 ARM64 manual updater: never applies
 /// pending installers or mutates system files automatically.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const fn is_read_only_manual_updater() -> bool {
     !apply_pending_on_start()
 }
 
 /// Combined read-only diagnostic rows (`details()` + `manual_check()`) for
 /// `Settings -> System` diagnostics without performing any network or disk I/O.
-#[allow(dead_code)]
 pub fn diagnostic_rows() -> Vec<(String, String)> {
     let mut rows = Vec::with_capacity(8);
     rows.extend(details());
@@ -731,6 +730,33 @@ mod recovery_rehearsal {
                 assert!(read(&dir, PART).unwrap().is_none());
                 assert!(!recover(&dir).unwrap());
             }
+        }
+
+        #[test]
+        fn absent_verified_previous_never_publishes_or_consumes_staging() {
+            for current in [None, Some(TORN), Some(GOOD)] {
+                let dir = tempfile::tempdir().unwrap();
+                if let Some(bytes) = current {
+                    fs::write(dir.path().join(CURRENT), bytes).unwrap();
+                }
+                fs::write(dir.path().join(PART), CORRUPT).unwrap();
+                assert_eq!(recover(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(read(&dir, CURRENT).unwrap().as_deref(), current);
+                assert_eq!(read(&dir, PART).unwrap().as_deref(), Some(CORRUPT));
+                assert!(read(&dir, PREVIOUS).unwrap().is_none());
+            }
+        }
+
+        #[test]
+        fn non_regular_staging_preserves_current_and_verified_previous() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(CURRENT), TORN).unwrap();
+            fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
+            fs::create_dir(dir.path().join(PART)).unwrap();
+            assert_eq!(recover(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(dir.path().join(PART).is_dir());
+            assert_eq!(read(&dir, CURRENT).unwrap().as_deref(), Some(TORN));
+            assert_eq!(read(&dir, PREVIOUS).unwrap().as_deref(), Some(GOOD));
         }
 
         #[test]
