@@ -119,6 +119,7 @@ fn build_web_http(jar: Arc<reqwest::cookie::Jar>) -> Result<reqwest::Client, Str
         }
     });
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .cookie_provider(jar)
         .redirect(redirect)
         .timeout(Duration::from_secs(20))
@@ -214,19 +215,46 @@ pub async fn inventory_apps(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec
 
 pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec<model::InventoryApp>, String>, Option<(i32, model::fees::Rules)>) {
     let url = format!("{COMMUNITY}/profiles/{steam_id}/inventory/");
-    let resp = match web {
-        Some(w) => w.http.get(&url).send().await,
-        None => crate::http().get(&url).send().await,
-    };
-    let body = match resp {
-        Ok(r) if !r.status().is_success() => Err(format!("Steam answered {}", r.status())),
-        Ok(r) => r.text().await.map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+    let client = web.map(|w| w.http.clone()).unwrap_or_else(crate::http);
+    let body = community_page(&client, &url, true).await;
     match body {
         Ok(b) => (parse_app_contexts(&b), wallet_rates(&b).filter(|_| web.is_some_and(|w| w.me == steam_id && steam_id != 0))),
         Err(e) => (Err(e), None),
     }
+}
+
+// Only these idempotent HTML GETs may repeat after a transient transport failure.
+async fn community_page(http: &reqwest::Client, url: &str, retry: bool) -> Result<String, String> {
+    let mut retry = retry;
+    loop {
+        let attempt = match http.get(url).send().await {
+            Ok(r) if r.status() != reqwest::StatusCode::OK => return Err(format!("Steam answered {}", r.status())),
+            Ok(r) if r.url().host_str() != Some("steamcommunity.com") ||
+                r.url().path().split('/').any(|part| part == "login") => return Err("Steam web sign-in required".into()),
+            Ok(r) => r.text().await,
+            Err(e) => Err(e),
+        };
+        match attempt {
+            Ok(body) => return Ok(body),
+            Err(e) if retry && transient_page_error(&e) => retry = false,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn transient_page_error(e: &reqwest::Error) -> bool {
+    use std::error::Error;
+    if e.is_connect() || e.is_timeout() || e.is_body() { return true; }
+    let mut cause = e.source();
+    while let Some(err) = cause {
+        if err.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset |
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof)) { return true; }
+        // HTTP/1 peer closed after headers/before a complete message (hyper).
+        if err.to_string().to_ascii_lowercase().contains("connection closed before message completed") { return true; }
+        cause = err.source();
+    }
+    false
 }
 
 /// Fee rules for the signed-in wallet, from a page's `g_rgWalletInfo`.
@@ -246,14 +274,81 @@ fn code(v: &Value) -> Option<i32> {
 }
 
 fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
-    let raw = body.split_once("g_rgWalletInfo")?.1.trim_start().strip_prefix('=')?.trim_start();
-    let v = serde_json::Deserializer::from_str(raw).into_iter::<Value>().next()?.ok()?;
+    let v = wallet_assignment(body)?;
+    validate_wallet_rates(&v)
+}
+
+// Match the assignment, not a reference, a property with a similar name, or a
+// brace further down the page. Do not search past the first actual JSON object:
+// a disabled wallet or bad currency is authoritative and must fail closed.
+fn wallet_assignment(body: &str) -> Option<Value> {
+    if !body.trim_start().starts_with('<') { return script_wallet_assignment(body); }
+    // Ignore markup and attributes (including user-controlled descriptions).
+    let mut rest = body;
+    while let Some(at) = rest.find("<script") {
+        rest = &rest[at + "<script".len()..];
+        if !rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) { continue; }
+        let (_, content) = rest.split_once('>')?;
+        let (script, tail) = content.split_once("</script>")?;
+        if let Some(value) = script_wallet_assignment(script) { return Some(value); }
+        rest = tail;
+    }
+    None
+}
+
+// Track literals and comments so text mentioning an assignment inside a
+// string, template, or comment cannot be mistaken for wallet data.
+fn live_js_prefix(bytes: &[u8]) -> bool {
+    let (mut i, mut quote, mut line, mut block) = (0, 0u8, false, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if line {
+            line = !matches!(c, b'\n' | b'\r');
+        } else if block {
+            if c == b'*' && bytes.get(i+1) == Some(&b'/') { block = false; i += 1; }
+        } else if quote != 0 {
+            if c == b'\\' { i += 1; } else if c == quote { quote = 0; }
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            quote = c;
+        } else if c == b'/' {
+            match bytes.get(i+1) { Some(b'/') => { line = true; i += 1; }, Some(b'*') => { block = true; i += 1; }, _ => {} }
+        }
+        i += 1;
+    }
+    quote == 0 && !line && !block
+}
+
+fn script_wallet_assignment(body: &str) -> Option<Value> {
+    const NAME: &str = "g_rgWalletInfo";
+    for (at, _) in body.match_indices(NAME) {
+        let before = body[..at].trim_end();
+        let statement = |prefix: &str| prefix.is_empty() ||
+            prefix.ends_with([';', '{', '}']);
+        let declaration = body[..at].ends_with(char::is_whitespace) && ["var", "let", "const"].iter().any(|kw| {
+            before.strip_suffix(*kw).is_some_and(|p| p.chars().next_back().is_none_or(|c|
+                !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))))
+        });
+        if !statement(before) && !declaration { continue; }
+        let Some(rhs) = body[at + NAME.len()..].trim_start().strip_prefix('=') else { continue };
+        let rhs = rhs.trim_start();
+        if !rhs.starts_with('{') { continue; }
+        if !live_js_prefix(&body.as_bytes()[..at]) { continue; }
+        let mut stream = serde_json::Deserializer::from_str(rhs).into_iter::<Value>();
+        let value = stream.next()?.ok()?;
+        let tail = rhs[stream.byte_offset()..].trim_start();
+        if !(tail.is_empty() || tail.starts_with(';')) { return None; }
+        return Some(value);
+    }
+    None
+}
+
+fn validate_wallet_rates(v: &Value) -> Option<(i32, model::fees::Rules)> {
     // Old pages omit this flag. If present, never invent fee rules
     // from a disabled or malformed wallet even if stale rates are present.
     if let Some(flag) = v.get("wallet_fee") {
         if flag.as_bool() != Some(true) && code(flag) != Some(1) { return None; }
     }
-    let currency = record_market_currency(&v)?;
+    let currency = record_market_currency(v)?;
     if !known_currency(currency) { return None; }
     let rate = |k: &str| {
         let x = v.get(k)?;
@@ -336,19 +431,24 @@ struct Page {
     history: Option<Value>,
 }
 
-async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str) -> Page {
-    let Ok(r) = http.get(listing_url(app, hash_name)).send().await else { return Page::default() };
-    if !r.status().is_success() {
-        return Page::default();
-    }
-    let body = r.text().await.unwrap_or_default();
+async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signed_in: bool) -> Page {
+    let Ok(body) = community_page(http, &listing_url(app, hash_name), true).await else { return Page::default() };
+    let rules = if !signed_in {
+        None
+    } else if let Some(v) = wallet_assignment(&body) {
+        validate_wallet_rates(&v)
+    } else {
+        // Only the authenticated wallet can supply fee rules; never synthesize them.
+        let home = community_page(http, &format!("{COMMUNITY}/market/"), false).await.ok();
+        home.as_deref().and_then(wallet_rates)
+    };
     Page {
         // Older market pages load the order book with a separate request.
         name_id: body.find("Market_LoadOrderSpread(").and_then(|at| {
             let rest = &body[at + "Market_LoadOrderSpread(".len()..];
             rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
         }),
-        rules: wallet_rates(&body),
+        rules,
         // Current market pages embed their data as an escaped JSON string.
         book: embedded(&body, r#"{\"amtMaxBuyOrder\""#),
         history: embedded(&body, r#"{\"ecurrency\":"#).filter(|v| v.get("prices").is_some()),
@@ -411,7 +511,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
     if !full {
         return Ok(out);
     }
-    let page = listing_page(http, app, hash_name).await;
+    let page = listing_page(http, app, hash_name, web.is_some_and(|w| w.me != 0)).await;
     out.fee_rules = page.rules.filter(|(c, _)| *c == currency && web.is_some()).map(|(_, rules)| rules);
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
@@ -1472,6 +1572,19 @@ pub async fn market_history(web: &Web, count: u64) -> Result<model::MarketHistor
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w40_wallet_assignment_skips_references_but_never_invents_rates() {
+        let obj = r#"{"wallet_currency":23,"wallet_fee_minimum":1,"wallet_fee_base":0,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.1"}"#;
+        let refs = "<script>if (typeof g_rgWalletInfo !== 'undefined') { read(g_rgWalletInfo); } var g_rgWalletInfo = false;";
+        assert_eq!(super::wallet_rates(&format!("{refs} var g_rgWalletInfo = {obj};</script>")).unwrap().0, 23);
+        assert!(super::wallet_rates(&format!("{refs} other.g_rgWalletInfo = {obj}; other = {obj};</script>")).is_none());
+        assert!(super::wallet_rates(&format!("<p>g_rgWalletInfo = {obj};</p>")).is_none());
+        assert!(super::wallet_rates(&format!("/* ; var g_rgWalletInfo = {obj}; */")).is_none());
+        assert!(super::wallet_rates(&format!("const sample = '; var g_rgWalletInfo = {obj};';")).is_none());
+        let wrong = obj.replace("\"wallet_currency\":23", "\"wallet_currency\":23,\"currencyid\":1");
+        assert!(super::wallet_rates(&format!("g_rgWalletInfo = {wrong}; g_rgWalletInfo = {obj};")).is_none());
+    }
+
     #[test]
     fn w35_currency_offset_applied_once_without_wraparound() {
         for (raw, expected) in [(23, Some(23)), (2023, Some(23)), (2001, Some(1)),
