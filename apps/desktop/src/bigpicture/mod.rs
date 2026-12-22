@@ -384,6 +384,8 @@ pub struct BigPicture {
     menu: Option<menu::Menu>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    unbridged_pad_owner: bool,
     quick_access: Option<quick_access::QuickAccess>,
     // One return ticket for a Settings visit explicitly entered from QAM.
     qam_return_section: Option<quick_access::Section>,
@@ -2220,7 +2222,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if input::pad_focus_changed(ctx, focused) && !focused {
+    let unbridged = bp.odin.has_unbridged_drawer();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let released_unbridged = std::mem::replace(&mut bp.unbridged_pad_owner, unbridged) && !unbridged;
+    // Only the input reader needs foreground edges for the fallback. Do not
+    // mark ROOT focused: its UI/OSK must remain inert under the layer.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if input::pad_focus_changed(ctx, focused || unbridged) && !focused {
         bp.queued.clear();
         bp.handoff_tap = None;
         bp.osk.cancel_confirm();
@@ -2271,6 +2279,16 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     for event in rx.try_iter() {
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        match unbridged_pad_route(unbridged, released_unbridged, &event) {
+            DrawerPadRoute::Press(press) => {
+                bp.odin.push_unbridged_pad_press(press);
+                ctx.request_repaint();
+                continue;
+            }
+            DrawerPadRoute::Discard => continue,
+            DrawerPadRoute::Root => {}
         }
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
@@ -2341,6 +2359,22 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         trigger_save_clip(app, ctx.input(|i| i.time));
     }
     show_window
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawerPadRoute { Root, Press(Press), Discard }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unbridged_pad_route(owns: bool, released: bool, event: &PadEvent) -> DrawerPadRoute {
+    match event {
+        PadEvent::Connected(_) => DrawerPadRoute::Root,
+        PadEvent::Press(p) if owns => DrawerPadRoute::Press(*p),
+        // Never re-arm ROOT from a drawer's hold/touch or from a batch
+        // queued before ownership was released (including on game exit).
+        _ if owns || released => DrawerPadRoute::Discard,
+        _ => DrawerPadRoute::Root,
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -5058,6 +5092,20 @@ mod guide_tests {
         assert_eq!(bp.take_launch_progress_pad(), (0, false, false));
         bp.queued.push(Press::B);
         assert_eq!(bp.take_launch_progress_pad(), (0, false, true));
+    }
+
+    #[test]
+    fn w40b_unbridged_presses_never_activate_the_obscured_root() {
+        for p in [Press::Guide, Press::QuickAccess, Press::A, Press::B, Press::Move(Dir::Left),
+            Press::Move(Dir::Right), Press::Move(Dir::Up), Press::Move(Dir::Down), Press::Screenshot, Press::SaveClip] {
+            let ev = PadEvent::Press(p);
+            assert_eq!(unbridged_pad_route(true, false, &ev), DrawerPadRoute::Press(p));
+            assert_eq!(unbridged_pad_route(false, true, &ev), DrawerPadRoute::Discard);
+            assert_eq!(unbridged_pad_route(false, false, &ev), DrawerPadRoute::Root);
+        }
+        assert_eq!(unbridged_pad_route(true, false, &PadEvent::ConfirmDown(false, None)), DrawerPadRoute::Discard);
+        assert_eq!(unbridged_pad_route(true, false, &PadEvent::GuideChordSheet(true)), DrawerPadRoute::Discard);
+        assert_eq!(unbridged_pad_route(true, false, &PadEvent::Connected(1)), DrawerPadRoute::Root);
     }
 
     #[test]

@@ -181,6 +181,39 @@ pub(super) struct GameMenu {
 }
 
 impl GameMenu {
+    pub(super) fn has_unbridged_drawer(&self) -> bool {
+        self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
+    }
+
+    pub(super) fn push_unbridged_pad_press(&mut self, press: Press) {
+        if self.has_unbridged_drawer() && let Some(drawer) = &mut self.drawer {
+            drawer.unbridged_presses.push(press);
+        }
+    }
+
+    fn take_unbridged_pad_presses(&mut self) -> Vec<Press> {
+        let eligible = self.has_unbridged_drawer();
+        let Some(drawer) = &mut self.drawer else { return Vec::new() };
+        let keys = std::mem::take(&mut drawer.unbridged_presses);
+        if eligible { keys } else { Vec::new() }
+    }
+
+    // This is about the actual game/overlay lifetime, not whether InputPlumber
+    // was enabled or ever started. Return the one edge that needs RETIRE.
+    fn sync_drawer_lifetime(&mut self, playing: Playback, can_open_overlay: bool) -> bool {
+        if can_open_overlay && playing != Playback::Idle { return false; }
+        self.warm = None; // dropping the parked Host closes its worker
+        let Some(drawer) = &mut self.drawer else { return false };
+        drawer.disallow_warm();
+        if can_open_overlay { return false; } // idle demo probe may own a cold drawer
+        drawer.osk_after_close = None;
+        if drawer.closing { return false; }
+        if let Some(reply) = drawer.close(None) {
+            self.pending_text_replies.push(reply);
+        }
+        drawer.bridge_owned
+    }
+
     // An old worker keeps its private event channel while it tears down. Revoke
     // that drawer's latch as well, so a delayed negative ACK cannot refill us.
     fn clear_recovery(&mut self) {
@@ -232,7 +265,7 @@ impl GameMenu {
         }
         if let Some(drawer) = &mut self.drawer {
             drawer.osk_after_close = None;
-            drawer.warm = false;
+            drawer.disallow_warm();
             drawer.sheet.drafts = Default::default();
             drawer.sheet.chat_layout_cache = None;
             drawer.sheet.osk.reset_focus();
@@ -259,11 +292,10 @@ impl GameMenu {
         // Retain the receiver until the worker finishes tearing down EGL.
         // Queued input and plugin permissions are revoked immediately.
         if let Some(drawer) = &mut self.drawer {
-            if preparing {
-                drawer.warm = false;
-            }
+            if preparing { drawer.disallow_warm(); }
+            drawer.osk_after_close = None;
             drawer.sheet.system.invalidate_status();
-            if let Some(reply) = drawer.close(None) {
+            if !drawer.closing && let Some(reply) = drawer.close(None) {
                 self.pending_text_replies.push(reply);
             }
         }
@@ -391,6 +423,8 @@ struct Drawer {
     hud_wake: Option<Instant>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
+    // Owned by this particular drawer, never by a later game, panel or reader.
+    unbridged_presses: Vec<Press>,
     // The initial QAM key is replayed after Configure. Do not prime it twice.
     levels_primed_on_open: bool,
     pending_since: Option<Instant>,
@@ -499,6 +533,13 @@ enum DrawerEdge {
     Retired(Option<game_keyboard::SteamworksTextReply>),
 }
 
+fn acquire_drawer_bridge(bridge: &mut bridge::Bridge, already_mapped: bool) {
+    bridge.acquire();
+    // The target fence can finish after the unbridged drawer's first buffer.
+    // Bridge queues MAPPED behind ACQUIRE if its bus reset is still in flight.
+    if already_mapped { bridge.notify(plumber::MAPPED); }
+}
+
 impl Drawer {
     fn route_edge(&mut self, key: Press) -> DrawerEdge {
         if self.closing { return DrawerEdge::Consumed; }
@@ -516,6 +557,27 @@ impl Drawer {
         if !self.mapped { DrawerEdge::Consumed } else { DrawerEdge::Deliver }
     }
 
+    fn accepts_unbridged_pad(&self, has_controller: bool) -> bool {
+        !self.closing && !self.bridge_owned && !has_controller
+    }
+
+    fn claim_open_bridge<B>(&mut self, bridge: Option<&mut B>, acquire: impl FnOnce(&mut B, bool)) {
+        // A guard-originated edge already owns capture. A compositor-originated
+        // open needs the same explicit acquisition as a Steamworks keyboard.
+        if !self.closing && !self.bridge_owned && let Some(bridge) = bridge {
+            self.bridge_owned = true;
+            acquire(bridge, self.mapped);
+        }
+    }
+
+    fn disallow_warm(&mut self) {
+        if std::mem::take(&mut self.warm) && self.closing && let Some(rt) = &self.runtime {
+            // An earlier user close may already have queued Hide. Upgrade it
+            // to a full close without canceling a private text commit twice.
+            rt.host.close();
+        }
+    }
+
     fn take_warm(&mut self) -> Option<WarmLayer> {
         self.runtime.take()
     }
@@ -524,6 +586,7 @@ impl Drawer {
         drop(self.sheet.quick_access.take());
         self.pending_since = None;
         self.keys.clear();
+        self.unbridged_presses.clear();
         self.events.clear();
     }
 
@@ -811,6 +874,7 @@ impl Drawer {
             hud_wake: None,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
+            unbridged_presses: Vec::new(),
             levels_primed_on_open: false,
             pending_since: None,
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
@@ -849,6 +913,9 @@ impl Drawer {
             };
             match msg {
                 Ok(Message::Hidden) => {
+                    // A Hide sent before game exit is not the cold worker's
+                    // teardown receipt. Keep its receiver until Closed/EOF.
+                    if self.closing && !self.warm { continue; }
                     self.resolve_commit(false);
                     eprintln!("aurora-layer: drawer closed reason=hidden");
                     self.parked = self.warm;
@@ -1965,7 +2032,6 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         { return; }
         bp.odin.managed_entry_checked = true;
     }
-    flush_pending_text_replies(&app.client, &mut app.bigpicture.odin.pending_text_replies);
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
         app.prefs.bigpicture_repeat,
@@ -2020,6 +2086,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     let target = if state.enabled && active { playing } else { Playback::Idle };
+    let can_open_overlay = probe
+        || target != Playback::Idle
+        || (active && playing != Playback::Idle && odin_session);
+    // Revoke input and the layer before any early return or drawer.draw().
+    if state.sync_drawer_lifetime(playing, can_open_overlay) && let Some(bridge) = &mut state.controller {
+        bridge.notify(plumber::RETIRE);
+    }
+    flush_pending_text_replies(&app.client, &mut state.pending_text_replies);
     let mut failed = false;
     let mut start_bridge = false;
     if state.game != target && (!state.paused || target == Playback::Idle) {
@@ -2041,7 +2115,6 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // InputPlumber target restores before returning to Idle or switching games.
         state.target_guard = None;
         if target == Playback::Idle {
-            state.warm = None;
             if state.drawer.is_none() {
                 state.controller = None;
             }
@@ -2076,7 +2149,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // Recover cleanly after an InputPlumber restart or transient guard exit
         // once the retry cooldown expires, instead of permanently killing Guide/QAM.
         match bridge::Bridge::start(main) {
-            Ok(bridge) => {
+            Ok(mut bridge) => {
+                if let Some(drawer) = &mut state.drawer {
+                    drawer.claim_open_bridge(Some(&mut bridge), acquire_drawer_bridge);
+                }
                 state.controller = Some(bridge);
                 state.retry.on_started();
             }
@@ -2097,7 +2173,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         return;
     }
-    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>)> = vec![];
+    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>)> = state.take_unbridged_pad_presses()
+        .into_iter().map(|press| (press, false, None)).collect();
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
@@ -2242,9 +2319,6 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
-    let can_open_overlay = probe
-        || target != Playback::Idle
-        || (active && playing != Playback::Idle && odin_session);
     let mut bridge_instant_action = false;
     for (key, from_bridge, capture) in buttons {
         let trigger = overlay_trigger(key);
@@ -2328,7 +2402,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             };
             match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
-                    eprintln!("aurora-layer: drawer opened kind={key:?} bridge={from_bridge}");
+                    drawer.claim_open_bridge(layer.controller.as_mut(), acquire_drawer_bridge);
+                    eprintln!("aurora-layer: drawer opened kind={key:?} bridge={} from_bridge={from_bridge}", drawer.bridge_owned);
                     if let Some(rt) = drawer.runtime.as_ref() {
                         // Both cold and pooled runtimes arrive here, before the first layer buffer.
                         drawer.levels_primed_on_open = prime_qam_open(key, || bp.system.prime_drawer_levels(&rt.ctx));
@@ -3064,6 +3139,7 @@ mod tests {
             hud_wake: None,
             events: Vec::new(),
             keys: Vec::new(),
+            unbridged_presses: Vec::new(),
             levels_primed_on_open: false,
             pending_since: None,
             sheet: Box::new(BigPicture::game_drawer()),
@@ -3082,6 +3158,99 @@ mod tests {
             last_label: None,
             damage: damage::Damage::default(),
         }
+    }
+
+    #[test]
+    fn w40b_lifetime_is_not_the_inputplumber_target_transition() {
+        for enabled in [false, true] {
+            for (playing, allowed) in [(Playback::Idle, false), (Playback::Steam(42), false)] {
+                let mut menu = GameMenu { enabled, ..Default::default() };
+                let mut drawer = test_drawer(None);
+                drawer.warm = true;
+                menu.drawer = Some(drawer);
+                assert_eq!(menu.game, Playback::Idle); // no change to the default bridge target
+                assert!(!menu.sync_drawer_lifetime(playing, allowed)); // no bridge to retire
+                let d = menu.drawer.as_ref().unwrap();
+                assert!(d.closing && !d.warm && !d.parked);
+                assert!(!menu.has_unbridged_drawer());
+            }
+        }
+
+        let mut menu = GameMenu::default();
+        let mut drawer = test_drawer(None);
+        drawer.warm = true;
+        menu.drawer = Some(drawer);
+        assert!(!menu.sync_drawer_lifetime(Playback::Steam(42), true));
+        assert!(menu.drawer.as_ref().unwrap().warm);
+        assert!(!menu.sync_drawer_lifetime(Playback::Idle, true)); // a permitted demo probe stays live
+        let d = menu.drawer.as_mut().unwrap();
+        assert!(!d.closing && !d.warm);
+        d.warm = true;
+        d.closing = true; // Hide may already be in flight on exit
+        assert!(!menu.sync_drawer_lifetime(Playback::Idle, false));
+        assert!(!menu.drawer.as_ref().unwrap().warm);
+    }
+
+    #[test]
+    fn w40b_owner_loss_cancels_text_and_requests_retire_exactly_once() {
+        let mut drawer = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 42, token: "w40b".into(), pid: 12, request_id: 8, floating: false,
+            password: false, multiline: false, description: String::new(), char_max: 24,
+            existing_text: String::new(), rect: None,
+        });
+        drawer.bridge_owned = true;
+        let mut menu = GameMenu { drawer: Some(drawer), ..Default::default() };
+        assert!(menu.sync_drawer_lifetime(Playback::Idle, false));
+        assert!(!menu.sync_drawer_lifetime(Playback::Idle, false));
+        assert_eq!(menu.pending_text_replies.len(), 1);
+        let reply = &menu.pending_text_replies[0];
+        assert_eq!(reply.key.request_id, 8);
+        assert!(!reply.submitted);
+    }
+
+    #[test]
+    fn w40b_external_open_claims_guard_only_once_even_if_guard_arrives_after_map() {
+        for mapped in [false, true] {
+            let mut drawer = test_drawer(None);
+            drawer.mapped = mapped;
+            drawer.claim_open_bridge(None::<&mut Vec<bool>>, |_, _| panic!("no guard"));
+            assert!(!drawer.bridge_owned);
+            let mut captures = Vec::new();
+            drawer.claim_open_bridge(Some(&mut captures), |out, mapped| out.push(mapped));
+            assert!(drawer.bridge_owned);
+            drawer.claim_open_bridge(Some(&mut captures), |_, _| panic!("already claimed"));
+            assert_eq!(captures, vec![mapped]);
+            let mut from_guard = test_drawer(None);
+            from_guard.bridge_owned = true;
+            from_guard.claim_open_bridge(Some(&mut captures), |_, _| panic!("guard-originated open"));
+            let mut retired = test_drawer(None);
+            retired.closing = true;
+            retired.claim_open_bridge(Some(&mut captures), |_, _| panic!("closed before guard arrived"));
+        }
+    }
+
+    #[test]
+    fn w40b_unbridged_events_belong_to_exactly_one_live_drawer() {
+        let mut menu = GameMenu::default();
+        menu.push_unbridged_pad_press(Press::A); // cannot open a layer
+        let d = test_drawer(None);
+        assert!(!d.accepts_unbridged_pad(true)); // connected controller excludes SDL
+        menu.drawer = Some(d);
+        let presses = [Press::Guide, Press::QuickAccess, Press::Move(super::super::Dir::Down), Press::A, Press::B];
+        for p in presses { menu.push_unbridged_pad_press(p); }
+        assert_eq!(menu.take_unbridged_pad_presses(), presses.to_vec());
+        assert!(menu.take_unbridged_pad_presses().is_empty());
+        menu.push_unbridged_pad_press(Press::A);
+        menu.drawer.as_mut().unwrap().bridge_owned = true;
+        assert!(!menu.has_unbridged_drawer());
+        assert!(menu.take_unbridged_pad_presses().is_empty());
+        menu.drawer.as_mut().unwrap().bridge_owned = false;
+        menu.push_unbridged_pad_press(Press::B);
+        assert!(!menu.sync_drawer_lifetime(Playback::Idle, false));
+        menu.push_unbridged_pad_press(Press::B);
+        assert!(menu.take_unbridged_pad_presses().is_empty());
+        menu.drawer = Some(test_drawer(None));
+        assert!(menu.take_unbridged_pad_presses().is_empty());
     }
 
     #[test]
