@@ -121,6 +121,7 @@ pub(crate) struct Pair {
     home: Home,
     scope: String,
     game_started: u64,
+    xwayland: bool,
 }
 
 /// The next safe step for a parked launcher, derived from a fresh IPC tree.
@@ -473,6 +474,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             },
             scope: w.process.scope.clone(),
             game_started: w.process.started,
+            xwayland: target["shell"] == "xwayland",
         })
     }
 
@@ -578,6 +580,7 @@ impl Pair {
         let game_rect = rect(game)?;
         let focus = focus(root)?;
         if !game_tile(game, self.game, &self.scope, self.launcher.pid)
+            || (game["shell"] == "xwayland") != self.xwayland
             || !matches!(game_rect, (0 | 960, 0, 960, 1080))
             || super::is_placeholder_surface(game)
             || game["visible"] != true

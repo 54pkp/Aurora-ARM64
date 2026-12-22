@@ -3920,12 +3920,14 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         for s in [1.0, 1.5] {
-            for (width, second_width) in [
-                (60.0_f32, None),
-                (63.99, None),
-                (200.0 + 55.99, None),
-                (200.0 + 56.0, Some(56.0)),
-                (200.0 + 64.0, Some(64.0)),
+            for (width, first_width, second_width) in [
+                (60.0_f32, 60.0_f32, None),
+                (63.99, 63.99, None),
+                (56.0 + 20.0 + 55.99, 131.99, None),
+                (56.0 + 20.0 + 56.0, 56.0, Some(56.0)),
+                (200.0 + 55.5, 179.5, Some(56.0)),
+                (200.0 + 56.0, 180.0, Some(56.0)),
+                (200.0 + 64.0, 180.0, Some(64.0)),
             ] {
                 let stats = Rect::from_min_size(pos2(32.0, 48.0), vec2(width * s, 48.0 * s));
                 let parent_clip = Rect::from_min_max(
@@ -3963,9 +3965,9 @@ mod tests {
 
                 for (idx, (clip, text)) in texts.into_iter().enumerate() {
                     let (expected_x, expected_width) = if idx < 2 {
-                        (stats.left(), width.min(180.0) * s)
+                        (stats.left(), first_width * s)
                     } else {
-                        (stats.left() + 200.0 * s, second_width.unwrap() * s)
+                        (stats.left() + (first_width + 20.0) * s, second_width.unwrap() * s)
                     };
                     let column = Rect::from_min_max(pos2(expected_x, stats.top()),
                         pos2(expected_x + expected_width, stats.bottom()));

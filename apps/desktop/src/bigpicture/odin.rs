@@ -2959,7 +2959,7 @@ mod tests {
                 let start = Instant::now();
                 assert_eq!(gate.event("ui_guide", 1.0, start), Step::Acquire);
                 assert_eq!(
-                    gate.event("ui_guide", 0.0, start + Duration::from_millis(300)),
+                    gate.event("ui_guide", 0.0, start + Duration::from_millis(500)),
                     Step::Key(Key::Guide)
                 );
                 gate.mapped();
