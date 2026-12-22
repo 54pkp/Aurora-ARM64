@@ -20,6 +20,9 @@ snippet = """def synthetic(buf, boot):
     visible = True
     terminal = None
     last = 0.0
+    prev_frame = None
+    draw_start = 0.0
+    interval_ms = 33
     def begin_snapshot():
         nonlocal drawing
         drawing = True
@@ -61,6 +64,9 @@ class Bridge(unittest.TestCase):
             evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge", "visible"},
             send=lambda item, payload=b"": record("send", item, payload),
             capture=lambda: record("capture"),
+            _raw_frame=lambda *_: None,
+            _png_rgba=lambda *_: b"",
+            Gdk=None,
         )
         self.env = env
         exec(compiled, env)
