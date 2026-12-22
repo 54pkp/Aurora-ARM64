@@ -1,6 +1,28 @@
 --- a/backend/drm/atomic.c
 +++ b/backend/drm/atomic.c
-@@ -492,7 +492,7 @@
+@@ -1,4 +1,5 @@
+ #include <drm_fourcc.h>
++#include <errno.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -72,6 +73,7 @@
+ 
+ 	int ret = drmModeAtomicCommit(drm->fd, atom->req, flags, page_flip);
+ 	if (ret != 0) {
++		int commit_errno = errno;
+ 		enum wlr_log_importance log_level = WLR_ERROR;
+ 		if (flags & DRM_MODE_ATOMIC_TEST_ONLY) {
+ 			log_level = WLR_DEBUG;
+@@ -87,6 +89,7 @@
+ 		wlr_log(WLR_DEBUG, "(Atomic commit flags: %s)",
+ 			flags_str ? flags_str : "<error>");
+ 		free(flags_str);
++		errno = commit_errno;
+ 		return false;
+ 	}
+ 
+@@ -492,7 +495,7 @@
  }
  
  static void atomic_connector_add(struct atomic *atom,
@@ -9,7 +31,7 @@
  	struct wlr_drm_connector *conn = state->connector;
  	struct wlr_drm_backend *drm = conn->backend;
  	struct wlr_drm_crtc *crtc = conn->crtc;
-@@ -518,6 +518,23 @@
+@@ -518,6 +521,23 @@
  	}
  	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
  	atomic_add(atom, crtc->id, crtc->props.active, active);
@@ -33,7 +55,7 @@
  	if (active) {
  		if (crtc->props.gamma_lut != 0) {
  			atomic_add(atom, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
-@@ -567,13 +584,120 @@
+@@ -567,13 +587,122 @@
  	}
  }
  
@@ -143,6 +165,7 @@
  		const struct wlr_drm_device_state *state,
  		struct wlr_drm_page_flip *page_flip, uint32_t flags, bool test_only) {
  	bool ok = false;
++	int commit_errno = 0;
 +	bool takeover = !test_only && !drm->odin_takeover_clean_done &&
 +		odin_can_take_over(drm, state);
 +	bool reset = takeover && drm->odin_stale_color_pipeline;
@@ -152,10 +175,11 @@
 -		if (!drm_atomic_connector_prepare(&state->connectors[i], state->modeset)) {
 +		// Allocate our own MODE_ID before dropping the previous master's blob.
 +		if (!drm_atomic_connector_prepare(&state->connectors[i], modeset)) {
++			commit_errno = errno;
  			goto out;
  		}
  	}
-@@ -582,21 +706,47 @@
+@@ -582,21 +711,51 @@
  	atomic_begin(&atom);
  
  	for (size_t i = 0; i < state->connectors_len; i++) {
@@ -175,6 +199,7 @@
 +		}
 +		// Never blank the panel if constructing the replacement frame failed.
 +		if (atom.failed || (reset && !odin_reset_stale(drm, state))) {
++			commit_errno = errno;
 +			atomic_finish(&atom);
 +			goto out;
 +		}
@@ -186,6 +211,8 @@
  	}
  
  	if (test_only) {
++		// A probe cannot request a completion event or an asynchronous flip.
++		flags &= ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC);
  		flags |= DRM_MODE_ATOMIC_TEST_ONLY;
  	}
 -	if (state->modeset) {
@@ -193,11 +220,12 @@
  		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
  	}
 -	if (state->nonblock) {
-+	if (state->nonblock && !takeover) {
++	if (state->nonblock && !takeover && !test_only) {
  		flags |= DRM_MODE_ATOMIC_NONBLOCK;
  	}
  
  	ok = atomic_commit(&atom, drm, state, page_flip, flags);
++	commit_errno = errno;
  	atomic_finish(&atom);
 +	if (ok && takeover) {
 +		drm->odin_takeover_clean_done = true;
@@ -206,9 +234,27 @@
  
  out:
  	for (size_t i = 0; i < state->connectors_len; i++) {
+@@ -607,6 +766,9 @@
+ 			drm_atomic_connector_rollback_commit(conn_state);
+ 		}
+ 	}
++	if (!ok) {
++		errno = commit_errno;
++	}
+ 	return ok;
+ }
+ 
 --- a/backend/drm/drm.c
 +++ b/backend/drm/drm.c
-@@ -29,6 +29,10 @@
+@@ -1,6 +1,7 @@
+ #include <assert.h>
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <stdint.h>
+@@ -29,6 +30,10 @@
  #include "util/env.h"
  #include "config.h"
  
@@ -219,7 +265,7 @@
  #if HAVE_LIBLIFTOFF
  #include <libliftoff.h>
  #endif
-@@ -46,7 +50,7 @@
+@@ -46,7 +51,7 @@
  	WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
  
  static const uint32_t SUPPORTED_OUTPUT_STATE =
@@ -228,7 +274,7 @@
  
  bool check_drm_features(struct wlr_drm_backend *drm) {
  	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width)) {
-@@ -112,6 +116,14 @@
+@@ -112,6 +117,14 @@
  		wlr_log(WLR_DEBUG, "Using atomic DRM interface");
  		drm->iface = &atomic_iface;
  	}
@@ -243,7 +289,7 @@
  #ifdef DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT
  	if (drm->iface == &atomic_iface && drmSetClientCap(drm->fd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1) == 0) {
  		wlr_log(WLR_INFO, "DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT supported");
-@@ -157,6 +169,36 @@
+@@ -157,6 +170,36 @@
  	return true;
  }
  
@@ -280,7 +326,7 @@
  static bool init_plane(struct wlr_drm_backend *drm,
  		struct wlr_drm_plane *p, const drmModePlane *drm_plane) {
  	uint32_t id = drm_plane->plane_id;
-@@ -175,6 +217,19 @@
+@@ -175,6 +218,19 @@
  	p->id = id;
  	p->props = props;
  	p->initial_crtc_id = drm_plane->crtc_id;
@@ -300,10 +346,12 @@
  
  	for (size_t i = 0; i < drm_plane->count_formats; ++i) {
  		// Force a LINEAR layout for the cursor if the driver doesn't support
-@@ -421,6 +476,51 @@
+@@ -419,6 +475,51 @@
+ 	assert(wlr_output_is_drm(wlr_output));
+ 	struct wlr_drm_connector *conn = wl_container_of(wlr_output, conn, output);
  	return conn;
- }
- 
++}
++
 +static uint64_t odin_monotonic_ns(void) {
 +	struct timespec ts;
 +	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -347,12 +395,10 @@
 +		wlr_drm_conn_log(conn, WLR_INFO, "Re-arming Odin rotation after cooldown");
 +	}
 +	return true;
-+}
-+
+ }
+ 
  static void layer_handle_addon_destroy(struct wlr_addon *addon) {
- 	struct wlr_drm_layer *layer = wl_container_of(addon, layer, addon);
- 	wlr_addon_finish(&layer->addon);
-@@ -578,6 +678,20 @@
+@@ -578,6 +679,19 @@
  		crtc->primary->queued_release_point = 0;
  	}
  
@@ -361,7 +407,6 @@
 +		crtc->primary->odin_cooldown_until_ns = 0;
 +	}
 +	if (crtc->primary->viewport.odin_rotation != state->primary_viewport.odin_rotation) {
-+		crtc->primary->odin_fail_streak = 0;
 +		wlr_drm_conn_log(conn, WLR_INFO, "Odin primary %"PRIu32
 +			" committed rotation mask 0x%"PRIx32" (%dx%d -> %dx%d)",
 +			crtc->primary->id, state->primary_viewport.odin_rotation ?
@@ -373,7 +418,25 @@
  	crtc->primary->viewport = state->primary_viewport;
  	if (crtc->cursor != NULL) {
  		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
-@@ -796,6 +910,8 @@
+@@ -647,6 +761,7 @@
+ 	}
+ 
+ 	bool ok = drm->iface->commit(drm, state, page_flip, flags, test_only);
++	int commit_errno = errno;
+ 	if (ok && !test_only) {
+ 		for (size_t i = 0; i < state->connectors_len; i++) {
+ 			drm_connector_apply_commit(&state->connectors[i], page_flip);
+@@ -656,6 +771,9 @@
+ 			drm_connector_rollback_commit(&state->connectors[i]);
+ 		}
+ 		drm_page_flip_destroy(page_flip);
++	}
++	if (!ok) {
++		errno = commit_errno;
+ 	}
+ 	return ok;
+ }
+@@ -796,6 +914,8 @@
  
  	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
  	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
@@ -382,69 +445,68 @@
  
  	return true;
  }
-@@ -840,6 +956,13 @@
+@@ -839,6 +959,13 @@
+ 	const struct wlr_output_state *state = conn_state->base;
  	struct wlr_drm_connector *conn = conn_state->connector;
  	struct wlr_output *output = &conn->output;
- 
++
 +	// Recheck on both TEST_ONLY and commit, before the multi-GPU test shortcut.
 +	uint32_t rotation = state->committed & OUTPUT_ODIN_ROTATION;
 +	if (rotation && (!(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
 +			!drm_output_can_rotate_odin(output, rotation))) {
 +		return false;
 +	}
-+
+ 
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
- 		wlr_log(WLR_DEBUG, "Unsupported output state fields: 0x%"PRIx32,
-@@ -1003,7 +1126,47 @@
+@@ -1003,7 +1130,45 @@
  		flags |= DRM_MODE_PAGE_FLIP_ASYNC;
  	}
  
+-	ok = drm_commit(drm, &pending_dev, flags, test_only);
++	bool preflight_failed = false;
 +	if (!test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
-+		// Always validate rotated scanout with DRM_MODE_ATOMIC_TEST_ONLY
-+		// before the live commit to guarantee zero panel/DPU errors.
-+		if (!drm_commit(drm, &pending_dev, flags, true)) {
-+			ok = false;
-+			wlr_drm_conn_log(conn, WLR_DEBUG,
-+				"Odin rotated scanout rejected by ATOMIC_TEST_ONLY; falling back for frame");
-+			wlr_output_schedule_frame(&conn->output);
-+			goto out;
-+		}
++		// Test the same FB/viewport, without borrowing the live event, flags
++		// or connector scratch (blob IDs/fence fd are rolled back by tests).
++		struct wlr_drm_connector_state test_conn = pending;
++		struct wlr_drm_device_state test_dev = pending_dev;
++		test_dev.connectors = &test_conn;
++		test_dev.nonblock = false;
++		uint32_t test_flags = flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC);
++		errno = 0;
++		preflight_failed = !drm_commit(drm, &test_dev, test_flags, true);
 +	}
-+	errno = 0;
- 	ok = drm_commit(drm, &pending_dev, flags, test_only);
++	if (!preflight_failed) {
++		errno = 0;
++		ok = drm_commit(drm, &pending_dev, flags, test_only);
++	}
 +	int commit_errno = errno;
 +	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION) &&
 +			conn->crtc && conn->crtc->primary) {
 +		struct wlr_drm_plane *primary = conn->crtc->primary;
-+		if (commit_errno == EBUSY || commit_errno == EAGAIN) {
-+			// Transient pageflip/transition contention: fall back to GPU
-+			// composition for this single frame without disabling rotation.
-+			wlr_drm_conn_log(conn, WLR_DEBUG,
-+				"Odin rotated commit hit transient errno=%d; retrying next frame",
-+				commit_errno);
++		// Count all failed rotated attempts together. A mixed error stream
++		// cannot reset either budget, and composited fallback isn't success.
++		bool transient = !preflight_failed && (commit_errno == EBUSY || commit_errno == EAGAIN);
++		unsigned limit = transient ? 8 : 3;
++		if (++primary->odin_fail_streak >= limit) {
++			primary->odin_cooldown_until_ns = odin_monotonic_ns() + 5000000000ULL;
++			primary->odin_fail_streak = 0;
++			wlr_drm_conn_log(conn, WLR_ERROR,
++				"Pausing Odin rotation for 5s after repeated %s failures (errno=%d)",
++				preflight_failed ? "preflight" : "commit", commit_errno);
 +		} else {
-+			primary->odin_fail_streak++;
-+			if (primary->odin_fail_streak >= 3) {
-+				// Bounded 5s cooldown instead of permanent session kill-switch.
-+				primary->odin_cooldown_until_ns =
-+					odin_monotonic_ns() + 5000000000ULL;
-+				primary->odin_fail_streak = 0;
-+				wlr_drm_conn_log(conn, WLR_ERROR,
-+					"Pausing Odin rotation for 5s after repeated failed commits (errno=%d)",
-+					commit_errno);
-+			} else {
-+				wlr_drm_conn_log(conn, WLR_DEBUG,
-+					"Odin rotated commit failed (errno=%d, streak=%u/3); falling back for frame",
-+					commit_errno, primary->odin_fail_streak);
-+			}
++			wlr_drm_conn_log(conn, WLR_DEBUG,
++				"Odin rotated %s failed (errno=%d, streak=%u/%u); falling back for frame",
++				preflight_failed ? "preflight" : "commit",
++				commit_errno, primary->odin_fail_streak, limit);
 +		}
++		// Schedule composition after recording the failure/cooldown.
 +		wlr_output_schedule_frame(&conn->output);
 +	}
  
  out:
  	drm_connector_state_finish(&pending);
-@@ -2079,6 +2242,15 @@
+@@ -2079,6 +2244,15 @@
  		.refresh = mhz_to_nsec(conn->refresh),
  		.flags = present_flags,
  	};
@@ -537,7 +599,7 @@
  
  struct wlr_drm_plane {
 +	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
-+	uint32_t odin_fail_streak; // Consecutive non-transient rotated commit failures
++	uint32_t odin_fail_streak; // Failed rotated attempts since success/cooldown
 +	uint64_t odin_cooldown_until_ns; // CLOCK_MONOTONIC deadline before re-arming
 +	unsigned odin_trace_left; // Per-plane cap, only in the private probe
  	uint32_t type;

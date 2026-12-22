@@ -36,6 +36,8 @@ def parse_patch(raw):
             old, new = int(m[1]), int(m[3])
             if old < old_end or new < new_end:
                 raise ValueError("overlapping hunks in " + path)
+            if old - old_end != new - new_end:
+                raise ValueError("unequal unchanged hunk gap in " + path)
             old_count, new_count = int(m[2] or 1), int(m[4] or 1)
             old_end, new_end = old + old_count, new + new_count
             i += 1
@@ -84,7 +86,8 @@ class WlrootsPatchTests(unittest.TestCase):
         good = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n"
         self.assertEqual(parse_patch(good), {"f": "new"})
         for bad in (good.replace(b"+1 @@", b"+1,2 @@"), good.replace(b"\n", b"\r\n"),
-                    good + b"+unexpected\n", good[:-1]):
+                    good + b"+unexpected\n", good[:-1],
+                    good + b"@@ -5 +6 @@\n-a\n+b\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_patch(bad)
 
@@ -133,6 +136,62 @@ class WlrootsPatchTests(unittest.TestCase):
                       "&& drm_connector_is_cursor_visible(conn)))", a)
         self.assertIn("odin_clean_planes(&off, drm, state, true);", a)
         self.assertIn("odin_clean_planes(&atom, drm, state, false);", a)
+
+    def test_atomic_probe_clears_live_flags_and_cannot_add_nonblock(self):
+        a = self.atomic
+        self.assertIn("if (test_only) { flags &= ~(DRM_MODE_PAGE_FLIP_EVENT | "
+                      "DRM_MODE_PAGE_FLIP_ASYNC); flags |= DRM_MODE_ATOMIC_TEST_ONLY; }", a)
+        guard = "if (state->nonblock && !takeover && !test_only) { flags |= DRM_MODE_ATOMIC_NONBLOCK; }"
+        self.assertIn(guard, a)
+        self.assertEqual(a.count("flags |= DRM_MODE_ATOMIC_NONBLOCK;"), 1)
+        self.assertLess(a.index(guard), a.index("ok = atomic_commit(&atom, drm, state, page_flip, flags);"))
+
+    def test_live_preflight_has_isolated_blocking_event_free_state(self):
+        d = self.drm
+        start = d.index("bool preflight_failed = false;")
+        end = d.index("int commit_errno = errno;", start)
+        pre = d[start:end]
+        for step in ("if (!test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {",
+                     "struct wlr_drm_connector_state test_conn = pending;",
+                     "struct wlr_drm_device_state test_dev = pending_dev;",
+                     "test_dev.connectors = &test_conn; test_dev.nonblock = false;",
+                     "uint32_t test_flags = flags & ~(DRM_MODE_PAGE_FLIP_EVENT | "
+                     "DRM_MODE_PAGE_FLIP_ASYNC); errno = 0; preflight_failed = "
+                     "!drm_commit(drm, &test_dev, test_flags, true);",
+                     "if (!preflight_failed) { errno = 0; ok = drm_commit(drm, &pending_dev, flags, test_only); }"):
+            self.assertIn(step, pre)
+        self.assertNotIn("goto", pre)
+        self.assertNotIn("return", pre)
+        self.assertNotIn("schedule_frame", pre)
+        self.assertNotIn("drm_commit(drm, &pending_dev, flags, true)", d)
+
+    def test_one_bounded_failure_budget_before_rescheduling(self):
+        d = self.drm
+        start = d.index("int commit_errno = errno;", d.index("bool preflight_failed = false;"))
+        b = d[start:d.index("out: drm_connector_state_finish", start)]
+        self.assertIn("if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION) && "
+                      "conn->crtc && conn->crtc->primary) {", b)
+        self.assertIn("bool transient = !preflight_failed && (commit_errno == EBUSY || "
+                      "commit_errno == EAGAIN); unsigned limit = transient ? 8 : 3; "
+                      "if (++primary->odin_fail_streak >= limit) { primary->odin_cooldown_until_ns = "
+                      "odin_monotonic_ns() + 5000000000ULL; primary->odin_fail_streak = 0;", b)
+        self.assertEqual(b.count("wlr_output_schedule_frame(&conn->output);"), 1)
+        self.assertLess(b.index("odin_cooldown_until_ns ="), b.index("wlr_output_schedule_frame"))
+        self.assertIn("if (odin_monotonic_ns() < primary->odin_cooldown_until_ns) { return false; }", d)
+        self.assertIn("if (state->primary_viewport.odin_rotation != 0) { "
+                      "crtc->primary->odin_fail_streak = 0; crtc->primary->odin_cooldown_until_ns = 0; }", d)
+        self.assertEqual(d.count("crtc->primary->odin_fail_streak = 0;"), 1)
+
+    def test_commit_errno_survives_logging_and_rollback(self):
+        a, d = self.atomic, self.drm
+        self.assertIn("if (ret != 0) { int commit_errno = errno;", a)
+        self.assertIn("free(flags_str); errno = commit_errno; return false;", a)
+        self.assertIn("ok = atomic_commit(&atom, drm, state, page_flip, flags); "
+                      "commit_errno = errno; atomic_finish(&atom);", a)
+        self.assertIn("if (!ok) { errno = commit_errno; } return ok;", a)
+        self.assertIn("bool ok = drm->iface->commit(drm, state, page_flip, flags, test_only); "
+                      "int commit_errno = errno;", d)
+        self.assertIn("drm_page_flip_destroy(page_flip); } if (!ok) { errno = commit_errno; } return ok;", d)
 
     def test_distinct_blocking_off_then_modeset_on(self):
         a = self.atomic
