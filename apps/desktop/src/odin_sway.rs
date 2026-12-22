@@ -263,7 +263,16 @@ impl Settings {
             // Strip Sway titlebars/borders from XWayland Wine/Proton windows
             // without forcing fullscreen on 1x1 placeholders (D04) or
             // multi-window launchers.
-            ("enable", "DSI-1", "for_window [shell=\"xwayland\"] border none\n")
+            // Match late game identities and floating transitions without changing
+            // window placement, focus or fullscreen state.
+            ("enable", "DSI-1", concat!(
+                "for_window [shell=\"xwayland\"] border none\n",
+                "for_window [shell=\"xwayland\" floating] border none\n",
+                "for_window [shell=\"xwayland\" window_type=\"normal\"] border none\n",
+                "for_window [class=\"^steam_app_\"] border none\n",
+                "for_window [app_id=\"^steam_app_\"] border none\n",
+                "for_window [class=\"(?i)\\.exe$\"] border none\n",
+            ))
         };
         let desktop_intent = if self.headless { "" } else {
             "bindsym --no-repeat Mod4+Shift+d exec exec \"$AURORA_SESSION_LAUNCHER\" --switch-to-desktop\n"
@@ -1342,6 +1351,32 @@ mod tests {
 
         let headless = Settings::parse(&["--virtual"]).unwrap().config();
         assert!(!headless.contains("for_window [shell=\"xwayland\"] border none"));
+    }
+
+    #[test]
+    fn drm_late_game_rules_only_strip_decorations() {
+        let expected = [
+            r#"for_window [shell="xwayland"] border none"#,
+            r#"for_window [shell="xwayland" floating] border none"#,
+            r#"for_window [shell="xwayland" window_type="normal"] border none"#,
+            r#"for_window [class="^steam_app_"] border none"#,
+            r#"for_window [app_id="^steam_app_"] border none"#,
+            r#"for_window [class="(?i)\.exe$"] border none"#,
+        ];
+        for mode in ["--drm", "--virtual"] {
+            let cfg = Settings::parse(&[mode]).unwrap().config();
+            let game_rules: Vec<_> = cfg.lines().filter(|rule| {
+                rule.starts_with("for_window ") && (rule.contains("xwayland")
+                    || rule.contains("steam_app_") || rule.contains(".exe"))
+            }).collect();
+            if mode == "--drm" {
+                assert_eq!(game_rules.as_slice(), expected.as_slice());
+            } else {
+                assert!(game_rules.is_empty());
+            }
+            assert!(!cfg.contains("floating disable"));
+            assert!(!command_toggles_dpms(&cfg));
+        }
     }
 
     #[test]
