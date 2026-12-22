@@ -11115,6 +11115,8 @@ fn draw_inventory_focus_strip(
         use super::focus::Dir;
         let in_row = |r: &[InventoryControl]| r.iter().any(|c| c.id == from);
         let next = match focus.last_dir {
+            Some(Dir::Down) if focus.direction_source().is_some_and(|(_, p)| p == Place::Bar) =>
+                prefer(top).or_else(|| prefer(games)).or_else(|| prefer(items)),
             Some(Dir::Down) if in_row(top) => prefer(games),
             Some(Dir::Down) if in_row(games) => prefer(items),
             Some(Dir::Down) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(sale),
@@ -11768,6 +11770,84 @@ mod inventory_focus_tests {
             parse_inventory_arg(Some("76561198000000002/753"), self_id),
             InventoryTarget { owner: 76561198000000002, app_id: Some(753), listings: false }
         );
+    }
+
+    #[test]
+    fn w41a_embedded_inventory_enters_from_all_three_bar_icons() {
+        use crate::bigpicture::steam_ui::chrome::{top_avatar_id, top_bell_id, top_search_id};
+        // Construct the real application only in an isolated demo process, as in
+        // the Properties frame harness. Never load a personal profile or connect.
+        const CHILD: &str = "AURORA_W41A_INVENTORY_FRAMES_CHILD";
+        const DONE: &str = "W41A_INVENTORY_FRAMES_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w41a_embedded_inventory_enters_from_all_three_bar_icons");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo);
+        let owner = 90u64;
+        app.state = client::State::default();
+        app.state.steam_id = owner;
+        app.registry = extensions::Registry::default();
+        app.registry.register(crate::builtin::inventory::Inventory::default());
+        app.state.inventories.insert((owner, 440, 2), model::Inventory {
+            steam_id: owner, app_id: 440, context_id: 2,
+            items: vec![model::InventoryItem { asset_id: 17, context_id: 2, amount: 1,
+                name: "Fixture item".into(), ..Default::default() }], ..Default::default()
+        });
+        let mut bp = BigPicture::default();
+        bp.open(Page::Embedded("inventory".into(), Some("90/440".into())), 0.0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
+        let bars = [top_search_id(), top_bell_id(), top_avatar_id()];
+        let top = Id::unique("bp-inv-trade-offers");
+        let game = Id::unique(("bp-inv-app", owner, 440u32, 2u64, None::<bool>));
+        let item = Id::unique(("bp-inv-item", owner, 440u32, 2u64, 17u64, None::<bool>));
+        let mut frame = |bp: &mut BigPicture, dir: Option<Dir>| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, dir, false);
+                for (id, x) in bars.into_iter().zip([24.0, 1080.0, 1210.0]) {
+                    bp.focus.item(ui, id, Rect::from_min_size(pos2(x, 10.0), vec2(44.0, 44.0)), screen, Place::Bar);
+                }
+                let mut actions = Vec::new();
+                let mut f = super::Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: area, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                assert!(super::embedded_inventory_controls(bp, ui, &mut f, area, Some("90/440")) > 0.0);
+                assert_eq!(bp.preferred, Some(top));
+                bp.focus.end(&[top], top_search_id());
+                assert_eq!(bp.focus.current_place(), Some(Place::Page));
+                assert!(actions.is_empty());
+            }).textures_delta.clear();
+            bp.focus.current
+        };
+        assert_eq!(frame(&mut bp, None), Some(top));
+        for bar in bars {
+            bp.focus.current = Some(bar);
+            assert_eq!(frame(&mut bp, Some(Dir::Down)), Some(top));
+            assert_eq!(frame(&mut bp, Some(Dir::Down)), Some(game));
+            assert_eq!(frame(&mut bp, Some(Dir::Down)), Some(item));
+        }
+        println!("{DONE}");
     }
 
     #[test]

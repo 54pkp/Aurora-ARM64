@@ -290,6 +290,10 @@ fn linked_inventory_item(
 }
 
 impl Extension for Inventory {
+    fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn manifest(&self) -> Manifest {
         Manifest { id: "inventory", name: "Inventory", author: "Aurora", description: "Steam inventory", core: true, ..Manifest::DEFAULT }
     }
@@ -1395,6 +1399,19 @@ fn skeleton_grid(ui: &mut Ui, t: &Theme) {
 #[cfg(test)]
 mod inventory_write_tests {
     use super::*;
+
+    #[test]
+    fn w41a_registry_exposes_the_navigated_inventory() {
+        let mut registry = extensions::Registry::default();
+        registry.register(Inventory::default());
+        registry.navigate("inventory", Some("90/440/17"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let env = extensions::Env { state: &Default::default(), local: &Default::default(),
+            theme: &Theme::default(), zoom: 1.0, client: &client, actions: &mut Vec::new() };
+        assert_eq!(registry.with_ext::<Inventory, _>("inventory", env, |inv, _|
+            (inv.owner, inv.want_app, inv.want_asset)), Some((Some(90), Some(440), Some(17))));
+    }
 
     #[test]
     fn inventory_market_is_native_and_odin_only_copies_item_links() {
