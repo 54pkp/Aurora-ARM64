@@ -265,6 +265,27 @@ impl ReviewChange {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) struct NativeMembersPage {
+    pub before: String,
+    pub after: String,
+    pub pages: usize,
+}
+
+/// Native-only bounded display pages; all reviewed members are available,
+/// including removed and added IDs. Nothing here grants or projects a mutation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn native_members_page(
+    before: Option<&BTreeSet<u32>>, after: Option<&BTreeSet<u32>>, page: usize,
+) -> NativeMembersPage {
+    const PAGE: usize = 12;
+    let pages = before.map_or(0, BTreeSet::len).max(after.map_or(0, BTreeSet::len)).div_ceil(PAGE).max(1);
+    let show = |ids: Option<&BTreeSet<u32>>| ids.into_iter().flatten()
+        .skip(page.min(pages - 1) * PAGE).take(PAGE)
+        .map(u32::to_string).collect::<Vec<_>>().join(", ");
+    NativeMembersPage { before: show(before), after: show(after), pages }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreviewCandidate {
     pub id: String,

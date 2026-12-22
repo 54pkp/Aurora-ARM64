@@ -524,6 +524,8 @@ mod services {
     pub(crate) mod tech {
         use serde_json::Value;
 
+        pub(crate) fn is_plugin(name: &str) -> bool { name.trim().eq_ignore_ascii_case("Tech Collections") }
+
         pub(crate) struct ViewLease;
 
         impl ViewLease {
@@ -532,6 +534,16 @@ mod services {
             }
 
             pub(crate) fn revoke(&mut self) {}
+            pub(crate) fn cancel_native(&self, _id: Option<u64>) {}
+            pub(crate) fn expire_native(&self) {}
+            pub(crate) fn native_context_transition<T>(&self, advance: impl FnOnce() -> Option<T>) -> Option<T> {
+                advance()
+            }
+
+            pub(crate) fn stage_native(
+                &self, _info: &Value, _method: &str, _args: &Value, _request: u64,
+                _generation: u64, _owner: Option<u64>, _version: Option<&str>,
+            ) -> Option<tokio::sync::oneshot::Receiver<Value>> { None }
         }
     }
 
