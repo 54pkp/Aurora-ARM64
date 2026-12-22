@@ -422,6 +422,322 @@ impl CoverBrowser {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesktopProgram {
+    name: String,
+    exe: PathBuf,
+    args: Vec<String>,
+}
+
+// Desktop Entry Exec is an argv vector, not a shell command. Discard file/URL
+// placeholders (no document was chosen), while keeping arguments such as
+// "flatpak run org.example.Game" and literal percent signs intact.
+fn desktop_argv(raw: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let (mut token, mut quote, mut escaped, mut present) = (String::new(), false, false, false);
+    for ch in raw.chars() {
+        if escaped { token.push(ch); escaped = false; present = true; }
+        else if ch == '\\' { escaped = true; }
+        else if ch == '"' { quote = !quote; present = true; }
+        else if !quote && ch.is_whitespace() {
+            if present { words.push(std::mem::take(&mut token)); present = false; }
+        } else if ch.is_control() { return None; }
+        else { token.push(ch); present = true; }
+    }
+    if escaped || quote { return None; }
+    if present { words.push(token); }
+    let mut argv = Vec::new();
+    for (index, word) in words.into_iter().enumerate() {
+        let mut expanded = String::new();
+        let mut chars = word.chars();
+        let mut field = false;
+        while let Some(ch) = chars.next() {
+            if ch != '%' { expanded.push(ch); continue; }
+            match chars.next()? {
+                '%' => expanded.push('%'),
+                'u'|'U'|'f'|'F'|'d'|'D'|'n'|'N'|'v'|'m'|'i'|'c'|'k' if index != 0 => field = true,
+                _ => return None,
+            }
+        }
+        if index == 0 && expanded.is_empty() || expanded.eq_ignore_ascii_case("%command%") { return None; }
+        if !field || !expanded.is_empty() { argv.push(expanded); }
+    }
+    (!argv.is_empty()).then_some(argv)
+}
+
+fn parse_desktop_program(raw: &str) -> Option<DesktopProgram> {
+    let (mut group, mut name, mut exec) = (false, "", "");
+    for line in raw.lines().map(str::trim) {
+        if line.starts_with('[') { group = line == "[Desktop Entry]"; continue; }
+        if !group || line.starts_with('#') { continue; }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key {
+            "Type" if value != "Application" => return None,
+            "NoDisplay" | "Hidden" if value.eq_ignore_ascii_case("true") => return None,
+            "Name" => name = value,
+            "Exec" => exec = value,
+            _ => {}
+        }
+    }
+    if name.is_empty() || name.chars().any(char::is_control) { return None; }
+    let mut argv = desktop_argv(exec)?.into_iter();
+    let exe = PathBuf::from(argv.next()?);
+    // Desktop catalogs describe POSIX executables even when examined by
+    // the offline Windows test host. Host-specific validation occurs on pick.
+    let absolute = exe.is_absolute() || exe.to_str()?.starts_with('/');
+    if is_denied_cover_path(&exe) || !absolute && (exe.components().count() != 1 || exe.to_str()?.starts_with('.')) { return None; }
+    Some(DesktopProgram { name: name.to_owned(), exe, args: argv.collect() })
+}
+
+// Keep literal arguments round-trippable through the library's existing
+// shell_words tokenizer. No shell, interpolation or execution occurs here.
+fn program_args(args: &[String]) -> String {
+    args.iter().map(|s| format!("\"{}\"", s.replace('"', "\"'\"'\""))).collect::<Vec<_>>().join(" ")
+}
+
+fn program_home() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(key).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+fn program_roots() -> Vec<PathBuf> {
+    let mut candidates: Vec<_> = program_home().into_iter().collect();
+    if cfg!(target_os="linux") { candidates.extend(["/run/media", "/mnt", "/opt"].map(PathBuf::from)); }
+    let mut result = Vec::new();
+    for path in candidates {
+        if !path.is_absolute() || is_denied_cover_path(&path) || path.ancestors().any(|a|
+            std::fs::symlink_metadata(a).map_or(true, |m| local::is_symlink_or_reparse(&m))) { continue; }
+        if let Ok(root) = std::fs::canonicalize(&path)
+            && root.parent().is_some() && root.is_dir() && !is_denied_cover_path(&root)
+            && !result.contains(&root) { result.push(root); }
+    }
+    result
+}
+
+fn program_file_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || !path.starts_with(root) || is_denied_cover_path(path) || in_private_cover_store(path) { return None; }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(root) || is_denied_cover_path(&canon) || in_private_cover_store(&canon)
+        || path.ancestors().take_while(|a| a.starts_with(root)).any(|p|
+            std::fs::symlink_metadata(p).map_or(true, |m| local::is_symlink_or_reparse(&m))) { return None; }
+    Some(canon)
+}
+
+fn program_file_type(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if !meta.is_file() { return false; }
+    if path.extension().and_then(|x| x.to_str()).is_some_and(|x|
+        ["appimage", "sh", "desktop", "exe"].iter().any(|e| x.eq_ignore_ascii_case(e))) { return true; }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o111 != 0 }
+    #[cfg(not(unix))]
+    { false }
+}
+
+fn load_desktop(path: &Path) -> Option<DesktopProgram> {
+    // The caller has validated the canonical target. Never read a stream,
+    // device or unbounded file, including if a file was swapped after listing.
+    const MAX: u64 = 128 * 1024;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os="linux")]
+    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX { return None; }
+    let mut raw = String::new();
+    f.take(MAX + 1).read_to_string(&mut raw).ok()?;
+    if raw.len() > MAX as usize { return None; }
+    let mut app = parse_desktop_program(&raw)?;
+    // Preserve symlink spelling for multicall binaries; validate both names.
+    let valid = |p: &Path| p.is_absolute() && !is_denied_cover_path(p)
+        && std::fs::canonicalize(p).is_ok_and(|real| !is_denied_cover_path(&real) && real.is_file());
+    if !app.exe.is_absolute() {
+        app.exe = std::env::split_paths(&std::env::var_os("PATH")?).filter(|d| d.is_absolute())
+            .map(|d| d.join(&app.exe)).find(|p| valid(p))?;
+    }
+    valid(&app.exe).then_some(app)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProgramSource {
+    File { root: PathBuf, path: PathBuf },
+    Installed { catalog: PathBuf, entry: PathBuf },
+}
+
+impl ProgramSource {
+    fn choice(&self) -> Option<DesktopProgram> {
+        match self {
+            Self::File { root, path } => {
+                let path = program_file_path(path, root)?;
+                if !program_file_type(&path, &std::fs::metadata(&path).ok()?) { return None; }
+                if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop")) { return load_desktop(&path); }
+                Some(DesktopProgram { name: path.file_stem()?.to_str()?.to_owned(), exe: path, args: vec![] })
+            }
+            Self::Installed { catalog, entry } => {
+                if entry.parent() != Some(catalog) || !entry.extension()?.eq_ignore_ascii_case("desktop") { return None; }
+                // Flatpak exports use symlinks to the application checkout.
+                let path = std::fs::canonicalize(entry).ok()?;
+                let flatpak = catalog == Path::new("/var/lib/flatpak/exports/share/applications")
+                    && path.starts_with("/var/lib/flatpak/app");
+                if (!flatpak && !path.starts_with(catalog)) || is_denied_cover_path(&path) { return None; }
+                load_desktop(&path)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ProgramRow { Folder(PathBuf), Item(ProgramSource) }
+
+struct ProgramBrowser {
+    installed: bool,
+    roots: Vec<PathBuf>,
+    directory: Option<(PathBuf, PathBuf)>, // (active root, directory), None = listed roots.
+    rows: Vec<(String, ProgramRow)>,
+    revision: u64,
+}
+
+impl ProgramBrowser {
+    fn new() -> Self {
+        let mut this = Self { installed: cfg!(target_os="linux"), roots: program_roots(), directory: None, rows: vec![], revision: 0 };
+        this.reload();
+        this
+    }
+    fn enter(&mut self, path: &Path) -> bool {
+        let root = if let Some((root, _)) = &self.directory { root } else {
+            let Some(root) = self.roots.iter().find(|r| r.as_path() == path) else { return false };
+            root
+        };
+        let Some(dir) = program_file_path(path, root).filter(|p| p.is_dir()) else { return false };
+        self.directory = Some((root.clone(), dir));
+        self.reload(); true
+    }
+    fn up(&mut self) -> bool {
+        if self.installed { return false; }
+        let Some((root, dir)) = self.directory.take() else { return false };
+        if dir != root && let Some(parent) = dir.parent().and_then(|p| program_file_path(p, &root)) {
+            self.directory = Some((root, parent));
+        }
+        self.reload(); true
+    }
+    fn reload(&mut self) {
+        self.rows.clear();
+        self.revision = self.revision.wrapping_add(1);
+        if self.installed {
+            if !cfg!(target_os="linux") { return; }
+            // User entries shadow same-id system entries, including Hidden=true tombstones.
+            let mut catalogs: Vec<_> = program_home().map(|p| p.join(".local/share/applications")).into_iter().collect();
+            catalogs.extend(["/usr/share/applications", "/var/lib/flatpak/exports/share/applications"].map(PathBuf::from));
+            let mut seen = std::collections::HashSet::new();
+            for catalog in catalogs {
+                if !catalog.is_absolute() || is_denied_cover_path(&catalog) || std::fs::canonicalize(&catalog).ok().as_ref() != Some(&catalog) { continue; }
+                let Ok(files) = std::fs::read_dir(&catalog) else { continue };
+                for e in files.flatten() {
+                    let path = e.path();
+                    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop")) || !seen.insert(e.file_name()) { continue; }
+                    let source = ProgramSource::Installed { catalog: catalog.clone(), entry: path };
+                    if let Some(app) = source.choice() { self.rows.push((app.name, ProgramRow::Item(source))); }
+                }
+            }
+        } else if let Some((root, dir)) = &self.directory {
+            let Some(valid) = program_file_path(dir, root) else { return };
+            let Ok(files) = std::fs::read_dir(valid) else { return };
+            for e in files.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.chars().any(char::is_control) { continue; }
+                let Some(path) = program_file_path(&e.path(), root) else { continue };
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
+                let row = if meta.is_dir() { ProgramRow::Folder(path) } else if program_file_type(&path, &meta) {
+                    ProgramRow::Item(ProgramSource::File { root: root.clone(), path })
+                } else { continue };
+                self.rows.push((name, row));
+            }
+        } else {
+            self.rows.extend(self.roots.iter().map(|r| (r.display().to_string(), ProgramRow::Folder(r.clone()))));
+        }
+        self.rows.sort_by_cached_key(|(name, row)| (matches!(row, ProgramRow::Item(_)), name.to_lowercase()));
+    }
+}
+
+#[cfg(test)]
+mod w37_program_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_splits_exec_without_spawning_or_losing_flatpak_identity() {
+        let app = parse_desktop_program("[Desktop Entry]\nType=Application\nName=Big Game\nExec=\"/opt/Big Game/run\" --title \"Game Two\" %U %f 100%%\n[Desktop Action Play]\nExec=/wrong").unwrap();
+        assert_eq!(app.name, "Big Game");
+        assert_eq!(app.exe, Path::new("/opt/Big Game/run"));
+        assert_eq!(app.args, ["--title", "Game Two", "100%"]);
+        let app = parse_desktop_program("[Desktop Entry]\nName=Deck\nExec=flatpak run org.example.Deck %u\n").unwrap();
+        assert_eq!(app.args, ["run", "org.example.Deck"]);
+        assert_eq!(shell_words(&program_args(&app.args)), app.args);
+        let mixed = vec!["".to_owned(), "a \"double\" and 'single' #".into(), "two words".into()];
+        assert_eq!(shell_words(&program_args(&mixed)), mixed);
+        for line in ["Hidden=true", "NoDisplay=TRUE", "Type=Link"] {
+            assert!(parse_desktop_program(&format!("[Desktop Entry]\nName=A\nExec=run %u\n{line}")).is_none());
+        }
+        for raw in ["\"not balanced", "%u", "relative/exec %f", "/proc/self/exe", "/bin/run %Z", "/bin/run %%command%%"] {
+            assert!(parse_desktop_program(&format!("[Desktop Entry]\nName=A\nExec={raw}")).is_none());
+        }
+    }
+
+    #[test]
+    fn files_root_parent_selection_revalidation_and_private_vdf() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let games = root.join("Games");
+        std::fs::create_dir(&games).unwrap();
+        let file = games.join("Game.AppImage");
+        let private = games.join("shortcuts.vdf");
+        std::fs::write(&file, b"synthetic fixture").unwrap();
+        std::fs::write(&private, b"untouched").unwrap();
+        std::fs::write(games.join("notes.txt"), b"readme").unwrap();
+        for denied in ["/sys/class", "/proc/self", "/dev/null", "/etc/passwd", "/run/vela-npu/power"] {
+            assert!(is_denied_cover_path(Path::new(denied)));
+        }
+        let mut b = ProgramBrowser { installed: false, roots: vec![root.clone()], directory: None, rows: vec![], revision: 0 };
+        b.reload(); assert_eq!(b.rows.len(), 1);
+        assert!(b.enter(&root)); assert!(b.enter(&games)); assert!(b.directory.is_some());
+        assert!(!b.enter(root.parent().unwrap()));
+        let names: Vec<_> = b.rows.iter().map(|r| r.0.as_str()).collect();
+        assert!(names.contains(&"Game.AppImage") && !names.contains(&"shortcuts.vdf") && !names.contains(&"notes.txt"));
+        let source = b.rows.iter().find_map(|(_, r)| if let ProgramRow::Item(s) = r { Some(s.clone()) } else { None }).unwrap();
+        assert_eq!(source.choice().unwrap().exe, file);
+        let sep = std::path::MAIN_SEPARATOR;
+        let traversal = PathBuf::from(format!("{}{sep}..{sep}Games", games.display()));
+        assert!(program_file_path(&traversal, &root).is_none());
+        assert!(program_file_path(&private, &root).is_none());
+        assert!(b.up()); assert_eq!(b.directory.as_ref().unwrap().1, root);
+        assert!(b.up()); assert!(b.directory.is_none()); assert!(!b.up());
+        std::fs::remove_file(&file).unwrap();
+        assert!(source.choice().is_none());
+        assert_eq!(std::fs::read(private).unwrap(), b"untouched");
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(root.parent().unwrap(), games.join("outside")).unwrap();
+            assert!(program_file_path(&games.join("outside"), &root).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_desktop_and_missing_target_are_not_returned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = std::env::current_exe().unwrap();
+        let path = root.join("game.desktop");
+        let source = ProgramSource::File { root: root.clone(), path: path.clone() };
+        // Test fixture is portable: escape the native Windows separators as required by Exec.
+        let escaped = bin.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(&path, format!("[Desktop Entry]\nName=My Game\nExec=\"{escaped}\" --level 2 %U\n")).unwrap();
+        let app = source.choice().unwrap();
+        assert_eq!(app.exe, bin); assert_eq!(app.name, "My Game"); assert_eq!(app.args, ["--level", "2"]);
+        std::fs::write(&path, "[Desktop Entry]\nHidden=true\nName=My Game\nExec=now-missing-aurora-executable\n").unwrap();
+        assert!(source.choice().is_none());
+    }
+}
+
 fn strip_outer_quotes(raw: &str) -> &str {
     let mut s = raw.trim();
     while let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
@@ -569,7 +885,15 @@ pub(super) struct Picker {
 }
 
 #[derive(Default)]
-struct CreateProgram { chosen: Option<PathBuf> }
+struct CreateProgram {
+    chosen: Option<(ProgramSource, DesktopProgram)>,
+    browser: Option<ProgramBrowser>,
+    ctx: egui::Context,
+    last_back_frame: Option<u64>,
+}
+impl CreateProgram {
+    fn focus_id(&self) -> Id { if self.chosen.is_some() { create_add_id() } else { create_choose_id() } }
+}
 
 impl Picker {
     fn new(owner: u64, shortcuts: Vec<(Shortcut, bool)>, previous_query: String) -> Self {
@@ -763,60 +1087,159 @@ pub(super) fn open_create_program(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
     };
     if with_library(f.app, f.actions, |lib, ctx| active_shortcut_count(lib, ctx.state, owner)).flatten().is_none() { return; }
     let mut picker = Picker::new(owner, Vec::new(), std::mem::take(&mut bp.library_query));
-    picker.create_program = Some(CreateProgram::default());
+    picker.create_program = Some(CreateProgram { ctx: ui.ctx().clone(), ..Default::default() });
     bp.shortcut_picker = Some(picker);
-    bp.focus.pause_frame();
-    bp.focus.current = None;
-    *bp.scroller("page") = Default::default();
+    program_focus(bp, create_choose_id());
     ui.ctx().request_repaint();
+}
+
+fn create_choose_id() -> Id { Id::unique("bp-program-choose") }
+fn create_add_id() -> Id { Id::unique("bp-program-save") }
+fn program_mode_id(installed: bool) -> Id { Id::unique(("bp-program-mode", installed)) }
+
+fn program_focus(bp: &mut BigPicture, id: Id) {
+    bp.focus.current = Some(id);
+    bp.preferred = Some(id);
+    bp.focus.moved = true;
+    *bp.scroller("page") = Default::default();
+}
+
+fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, draft: &mut CreateProgram) -> f32 {
+    enum Pick { Mode(bool), Up, Close, Row(ProgramRow) }
+    let browser = draft.browser.as_ref().expect("program view");
+    let s = f.s;
+    let x = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let mut y = top + 16.0 * s;
+    heading(ui, f, &mut y, t!("Choose…"));
+    let mut next = None;
+    let mut left = x;
+    let mut control = |bp: &mut BigPicture, id, icon, label, kind, operation| {
+        if left > x && left + paint::pill_width(ui, true, label, s) > x + width {
+            left = x; y += 82.0 * s;
+        }
+        let (rect, hit) = button(bp, ui, f, id, pos2(left, y), 0.0, Some(icon), label, kind, None);
+        paint::qa_record_control(ui.painter(), rect, label);
+        left = rect.right() + 12.0 * s;
+        if accepts_input(bp, ui) && hit.activated { next = Some(operation); }
+    };
+    for (installed, label) in [(true, t!("Installed")), (false, t!("Files"))] {
+        control(bp, program_mode_id(installed), icons::FOLDER, label,
+            if browser.installed == installed { Kind::Primary } else { Kind::Secondary }, Pick::Mode(installed));
+    }
+    if !browser.installed && browser.directory.is_some() {
+        control(bp, Id::unique("bp-program-parent"), icons::BACK, t!("Parent folder"), Kind::Secondary, Pick::Up);
+    }
+    control(bp, Id::unique("bp-program-back"), icons::BACK, t!("Back"), Kind::Secondary, Pick::Close);
+    y += 86.0 * s;
+    bp.preferred = Some(program_mode_id(browser.installed));
+    let mut visible = Vec::new();
+    for (i, (name, row)) in browser.rows.iter().enumerate() {
+        let id = Id::unique(("bp-program-entry", browser.revision, i));
+        let r = Rect::from_min_size(pos2(x, y), vec2(width, 70.0 * s));
+        let label = if matches!(row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
+        if shortcut_hit(bp, ui, f, id, r, icons::FOLDER, name, label) { next = Some(Pick::Row(row.clone())); }
+        visible.push(id); y += 80.0 * s;
+    }
+    if visible.is_empty() {
+        empty(bp, ui, f, y, icons::FOLDER, t!("No results"), "", None); y += 300.0 * s;
+    } else {
+        let jump = page_target(bp, f, 1, 80.0 * s, visible.iter().copied());
+        apply_page_target(bp, jump);
+    }
+    if let Some(action) = next {
+        let browser = draft.browser.as_mut().expect("program view");
+        let focus = match action {
+            Pick::Mode(installed) => {
+                if browser.installed != installed { browser.installed = installed; browser.reload(); }
+                program_mode_id(installed)
+            }
+            Pick::Up => { browser.up(); program_mode_id(false) }
+            Pick::Close => { draft.browser = None; draft.focus_id() }
+            Pick::Row(ProgramRow::Folder(path)) => { browser.enter(&path); program_mode_id(false) }
+            Pick::Row(ProgramRow::Item(source)) => {
+                if let Some(choice) = source.choice() {
+                    draft.chosen = Some((source, choice)); draft.browser = None; create_add_id()
+                } else {
+                    browser.reload();
+                    f.actions.push(Action::Toast(t!("Choose a program and enter a name.").into()));
+                    program_mode_id(browser.installed)
+                }
+            }
+        };
+        program_focus(bp, focus);
+        ui.ctx().request_repaint();
+    }
+    y - top + 30.0 * s
 }
 
 fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
     let draft = picker.create_program.as_mut().expect("create picker");
+    if draft.browser.is_some() {
+        let height = program_browser_ui(bp, ui, f, top, draft);
+        bp.shortcut_picker = Some(picker);
+        return height;
+    }
     let s = f.s;
     let x = f.view.left() + f.pad;
     let mut y = top + 16.0 * s;
     heading(ui, f, &mut y, t!("Add a non-Steam game"));
-    if let Some(name) = draft.chosen.as_ref().and_then(|p| p.file_stem()) {
-        let w = (f.view.width() - 2.0 * f.pad).max(1.0);
-        paint::line(ui.painter(), pos2(x, y), egui::Align2::LEFT_TOP, &name.to_string_lossy(),
-            ui::widgets::font_semibold(18.0 * s), SpPalette::HIGH_EMPHASIS, w);
-        y += 38.0 * s;
+    if let Some((_, app)) = &draft.chosen {
+        let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+        for value in [app.name.as_str(), app.exe.to_str().unwrap_or("")] {
+            paint::line(ui.painter(), pos2(x, y), egui::Align2::LEFT_TOP, value,
+                ui::widgets::font_semibold(18.0 * s), SpPalette::HIGH_EMPHASIS, width);
+            y += 32.0 * s;
+        }
     }
-    let choose = Id::unique("bp-program-choose");
-    let add = Id::unique("bp-program-save");
-    let cancel = Id::unique("bp-program-cancel");
-    bp.preferred = Some(choose);
+    bp.preferred = Some(draft.focus_id());
     let mut row = |bp: &mut BigPicture, id, icon, label, kind| {
         let (r, hit) = button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None);
+        // The QA exporter accepts a fixed privacy allowlist. These public
+        // semantic actions, unlike a filename or translated picker prompt, are on it.
+        let semantic = if id == create_choose_id() { t!("Select") }
+            else if id == create_add_id() { t!("Confirm") } else { label };
+        paint::qa_record_control(ui.painter(), r, semantic);
         y = r.bottom() + 12.0 * s;
         hit.activated && accepts_input(bp, ui)
     };
-    let choose_hit = row(bp, choose, icons::FOLDER, t!("Choose…"), Kind::Secondary);
-    let save_hit = draft.chosen.is_some() && row(bp, add, icons::PLUS, t!("Add a non-Steam game"), Kind::Primary);
-    let cancel_hit = row(bp, cancel, icons::BACK, t!("Cancel"), Kind::Secondary);
+    let choose_hit = row(bp, create_choose_id(), icons::FOLDER, t!("Choose…"), Kind::Secondary);
+    let save_hit = draft.chosen.is_some() && row(bp, create_add_id(), icons::PLUS, t!("Add"), Kind::Primary);
+    let cancel_hit = row(bp, Id::unique("bp-program-cancel"), icons::BACK, t!("Cancel"), Kind::Secondary);
     if cancel_hit {
         bp.shortcut_picker = Some(picker);
         close_picker(bp);
     } else if choose_hit {
-        if let Some(path) = crate::builtin::library::choose_shortcut_program() {
-            draft.chosen = Some(path);
-            bp.focus.current = Some(add);
-        }
-        bp.focus.pause_frame();
+        let browser = ProgramBrowser::new();
+        program_focus(bp, program_mode_id(browser.installed));
+        draft.browser = Some(browser);
         bp.shortcut_picker = Some(picker);
-    } else if save_hit && let Some(path) = draft.chosen.as_deref() {
-        let result = with_library(f.app, f.actions, |lib, ctx| {
-            active_shortcut_count(lib, ctx.state, picker.owner)?;
-            Some(lib.add_bp_program(picker.owner, path))
-        }).flatten();
+    } else if save_hit && let Some((source, chosen)) = &draft.chosen {
+        let result = if source.choice().as_ref() != Some(chosen) {
+            draft.chosen = None;
+            program_focus(bp, create_choose_id());
+            Some(Err(t!("Choose a program and enter a name.")))
+        } else {
+            with_library(f.app, f.actions, |lib, ctx| {
+                active_shortcut_count(lib, ctx.state, picker.owner)?;
+                if let ProgramSource::File { path, .. } = source
+                    && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop")) {
+                    return Some(lib.add_bp_program(picker.owner, &chosen.exe));
+                }
+                // Reuse Aurora's local-only argv storage, without Steam identity
+                // or visibility provenance. No VDF or Steam API is touched.
+                let item = Shortcut { name: chosen.name.clone(), exe: chosen.exe.to_str()?.to_owned(),
+                    launch_options: program_args(&chosen.args), hidden: true, ..Default::default() };
+                if lib.import_shortcuts(vec![item]) == 0 { return Some(Err(t!("Already imported"))); }
+                lib.shortcut_rows(ctx).last().map(|r| Ok(r.key))
+            }).flatten()
+        };
         bp.shortcut_picker = Some(picker);
         match result {
             Some(Ok(key)) => { close_picker(bp); bp.focus.current = Some(key); }
             Some(Err(message)) => f.actions.push(Action::Toast(message.into())),
             None => { close_picker(bp); }
         }
-        bp.focus.pause_frame();
     } else {
         bp.shortcut_picker = Some(picker);
         return y - top + 30.0 * s;
@@ -826,6 +1249,21 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
 }
 
 pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
+    // The host also calls close_picker on leave/page changes. Only an actual
+    // B/Escape edge in this input frame descends the nested browser back stack.
+    let library = bp.active && bp.page() == Page::Tab(Tab::Library);
+    let flash = bp.flash;
+    if library && let Some(draft) = bp.shortcut_picker.as_mut().and_then(|p| p.create_program.as_mut())
+        && draft.browser.is_some()
+        && flash.is_some_and(|(p, at)| p == super::input::Press::B && at == draft.ctx.input(|i| i.time))
+        && draft.last_back_frame != Some(draft.ctx.cumulative_frame_nr()) {
+        draft.last_back_frame = Some(draft.ctx.cumulative_frame_nr());
+        let focus = if draft.browser.as_mut().is_some_and(ProgramBrowser::up) { program_mode_id(false) }
+            else { draft.browser = None; draft.focus_id() };
+        draft.ctx.request_repaint();
+        program_focus(bp, focus);
+        return true;
+    }
     let Some(picker) = bp.shortcut_picker.take() else { return false };
     bp.library_query = picker.previous_query;
     bp.library_search_open = false;
@@ -2360,6 +2798,31 @@ mod tests {
         reloaded.load(&saved);
         assert!(reloaded.shortcut_rows(&ctx)[0].custom_cover.is_some());
         assert_eq!(Sha256::digest(&std::fs::read(&vdf).unwrap()).as_slice(), vdf_hash.as_slice());
+    }
+
+    #[test]
+    fn program_form_focus_and_controller_back_do_not_dismiss_the_whole_form() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true; bp.tab = Tab::Library; bp.stack.clear();
+        let mut picker = Picker::new(7, Vec::new(), String::new());
+        let mut draft = CreateProgram { ctx: ctx.clone(), ..Default::default() };
+        assert_eq!(draft.focus_id(), create_choose_id());
+        let root = std::env::temp_dir();
+        let path = root.join("Example.exe");
+        draft.chosen = Some((ProgramSource::File { root, path: path.clone() },
+            DesktopProgram { name: "Example".into(), exe: path, args: vec![] }));
+        assert_eq!(draft.focus_id(), create_add_id());
+        draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], revision: 0 });
+        picker.create_program = Some(draft); bp.shortcut_picker = Some(picker);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.flash = Some((crate::bigpicture::input::Press::B, ui.input(|i| i.time)));
+            assert!(close_picker(&mut bp));
+            assert_eq!(bp.focus.current, Some(create_add_id()));
+            assert!(bp.shortcut_picker.as_ref().unwrap().create_program.as_ref().unwrap().browser.is_none());
+        });
+        assert!(close_picker(&mut bp));
+        assert!(bp.shortcut_picker.is_none());
     }
 
     #[test]

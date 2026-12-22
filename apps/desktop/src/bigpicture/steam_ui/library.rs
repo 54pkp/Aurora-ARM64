@@ -2657,6 +2657,12 @@ fn resolve_shortcut_cover_url(raw: Option<&str>) -> Option<String> {
     }
 }
 
+// Match the neutral sp_button label face; the allowance covers both pads, icon and gap.
+fn program_cta_width(p: &Painter, label: &str, s: f32, width: f32) -> f32 {
+    (paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s)) + 64.0 * s)
+        .max(180.0 * s).min(width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_non_steam_grid(
     bp: &mut BigPicture,
@@ -2695,8 +2701,7 @@ fn draw_non_steam_grid(
         action = Some(LibraryAction::OpenImportShortcuts);
     }
     let add_label = t!("Add a non-Steam game");
-    let add_w = (paint::text_width(ui.painter(), add_label, w::font_semibold(14.0 * s)) + 56.0 * s)
-        .max(180.0 * s).min(width);
+    let add_w = program_cta_width(ui.painter(), add_label, s, width);
     let gap = 10.0 * s;
     let origin = if import_w + gap + add_w <= width { pos2(import_rect.right() + gap, y) }
         else { pos2(left, import_rect.bottom() + gap) };
@@ -7054,5 +7059,26 @@ mod tests {
                 assert!(!txt.eq_ignore_ascii_case("Uninstall"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w37_program_cta_tests {
+    use super::*;
+    #[test]
+    fn multilingual_add_program_fits_the_rendered_bold_label_and_icon() {
+        let ctx = egui::Context::default();
+        ui::theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            for label in ["Add a non-Steam game", "添加非 Steam 游戏", "Ajouter un jeu non-Steam", "Добавить стороннюю игру"] {
+                for s in [0.85, 1.0, 1.5] {
+                    let actual = paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s));
+                    let icon = paint::text_width(p, icons::PLUS, w::font(16.0 * s));
+                    assert!(program_cta_width(p, label, s, 900.0) >= actual + icon + 36.0 * s);
+                    assert_eq!(program_cta_width(p, label, s, 50.0), 50.0);
+                }
+            }
+        });
     }
 }
