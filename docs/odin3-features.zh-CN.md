@@ -828,7 +828,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02b.02 | Armada Control · 陀螺仪方向 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `gyro.enabled true->false->true` 实机切换并独立回读还原 |
 | P02b.03 | Armada Control · 手势 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `控制器模拟=Steam Deck` 与 `/etc/armada/controller.conf` 一致 + 校准读回 |
 | P02b.04 | Armada Control · 校准取消 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 陀螺仪 UI 关闭 -> 独立回读 `/etc/armada/gyro.conf: ARMADA_GYRO=0` -> UI 开启恢复 `ARMADA_GYRO=1` 100% 还原 |
-| P02b.05 | Armada Control · 屏幕刷新率 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · 按本轮指定口径，RGB 页会话只读与 30 秒审阅窗实测通过；限制：sticky 未做独立滚动对照，未进入屏幕刷新率弹窗 |
+| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · RGB 只读与 30 秒审阅窗已通，但屏幕刷新率弹窗未测，不能计 PASS；sticky 亦未做独立滚动对照 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
 | P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
 | P02c.02 | Armada Control · SSH状态控制 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · 常规服务开关实机读回 `SSH=开 / MTP=关 / 滑动手势=开`，0 碰 sshd/Wi-Fi |

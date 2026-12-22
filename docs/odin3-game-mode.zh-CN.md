@@ -707,7 +707,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P01a | Decky Clash ARM64 · 缺口 | 查看核心、配置与连接状态，切换测试配置，检查仪表板和外部访问开关 | 显示与核心一致，开关实际生效并能恢复。仪表板可操作，日志中无代理或授权信息 |
 | P01b | Decky Clash ARM64 · 缺口 | 使用隔离样本测试订阅导入、编辑、复制、排序、更新、删除、地理数据、升级取消和 WebDAV 备份恢复 | 选中项准确，失败可回退，备份可还原。外部请求另获用户许可，地址和凭据不公开 |
 | P02a | Armada Control · 实机已验证 | 切换全局和游戏电源配置、性能调整、风扇曲线、充电散热与灯效。[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 补通 `P02a.02`：TUNIC 保留启动选项直启、逐游戏 Performance override 与退游 Balanced 回退均实机一致，7/7 全通过。 | 指定配置可读回，实际状态一致。切换游戏恢复原配置，温度和风扇更新可靠 |
-| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`；[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 按限定口径补通 `P02b.05`（5/6），`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
+| P02b | Armada Control · 开发中 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测。[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 与 [Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 已实机通过 `P02b.01–.04`（4/6）；[Wave 41B DSH QA](#wave-41b-实机回填dsh-qa) 仅补证 RGB 只读与审阅窗，官方 `P02b.05` 所要求的屏幕刷新率弹窗未测，维持受阻；`P02b.06` 属物理缺附屏边界。 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
 | P02c | Armada Control · 实机已验证 | 检查 SSH、MTP、桌面、休眠及日志、兼容映射和游戏缓存维护（`P02c.01–P02c.08` 8/8 全通过）。[Wave 21/22](#wave-2122-块-a--插件大考实机回填) 打通 `P02c.01/.07`，[Wave 36B QA-v14](#wave-36b-实机回填qa-v14) 打通 `P02c.05/.06`，[Wave 40A QA-v18](#wave-40a-实机回填qa-v18) 实机补通 `P02c.02/.03/.04/.08`（常规服务开关、风扇/充电最低风扇/性能二级页读回，及休眠日志写入与 100% 还原）。 | 不误关远程管理连接。重启和会话切换逐次确认，缓存与前缀按目标区分，取消后未删除数据 |
 | P03a | Armada Emulation · 缺口 | 浏览目录和安装状态，测试模拟器安装、替换、更新、取消、卸载和配置重置 | 任务可追踪和取消，失败保留可用版本，配置重置不牵连游戏或存档 |
 | P03b | Armada Emulation · 缺口 | 为隔离样本建立快捷方式、实际启动并移除，检查重载与桌面入口 | Aurora 中存在可运行条目，仅清理本次由插件创建的条目，不改原 Steam 库 |
@@ -859,7 +859,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 
 - 范围：qa-dsh1 基于 `aurora.wave41b`（SHA-256 `cc05b11d30173a0da7a122ae50baf696f2788ca24d4bf328a70e60d00ade2414`）执行定向验收；证据根为 `D:\Aurora-Tools\qa-evidence\qa-dsh1\`，结论仅覆盖实际执行路径。
 - **`P02a.02` 转通过，`P02a` 7/7 升为实机已验证**：TUNIC 553420 的 `/usr/libexec/armada/armada-game-launch %command%` 启动选项保持不动并直启成功；QAM Performance 逐游戏 override 实测 Performance，退游恢复 Balanced，`perf_profiles.json` 最终还原基线。
-- **`P02b.05` 按本轮指定口径转通过，`P02b` 5/6 维持开发中**：会话信任后 RGB 页只读加载成功，30 秒审阅窗在 28 秒仍可见、35 秒过期，未批准的 `set_ssh_enabled(false)` 未派发。限制如实保留：sticky 顶栏只做视觉完整性检查，未独立复测滚动驻留；未进入“屏幕刷新率”弹窗。`P02b.06` 仍是物理缺附屏边界。
+- **`P02b.05` 维持受阻，`P02b` 4/6 维持开发中**：会话信任后 RGB 页只读加载成功，30 秒审阅窗在 28 秒仍可见、35 秒过期，未批准的 `set_ssh_enabled(false)` 未派发；这些仅构成部分证据。官方条目是“屏幕刷新率”，本轮未进入/验证对应弹窗，不能计 PASS；sticky 顶栏亦未独立复测滚动驻留。`P02b.06` 仍是物理缺附屏边界。
 - **`D04.10` 与 `D04.12` 转通过，`D04.11` 转失败，`D04` 维持开发中**：`agy-test-dummy` 1.0.0 → 2.0.0 升级成功；坏 v3 升级删除 v2 后导入失败且未自动回滚，手工 DOWNGRADE 不算失败回滚；`agy-test-crash` 崩溃隔离时 Loader MainPID 1892 与 9 个真实插件保持在线。
 - **异常披露**：P02b 期间一次 InputPlumber `CompositeDevice.SendEvent` 探测产生 2 条 `tokio-runtime-worker` panic；服务保持 active、同 PID、`InterceptMode=0`，无重启、无 DPU 错误，该探测路径已停止，不据此虚报输入路径已修复。
 - **末态与红线**：DPU/LUT/enc35 增量 0；704 份 VDF、4085 份 userdata、421 份 remote saves diff=0；正式包 84 文件及 SDDM/Loader manifest diff=0；Sway PID 61791 不变，测试插件与临时授权已清零。
