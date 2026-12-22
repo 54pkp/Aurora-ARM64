@@ -300,7 +300,7 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
 
     // Standardized gamepad focus ring and scroll-margin rules for @decky/ui
     // and generic interactive elements across any third-party plugin.
-    // Share native and offscreen paint, without repositioning a virtual-only target.
+    // Focus changes paint only: a focused control must not stack above sticky navigation.
     let native_focus = ".Focusable:focus:not([data-decky-no-ring]),\n\
         .Focusable:focus-visible:not([data-decky-no-ring]),\n\
         [data-decky-focus]:focus:not([data-decky-no-ring]),\n\
@@ -326,10 +326,6 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          \x20\x20outline-offset: var(--gpFocus-Outline-Offset) !important;\n\
          \x20\x20box-shadow: {focus_shadow} !important;\n\
          \x20\x20border-radius: 4px;\n\
-         }}\n\
-         {native_focus} {{\n\
-         \x20\x20position: relative;\n\
-         \x20\x20z-index: 1;\n\
          }}",
         focus_shadow = focus_shadow,
     );
@@ -822,7 +818,13 @@ mod tests {
                     .expect("virtual focus must work without :focus or :focus-visible");
                 assert!(selectors.contains(".Focusable:focus"));
                 assert!(selectors.split(',').all(|s| s.trim().ends_with(":not([data-decky-no-ring])")));
-                assert!(!body.contains("position:") && !body.contains("z-index:"));
+                // Check every native-focus rule, not just the shared virtual ring block.
+                for (head, declarations) in css.split('}').filter_map(|rule| rule.split_once('{')) {
+                    if head.contains(":focus") || head.contains("[data-decky-focus]") {
+                        assert!(!declarations.contains("position:"), "{head}");
+                        assert!(!declarations.contains("z-index:"), "{head}");
+                    }
+                }
                 assert!(body.contains("outline: var(--gpFocus-Outline-Width) solid var(--gpFocus-Ring) !important;"));
                 assert!(body.contains("outline-offset: var(--gpFocus-Outline-Offset) !important;"));
                 assert!(body.contains("box-shadow: 0 0 0"));

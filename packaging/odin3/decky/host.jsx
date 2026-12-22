@@ -794,8 +794,10 @@ function render(){
     <RouteParamsContext.Provider value={routeParams}>
       <Boundary key={openRoute==null?"quick":String(openVersion)}>
         <div className="plugin-content">
-          {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
-          {view}
+          <div className="plugin-content-body">
+            {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
+            {view}
+          </div>
           <ToastHost/>
         </div>
       </Boundary>

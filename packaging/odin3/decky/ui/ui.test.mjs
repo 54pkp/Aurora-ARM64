@@ -2528,6 +2528,30 @@ test("style.css binds theme tokens on zero-specificity :where(:root) and styles 
   assert.match(css, /\.FullWidthFieldScope[\s\S]*max-width:\s*none/);
 });
 
+test("sticky tabs pin to the host scrollport while the plugin body supplies the inset", async t => {
+  const {document} = await routePanel(t, h => ({
+    title: "Fixture title",
+    content: h("button", {id: "sticky-fixture-control"}, "control"),
+  }));
+  const body = document.querySelector(".plugin-content-body");
+  assert.ok(body);
+  assert.equal(body.parentElement, document.querySelector(".plugin-content"));
+  assert.equal(document.querySelector(".plugin-title-view").parentElement, body);
+  assert.equal(document.querySelector("#sticky-fixture-control").parentElement, body);
+
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, head, props]) =>
+    [head.trim(), new Map(props.split(";").map(d => d.trim().split(/:\s*/, 2)))]));
+  const wrapped = ".plugin-content:has(> .plugin-content-body)";
+  assert.equal(rules.get(".plugin-content")?.get("padding"), "12px 18px 24px");
+  assert.equal(rules.get(wrapped)?.get("padding"), "0");
+  assert.equal(rules.get(".plugin-content-body")?.get("padding"), "12px 18px 24px");
+  assert.equal(rules.get(".plugin-content-body")?.get("min-height"), "100%");
+  assert.equal(rules.get(".plugin-content-body")?.get("box-sizing"), "border-box");
+  assert.equal(rules.get(wrapped + " :where(.dfl-tab-row)")?.get("top"), "0");
+  assert.equal(rules.get(":is(.plugin-content, .dfl-layer) :where(.dfl-tab-row)")?.get("position"), "sticky");
+});
+
 test("Decky row, switch, tab and neutral button focus change paint only", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const scope = ":is(.plugin-content, .dfl-layer) ";
