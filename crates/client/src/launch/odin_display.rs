@@ -2,7 +2,6 @@
 //! Never change Proton, WINEPREFIX, the desktop or a user's FEX profile.
 //! Xwayland remains available for tools without a native display driver.
 use super::{UserOptions, linux};
-use super::runtime_config::ENV_PROTON_NO_WM_DECORATION;
 pub use super::odin_wrapper::{
     ComposedLaunch, FrameGenPlugin, LaunchEnvState, PluginLaunchSpec, WrapperComposeError, WrapperConflict,
     compose_shortcut_launch, compose_steam_launch, format_options,
@@ -420,9 +419,7 @@ fn configure(cmd: &mut Command, route: Choice, what: Support, profile: Option<&P
             }
             if native {
                 cmd.env("PROTON_ENABLE_WAYLAND", "1");
-                if !reserved(ENV_PROTON_NO_WM_DECORATION) {
-                    cmd.env(ENV_PROTON_NO_WM_DECORATION, "1");
-                }
+                // Select the display driver, not Wine's decoration policy.
                 if !reserved("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER") {
                     cmd.env("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER", "1");
                 }
@@ -615,6 +612,7 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::runtime_config::ENV_PROTON_NO_WM_DECORATION;
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
@@ -701,22 +699,36 @@ mod tests {
     }
 
     #[test]
+    fn w42a_native_route_neither_creates_nor_overwrites_decoration_options() {
+        for reserved in [false, true] {
+            for explicit in [None, Some("0"), Some("1")] {
+                let mut cmd = Command::new("/not-run");
+                if let Some(value) = explicit {
+                    cmd.env(ENV_PROTON_NO_WM_DECORATION, value);
+                }
+                configure(&mut cmd, Choice::PreferWayland, Support::ProtonWayland, None,
+                    |key| reserved && key == ENV_PROTON_NO_WM_DECORATION);
+                assert!(cmd.get_envs().any(|(k, v)| k == "PROTON_ENABLE_WAYLAND" && v == Some(OsStr::new("1"))));
+                assert_eq!(
+                    cmd.get_envs().find(|(key, _)| *key == OsStr::new(ENV_PROTON_NO_WM_DECORATION)).map(|(_, v)| v),
+                    explicit.map(|v| Some(OsStr::new(v))),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn explicit_options_have_priority_and_tools_do_not_change() {
         let s = Support::ProtonWayland;
         let auto = Choice::PreferWayland;
         let values = config(auto, s, None, &[]);
-        assert_eq!(values.len(), 3);
+        assert_eq!(values.len(), 2);
         assert_eq!(values["PROTON_ENABLE_WAYLAND"], "1");
-        assert_eq!(values[ENV_PROTON_NO_WM_DECORATION], "1");
+        assert!(!values.contains_key(ENV_PROTON_NO_WM_DECORATION));
         assert_eq!(values["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"], "1");
         let overlay_reserved = config(auto, s, None, &["DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"]);
         assert!(!overlay_reserved.contains_key("DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER"));
-        assert_eq!(overlay_reserved[ENV_PROTON_NO_WM_DECORATION], "1");
-        let mut manual = Command::new("/not-run");
-        manual.env(ENV_PROTON_NO_WM_DECORATION, "0");
-        configure(&mut manual, auto, s, None, |k| k == ENV_PROTON_NO_WM_DECORATION);
-        assert!(manual.get_envs().any(|(k, v)| k == ENV_PROTON_NO_WM_DECORATION && v == Some(OsStr::new("0"))));
-        assert!(manual.get_envs().any(|(k, v)| k == "PROTON_ENABLE_WAYLAND" && v == Some(OsStr::new("1"))));
+        assert!(!overlay_reserved.contains_key(ENV_PROTON_NO_WM_DECORATION));
         for flag in [
             "WINE_GRAPHICS_DRIVER",
             "PROTON_USE_WAYLAND",

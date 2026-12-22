@@ -180,6 +180,26 @@ pub(super) struct GameMenu {
     failed_draft: Option<RecoverableGameDraft>,
 }
 
+// Input ownership ends with playback, not with the compositor's Closed event.
+// Drop the write end once; the existing guard handles EOF/profile rollback.
+fn release_idle_controller<B>(target: Playback, controller: &mut Option<B>, drawer: Option<&mut Drawer>) {
+    if target != Playback::Idle { return; }
+    if let Some(drawer) = drawer {
+        // Only cold, closing surfaces get a deadline. An intentionally live
+        // demo drawer must not be closed simply for lacking a game controller.
+        if drawer.closing && !drawer.warm {
+            drawer.idle_close_deadline.get_or_insert_with(|| Instant::now() + IDLE_DRAWER_DRAIN);
+        }
+        // Its late finish must not retire/resync the next game's new guard.
+        drawer.bridge_owned = false;
+        drawer.bridge_capture = None;
+        drawer.replacement_capture = None;
+    }
+    let Some(guard) = controller.take() else { return };
+    drop(guard);
+    tracing::info!("game_idle: controller released");
+}
+
 impl GameMenu {
     pub(super) fn has_unbridged_drawer(&self) -> bool {
         self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
@@ -404,6 +424,10 @@ impl OskHandoff {
     }
 }
 
+// Bound only the UI receiver lifetime. The layer worker still performs its
+// own Wayland/EGL rollback; expiry is not a compositor acknowledgement.
+const IDLE_DRAWER_DRAIN: Duration = Duration::from_millis(750);
+
 struct Drawer {
     runtime: Option<WarmLayer>,
     warm: bool,
@@ -417,6 +441,7 @@ struct Drawer {
     submitted: bool,
     mapped: bool,
     closing: bool,
+    idle_close_deadline: Option<Instant>,
     osk_after_close: Option<OskHandoff>,
     dirty: bool,
     hud_timer: super::level_hud::LayerHudTimer,
@@ -868,6 +893,7 @@ impl Drawer {
             submitted: false,
             mapped: false,
             closing: false,
+            idle_close_deadline: None,
             osk_after_close: None,
             dirty: true,
             hud_timer: Default::default(),
@@ -1023,6 +1049,11 @@ impl Drawer {
             return false;
         }
         if self.closing {
+            if let Some(deadline) = self.idle_close_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { return false; }
+                main.request_repaint_after_for(remaining, ViewportId::ROOT);
+            }
             return true;
         }
         if let Some(qa) = &mut self.sheet.quick_access {
@@ -2096,6 +2127,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     flush_pending_text_replies(&app.client, &mut state.pending_text_replies);
     let mut failed = false;
     let mut start_bridge = false;
+    // Restore the target first on stop, then release the old bridge before
+    // invalidate_input could wait for a PAUSE acknowledgement from a dying guard.
+    if target == Playback::Idle { state.target_guard = None; }
+    release_idle_controller(target, &mut state.controller, state.drawer.as_mut());
     if state.game != target && (!state.paused || target == Playback::Idle) {
         // The input guard owns the entire play session, not an individual
         // app id. Keep it alive during a hand-off so two profile restores
@@ -2113,12 +2148,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state.toast_retry.reset();
         // Drop any active per-game target switch guard first so the previous
         // InputPlumber target restores before returning to Idle or switching games.
-        state.target_guard = None;
-        if target == Playback::Idle {
-            if state.drawer.is_none() {
-                state.controller = None;
-            }
-        } else {
+        if target != Playback::Idle {
+            state.target_guard = None;
             if let Some(app_id) = target.profile() {
                 let desired =
                     emulated_to_armada_target(super::settings::game_input::virtual_target(app_id));
@@ -2361,6 +2392,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             continue;
         }
         if let Some(drawer) = &mut layer.drawer {
+            if from_bridge && drawer.idle_close_deadline.is_some() {
+                // New guard, old surface: roll back this unmapped press, never
+                // transfer ownership to teardown from a previous game.
+                if capture.is_some() && let Some(bridge) = &mut layer.controller {
+                    bridge.notify(plumber::CLOSED);
+                }
+                continue;
+            }
             if from_bridge {
                 drawer.bridge_owned = true;
                 drawer.bridge_capture = capture;
@@ -2462,6 +2501,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         drawer.publish_refusal(&mut layer.failed_draft, main, app);
         if !live {
             let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");
+            if retired.idle_close_deadline.is_some() && target != Playback::Idle {
+                // This teardown belongs to the stopped title, not the new launch.
+                retired.focus_returned_on_dismiss = true;
+            }
             if let Some(reply) = retired
                 .editor
                 .as_mut()
@@ -2582,8 +2625,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             layer.toast_layer = None;
         }
     }
+    release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
-        layer.controller = None;
         layer.warm = None;
         layer.retry.reset();
         if layer.toast_layer.is_none() {
@@ -3133,6 +3176,7 @@ mod tests {
             submitted: false,
             mapped: false,
             closing: false,
+            idle_close_deadline: None,
             osk_after_close: None,
             dirty: false,
             hud_timer: Default::default(),
@@ -3158,6 +3202,61 @@ mod tests {
             last_label: None,
             damage: damage::Damage::default(),
         }
+    }
+
+    struct W42aGuard<'a>(&'a std::cell::Cell<u8>);
+    impl Drop for W42aGuard<'_> {
+        fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+    }
+
+    #[test]
+    fn w42a_idle_releases_even_if_closing_drawer_never_sends_closed() {
+        let releases = std::cell::Cell::new(0);
+        let mut controller = Some(W42aGuard(&releases));
+        let mut drawer = test_drawer(None);
+        drawer.closing = true;
+        drawer.bridge_owned = true;
+        drawer.bridge_capture = Some(CaptureEpoch::new());
+        drawer.replacement_capture = Some(CaptureEpoch::new());
+        release_idle_controller(Playback::Idle, &mut controller, Some(&mut drawer));
+        let deadline = drawer.idle_close_deadline.expect("cold teardown must be bounded");
+        for _ in 0..3 {
+            release_idle_controller(Playback::Idle, &mut controller, Some(&mut drawer));
+            assert_eq!(drawer.idle_close_deadline, Some(deadline));
+            assert!(controller.is_none() && drawer.closing);
+            assert!(!drawer.bridge_owned && drawer.bridge_capture.is_none() && drawer.replacement_capture.is_none());
+            assert_eq!(releases.get(), 1);
+        }
+    }
+
+    #[test]
+    fn w42a_normal_closed_and_idle_tail_do_not_release_twice() {
+        let releases = std::cell::Cell::new(0);
+        let mut controller = Some(W42aGuard(&releases));
+        let mut drawer = Some(test_drawer(None));
+        release_idle_controller(Playback::Idle, &mut controller, drawer.as_mut());
+        drop(drawer.take()); // normal Closed/EOF before frame-tail cleanup
+        release_idle_controller(Playback::Idle, &mut controller, drawer.as_mut());
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn w42a_late_drawer_finish_cannot_claim_or_release_next_game_guard() {
+        let old_releases = std::cell::Cell::new(0);
+        let new_releases = std::cell::Cell::new(0);
+        let mut controller = Some(W42aGuard(&old_releases));
+        let mut old = test_drawer(None);
+        old.bridge_owned = true;
+        old.closing = true;
+        release_idle_controller(Playback::Idle, &mut controller, Some(&mut old));
+        controller = Some(W42aGuard(&new_releases)); // target fence completed for the next title
+        old.claim_open_bridge(controller.as_mut(), |_, _| panic!("old closing drawer acquired new guard"));
+        release_idle_controller(Playback::Steam(2), &mut controller, Some(&mut old));
+        assert!(!old.bridge_owned); // no finish_drawer against the new guard on late Closed
+        drop(old);
+        release_idle_controller(Playback::Steam(2), &mut controller, None);
+        assert!(controller.is_some());
+        assert_eq!((old_releases.get(), new_releases.get()), (1, 0));
     }
 
     #[test]

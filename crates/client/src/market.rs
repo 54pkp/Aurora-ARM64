@@ -85,6 +85,16 @@ pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache
     }
     let session_id = new_session_id();
     let jar = build_cookie_jar(me, r.access_token(), &session_id);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        use reqwest::cookie::CookieStore;
+        let url = reqwest::Url::parse(COMMUNITY).expect("constant Community origin");
+        let names = jar.cookies(&url);
+        let has_name = |name: &str| names.as_ref().and_then(|header| header.to_str().ok())
+            .is_some_and(|header| header.split(';').any(|pair|
+                pair.trim().split_once('=').is_some_and(|(key, _)| key == name)));
+        tracing::debug!(login_cookie_present = has_name("steamLoginSecure"),
+            session_cookie_present = has_name("sessionid"), "market session cookie names");
+    }
     let http = build_web_http(jar)?;
     let w = Arc::new(Web { http, me, session_id });
     let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,10 +238,15 @@ async fn community_page(http: &reqwest::Client, url: &str, retry: bool) -> Resul
     let mut retry = retry;
     loop {
         let attempt = match http.get(url).send().await {
-            Ok(r) if r.status() != reqwest::StatusCode::OK => return Err(format!("Steam answered {}", r.status())),
-            Ok(r) if r.url().host_str() != Some("steamcommunity.com") ||
-                r.url().path().split('/').any(|part| part == "login") => return Err("Steam web sign-in required".into()),
-            Ok(r) => r.text().await,
+            Ok(r) => {
+                let login_redirect = r.url().path().split('/').any(|part| part == "login");
+                tracing::debug!(http_status = r.status().as_u16(), login_redirect, "market Community page");
+                if r.status() != reqwest::StatusCode::OK { return Err(format!("Steam answered {}", r.status())); }
+                if r.url().host_str() != Some("steamcommunity.com") || login_redirect {
+                    return Err("Steam web sign-in required".into());
+                }
+                r.text().await
+            }
             Err(e) => Err(e),
         };
         match attempt {
@@ -342,7 +357,35 @@ fn script_wallet_assignment(body: &str) -> Option<Value> {
     None
 }
 
+// Integer wire values have always been minor units; only strings containing a
+// decimal point are major units. Never round, use floats, or expand the legacy
+// i32 bound. Currency tags use code() and cannot take this decimal path.
+fn wallet_fee_units(v: &Value) -> Option<u64> {
+    let Some((whole, frac)) = v.as_str().and_then(|s| s.split_once('.')) else {
+        return u64::try_from(code(v)?).ok();
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) ||
+        !(1..=2).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole = whole.parse::<i32>().ok()?.checked_mul(100)?;
+    let minor = frac.parse::<i32>().ok()?.checked_mul(if frac.len() == 1 { 10 } else { 1 })?;
+    u64::try_from(whole.checked_add(minor)?).ok()
+}
+
+fn wallet_field_type(v: Option<&Value>) -> &'static str {
+    match v {
+        None => "missing", Some(Value::Null) => "null", Some(Value::Bool(_)) => "bool",
+        Some(Value::Number(_)) => "number", Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array", Some(Value::Object(_)) => "object",
+    }
+}
+
 fn validate_wallet_rates(v: &Value) -> Option<(i32, model::fees::Rules)> {
+    tracing::debug!(currency_type = wallet_field_type(v.get("wallet_currency")),
+        minimum_type = wallet_field_type(v.get("wallet_fee_minimum")),
+        base_type = wallet_field_type(v.get("wallet_fee_base")),
+        percent_type = wallet_field_type(v.get("wallet_fee_percent")), "market wallet evidence shape");
     // Old pages omit this flag. If present, never invent fee rules
     // from a disabled or malformed wallet even if stale rates are present.
     if let Some(flag) = v.get("wallet_fee") {
@@ -354,7 +397,7 @@ fn validate_wallet_rates(v: &Value) -> Option<(i32, model::fees::Rules)> {
         let x = v.get(k)?;
         x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok()).filter(|v| (0.0..=1.0).contains(v))
     };
-    let units = |k: &str| u64::try_from(code(v.get(k)?)?).ok();
+    let units = |k: &str| wallet_fee_units(v.get(k)?);
     Some((currency, model::fees::Rules {
         minimum: units("wallet_fee_minimum")?,
         percent: rate("wallet_fee_percent")?,
@@ -455,6 +498,14 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, signe
     }
 }
 
+fn quote_wallet_rules(rules: Option<(i32, model::fees::Rules)>, currency: i32, authenticated: bool) -> Option<model::fees::Rules> {
+    let (wallet_currency, rules) = rules?;
+    let currency_match = wallet_currency == currency;
+    tracing::debug!(authenticated, currency_match, minimum_minor = rules.minimum,
+        base_minor = rules.base, "market parsed fee rules");
+    (authenticated && currency_match).then_some(rules)
+}
+
 /// Parse the JSON object starting at `marker` inside a JS string literal.
 fn embedded(body: &str, marker: &str) -> Option<Value> {
     let at = body.find(marker)?;
@@ -511,8 +562,10 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
     if !full {
         return Ok(out);
     }
-    let page = listing_page(http, app, hash_name, web.is_some_and(|w| w.me != 0)).await;
-    out.fee_rules = page.rules.filter(|(c, _)| *c == currency && web.is_some()).map(|(_, rules)| rules);
+    let authenticated = web.is_some_and(|w| w.me != 0);
+    tracing::debug!(authenticated, "market full quote");
+    let page = listing_page(http, app, hash_name, authenticated).await;
+    out.fee_rules = quote_wallet_rules(page.rules, currency, authenticated);
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
         if book.get("eCurrency").and_then(market_currency_tag) == Some(currency) && matches_request(book, currency) {
@@ -1583,6 +1636,35 @@ mod tests {
         assert!(super::wallet_rates(&format!("const sample = '; var g_rgWalletInfo = {obj};';")).is_none());
         let wrong = obj.replace("\"wallet_currency\":23", "\"wallet_currency\":23,\"currencyid\":1");
         assert!(super::wallet_rates(&format!("g_rgWalletInfo = {wrong}; g_rgWalletInfo = {obj};")).is_none());
+    }
+
+    #[test]
+    fn w42a_decimal_wallet_fee_uses_minor_units_only_for_authenticated_matching_wallet() {
+        for currency in [23, 24] {
+            let body = format!(r#"<script>var g_rgWalletInfo = {{"wallet_fee":1,"wallet_currency":"{currency}","wallet_fee_minimum":"0.01","wallet_fee_base":"0.00","wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.10"}};</script>"#);
+            let evidence = super::wallet_rates(&body);
+            let rates = super::quote_wallet_rules(evidence, currency, true).unwrap();
+            assert_eq!((rates.minimum, rates.base), (1, 0));
+            assert!(super::quote_wallet_rules(evidence, if currency == 23 {24} else {23}, true).is_none());
+            assert!(super::quote_wallet_rules(evidence, currency, false).is_none());
+            assert!(super::wallet_rates(&body.replace("\"wallet_fee\":1", "\"wallet_fee\":0")).is_none());
+            assert!(super::wallet_rates(&body.replace("\"0.00\"", "\"0.009\"")).is_none());
+        }
+    }
+
+    #[test]
+    fn w42a_legacy_minor_values_and_checked_decimal_grammar() {
+        use serde_json::json;
+        for (v, units) in [(json!(2), 2), (json!("2"), 2), (json!("2.0"), 200),
+            (json!("0.9"), 90), (json!("12.34"), 1234), (json!("21474836.47"), 2147483647)] {
+            assert_eq!(super::wallet_fee_units(&v), Some(units));
+        }
+        for v in [json!(-1), json!(0.01), json!(""), json!(".1"), json!("1."),
+            json!("0.001"), json!("1.2.3"), json!("-0.01"), json!("+1.00"),
+            json!("1e-2"), json!("1,000.00"), json!("NaN"), json!(" 0.01"),
+            json!("21474836.48"), json!("999999999999999999999.00"), json!(2147483648u64)] {
+            assert_eq!(super::wallet_fee_units(&v), None);
+        }
     }
 
     #[test]
