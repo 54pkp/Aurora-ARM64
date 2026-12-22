@@ -904,3 +904,8 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 
 - 范围：slot-04 `0445f585` 的 P08 Tech Collections 原生审核与原子成员替换实现已合入（merge `5b22b0c5`）；i18n 集成修正 `ca1fd04f` 为 es/fr/ru/zh-CN 补齐 3 个键（`Create local collection` / `Before` / `After`），共 7 个允许文件 + 4 个 locale 文件。CI [51162892009](https://github.com/54pkp/Aurora-ARM64/actions/runs/51162892009)（head `ca1fd04f`）的 `linux-arm64-tests` 与 `linux-arm64` 双 Job 全绿；`aurora.wave42e`（86,370,256 B，SHA-256 `2fe40c1ebae5d7eea3da3ecda2c02177dabb9d9fff90f330af0f5594861d95be`）已原子热推到 `.aurora-qa-fast/`，保留 `42b/42d/42e` 三版。
 - **待实机 QA；不改任何 SSoT 状态与计数**：本轮只记录合入、制品与部署红线，不宣布 `P08` PASS；`P08` 及其子项状态维持原样。部署前后快照一致：DPU/LUT/enc35 计数 0；VDF 704、userdata 4085、正式包 84、boot 10 的摘要不变；Sway PID 61791 未变，活进程 215730 仍为 `aurora.wave42d`，未重启、未动正式包与默认开机项。实机验证后再按 QA 证据回填。
+
+## Wave 42F 合入待验（N07.08 钱包提取诊断 v2）
+
+- 范围：slot-05 `8f5ff910` 的 N07.08 钱包提取诊断 v2 已合入（merge `11c79594`），仅 `crates/client/src/market.rs`（+359/−41）；按同次报价的进程内 ordinal 关联 listing / market_home，只输出脱敏聚合（HTTP/认证/币种匹配、提取阶段、字段类型与既有 validation/result code），不输出原值/URL/账号/Token；解析、请求、手续费与交易行为不变。CI [51166014850](https://github.com/54pkp/Aurora-ARM64/actions/runs/51166014850)（head `11c79594`）的 `linux-arm64-tests` 与 `linux-arm64` 双 Job 全绿；`aurora.wave42f`（86,108,072 B，SHA-256 `1bb4c849e3a335437b910fc0f6cb613e08210b53d88f3b7c66f9f287954c5183`）已原子热推到 `.aurora-qa-fast/`，保留 `42d/42e/42f` 三版。
+- **待实机 QA；不改任何 SSoT 状态与计数**：`N07.08` 仍 FAIL（不因诊断 v2 转 PASS），其他状态不动。部署前后快照一致：DPU/LUT/enc35 计数 0；VDF 704、userdata 4085、正式包 84、boot 10 的摘要不变；Sway PID 61791 未变；部署时活进程 228177 仍为 `aurora.wave42e`，未重启、未动正式包与默认开机项。实机验证后再按 QA 证据回填。
