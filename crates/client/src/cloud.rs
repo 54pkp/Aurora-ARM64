@@ -1406,8 +1406,9 @@ pub(crate) async fn sync_if(
     valid: &(dyn Fn() -> bool + Sync),
 ) -> CloudReport {
     let mut review = Review::new(t, None, None);
-    let claim = if valid() { crate::offline::pending_claim(t.steam_id, t.app_id, &t.install_dir) }
-        else { Ok(crate::offline::Claim::Absent) };
+    let claim = if valid() && ownership::supports_cloud(t.config.as_ref()) {
+        crate::offline::pending_claim(t.steam_id, t.app_id, &t.install_dir)
+    } else { Ok(crate::offline::Claim::Absent) };
     sync_reviewed(conn, t, mode, keep_local, keep_cloud, valid, &mut review, &claim, false).await
 }
 
@@ -1620,6 +1621,9 @@ async fn sync_reviewed_inner(
     if revoked(&mut report, valid) {
         return report;
     }
+    // Unbound callers and a manual recheck must not manufacture a conflict for
+    // titles without Cloud support, even when an old local queue entry exists.
+    if !ownership::supports_cloud(t.config.as_ref()) { return report; }
     use crate::offline::Claim;
     let claim = match claim {
         Ok(claim) => claim,
@@ -2073,35 +2077,45 @@ async fn sync_reviewed_inner(
             return report;
         }
         let backup = journal.backup_receipt().cloned().map(std::sync::Arc::new);
-        for (name, path, remote, local_sha) in downloads {
-            if revoked(&mut report, valid) {
-                return report;
-            }
-            // Converged files never reach this list. A journal commit is historical:
-            // the local file may have changed again or disappeared since that attempt.
-
-            let dl_res = match transport {
-                CloudTransport::Live(conn) => {
-                    download(conn, t, remote, path, local_sha.as_deref(), backup.as_ref(), valid, &storage).await
-                }
-                CloudTransport::MockLocal(mock_root) => {
-                    download_mock_local(mock_root, t, remote, path, local_sha.as_deref(), backup.as_ref(), valid, &storage).await
-                }
+        // Complete every network fetch before making the first save visible. A
+        // timeout on a later companion drops all private staging files; it never
+        // leaves a new index paired with an old slot. Keep only paths, not whole
+        // save payloads or one open file descriptor per download, between fetches.
+        let mount = &storage;
+        let mut staged = Vec::with_capacity(downloads.len());
+        for (name, path, remote, original) in downloads {
+            let fetched = match transport {
+                CloudTransport::Live(conn) => stage_remote_download(conn, t, remote, path, valid, mount).await,
+                CloudTransport::MockLocal(root) => stage_mock_download(root, t, remote, path, valid, mount).await,
             };
-            match dl_res {
-                Ok(sha) => {
-                    journal.mark_committed(remote.raw.clone(), sha.clone());
-                    report.downloaded += 1;
-                    snap.record(t, name.clone(), sha);
-                    if let Err(e) = journal.save(&journal_path) {
-                        report.errors.push((name.clone(), e));
-                        return report;
-                    }
-                }
+            match fetched {
+                Ok(tmp) => staged.push((name, path, remote, original, tmp)),
                 Err(e) => {
                     report.errors.push((name.clone(), e));
-                    break;
+                    return report;
                 }
+            }
+        }
+        // Storage/authority, rollback bytes and originals may have changed while
+        // awaiting a companion. Preflight the *entire* set without publishing.
+        for (name, path, remote, original, tmp) in &staged {
+            if let Err(e) = verify_install(t, path, remote, original.as_deref(), backup.as_ref(), tmp, valid, mount).await {
+                report.errors.push(((*name).clone(), e));
+                return report;
+            }
+        }
+        for (name, path, remote, original, tmp) in staged {
+            if let Err(e) = install_download(t, path, remote, original.as_deref(), backup.as_ref(), tmp, valid, mount).await {
+                report.errors.push((name.clone(), e));
+                return report;
+            }
+            let sha = remote.sha.clone();
+            journal.mark_committed(remote.raw.clone(), sha.clone());
+            report.downloaded += 1;
+            snap.record(t, name.clone(), sha);
+            if let Err(e) = journal.save(&journal_path) {
+                report.errors.push((name.clone(), e));
+                return report;
             }
         }
         if report.errors.is_empty() && journal.is_complete(&planned_downloads) {
@@ -2179,17 +2193,21 @@ async fn sync_reviewed_inner(
     report
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_mock_local(
-    mock_root: &Path,
-    t: &Target,
-    remote: &RemoteFile,
-    path: &Path,
-    original: Option<&str>,
-    backup: Option<&std::sync::Arc<BackupReceipt>>,
-    valid: &(dyn Fn() -> bool + Sync),
-    storage: &Storage,
-) -> Result<String, String> {
+// A failed item drops previously staged TempPaths before the caller can publish
+// any of them. Futures are driven sequentially to bound in-memory cloud bytes.
+#[cfg(test)]
+async fn stage_all<T, E, F: std::future::Future<Output = Result<T, E>>>(
+    items: impl IntoIterator<Item = F>,
+) -> Result<Vec<T>, E> {
+    let mut staged = Vec::new();
+    for item in items { staged.push(item.await?); }
+    Ok(staged)
+}
+
+async fn stage_mock_download(
+    mock_root: &Path, t: &Target, remote: &RemoteFile, path: &Path,
+    valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
+) -> Result<tempfile::TempPath, String> {
     still_allowed(valid)?;
     let name = remote.raw.as_str();
     let clean = clean_name(name);
@@ -2207,8 +2225,7 @@ async fn download_mock_local(
     if hex(&sha) != remote.sha {
         return Err("Mock cloud blob failed SHA-1 verification".into());
     }
-    install_download(t, path, name, original, backup, &data, remote.time, valid, storage).await?;
-    Ok(hex(&sha))
+    stage_download(t, path, name, &data, remote.time, valid, storage)
 }
 
 async fn upload_mock_local(
@@ -2273,14 +2290,12 @@ async fn verify_destination(path: &Path, original: Option<&str>) -> Result<(), S
     Ok(())
 }
 
-/// Publish a fully staged download only after rechecking the specific rollback
-/// payload and the destination. New files always use no-clobber publication.
-#[allow(clippy::too_many_arguments)]
-async fn install_download(
-    target: &Target, path: &Path, name: &str, original: Option<&str>,
-    backup: Option<&std::sync::Arc<BackupReceipt>>, data: &[u8], modified: u64,
+/// Stage in the target filesystem for atomic rename, using a private suffix
+/// excluded from all save scans. Dropping the TempPath discards it.
+fn stage_download(
+    target: &Target, path: &Path, name: &str, data: &[u8], modified: u64,
     valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
-) -> Result<(), String> {
+) -> Result<tempfile::TempPath, String> {
     still_allowed(valid)?;
     storage.verify()?;
     let (base, segs) = target.resolve_cloud_target(&clean_name(name)).ok_or(review::CHANGED)?;
@@ -2292,17 +2307,45 @@ async fn install_download(
         let _ = tmp.as_file().set_modified(time);
     }
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(tmp.into_temp_path())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_install(
+    target: &Target, path: &Path, remote: &RemoteFile, original: Option<&str>,
+    backup: Option<&std::sync::Arc<BackupReceipt>>, tmp: &Path,
+    valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
+) -> Result<(), String> {
+    still_allowed(valid)?;
+    storage.verify()?;
+    let (base, segs) = target.resolve_cloud_target(&clean_name(&remote.raw)).ok_or(review::CHANGED)?;
+    if resolve_under_root(&base, &segs).as_deref() != Some(path) || tmp.parent() != path.parent() {
+        return Err(review::CHANGED.into());
+    }
+    let meta = std::fs::symlink_metadata(tmp).map_err(|e| e.to_string())?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() { return Err(review::CHANGED.into()); }
+    verify_destination(tmp, Some(&remote.sha)).await?;
     if let Some(expected) = original {
         let receipt = backup.cloned().ok_or(review::CHANGED)?;
         let (owner, app) = (target.steam_id, target.app_id);
-        let (key, dst, sha) = (name.to_owned(), path.to_owned(), expected.to_owned());
+        let (key, dst, sha) = (remote.raw.clone(), path.to_owned(), expected.to_owned());
         tokio::task::spawn_blocking(move || receipt.verify_original(owner, app, &key, &dst, &sha))
             .await.map_err(|e| e.to_string())??;
     }
     verify_destination(path, original).await?;
     if resolve_under_root(&base, &segs).as_deref() != Some(path) { return Err(review::CHANGED.into()); }
     storage.verify()?;
-    still_allowed(valid)?;
+    still_allowed(valid)
+}
+
+/// Recheck at the rename boundary; do not overwrite a newly appeared file.
+#[allow(clippy::too_many_arguments)]
+async fn install_download(
+    target: &Target, path: &Path, remote: &RemoteFile, original: Option<&str>,
+    backup: Option<&std::sync::Arc<BackupReceipt>>, tmp: tempfile::TempPath,
+    valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
+) -> Result<(), String> {
+    verify_install(target, path, remote, original, backup, &tmp, valid, storage).await?;
     if original.is_some() { tmp.persist(path) } else { tmp.persist_noclobber(path) }
         .map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -2311,18 +2354,11 @@ async fn install_download(
     Ok(())
 }
 
-/// Fetch one file from the cloud into place (backing up what was there).
-#[allow(clippy::too_many_arguments)]
-async fn download(
-    conn: &Connection,
-    t: &Target,
-    remote: &RemoteFile,
-    path: &Path,
-    original: Option<&str>,
-    backup: Option<&std::sync::Arc<BackupReceipt>>,
-    valid: &(dyn Fn() -> bool + Sync),
-    storage: &Storage,
-) -> Result<String, String> {
+/// Fetch and verify a single cloud payload without publishing any save.
+async fn stage_remote_download(
+    conn: &Connection, t: &Target, remote: &RemoteFile, path: &Path,
+    valid: &(dyn Fn() -> bool + Sync), storage: &Storage,
+) -> Result<tempfile::TempPath, String> {
     still_allowed(valid)?;
     let name = remote.raw.as_str();
     let clean = clean_name(name);
@@ -2358,9 +2394,8 @@ async fn download(
         return Err(format!("Steam Cloud answered {}", resp.status()));
     }
     let raw = bounded_body(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await?;
-    let (data, sha) = verify_cloud_download_bytes(&r, raw)?;
-    install_download(t, path, name, original, backup, &data, r.time_stamp(), valid, storage).await?;
-    Ok(hex(&sha))
+    let (data, _) = verify_cloud_download_bytes(&r, raw)?;
+    stage_download(t, path, name, &data, r.time_stamp(), valid, storage)
 }
 
 /// Delete files from the game's cloud, by the names Steam stores them
@@ -2877,6 +2912,10 @@ mod cloud_policy {
             app_id: 7, steam_id: 17, install_dir: PathBuf::new(), steam_root: None,
             config: None, cell_id: 0, prefix_user: None,
         };
+        // Use a Cloud-capable title here: this case exercises a real transport
+        // failure, not the intentional quiet skip for unsupported titles.
+        let t = Target { config: Some(CloudConfig { quota: 1024, max_files: 2,
+            root_overrides: vec![], save_files: vec![] }), ..t };
         let denied = || false;
         let files = [("index".to_string(), PathBuf::new(), "unused".to_string(), 0)];
         let error = upload(&conn, &t, &files, &denied).await.unwrap_err();
@@ -2923,6 +2962,10 @@ mod cloud_policy {
             ).await;
             assert!(report.errors.is_empty() && report.conflicts.is_empty() && report.review.is_none());
             assert_eq!((report.uploaded, report.downloaded), (0, 0));
+            // Direct/manual entry points must not bypass the same capability gate.
+            let direct = sync_if(&conn, &unsupported, Mode::Upload, &["old-choice".into()], &[], &|| true).await;
+            assert!(direct.errors.is_empty() && direct.conflicts.is_empty() && direct.review.is_none());
+            assert_eq!((direct.uploaded, direct.downloaded), (0, 0));
         }
 
         // 2) Global cloud sync disabled -> quiet skip.
@@ -3279,16 +3322,77 @@ mod tests {
         let rec = std::sync::Arc::new(review::create_atomic_backup(&temp.path().join("bk"),
             t.steam_id, t.app_id, 1, [(name, dst.as_path())]).unwrap().unwrap());
         let payload = rec.backup_dir.join(&rec.entries[0].backup_rel_path);
+        let remote = RemoteFile { raw: name.into(), sha: hex(&sha1(b"cloud")), size: 5, time: 0 };
+        let stage = || stage_download(&t, &dst, name, b"cloud", 0, &|| true, &store).unwrap();
+        let tmp = stage();
+        let staging_path = tmp.to_path_buf();
+        let timeout = std::io::ErrorKind::TimedOut;
+        let failed = stage_all([std::future::ready(Ok(tmp)), std::future::ready(Err(timeout))]).await;
+        assert!(matches!(failed, Err(e) if e == timeout));
+        assert!(!staging_path.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"local");
+        rec.verify().unwrap();
         std::fs::write(&payload, b"fault").unwrap();
-        assert!(install_download(&t, &dst, name, Some(&expected), Some(&rec), b"cloud", 0, &|| true, &store).await.is_err());
+        assert!(install_download(&t, &dst, &remote, Some(&expected), Some(&rec), stage(), &|| true, &store).await.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"local");
         std::fs::write(&payload, b"local").unwrap();
         std::fs::write(&dst, b"later").unwrap();
-        assert!(install_download(&t, &dst, name, Some(&expected), Some(&rec), b"cloud", 0, &|| true, &store).await.is_err());
+        assert!(install_download(&t, &dst, &remote, Some(&expected), Some(&rec), stage(), &|| true, &store).await.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"later");
         // A path first seen as absent may not overwrite a file created while fetching.
-        assert!(install_download(&t, &dst, name, None, None, b"cloud", 0, &|| true, &store).await.is_err());
+        assert!(install_download(&t, &dst, &remote, None, None, stage(), &|| true, &store).await.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"later");
+    }
+
+    #[tokio::test]
+    async fn later_timeout_or_disconnect_discards_staging_without_a_single_publication() {
+        use std::{cell::Cell, io::ErrorKind};
+        // No transport, real paths or clock. The drop probe stands in for a TempPath.
+        struct Staged<'a>(usize, &'a Cell<usize>);
+        impl Drop for Staged<'_> {
+            fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+        }
+        for failure in [Some(ErrorKind::TimedOut), Some(ErrorKind::NotConnected), None] {
+            let polled = Cell::new(0);
+            let dropped = Cell::new(0);
+            let result = stage_all((0..3).map(|i| {
+                let (polled, dropped) = (&polled, &dropped);
+                async move {
+                    polled.set(polled.get() + 1);
+                    if i == 1 && let Some(e) = failure { return Err(e); }
+                    Ok(Staged(i, dropped))
+                }
+            })).await;
+            let mut published = Vec::new();
+            match result {
+                Err(e) => {
+                    assert_eq!(Some(e), failure);
+                    assert_eq!((polled.get(), dropped.get()), (2, 1));
+                }
+                Ok(all) => {
+                    assert_eq!(failure, None);
+                    for slot in all { published.push(slot.0); }
+                }
+            }
+            if failure.is_some() { assert!(published.is_empty()); }
+            else { assert_eq!(published, [0, 1, 2]); assert_eq!(dropped.get(), 3); }
+        }
+    }
+
+    #[test]
+    fn reconnect_compares_content_even_when_all_three_versions_have_equal_length() {
+        let original = b"slot:000";
+        let offline_local = b"slot:001";
+        let other_machine = b"slot:002";
+        assert_eq!(original.len(), offline_local.len());
+        assert_eq!(original.len(), other_machine.len());
+        let original = hex(&sha1(original));
+        let local = hex(&sha1(offline_local));
+        let remote = hex(&sha1(other_machine));
+        assert_eq!(decide(Some(&local), Some(&original), Some(&original)), Plan::Upload);
+        assert_eq!(decide(Some(&original), Some(&remote), Some(&original)), Plan::Download);
+        assert_eq!(decide(Some(&local), Some(&remote), Some(&original)), Plan::Conflict);
+        assert_eq!(decide(Some(&local), Some(&local), Some(&original)), Plan::Same);
     }
 
     #[test]

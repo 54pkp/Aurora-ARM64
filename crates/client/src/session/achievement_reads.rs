@@ -68,6 +68,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_and_late_results_preserve_cached_rows_and_totals() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut state = crate::State::default();
+        let mut reads = Reads::default();
+        let old = reads.begin(7, "english", false, &output);
+        old(Event::Achievements { app_id: 7, language: "english".into(), result: Ok(vec![
+            model::Achievement { name: "Cached fixture".into(), unlocked: true, ..Default::default() }
+        ]) });
+        state.apply(&rx.try_recv().unwrap());
+        let refresh = reads.begin(7, "english", false, &output);
+        refresh(Event::Achievements { app_id: 7, language: "english".into(), result: Err("timeout".into()) });
+        state.apply(&rx.try_recv().unwrap());
+        old(Event::Achievements { app_id: 7, language: "english".into(), result: Ok(vec![]) });
+        assert!(rx.try_recv().is_err());
+        state.apply(&Event::AchievementProgress(vec![(7, 0, 0), (8, 2, 3)]));
+        assert!(state.achievement_refresh_failed.contains(&7));
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows.len() == 1 && rows[0].name == "Cached fixture"));
+        assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
+        assert_eq!(state.achievements.get(&8), Some(&(2, 3)));
+    }
+
+    #[test]
     fn cached_achievements_survive_offline_refresh_error_and_zero_list_is_safe() {
         let mut state = crate::State::default();
         let rows = vec![

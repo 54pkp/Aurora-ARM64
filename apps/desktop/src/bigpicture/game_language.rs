@@ -78,20 +78,20 @@ impl Update {
             || *build == 0
             || state.installed_depots.is_empty()
             || !matches!(game.state, InstallState::Installed | InstallState::UpdateRequired)
-            || chosen.is_empty()
-            || state
-                .installed_language
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case(chosen))
             || game.library.as_os_str().is_empty()
             || !local::is_valid_folder_name(&app.install_dir)
             || game.install_dir != game.library.join("steamapps/common").join(&app.install_dir)
         {
             return None;
         }
-        let canonical = choices(app)
-            .into_iter()
-            .find(|name| name.eq_ignore_ascii_case(chosen))?;
+        // Use the installation resolver, not the shell locale. A legacy manifest
+        // may spell the mounted Steam language as a locale (e.g. zh-CN).
+        let canonical = client::game_language::canonical_token(chosen)?;
+        if !choices(app).contains(&canonical)
+            || state.installed_language.as_deref().and_then(client::game_language::canonical_token).as_ref() == Some(&canonical)
+        {
+            return None;
+        }
         let target = app
             .branches
             .iter()
@@ -730,7 +730,8 @@ mod tests {
         );
         assert_eq!(req.language, "schinese");
         assert_eq!(Update::plan(&app, &game, "SCHINESE", &state).as_ref(), Some(&plan));
-        for unsupported in ["", "japanese", "JAPANESE", "welsh", "english"] {
+        assert_eq!(Update::plan(&app, &game, "zh-CN", &state).as_ref(), Some(&plan));
+        for unsupported in ["", "bad,value", "japanese", "JAPANESE", "welsh", "english"] {
             assert!(Update::plan(&app, &game, unsupported, &state).is_none());
         }
         app.branches[0].password = true;

@@ -576,7 +576,16 @@ pub(crate) fn draw(
         + divider_h
         + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
     let top_offset = ((viewport.height() - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.0 * g.unit)).max(0.0);
-    let scroll_pos = if scroll.pos.is_finite() { scroll.pos } else { 0.0 };
+    // Clamp before painting as well as after input. On a pane/scale change,
+    // the previous extent can otherwise paint an empty last row for one frame.
+    let controls = model.running_game.as_ref().filter(|_| running_panel).map(|running| {
+        let rows = build_running_game_rows(running);
+        let height = 2.0 * pad_y + rows.len() as f32 * row_h
+            + rows.len().saturating_sub(1) as f32 * row_gap;
+        (rows, height)
+    });
+    scroll.clamp(controls.as_ref().map_or(content_h, |(_, h)| *h), viewport.height());
+    let scroll_pos = scroll.pos;
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
     let header_y = y;
@@ -615,14 +624,11 @@ pub(crate) fn draw(
     }
 
     let stick_delta = if stick_delta.is_finite() { stick_delta } else { 0.0 };
-    if let Some(running) = model.running_game.as_ref().filter(|_| running_panel) {
+    if let Some((rows, height)) = controls {
         let right = Rect::from_min_max(viewport.right_top(), panel.max);
         let clip = right.intersect(layout.bounds);
         let right_ui = menu::clipped_child(ui, right, clip);
         right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
-        let rows = build_running_game_rows(running);
-        let height = 2.0 * pad_y + rows.len() as f32 * row_h
-            + rows.len().saturating_sub(1) as f32 * row_gap;
         let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
         let mut y = anchor - scroll_pos;
         for row in &rows {
@@ -640,7 +646,14 @@ pub(crate) fn draw(
         menu::scroll_body(&right_ui, focus, scroll, right, height, stick_delta, active);
     } else {
         let home = main_menu_item_id("home");
-        focus.end(&[home], home);
+        // The host normally restores the opener on Back. A surviving child
+        // id (e.g. after a pane switch in the same frame) also identifies its
+        // exact parent; never replace another valid root selection with Home.
+        let child_selected = focus.current.is_some_and(|id| !focus.exists(id)
+            && model.running_game.as_ref().is_some_and(|game|
+                build_running_game_rows(game).iter().any(|row| row.id == id)));
+        if child_selected { focus.end(&[running_game_item_id(), home], home); }
+        else { focus.end(&[home], home); }
         primitives::sp_scroll_fades(
             body_ui.painter(), viewport, scroll_pos, content_h, SpPalette::GREYNEUTRAL_2, s,
         );
@@ -938,6 +951,10 @@ mod tests {
             previous_y = pos.y;
         }
         assert_eq!(frame(&mut focus, true, true).0, Some(Target::ResumeGame));
+        focus.current = rows.last().map(|row| row.id);
+        let _ = frame(&mut focus, false, false);
+        assert_eq!(focus.current, Some(running_game_item_id()));
+        assert_eq!(frame(&mut focus, false, true).0, Some(Target::OpenRunningGame(app)));
     }
 
     #[test]

@@ -167,7 +167,7 @@ async fn workshop_commands_and_replies_plain_unsubscribe_preserves_local_after_s
 async fn workshop_commands_and_replies_explicit_local_delete_requires_a_current_confirmed_scope() {
     use crate::workshop::{
         LocalDeleteConfirmation::ConfirmedDelete,
-        workshop_preserve_fixture::{APP, Fixture, KEEP, OTHER, OWNER},
+        workshop_preserve_fixture::{APP, Fixture, KEEP, OWNER},
     };
     let fixture = Fixture::new();
     assert!(may_remove_workshop_files(OWNER, OWNER, true, APP, KEEP));
@@ -259,18 +259,9 @@ async fn workshop_commands_and_replies_explicit_local_delete_requires_a_current_
             result: Ok(())
         }
     ));
-    assert_eq!(
-        crate::workshop::installed_ids(&fixture.library, APP),
-        [OTHER].into()
-    );
-    assert!(
-        !fixture
-            .library
-            .join("steamapps/workshop/content")
-            .join(APP.to_string())
-            .join(KEEP.to_string())
-            .exists()
-    );
+    // Wave 31B remote-only unsubscribe policy: even the legacy ConfirmedDelete
+    // variant is a no-op against local Workshop files and records.
+    fixture.assert_kept();
     fixture.assert_siblings_preserved();
 }
 

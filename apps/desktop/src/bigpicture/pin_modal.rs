@@ -321,7 +321,9 @@ impl PinLockModal {
         };
     }
 
-    pub(crate) fn remember_settings_row(&mut self, section: usize, opener: Id, after_change: Id) {
+    pub(crate) fn remember_settings_row(&mut self, owner: model::SteamId, section: usize, opener: Id, after_change: Id) {
+        // Capture the click's authenticated owner before the first modal frame.
+        self.bound_owner = Some(owner);
         self.opener = Some((section, opener, after_change));
     }
 
@@ -467,7 +469,9 @@ impl PinLockModal {
         }
         self.handle_back();
         self.opener = None;
-        ctrl.bind_session_owner(None);
+        self.feedback = None;
+        self.status_notice = None;
+        ctrl.bind_session_owner(owner);
         false
     }
 
@@ -1526,7 +1530,7 @@ mod tests {
         for d in [1, 2, 3, 4] { assert!(modal.push_digit(d, &ctrl, 1)); }
         assert_eq!(modal.submit(&mut ctrl, 1), PinModalOutcome::Unlocked);
         assert_eq!(ctrl.state(), PinLockState::Unlocked);
-        modal.remember_settings_row(2, Id::unique("old-row"), Id::unique("old-next"));
+        modal.remember_settings_row(7, 2, Id::unique("old-row"), Id::unique("old-next"));
         assert!(modal.push_digit(1, &ctrl, 2));
         modal.feed_presses(&[(Press::Y, false)], 2);
         assert!(!modal.accepts_session(Some(8), &mut ctrl));
@@ -1544,6 +1548,20 @@ mod tests {
         assert!(!modal.accepts_session(None, &mut ctrl));
         assert_eq!(ctrl.state(), before);
         assert!(!modal.push_digit(1, &ctrl, 13));
+    }
+
+    #[test]
+    fn settings_opener_cannot_transfer_a_pending_setup_before_the_first_frame() {
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 0);
+        modal.remember_settings_row(7, 2, Id::unique("open"), Id::unique("next"));
+        for _ in 0..4 { assert!(modal.push_digit(1, &ctrl, 1)); }
+        assert_eq!(modal.submit(&mut ctrl, 1), PinModalOutcome::Pending);
+        modal.feed_presses(&[(Press::Y, false)], 1);
+        assert!(!modal.accepts_session(Some(9), &mut ctrl));
+        assert!(modal.digits.is_empty() && modal.pending_presses.is_empty() && modal.opener.is_none());
+        assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+        assert!(!ctrl.is_configured());
     }
 
     #[test]
@@ -1618,11 +1636,11 @@ mod tests {
         let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
         let origin = Id::unique("synthetic-remove");
         let successor = Id::unique("synthetic-setup");
-        modal.remember_settings_row(2, origin, successor);
+        modal.remember_settings_row(7, 2, origin, successor);
         assert_eq!(modal.return_row(PinModalOutcome::Pending), None);
         assert_eq!(modal.return_row(PinModalOutcome::Cancelled), Some((2, origin)));
         assert_eq!(modal.return_row(PinModalOutcome::Cancelled), None);
-        modal.remember_settings_row(2, origin, successor);
+        modal.remember_settings_row(7, 2, origin, successor);
         assert_eq!(modal.return_row(PinModalOutcome::Disabled), Some((2, successor)));
     }
 

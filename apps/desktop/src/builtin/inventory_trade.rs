@@ -143,6 +143,9 @@ impl TradeDialog {
     /// Returns `false` if the signed-in account changed or signed out and the dialog must close.
     pub(super) fn reconcile(&mut self, me: SteamId, my_inv: SideInventory<'_>, partner_inv: SideInventory<'_>) -> bool {
         if me == 0 || self.owner != me {
+            // Retire even if a caller retains the dialog and the original account returns.
+            self.owner = 0;
+            self.review = None;
             return false;
         }
         if self.sending {
@@ -309,6 +312,10 @@ impl Inventory {
 
     pub(super) fn trade_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let already_in_flight = self.writes_locked();
+        if self.trade.as_ref().is_some_and(|d| d.owner != ctx.state.steam_id || ctx.state.phase != client::state::Phase::LoggedIn) {
+            self.trade = None;
+            return;
+        }
         if self.trade.as_ref().is_some_and(|d| !d.sending)
             && (ctx.state.inventory_access.is_none() || !ctx.state.online())
         {
@@ -568,6 +575,25 @@ fn exact_partner_number_cannot_match_another_display_name() {
 #[cfg(test)]
 mod trade_write_tests {
     use super::*;
+
+    #[test]
+    fn preview_expires_on_logout_or_switch_even_if_original_owner_returns() {
+        let item = InventoryItem { asset_id: 10, context_id: 2, amount: 1, tradable: true, ..Default::default() };
+        let snapshot = [super::super::ItemSnapshot::from_item(&item)];
+        let mine = SideInventory::Loaded(&snapshot);
+        let theirs = SideInventory::Loaded(&[]);
+        for changed in [0, 12] {
+            let mut draft = TradeDialog::give(7, &item, 730);
+            assert!(draft.set_partner(9, "Fixture".into(), None));
+            assert!(draft.enter_review(1, 7, mine, theirs, vec!["Fixture #10".into()], vec![]));
+            assert!(!draft.is_sending());
+            assert!(!draft.reconcile(changed, mine, theirs));
+            assert!(!draft.has_review());
+            assert!(draft.confirm_review(2, false, true, true, false, 7, mine, theirs).is_none());
+            assert!(!draft.enter_review(3, 7, mine, theirs, vec![], vec![]));
+            assert!(!draft.is_sending());
+        }
+    }
 
     #[test]
     fn trade_review_cancel_and_duplicate_submit_safety() {

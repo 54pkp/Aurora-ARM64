@@ -71,6 +71,12 @@ pub(super) fn selected_id(entry: &Entry) -> Id {
     qa_id("decky-manage-item").with((&entry.name, &entry.version))
 }
 
+// Visibility toggles and manual moves change row state/order, not its identity.
+pub(super) fn unique_row(entries: &[Entry], id: Id) -> bool {
+    let mut matching = entries.iter().filter(|e| selected_id(e) == id);
+    matching.next().is_some() && matching.next().is_none()
+}
+
 pub(super) fn grant_id(id: &str) -> Id {
     qa_id("decky-manage-grant").with(id)
 }
@@ -1329,6 +1335,22 @@ mod tests {
             hidden: false,
             disabled,
         }
+    }
+
+    #[test]
+    fn focus_survives_hide_show_and_reorder_but_not_version_drift_or_ambiguity() {
+        let mut item = entry("Moved", false);
+        let id = selected_id(&item);
+        let other = entry("Neighbor", false);
+        assert!(unique_row(&[item.clone(), other.clone()], id));
+        item.hidden = true;
+        assert!(unique_row(&[other.clone(), item.clone()], id));
+        item.hidden = false;
+        assert!(unique_row(&[other, item.clone()], id));
+        assert!(!unique_row(&[item.clone(), item.clone()], id));
+        item.version = Some("2.0.0".to_owned());
+        assert!(!unique_row(&[item], id));
+        assert!(!unique_row(&[], id));
     }
 
     #[test]

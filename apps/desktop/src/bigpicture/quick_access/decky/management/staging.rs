@@ -292,6 +292,33 @@ fn dir_id(path: &Path) -> Result<(u64, u64), StageError> {
     Ok((meta.dev(), meta.ino()))
 }
 
+// The inode identifies the displaced directory, not its current contents.
+fn check_restore_receipt(
+    actual_id: (u64, u64), expected_id: Option<(u64, u64)>,
+    actual: &PackageIdentity, expected: Option<&PackageIdentity>,
+) -> Result<(), StageError> {
+    if Some(actual_id) != expected_id { return Err(StageError::PreconditionChanged); }
+    if Some(actual) != expected { return Err(StageError::DigestMismatch); }
+    Ok(())
+}
+
+// Respect an intentionally read-only plugin directory even when a privileged
+// loader could exchange its directory entry using only the parent's permissions.
+fn check_upgrade_write_mode(mode: u32) -> Result<(), StageError> {
+    if mode & 0o222 == 0 {
+        return Err(io_err(io::Error::from(ErrorKind::PermissionDenied)));
+    }
+    Ok(())
+}
+
+fn verify_displaced(path: &Path, id: Option<(u64, u64)>, identity: Option<&PackageIdentity>) -> Result<(), StageError> {
+    let before = dir_id(path)?;
+    let actual = inspect_package_dir(path)?;
+    check_restore_receipt(before, id, &actual, identity)?;
+    if dir_id(path)? != before { return Err(StageError::PreconditionChanged); }
+    Ok(())
+}
+
 impl Drop for StagedPlan {
     fn drop(&mut self) {
         if let Some(dir) = self.staged_dir.take() {
@@ -408,6 +435,9 @@ impl StagedPlan {
                     Some(&self.preview.dir_name),
                 )?;
 
+                for dir in [&self.plugins_root, &live_dir, &self.staging_root.join(BACKUPS_DIR)] {
+                    check_upgrade_write_mode(fs::symlink_metadata(dir).map_err(io_err)?.mode())?;
+                }
                 let new_backup_id = unique_token("bak");
                 let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&new_backup_id);
                 let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
@@ -420,7 +450,8 @@ impl StagedPlan {
                 if let Err(err) = rename_noreplace(&staged_owned, &backup_dir) {
                     // Restore the previous live plugin in place. Only delete the
                     // staged copy once the displaced tree is safely moved back.
-                    if Some(dir_id(&staged_owned)?) != previous_id || Some(dir_id(&live_dir)?) != candidate_id {
+                    verify_displaced(&staged_owned, previous_id, Some(expected_current))?;
+                    if Some(dir_id(&live_dir)?) != candidate_id {
                         return Err(StageError::PreconditionChanged);
                     }
                     atomic_swap_dirs(&staged_owned, &live_dir)?;
@@ -526,11 +557,11 @@ impl StagedPlan {
                     fs::remove_dir_all(&private).map_err(io_err)?;
                 }
                 Undo::RestoreLive(displaced) => {
-                    if Some(dir_id(displaced)?) != previous_id { return Err(StageError::PreconditionChanged); }
+                    verify_displaced(displaced, previous_id, self.preview.current.as_ref())?;
                     rename_noreplace(displaced, &live_dir).map_err(io_err)?;
                 }
                 Undo::SwapBackup(displaced) | Undo::SwapDisplaced(displaced) => {
-                    if Some(dir_id(displaced)?) != previous_id { return Err(StageError::PreconditionChanged); }
+                    verify_displaced(displaced, previous_id, self.preview.current.as_ref())?;
                     atomic_swap_dirs(displaced, &live_dir)?;
                     fs::remove_dir_all(displaced).map_err(io_err)?;
                 }
@@ -546,9 +577,7 @@ impl StagedPlan {
             { return Err(StageError::DigestMismatch); }
             match &undo {
                 Undo::RestoreLive(path) | Undo::SwapBackup(path) | Undo::SwapDisplaced(path) => {
-                    if Some(dir_id(path)?) != previous_id
-                        || Some(inspect_package_dir(path)?) != self.preview.current
-                    { return Err(StageError::DigestMismatch); }
+                    verify_displaced(path, previous_id, self.preview.current.as_ref())?;
                 }
                 Undo::RemoveLive => {}
             }
@@ -3314,6 +3343,28 @@ mod tests {
             file_count: 3,
             total_bytes: 128,
         }
+    }
+
+    #[test]
+    fn explicit_read_only_directory_prevents_upgrade_before_exchange() {
+        for mode in [0o555, 0o500, 0o400, 0] {
+            assert!(matches!(check_upgrade_write_mode(mode), Err(StageError::Io(_))));
+        }
+        assert_eq!(check_upgrade_write_mode(0o700), Ok(()));
+    }
+
+    #[test]
+    fn restore_requires_both_original_directory_and_exact_reviewed_version_and_digest() {
+        let id = (1, 7);
+        let original = fixture_identity("Focus", "1.0", &"a".repeat(64));
+        let mut changed = original.clone();
+        changed.version = "1.1".to_owned();
+        assert_eq!(check_restore_receipt(id, Some(id), &changed, Some(&original)), Err(StageError::DigestMismatch));
+        changed = original.clone();
+        changed.sha256 = "b".repeat(64);
+        assert_eq!(check_restore_receipt(id, Some(id), &changed, Some(&original)), Err(StageError::DigestMismatch));
+        assert_eq!(check_restore_receipt((1, 8), Some(id), &original, Some(&original)), Err(StageError::PreconditionChanged));
+        assert_eq!(check_restore_receipt(id, Some(id), &original, Some(&original)), Ok(()));
     }
 
     fn fixture_record(

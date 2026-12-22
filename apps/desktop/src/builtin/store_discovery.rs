@@ -24,6 +24,11 @@ pub(super) fn sanitize_queue(mut ids: Vec<AppId>) -> Vec<AppId> {
     ids
 }
 
+// A stale online link alone is not proof that a session can mutate the queue.
+fn queue_live(state: &client::State) -> bool {
+    state.steam_id != 0 && state.online() && state.phase == client::state::Phase::LoggedIn
+}
+
 impl Store {
     pub(crate) fn discovery_next_label(pos: usize, len: usize) -> &'static str {
         if pos + 1 >= len {
@@ -52,7 +57,7 @@ impl Store {
             self.discovery = Some(Ok(sanitize_queue(next)));
             return;
         }
-        if !ctx.state.online() || ctx.state.steam_id == 0 {
+        if !queue_live(ctx.state) {
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
@@ -66,6 +71,11 @@ impl Store {
     }
 
     fn queue_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
+        if ctx.state.account != "demo" && !queue_live(ctx.state) {
+            // Retire the wait immediately; a late reply must not advance a page on reconnect.
+            self.bp_discovery_cancel();
+            return Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
+        }
         if self.discovery.is_none() && !self.discovery_wait && !self.discovery_late {
             self.ask_queue(ctx, false);
         }
@@ -89,7 +99,7 @@ impl Store {
     fn next_in_queue(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) {
         if ctx.state.account == "demo" {
             self.open(View::Discovery(pos + 1));
-        } else if !ctx.state.online() || ctx.state.steam_id == 0 {
+        } else if !queue_live(ctx.state) {
             ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
         } else if self.discovery_skip.is_none() {
             let request = std::sync::Arc::new(());
@@ -106,7 +116,7 @@ impl Store {
         if !std::sync::Arc::ptr_eq(current, request) {
             return false;
         }
-        let success = confirmed && ctx.state.online() && started.elapsed() < QUEUE_WAIT;
+        let success = confirmed && queue_live(ctx.state) && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
         let bp_pending = self.discovery_bp_pending.take();
         if let Some((from, to)) = bp_pending {
@@ -163,7 +173,7 @@ impl Store {
             self.discovery_bp_ready = None;
             return Some(pos + 1);
         }
-        if !ctx.state.online() || ctx.state.steam_id == 0 {
+        if !queue_live(ctx.state) {
             ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             return None;
         }
@@ -186,7 +196,7 @@ impl Store {
     pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
         self.drawn_frame = self.frames;
         if let Some((request, started)) = &self.discovery_skip
-            && (!ctx.state.online() || started.elapsed() >= QUEUE_WAIT)
+            && (!queue_live(ctx.state) || started.elapsed() >= QUEUE_WAIT)
         {
             self.finish_skip(ctx, &request.clone(), false);
         }
@@ -211,7 +221,7 @@ impl Store {
         if ctx.state.account == "demo" {
             self.demo_followed.insert(id, next);
         } else {
-            if !ctx.state.online() || ctx.state.steam_id == 0 {
+            if !queue_live(ctx.state) {
                 ctx.toast(t!("You're offline"));
                 return None;
             }
@@ -235,7 +245,7 @@ impl Store {
             self.demo_ignored.insert(id, next);
             ctx.toast(if next { t!("Not interested") } else { t!("Interested again") });
         } else {
-            if !ctx.state.online() || ctx.state.steam_id == 0 {
+            if !queue_live(ctx.state) {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
                 return None;
             }
@@ -292,7 +302,7 @@ impl Store {
         };
 
         if let Some((request, started)) = &self.discovery_skip
-            && (!ctx.state.online() || started.elapsed() >= QUEUE_WAIT) {
+            && (!queue_live(ctx.state) || started.elapsed() >= QUEUE_WAIT) {
             self.finish_skip(ctx, &request.clone(), false);
         }
         let demo = ctx.state.account == "demo";
@@ -336,7 +346,7 @@ impl Store {
                             if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
                                 if demo {
                                     self.demo_followed.insert(id, !followed);
-                                } else {
+                                } else if queue_live(ctx.state) {
                                     ctx.send(Command::FollowApp { app_id: id, follow: !followed });
                                 }
                             }
@@ -345,7 +355,7 @@ impl Store {
                             if w::button(ui, t, Some(icon), label, w::Kind::Ghost, w::Size::Md).clicked() {
                                 if demo {
                                     self.demo_ignored.insert(id, !ignored);
-                                } else {
+                                } else if queue_live(ctx.state) {
                                     ctx.send(Command::IgnoreApp { app_id: id, ignore: !ignored });
                                 }
                                 if !ignored {
@@ -397,6 +407,18 @@ impl Store {
             });
         });
     }
+}
+
+#[test]
+fn queue_commands_require_a_live_signed_in_owner() {
+    let mut state = client::State::default();
+    state.steam_id = 7;
+    state.link = client::Link::Online;
+    assert!(!queue_live(&state)); // lingering identity/link after logout
+    state.phase = client::state::Phase::LoggedIn;
+    assert!(queue_live(&state));
+    state.steam_id = 0;
+    assert!(!queue_live(&state));
 }
 
 #[test]

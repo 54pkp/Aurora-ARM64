@@ -137,6 +137,8 @@ pub struct OskState {
     chinese_layout: bool,
     pinyin_enabled: bool,
     local_draft: bool,
+    // OS-owned game/Web fields are transactions: Back cancels the entire draft.
+    cancel_owner: bool,
     pinyin: super::pinyin::Pinyin,
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
@@ -198,6 +200,7 @@ impl Default for OskState {
             chinese_layout: false,
             pinyin_enabled: false,
             local_draft: false,
+            cancel_owner: false,
             pinyin: Default::default(),
             preedit_edit_frame: None,
             shift: false,
@@ -262,7 +265,7 @@ impl OskState {
     }
 
     pub(super) fn game_draft() -> Self {
-        Self::local_draft()
+        Self { cancel_owner: true, ..Self::local_draft() }
     }
 
     /// A key can be committed on release. A release from the previous field,
@@ -583,6 +586,9 @@ impl OskState {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
             self.reset_edit_state();
+            self.cancel_confirm();
+            self.focus = Focus::default();
+            self.last_caps.clear();
             self.active_target = Some(target_id);
             self.caret = len;
             self.reveal_pending = true;
@@ -1882,9 +1888,22 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
     }
 }
 
+/// Ignore auto-repeat/releases from a previous owner. Only a fresh physical
+/// Escape is allowed to dismiss a game/Web text request.
+pub(super) fn draft_escape_edge(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })
+}
+
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
+    if state.cancel_owner && matches!(action, Escape | Hide) {
+        state.reset_focus();
+        state.cancel_confirm();
+        out.clear();
+        out.push(action);
+        return;
+    }
     // Finish or edit a pending composition before interpreting shortcuts.
     // In particular, RT must not submit the existing draft on Ctrl/Alt.
     if state.pinyin_enabled && !state.pinyin.is_empty() && matches!(
@@ -1961,6 +1980,29 @@ pub fn draw_overlay(
 ) -> Vec<OverlayAction> {
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
+    }
+    // Launcher editors already process keyboard events. External drafts do not:
+    // Enter takes the same one-shot path as RT (word first, then submit), and
+    // a real Escape beats every edit. Never replay Enter auto-repeat as Send.
+    if state.cancel_owner {
+        let (escape, enter) = ui.ctx().input_mut(|i| {
+            let escape = i.events.iter().any(draft_escape_edge);
+            let enter = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+                key: egui::Key::Enter, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.is_none()));
+            i.events.retain(|e| if escape {
+                !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_))
+            } else {
+                !matches!(e, egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter, .. })
+            });
+            (escape, enter)
+        });
+        if escape {
+            state.reset_focus();
+            state.cancel_confirm();
+            return vec![OverlayAction::Hide];
+        }
+        input.rt |= enter;
     }
     state.sync_prefs(ui.ctx());
     let steam_skin = is_steam_skin(ui.ctx());
@@ -2051,7 +2093,8 @@ pub fn draw_overlay(
     // Also protect the very first letter. A can begin a hold without
     // emitting a character until release, so there may be no operation yet.
     let editing = state.pinyin_enabled && (input.x || input.lb || input.rb || input.confirm);
-    let block_trigger = editing || (state.pinyin_enabled && input.y) || (state.local_draft && input.x);
+    let block_trigger = editing || (state.pinyin_enabled && input.y) || (state.local_draft && input.x)
+        || (state.cancel_owner && (input.dir.is_some() || input.confirm || input.lt || input.l3 || input.lb || input.rb || input.y));
     let shortcut = if input.rt && !block_trigger {
         Some(OverlayAction::Submit)
     } else if input.x {
@@ -2341,6 +2384,7 @@ fn draw_panel(
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, emoji_mode, .. } = *state;
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
+    let cancel_owner = state.cancel_owner;
     let composing = pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing {
         None
@@ -2599,7 +2643,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
         x4[7],
-        if composing { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
+        if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
         CapStyle::Modifier,
@@ -5364,6 +5408,21 @@ mod tests {
     }
 
     #[test]
+    fn external_cancel_beats_a_selected_word_and_rebinding_retires_done() {
+        let mut state = OskState::game_draft();
+        state.sync_target(Id::unique("name"), "名");
+        preedit(&mut state, "shi");
+        let mut actions = vec![OverlayAction::Char('字'), OverlayAction::Submit];
+        compose(&mut state, OverlayAction::Escape, &mut actions);
+        assert_eq!(actions, [OverlayAction::Escape]);
+        assert!(!state.composing());
+        state.focus.current = Some(submit_key_id());
+        state.set_confirm_down(true);
+        state.sync_target(Id::unique("chat"), "新");
+        assert!(state.focus.current.is_none() && !state.confirm_down);
+    }
+
+    #[test]
     fn target_switch_and_osk_close_unconditionally_clear_pinyin_page_and_prevent_leak() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
@@ -6313,7 +6372,10 @@ mod tests {
         let live = sample(&mut state, 1.57);
         let hit = state.last_caps.iter().find(|(id, _)| *id == first).unwrap().1;
         let clip = live.iter().find(|(s, _)| s == &expected).expect("engine candidate painted").1;
-        assert_eq!(clip, SteamOskGeometry::measure(1.0, &state).candidate_face(hit));
+        let face = SteamOskGeometry::measure(1.0, &state).candidate_face(hit);
+        assert_eq!((clip.right(), clip.top(), clip.bottom()), (face.right(), face.top(), face.bottom()));
+        // The number has its own leading ink gutter inside that exact 28pt face.
+        assert!(clip.left() > face.left() && clip.width() >= face.width() * 0.69);
         assert_eq!((clip.height(), hit.height()), (28.0, 44.0));
 
         state.cancel_preedit();

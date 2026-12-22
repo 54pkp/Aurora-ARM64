@@ -20,6 +20,15 @@ fn token(value: &str) -> Option<String> {
     Some(s.to_ascii_lowercase())
 }
 
+// A locale alias can be accepted as input, but Steam commands use platform keys.
+pub fn canonical_token(raw: &str) -> Option<String> {
+    let key = token(raw)?;
+    if platform_key(&key) {
+        return Some(key);
+    }
+    Some(fallbacks(&key).first().map(|s| (*s).to_owned()).unwrap_or(key))
+}
+
 fn insert(out: &mut Vec<String>, language: &str) {
     if let Some(name) = token(language)
         && !out.contains(&name)
@@ -167,11 +176,11 @@ fn fallbacks(lang: &str) -> &'static [&'static str] {
 /// Unknown caches can have no language list at all.
 pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
     let mut available = app.map(choices).unwrap_or_default();
-    let chosen = token(explicit).or_else(|| installed.and_then(token));
+    let chosen = canonical_token(explicit).or_else(|| installed.and_then(canonical_token));
     let current = chosen.unwrap_or_else(|| {
         let ui = steam_ui.and_then(token).unwrap_or_else(|| "english".to_owned());
         if available.is_empty() || available.contains(&ui) {
-            return ui;
+            return canonical_token(&ui).unwrap_or(ui);
         }
         fallbacks(&ui)
             .iter()
@@ -189,8 +198,8 @@ pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, 
 /// tags. Leave those download preferences intact without exposing a
 /// store-only tag as a Steamworks language. No metadata is written here.
 pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
-    let game = installed.and_then(token).filter(|s| platform_key(s));
-    let ui = steam_ui.and_then(token).filter(|s| platform_key(s));
+    let game = installed.and_then(canonical_token).filter(|s| platform_key(s));
+    let ui = steam_ui.and_then(token).filter(|s| platform_key(s) || !fallbacks(s).is_empty());
     resolve(app, "", game.as_deref(), ui.as_deref())
 }
 
@@ -261,7 +270,7 @@ mod tests {
         assert!(!runtime.available.iter().any(|id| id == "welsh"));
         assert_eq!(resolve(Some(&app), "", Some("welsh"), None).current, "welsh");
         assert_eq!(for_runtime(Some(&app), Some("ARABIC"), None).current, "arabic");
-        assert_eq!(for_runtime(None, Some("fr"), Some("zh-TW")).current, "english");
+        assert_eq!(for_runtime(None, Some("fr"), Some("zh-TW")).current, "tchinese");
         assert_eq!(PLATFORM.len(), 31);
         assert_eq!(
             PLATFORM.iter().collect::<std::collections::HashSet<_>>().len(),
@@ -331,6 +340,18 @@ mod tests {
         assert_eq!(resolve(Some(&no_zh), "", None, Some("bad,zh-TW")).current, "english");
         let no_en = title(&["koreana", "japanese"]);
         assert_eq!(resolve(Some(&no_en), "", None, Some("zh-TW")).current, "koreana");
+    }
+
+    #[test]
+    fn ui_changes_never_replace_explicit_or_manifest_only_game_language() {
+        let app = title(&["english", "schinese", "japanese"]);
+        for ui in ["english", "zh-CN", "japanese"] {
+            assert_eq!(resolve(Some(&app), "japanese", Some("english"), Some(ui)).current, "japanese");
+            assert_eq!(resolve(None, "", Some("german"), Some(ui)).current, "german");
+            assert_eq!(for_runtime(None, Some("zh-CN"), Some(ui)).current, "schinese");
+        }
+        assert_eq!(resolve(Some(&app), "", None, Some("zh-CN")),
+                   for_runtime(Some(&app), None, Some("zh-CN")));
     }
 
     #[test]

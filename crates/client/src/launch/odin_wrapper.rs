@@ -7,6 +7,8 @@ use std::fmt;
 use std::process::Command;
 
 const INVALID_TEXT: &str = "Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept.";
+const BAD_EDIT: &str = "Invalid Launch Options. Close unmatched quotes and remove line breaks or control characters before retrying. Your settings were kept.";
+const DUPLICATE_HUD_FLAG: &str = "MangoHud --dlsym is repeated. Keep one --dlsym before %command%; leave game arguments after it. Your settings were kept.";
 const STEAM: &str = "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.";
 const UNKNOWN: &str =
     "Aurora cannot verify this launch wrapper. Check Launch Options for commands before %command%. Your settings were kept.";
@@ -609,16 +611,36 @@ pub fn compose_shortcut_launch(
     compose_launch_inner(user_options, plugins, dedicated_wayland, false)
 }
 
+// Validate the same quote grammar that UserOptions::parse uses. Do not reinterpret
+// backslashes or an option without %command% as an environment assignment.
+fn validated_user_options(raw: &str) -> Result<UserOptions, &'static str> {
+    let mut quote = None;
+    for ch in raw.chars() {
+        if ch == '\0' { return Err(INVALID_TEXT); }
+        if ch.is_control() && ch != '\t' { return Err(BAD_EDIT); }
+        if quote == Some(ch) { quote = None; }
+        else if quote.is_none() && matches!(ch, '\'' | '"') { quote = Some(ch); }
+    }
+    if quote.is_some() { return Err(BAD_EDIT); }
+    let options = UserOptions::parse(raw);
+    let n = known_prefix(&options.wrapper);
+    // Only a recognized MangoHud prefix can own this flag. The game and an
+    // opaque shortcut wrapper are both entitled to use their own --dlsym.
+    if n > 0 && options.wrapper[n - 1] == "--dlsym"
+        && options.wrapper.get(n).is_some_and(|next| next == "--dlsym") {
+        return Err(DUPLICATE_HUD_FLAG);
+    }
+    Ok(options)
+}
+
 fn compose_launch_inner(
     user_options: &str,
     plugins: &PluginLaunchSpec,
     dedicated_wayland: bool,
     strict_steam: bool,
 ) -> Result<ComposedLaunch, WrapperComposeError> {
-    let parsed = UserOptions::parse(user_options);
-    if parsed.args.iter().chain(&parsed.wrapper).any(|word| word.contains('\0'))
-        || parsed.env.iter().any(|(_, value)| value.contains('\0'))
-        || plugins.env.iter().any(|(key, value)| key.contains('\0') || value.contains('\0'))
+    let parsed = validated_user_options(user_options).map_err(WrapperComposeError::Policy)?;
+    if plugins.env.iter().any(|(key, value)| key.contains('\0') || value.contains('\0'))
     {
         return Err(WrapperComposeError::Policy(INVALID_TEXT));
     }
@@ -845,7 +867,7 @@ pub(super) fn checked_composition(
     user: &str, plugins: &PluginLaunchSpec, player_shortcut: bool, dedicated: bool,
     trusted: impl Fn(&str) -> bool, gamemode_delegates: impl Fn() -> bool,
 ) -> Result<UserOptions, String> {
-    let parsed = UserOptions::parse(user);
+    let parsed = validated_user_options(user)?;
     let n = known_prefix(&parsed.wrapper);
     // Report a concrete conflict before checking local wrapper availability.
     // Never consider game argv or an opaque player's program as plugin policy.
@@ -1234,6 +1256,32 @@ mod tests {
         assert_eq!(check_target(&options, "-S".as_ref()), Err(TARGET));
         let options = checked("env KEY=value mangohud %command% steam").unwrap();
         assert_eq!(check_target(&options, "/fixture/a=b/native".as_ref()), Ok(()));
+    }
+
+    #[test]
+    fn edits_validate_before_probing_and_preserve_opaque_values_on_round_trip() {
+        let plugins = PluginLaunchSpec::default();
+        for (raw, expected) in [
+            ("LABEL='private %command%", BAD_EDIT),
+            ("LABEL=private\nmangohud %command%", BAD_EDIT),
+            ("env MODE=1 mangohud --dlsym --dlsym %command%", DUPLICATE_HUD_FLAG),
+        ] {
+            for shortcut in [true, false] {
+                let err = checked_composition(raw, &plugins, shortcut, false, |_| panic!(), || panic!()).unwrap_err();
+                assert_eq!(err, expected);
+                assert!(!err.contains("private"));
+            }
+        }
+        let raw = r#"EMPTY= TITLE='O'"'"'Brien 试' mangohud --dlsym %command% "" --dlsym --dlsym 'save slot'"#;
+        let expected = validated_user_options(raw).unwrap();
+        let edited = compose_steam_launch(raw, &plugins, false).unwrap();
+        let roundtrip = compose_steam_launch(&edited.to_launch_options(), &plugins, false).unwrap();
+        assert_eq!(roundtrip, edited);
+        assert_eq!(roundtrip.env, expected.env);
+        assert_eq!(roundtrip.args, ["", "--dlsym", "--dlsym", "save slot"]);
+        let custom = validated_user_options("my-wrapper --dlsym --dlsym %command%").unwrap();
+        assert_eq!(custom.wrapper, ["my-wrapper", "--dlsym", "--dlsym"]);
+        assert_eq!(validated_user_options("MODE=1").unwrap().args, ["MODE=1"]);
     }
 
     #[test]

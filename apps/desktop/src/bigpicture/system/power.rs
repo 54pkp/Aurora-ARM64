@@ -1408,12 +1408,15 @@ fn run(shared: Shared, mut bus: impl Bus) {
     }
 }
 
-fn query(bus: &mut impl Bus) -> [Availability; 4] {
+fn query(bus: &mut impl Bus, still_current: impl Fn() -> bool) -> Option<[Availability; 4]> {
     let mut actions = [Availability::Blocked(Blocked::LoginUnavailable); 4];
     for (index, action) in ACTIONS.iter().enumerate() {
+        // A sleep boundary invalidates the whole snapshot. Stop between bounded bus
+        // reads rather than delaying the first fresh post-wake probe behind stale I/O.
+        if !still_current() { return None; }
         actions[index] = bus.availability(*action);
     }
-    actions
+    still_current().then_some(actions)
 }
 
 /// Execute one job. `allowed` is checked immediately before the bus write, so
@@ -1430,10 +1433,9 @@ fn execute(
             if !allowed(gate) {
                 return JobResult::Dropped;
             }
-            let actions = query(bus);
-            if !allowed(gate) {
+            let Some(actions) = query(bus, || allowed(gate)) else {
                 return JobResult::Dropped;
-            }
+            };
             JobResult::Probe { seq, actions: normalized_actions(actions) }
         }
         Job::Perform { action, gate } => {
@@ -1448,7 +1450,7 @@ fn execute(
                     Availability::Blocked(blocked) => blocked,
                     _ => Blocked::Unknown,
                 };
-                let refreshed = Some(normalized_actions(query(bus)));
+                let refreshed = query(bus, || allowed(gate)).map(normalized_actions);
                 return JobResult::Perform {
                     action,
                     result: Err(Failure::Blocked(blocked)),
@@ -1477,7 +1479,7 @@ fn execute(
                     let refreshed = if failure == Failure::OutcomeUnknown {
                         None
                     } else {
-                        Some(normalized_actions(query(bus)))
+                        query(bus, || allowed(gate)).map(normalized_actions)
                     };
                     JobResult::Perform { action, result: Err(failure), refreshed, attempted: true }
                 }
@@ -2041,6 +2043,17 @@ mod tests {
 
     fn loaded(monitor: &PowerMonitor) -> PowerStatus {
         wait_for(monitor, "capabilities", |status| !status.loading && status.capabilities.is_some())
+    }
+
+    #[test]
+    fn stale_wake_probe_stops_after_current_read_without_action_or_partial_snapshot() {
+        let mut fake = Fake::ready();
+        let view = fake.clone();
+        let allowed = || view.inside(|s| s.availability_calls == 0);
+        assert_eq!(query(&mut fake, allowed), None);
+        assert_eq!(view.inside(|s| (s.availability_calls, s.perform_calls)), (1, 0));
+        assert_eq!(query(&mut fake, || true), Some([Availability::Ready; 4]));
+        assert_eq!(view.inside(|s| (s.availability_calls, s.perform_calls)), (5, 0));
     }
 
     #[test]

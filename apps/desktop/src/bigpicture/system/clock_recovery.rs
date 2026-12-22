@@ -470,6 +470,13 @@ impl ClockJumpDetector {
         };
         let elapsed_mono_secs = elapsed_ms / 1_000;
         let expected_wall_utc = prev_wall_utc.saturating_add(elapsed_mono_secs);
+        // RTC/NTP can undo a forward step after thaw. Never replay a staged
+        // forward notification from the old wall-clock epoch on the next sample.
+        if expected_wall_utc.saturating_sub(wall_utc) > self.threshold_secs {
+            self.pending_coalesced_secs = 0;
+            self.last_emit_monotonic_ms = None;
+            return None;
+        }
         let jumped_secs = wall_utc.saturating_sub(expected_wall_utc);
 
         let in_debounce = self.debounce_ms > 0
@@ -1092,6 +1099,18 @@ mod tests {
             Some(ClockJumpEvent { jumped_secs: 61 })
         );
         assert_eq!(detector.observe(1_000_000, 25_000), None);
+    }
+
+    #[test]
+    fn post_suspend_wall_rollback_cancels_deferred_forward_event() {
+        let mut d = ClockJumpDetector::with_debounce(60, 5_000);
+        assert_eq!(d.observe(100, 10), None);
+        assert_eq!(d.observe(200, 10), Some(ClockJumpEvent { jumped_secs: 100 }));
+        assert_eq!(d.observe(300, 20), None);
+        assert_eq!(d.pending_coalesced_jump_secs(), 100);
+        assert_eq!(d.observe(100, 30), None);
+        assert_eq!(d.observe(106, 6_030), None);
+        assert_eq!(d.observe(206, 6_030), Some(ClockJumpEvent { jumped_secs: 100 }));
     }
 
     #[test]

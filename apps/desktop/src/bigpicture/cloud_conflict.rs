@@ -574,10 +574,15 @@ impl ReviewModal {
         frame: u64,
     ) {
         if owner == 0 || app_id == 0 || report.app_id != app_id || install_dir.as_os_str().is_empty() || !report_ready(&report) {
+            // Selecting an unavailable target is not permission to keep the old
+            // manual dialog (including its armed overwrite) behind the new one.
+            if self.session.as_ref().is_some_and(|s| s.held_launch.is_none() || s.owner != owner) {
+                self.close();
+            }
             return;
         }
         if self.session.as_ref().is_some_and(|s| {
-            s.held_launch.is_none() && s.install_dir == install_dir && s.same_receipt(owner, app_id, &report)
+            s.held_launch.is_none() && s.install_dir == install_dir && s.drive == drive && s.same_receipt(owner, app_id, &report)
         }) {
             return;
         }
@@ -610,6 +615,7 @@ impl ReviewModal {
                 let same = self.session.as_ref().is_some_and(|s| {
                     s.held_launch.is_some()
                         && s.install_dir == install_dir
+                        && s.drive == drive
                         && s.same_receipt(owner, app_id, &report)
                 });
                 if !same {
@@ -690,9 +696,10 @@ impl ReviewModal {
                     session.confirm_latched = false;
                     return;
                 }
-                // Resolution completed cleanly with 0 remaining conflicts and 0 errors.
-                self.session = None;
             }
+            // No sync and no current report means there is no receipt to wait
+            // on. Retire it just as we do after a clean zero-conflict result.
+            self.session = None;
             return;
         }
         if syncing(session.app_id) || !report_ready(&session.report) {
@@ -2376,6 +2383,34 @@ mod tests {
         let mut report = sample_report(true);
         report.review = None;
         assert_eq!(cloud_restore_choice(&report), client::cloud::ConflictChoice::Cancel);
+    }
+
+    #[test]
+    fn switching_an_armed_manual_target_cannot_replay_queued_confirm_presses() {
+        use ConflictAction::*;
+        let mut modal = ReviewModal::default();
+        let report = sample_report(true);
+        let dir = PathBuf::from("synthetic/game");
+        modal.open_manual(17, 440, dir.clone(), report.clone(), DriveLocation::Internal, 10);
+        modal.handle_press(Press::Move(Dir::Right), 11);
+        assert_eq!(modal.focused(), Some(KeepLocalUpload));
+        // Same app, directory string and receipt, but different drive context.
+        modal.open_manual(17, 440, dir.clone(), report.clone(), DriveLocation::SdCard, 12);
+        let queued = [(Press::Move(Dir::Right), false), (Press::A, false), (Press::A, false)];
+        assert_eq!(modal.choose_frame_press(&queued, 12, || {}), None);
+        assert_eq!(modal.focused(), Some(Cancel));
+        assert_eq!(modal.choose_frame_press(&queued[1..], 13, || {}), Some(Cancel));
+        modal.handle_press(Press::Move(Dir::Right), 14);
+        let incomplete = CloudReport { app_id: 441, ..Default::default() };
+        modal.open_manual(23, 441, dir.clone(), incomplete, DriveLocation::Internal, 15);
+        assert!(!modal.is_open());
+        assert_eq!(modal.choose_frame_press(&queued, 16, || {}), None);
+
+        modal.open_manual(17, 440, dir, report, DriveLocation::SdCard, 17);
+        modal.session.as_mut().unwrap().begin_resolving(UseCloudWithBackup);
+        modal.revalidate(18, 17, true, |_| false, None, None, |_| None);
+        assert!(!modal.is_open());
+        assert_eq!(modal.choose_frame_press(&queued, 19, || {}), None);
     }
 
     #[test]

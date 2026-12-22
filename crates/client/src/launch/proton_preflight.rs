@@ -280,6 +280,10 @@ pub enum ToolPreflightError {
         tool_dir: PathBuf,
         expected_paths: Vec<PathBuf>,
     },
+    /// Proton is selected, but its separate Linux Runtime entry is missing.
+    MissingRuntimeEntry,
+    /// Access failures do not establish that a tool or its runtime is absent.
+    EntryAccess,
     /// Entry binary exists, but is not executable (missing execute bits or invalid file).
     EntryNotExecutable {
         tool_name: String,
@@ -309,6 +313,8 @@ impl ToolPreflightError {
         match self {
             Self::MissingToolDir { .. } => "G05.03_TOOL_DIR_MISSING",
             Self::MissingEntryBinary { .. } => "G05.03_ENTRY_MISSING",
+            Self::MissingRuntimeEntry => "G05.03_RUNTIME_ENTRY_MISSING",
+            Self::EntryAccess => "G05.03_ENTRY_ACCESS",
             Self::EntryNotExecutable { .. } => "G05.03_ENTRY_NOT_EXECUTABLE",
             Self::MissingArm64TranslationLayer { .. } => "G05.04_ARM64_TRANSLATION_MISSING",
             Self::ToolArchMismatch { .. } => "G05.04_TOOL_ARCH_MISMATCH",
@@ -326,6 +332,10 @@ impl ToolPreflightError {
         match self {
             Self::MissingToolDir { tool_name, .. }
             | Self::MissingEntryBinary { tool_name, .. } => format_missing_compat_tool(tool_name),
+            Self::MissingRuntimeEntry =>
+                "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".into(),
+            Self::EntryAccess =>
+                "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.".into(),
             Self::EntryNotExecutable { .. } =>
                 "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.".into(),
             Self::MissingArm64TranslationLayer { .. } =>
@@ -370,6 +380,10 @@ impl ToolPreflightError {
                     candidates
                 )
             }
+            Self::MissingRuntimeEntry =>
+                "所选 Proton 依赖的 Steam Linux Runtime 入口不可用。先挂载原游戏库；若该依赖未安装，请联网安装后重试。离线首次启动不能补齐缺失的依赖。".into(),
+            Self::EntryAccess =>
+                "无法检查兼容工具或其运行时的入口。请确认原游戏库已挂载并可读取，然后重试。".into(),
             Self::EntryNotExecutable {
                 tool_name,
                 entry_path,
@@ -642,6 +656,22 @@ pub fn detect_binary_arch(path: &Path) -> BinaryArch {
     BinaryArch::Unknown
 }
 
+fn explicit_entry(
+    input: &ToolPreflightInput, candidate: PathBuf, file: std::io::Result<bool>,
+) -> Result<PathBuf, ToolPreflightError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match file {
+        Ok(true) => Ok(candidate),
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Err(ToolPreflightError::EntryAccess),
+        _ if candidate.file_name().is_some_and(|name| name == "_v2-entry-point") =>
+            Err(ToolPreflightError::MissingRuntimeEntry),
+        _ => Err(ToolPreflightError::MissingEntryBinary {
+            tool_name: input.tool_name.clone(), tool_dir: input.tool_dir.clone(),
+            expected_paths: vec![candidate],
+        }),
+    }
+}
+
 fn resolve_entry_binary(input: &ToolPreflightInput) -> Result<PathBuf, ToolPreflightError> {
     if let Some(explicit) = &input.entry_binary {
         let candidate = if explicit.is_absolute() {
@@ -649,14 +679,8 @@ fn resolve_entry_binary(input: &ToolPreflightInput) -> Result<PathBuf, ToolPrefl
         } else {
             input.tool_dir.join(explicit)
         };
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        return Err(ToolPreflightError::MissingEntryBinary {
-            tool_name: input.tool_name.clone(),
-            tool_dir: input.tool_dir.clone(),
-            expected_paths: vec![candidate],
-        });
+        let file = candidate.metadata().map(|metadata| metadata.is_file());
+        return explicit_entry(input, candidate, file);
     }
 
     let mut checked = Vec::with_capacity(DEFAULT_ENTRY_CANDIDATES.len());
@@ -1206,6 +1230,25 @@ mod tests {
         assert!(msg.contains("GE-Proton10-34"));
         assert!(msg.contains("目录不存在"));
         assert!(msg.contains("config.vdf"));
+    }
+
+    #[test]
+    fn explicit_runtime_absence_does_not_blame_proton_or_guess_offline_status() {
+        use std::io::{Error, ErrorKind};
+        let input = ToolPreflightInput::new("GE", "fixture");
+        let runtime = PathBuf::from("fixtures/runtime/_v2-entry-point");
+        let missing = explicit_entry(&input, runtime.clone(), Err(Error::from(ErrorKind::NotFound))).unwrap_err();
+        assert_eq!(missing.code(), "G05.03_RUNTIME_ENTRY_MISSING");
+        assert!(missing.ui_message().contains("Steam Linux Runtime"));
+        assert!(missing.diagnostic_zh().contains("离线首次启动"));
+        assert!(missing_compat_tool_name(&missing.ui_message()).is_none());
+        assert_eq!(explicit_entry(&input, runtime.clone(), Ok(false)).unwrap_err(), missing);
+        assert_eq!(explicit_entry(&input, runtime.clone(), Ok(true)).unwrap(), runtime);
+        let access = explicit_entry(&input, runtime, Err(Error::from(ErrorKind::PermissionDenied))).unwrap_err();
+        assert_eq!(access, ToolPreflightError::EntryAccess);
+        assert!(!access.ui_message().contains("missing"));
+        let script = explicit_entry(&input, "proton".into(), Ok(false)).unwrap_err();
+        assert_eq!(missing_compat_tool_name(&script.ui_message()), Some("GE"));
     }
 
     #[test]

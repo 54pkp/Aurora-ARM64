@@ -92,8 +92,6 @@ enum ChangeError {
 enum PendingChange {
     Subscribe,
     Keep,
-    // Only a previously present item in the same observed library can disappear.
-    Delete(Option<(PathBuf, u64)>),
 }
 
 #[derive(Default)]
@@ -198,66 +196,6 @@ impl LocalInventory {
         else { None } // Present by name but not verified by the Workshop record.
     }
 
-    fn plain(meta: &std::fs::Metadata) -> bool {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 { return false; } // Reparse point.
-        }
-        !meta.file_type().is_symlink()
-    }
-
-    /// Accept only the bounded numeric record written by client::workshop::Record::save.
-    /// A remote unsubscribe can succeed while the local record commit fails.
-    fn saved_record_ids(text: &str, app: AppId) -> Option<BTreeSet<u64>> {
-        fn number(s: &str) -> Option<u64> { s.strip_prefix('"')?.strip_suffix('"')?.parse().ok() }
-        fn field(s: &str, key: &str) -> Option<u64> {
-            let mut parts = s.split_ascii_whitespace();
-            if parts.next()? != key { return None; }
-            let value = number(parts.next()?)?;
-            parts.next().is_none().then_some(value)
-        }
-        fn section<'a>(lines: &mut impl Iterator<Item = &'a str>, key: &str, fields: &[&str]) -> Option<BTreeSet<u64>> {
-            if lines.next()? != key || lines.next()? != "{" { return None; }
-            let mut ids = BTreeSet::new();
-            loop {
-                let line = lines.next()?;
-                if line == "}" { return Some(ids); }
-                let id = number(line)?;
-                if id == 0 || !ids.insert(id) || lines.next()? != "{" { return None; }
-                for key in fields { field(lines.next()?, key)?; }
-                if lines.next()? != "}" { return None; }
-            }
-        }
-        let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
-        if lines.next()? != r#""AppWorkshop""# || lines.next()? != "{"
-            || field(lines.next()?, r#""appid""#)? != u64::from(app) { return None; }
-        for k in [r#""SizeOnDisk""#, r#""NeedsUpdate""#, r#""NeedsDownload""#, r#""TimeLastUpdated""#, r#""TimeLastAppRan""#] {
-            field(lines.next()?, k)?;
-        }
-        let installed = section(&mut lines, r#""WorkshopItemsInstalled""#, &[r#""size""#, r#""timeupdated""#, r#""manifest""#])?;
-        let details = section(&mut lines, r#""WorkshopItemDetails""#, &[r#""manifest""#, r#""timeupdated""#, r#""timetouched""#, r#""subscribedby""#])?;
-        (installed == details && lines.next()? == "}" && lines.next().is_none()).then_some(installed)
-    }
-
-    fn after_delete(library: &Path, app: AppId) -> Option<Self> {
-        let record = client::workshop::workshop_record_path(library, app)?;
-        Self::after_delete_at(library, app, &record)
-    }
-
-    fn after_delete_at(library: &Path, app: AppId, record: &Path) -> Option<Self> {
-        let mut after = Self::scan_at(library, app, Some(record))?;
-        let meta = std::fs::symlink_metadata(&record).ok()?;
-        if !meta.is_file() || !Self::plain(&meta) || meta.len() > 8 * 1024 * 1024 { return None; }
-        use std::io::Read;
-        let mut raw = String::new();
-        std::fs::File::open(record).ok()?.take(8 * 1024 * 1024 + 1).read_to_string(&mut raw).ok()?;
-        if raw.len() > 8 * 1024 * 1024 { return None; }
-        // A leftover record or an unreadable/ambiguous manifest is not proof of removal.
-        after.entries.extend(Self::saved_record_ids(&raw, app)?);
-        Some(after)
-    }
-
     fn scan(library: &Path, app: AppId) -> Option<Self> {
         let record = client::workshop::workshop_record_path(library, app);
         Self::scan_at(library, app, record.as_deref())
@@ -269,8 +207,7 @@ impl LocalInventory {
     }
 }
 
-// One cached (app, library), with at most one ordinary scan and one read-only
-// post-delete verification in flight for this account.
+// One cached (app, library), with at most one read-only inventory scan in flight.
 // A retired key/epoch cannot deliver its result into a different view.
 #[derive(Default)]
 struct LocalInventoryCache {
@@ -279,62 +216,9 @@ struct LocalInventoryCache {
     waiting: Option<(u64, mpsc::Receiver<Option<LocalInventory>>)>,
     ready: bool,
     result: Option<LocalInventory>,
-    delete_ids: BTreeSet<u64>,
-    verified_deleted: BTreeSet<u64>,
-    verifying: Option<(u64, BTreeSet<u64>, mpsc::Receiver<Option<LocalInventory>>)>,
 }
 
 impl LocalInventoryCache {
-    fn before_delete(&self, app: AppId, id: u64) -> Option<(PathBuf, u64)> {
-        let (a, library) = self.key.as_ref()?;
-        let snapshot = self.snapshot(app)?;
-        (*a == app && snapshot.state(id) == Some(true))
-            .then(|| (library.clone(), self.epoch))
-    }
-
-    fn cancel_delete_check(&mut self, id: u64) {
-        self.delete_ids.remove(&id);
-        self.verified_deleted.remove(&id);
-        if let Some((_, checking, _)) = &mut self.verifying { checking.remove(&id); }
-    }
-
-    fn verify_delete(&mut self, app: AppId, id: u64, before: Option<(PathBuf, u64)>) {
-        if before.is_some() && self.before_delete(app, id) == before { self.delete_ids.insert(id); }
-    }
-
-    fn poll_delete_checks(&mut self, ctx: &egui::Context) {
-        if let Some((_, _, rx)) = &self.verifying {
-            let result = match rx.try_recv() {
-                Ok(snapshot) => snapshot,
-                Err(mpsc::TryRecvError::Disconnected) => None,
-                Err(mpsc::TryRecvError::Empty) => return,
-            };
-            let (epoch, ids, _) = self.verifying.take().unwrap();
-            // Remote unsubscribe success is not a local deletion receipt. Publish
-            // only confirmed disappearances, never clear the whole inventory.
-            if epoch == self.epoch && let (Some(after), Some(live)) = (result, &mut self.result) {
-                for id in ids {
-                    if after.state(id) == Some(false) {
-                        live.entries.remove(&id);
-                        live.installed.remove(&id);
-                        self.verified_deleted.insert(id);
-                    }
-                }
-            }
-        }
-        if self.delete_ids.is_empty() { return; }
-        let Some((app, library)) = self.key.clone() else { return };
-        let ids = std::mem::take(&mut self.delete_ids);
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        if std::thread::Builder::new().name("workshop-verify-removal".into()).spawn(move || {
-            let _ = tx.send(LocalInventory::after_delete(&library, app));
-            ctx.request_repaint();
-        }).is_ok() {
-            self.verifying = Some((self.epoch, ids, rx));
-        }
-    }
-
     fn snapshot(&self, app: AppId) -> Option<&LocalInventory> {
         self.key.as_ref().filter(|(a, _)| *a == app)?;
         self.result.as_ref()
@@ -350,8 +234,6 @@ impl LocalInventoryCache {
         self.epoch = self.epoch.wrapping_add(1);
         self.ready = false;
         self.result = None;
-        self.delete_ids.clear();
-        self.verified_deleted.clear();
     }
 
     fn observe(&mut self, ctx: &egui::Context, app: AppId, library: Option<&Path>) {
@@ -364,7 +246,6 @@ impl LocalInventoryCache {
             self.key = library.map(|p| (app, p.to_owned()));
             self.reset();
         }
-        self.poll_delete_checks(ctx);
         if let Some((epoch, rx)) = &self.waiting {
             let result = match rx.try_recv() {
                 Ok(result) => result,
@@ -427,7 +308,6 @@ pub(crate) struct History {
     sub_loaded: bool,
     detail_requested: std::collections::HashSet<(AppId, u64)>,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
-    confirm_local_removal: Option<UnsubscribeTarget>,
     sync_in_flight: Option<AppId>,
 }
 
@@ -471,17 +351,15 @@ fn connection_notice(link: &client::Link) -> Option<&'static str> {
 enum UnsubscribeChoice {
     Cancel,
     Keep,
-    Delete,
 }
 
 impl UnsubscribeChoice {
-    const ALL: [Self; 3] = [Self::Cancel, Self::Keep, Self::Delete];
+    const ALL: [Self; 2] = [Self::Cancel, Self::Keep];
 
     fn label(self) -> &'static str {
         match self {
             Self::Cancel => t!("Cancel"),
             Self::Keep => t!("Unsubscribe and keep local files"),
-            Self::Delete => t!("Review removal of local files"),
         }
     }
 
@@ -489,7 +367,6 @@ impl UnsubscribeChoice {
         let key = match self {
             Self::Cancel => "ws-unsub-cancel",
             Self::Keep => "ws-unsub-keep",
-            Self::Delete => "ws-unsub-confirm",
         };
         Id::unique((key, target.owner, target.app, target.item))
     }
@@ -504,7 +381,6 @@ struct UnsubscribeTarget {
 
 enum UnsubscribeDecision {
     Cancel,
-    ReviewLocalRemoval,
     Send(Command),
 }
 
@@ -521,16 +397,14 @@ fn draw_unsubscribe_confirmation(
     access: AccessState,
     online: bool,
     active: bool,
-    local_removal_review: bool,
 ) -> (f32, Option<UnsubscribeDecision>) {
-    let (background, button, outline, normal_ink, muted_ink, danger, highlight) = if steam {
+    let (background, button, outline, normal_ink, muted_ink, highlight) = if steam {
         (
             SpPalette::GREYNEUTRAL_6,
             SpPalette::GREYNEUTRAL_7,
             SpPalette::GREYNEUTRAL_8,
             SpPalette::HIGH_EMPHASIS,
             SpPalette::FIELD_LABEL,
-            SpPalette::DANGER,
             SpPalette::GREYNEUTRAL_8,
         )
     } else {
@@ -540,7 +414,6 @@ fn draw_unsubscribe_confirmation(
             theme.border,
             theme.text,
             theme.text_faint,
-            theme.danger,
             theme.surface_hover,
         )
     };
@@ -556,8 +429,7 @@ fn draw_unsubscribe_confirmation(
     let button_x = start.x + padding;
     let radius = paint::radius(if steam { 4.0 * scale } else { 12.0 * scale });
     let heading = p.layout(
-        if local_removal_review { t!("Remove downloaded files from this device?") }
-            else { t!("Unsubscribe") }.to_owned(),
+        t!("Unsubscribe").to_owned(),
         w::font_semibold(17.0 * scale),
         normal_ink,
         button_width,
@@ -565,10 +437,7 @@ fn draw_unsubscribe_confirmation(
     let heading_position = pos2(button_x, start.y + padding);
     let mut y = heading_position.y + heading.size().y + padding;
     let mut rows = Vec::with_capacity(UnsubscribeChoice::ALL.len());
-    let choices: &[UnsubscribeChoice] = if local_removal_review {
-        &[UnsubscribeChoice::Cancel, UnsubscribeChoice::Delete]
-    } else { &UnsubscribeChoice::ALL };
-    for &choice in choices {
+    for choice in UnsubscribeChoice::ALL {
         let enabled = if choice == UnsubscribeChoice::Cancel {
             active
         } else {
@@ -576,9 +445,7 @@ fn draw_unsubscribe_confirmation(
         };
         let ink = if enabled { normal_ink } else { muted_ink };
         let mut job = egui::text::LayoutJob::simple(
-            if choice == UnsubscribeChoice::Delete && local_removal_review {
-                t!("Unsubscribe and remove local files")
-            } else { choice.label() }.to_owned(),
+            choice.label().to_owned(),
             w::font_semibold(15.0 * scale),
             ink,
             (button_width - 2.0 * padding).max(1.0),
@@ -612,13 +479,8 @@ fn draw_unsubscribe_confirmation(
                 .as_ref()
                 .is_some_and(|r| r.is_pointer_button_down_on());
         let fill = if focused { highlight } else { button };
-        let border = if choice == UnsubscribeChoice::Delete {
-            danger
-        } else {
-            outline
-        };
         p.rect_filled(rect, radius, fill);
-        p.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+        p.rect_stroke(rect, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
         let text_position = pos2(rect.left() + padding, rect.center().y - text.size().y * 0.5);
         let text_rect = Rect::from_min_size(text_position, text.size());
         let clip = rect.intersect(ui.clip_rect());
@@ -633,25 +495,17 @@ fn draw_unsubscribe_confirmation(
     let decision = (!conflicting)
         .then_some(chosen)
         .flatten()
-        .map(|choice| unsubscribe_choice(choice, target, local_removal_review));
+        .map(|choice| unsubscribe_choice(choice, target));
     (bottom, decision)
 }
 
-fn unsubscribe_choice(choice: UnsubscribeChoice, target: UnsubscribeTarget, local_removal_review: bool) -> UnsubscribeDecision {
+fn unsubscribe_choice(choice: UnsubscribeChoice, target: UnsubscribeTarget) -> UnsubscribeDecision {
     match choice {
             UnsubscribeChoice::Cancel => UnsubscribeDecision::Cancel,
             UnsubscribeChoice::Keep => UnsubscribeDecision::Send(Command::UnsubscribeWorkshop {
                 app_id: target.app,
                 file_id: target.item,
             }),
-            UnsubscribeChoice::Delete if !local_removal_review => UnsubscribeDecision::ReviewLocalRemoval,
-            UnsubscribeChoice::Delete => {
-                UnsubscribeDecision::Send(Command::UnsubscribeWorkshopAndDeleteLocal {
-                    owner: target.owner,
-                    app_id: target.app,
-                    file_id: target.item,
-                })
-            }
     }
 }
 
@@ -740,7 +594,7 @@ fn resolve_list_target(owner: SteamId, app: AppId, ids: &[u64], anchor: Option<L
 impl History {
     pub(crate) fn bind(&mut self, owner: SteamId) {
         if self.owner != owner {
-            *self = Self { owner, language: self.language, ..Default::default() };
+            *self = Self { owner, language: self.language, next_req: self.next_req, ..Default::default() };
         }
     }
 
@@ -862,21 +716,17 @@ impl History {
 
     fn track_command(&mut self, target: UnsubscribeTarget, command: Command) -> Option<Command> {
         let UnsubscribeTarget { owner, app, item } = target;
-        if owner == 0 || owner != self.owner || app == 0 || item == 0
+        if self.disconnected || owner == 0 || owner != self.owner || app == 0 || item == 0
             || self.blocked.contains_key(&(app, item))
             || self.items.get(&item).is_some_and(|r| (r.app != 0 && r.app != app) || r.pending.is_some())
         { return None; }
         let change = match &command {
             Command::UnsubscribeWorkshop { app_id, file_id } if (*app_id, *file_id) == (app, item) =>
                 PendingChange::Keep,
-            Command::UnsubscribeWorkshopAndDeleteLocal { owner: who, app_id, file_id }
-                if (*who, *app_id, *file_id) == (owner, app, item) =>
-                PendingChange::Delete(self.local_inventory.before_delete(app, item)),
             Command::WorkshopSubscribe { app_id, file_id } if (*app_id, *file_id) == (app, item) =>
                 PendingChange::Subscribe,
             _ => return None,
         };
-        self.local_inventory.cancel_delete_check(item);
         let row = self.items.get_or_default(item);
         row.app = app;
         if matches!(change, PendingChange::Subscribe) {
@@ -887,14 +737,6 @@ impl History {
         row.change_error = None;
         row.pending = Some(change);
         Some(command)
-    }
-
-    fn refresh_verified_deletions(&mut self, app: AppId) {
-        if !self.local_inventory.key.as_ref().is_some_and(|(game, _)| *game == app) { return; }
-        for id in std::mem::take(&mut self.local_inventory.verified_deleted) {
-            self.detail_requested.remove(&(app, id));
-            if let Some(row) = self.items.get_mut(&id).filter(|r| r.app == app) { row.download = None; }
-        }
     }
 
     fn hide(&mut self, app: AppId, file: u64) {
@@ -913,20 +755,20 @@ impl History {
             | Event::LoginFailed(_)
             | Event::ConnectionError { .. }
             | Event::LoginCancelled => {
-                *self = Self { language: self.language, ..Default::default() };
+                *self = Self { language: self.language, next_req: self.next_req, ..Default::default() };
                 return;
             }
             Event::LoggedIn { steam_id, account } => {
                 // Both account switches and same-account reconnects start a fresh
                 // session; prior Workshop records or errors may be stale.
                 let next = if account == "demo" { 0 } else { *steam_id };
-                *self = Self { owner: next, language: self.language, ..Default::default() };
+                *self = Self { owner: next, language: self.language, next_req: self.next_req, ..Default::default() };
                 return;
             }
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
-                        *self = Self { owner: self.owner, language: self.language, ..Default::default() };
+                        *self = Self { owner: self.owner, language: self.language, next_req: self.next_req, ..Default::default() };
                     }
                 } else {
                     self.disconnected = true;
@@ -935,7 +777,9 @@ impl History {
             }
             _ => {}
         }
-        if self.owner == 0 { return; }
+        // The ARM64 client revokes the worker sink at login-generation changes.
+        // During the gap before the next login, never apply queued network receipts.
+        if self.owner == 0 || self.disconnected { return; }
         match event {
             Event::Hub(Response::Item { file_id, language, result: Ok(item) }) => {
                 if !self.language.is_empty() && language != self.language { return; }
@@ -961,7 +805,7 @@ impl History {
                         || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
                     if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
                         if name.is_empty() { *name = title(&child.title); }
-                    } else if related.len() < 32 {
+                    } else if related.len() < client::workshop::MAX_DEPENDENCY_ITEMS {
                         related.push((child.id, title(&child.title)));
                     }
                 }
@@ -1009,13 +853,9 @@ impl History {
                         row.download = None;
                     }
                     row.kept_files = false;
-                    self.local_inventory.cancel_delete_check(*file_id);
                 } else {
                     row.kept_files = matches!(pending, Some(PendingChange::Keep))
                         || (pending.is_none() && row.change == Some(false) && row.kept_files);
-                    if let Some(PendingChange::Delete(before)) = pending {
-                        self.local_inventory.verify_delete(known, *file_id, before);
-                    }
                 }
                 row.change = Some(sub);
                 row.change_error = None;
@@ -1168,24 +1008,16 @@ impl History {
 
     // Return (known missing, unconfirmed). A gap in a paginated subscription
     // listing or an unreadable disk is not evidence that an item is missing.
-    fn confirmed_missing_ids(&self, app: AppId, id: u64) -> BTreeSet<u64> {
+    fn dependency_gaps(&self, app: AppId, id: u64) -> (BTreeSet<u64>, usize) {
         let disk = self.local_inventory.snapshot(app);
-        self.visible_dependencies(app, id).map(|(child, _)| child)
-            .filter(|&child| self.is_subscribed_in_view(app, child) == Some(false)
-                || disk.and_then(|local| local.state(child)) == Some(false)).collect()
+        client::workshop::dependency_gaps(self.visible_dependencies(app, id).map(|(child, _)|
+            (child, self.is_subscribed_in_view(app, child), disk.and_then(|local| local.state(child)))))
     }
 
+    #[cfg(test)]
     fn missing_dependency_count(&self, app: AppId, id: u64) -> (usize, usize) {
-        let required: Vec<_> = self.visible_dependencies(app, id).map(|(child, _)| child).collect();
-        let subscribed = required.iter().copied()
-            .filter(|&child| self.is_subscribed_in_view(app, child) == Some(true)).collect();
-        let empty = BTreeSet::new();
-        let disk = self.local_inventory.snapshot(app);
-        let installed = disk.map_or(&empty, |local| &local.installed);
-        let outstanding = client::workshop::missing_dependencies(&required, &subscribed, installed);
-        let confirmed = self.confirmed_missing_ids(app, id);
-        let missing = outstanding.iter().filter(|child| confirmed.contains(*child)).count();
-        (missing, outstanding.len() - missing)
+        let (missing, unknown) = self.dependency_gaps(app, id);
+        (missing.len(), unknown)
     }
 }
 
@@ -1298,7 +1130,6 @@ fn begin_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, now: f64) {
     bp.focus.by_pointer = false;
     bp.open(Page::Workshop(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW)), now);
     bp.workshop.confirm_unsubscribe = Some(target);
-    bp.workshop.confirm_local_removal = None;
     let cancel = UnsubscribeChoice::Cancel.focus_id(target);
     bp.focus.current = Some(cancel);
     bp.preferred = Some(cancel);
@@ -1315,24 +1146,13 @@ fn review_target(bp: &BigPicture, owner: SteamId, app: AppId) -> Option<Unsubscr
 
 fn finish_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, decision: UnsubscribeDecision, now: f64) -> Option<Command> {
     if review_target(bp, target.owner, target.app) != Some(target) { return None; }
-    if matches!(decision, UnsubscribeDecision::ReviewLocalRemoval) {
-        bp.workshop.confirm_local_removal = Some(target);
-        let cancel = UnsubscribeChoice::Cancel.focus_id(target);
-        bp.preferred = Some(cancel);
-        bp.focus.current = Some(cancel);
-        bp.focus.by_pointer = false;
-        bp.focus.moved = true;
-        return None;
-    }
-    let armed = bp.workshop.confirm_local_removal.take() == Some(target);
     bp.workshop.confirm_unsubscribe = None;
     bp.back(now);
     bp.focus.current = Some(subscription_row(target));
     bp.focus.by_pointer = false;
     bp.focus.moved = true;
     match decision {
-        UnsubscribeDecision::Cancel | UnsubscribeDecision::ReviewLocalRemoval => None,
-        UnsubscribeDecision::Send(Command::UnsubscribeWorkshopAndDeleteLocal { .. }) if !armed => None,
+        UnsubscribeDecision::Cancel => None,
         UnsubscribeDecision::Send(command) => bp.workshop.track_command(target, command),
     }
 }
@@ -1624,9 +1444,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             return 0.0;
         };
         bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
-        let local_removal_review = bp.workshop.confirm_local_removal == Some(target);
         let (bottom, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &f.t, f.is_steam_skin(),
-            pos2(x, y), rw, s, target, access, online, active, local_removal_review);
+            pos2(x, y), rw, s, target, access, online, active);
         if let Some(decision) = decision {
             if let Some(command) = finish_unsubscribe(bp, target, decision, f.now) { f.app.client.send(command); }
             ui.ctx().request_repaint();
@@ -1712,7 +1531,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             && copies.all(|other| other == *library) && f.app.local.libraries.contains(*library)
             && !f.app.local.incomplete_scans.contains(*library)).map(PathBuf::as_path);
         bp.workshop.local_inventory.observe(ui.ctx(), app, library);
-        bp.workshop.refresh_verified_deletions(app);
     }
     if let Some(id) = selected {
         bp.workshop.search_osk_open = false;
@@ -1831,7 +1649,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
-            let (missing_deps, unconfirmed) = bp.workshop.missing_dependency_count(app, id);
+            let (missing_ids, unconfirmed) = bp.workshop.dependency_gaps(app, id);
+            let missing_deps = missing_ids.len();
             if let Some(err_notice) = change_err {
                 caption(ui, f, &mut y, err_notice);
             }
@@ -1846,12 +1665,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         &mut y,
                         &t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed),
                     );
-                    if missing_deps > 0 {
-                        let missing_ids = bp.workshop.confirmed_missing_ids(app, id);
-                        if !missing_ids.is_empty() {
-                            let ids = missing_ids.iter().take(8).map(u64::to_string).collect::<Vec<_>>().join(", ");
-                            caption(ui, f, &mut y, &t!("Missing required item IDs: {ids}", ids = ids));
-                        }
+                    if !missing_ids.is_empty() {
+                        let ids = missing_ids.iter().take(8).map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        caption(ui, f, &mut y, &t!("Missing required item IDs: {ids}", ids = ids));
                     }
                 } else {
                     caption(
@@ -2204,7 +2020,6 @@ mod tests {
             let mut focus = Focus::default();
             focus.current = Some(UnsubscribeChoice::Cancel.focus_id(target));
             let mut time = 1.0;
-            let armed = std::cell::Cell::new(false);
             let mut draw =
                 |focus: &mut Focus, dir, a, events, online, viewer, crop: Option<Rect>| {
                     let access =
@@ -2236,14 +2051,9 @@ mod tests {
                                 access,
                                 online,
                                 active,
-                                armed.get(),
                             );
                             match decision {
                                 Some(UnsubscribeDecision::Cancel) => canceled = true,
-                                Some(UnsubscribeDecision::ReviewLocalRemoval) => {
-                                    armed.set(true);
-                                    focus.current = Some(UnsubscribeChoice::Cancel.focus_id(target));
-                                }
                                 Some(UnsubscribeDecision::Send(command)) => sent.push(command),
                                 None => {}
                             }
@@ -2298,32 +2108,8 @@ mod tests {
                     file_id: 101
                 }]
             ));
-            let (_, sent, _) = draw(&mut focus, Some(Dir::Down), false, vec![], true, 77, None);
-            assert!(sent.is_empty());
-            assert_eq!(
-                focus.current,
-                Some(UnsubscribeChoice::Delete.focus_id(target))
-            );
-            let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);
-            assert!(sent.is_empty() && armed.get(), "opening local removal never changes a subscription or files");
-            assert_eq!(focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
-            // Paint the armed two-button modal once so focus registers its updated targets before Down.
-            let (_, no_send, _) = draw(&mut focus, None, false, vec![], true, 77, None);
-            assert!(no_send.is_empty());
-            let (_, no_send, _) = draw(&mut focus, Some(Dir::Down), false, vec![], true, 77, None);
-            assert!(no_send.is_empty());
-            let (_, sent, _) = draw(&mut focus, None, true, vec![], true, 77, None);
-            assert!(matches!(
-                sent.as_slice(),
-                [Command::UnsubscribeWorkshopAndDeleteLocal {
-                    owner: 77,
-                    app_id: 42,
-                    file_id: 101
-                }]
-            ));
-
-            armed.set(false);
-            for (index, choice) in [(1, UnsubscribeChoice::Keep), (2, UnsubscribeChoice::Delete)] {
+            {
+                let index = 1; // Keep is the only affirmative action.
                 let pos = centers[index];
                 let press = |pressed| Input::PointerButton {
                     pos,
@@ -2345,24 +2131,17 @@ mod tests {
                 assert!(sent.is_empty(), "never dispatch on pointer down");
                 let (_, sent, _) =
                     draw(&mut focus, None, false, vec![press(false)], true, 77, None);
-                match choice {
-                    UnsubscribeChoice::Keep => assert!(matches!(
+                assert!(matches!(
                         sent.as_slice(),
                         [Command::UnsubscribeWorkshop {
                             app_id: 42,
                             file_id: 101
                         }]
-                    )),
-                    UnsubscribeChoice::Delete => {
-                        assert!(sent.is_empty() && armed.get());
-                        assert_eq!(focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
-                        armed.set(false);
-                    }
-                    _ => unreachable!(),
-                }
+                ));
             }
 
-            for choice in [UnsubscribeChoice::Keep, UnsubscribeChoice::Delete] {
+            {
+                let choice = UnsubscribeChoice::Keep;
                 focus.current = Some(choice.focus_id(target));
                 let (_, sent, _) = draw(&mut focus, None, true, vec![], false, 77, None);
                 assert!(sent.is_empty(), "offline");
@@ -2386,15 +2165,11 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_unsubscribe_is_remote_only_and_delete_review_is_inert_until_confirmed() {
+    fn unsubscribe_confirmation_offers_only_remote_state_changes() {
         let target = UnsubscribeTarget { owner:77, app:42, item:7 };
-        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Cancel,target,false), UnsubscribeDecision::Cancel));
-        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Keep,target,false),
+        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Cancel,target), UnsubscribeDecision::Cancel));
+        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Keep,target),
             UnsubscribeDecision::Send(Command::UnsubscribeWorkshop {app_id:42,file_id:7})));
-        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Delete,target,false),
-            UnsubscribeDecision::ReviewLocalRemoval));
-        assert!(matches!(unsubscribe_choice(UnsubscribeChoice::Delete,target,true),
-            UnsubscribeDecision::Send(Command::UnsubscribeWorkshopAndDeleteLocal {owner:77,app_id:42,file_id:7})));
     }
 
     #[test]
@@ -2409,7 +2184,7 @@ mod tests {
         assert_eq!(review_target(&bp, 41, 11), Some(target));
         assert_eq!(bp.focus.current, Some(UnsubscribeChoice::Cancel.focus_id(target)));
         // This is the same back edge taken by gamepad B / keyboard Escape.
-        bp.focus.current = Some(UnsubscribeChoice::Delete.focus_id(target));
+        bp.focus.current = Some(UnsubscribeChoice::Keep.focus_id(target));
         bp.back(3.0);
         assert_eq!(bp.page(), page);
         assert_eq!(bp.focus.current, Some(subscription_row(target)));
@@ -2448,7 +2223,6 @@ mod tests {
         h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
         assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
         assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
-        assert!(h.local_inventory.delete_ids.is_empty());
         h.items.get_mut(&7).unwrap().download = Some(false);
         h.sync_in_flight = Some(11);
         assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
@@ -2480,84 +2254,24 @@ mod tests {
             h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
             assert!(h.detail(11, 7).unwrap().kept_files);
             assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
-            assert!(h.local_inventory.delete_ids.is_empty());
         }
     }
 
     #[test]
-    fn delete_refresh_requires_remote_success_and_same_library_observed_disappearance() {
-        let delete = || Command::UnsubscribeWorkshopAndDeleteLocal { owner: 41, app_id: 11, file_id: 7 };
-        let ack = |ok| Event::WorkshopUnsubscribed { file_id: 7, result: if ok { Ok(()) } else { Err("fixture".into()) } };
-        let (mut denied, target) = tracked_fixture();
-        assert!(denied.track_command(target, delete()).is_some());
-        denied.event(&ack(false));
-        assert!(denied.local_inventory.delete_ids.is_empty());
-        assert_eq!(denied.local_inventory.snapshot(11).unwrap().state(7), Some(true));
-
-        // Inject the read-only worker's message, never a real filesystem delete.
-        for (after_state, changed_library, resubscribing) in [
-            (Some(true), false, false), (None, false, false), (Some(false), true, false),
-            (Some(false), false, true), (Some(false), false, false),
-        ] {
-            let (mut h, target) = tracked_fixture();
-            h.detail_requested.insert((11, 7));
-            assert!(h.track_command(target, delete()).is_some());
-            assert!(h.local_inventory.delete_ids.is_empty());
-            h.event(&ack(true));
-            assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed"));
-            assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
-            let ids = std::mem::take(&mut h.local_inventory.delete_ids);
-            assert_eq!(ids, [7].into_iter().collect::<BTreeSet<_>>());
-            let (tx, rx) = mpsc::channel();
-            h.local_inventory.verifying = Some((h.local_inventory.epoch, ids, rx));
-            if changed_library {
-                h.local_inventory.reset();
-                h.local_inventory.key = Some((11, PathBuf::from("other-library")));
-                h.local_inventory.result = Some(LocalInventory {
-                    entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(), ..Default::default()
-                });
-            }
-            if resubscribing {
-                assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
-            }
-            let after = after_state.map(|present| {
-                let mut disk = LocalInventory::default();
-                if present { disk.entries.insert(7); } // exists but not a verified installation
-                disk
-            });
-            tx.send(after).unwrap();
-            h.local_inventory.poll_delete_checks(&egui::Context::default());
-            h.refresh_verified_deletions(11);
-            let disk = h.local_inventory.snapshot(11).unwrap();
-            let removed = after_state == Some(false) && !changed_library && !resubscribing;
-            assert_eq!(h.detail_requested.contains(&(11, 7)), !removed);
-            assert_eq!(disk.state(7), Some(!removed));
-            assert_eq!(disk.state(8), Some(true), "unrelated contents never refreshed from the probe");
-        }
-    }
-
-    #[test]
-    fn post_delete_probe_requires_a_matching_completed_record_and_no_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("steamapps/workshop");
-        std::fs::create_dir_all(ws.join("content/11")).unwrap();
-        let path = tmp.path().join("aurora-private-appworkshop_11.acf");
-        // Synthetic canonical ACF, no subscription or deletion is performed.
-        let header = "\"AppWorkshop\"\n{\n\"appid\" \"11\"\n\"SizeOnDisk\" \"0\"\n\"NeedsUpdate\" \"0\"\n\"NeedsDownload\" \"0\"\n\"TimeLastUpdated\" \"1\"\n\"TimeLastAppRan\" \"1\"\n";
-        let installed = "\"7\"\n{\n\"size\" \"1\"\n\"timeupdated\" \"1\"\n\"manifest\" \"2\"\n}\n";
-        let detail = "\"7\"\n{\n\"manifest\" \"2\"\n\"timeupdated\" \"1\"\n\"timetouched\" \"1\"\n\"subscribedby\" \"41\"\n}\n";
-        let acf = |i, d| format!("{header}\"WorkshopItemsInstalled\"\n{{\n{i}}}\n\"WorkshopItemDetails\"\n{{\n{d}}}\n}}\n");
-        std::fs::write(&path, acf(installed, detail)).unwrap();
-        assert_eq!(LocalInventory::after_delete_at(tmp.path(), 11, &path).unwrap().state(7), None);
-        std::fs::write(&path, acf(installed, "")).unwrap();
-        assert!(LocalInventory::after_delete_at(tmp.path(), 11, &path).is_none());
-        std::fs::write(&path, acf("", "")).unwrap();
-        assert_eq!(LocalInventory::after_delete_at(tmp.path(), 11, &path).unwrap().state(7), Some(false));
-        assert!(LocalInventory::saved_record_ids(&acf("", ""), 12).is_none());
-        std::fs::create_dir(ws.join("content/11/7")).unwrap();
-        assert_ne!(LocalInventory::after_delete_at(tmp.path(), 11, &path).unwrap().state(7), Some(false));
-        std::fs::write(&path, b"unreadable as ACF").unwrap();
-        assert!(LocalInventory::after_delete_at(tmp.path(), 11, &path).is_none());
+    fn disconnected_workshop_refuses_late_changes_and_never_reuses_catalog_request_ids() {
+        let (mut h, target) = tracked_fixture();
+        let req = h.allocate_req();
+        h.event(&Event::Link(client::Link::Offline));
+        assert!(h.track_command(target, Command::UnsubscribeWorkshop {app_id: 11, file_id: 7}).is_none());
+        h.event(&Event::WorkshopUnsubscribed {file_id: 7, result: Ok(())});
+        h.event(&Event::WorkshopSync {app_id: 11, result: Err("stale".into())});
+        assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+        assert!(h.errors.get(&11).is_none());
+        h.event(&Event::Link(client::Link::Online));
+        assert!(h.allocate_req() > req);
+        assert!(h.track_command(target, Command::UnsubscribeWorkshopAndDeleteLocal {
+            owner: 41, app_id: 11, file_id: 7,
+        }).is_none());
     }
 
     #[test]

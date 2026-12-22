@@ -73,7 +73,7 @@ fn issue_text(issue: Issue) -> &'static str {
     match issue {
         Issue::Storage => t!("Storage changed. Select the library again."),
         Issue::Platform => t!("The saved compatibility choice is unavailable for this installation."),
-        Issue::Library => t!("The game folder is unavailable. Check the library drive or SD card."),
+        Issue::Library => t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
         Issue::Global => t!("The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."),
         Issue::Missing => t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."),
         Issue::Empty => t!("No compatible Proton installation was found. Check the library drive and installed tools."),
@@ -82,6 +82,21 @@ fn issue_text(issue: Issue) -> &'static str {
         Issue::EntryNotExecutable => t!("The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version."),
         Issue::Access => t!("Cannot read the compatibility tool or its runtime. Check library permissions and refresh."),
     }
+}
+
+fn storage_issue(error: StorageError) -> Issue {
+    match error {
+        StorageError::Unavailable | StorageError::GameMissing => Issue::Library,
+        StorageError::PermissionDenied => Issue::Access,
+        _ => Issue::Storage,
+    }
+}
+
+// Report offline as a constraint on obtaining missing files, not the reason a
+// mounted tool is absent. Re-evaluate this from the live session when painting.
+fn dependency_notice(issue: Option<Issue>, link: client::Link) -> Option<&'static str> {
+    (link == client::Link::Offline && matches!(issue, Some(Issue::Empty | Issue::Runtime)))
+        .then(|| t!("Downloads are paused while you're offline. They continue once you're back online."))
 }
 
 #[derive(Debug, PartialEq)]
@@ -194,6 +209,19 @@ impl Check {
         self.can_apply() && saved == current && self == fresh
     }
 
+    fn can_reset_pin(&self) -> bool {
+        // Resetting an already automatic or globally inherited selection cannot
+        // restore a missing runtime, a detached library or denied access.
+        self.choice.is_some() && (self.issue == Some(Issue::Missing)
+            || (self.issue == Some(Issue::Platform) && self.source.is_some()))
+    }
+
+    fn prefer_choice(&self, choice: Option<&str>) -> bool {
+        if self.can_reset_pin() { return false; } // The visible Reset row owns initial focus.
+        if self.issue.is_some() { return choice.is_none(); }
+        choice.is_none() || self.matches(choice)
+    }
+
     fn can_apply(&self) -> bool {
         // Resetting a stale pin remains possible without a mounted tool.
         self.issue.is_none() || (self.choice.is_none() && self.source.is_some())
@@ -213,12 +241,19 @@ fn clean(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(96).collect()
 }
 
+fn pinned_label(raw: &str) -> Option<String> {
+    // Reuse the launcher's identifier contract; do not print a saved path or bidi override.
+    let diagnostic = client::format_missing_compat_tool(raw);
+    client::missing_compat_tool_name(&diagnostic).map(clean)
+}
+
 fn description(check: &Check) -> String {
     let name = match check.choice.as_deref() {
         None => t!("Automatic").to_string(),
         Some(client::NATIVE) => t!("Native (Linux)").to_string(),
         Some(client::DEFAULT_PROTON) => t!("Default Proton").to_string(),
-        Some(name) => clean(name),
+        Some(name) => pinned_label(name).unwrap_or_else(||
+            t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned()),
     };
     let label = if check.linux {
         t!("Linux games built for x86 may need FEX and guest libraries.").to_string()
@@ -236,20 +271,16 @@ fn description(check: &Check) -> String {
 }
 
 fn missing_compat_tool_warning(saved: &Check) -> Option<String> {
-    if saved.issue.is_none() {
+    if !saved.can_reset_pin() {
         return None;
     }
     let name = match saved.choice.as_deref() {
         Some(client::DEFAULT_PROTON) | None => t!("Default Proton").to_string(),
         Some(client::NATIVE) => t!("Native (Linux)").to_string(),
-        Some(raw) => {
-            let cleaned = clean(raw);
-            if cleaned.is_empty() {
-                t!("Default Proton").to_string()
-            } else {
-                cleaned
-            }
-        }
+        Some(raw) => match pinned_label(raw) {
+            Some(name) => name,
+            None => return Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").into()),
+        },
     };
     Some(t!(
         "Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.",
@@ -448,11 +479,11 @@ fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, I
             let volume = match odin_storage::scanned_library(&game.library) {
                 Ok(volume) => volume,
                 Err(StorageError::ReadOnly | StorageError::PermissionDenied | StorageError::SpaceUnknown) => {
-                    LibraryId::for_launch(&game.library).map_err(|_| Issue::Storage)?
+                    LibraryId::for_launch(&game.library).map_err(storage_issue)?
                 }
-                Err(_) => return Err(Issue::Storage),
+                Err(error) => return Err(storage_issue(error)),
             };
-            volume.check_launch(dir).map_err(|_| Issue::Storage)?;
+            volume.check_launch(dir).map_err(storage_issue)?;
             volume
         }
     };
@@ -528,6 +559,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             note(ui, f, y, t!("The launch options changed. Review them again before applying."));
         }
         note(ui, f, y, &description(draft));
+        if let Some(text) = dependency_notice(draft.issue, f.app.state.link) {
+            note(ui, f, y, text);
+        }
         if draft.can_apply() {
             note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
         }
@@ -563,6 +597,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         }
         let selected = format!("{} · {}", t!("Selected"), description(&picker.saved));
         note(ui, f, y, &selected);
+        if let Some(text) = dependency_notice(picker.saved.issue, f.app.state.link) {
+            note(ui, f, y, text);
+        }
         if !has_app {
             note(ui, f, y, t!("Aurora checks the launch method when you press Play. Opening Steam requires confirmation each time."));
         }
@@ -589,7 +626,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             }
             let selected = picker.saved.matches(choice);
             let item = visit.with(("choice", choice));
-            if choice.is_none() || selected {
+            if picker.saved.prefer_choice(choice) {
                 bp.preferred = Some(item);
             }
             let icon = match (selected, picker.saved.issue.is_some()) {
@@ -831,6 +868,36 @@ mod tests {
         for preset in SELECTABLE_DEVICE_PRESETS {
             assert_eq!(device_emulation_notes(preset), [base, None]);
         }
+    }
+
+    #[test]
+    fn runtime_or_storage_failure_keeps_pin_and_never_steals_repair_focus() {
+        let mut saved = Check { choice: Some("GE-fixture".into()), tool: None, runtime: None,
+            linux: false, issue: Some(Issue::Missing), source: None };
+        assert!(saved.can_reset_pin());
+        assert!(!saved.prefer_choice(None));
+        assert!(!saved.prefer_choice(Some("GE-fixture")));
+        assert!(pinned_label("/private/mount/Proton").is_none());
+        assert_eq!(pinned_label(&"界".repeat(120)).unwrap().chars().count(), 96);
+        assert!(!reset_to_automatic_with(&mut saved, || false));
+        assert_eq!(saved.choice.as_deref(), Some("GE-fixture"));
+        for issue in [Issue::Library, Issue::Runtime, Issue::Access, Issue::EntryNotExecutable] {
+            saved.issue = Some(issue);
+            assert!(missing_compat_tool_warning(&saved).is_none());
+            assert!(saved.prefer_choice(None));
+            assert!(!saved.prefer_choice(Some("GE-fixture")));
+            assert_eq!(dependency_notice(Some(issue), client::Link::Offline).is_some(), issue == Issue::Runtime);
+            assert!(dependency_notice(Some(issue), client::Link::Online).is_none());
+        }
+        assert_eq!(storage_issue(StorageError::Unavailable), Issue::Library);
+        assert_eq!(storage_issue(StorageError::PermissionDenied), Issue::Access);
+        assert_eq!(storage_issue(StorageError::LibraryChanged), Issue::Storage);
+        assert!(dependency_notice(Some(Issue::Empty), client::Link::Offline).is_some());
+        assert!(dependency_notice(None, client::Link::Offline).is_none());
+        assert!(dependency_notice(Some(Issue::Runtime), client::Link::Reconnecting { attempt: 1, retry_in: 1 }).is_none());
+        saved.choice = None;
+        saved.issue = Some(Issue::Global);
+        assert!(!saved.can_reset_pin());
     }
 
     #[test]

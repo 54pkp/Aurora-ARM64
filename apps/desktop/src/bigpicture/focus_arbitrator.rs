@@ -7,7 +7,7 @@
 //! - Opening QAM, Steam Menu, Modal, OSK, or InGameOverlay over a game:
 //!   `AuroraUi` / `OskCapture` + `InterceptUi2` (zero input leak to the game).
 //! - Closing the top overlay unwinds cleanly to the underlying layer.
-//! - `GameExited` / `GameCrashedSigkill` unconditionally strips stale `InGame*`
+//! - The active game's `GameExited` / `GameCrashedSigkill` strips stale `InGame*`
 //!   layers (and overlays stacked above them), forces `Passthrough0`, and emits
 //!   `refocus_launcher_window = true` (W14.03 / G06.03 invariant).
 //! - `ToastArrived` NEVER alters the active layer or steals focus (N05.09).
@@ -273,6 +273,16 @@ impl FocusArbitratorState {
         let prev_intercept = self.intercept_desired();
         let mut refocus_launcher_window = false;
 
+        // An overlay or wake can claim foreground while a previous game's
+        // asynchronous Home repair is settling. Never let it steal that focus.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(ev, FocusEvent::GameStarted { .. } | FocusEvent::OpenLeftMenu
+            | FocusEvent::OpenRightQam | FocusEvent::OpenModal | FocusEvent::OpenOsk
+            | FocusEvent::OpenInGameOverlay { .. } | FocusEvent::SystemWakeFromSleep)
+        {
+            crate::odin_session::game_focus_transition(false);
+        }
+
         match ev {
             FocusEvent::ToastArrived => {
                 // N05.09 invariant: toasts NEVER alter the layer stack, routing, or focus.
@@ -317,26 +327,13 @@ impl FocusArbitratorState {
                 self.stack.push(ForegroundLayer::InGameActive { app_id });
             }
             FocusEvent::GameExited { app_id } => {
-                let _ = app_id;
-                // W14.03 / G06.03 invariant: unconditionally strip any stale InGame*
-                // layers and any overlays stacked on top of them, force Passthrough0,
-                // and request refocusing the launcher window.
-                if let Some(first_game_idx) = self.stack.iter().position(|l| l.is_in_game()) {
-                    self.stack.truncate(first_game_idx);
-                }
-                self.stack.retain(|l| !l.is_in_game());
-                self.ensure_base();
-                refocus_launcher_window = true;
+                refocus_launcher_window = self.finish_game(app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if refocus_launcher_window { crate::odin_session::game_focus_transition(true); }
             }
             #[cfg(test)]
             FocusEvent::GameCrashedSigkill { app_id } => {
-                let _ = app_id;
-                if let Some(first_game_idx) = self.stack.iter().position(|l| l.is_in_game()) {
-                    self.stack.truncate(first_game_idx);
-                }
-                self.stack.retain(|l| !l.is_in_game());
-                self.ensure_base();
-                refocus_launcher_window = true;
+                refocus_launcher_window = self.finish_game(app_id);
             }
             FocusEvent::SystemWakeFromSleep => {
                 // Always clear transient modals and OSK.
@@ -372,6 +369,16 @@ impl FocusArbitratorState {
             intercept_changed: intercept_desired != prev_intercept,
             refocus_launcher_window,
         }
+    }
+
+    fn finish_game(&mut self, app_id: u32) -> bool {
+        // A delayed stop from the previous game must not release the new
+        // game's capture. Repeated stops must not steal focus a second time.
+        let owner = self.active_game_app_id()
+            .or_else(|| self.stack.iter().rev().find_map(|layer| layer.game_app_id()));
+        if owner != Some(app_id) { return false; }
+        self.stack.truncate(1);
+        true
     }
 
     fn open_side_drawer(&mut self, desired: ForegroundLayer, opposite: ForegroundLayer) {
@@ -700,6 +707,57 @@ mod tests {
         assert!(eff.routing_changed);
         assert!(!eff.intercept_changed);
         assert_eq!(launcher.layer_stack(), &[ForegroundLayer::LauncherBase]);
+    }
+
+    #[test]
+    fn web_component_failure_keeps_the_local_library_focusable_without_input_capture() {
+        use crate::app::WebFallbackBanner;
+        use crate::bigpicture::focus::{Focus, Place};
+        let web = egui::Id::unique("web-helper-tile");
+        let local = egui::Id::unique("first-local-library-tile");
+        for error in ["ERROR SPAWN", "ERROR WEBKIT", "ERROR RENDERER", "ERROR PIPE"] {
+            let banner = WebFallbackBanner::from_error(error).expect("recognized helper failure");
+            let page = WebFallbackBanner::fallback_page("store").unwrap();
+            assert_eq!(page, "library");
+            assert!(!banner.blocks_local_library());
+            let state = FocusArbitratorState::new();
+            assert!(state.requires_default_focus());
+            assert_eq!(state.routing_target(), InputRoutingTarget::AuroraUi);
+            assert_eq!(state.intercept_desired(), InterceptDesired::Passthrough0);
+
+            // The old web tile disappeared. Drive the actual focus engine for
+            // two library frames: default selection, then controller confirm.
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(web);
+            let mut activated = false;
+            for confirm in [false, true] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(80.0, 40.0));
+                    focus.begin(ui, None, confirm);
+                    activated |= focus.item(ui, local, rect, rect, Place::Page).activated;
+                    focus.end(&[local], local);
+                });
+                out.textures_delta.clear();
+                assert_eq!(focus.current, Some(local));
+                assert_eq!(activated, confirm);
+            }
+            assert_eq!(WebFallbackBanner::fallback_page(page), None);
+        }
+    }
+
+    #[test]
+    fn stale_game_exit_and_duplicate_stop_never_displace_the_foreground() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 1 });
+        state.apply_event(FocusEvent::GameStarted { app_id: 2 });
+        state.apply_event(FocusEvent::OpenOsk);
+        let stale = state.apply_event(FocusEvent::GameExited { app_id: 1 });
+        assert_eq!(stale.routing_target, InputRoutingTarget::OskCapture);
+        assert!(!stale.intercept_changed && !stale.refocus_launcher_window);
+        assert!(state.apply_event(FocusEvent::GameExited { app_id: 2 }).refocus_launcher_window);
+        let replay = state.apply_event(FocusEvent::GameExited { app_id: 2 });
+        assert!(!replay.layer_changed && !replay.refocus_launcher_window);
     }
 
     #[test]

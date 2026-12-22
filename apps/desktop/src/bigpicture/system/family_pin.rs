@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, hash_map::RandomState};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
@@ -22,7 +22,9 @@ pub(crate) const MAX_PIN_LEN: usize = 6;
 /// Number of consecutive failed attempts before exponential cooldown engages.
 pub(crate) const COOLDOWN_THRESHOLD: u32 = 3;
 /// Schema version for serialized [`PinLockRecord`] configs.
-pub(crate) const PIN_RECORD_VERSION: u32 = 1;
+pub(crate) const PIN_RECORD_VERSION: u32 = 2;
+// Keep host data below MAX_PIN_FILE_BYTES even after many signed-in accounts.
+const MAX_OWNER_BACKOFFS: usize = 128;
 
 const HASH_DOMAIN: &[u8] = b"aurora.bigpicture.family_pin.v1:";
 const SHA256_HEX_LEN: usize = 64;
@@ -230,6 +232,13 @@ pub(crate) enum PinVerifyOutcome {
     CooldownActive { remaining_secs: u64 },
 }
 
+/// Owner-specific history supplements (never replaces) the shared credential throttle.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnerBackoff {
+    failed_attempts: u32,
+    cooldown_until_secs: Option<u64>,
+}
+
 /// Persistent JSON-serializable PIN & lock screen policy record.
 ///
 /// Stores only a salted SHA-256 hex digest and salt — never raw plaintext PINs —
@@ -251,10 +260,13 @@ pub(crate) struct PinLockRecord {
     failed_attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cooldown_until_secs: Option<u64>,
+    // The existing two top-level counters deliberately stay device-wide.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owners: BTreeMap<model::SteamId, OwnerBackoff>,
 }
 
 const fn default_record_version() -> u32 {
-    PIN_RECORD_VERSION
+    1 // A missing version denotes the original, device-only record.
 }
 
 const fn is_zero_u32(v: &u32) -> bool {
@@ -271,6 +283,7 @@ impl Default for PinLockRecord {
             pin_len: None,
             failed_attempts: 0,
             cooldown_until_secs: None,
+            owners: BTreeMap::new(),
         }
     }
 }
@@ -321,6 +334,7 @@ impl PinLockRecord {
             pin_len: Some(pin.len() as u8),
             failed_attempts: 0,
             cooldown_until_secs: None,
+            owners: BTreeMap::new(),
         }
     }
 
@@ -341,6 +355,7 @@ impl PinLockRecord {
         self.pin_len = Some(pin.len() as u8);
         self.failed_attempts = 0;
         self.cooldown_until_secs = None;
+        self.owners.clear();
     }
 
     /// Remove the configured PIN digest and salt.
@@ -350,6 +365,7 @@ impl PinLockRecord {
         self.pin_len = None;
         self.failed_attempts = 0;
         self.cooldown_until_secs = None;
+        self.owners.clear();
     }
 
     /// Verify `candidate` against the stored salted SHA-256 digest in constant time.
@@ -363,6 +379,17 @@ impl PinLockRecord {
         let actual_hex = hash_salted_pin(candidate, salt);
         let expected_lower = expected_hex.to_ascii_lowercase();
         constant_time_eq(actual_hex.as_bytes(), expected_lower.as_bytes())
+    }
+
+    fn owner_failure_count(&mut self, owner: Option<model::SteamId>) -> u32 {
+        let Some(owner) = owner.filter(|id| *id != 0) else { return 0 };
+        // A full owner table still uses the device throttle, never a fresh budget.
+        if self.owners.len() >= MAX_OWNER_BACKOFFS && !self.owners.contains_key(&owner) {
+            return 0;
+        }
+        let backoff = self.owners.entry(owner).or_default();
+        backoff.failed_attempts = backoff.failed_attempts.saturating_add(1);
+        backoff.failed_attempts
     }
 
     /// Serialize this record to pretty-printed JSON.
@@ -390,9 +417,15 @@ pub(crate) struct PinLockController {
 impl PinLockController {
     /// Create a controller from a persisted [`PinLockRecord`].
     pub(crate) fn from_record(mut record: PinLockRecord) -> Self {
+        // v1 has no trustworthy owner. Never assign its failures to the first
+        // account that appears, or allow that account to reset the device floor.
+        if record.version < PIN_RECORD_VERSION {
+            record.version = PIN_RECORD_VERSION;
+        }
         if !record.has_pin() {
             record.failed_attempts = 0;
             record.cooldown_until_secs = None;
+            record.owners.clear();
             return Self {
                 record,
                 session_owner: None,
@@ -579,11 +612,15 @@ impl PinLockController {
 
     /// Advance the state machine clock, clearing an expired cooldown back to `Locked`.
     pub(crate) fn tick(&mut self, now_secs: u64) {
-        if let PinLockState::CooldownUntil(until) = self.state
-            && now_secs >= until
-        {
-            self.state = PinLockState::Locked;
+        if self.record.cooldown_until_secs.is_some_and(|until| now_secs >= until) {
             self.record.cooldown_until_secs = None;
+        }
+        if let Some(entry) = self.session_owner.and_then(|id| self.record.owners.get_mut(&id))
+            && entry.cooldown_until_secs.is_some_and(|until| now_secs >= until) {
+            entry.cooldown_until_secs = None;
+        }
+        if matches!(self.state, PinLockState::CooldownUntil(until) if now_secs >= until) {
+            self.state = PinLockState::Locked;
         }
     }
 
@@ -629,6 +666,14 @@ impl PinLockController {
         let owner = owner.filter(|id| *id != 0);
         if self.session_owner != owner || owner.is_none() {
             self.lock();
+            let owner_until = owner.and_then(|id| self.record.owners.get(&id))
+                .and_then(|entry| entry.cooldown_until_secs);
+            if self.is_configured() {
+                self.state = match self.record.cooldown_until_secs.max(owner_until) {
+                    Some(until) => PinLockState::CooldownUntil(until),
+                    None => PinLockState::Locked,
+                };
+            }
         }
         self.session_owner = owner;
     }
@@ -657,17 +702,15 @@ impl PinLockController {
             return PinVerifyOutcome::NotConfigured;
         }
 
+        self.tick(now_secs);
         if let PinLockState::CooldownUntil(until) = self.state {
-            if now_secs < until {
-                return PinVerifyOutcome::CooldownActive {
-                    remaining_secs: until - now_secs,
-                };
-            }
-            self.state = PinLockState::Locked;
-            self.record.cooldown_until_secs = None;
+            return PinVerifyOutcome::CooldownActive { remaining_secs: until - now_secs };
         }
 
         if self.record.verify_pin(attempt) {
+            if let Some(owner) = self.session_owner {
+                self.record.owners.remove(&owner);
+            }
             self.failed_attempts = 0;
             self.record.failed_attempts = 0;
             self.record.cooldown_until_secs = None;
@@ -677,7 +720,15 @@ impl PinLockController {
 
         self.failed_attempts = self.failed_attempts.saturating_add(1);
         self.record.failed_attempts = self.failed_attempts;
-        if let Some(cooldown_secs) = cooldown_secs_for_failures(self.failed_attempts) {
+        let owner_failures = self.record.owner_failure_count(self.session_owner);
+        let owner_delay = cooldown_secs_for_failures(owner_failures);
+        if let Some(entry) = self.session_owner.and_then(|id| self.record.owners.get_mut(&id)) {
+            entry.cooldown_until_secs = owner_delay.map(|delay| now_secs.saturating_add(delay));
+        }
+        // The device and current owner are both mandatory limits. Cover an
+        // owner's longer deadline with the global floor while the PIN is shared.
+        let failures = self.failed_attempts.max(owner_failures);
+        if let Some(cooldown_secs) = cooldown_secs_for_failures(failures) {
             let until = now_secs.saturating_add(cooldown_secs);
             self.state = PinLockState::CooldownUntil(until);
             self.record.cooldown_until_secs = Some(until);
@@ -686,7 +737,7 @@ impl PinLockController {
             self.state = PinLockState::Locked;
             self.record.cooldown_until_secs = None;
             PinVerifyOutcome::WrongPin {
-                attempts_until_cooldown: COOLDOWN_THRESHOLD.saturating_sub(self.failed_attempts),
+                attempts_until_cooldown: COOLDOWN_THRESHOLD.saturating_sub(failures),
             }
         }
     }
@@ -846,6 +897,49 @@ mod tests {
         assert!(record.verify_pin(&pin_a));
         assert!(!record.verify_pin(&pin_b));
         assert!(!record.verify_pin(&pin_deck));
+    }
+
+    #[test]
+    fn legacy_cooldown_survives_first_bind_and_roundtrip_without_inventing_an_owner() {
+        let pin = deck_pin();
+        let mut old = PinLockRecord::with_salt(&pin, "fixture", LockScreenPolicy::default());
+        old.failed_attempts = 4;
+        old.cooldown_until_secs = Some(120);
+        let mut json = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("version");
+        assert!(json.get("owners").is_none());
+        let mut ctrl = PinLockController::from_record_at(PinLockRecord::from_json(&json.to_string()).unwrap(), 101);
+        for owner in [Some(17), None, Some(19)] {
+            ctrl.bind_session_owner(owner);
+            assert_eq!(ctrl.verify_pin(&pin, 102), PinVerifyOutcome::CooldownActive { remaining_secs: 18 });
+        }
+        let saved = PinLockRecord::from_json(&ctrl.record.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(saved.version, PIN_RECORD_VERSION);
+        assert!(saved.owners.is_empty());
+        assert_eq!((saved.failed_attempts, saved.cooldown_until_secs), (4, Some(120)));
+    }
+
+    #[test]
+    fn shared_floor_and_separate_failure_histories_survive_switch_logout_and_reload() {
+        let pin = deck_pin();
+        let other = PinCode::from_digits("1234").unwrap();
+        let mut ctrl = PinLockController::from_record(PinLockRecord::with_salt(&pin, "fixture", LockScreenPolicy::default()));
+        ctrl.bind_session_owner(Some(17));
+        for n in [100, 101, 102] { ctrl.verify_pin(&other, n); }
+        assert_eq!(ctrl.record.owners[&17].cooldown_until_secs, Some(107));
+        ctrl.bind_session_owner(None);
+        let json = ctrl.record.to_json_pretty().unwrap();
+        let mut ctrl = PinLockController::from_record_at(PinLockRecord::from_json(&json).unwrap(), 103);
+        ctrl.bind_session_owner(Some(19));
+        assert_eq!(ctrl.verify_pin(&pin, 103), PinVerifyOutcome::CooldownActive { remaining_secs: 4 });
+        assert_eq!(ctrl.verify_pin(&pin, 107), PinVerifyOutcome::Unlocked);
+        assert!(!ctrl.record.owners.contains_key(&19));
+        assert_eq!(ctrl.record.owners[&17].failed_attempts, 3);
+        ctrl.bind_session_owner(Some(17));
+        assert!(!ctrl.can_access_surface(RestrictedSurface::Settings));
+        assert_eq!(ctrl.verify_pin(&other, 108), PinVerifyOutcome::WrongPinCooldown { cooldown_secs: 15 });
+        ctrl.bind_session_owner(Some(19));
+        assert_eq!(ctrl.verify_pin(&pin, 110), PinVerifyOutcome::CooldownActive { remaining_secs: 13 });
     }
 
     #[test]

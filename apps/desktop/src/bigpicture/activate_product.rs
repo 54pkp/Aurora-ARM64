@@ -5,7 +5,7 @@
 //!   with ZERO `client::Command::ActivateKey` sent.
 //! - On-screen keyboard Submit closes the OSK and moves focus to `Activate`
 //!   (never auto-submits a CD key).
-//! - `Activate` is disabled whenever `busy || key.trim().len() < 5 || !online || demo || frame <= opened_frame`.
+//! - Invalid drafts, input handoff frames, offline/demo sessions and outstanding requests cannot submit.
 //! - Opening-frame guard (`frame > opened_frame`) prevents a stale `A`/`Enter`
 //!   press from immediately submitting on the frame the modal opens.
 //! - Account switches, `enter()`, `leave()`, and explicit `close()` wipe the draft.
@@ -25,6 +25,14 @@ use ui::{icons, widgets as w};
 
 /// Minimum trimmed character length before a product key may be submitted.
 pub(crate) const MIN_KEY_LEN: usize = 5;
+
+// A local syntax check only: the service, not the UI, determines entitlement.
+// Do not assume a fixed number or width of groups (retail formats vary).
+fn valid_key_draft(raw: &str) -> bool {
+    let key = raw.trim();
+    key.bytes().filter(u8::is_ascii_alphanumeric).count() >= MIN_KEY_LEN
+        && key.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 
 /// Focusable control inside the Activate Product modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +66,7 @@ struct Session {
     return_focus: Option<Id>,
     back_frame: Option<u64>,
     submit_frame: Option<u64>,
+    field_enter_frame: Option<u64>,
     connection: ActivationConnection,
 }
 
@@ -96,6 +105,7 @@ impl Session {
             return_focus: None,
             back_frame: None,
             submit_frame: None,
+            field_enter_frame: None,
             connection: ActivationConnection::Ready,
         }
     }
@@ -112,7 +122,8 @@ impl Session {
             && self.submit_frame != Some(frame)
             && self.back_frame != Some(frame)
             && !matches!(self.result.as_ref(), Some(Ok(_)))
-            && self.key.trim().len() >= MIN_KEY_LEN
+            && self.field_enter_frame != Some(frame)
+            && valid_key_draft(&self.key)
             && online
             && !demo
             && self.armed(frame)
@@ -174,6 +185,7 @@ impl Session {
                             ModalOutcome::None
                         } else if from_keys {
                             // Physical Enter on the input moves focus to Activate; never auto-submits.
+                            self.field_enter_frame = Some(frame);
                             self.focused = ModalControl::Activate;
                             ModalOutcome::None
                         } else {
@@ -790,12 +802,12 @@ pub(crate) fn show(
                 inner_w,
                 2,
             );
-        } else if !key_text.trim().is_empty() && key_text.trim().len() < MIN_KEY_LEN {
+        } else if !key_text.trim().is_empty() && !valid_key_draft(&key_text) {
             paint::line(
                 &p,
                 pos2(left_x, status_y + 13.0 * s),
                 Align2::LEFT_CENTER,
-                t!("Enter at least 5 characters."),
+                if key_text.trim().len() < MIN_KEY_LEN { t!("Enter at least 5 characters.") } else { t!("Enter a product key from a retail box, a bundle or a gift email.") },
                 w::font(15.0 * s),
                 body_fg,
                 inner_w,
@@ -899,7 +911,7 @@ fn compute_status_height(
         Some(Ok(items)) => 28.0 * s + items.len().min(4) as f32 * 22.0 * s,
         Some(Err(_)) => 44.0 * s,
         None => {
-            if !key.trim().is_empty() && key.trim().len() < MIN_KEY_LEN {
+            if !key.trim().is_empty() && !valid_key_draft(key) {
                 28.0 * s
             } else {
                 0.0
@@ -969,6 +981,27 @@ mod tests {
     fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (client::Client::from_sender(tx), rx)
+    }
+
+    #[test]
+    fn malformed_keys_and_duplicate_field_enter_never_enqueue() {
+        let (client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 1);
+        for invalid in ["-----", "AB-CD", "ABCDE--FG", "-ABCDE", "ABCDE-", "AB CD E", "AB\nCDE", "ＡＢＣＤＥ"] {
+            *modal.key_mut().unwrap() = invalid.into();
+            assert!(!modal.submit_with(&client, true, false, 2));
+        }
+        *modal.key_mut().unwrap() = "SYNTHETIC-ONLY".into();
+        for _ in 0..2 {
+            assert_eq!(modal.handle_press(Press::A, true, true, false, 3), ModalOutcome::None);
+        }
+        assert!(!modal.submit_with(&client, true, false, 3));
+        assert!(modal.can_submit(true, false, 4));
+        modal.close();
+        modal.open(7, 5);
+        assert!(modal.key_mut().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

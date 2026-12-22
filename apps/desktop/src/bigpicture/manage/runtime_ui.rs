@@ -182,6 +182,18 @@ fn clean_label(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(96).collect()
 }
 
+// An invalid saved tool can be a stale path from another machine. Neither
+// path components nor bidi direction controls belong in the recovery label.
+#[cfg(any(target_os = "linux", test))]
+fn saved_tool_label(raw: &str) -> Option<String> {
+    if raw.contains(['/', '\\']) || raw.chars().any(|c| matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return None;
+    }
+    let label = clean_label(raw);
+    (!label.trim().is_empty()).then_some(label)
+}
+
 /// Translate the template before inserting the untrusted tool label.
 #[cfg(any(target_os = "linux", test))]
 fn missing_tool_message(name: &str) -> String {
@@ -287,7 +299,8 @@ pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
                         display
                     }
                 })
-                .unwrap_or_else(|| clean_label(saved))
+                .or_else(|| saved_tool_label(saved))
+                .unwrap_or_else(|| t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned())
         }
     }
 }
@@ -296,11 +309,8 @@ pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<String> {
     if !snap.resolution.selected_tool_valid {
-        if let Some(saved) = snap.config.compat_tool.as_deref() {
-            let name = clean_label(saved);
-            if !name.trim().is_empty() {
-                return Some(missing_tool_message(&name));
-            }
+        if let Some(name) = snap.config.compat_tool.as_deref().and_then(saved_tool_label) {
+            return Some(missing_tool_message(&name));
         }
         Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned())
     } else if snap.has_windows_build && !snap.has_native_build && snap.tools.is_empty() {
@@ -1029,6 +1039,22 @@ mod tests {
                 proton_wayland: ProtonWaylandState::Off,
                 selected_tool_valid: true,
             },
+        }
+    }
+
+    #[test]
+    fn invalid_pins_offer_fallback_without_disclosing_the_path_or_rewriting_it() {
+        for saved in ["/private/mount/Proton", r"D:\private\Proton", "GE\u{202e}spoof"] {
+            let mut snap = snapshot_with(config_with_tool(Some(saved)), vec![], None,
+                EffectiveRuntime::Unavailable { reason: String::new() }, BinaryKind::Unknown);
+            snap.resolution.selected_tool_valid = false;
+            let generic = t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.");
+            assert_eq!(tool_remedy(&snap).as_deref(), Some(generic));
+            assert_eq!(current_tool_summary(&snap), generic);
+            let choices = tool_choices(false, true, None, &[]);
+            let focus = tool_entry_index(&choices, Some(saved), false).unwrap();
+            assert!(choices[focus].value.is_none());
+            assert_eq!(snap.config.compat_tool.as_deref(), Some(saved));
         }
     }
 

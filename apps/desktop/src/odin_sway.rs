@@ -409,6 +409,11 @@ async fn stop(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
+fn retry_early_viewport(headless: bool, status: Option<i32>, age: Duration) -> bool {
+    !headless && status == Some(crate::odin_session::VIEWPORT_NOT_READY_EXIT)
+        && age <= Duration::from_secs(15)
+}
+
 fn finished(name: &str, status: ExitStatus) -> Result<()> {
     if !status.success() {
         return Err(format!("{name} ended with {status}").into());
@@ -434,11 +439,15 @@ async fn wait_for_lit_output<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + U
     // A valid SWAYSOCK can appear while seatd is still handing over the
     // panel. Retry read-only GET_OUTPUTS during this short settle window.
     timeout(budget, async {
+        let mut previous = None;
         loop {
             let outputs = ipc::outputs(stream).await?;
-            if let Some(name) = crate::odin_session::lit_drm_output(&outputs) {
+            let observed = crate::odin_session::lit_drm_output(&outputs);
+            if let Some(name) = observed && previous.as_deref() == Some(name) {
                 return Ok(name.to_owned());
             }
+            // A one-sample blink or an external-to-panel handoff is not ready.
+            previous = observed.map(str::to_owned);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -749,10 +758,16 @@ async fn run_once(
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
         }
+        let mut app = spawn(&mut client).inspect_err(|err| {
+            // Retry temporary resource pressure only while no GUI/controller
+            // worker has been created. Permission and missing bundle fail once.
+            started = !matches!(err.kind(), io::ErrorKind::WouldBlock
+                | io::ErrorKind::Interrupted | io::ErrorKind::OutOfMemory);
+        })?;
         started = true;
-        let mut app = spawn(&mut client)?;
         let app_pid = app.id().ok_or("no Aurora pid")?;
-        *started_at = Some(Instant::now());
+        let launched = Instant::now();
+        *started_at = Some(launched);
         eprintln!("aurora-sway: display ownership verified");
         // Reset consecutive failures while this verified session is still healthy,
         // not just when it eventually exits. Never touch persistent state in a probe.
@@ -767,7 +782,16 @@ async fn run_once(
         };
         let outcome = tokio::select! {
             _ = clear_after_uptime => unreachable!(),
-            v = app.wait() => finished("Aurora", v?),
+            v = app.wait() => {
+                let status = v?;
+                if retry_early_viewport(settings.headless, status.code(), launched.elapsed()) {
+                    // The child explicitly exited before acquiring any input or
+                    // game resource. Both children are reaped before a retry.
+                    started = false;
+                    *started_at = None;
+                }
+                finished("Aurora", status)
+            },
             v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
             _ = events.follow(app_pid, settings.headless) => unreachable!(),
             _ = term.recv() => Ok(()),
@@ -781,6 +805,62 @@ async fn run_once(
     stop(&mut sway).await?;
     *retryable = !started;
     result
+}
+
+// An exit notification can race the last unmap and the normal restore-home
+// event. Do not move workspaces or touch a foreign view: this narrow fallback
+// only accepts the singleton native Home on Sway's currently selected workspace.
+fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<(focus::View, bool)> {
+    let mut ws = root;
+    for kind in ["root", "output"] {
+        if ws["type"] != kind { return None; }
+        let selected = ws["focus"].as_array()?.first()?.as_u64()?;
+        ws = ws["nodes"].as_array()?.iter().find(|c| c["id"].as_u64() == Some(selected))?;
+    }
+    if ws["type"] != "workspace" || ws["name"] != "1" || !ws["floating_nodes"].as_array()?.is_empty() {
+        return None;
+    }
+    let [home] = ws["nodes"].as_array()?.as_slice() else { return None };
+    let view = focus::View::from(home)?;
+    if view.pid != owner || home["app_id"] != "SteamInRust" || home["shell"] != "xdg_shell"
+        || home["type"] != "con" || home["visible"] != true || home["sticky"] != false
+        || home["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+        || !home["nodes"].as_array()?.is_empty()
+        || !home["floating_nodes"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let focused = home["focused"].as_bool()?;
+    let mode = home["fullscreen_mode"].as_u64()?;
+    (mode <= 1).then_some((view, focused && mode == 1))
+}
+
+pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool) {
+    use ipc::CommandSocket as _;
+    let _ = timeout(Duration::from_millis(1800), async {
+        // Give the existing focus/parking event stream first refusal. Explicit
+        // budgets avoid both polling an idle display and leaving a timer behind.
+        tokio::time::sleep(FALLBACK_RESTORE_DELAY).await;
+        if !current() { return; }
+        let Some(Ok(mut stream)) = UnixStream::reconnect_command_socket(Some(target)).await else { return };
+        let owner = std::process::id();
+        for wait in [0, 160, 320] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            if !current() { return; }
+            let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
+            let Some((view, shown)) = sole_active_home(&tree, owner) else { continue };
+            if shown { return; }
+            let Ok(fresh) = ipc::window_tree(&mut stream).await else { return };
+            if !current() || sole_active_home(&fresh, owner) != Some((view, false)) { return; }
+            if matches!(ipc::present_owned(&mut stream, view, true).await, Ok(true))
+                && let Ok(after) = ipc::window_tree(&mut stream).await
+                && sole_active_home(&after, owner) == Some((view, true))
+            {
+                tracing::debug!(con_id = view.id, "restore-home focus and fullscreen verified");
+            }
+            return; // Never replay an ambiguous or rejected command.
+        }
+    }).await;
 }
 
 fn find_focused_window<'a>(node: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
@@ -999,6 +1079,46 @@ mod tests {
         budget.finish(true);
         assert_eq!(budget.interval(), MIN_REPAINT_TICK_INTERVAL);
         assert_eq!((budget.attempts, budget.acknowledged, budget.failed, budget.throttled), (6, 2, 4, 5));
+    }
+
+    #[test]
+    fn only_the_explicit_pre_viewport_exit_gets_cold_recovery() {
+        let marker = Some(crate::odin_session::VIEWPORT_NOT_READY_EXIT);
+        assert!(retry_early_viewport(false, marker, Duration::from_secs(15)));
+        assert!(!retry_early_viewport(false, marker, Duration::from_secs(16)));
+        assert!(!retry_early_viewport(true, marker, Duration::ZERO));
+        for code in [None, Some(0), Some(1), Some(75)] {
+            assert!(!retry_early_viewport(false, code, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn delayed_exit_repair_requires_the_selected_singleton_native_home() {
+        use serde_json::json;
+        let home = json!({"id":7,"pid":57,"app_id":"SteamInRust","shell":"xdg_shell","type":"con",
+            "visible":true,"focused":false,"fullscreen_mode":0,"sticky":false,"scratchpad_state":"none",
+            "nodes":[],"floating_nodes":[]});
+        let tree = |node: serde_json::Value| json!({"type":"root","focus":[10],"nodes":[
+            {"type":"output","id":10,"focus":[11],"nodes":[
+                {"type":"workspace","id":11,"name":"1","nodes":[node],"floating_nodes":[]}]}]});
+        let view = focus::View { id: 7, pid: 57 };
+        assert_eq!(sole_active_home(&tree(home.clone()), 57), Some((view, false)));
+        let mut ready = home.clone();
+        ready["focused"] = json!(true);
+        ready["fullscreen_mode"] = json!(1);
+        assert_eq!(sole_active_home(&tree(ready), 57), Some((view, true)));
+        let mut dialog = tree(home.clone());
+        dialog["nodes"][0]["nodes"][0]["floating_nodes"] = json!([{"pid":58}]);
+        assert_eq!(sole_active_home(&dialog, 57), None);
+        for (key, value) in [("pid",json!(58)), ("visible",json!(false)),
+                              ("shell",json!("xwayland")), ("sticky",json!(true))] {
+            let mut changed = home.clone();
+            changed[key] = value;
+            assert_eq!(sole_active_home(&tree(changed), 57), None);
+        }
+        let mut away = tree(home);
+        away["nodes"][0]["focus"] = json!([12]);
+        assert_eq!(sole_active_home(&away, 57), None);
     }
 
     #[test]
@@ -1232,14 +1352,14 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut client, mut server) = tokio::io::duplex(512);
         let peer = async {
-            for power in [false, true] {
+            for power in [false, true, false, true, true] {
                 let mut header = [0u8; 14];
                 server.read_exact(&mut header).await.unwrap();
                 assert_eq!(&header[..6], b"i3-ipc");
                 assert_eq!(&header[6..10], &0u32.to_ne_bytes());
                 assert_eq!(&header[10..], &3u32.to_ne_bytes()); // GET_OUTPUTS only
                 let body = serde_json::to_vec(&serde_json::json!([{
-                    "name":"DSI-1", "active":true, "power":power, "current_mode":{"width":1080}
+                    "name":"DSI-1", "active":true, "power":power, "current_mode":{"width":1080,"height":1920}
                 }])).unwrap();
                 header[6..10].copy_from_slice(&(body.len() as u32).to_ne_bytes());
                 server.write_all(&header).await.unwrap();

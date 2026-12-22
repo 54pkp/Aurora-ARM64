@@ -2387,12 +2387,26 @@ fn paint_art_placeholder(p: &Painter, rect: Rect, cr: CornerRadius) {
 
 fn news_store_id() -> Id { Id::unique("bp-home-news-store") }
 
+// Use the available gutter independently on each side. Keep partially scrolled
+// cards clipped normally rather than drawing an artificial edge on the sticky strip.
+fn news_focus_bounds(card: Rect, outer: Rect, clip: Rect) -> Rect {
+    if clip.contains_rect(card) { outer.intersect(clip) } else { outer }
+}
+
 /// Return true only when a native focus border has actually been painted.
 fn paint_news_entry_border(p: &Painter, rect: Rect, clip: Rect, u: f32, focused: bool) -> bool {
     if !focused || !rect.is_finite() || !rect.is_positive() || !rect.intersect(clip).is_positive()
         || !u.is_finite() || u <= 0.0 { return false; }
-    p.with_clip_rect(clip.intersect(p.clip_rect())).rect_stroke(rect.expand(3.0*u), CornerRadius::ZERO,
-        Stroke::new(2.5*u, Color32::from_white_alpha(190)), StrokeKind::Outside);
+    let clip = clip.intersect(p.clip_rect());
+    if !rect.intersect(clip).is_positive() { return false; }
+    let width = 2.5 * u;
+    let outer = rect.expand(3.0 * u + width);
+    let bounds = news_focus_bounds(rect, outer, clip);
+    // Preserve the original outline and pixel placement away from an edge.
+    let (ring, kind) = if bounds == outer { (rect.expand(3.0 * u), StrokeKind::Outside) }
+        else { (bounds, StrokeKind::Inside) };
+    p.with_clip_rect(clip).rect_stroke(ring, CornerRadius::ZERO,
+        Stroke::new(width, Color32::from_white_alpha(190)), kind);
     true
 }
 
@@ -2655,7 +2669,9 @@ fn draw_whats_new_panel(
         if hit.focused {
             if odin {
                 bp.focus.hide_ring();
-                p.with_clip_rect(clip.intersect(p.clip_rect())).rect_stroke(shown.expand(14.0 / 3.0 * s),
+                let clip = clip.intersect(p.clip_rect());
+                let ring = news_focus_bounds(shown, shown.expand(14.0 / 3.0 * s), clip);
+                p.with_clip_rect(clip).rect_stroke(ring,
                     cr, Stroke::new(8.0 / 3.0 * s, Color32::from_rgb(154, 157, 160)), StrokeKind::Inside);
             } else {
                 bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
@@ -2961,6 +2977,23 @@ fn advance_horizontal_scroller(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn w32_news_focus_fits_first_and_last_visible_card_without_faking_a_scrolled_edge() {
+        for (physical, density) in [(vec2(1280.0, 720.0), 1.0), (vec2(1920.0, 1080.0), 1.5),
+                                    (vec2(1366.0, 768.0), 1.25)] {
+            let screen = Rect::from_min_size(pos2(3.0, 7.0), physical / density);
+            let clip = screen.shrink2(vec2(17.0, 43.0));
+            let size = vec2(240.0, 112.0);
+            for origin in [clip.min, clip.max - size] {
+                let card = Rect::from_min_size(origin, size);
+                let ring = news_focus_bounds(card, card.expand(5.5), clip);
+                assert!(clip.contains_rect(ring) && ring.contains_rect(card) && ring != card);
+            }
+            let partly = Rect::from_min_size(clip.min - vec2(4.0, 0.0), size);
+            assert_eq!(news_focus_bounds(partly, partly.expand(5.5), clip), partly.expand(5.5));
+        }
+    }
 
     #[test]
     fn w29_home_back_keeps_carousel_focus_for_both_skins() {

@@ -1990,12 +1990,18 @@ fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title
             p.text(visual.center(), Align2::CENTER_CENTER, icon, w::font(32.0 * s), SpPalette::GREYNEUTRAL_11);
         }
     }
-    let width = (rect.width() - 2.0 * pad).max(1.0);
-    paint::line(&p, pos2(rect.left()+pad, split+17.0*s), Align2::LEFT_CENTER,
-        title, w::font_semibold(16.0*s), ink, width);
-    if let Some(text) = subtitle {
-        paint::line(&p, pos2(rect.left()+pad, split+38.0*s), Align2::LEFT_CENTER,
-            text, w::font(13.0*s), ink, width);
+    // Fit the horizontal intersection only. Scrolling vertically must not
+    // pin the caption to the viewport or slide it out of its metadata band.
+    let visible = p.clip_rect().intersect(rect);
+    let left = (rect.left() + pad).max(visible.left());
+    let right = (rect.right() - pad).min(visible.right());
+    if right > left {
+        paint::line(&p, pos2(left, split + 17.0*s), Align2::LEFT_CENTER,
+            title, w::font_semibold(16.0*s), ink, right - left);
+        if let Some(text) = subtitle {
+            paint::line(&p, pos2(left, split + 38.0*s), Align2::LEFT_CENTER,
+                text, w::font(13.0*s), ink, right - left);
+        }
     }
     if hit.focused {
         p.rect_stroke(rect, radius, Stroke::new(2.0*s, SpPalette::FOCUS_BG), StrokeKind::Inside);
@@ -2923,6 +2929,29 @@ mod tests {
             }
             if group_demo_posts { assert!(positions[0].bottom() <= positions[1].top()); }
             else { assert!(positions[1].bottom() <= positions[0].top()); }
+        }
+    }
+
+    #[test]
+    fn w32_detail_story_caption_elides_at_both_parent_edges() {
+        let title = "超长活动标题 LongUnbrokenEventTitle".repeat(8);
+        for (physical, density) in [(vec2(1920.0, 1080.0), 1.5), (vec2(1280.0, 720.0), 1.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, physical / density);
+            let rect = Rect::from_min_size(pos2(42.0, 160.0), vec2(280.0, 180.0));
+            let mut clip = rect;
+            clip.min.x += 40.0;
+            clip.max.x -= 76.0;
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
+            let out = ctx.run_ui(input, |ui| {
+                bp.focus.begin(ui, None, false);
+                gap2_card(&mut bp, ui, rect, clip, Id::unique("w32-story"), &title, None, "", None, 1.0);
+            });
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.text() == title.as_str() && t.galley.elided
+                && clip.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
         }
     }
 

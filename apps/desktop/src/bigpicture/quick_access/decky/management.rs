@@ -295,27 +295,17 @@ pub(super) fn scan_rollback_versions() -> std::collections::BTreeMap<String, Str
     out
 }
 
-/// Record a WebKit/renderer crash reported by `host/runtime.rs` into the
-/// process-wide `HealthGuard`, strictly skipping `Odin3 NPU Power` write-lock.
-pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
-    if is_npu_protected(plugin) {
-        return PluginHealth {
-            crashes_in_window: 0,
-            rpc_timeouts_in_window: 0,
-            quarantined: false,
-            notice: None,
-        };
-    }
-    let mut guard = lock_health_guard();
+fn record_isolation_episode(
+    guard: &mut HealthGuard, plugin: &str, record: impl FnOnce(&mut HealthGuard) -> PluginHealth,
+    on_start: impl FnOnce(),
+) -> PluginHealth {
     let was = guard.is_quarantined(plugin);
-    let health = guard.record_crash(plugin);
-    if !was && health.quarantined { quarantine_tokens().insert(plugin.to_owned(), Arc::new(())); }
+    let health = record(guard);
+    if !was && health.quarantined { on_start(); }
     health
 }
 
-/// Record a backend RPC timeout reported by `host/runtime.rs` into the
-/// process-wide `HealthGuard`, strictly skipping `Odin3 NPU Power` write-lock.
-pub(super) fn record_runtime_rpc_timeout(plugin: &str) -> PluginHealth {
+fn record_runtime_fault(plugin: &str, record: impl FnOnce(&mut HealthGuard) -> PluginHealth) -> PluginHealth {
     if is_npu_protected(plugin) {
         return PluginHealth {
             crashes_in_window: 0,
@@ -324,7 +314,19 @@ pub(super) fn record_runtime_rpc_timeout(plugin: &str) -> PluginHealth {
             notice: None,
         };
     }
-    lock_health_guard().record_rpc_timeout(plugin)
+    // A verified reload may have ended a crash quarantine. A later timeout
+    // starts a distinct episode, even for the same plugin version and bytes.
+    record_isolation_episode(&mut lock_health_guard(), plugin, record, || {
+        quarantine_tokens().insert(plugin.to_owned(), Arc::new(()));
+    })
+}
+
+pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
+    record_runtime_fault(plugin, |guard| guard.record_crash(plugin))
+}
+
+pub(super) fn record_runtime_rpc_timeout(plugin: &str) -> PluginHealth {
+    record_runtime_fault(plugin, |guard| guard.record_rpc_timeout(plugin))
 }
 
 fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String> {
@@ -2014,10 +2016,11 @@ impl Management {
             && self
                 .catalog
                 .as_ref()
-                .is_some_and(|c| c.entries().iter().any(|p| controls::selected_id(p) == id))
+                .is_some_and(|c| controls::unique_row(c.entries(), id))
         {
-            // Resolve the moved row against the new snapshot, never the old index.
+            // Resolve the affected row against the new snapshot, never the old index.
             rows.focus.current = Some(id);
+            rows.focus.by_pointer = false;
         }
         if !protected && self.notice == Notice::Start && !self.has_in_flight() {
             self.launch(f, ctx.clone(), None);
@@ -2062,7 +2065,7 @@ impl Management {
                     let review = self.review.take()?;
                     if matches!(
                         review.choice,
-                        Choice::Plugin(manage::Action::MoveUp | manage::Action::MoveDown)
+                        Choice::Plugin(manage::Action::MoveUp | manage::Action::MoveDown | manage::Action::Hide | manage::Action::Show)
                     ) {
                         self.moved_row = self.selected?.id(self.catalog.as_ref()?);
                     }
@@ -2529,6 +2532,29 @@ mod tests;
 #[cfg(test)]
 mod stage_receipt_tests {
     use super::*;
+
+    #[test]
+    fn crash_then_spaced_rpc_quarantine_invalidates_old_retry_ticket_only_once_per_episode() {
+        let mut guard = HealthGuard::with_limits(1, Duration::from_secs(100));
+        let now = Instant::now();
+        let mut token = Arc::new(());
+        record_isolation_episode(&mut guard, "A", |g| g.record_crash_at("A", now), || token = Arc::new(()));
+        let stale = token.clone();
+        assert!(guard.on_plugin_reload("A"));
+        for i in 0..6 {
+            let at = now + Duration::from_secs(i * 10);
+            record_isolation_episode(&mut guard, "A", |g| g.record_rpc_timeout_at("A", at), || token = Arc::new(()));
+        }
+        assert!(!Arc::ptr_eq(&stale, &token));
+        assert!(guard.is_quarantined("A"));
+        assert!(!guard.is_quarantined("B"));
+        assert!(!guard.on_plugin_reload("A"));
+        let current = token.clone();
+        record_isolation_episode(&mut guard, "A", |g| g.record_rpc_timeout_at("A", now + Duration::from_secs(60)), || token = Arc::new(()));
+        assert!(Arc::ptr_eq(&current, &token));
+        assert!(guard.on_user_retry("A"));
+        assert!(!guard.is_quarantined("A"));
+    }
 
     #[test]
     fn disk_only_notice_replaces_success_without_masking_other_notices() {

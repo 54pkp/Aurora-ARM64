@@ -139,8 +139,12 @@ pub(crate) fn paint_host_cap(
         }
     }
     let text_area = Rect::from_min_max(pos2(rect.left() + badge_w + legend, rect.top()), rect.max);
-    p.text(text_area.center(), Align2::CENTER_CENTER,
-        cap.label, w::font_semibold(size), ink);
+    // Long localized Cancel/Done labels and IME words must never paint over
+    // the physical-key badge or the candidate index in a narrow Steam cap.
+    if text_area.is_positive() {
+        p.with_clip_rect(text_area).text(text_area.center(), Align2::CENTER_CENTER,
+            cap.label, w::font_semibold(size), ink);
+    }
 }
 
 /// Steam KeyboardExtendedRow: five ordinary key rows remain unchanged.

@@ -18,7 +18,10 @@ fn remember_family_entry(bp: &mut BigPicture) {
 fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpicture::pin_modal::PinModalPurpose) -> Act {
     let from = format!("{prefix}-{key}");
     let to = format!("{prefix}-{next}");
-    act(move |bp, _, _| {
+    act(move |bp, f, _| {
+        let owner = crate::offline_ui::session_owner(&f.app.state);
+        bp.pin_controller_mut().bind_session_owner(owner);
+        let Some(owner) = owner else { return };
         let section = bp.settings.section;
         let opener = Id::unique(("bp-set-row", section, from.as_str()));
         let successor = Id::unique(("bp-set-row", section, to.as_str()));
@@ -26,7 +29,7 @@ fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpictur
         bp.settings.last_focus = Some(opener);
         bp.open_pin_modal(purpose, net_diag::current_unix_secs().unwrap_or(0));
         if let Some(modal) = bp.pin_modal.as_mut() {
-            modal.remember_settings_row(section, opener, successor);
+            modal.remember_settings_row(owner, section, opener, successor);
         }
     })
 }
@@ -119,7 +122,11 @@ fn apply_family_change(
 
 fn family_change(change: FamilyChange) -> Act {
     act(move |bp, f, _| {
-        if let Some(notice) = apply_family_change(bp.pin_controller_mut(), change, family_pin::PinLockController::save_to_disk) {
+        let owner = crate::offline_ui::session_owner(&f.app.state);
+        let ctrl = bp.pin_controller_mut();
+        ctrl.bind_session_owner(owner);
+        if owner.is_none() { return; }
+        if let Some(notice) = apply_family_change(ctrl, change, family_pin::PinLockController::save_to_disk) {
             f.actions.push(notice);
         }
     })
@@ -143,7 +150,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             t!("PIN configured · Unlocked").to_owned()
         }
         (true, family_pin::PinLockState::CooldownUntil(_)) => {
-            t!("PIN configured · Cooldown active").to_owned()
+            t!("Too many incorrect attempts. Try again in {secs}s.", secs = pin_ctrl.remaining_cooldown_secs(now_secs))
         }
     };
     if restricted {

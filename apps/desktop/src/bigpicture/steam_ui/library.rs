@@ -1251,10 +1251,12 @@ fn paint_library_section_header(p: &Painter, rect: Rect, label: &str, high_contr
     }
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let color = SpPalette::GREYNEUTRAL_12;
-    let text = p.layout_no_wrap(label.to_owned(), w::font(SpTypography::FIELD_LABEL * s), color);
     let cy = rect.center().y;
-    let start = rect.left() + text.size().x + 12.0 * s;
-    p.galley(pos2(rect.left(), cy - text.size().y * 0.5), text, color);
+    // Shape to the section width rather than cropping a long collection name
+    // mid-glyph; the divider starts after the shaped (possibly elided) text.
+    let text = paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
+        w::font(SpTypography::FIELD_LABEL * s), color, rect.width());
+    let start = text.right() + 12.0 * s;
     if start < rect.right() {
         let thickness = entry.map_or(s.max(1.0), |u| 2.0*u);
         if high_contrast {
@@ -3950,6 +3952,24 @@ fn draw_filter_drawer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w32_section_header_elides_long_names_before_the_right_gutter() {
+        for (physical, density) in [(vec2(1280.0, 720.0), 1.0), (vec2(1920.0, 1080.0), 1.5)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, physical / density);
+            let rect = Rect::from_min_size(pos2(32.0, 84.0), vec2(screen.width() / 6.0, 80.0));
+            let ctx = egui::Context::default();
+            let label = "LongCollectionWithoutSpaces混合标题".repeat(6);
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
+            let out = ctx.run_ui(input, |ui| {
+                paint_library_section_header(ui.painter(), rect, &label, false, 1.25, None);
+            });
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.text() == label.as_str() && t.galley.elided && t.galley.rows.len() == 1
+                && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
+        }
+    }
+
     #[test]
     fn w29_library_five_columns_keep_last_focus_clear_at_both_dpis() {
         for (physical, ppp) in [(vec2(1280.0, 720.0), 1.0), (vec2(1920.0, 1080.0), 1.5)] {

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 mod bridge;
 use bridge::CaptureEpoch;
+use quick_access::chord_bridge::{ChordDebouncer, ChordTrigger};
 pub(crate) use bridge::guard;
 pub(crate) mod controller_target;
 mod damage;
@@ -135,6 +136,9 @@ pub(super) struct GameMenu {
     toast_layer: Option<ToastOverlay>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
+    // InputPlumber and the authenticated compositor can report the same edge.
+    // Keep one host fence across map/teardown, not one per input source.
+    overlay_debounce: ChordDebouncer,
     toast_retry: BridgeRetry,
     pending_text_replies: Vec<game_keyboard::SteamworksTextReply>,
 }
@@ -164,6 +168,7 @@ impl GameMenu {
     }
 
     pub(super) fn close_for_account_change(&mut self) {
+        self.overlay_debounce = ChordDebouncer::default();
         self.handoff_login.retire();
         self.warm = None;
         if let Some(tl) = &mut self.toast_layer
@@ -186,6 +191,7 @@ impl GameMenu {
     }
 
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.overlay_debounce = ChordDebouncer::default();
         self.paused = preparing;
         if preparing {
             self.warm = None;
@@ -417,7 +423,38 @@ fn pooled_reopen_primes_again_but_does_not_double_issue_the_open_key() {
     assert!(prime_on_qam_frame(&mut guide));
 }
 
+fn overlay_trigger(key: Press) -> Option<ChordTrigger> {
+    match key {
+        Press::Guide => Some(ChordTrigger::Guide),
+        Press::QuickAccess => Some(ChordTrigger::QuickAccess), // dedicated QAM or Guide+A
+        Press::ToggleOsk => Some(ChordTrigger::Keyboard),     // Guide+X
+        _ => None,
+    }
+}
+
+enum DrawerEdge {
+    Deliver,
+    Consumed,
+    Retired(Option<game_keyboard::SteamworksTextReply>),
+}
+
 impl Drawer {
+    fn route_edge(&mut self, key: Press) -> DrawerEdge {
+        if self.closing { return DrawerEdge::Consumed; }
+        let editor = self.editor.is_some();
+        // Explicit Back can roll back the opening before the first buffer.
+        // A mounted keyboard owns system chords: cancel the old transaction
+        // and drain the chord; never re-dispatch it to a menu or the game.
+        if (key == Press::B && (editor || !self.mapped))
+            || (editor && self.mapped && overlay_trigger(key).is_some())
+        {
+            return DrawerEdge::Retired(self.close(None));
+        }
+        // Only the constructor's opening key is eligible before MAPPED.
+        // Extra A/X/RT edges here refer to the preceding surface or capture.
+        if !self.mapped { DrawerEdge::Consumed } else { DrawerEdge::Deliver }
+    }
+
     fn take_warm(&mut self) -> Option<WarmLayer> {
         self.runtime.take()
     }
@@ -788,7 +825,12 @@ impl Drawer {
                     }
                 }
                 Ok(Message::Input(e)) => {
-                    if !self.closing {
+                    if !self.closing && self.editor.is_some() && super::osk::draft_escape_edge(&e) {
+                        // Unlike a submit, Escape does not need a frame slot.
+                        if let Some(reply) = self.close(None) {
+                            send_steamworks_text_reply(&app.client, reply);
+                        }
+                    } else if !self.closing && (self.mapped || self.editor.is_none()) {
                         self.events.push(e);
                         self.dirty = true;
                     }
@@ -2058,11 +2100,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         || (active && playing != Playback::Idle && odin_session);
     let mut bridge_instant_action = false;
     for (key, from_bridge, capture) in buttons {
-        if from_bridge && key == Press::ToggleOsk
+        let trigger = overlay_trigger(key);
+        if from_bridge && (trigger.is_some() || capture.is_some())
             && !capture.as_ref().is_some_and(|epoch| {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
             })
         {
+            continue;
+        }
+        if trigger.is_some_and(|trigger| !layer.overlay_debounce.try_accept(trigger, Instant::now())) {
+            bridge_instant_action |= from_bridge;
             continue;
         }
         if matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) {
@@ -2096,6 +2143,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             if from_bridge {
                 drawer.bridge_owned = true;
                 drawer.bridge_capture = capture;
+            }
+            match drawer.route_edge(key) {
+                DrawerEdge::Deliver => {}
+                DrawerEdge::Consumed => {
+                    bridge_instant_action |= from_bridge;
+                    continue;
+                }
+                DrawerEdge::Retired(reply) => {
+                    if let Some(reply) = reply { send_steamworks_text_reply(&app.client, reply); }
+                    if drawer.bridge_owned && let Some(bridge) = &mut layer.controller {
+                        // RETIRE before first MAPPED invokes the bridge's rollback fence.
+                        bridge.notify(plumber::RETIRE);
+                    }
+                    continue;
+                }
             }
             if probe
                 && key == Press::A
@@ -2960,6 +3022,57 @@ mod tests {
                 assert!(!gate.is_captured());
             }
         }
+    }
+
+    #[test]
+    fn modal_owner_consumes_guide_partners_once_without_confirm_edit_or_menu_replay() {
+        use gate::{Gate, Step};
+        let t = Instant::now();
+        for (partner, expected) in [("ui_accept", Press::QuickAccess), ("ui_action", Press::ToggleOsk)] {
+            let mut gate = Gate::default();
+            assert_eq!(gate.acquire(t), Step::Acquire);
+            gate.mapped();
+            assert_eq!(gate.event("ui_guide", 1.0, t), Step::Ignore);
+            let Step::Key(key) = gate.event(partner, 1.0, t) else { panic!("no chord for {partner}") };
+            let press = bridge::decode(key as u8, false).unwrap();
+            assert_eq!(press, expected);
+            assert_eq!(gate.event(partner, 1.0, t), Step::Ignore);
+            let mut drawer = test_steamworks_drawer(SteamworksTextInputRequest {
+                app_id: 77, token: "modal".into(), pid: 3, request_id: 42, floating: false,
+                password: false, multiline: false, description: String::new(), char_max: 16,
+                existing_text: "原名".into(), rect: None,
+            });
+            drawer.mapped = true;
+            drawer.keys.push(Press::Rt);
+            let DrawerEdge::Retired(Some(reply)) = drawer.route_edge(press) else { panic!("not cancelled") };
+            assert_eq!(reply.key.request_id, 42);
+            assert!(!reply.submitted && reply.text == "原名");
+            assert!(drawer.keys.is_empty() && drawer.osk_after_close.is_none());
+            assert!(matches!(drawer.route_edge(press), DrawerEdge::Consumed));
+            assert_eq!(gate.closed(t), Step::Ignore);
+            assert_eq!(gate.event(partner, 0.0, t), Step::Ignore);
+            assert_eq!(gate.event("ui_guide", 0.0, t), Step::Release);
+        }
+    }
+
+    #[test]
+    fn premap_back_rolls_back_and_merged_sources_debounce_by_semantic_key() {
+        let mut drawer = test_drawer(Some(game_keyboard::Editor::new()));
+        for key in [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::A, Press::X, Press::Rt] {
+            assert!(matches!(drawer.route_edge(key), DrawerEdge::Consumed));
+        }
+        assert!(drawer.keys.is_empty() && !drawer.closing);
+        assert!(matches!(drawer.route_edge(Press::B), DrawerEdge::Retired(None)));
+        assert!(drawer.closing && matches!(drawer.route_edge(Press::B), DrawerEdge::Consumed));
+        let mut menu = GameMenu::default();
+        let t = Instant::now();
+        for key in [Press::Guide, Press::QuickAccess, Press::ToggleOsk] {
+            let trigger = overlay_trigger(key).unwrap();
+            assert!(menu.overlay_debounce.try_accept(trigger, t));
+            assert!(!menu.overlay_debounce.try_accept(trigger, t + Duration::from_millis(1)));
+            assert!(menu.overlay_debounce.try_accept(trigger, t + quick_access::chord_bridge::CHORD_DEBOUNCE));
+        }
+        assert!(overlay_trigger(Press::A).is_none() && overlay_trigger(Press::X).is_none());
     }
 
     #[test]

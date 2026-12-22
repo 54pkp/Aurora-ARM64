@@ -15,7 +15,7 @@ use crate::login::LoginField;
 use client::{Guard, state::Phase};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
 const FORGET_CONFIRM_SECS: f64 = 4.0;
@@ -32,6 +32,74 @@ fn interactive_commands(remember: bool, command: client::Command) -> impl Iterat
 fn send_interactive(app: &SteamApp, cmd: client::Command) {
     for command in interactive_commands(app.login.remember_me(), cmd) {
         app.client.send(command);
+    }
+}
+
+// A stalled request is cancelled through LoginForm so that late results must
+// clear its existing acknowledgement barrier. Never keep an account name,
+// token, QR challenge or password in an egui timer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignInWait { RequestQr, ScanQr, Saved(model::SteamId) }
+
+impl SignInWait {
+    fn current(form: &crate::login::LoginForm, phase: &Phase) -> Option<Self> {
+        use crate::login::LoginQr;
+        if form.cancelling || form.loading_offline || form.connection_error.is_some()
+            || matches!(phase, Phase::LoggedIn | Phase::Guard(_)) { return None; }
+        if form.signing_in.is_some() {
+            return form.saved_focus.filter(|id| *id != 0).map(Self::Saved);
+        }
+        if form.submitted { return None; }
+        match &form.qr {
+            LoginQr::Waiting => Some(Self::RequestQr),
+            LoginQr::Ready { .. } | LoginQr::Unreadable => Some(Self::ScanQr),
+            _ => None,
+        }
+    }
+
+    fn limit(self) -> Duration {
+        Duration::from_secs(match self { Self::ScanQr => 300, _ => 120 })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SignInClock { kind: SignInWait, since: Instant, frame: u64 }
+
+impl SignInClock {
+    fn remaining(clock: &mut Option<Self>, kind: Option<SignInWait>, now: Instant, frame: u64) -> Option<Duration> {
+        let Some(kind) = kind else { *clock = None; return None };
+        // Returning to this UI after another page, changing account, or receiving
+        // the QR raster starts a new interval; never inherit a prior owner's timeout.
+        if clock.as_ref().is_none_or(|old| old.kind != kind || frame.saturating_sub(old.frame) > 1) {
+            *clock = Some(Self { kind, since: now, frame });
+        }
+        let entry = clock.as_mut()?;
+        entry.frame = frame;
+        Some(kind.limit().saturating_sub(now.saturating_duration_since(entry.since)))
+    }
+}
+
+fn poll_sign_in_deadline(bp: &mut BigPicture, app: &mut SteamApp, ctx: &egui::Context) {
+    let kind = SignInWait::current(&app.login, &app.state.phase);
+    let frame = ctx.cumulative_frame_nr();
+    let key = Id::unique("bp-login-attempt-deadline");
+    let wait = ctx.data_mut(|data| {
+        let mut clock = data.get_temp::<SignInClock>(key);
+        let wait = SignInClock::remaining(&mut clock, kind, Instant::now(), frame);
+        if let Some(clock) = clock.filter(|_| wait != Some(Duration::ZERO)) {
+            data.insert_temp(key, clock);
+        } else {
+            data.remove::<SignInClock>(key);
+        }
+        wait
+    });
+    if wait == Some(Duration::ZERO) {
+        let cmd = app.login.cancel_login();
+        retire_login_ui(bp, app);
+        app.client.send(cmd);
+        ctx.request_repaint();
+    } else if let Some(wait) = wait {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -73,6 +141,7 @@ fn retire_picker_draft(form: &mut crate::login::LoginForm) {
 }
 
 fn retire_login_ui(bp: &mut BigPicture, app: &mut SteamApp) {
+    super::pin_modal::retire_session(bp);
     wipe_qr_challenge(&mut app.state.phase);
     app.state.last_error = None;
     app.state.guard_error = None;
@@ -284,6 +353,49 @@ fn qr_refresh_password_retry_and_switch_respect_the_current_storage_choice() {
     assert!(form.password_error.is_none() && !form.bp_osk_open && !form.show_password);
 }
 
+#[cfg(test)]
+#[test]
+fn stalled_qr_and_saved_token_cancel_without_consuming_the_next_accounts_result() {
+    use crate::login::{LoginForm, RememberAction};
+    use client::{Command, Event};
+    let start = Instant::now();
+    let mut clock = None;
+    let mut form = LoginForm::default();
+    form.set_remember_me(false);
+    assert!(form.request_qr(&Phase::LoggedOut, false).is_some());
+    let q = SignInWait::current(&form, &Phase::LoggedOut);
+    assert_eq!(SignInClock::remaining(&mut clock, q, start, 1), Some(Duration::from_secs(120)));
+    form.receive_qr("fixture-old");
+    let q = SignInWait::current(&form, &Phase::Qr(String::new()));
+    assert_eq!(SignInClock::remaining(&mut clock, q, start, 2), Some(Duration::from_secs(300)));
+    assert_eq!(SignInClock::remaining(&mut clock, q, start + Duration::from_secs(300), 3), Some(Duration::ZERO));
+    assert!(matches!(form.cancel_login(), Command::CancelLogin));
+    assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "old".into() }));
+    assert!(!form.remember_me() && form.admit_event(&Event::LoginCancelled));
+    assert!(form.begin_saved("old".into(), 11, None, false).is_some());
+    let saved = SignInWait::current(&form, &Phase::LoggedOut);
+    assert_eq!(SignInClock::remaining(&mut clock, saved, start, 4), Some(Duration::from_secs(120)));
+    assert_eq!(SignInClock::remaining(&mut clock, saved, start + Duration::from_secs(120), 5), Some(Duration::ZERO));
+    assert!(matches!(form.cancel_login(), Command::CancelLogin));
+    assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "old".into() }));
+    assert!(form.admit_event(&Event::LoginCancelled));
+    let mut auto = Some("old".to_owned());
+    let mut offline = true;
+    let mut error = Some("old".to_owned());
+    crate::login::isolate_forgotten_account(&mut form, &mut auto, &mut offline, &mut error, "old", 11, 1);
+    retire_picker_draft(&mut form);
+    assert!(auto.is_none() && !offline && error.is_none() && form.saved_focus.is_none());
+    assert!(form.begin_saved("new".into(), 12, None, false).is_some());
+    let new = SignInWait::current(&form, &Phase::LoggedOut);
+    assert_eq!(SignInClock::remaining(&mut clock, new, start + Duration::from_secs(121), 6), Some(Duration::from_secs(120)));
+    assert!(!form.admit_event(&Event::LoggedIn { steam_id: 11, account: "old".into() }));
+    assert!(form.admit_event(&Event::LoggedIn { steam_id: 12, account: "new".into() }));
+    let mut fresh = LoginForm::default();
+    fresh.set_remember_me(false);
+    assert!(fresh.request_qr(&Phase::LoggedOut, false).is_some());
+    assert_eq!(fresh.remember_action_for(&Event::LoggedIn { steam_id: 12, account: "new".into() }), RememberAction::PurgeAndMarkEphemeral);
+}
+
 fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     bp.sync_skin_with_ctx(&ctx);
@@ -323,6 +435,10 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         return;
     }
 
+    // There is no authenticated PIN grant on any login screen, even when a
+    // previous screen disappeared without delivering its own close callback.
+    super::pin_modal::retire_session(bp);
+    poll_sign_in_deadline(bp, app, &ctx);
     if app.login.cancelling {
         // Retire queued buttons with this page, not with the next account.
         let _ = bp.drain_pad_and_keys(&ctx, false);

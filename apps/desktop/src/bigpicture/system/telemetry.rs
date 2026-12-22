@@ -1263,9 +1263,47 @@ pub(crate) fn parse_charging_eta_output(raw: &str) -> Option<u32> {
 
 #[derive(Default)]
 struct ChargingEtaCache {
+    epoch: u64,
     last_probe: Option<Instant>,
+    last_input: Option<Instant>,
     in_flight: bool,
     eta_secs: Option<u32>,
+}
+
+impl ChargingEtaCache {
+    fn enter_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            // Retain the single-worker guard; a late pre-sleep sample cannot publish.
+            self.epoch = epoch;
+            self.eta_secs = None;
+            self.last_probe = None;
+            self.last_input = None;
+        }
+    }
+
+    fn finish(&mut self, ticket: u64, now: Instant, value: Option<u32>) {
+        self.in_flight = false;
+        if self.epoch == ticket {
+            self.eta_secs = value;
+            self.last_probe = Some(now);
+        }
+    }
+
+    // Called only while rendering. No idle timer and no UI-thread filesystem probes.
+    fn claim_probe(&mut self, now: Instant, input: bool) -> bool {
+        if input { self.last_input = Some(now); }
+        let interactive = self.last_input.and_then(|t| now.checked_duration_since(t))
+            .is_some_and(|age| age < Duration::from_secs(30));
+        let ttl = if interactive && self.eta_secs.is_some() {
+            CHARGING_ETA_CACHE_TTL
+        } else {
+            Duration::from_secs(60)
+        };
+        if self.in_flight || self.last_probe.and_then(|t| now.checked_duration_since(t))
+            .is_some_and(|age| age < ttl) { return false; }
+        self.in_flight = true;
+        true
+    }
 }
 
 static CHARGING_ETA_CACHE: OnceLock<Mutex<ChargingEtaCache>> = OnceLock::new();
@@ -1323,15 +1361,15 @@ fn run_charging_eta_helper_blocking() -> Option<u32> {
 /// spawning at most one bounded-timeout background probe per TTL window.
 pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Option<u32> {
     let lock = CHARGING_ETA_CACHE.get_or_init(|| Mutex::new(ChargingEtaCache::default()));
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let epoch = crate::odin_resume::recovery::global_wake_epoch();
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let epoch = 0;
+    let input = ctx.is_some_and(|c| c.input(|i| !i.raw.events.is_empty()));
     let (cached, should_spawn) = {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = st
-            .last_probe
-            .is_none_or(|t| t.elapsed() >= CHARGING_ETA_CACHE_TTL);
-        let spawn = stale && !st.in_flight && Path::new(ARMADA_CHARGING_ETA_BIN).is_file();
-        if spawn {
-            st.in_flight = true;
-        }
+        st.enter_epoch(epoch);
+        let spawn = st.claim_probe(Instant::now(), input);
         (st.eta_secs, spawn)
     };
     if should_spawn {
@@ -1342,9 +1380,7 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
                 let result = run_charging_eta_helper_blocking();
                 if let Some(lock) = CHARGING_ETA_CACHE.get() {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.eta_secs = result;
-                    st.last_probe = Some(Instant::now());
-                    st.in_flight = false;
+                    st.finish(epoch, Instant::now(), result);
                 }
                 if let Some(c) = wake_ctx {
                     c.request_repaint();
@@ -1352,8 +1388,7 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
             });
         if spawned.is_err() {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.in_flight = false;
-            st.last_probe = Some(Instant::now());
+            st.finish(epoch, Instant::now(), None);
         }
     }
     cached
@@ -1500,6 +1535,37 @@ mod charging_eta_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn eta_probe_uses_idle_and_negative_cache_without_delaying_active_refresh() {
+        let t = Instant::now();
+        let mut cache = ChargingEtaCache::default();
+        assert!(cache.claim_probe(t, false));
+        assert!(!cache.claim_probe(t, true)); // never duplicate an active worker
+        cache.in_flight = false;
+        cache.last_probe = Some(t);
+        assert!(!cache.claim_probe(t + Duration::from_secs(20), true)); // missing helper
+        cache.eta_secs = Some(300);
+        assert!(!cache.claim_probe(t + Duration::from_secs(51), false)); // idle
+        assert!(cache.claim_probe(t + Duration::from_secs(51), true));
+        cache.in_flight = false;
+        cache.last_probe = Some(t + Duration::from_secs(51));
+        assert!(cache.claim_probe(t + Duration::from_secs(111), false)); // long wake gap
+    }
+
+    #[test]
+    fn late_eta_worker_cannot_publish_across_wake_with_frozen_monotonic_time() {
+        let t = Instant::now();
+        let mut cache = ChargingEtaCache::default();
+        assert!(cache.claim_probe(t, false));
+        cache.enter_epoch(1);
+        assert!(!cache.claim_probe(t, false));
+        cache.finish(0, t, Some(600));
+        assert_eq!(cache.eta_secs, None);
+        assert!(cache.claim_probe(t, false));
+        cache.finish(1, t, Some(59));
+        assert_eq!(cache.eta_secs, Some(59));
+    }
 
     #[test]
     fn parse_charging_eta_accepts_valid_minutes_and_formatted_durations() {

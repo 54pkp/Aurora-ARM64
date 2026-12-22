@@ -17,6 +17,10 @@ const WAYLAND_SESSION_ENV: &str = "AURORA_WAYLAND_SESSION";
 const SWAY_RENDERER_ENV: &str = "AURORA_SWAY_RENDERER";
 const WLR_RENDERER_ENV: &str = "WLR_RENDERER";
 
+// Emitted only before SteamApp, its controller worker or a game can exist.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) const VIEWPORT_NOT_READY_EXIT: i32 = 76;
+
 const NATIVE_WAYLAND_REQUIRED_ERR: &str = "Aurora requires a native Wayland window in this session";
 
 /// launch-aurora consumes the compositor role before exec. Infer the panel
@@ -192,9 +196,40 @@ pub(super) fn lit_drm_output(outputs: &serde_json::Value) -> Option<&str> {
     let mut ready = outputs.as_array()?.iter().filter_map(|o| {
         let name = o.get("name")?.as_str()?;
         (o.get("active")?.as_bool()? && o.get("power")?.as_bool()?
-            && o.get("current_mode")?.is_object() && !name.is_empty()).then_some(name)
+            && o["current_mode"]["width"].as_u64().is_some_and(|n| n > 0)
+            && o["current_mode"]["height"].as_u64().is_some_and(|n| n > 0)
+            && !name.is_empty()).then_some(name)
     });
     ready.clone().find(|&name| name == "DSI-1").or_else(|| ready.next())
+}
+
+// Only the verified native launcher installs this hook. The IPC listener normally
+// restores Home; this last-chance wake is bounded and never forces focus through
+// the desktop window manager. A new game cancels a pending restore.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct ManagedHome {
+    ctx: egui::Context,
+    target: (String, u32),
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static MANAGED_HOME: std::sync::OnceLock<ManagedHome> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn game_focus_transition(return_home: bool) {
+    use std::sync::atomic::Ordering;
+    let Some(home) = MANAGED_HOME.get() else { return };
+    let generation = home.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if !return_home { return; }
+    home.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    // Keep socket waits off the UI thread; nothing survives the bounded attempt.
+    let _ = std::thread::Builder::new().name("odin-home-return".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        let current = || home.epoch.load(Ordering::Acquire) == generation;
+        rt.block_on(crate::odin_sway::settle_home_return(&home.target, &current));
+        if current() { home.ctx.request_repaint_of(egui::ViewportId::ROOT); }
+    });
 }
 
 // A native Wayland window is necessary but not sufficient: both Plasma and Sway
@@ -397,7 +432,10 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
         return Ok(());
     }
 
-    let backend = classify_window_handle(cc.window_handle().map(|h| h.as_raw()));
+    let raw = cc.window_handle().map(|h| h.as_raw());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let temporarily_unavailable = matches!(&raw, Err(raw_window_handle::HandleError::Unavailable));
+    let backend = classify_window_handle(raw);
     let backend_label = backend.label().to_owned();
     let backend_detail = backend.error_detail().map(str::to_owned);
     let gl_renderer = cc.gl.as_deref().map(|gl| {
@@ -414,6 +452,22 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
         env.is_probe_mode(),
     )? {
         verify_window_peer(cc, expected)?;
+        if temporarily_unavailable && is_drm_session() {
+            // Only a transient missing *window* on this verified display permits
+            // a cold retry. Wrong peers/backends and ordinary exits fail closed.
+            eprintln!("Aurora: verified Sway display has no native window yet");
+            std::process::exit(VIEWPORT_NOT_READY_EXIT);
+        }
+        if backend == WindowBackend::Wayland && is_drm_session()
+            && let Ok(path) = std::env::var("SWAYSOCK")
+            && std::path::Path::new(&path).is_absolute()
+        {
+            let _ = MANAGED_HOME.set(ManagedHome {
+                ctx: cc.egui_ctx.clone(),
+                target: (path, expected),
+                epoch: std::sync::atomic::AtomicU64::new(0),
+            });
+        }
     }
 
     let report = match evaluate_session(&env, backend, gl_renderer.as_deref()) {
@@ -527,12 +581,14 @@ mod tests {
     #[test]
     fn a05_02_requires_power_and_mode_and_prefers_the_internal_panel() {
         use serde_json::json;
-        let external = json!({"name":"DP-1","active":true,"power":true,"current_mode":{}});
-        let panel = json!({"name":"DSI-1","active":true,"power":true,"current_mode":{}});
+        let external = json!({"name":"DP-1","active":true,"power":true,"current_mode":{"width":1920,"height":1080}});
+        let panel = json!({"name":"DSI-1","active":true,"power":true,"current_mode":{"width":1080,"height":1920}});
         assert_eq!(lit_drm_output(&json!([external, panel])), Some("DSI-1"));
         for dark in [
             json!({"name":"DSI-1","active":true,"power":false,"current_mode":{}}),
             json!({"name":"DSI-1","active":true,"power":true,"current_mode":null}),
+            json!({"name":"DSI-1","active":true,"power":true,"current_mode":{}}),
+            json!({"name":"DSI-1","active":true,"power":true,"current_mode":{"width":1080,"height":0}}),
             json!({"name":"DSI-1","active":false,"power":true,"current_mode":{}}),
             json!({"name":"DSI-1","active":true,"current_mode":{}}),
         ] {

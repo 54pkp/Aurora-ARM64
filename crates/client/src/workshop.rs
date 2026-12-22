@@ -861,12 +861,12 @@ pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Resu
 }
 
 /// Policy for local files when unsubscribing from a Workshop item.
-/// Unsubscribing must NEVER auto-delete local user files without explicit separate confirmation.
+/// Legacy wire inputs. Neither variant grants permission to modify the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalDeleteConfirmation {
     /// Default safe behavior: keep local files and ACF record intact.
     KeepLocalFiles,
-    /// Explicit separate user confirmation to delete local files for this item.
+    /// Legacy combined request: preserve files just as for an ordinary unsubscribe.
     ConfirmedDelete,
 }
 
@@ -941,6 +941,25 @@ pub fn installed_ids(library: &Path, app: AppId) -> BTreeSet<u64> {
     read_workshop_inventory(library, app, record.as_deref()).map(|v| v.installed).unwrap_or_default()
 }
 
+/// Summarize one view of visible requirements. Absence from a paged response
+/// or an incomplete disk scan is unknown, not evidence that a mod is missing.
+pub fn dependency_gaps(
+    evidence: impl IntoIterator<Item = (u64, Option<bool>, Option<bool>)>,
+) -> (BTreeSet<u64>, usize) {
+    let mut seen = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    let mut unknown = 0;
+    for (id, subscribed, installed) in evidence {
+        if id == 0 || !seen.insert(id) { continue; }
+        match (subscribed, installed) {
+            (Some(false), _) | (_, Some(false)) => { missing.insert(id); }
+            (Some(true), Some(true)) => {}
+            _ => unknown += 1,
+        }
+    }
+    (missing, unknown)
+}
+
 /// Identify required dependency IDs that are missing (not subscribed or not installed locally).
 pub fn missing_dependencies(
     required: &[u64],
@@ -960,25 +979,15 @@ pub fn missing_dependencies(
     missing
 }
 
-/// Apply the local-file policy after an unsubscribe.
-/// Returns `Ok(false)` when local files are preserved (the mandatory default),
-/// or `Ok(true)` only when `LocalDeleteConfirmation::ConfirmedDelete` is explicitly supplied.
+/// An unsubscribe receipt authorizes no filesystem mutation. Keep accepting the
+/// legacy flag so commands queued by an older UI cannot delete a user's files.
 pub fn apply_unsubscribe_local_policy(
-    library: &Path,
-    app: AppId,
-    file_id: u64,
-    policy: LocalDeleteConfirmation,
+    _library: &Path,
+    _app: AppId,
+    _file_id: u64,
+    _policy: LocalDeleteConfirmation,
 ) -> Result<bool, String> {
-    with_explicit_local_removal(policy, || prune_unsubscribed_item(library, app, file_id))
-}
-
-fn with_explicit_local_removal(
-    policy: LocalDeleteConfirmation, remove: impl FnOnce() -> Result<bool, String>,
-) -> Result<bool, String> {
-    match policy {
-        LocalDeleteConfirmation::KeepLocalFiles => Ok(false),
-        LocalDeleteConfirmation::ConfirmedDelete => remove(),
-    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -1384,14 +1393,13 @@ mod tests {
 
     #[test]
     fn ordinary_unsubscribe_does_not_even_open_local_storage() {
-        assert_eq!(with_explicit_local_removal(LocalDeleteConfirmation::KeepLocalFiles,
-            || panic!("ordinary unsubscribe must never invoke local IO")), Ok(false));
-        // An explicit action may reach the separate handler; no files are used.
-        assert_eq!(with_explicit_local_removal(LocalDeleteConfirmation::ConfirmedDelete, || Ok(true)), Ok(true));
+        for policy in [LocalDeleteConfirmation::KeepLocalFiles, LocalDeleteConfirmation::ConfirmedDelete] {
+            assert_eq!(apply_unsubscribe_local_policy(Path::new(""), 0, 0, policy), Ok(false));
+        }
     }
 
     #[test]
-    fn unsubscribe_never_auto_deletes_local_files_without_explicit_confirmation() {
+    fn legacy_delete_flag_cannot_delete_user_mods_or_their_inventory() {
         let lib = std::env::temp_dir().join(format!("sir-ws-unsub-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&lib);
         std::fs::create_dir_all(&lib).unwrap();
@@ -1412,11 +1420,11 @@ mod tests {
         assert!(user_file.is_file());
         assert!(installed_ids(&lib, 477160).contains(&9001));
 
-        // Explicit separate confirmation removes local files and updates ACF record.
+        // Even an old combined delete-and-unsubscribe request is remote-only.
         let deleted = apply_unsubscribe_local_policy(&lib, 477160, 9001, LocalDeleteConfirmation::ConfirmedDelete).unwrap();
-        assert!(deleted);
-        assert!(!item_dir.exists());
-        assert!(!installed_ids(&lib, 477160).contains(&9001));
+        assert!(!deleted);
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"user-data");
+        assert!(installed_ids(&lib, 477160).contains(&9001));
 
         let _ = std::fs::remove_dir_all(&lib);
     }
@@ -1473,6 +1481,16 @@ mod tests {
         assert!(!record.exists());
         assert!(!record.parent().unwrap().exists());
         assert!(!tmp.path().join("steamapps").exists());
+    }
+
+    #[test]
+    fn dependency_gaps_keep_unknown_separate_from_confirmed_missing() {
+        let (missing, unknown) = dependency_gaps([
+            (0, None, None), (5, Some(true), None), (6, None, Some(false)),
+            (7, Some(false), Some(true)), (7, Some(false), Some(true)), (8, Some(true), Some(true)),
+        ]);
+        assert_eq!(missing, [6, 7].into());
+        assert_eq!(unknown, 1);
     }
 
     #[test]

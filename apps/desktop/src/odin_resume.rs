@@ -66,7 +66,8 @@ impl WakeDebouncer {
                 Some(Action::PrepareForSleep)
             }
             Action::Resume => {
-                self.pending_resume_at = Some(now + self.window);
+                // Duplicate resume notifications must not push the recovery deadline out.
+                self.pending_resume_at.get_or_insert(now + self.window);
                 None
             }
             Action::MonitorLost | Action::Reconnected => {
@@ -590,8 +591,9 @@ mod live {
                             LoopTick::Signal(Err(_)) => break,
                             LoopTick::Debounce => {
                                 if let Some(settled) = debouncer.poll_settled(std::time::Instant::now()) {
-                                    session.reacquire_inhibitor().await;
+                                    // The next cycle's delay fd is independent of restoring this one.
                                     emit(settled);
+                                    session.reacquire_inhibitor().await;
                                 }
                             }
                             LoopTick::ClockCheck => {
@@ -1155,6 +1157,41 @@ mod transition_tests {
         assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 3), None);
         d.observe_clock_offset(&mut offset, Some(8000), t + WAKE_DEBOUNCE * 3);
         assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 4), Some(Action::Resume));
+    }
+
+    #[test]
+    fn duplicate_resume_has_one_deadline_across_home_game_and_download() {
+        use super::{Action, Duration, Instant, WakeDebouncer, WAKE_DEBOUNCE};
+        use super::recovery::{CurrentState, DownloadResumeTick, GameReconciliation, Recovery};
+        let t = Instant::now();
+        for (playing, downloading) in [(None, false), (Some(42), false), (None, true)] {
+            let awake = CurrentState { playing_app: playing, shortcut_running: false, shortcut_profile: None,
+                bigpicture_active: true, launcher_hidden: playing.is_some(), is_online: true,
+                is_reconnecting: false, wants_offline: false, demo: false };
+            let mut monitor = WakeDebouncer::default();
+            let mut recovery = Recovery::default();
+            let ticket = (7, 3);
+            let snapshot = awake.as_snapshot();
+            assert_eq!(monitor.on_action(Action::PrepareForSleep, t), Some(Action::PrepareForSleep));
+            assert_eq!(recovery.on_prepare_for_sleep(snapshot).snapshot, snapshot);
+            let candidate = downloading.then_some((ticket, false));
+            assert_eq!(recovery.sleep_downloads.capture(candidate), downloading.then_some(ticket.0));
+            assert_eq!(monitor.on_action(Action::Resume, t), None);
+            assert_eq!(monitor.on_action(Action::Resume, t + Duration::from_millis(349)), None);
+            let due = t + WAKE_DEBOUNCE;
+            assert_eq!(monitor.poll_settled(due), Some(Action::Resume));
+            let wake = recovery.on_wake(due, awake, false);
+            assert_eq!(wake.snapshot, snapshot);
+            assert_eq!(wake.reconciliation, match playing {
+                Some(id) => GameReconciliation::GameSurvived { app_id: Some(id) },
+                None => GameReconciliation::BigPictureActive,
+            });
+            let held = downloading.then_some((ticket, true));
+            assert_eq!(recovery.sleep_downloads.tick(due, awake, held),
+                downloading.then_some(DownloadResumeTick::Resume(ticket.0)));
+            assert_eq!(recovery.sleep_downloads.tick(due, awake, held), None);
+            assert_eq!(monitor.poll_settled(due + WAKE_DEBOUNCE), None);
+        }
     }
 
     #[test]

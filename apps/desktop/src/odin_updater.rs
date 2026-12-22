@@ -187,7 +187,11 @@ pub fn parse_and_compare_release_manifest(
     let Ok(manifest) = serde_json::from_str::<ReleaseManifest>(raw_json) else {
         return UpdateCheckStatus::InvalidManifest;
     };
-    if manifest.archive_name.trim() != ARCHIVE {
+    // An optional archive digest may be absent on older metadata, but a
+    // malformed one must never advertise a usable candidate.
+    if manifest.archive_name.trim() != ARCHIVE || manifest.sha256.as_deref().is_some_and(|hex| {
+        hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || hex.bytes().all(|b| b == b'0')
+    }) {
         return UpdateCheckStatus::InvalidManifest;
     }
     let Some(latest_ver) = parse_semver_triple(&manifest.version) else {
@@ -563,12 +567,26 @@ pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, S
 mod recovery_rehearsal {
     use std::{fs, io::{self, Read, Write}};
     use tempfile::{NamedTempFile, TempDir};
+    use sha2::{Digest, Sha256};
 
     const CURRENT: &str = "current.fixture";
     const PREVIOUS: &str = "previous.fixture";
     const PART: &str = "incoming.part";
     const GOOD: &[u8] = b"aurora-qa: complete baseline\n";
     const TORN: &[u8] = b"aurora-qa: incom";
+    const CANDIDATE: &[u8] = b"aurora-qa: next image\n";
+    const CORRUPT: &[u8] = b"aurora-qa: next imagf\n";
+    const GOOD_DIGEST: &str = "ff3be49fd593d45933cd7176bcb794a56a5aae31d542e47d8096b7ae4f2b02e8";
+    const CANDIDATE_DIGEST: &str = "c53e191485ceddcc5bf34806b3a26b5ecfba7428610d560cb206e9c69e553b5c";
+
+    fn matches_digest(data: &[u8], expected: &str) -> bool {
+        format!("{:x}", Sha256::digest(data)) == expected
+    }
+
+    fn rejected_candidate(data: &[u8]) -> bool {
+        data == TORN || (data.len() == CANDIDATE.len() && data.starts_with(b"aurora-qa: next ")
+            && !matches_digest(data, CANDIDATE_DIGEST))
+    }
     const LIMIT: u64 = 128;
 
     fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "unexpected QA fixture") }
@@ -614,15 +632,17 @@ mod recovery_rehearsal {
         let previous = read(dir, PREVIOUS)?.ok_or_else(invalid)?;
         let current = read(dir, CURRENT)?;
         let part = read(dir, PART)?;
-        if previous != GOOD { return Err(invalid()); }
+        if !matches_digest(&previous, GOOD_DIGEST) { return Err(invalid()); }
+        let already_good = current.as_deref().is_some_and(|v| matches_digest(v, GOOD_DIGEST));
         match part.as_deref() {
-            None if current.as_deref() == Some(GOOD) => return Ok(false),
-            Some(bytes) if bytes == TORN => {}
+            None if already_good => return Ok(false),
+            None => {} // Interrupted after staging was removed but before publication.
+            Some(bytes) if rejected_candidate(bytes) => {}
             _ => return Err(invalid()),
         }
         match current.as_deref() {
-            Some(bytes) if bytes == GOOD => {}
-            Some(bytes) if bytes != TORN => return Err(invalid()),
+            Some(_) if already_good => {}
+            Some(bytes) if !rejected_candidate(bytes) => return Err(invalid()),
             _ => {
                 let mut temp = NamedTempFile::new_in(dir.path())?;
                 temp.write_all(&previous)?;
@@ -631,9 +651,11 @@ mod recovery_rehearsal {
                 sync_directory(dir)?;
             }
         }
-        if read(dir, CURRENT)?.as_deref() != Some(GOOD) { return Err(invalid()); }
-        // If interrupted just before cleanup the next run verifies the same current bytes.
-        fs::remove_file(dir.path().join(PART))?;
+        if !read(dir, CURRENT)?.as_deref().is_some_and(|v| matches_digest(v, GOOD_DIGEST)) {
+            return Err(invalid());
+        }
+        // Only discard a recognized, rejected staging file after a verified reread.
+        if part.is_some() { fs::remove_file(dir.path().join(PART))?; }
         sync_directory(dir)?;
         Ok(true)
     }
@@ -641,10 +663,12 @@ mod recovery_rehearsal {
     pub(super) fn run() -> io::Result<()> {
         let dir = tempfile::Builder::new().prefix("aurora-qa-recovery-").tempdir()?;
         fs::write(dir.path().join(PREVIOUS), GOOD)?;
-        fs::write(dir.path().join(CURRENT), TORN)?;
-        fs::write(dir.path().join(PART), TORN)?;
-        if !recover(&dir)? || recover(&dir)? || read(&dir, CURRENT)?.as_deref() != Some(GOOD) {
-            return Err(invalid());
+        for rejected in [TORN, CORRUPT] {
+            fs::write(dir.path().join(CURRENT), rejected)?;
+            fs::write(dir.path().join(PART), rejected)?;
+            if !recover(&dir)? || recover(&dir)? || read(&dir, CURRENT)?.as_deref() != Some(GOOD) {
+                return Err(invalid());
+            }
         }
         dir.close()
     }
@@ -668,9 +692,26 @@ mod recovery_rehearsal {
         }
 
         #[test]
+        fn digest_failure_with_or_without_staging_restores_only_the_verified_baseline() {
+            assert_eq!(CANDIDATE.len(), CORRUPT.len());
+            assert!(matches_digest(CANDIDATE, CANDIDATE_DIGEST));
+            assert!(!matches_digest(CORRUPT, CANDIDATE_DIGEST));
+            for part in [None, Some(CORRUPT)] {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
+                fs::write(dir.path().join(CURRENT), CORRUPT).unwrap();
+                if let Some(bytes) = part { fs::write(dir.path().join(PART), bytes).unwrap(); }
+                assert!(recover(&dir).unwrap());
+                assert_eq!(read(&dir, CURRENT).unwrap().as_deref(), Some(GOOD));
+                assert!(read(&dir, PART).unwrap().is_none());
+                assert!(!recover(&dir).unwrap());
+            }
+        }
+
+        #[test]
         fn refuse_unrecognized_or_oversized_evidence_without_mutation() {
             for (slot, bad) in [(CURRENT, b"unrelated".as_slice()), (PREVIOUS, TORN),
-                                (PART, GOOD), (PART, &[b'q'; 129][..])] {
+                                (PREVIOUS, CORRUPT), (PART, GOOD), (PART, CANDIDATE), (PART, &[b'q'; 129][..])] {
                 let dir = tempfile::tempdir().unwrap();
                 fs::write(dir.path().join(PREVIOUS), GOOD).unwrap();
                 fs::write(dir.path().join(CURRENT), TORN).unwrap();
@@ -889,6 +930,8 @@ normal line without secrets 12345
             parse_and_compare_release_manifest("0.9.2", Some(REV), newer),
             UpdateCheckStatus::UpToDate
         );
+        let invalid_digest = newer.replace("\"archive_name\":", "\"sha256\":\"f00\",\"archive_name\":");
+        assert_eq!(parse_and_compare_release_manifest("0.9.1", None, &invalid_digest), UpdateCheckStatus::InvalidManifest);
         let wrong_archive = r#"{"version":"0.9.9","archive_name":"Aurora-Windows.exe"}"#;
         assert_eq!(
             parse_and_compare_release_manifest("0.9.1", Some(REV), wrong_archive),
