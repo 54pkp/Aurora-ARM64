@@ -947,22 +947,44 @@ async fn wait_if_paused(progress: &depot::Progress) -> Result<(), depot::Error> 
 /// `progress.cancel` immediately. If paused mid-RPC, drops the in-flight call,
 /// suspends cleanly in `Paused` state (never returning `PausedFailure`), and
 /// re-runs the step once resumed.
-async fn run_pausable<T, E, F, Fut>(progress: &depot::Progress, mut op: F) -> Result<T, E>
+async fn run_pausable<T, F, Fut>(progress: &depot::Progress, mut op: F) -> Result<T, depot::Error>
 where
-    E: From<depot::Error>,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
+    Fut: std::future::Future<Output = Result<T, depot::Error>>,
 {
     loop {
-        wait_if_paused(progress).await.map_err(E::from)?;
+        wait_if_paused(progress).await?;
         tokio::select! {
             biased;
             sig = wait_prepare_control(progress) => match sig {
-                PrepareControl::Cancelled => return Err(E::from(depot::Error::Cancelled)),
+                PrepareControl::Cancelled => return Err(depot::Error::Cancelled),
                 PrepareControl::Paused => continue,
             },
-            res = op() => return res,
+            res = op() => {
+                // The RPC may complete between the 50 ms control ticks.
+                // Retain only interrupted transport work while a pause
+                // is actually held. Never turn an auth/storage error into
+                // a successful wake, and never clear the pause here.
+                if progress.cancel.load(Ordering::Acquire) {
+                    return Err(depot::Error::Cancelled);
+                }
+                if progress.paused.load(Ordering::Acquire)
+                    && res.as_ref().is_err_and(pause_interrupted_read) {
+                    continue;
+                }
+                return res;
+            },
         }
+    }
+}
+
+fn pause_interrupted_read(err: &depot::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match err {
+        depot::Error::Io(e) => matches!(e.kind(), Interrupted | TimedOut | ConnectionReset |
+            ConnectionAborted | NotConnected | NetworkUnreachable | HostUnreachable),
+        depot::Error::Http(e) => e.is_timeout() || e.is_connect(),
+        _ => false,
     }
 }
 
@@ -1359,7 +1381,7 @@ pub(crate) async fn run_tracked(
         })
         .await?;
         wait_if_paused(&progress).await?;
-        let raw = match cdn.manifest(d.id, gid, code).await {
+        let raw = match run_pausable(&progress, || cdn.manifest(d.id, gid, code)).await {
             Ok(raw) => raw,
             Err(err) if err.is_auth_forbidden() => {
                 // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
@@ -1380,7 +1402,7 @@ pub(crate) async fn run_tracked(
                 })
                 .await;
                 match fresh_code {
-                    Ok(fresh_code) if fresh_code != code => cdn.manifest(d.id, gid, fresh_code).await?,
+                    Ok(fresh_code) if fresh_code != code => run_pausable(&progress, || cdn.manifest(d.id, gid, fresh_code)).await?,
                     Err(depot::Error::Cancelled) => return Err(depot::Error::Cancelled.into()),
                     _ => return Err(err.into()),
                 }
@@ -2795,6 +2817,37 @@ mod throttle_tests {
 
         // Restore default global policy so other tests see a clean state.
         set_active_throttle_policy(ThrottlePolicy::default());
+    }
+
+    #[test]
+    fn only_interrupted_reads_are_held_across_pause() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::Interrupted, ErrorKind::TimedOut, ErrorKind::ConnectionReset] {
+            assert!(pause_interrupted_read(&depot::Error::Io(kind.into())));
+        }
+        for err in [depot::Error::Cancelled, depot::Error::Format("bad manifest".into()),
+            depot::Error::Io(ErrorKind::PermissionDenied.into())] {
+            assert!(!pause_interrupted_read(&err));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_interrupted_between_control_ticks_waits_for_explicit_resume() {
+        use std::sync::atomic::AtomicUsize;
+        let progress = depot::Progress::default();
+        let calls = AtomicUsize::new(0);
+        let result = run_pausable(&progress, || async {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                progress.paused.store(true, Ordering::Release);
+                Err(depot::Error::Io(std::io::ErrorKind::Interrupted.into()))
+            } else { Ok(7u32) }
+        });
+        tokio::pin!(result);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(75), &mut result).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(progress.paused.load(Ordering::Acquire));
+        progress.paused.store(false, Ordering::Release);
+        assert_eq!(result.await.unwrap(), 7);
     }
 
     #[tokio::test]

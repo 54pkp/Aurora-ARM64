@@ -49,7 +49,7 @@ const OPEN_LIMIT: u32 = 16;
 const OPEN_WINDOW: Duration = Duration::from_secs(30);
 /// Brief bounded retry delay when the FEX Wine Cellar backend is still binding
 /// `127.0.0.1:8887` during startup or plugin restart.
-const STARTUP_RETRY_DELAY: Duration = Duration::from_millis(200);
+// Backoff is driven by the manager select loop; never sleep inside an open request.
 const FRAME_LIMIT_FRAMES: u32 = 32;
 const FRAME_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const NOTIFY_LIMIT_FRAMES: u32 = 10;
@@ -215,6 +215,12 @@ fn snapshot_tools(info: &Value) -> Option<Value> {
     services::answer(info, "get_compat_tools", &json!({}))
 }
 
+// A supplied live root wins even when its check fails. Never represent
+// missing/corrupt tools as a verified empty or previously cached inventory.
+fn catalog_readback<T:Clone>(has_root:bool,live:Option<T>,snapshot:Option<&T>)->Option<T>{
+    if has_root {live} else {snapshot.cloned()}
+}
+
 fn request_state_payload(tools: Option<&Value>) -> Option<String> {
     protocol::build_request_state(tools?)
 }
@@ -281,8 +287,7 @@ fn prepare_for(
     let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
     let steam_root = local::find_steam_root();
     let raw_tools = snapshot_tools(info);
-    let tools = wine_cellar::compat_tools_snapshot(raw_tools.as_ref(), steam_root.as_deref())
-        .or(raw_tools);
+    let tools=steam_root.as_deref().and_then(|root|wine_cellar::compat_tools_snapshot(raw_tools.as_ref(),Some(root)));
     // Keep the existing explicit opt-in for planning. It is not consent for
     // any mutation: this host has a native read review only.
     let planning_policy = wine_cellar::write_policy(
@@ -434,6 +439,8 @@ struct Manager {
     #[cfg(test)]
     readonly_verifier_fixture: Option<fn(Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError>>,
     health: wine_cellar::BackendHealthTracker,
+    pending_open: BTreeMap<u64,String>,
+    declared_id_high_water:u64,
     conn_tx: mpsc::Sender<ConnEvent>,
     output: mpsc::Sender<BridgeOutput>,
     events: mpsc::Sender<Notice>,
@@ -460,7 +467,7 @@ pub(in super::super) fn start(
         last_identity: None,
         #[cfg(test)]
         readonly_verifier_fixture: None,
-        health: wine_cellar::BackendHealthTracker::new(),
+        health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), declared_id_high_water:0,
         conn_tx,
         output,
         events,
@@ -485,6 +492,8 @@ impl Manager {
         }
         loop {
             let deadline = self.review.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(3600), |review| review.until);
+            let retry=self.next_open_deadline();
+            let retry_at=retry.unwrap_or(deadline);
             tokio::select! {
                 command = commands.recv() => match command {
                     None => break,
@@ -496,6 +505,14 @@ impl Manager {
                 },
                 _ = tokio::time::sleep_until(deadline.into()), if self.review.is_some() => self.timeout().await,
                 event = revocations.recv() => self.revocation(event).await,
+                _ = tokio::time::sleep_until(retry_at.into()), if retry.is_some() =>{
+                    if let Some((id,url))=self.pending_open.pop_first(){self.open_attempt(id,url,true).await;}
+                }
+                task = self.tasks.join_next(), if !self.tasks.is_empty()=>{
+                    if task.is_some_and(|r|r.is_err_and(|e|e.is_panic())){
+                        self.abort_view(BridgeStatus::ProtocolError,Auth::Denied).await;
+                    }
+                }
             }
         }
         self.tasks.abort_all();
@@ -514,6 +531,11 @@ impl Manager {
     async fn event(&mut self, event: ConnEvent) {
         match event {
             ConnEvent::Opened(id) => {
+                if matches!(self.config.mode,BridgeMode::Declared(_)) && self.handles.contains_key(&id)
+                    && (!matches!(self.auth,Auth::Once|Auth::Saved) || self.auth==Auth::Saved
+                        && !self.config.grant.as_ref().is_some_and(BridgeGrant::allowed)){
+                    self.abort_view(BridgeStatus::Revoked,Auth::Revoked).await;return;
+                }
                 let mut opened = false;
                 if let Some(handle) = self.handles.get_mut(&id)
                     && matches!(&handle.state, HandleState::Connecting)
@@ -533,7 +555,9 @@ impl Manager {
                     } else {
                         BridgeStatus::AuthorizedOnce
                     };
-                    let _ = self.health.on_connected(Instant::now());
+                    if !self.health.on_connected(Instant::now()){
+                        self.close_handle(id,true).await;return;
+                    }
                     let _ = self.output.send(BridgeOutput::Page(page_open(id))).await;
                     let _ = self.output.send(BridgeOutput::Status(status)).await;
                 } else if let Some(tx) = self.senders.remove(&id) {
@@ -556,11 +580,26 @@ impl Manager {
             ConnEvent::Closed(id) => {
                 self.senders.remove(&id);
                 if let Some(handle) = self.handles.remove(&id) {
+                    if let BridgeMode::Declared(d)=self.config.mode {
+                        if self.handles.is_empty(){
+                            self.last_identity=None;
+                            self.config.write_context=None;
+                            self.sent_fallback_notices=false;
+                        }
+                        if matches!(handle.state,HandleState::Connecting){
+                            // This page socket never opened. Retain only its
+                            // id/declared URL, never frames, roles or reviews.
+                            self.retry_unavailable(id,d.url.to_owned()).await;return;
+                        }
+                    }
                     let status = match handle.state {
                         HandleState::Connecting => BridgeStatus::BackendUnavailable,
                         HandleState::Open { .. } | HandleState::AwaitingReview { .. } => BridgeStatus::Disconnected,
                     };
                     self.health.on_bridge_status(status, Instant::now());
+                    if matches!(self.health.state(),wine_cellar::BackendConnectionState::RetryExhausted{..}){
+                        self.finish_pending().await;
+                    }
                     if self.handles.is_empty() {
                         // Allow a legitimately restarted Loader-owned FEX backend
                         // (new PID/inode, same verified on-disk hashes) to reconnect
@@ -574,7 +613,39 @@ impl Manager {
         }
     }
 
-    async fn open(&mut self, id: u64, url: String) {
+    fn next_open_deadline(&self)->Option<Instant>{
+        if self.pending_open.is_empty() || matches!(self.auth,Auth::Denied|Auth::Revoked)
+            || self.handles.values().any(|h|!matches!(h.state,HandleState::Open{..})){return None;}
+        use wine_cellar::BackendConnectionState::*;
+        match self.health.state(){
+            RecoverableOffline{..}=>self.health.retry_deadline(),
+            Connected|Disconnected=>Some(Instant::now()),
+            RetryExhausted{..}|HaltedUnrecoverable{..}=>None,
+        }
+    }
+
+    async fn finish_pending(&mut self){
+        for (id,_) in std::mem::take(&mut self.pending_open){
+            let _=self.output.send(BridgeOutput::Page(page_close(id))).await;
+        }
+    }
+
+    async fn retry_unavailable(&mut self,id:u64,url:String){
+        self.health.on_bridge_status(BridgeStatus::BackendUnavailable,Instant::now());
+        if self.health.is_retryable(){
+            self.pending_open.insert(id,url);
+            let _=self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+        }else{
+            let _=self.output.send(BridgeOutput::Page(page_close(id))).await;
+            self.finish_pending().await;
+            // Existing localized banner explicitly tells the user to reopen.
+            let _=self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
+        }
+    }
+
+    async fn open(&mut self,id:u64,url:String){self.open_attempt(id,url,false).await;}
+
+    async fn open_attempt(&mut self, id: u64, url: String, timer:bool) {
         if id == 0 || id > MAX_ID || self.handles.contains_key(&id) {
             return;
         }
@@ -609,20 +680,25 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             return;
         }
-        if self.handles.is_empty()
-            && matches!(
-                self.health.state(),
-                wine_cellar::BackendConnectionState::RetryExhausted { .. }
-            )
-        {
-            let _ = self.health.reset_for_manual_retry();
+        if general_plugin.is_none() {
+            if matches!(self.health.state(),wine_cellar::BackendConnectionState::RetryExhausted{..}) {
+                let _=self.output.send(BridgeOutput::Page(page_close(id))).await;
+                let _=self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
+                return; // A page timer is never a user-initiated reopen.
+            }
+            if !timer {
+                // transport.js assigns strictly increasing ids per view. Do
+                // not let a queued event from an old socket claim a new one.
+                if id<=self.declared_id_high_water{return;}
+                self.declared_id_high_water=id;
+            }
         }
         if self.auth == Auth::Saved && !self.config.grant.as_ref().is_some_and(BridgeGrant::allowed) {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             self.abort_view(BridgeStatus::Revoked, Auth::Revoked).await;
             return;
         }
-        if self.handles.len() >= MAX_HANDLES {
+        if self.handles.len()+self.pending_open.len() >= MAX_HANDLES {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::TooManyConnections)).await;
             return;
@@ -638,6 +714,9 @@ impl Manager {
             return;
         }
         self.opens += 1;
+        if general_plugin.is_none() && !timer && self.health.is_retryable(){
+            self.pending_open.insert(id,url);return;
+        }
         if let BridgeMode::Declared(d) = &self.config.mode {
             tracing::info!(target: "aurora-decky-bridge", stage = "open", declaration = d.id,
                 "declared local connection requested");
@@ -701,33 +780,20 @@ impl Manager {
         } else {
             self.last_identity.as_ref()
         };
-        let verified = match verify_backend(&self.config, expected_identity).await {
-            Err(VerifyError::NotRunning) if self.handles.is_empty() => {
-                // FEX Wine Cellar backend may still be binding 127.0.0.1:8887
-                // right as the plugin view opens or restarts; retry once briefly.
-                tokio::time::sleep(STARTUP_RETRY_DELAY).await;
-                verify_backend(&self.config, None).await
-            }
-            other => other,
-        };
+        let verified=verify_backend(&self.config,expected_identity).await;
         let identity = match verified {
             Ok(identity) => {
                 self.last_identity = Some(identity.clone());
                 identity
             }
-            Err(VerifyError::Changed) => {
-                let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
-                self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+            Err(VerifyError::NotRunning) => {
+                if self.handles.is_empty(){self.last_identity=None;}
+                self.retry_unavailable(id,url).await;
                 return;
             }
             Err(_) => {
-                if self.handles.is_empty() {
-                    self.last_identity = None;
-                }
-                self.health
-                    .on_bridge_status(BridgeStatus::BackendUnavailable, Instant::now());
-                let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                let _=self.output.send(BridgeOutput::Page(page_close(id))).await;
+                self.abort_view(BridgeStatus::BackendChanged,Auth::Denied).await;
                 return;
             }
         };
@@ -837,21 +903,17 @@ impl Manager {
                     Some(HandleState::Open { requests, .. }) => requests.allow(Instant::now()),
                     _ => false,
                 };
-                if !allowed {
-                    return;
-                }
-                let tools = if let Some(root) = self.config.steam_root.clone() {
-                    let snapshot = self.config.tools.clone();
+                if !allowed { return; }
+                let has_root=self.config.steam_root.is_some();
+                let live = if let Some(root) = self.config.steam_root.clone() {
                     tokio::task::spawn_blocking(move || {
-                        wine_cellar::compat_tools_snapshot(snapshot.as_ref(), Some(&root))
+                        wine_cellar::compat_tools_snapshot(None, Some(&root))
                     })
                     .await
                     .ok()
                     .flatten()
-                    .or_else(|| self.config.tools.clone())
-                } else {
-                    self.config.tools.clone()
-                };
+                } else {None};
+                let tools=catalog_readback(has_root,live,self.config.tools.as_ref());
                 let Some(text) = request_state_payload(tools.as_ref()) else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
@@ -869,12 +931,13 @@ impl Manager {
                 };
                 match verified {
                     Ok(identity) => self.last_identity = Some(identity),
-                    Err(VerifyError::Changed) => {
+                    Err(err) if err!=VerifyError::NotRunning => {
                         self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
                         return;
                     }
                     Err(_) => {
                         self.close_handle(id, true).await;
+                        self.health.on_bridge_status(BridgeStatus::BackendUnavailable,Instant::now());
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
                         return;
                     }
@@ -1289,15 +1352,16 @@ impl Manager {
                 self.last_identity = Some(identity.clone());
                 identity
             }
-            Err(VerifyError::Changed) => {
+            Err(err) if err!=VerifyError::NotRunning => {
                 let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                 self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
                 return;
             }
             Err(_) => {
-                self.close_handle(id, true).await;
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
-                return;
+                self.close_handle(id,false).await;
+                if self.handles.is_empty(){self.last_identity=None;}
+                let BridgeMode::Declared(d)=self.config.mode else{return;};
+                self.retry_unavailable(id,d.url.to_owned()).await;return;
             }
         };
         if self.handles.contains_key(&id) {
@@ -1356,6 +1420,7 @@ impl Manager {
     }
 
     async fn close_handle(&mut self, id: u64, notify_page: bool) {
+        self.pending_open.remove(&id);
         let state = self.handles.remove(&id).map(|handle| handle.state);
         if let Some(tx) = self.senders.remove(&id) {
             let _ = tx.try_send(ConnCommand::Close);
@@ -1379,6 +1444,8 @@ impl Manager {
 
     async fn abort_view(&mut self, status: BridgeStatus, auth: Auth) {
         self.auth = auth;
+        self.finish_pending().await;
+        self.config.write_context=None;
         self.health.on_bridge_status(status, Instant::now());
         if self.review.take().is_some() {
             let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
@@ -1692,7 +1759,7 @@ mod tests {
             review: None,
             last_identity: None,
             readonly_verifier_fixture: None,
-            health: wine_cellar::BackendHealthTracker::new(),
+            health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), declared_id_high_water:0,
             conn_tx,
             output: out_tx,
             events: events_tx,
@@ -2307,5 +2374,18 @@ mod tests {
                 reason: wine_cellar::BackendDisconnectReason::BackendChanged
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod wave25_tool_readback {
+    use super::catalog_readback;
+    #[test]
+    fn root_read_error_is_not_a_cached_success(){
+        let old=vec!["old"];let empty=Vec::<&str>::new();
+        assert_eq!(catalog_readback(true,None,Some(&old)),None);
+        assert_eq!(catalog_readback(true,Some(empty.clone()),Some(&old)),Some(empty));
+        assert_eq!(catalog_readback(true,Some(vec!["new"]),Some(&old)),Some(vec!["new"]));
+        assert_eq!(catalog_readback(false,None,Some(&old)),Some(old));
     }
 }

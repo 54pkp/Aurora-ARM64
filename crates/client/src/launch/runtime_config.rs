@@ -1047,56 +1047,119 @@ fn validate_app_config_path(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Load per-app runtime config from `base_dir` (read-only, refuses symlinks, fails safe to defaults).
-pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
-    if app_id == 0 {
-        return AppRuntimeConfig::default();
-    }
-    let path = config_path_in(base_dir, app_id);
-    if validate_app_config_path(&path).is_err() {
-        return AppRuntimeConfig::default();
-    }
-    let Ok(Some(file)) = open_regular_readonly_nofollow(&path) else {
-        return AppRuntimeConfig::default();
-    };
-    let mut bytes = Vec::new();
-    if file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return AppRuntimeConfig::default();
-    }
-    // Tolerate a UTF-8 BOM from external editors, then fail safe to defaults
-    // on any malformed, truncated, or wrong-typed JSON.
-    let payload = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
-    } else {
-        bytes.as_slice()
-    };
-    serde_json::from_slice::<AppRuntimeConfig>(payload)
-        .map(AppRuntimeConfig::sanitized)
-        .unwrap_or_default()
+/// The existing UI selects one driver for Proton/FEX; a caller may also save
+/// separate routes. None inherits the legacy per-title selection. Direct scanout
+/// is intent only, never evidence of a hardware state or an output-power command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PerGameDisplayPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proton_driver: Option<ProtonWaylandPreference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fex_driver: Option<ProtonWaylandPreference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaling: Option<crate::perf_profile::ScalingMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_direct_scanout: Option<bool>,
 }
 
-/// Persist per-app runtime config under `base_dir` using private atomic writes.
-/// Removes the per-app file when all fields return to safe defaults.
-pub fn save_to(base_dir: &Path, app_id: AppId, cfg: &AppRuntimeConfig) -> std::io::Result<()> {
-    if app_id == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "app_id 0 cannot have a per-app runtime config",
-        ));
-    }
-    let normalized = cfg.clone().sanitized();
+impl PerGameDisplayPreferences {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+// A flat envelope keeps v1 JSON and all pre-existing AppRuntimeConfig literals valid.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RuntimeFile {
+    #[serde(flatten)]
+    runtime: AppRuntimeConfig,
+    #[serde(default, skip_serializing_if = "PerGameDisplayPreferences::is_default", deserialize_with = "read_display_field")]
+    display: PerGameDisplayPreferences,
+}
+
+fn read_display_field<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<PerGameDisplayPreferences, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(reader)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+static FILE_UPDATE: Mutex<()> = Mutex::new(());
+static DISPLAY_CACHE: Mutex<BTreeMap<AppId, PerGameDisplayPreferences>> = Mutex::new(BTreeMap::new());
+
+fn read_runtime_file(path: &Path) -> std::io::Result<RuntimeFile> {
+    use std::io::{Error, ErrorKind};
+    validate_app_config_path(path)?;
+    let file = match open_regular_readonly_nofollow(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(Error::from(ErrorKind::InvalidInput)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RuntimeFile::default()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES { return Ok(RuntimeFile::default()); }
+    let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let mut file: RuntimeFile = serde_json::from_slice(payload).unwrap_or_default();
+    file.runtime = file.runtime.sanitized();
+    Ok(file)
+}
+
+/// Read both halves from one snapshot; malformed/oversized JSON fails closed for this app.
+pub fn load_runtime_display_from(base_dir: &Path, app_id: AppId) -> (AppRuntimeConfig, PerGameDisplayPreferences) {
+    if app_id == 0 { return Default::default(); }
+    let file = read_runtime_file(&config_path_in(base_dir, app_id)).unwrap_or_default();
+    (file.runtime, file.display)
+}
+
+pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
+    load_runtime_display_from(base_dir, app_id).0
+}
+
+// Serialize read/modify/replace transactions so legacy resolution/tool writes
+// cannot clobber a concurrent driver/display update (and vice versa).
+fn update_file(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
+    use std::io::{Error, ErrorKind};
+    if app_id == 0 { return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config id")); }
+    let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path_in(base_dir, app_id);
-    validate_app_config_path(&path)?;
-    if normalized.is_default() {
-        return match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        };
+    let mut file = read_runtime_file(&path)?;
+    apply(&mut file);
+    file.runtime = file.runtime.sanitized();
+    if file.runtime.is_default() && file.display.is_default() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    } else {
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        crate::store::write_private(&path, &bytes)?;
     }
-    let json = serde_json::to_vec_pretty(&normalized)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    crate::store::write_private(&path, &json)
+    Ok(file)
+}
+
+/// Atomic full-snapshot save for one app, including driver, resolution, scaling and scanout intent.
+pub fn save_runtime_display_to(base_dir: &Path, app_id: AppId, cfg: &AppRuntimeConfig, display: PerGameDisplayPreferences) -> std::io::Result<()> {
+    update_file(base_dir, app_id, |file| { file.runtime = cfg.clone(); file.display = display; }).map(|_| ())
+}
+
+/// Backwards-compatible runtime-only save: preserves this title's display choices.
+pub fn save_to(base_dir: &Path, app_id: AppId, cfg: &AppRuntimeConfig) -> std::io::Result<()> {
+    update_file(base_dir, app_id, |file| file.runtime = cfg.clone()).map(|_| ())
+}
+
+pub fn display_preferences(app_id: AppId) -> PerGameDisplayPreferences {
+    if app_id == 0 { return Default::default(); }
+    let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.entry(app_id).or_insert_with(|| load_runtime_display_from(&crate::store::config_dir(), app_id).1)
+}
+
+/// Publish a successful *durable* edit to subsequent game-page/launch reads. No power effects.
+pub fn edit_display_preferences(app_id: AppId, edit: impl FnOnce(&mut PerGameDisplayPreferences)) -> std::io::Result<()> {
+    let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = update_file(&crate::store::config_dir(), app_id, |file| edit(&mut file.display))?;
+    cache.insert(app_id, file.display);
+    drop(cache);
+    crate::preferences_changed();
+    Ok(())
 }
 
 /// Read the cached (or lazily loaded) per-app runtime config from Aurora's config directory.
@@ -1148,20 +1211,34 @@ pub(super) fn sync_cached_compat_tool(app_id: AppId, tool: Option<String>) {
 /// Save a complete per-app runtime config under Aurora's local per-app config
 /// and synchronize Aurora's in-memory launch state. Never touches Steam's config.
 pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeConfig> {
-    let normalized = cfg.sanitized();
-    save_to(&crate::store::config_dir(), app_id, &normalized)?;
+    edit_live_runtime(app_id, |file| file.runtime = cfg)
+}
+
+// Keep the cache publication in the same ordering as the durable write. A
+// field-specific setter edits the latest snapshot instead of replacing a stale copy.
+fn edit_live_runtime(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<AppRuntimeConfig> {
+    let mut display_cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = update_file(&crate::store::config_dir(), app_id, |file| {
+        if file.runtime.compat_tool.is_none() {
+            file.runtime.compat_tool = sanitize_tool_name(super::app_proton_in_memory(app_id).as_deref());
+        }
+        edit(file);
+    })?;
+    display_cache.insert(app_id, file.display);
+    publish_saved(app_id, &file.runtime);
+    Ok(file.runtime)
+}
+
+fn publish_saved(app_id: AppId, normalized: &AppRuntimeConfig) {
     cache_lock().insert(app_id, normalized.clone());
     super::set_app_proton(app_id, normalized.compat_tool.clone());
     *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::preferences_changed();
-    Ok(normalized)
 }
 
 /// Update and persist only the per-game compatibility tool override.
 pub fn set_compat_tool(app_id: AppId, tool: Option<String>) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = get(app_id);
-    cfg.compat_tool = sanitize_tool_name(tool.as_deref());
-    save(app_id, cfg)
+    edit_live_runtime(app_id, |file| file.runtime.compat_tool = sanitize_tool_name(tool.as_deref()))
 }
 
 /// Update and persist only Aurora's local per-game resolution override.
@@ -1170,16 +1247,12 @@ pub fn set_resolution_override(
     app_id: AppId,
     resolution: Option<String>,
 ) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = get(app_id);
-    cfg.resolution_override = sanitize_resolution_override(resolution.as_deref());
-    save(app_id, cfg)
+    edit_live_runtime(app_id, |file| file.runtime.resolution_override = sanitize_resolution_override(resolution.as_deref()))
 }
 
 /// Persist the panel choice independently, including when the resolution is automatic.
 pub fn set_apply_resolution_to_internal(app_id: AppId, enabled: bool) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = get(app_id);
-    cfg.apply_resolution_to_internal = enabled;
-    save(app_id, cfg)
+    edit_live_runtime(app_id, |file| file.runtime.apply_resolution_to_internal = enabled)
 }
 
 #[test]
@@ -1197,11 +1270,7 @@ fn w181_resolution_scope_is_local_and_legacy_defaults_to_external() {
 /// automatic selection (`compat_tool = None`) inside `base_dir` while keeping
 /// other local per-game flags intact. Strictly never touches Steam VDF files.
 pub fn reset_compat_preference_in(base_dir: &Path, app_id: AppId) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = load_from(base_dir, app_id);
-    cfg.compat_tool = None;
-    let normalized = cfg.sanitized();
-    save_to(base_dir, app_id, &normalized)?;
-    Ok(normalized)
+    update_file(base_dir, app_id, |file| file.runtime.compat_tool = None).map(|file| file.runtime)
 }
 
 /// Reset Aurora's local per-game compatibility tool override for `app_id` back
@@ -1212,9 +1281,7 @@ pub fn reset_compat_preference(app_id: AppId) -> std::io::Result<AppRuntimeConfi
 
 /// Update and persist only the per-game `AURORA_ARM_GUEST_STEAMCLIENT` opt-in toggle.
 pub fn set_arm_guest_steamclient(app_id: AppId, enabled: bool) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = get(app_id);
-    cfg.arm_guest_steamclient = enabled;
-    save(app_id, cfg)
+    edit_live_runtime(app_id, |file| file.runtime.arm_guest_steamclient = enabled)
 }
 
 /// Whether the user has explicitly opted this game into `AURORA_ARM_GUEST_STEAMCLIENT`.
@@ -1227,18 +1294,14 @@ pub fn arm_guest_steamclient_opted_in(app_id: AppId) -> bool {
 /// On Odin 3 ARM64, also synchronizes the per-title display preference so Xwayland fallback
 /// remains immediately selectable. Never modifies Steam's global config.
 pub fn set_prefer_wayland_proton(app_id: AppId, enabled: bool) -> std::io::Result<AppRuntimeConfig> {
-    let mut cfg = get(app_id);
-    cfg.prefer_wayland_proton = enabled;
-    let saved = save(app_id, cfg)?;
+    let mode = if enabled { ProtonWaylandPreference::PreferWayland } else { ProtonWaylandPreference::UseXwayland };
+    // The legacy toggle and explicit driver are one transaction, not two files.
+    let saved = edit_live_runtime(app_id, |file| {
+        file.runtime.prefer_wayland_proton = enabled;
+        file.display.proton_driver = Some(mode);
+    })?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    super::odin_display::set(
-        app_id,
-        if saved.prefer_wayland_proton {
-            super::odin_display::Choice::PreferWayland
-        } else {
-            super::odin_display::Choice::Xwayland
-        },
-    );
+    super::odin_display::remember_driver(app_id, mode.to_odin_choice());
     Ok(saved)
 }
 
@@ -2873,6 +2936,77 @@ mod tests {
         );
         assert_eq!(detect_binary_from_reader(Cursor::new(b"#!/bin/sh\n")), BinaryKind::LinuxScript);
         assert_eq!(detect_binary_from_reader(Cursor::new(b"not-a-binary")), BinaryKind::Unknown);
+    }
+
+    #[test]
+    fn runtime_display_snapshot_reopens_atomically_and_degrades_per_app() {
+        use crate::perf_profile::ScalingMode;
+        use ProtonWaylandPreference::{PreferWayland, UseXwayland};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let disp = PerGameDisplayPreferences {
+            proton_driver: Some(UseXwayland), fex_driver: Some(PreferWayland),
+            scaling: Some(ScalingMode::Fit), prefer_direct_scanout: Some(false),
+        };
+        let cfg = AppRuntimeConfig { compat_tool: Some("proton-test".into()),
+            resolution_override: Some("1280x720".into()), ..Default::default() };
+        save_runtime_display_to(base, 10, &cfg, disp).unwrap();
+        let neighbor = config_path_in(base, 11);
+        save_runtime_display_to(base, 11, &cfg, disp).unwrap();
+        let neighbor_bytes = std::fs::read(&neighbor).unwrap();
+        assert_eq!(load_runtime_display_from(base, 10), (cfg.clone(), disp));
+        let path = config_path_in(base, 10);
+        let defaults = AppRuntimeConfig::default();
+        save_to(base, 10, &defaults).unwrap();
+        assert!(path.exists());  // A runtime reset must not erase display-only choices.
+        assert_eq!(load_runtime_display_from(base, 10), (defaults.clone(), disp));
+        let json = r#"{"resolution_override":"1920x1080","display":{"scaling":"future_mode"}}"#;
+        std::fs::write(&path, json).unwrap();
+        let legacy = load_runtime_display_from(base, 10);
+        assert_eq!(legacy.0.resolution_override.as_deref(), Some("1920x1080"));
+        assert_eq!(legacy.1, Default::default());
+        std::fs::write(&path, b"{broken").unwrap();
+        assert_eq!(load_runtime_display_from(base, 10), Default::default());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken"); // Read never rewrites.
+        assert!(save_runtime_display_to(base, 0, &cfg, disp).is_err());
+        save_runtime_display_to(base, 10, &defaults, Default::default()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&neighbor).unwrap(), neighbor_bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_atomic_replace_keeps_previous_snapshot_and_cleans_temporary_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let cfg = AppRuntimeConfig { resolution_override: Some("1280x720".into()), ..Default::default() };
+        let original = PerGameDisplayPreferences { prefer_direct_scanout: Some(false), ..Default::default() };
+        save_runtime_display_to(base, 19, &cfg, original).unwrap();
+        let path = config_path_in(base, 19);
+        let bytes = std::fs::read(&path).unwrap();
+        // Permit reads/writes but not rename/delete of this synthetic target.
+        let handle = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let changed = PerGameDisplayPreferences { prefer_direct_scanout: Some(true), ..original };
+        assert!(save_runtime_display_to(base, 19, &cfg, changed).is_err());
+        drop(handle);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(load_runtime_display_from(base, 19), (cfg, original));
+        assert_eq!(std::fs::read_dir(base.join("app-config")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn distinct_legacy_and_display_updates_do_not_lose_either_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let cfg = AppRuntimeConfig { resolution_override: Some("1600x900".into()), ..Default::default() };
+        let display = PerGameDisplayPreferences { prefer_direct_scanout: Some(true), ..Default::default() };
+        std::thread::scope(|scope| {
+            scope.spawn(|| { for _ in 0..8 { save_to(base, 45, &cfg).unwrap(); } });
+            scope.spawn(|| { for _ in 0..8 { update_file(base, 45, |f| f.display = display).unwrap(); } });
+        });
+        assert_eq!(load_runtime_display_from(base, 45), (cfg, display));
+        assert_eq!(std::fs::read_dir(base.join("app-config")).unwrap().count(), 1);
     }
 
     #[test]

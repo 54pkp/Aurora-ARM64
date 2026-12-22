@@ -416,7 +416,7 @@ async fn rejected_verification_closes_the_session_before_dispatch() {
             peer.closed().await;
         });
         assert_eq!(result, Err(Failure::Rejected));
-        assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
+        assert!(matches!(session.next_event().await, Err(Failure::Rejected)));
     })
     .await;
 }
@@ -614,7 +614,7 @@ async fn idle_ping_reload_cancel_and_drop() {
             peer.0.send(Message::Ping(vec![7].into())).await.unwrap();
             assert_eq!(peer.0.next().await.unwrap().unwrap(), Message::Pong(vec![7].into()));
             peer.send(json!({"type":5,"event":event,"args":[NAME,VERSION]})).await;
-            assert!(matches!(session.next_event().await, Err(Failure::Interrupted)));
+            assert!(matches!(session.next_event().await, Err(Failure::Unavailable)));
             peer.closed().await;
         }
         let (session, mut peer) = pair().await;

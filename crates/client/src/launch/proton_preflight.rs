@@ -18,7 +18,7 @@ pub const MISSING_COMPAT_TOOL_SUFFIX: &str =
 // Do not attach the reset action to an invalid identifier or display raw
 // control characters, private paths or excessively long metadata.
 fn displayable_missing_tool(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 256
+    !name.trim().is_empty() && name.chars().take(257).count() <= 256
         && !name.chars().any(char::is_control) && !name.contains(['/', '\\'])
 }
 
@@ -279,6 +279,9 @@ pub enum ToolPreflightError {
         binfmt_status: String,
         detail: String,
     },
+    /// Detected ARM64 tool entry on an x86-64 Linux host; an x86 game
+    /// binary does not make that host-side entry executable.
+    ToolArchMismatch { entry_arch: BinaryArch },
     /// Custom launch options contain invalid syntax (e.g. unclosed quotes or NUL byte).
     InvalidLaunchOptions {
         raw: String,
@@ -294,6 +297,7 @@ impl ToolPreflightError {
             Self::MissingEntryBinary { .. } => "G05.03_ENTRY_MISSING",
             Self::EntryNotExecutable { .. } => "G05.03_ENTRY_NOT_EXECUTABLE",
             Self::MissingArm64TranslationLayer { .. } => "G05.04_ARM64_TRANSLATION_MISSING",
+            Self::ToolArchMismatch { .. } => "G05.04_TOOL_ARCH_MISMATCH",
             Self::InvalidLaunchOptions { .. } => "G05.03_INVALID_LAUNCH_OPTIONS",
         }
     }
@@ -308,7 +312,14 @@ impl ToolPreflightError {
         match self {
             Self::MissingToolDir { tool_name, .. }
             | Self::MissingEntryBinary { tool_name, .. } => format_missing_compat_tool(tool_name),
-            _ => self.to_string(),
+            Self::EntryNotExecutable { .. } =>
+                "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.".into(),
+            Self::MissingArm64TranslationLayer { .. } =>
+                "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool.".into(),
+            Self::ToolArchMismatch { .. } =>
+                "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings.".into(),
+            Self::InvalidLaunchOptions { .. } =>
+                "Invalid launch options. Remove control characters and check paired quotes, or clear the game's custom launch options and retry.".into(),
         }
     }
 
@@ -372,6 +383,10 @@ impl ToolPreflightError {
                 detail,
                 binfmt_status
             ),
+            Self::ToolArchMismatch { entry_arch } => format!(
+                "当前 x86-64 Linux 主机不能直接运行 {} 兼容工具。请在当前游戏的兼容性设置中选择已安装的 x86-64 工具。",
+                entry_arch.label_zh()
+            ),
             Self::InvalidLaunchOptions { reason, .. } => format!(
                 "自定义启动选项语法无效：{}。\n\
                  建议操作：请检查启动选项中的单/双引号是否成对闭合，且不要包含非法控制字符。",
@@ -427,6 +442,10 @@ pub fn validate_compat_tool_launch(
         });
     }
 
+    if input.host_probe.is_linux && input.host_probe.host_arch == HostArch::X86_64
+        && detect_binary_arch(&entry_binary) == BinaryArch::Arm64 {
+        return Err(ToolPreflightError::ToolArchMismatch { entry_arch: BinaryArch::Arm64 });
+    }
     let tool_arch = resolve_tool_arch(
         input.tool_arch,
         &input.tool_name,
@@ -484,6 +503,12 @@ pub fn parse_launch_options(raw: &str) -> Result<ParsedLaunchOptions, ToolPrefli
         });
     }
 
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(ToolPreflightError::InvalidLaunchOptions {
+            raw: raw.to_string(),
+            reason: "启动选项包含控制字符，请删除换行或其他不可见字符后重试".into(),
+        });
+    }
     let tokens = tokenize_launch_options(raw)?;
     if tokens.is_empty() {
         return Ok(ParsedLaunchOptions::default());
@@ -642,6 +667,13 @@ fn resolve_tool_arch(
     tool_dir: &Path,
     entry_binary: &Path,
 ) -> CompatToolArch {
+    // A concrete machine header is stronger evidence than a marketing
+    // name or a broad install-directory hint. Scripts still use layout hints.
+    match detect_binary_arch(entry_binary) {
+        BinaryArch::Arm64 => return CompatToolArch::Arm64Native,
+        BinaryArch::X86 | BinaryArch::X86_64 => return CompatToolArch::X86,
+        BinaryArch::Unknown => {}
+    }
     if declared != CompatToolArch::Auto {
         return declared;
     }
@@ -650,8 +682,7 @@ fn resolve_tool_arch(
     let looks_arm64 = lower.contains("arm64")
         || lower.contains("aarch64")
         || tool_dir.join("files/bin-arm64/wine").is_file()
-        || tool_dir.join("files/lib/wine/aarch64-unix").is_dir()
-        || detect_binary_arch(entry_binary) == BinaryArch::Arm64;
+        || tool_dir.join("files/lib/wine/aarch64-unix").is_dir();
 
     if looks_arm64 {
         CompatToolArch::Arm64Native
@@ -1406,6 +1437,38 @@ mod tests {
             .expect("ARM64-native Proton should not require host FEX");
         assert_eq!(report.tool_arch, CompatToolArch::Arm64Native);
         assert_eq!(report.translation, TranslationStatus::Arm64NativeTool);
+    }
+
+    #[test]
+    fn concrete_tool_arch_beats_label_and_produces_local_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool_dir = tmp.path().join("ARM64 Custom");
+        let entry = tool_dir.join("proton");
+        create_file(&entry, &fake_elf(0x003e), true);
+        assert_eq!(resolve_tool_arch(CompatToolArch::Auto, "ARM64", &tool_dir, &entry), CompatToolArch::X86);
+        create_file(&entry, &fake_elf(0x00b7), true);
+        let mut input = ToolPreflightInput::new("x86 Custom", &tool_dir);
+        input.host_probe = x86_64_host_probe();
+        let err = validate_compat_tool_launch(&input).unwrap_err();
+        assert_eq!(err.code(), "G05.04_TOOL_ARCH_MISMATCH");
+        assert!(err.ui_message().contains("x86-64"));
+        assert!(missing_compat_tool_name(&err.ui_message()).is_none());
+        assert!(!err.ui_message().contains("Steam"));
+    }
+
+    #[test]
+    fn preflight_options_and_unicode_labels_keep_distinct_actions() {
+        let name = "測".repeat(120);
+        assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(&name)), Some(name.as_str()));
+        for raw in ["TOKEN=private\n--arg", "--one\u{7f}two", "--key='private"] {
+            let err = parse_launch_options(raw).unwrap_err();
+            let diagnostic = err.ui_message();
+            assert!(diagnostic.contains("launch options"));
+            assert!(!diagnostic.contains("private"));
+            assert!(missing_compat_tool_name(&diagnostic).is_none());
+            assert!(!diagnostic.contains("Steam"));
+        }
+        assert!(parse_launch_options("--foo\tbar").is_ok());
     }
 
     #[test]

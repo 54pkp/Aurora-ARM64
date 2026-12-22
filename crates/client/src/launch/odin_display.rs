@@ -92,11 +92,31 @@ pub fn save() -> BTreeMap<AppId, Choice> {
     PREFERENCES.lock().unwrap().clone()
 }
 
+fn legacy_choice(id: AppId) -> Choice {
+    PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied().unwrap_or_default()
+}
+
+fn driver_for(prefs: super::runtime_config::PerGameDisplayPreferences, proton: bool, legacy: Choice) -> Choice {
+    let route = if proton { prefs.proton_driver } else { prefs.fex_driver };
+    route.map(|r| r.to_odin_choice()).unwrap_or(legacy)
+}
+
 pub fn choice(id: AppId) -> Choice {
-    PREFERENCES.lock().unwrap().get(&id).copied().unwrap_or_default()
+    driver_for(super::runtime_config::display_preferences(id), true, legacy_choice(id))
 }
 
 pub fn set(id: AppId, value: Choice) {
+    let driver = super::runtime_config::ProtonWaylandPreference::from_odin_choice(value);
+    if super::runtime_config::edit_display_preferences(id, |p| {
+        p.proton_driver = Some(driver);
+        p.fex_driver = Some(driver);
+    }).is_ok() {
+        remember_driver(id, value);
+    }
+}
+
+// Compatibility mirror for old preferences readers. Never publish a failed durable edit.
+pub(super) fn remember_driver(id: AppId, value: Choice) {
     if id == 0 {
         return;
     }
@@ -582,14 +602,27 @@ fn child_display_disabled(cmd: &Command, opts: &UserOptions, route: Choice) -> b
         .unwrap_or(false)
 }
 
+// Child-scoped Gamescope hint only; no compositor, monitor, DPMS or global mutations.
+fn apply_scaling_preference(cmd: &mut Command, scaling: Option<crate::perf_profile::ScalingMode>, reserved: impl Fn(&str) -> bool) {
+    const KEY: &str = "AURORA_PERF_SCALING_MODE";
+    if let Some(value) = scaling.and_then(|s| s.as_env_value())
+        && !reserved(KEY) && !cmd.get_envs().any(|(k, _)| k == KEY) {
+        cmd.env(KEY, value);
+    }
+}
+
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
     let session = current_session();
     apply_session_wsi_policy(cmd, session, env::var_os(GAMESCOPE_WSI).as_deref());
-    let route = choice(app.app_id);
-    if app.app_id == 0
-        || route == Choice::Unchanged
+    if app.app_id == 0 || session != DisplaySession::OdinWayland { return; }
+    let prefs = super::runtime_config::display_preferences(app.app_id);
+    let route = driver_for(prefs, plan.proton_dir().is_some(), legacy_choice(app.app_id));
+    let user_reserved = |key: &str| opts.env.iter().any(|(k, _)| k == key)
+        || opts.wrapper.iter().any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key));
+    apply_scaling_preference(cmd, prefs.scaling, |k| user_reserved(k) || env::var_os(k).is_some());
+    // prefer_direct_scanout is a preference, not a license to reconfigure an output.
+    if route == Choice::Unchanged
         || child_display_disabled(cmd, opts, route)
-        || session != DisplaySession::OdinWayland
         || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
     {
         return;
@@ -601,13 +634,6 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
         .then(fex_profile)
         .flatten();
     let set: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
-    let user_reserved = |key: &str| {
-        opts.env.iter().any(|(k, _)| k == key)
-            || opts
-                .wrapper
-                .iter()
-                .any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key))
-    };
     isolate_swapchain_env(cmd, route, user_reserved);
     let reserved = |key: &str| set.iter().any(|k| k == key) || env::var_os(key).is_some() || user_reserved(key);
     if is_arm64_native {
@@ -744,6 +770,30 @@ mod tests {
             }
         }
         assert!(config(Choice::Unchanged, s, None, &[]).is_empty());
+    }
+
+    #[test]
+    fn per_game_drivers_and_scaling_are_child_scoped_not_output_commands() {
+        use super::super::runtime_config::{PerGameDisplayPreferences, ProtonWaylandPreference};
+        use crate::perf_profile::ScalingMode;
+        let prefs = PerGameDisplayPreferences {
+            proton_driver: Some(ProtonWaylandPreference::UseXwayland),
+            fex_driver: Some(ProtonWaylandPreference::PreferWayland),
+            scaling: Some(ScalingMode::Fit), prefer_direct_scanout: Some(true),
+        };
+        assert_eq!(driver_for(prefs, true, Choice::Unchanged), Choice::Xwayland);
+        assert_eq!(driver_for(prefs, false, Choice::Unchanged), Choice::PreferWayland);
+        assert_eq!(driver_for(Default::default(), false, Choice::Unchanged), Choice::Unchanged);
+        let mut child = Command::new("not-run");
+        apply_scaling_preference(&mut child, prefs.scaling, |_| false);
+        assert_eq!(child.get_envs().count(), 1);
+        let (k,v) = child.get_envs().next().unwrap();
+        assert_eq!(k, "AURORA_PERF_SCALING_MODE"); assert_eq!(v, Some(OsStr::new("fit")));
+        apply_scaling_preference(&mut child, Some(ScalingMode::Stretch), |_| false);
+        assert_eq!(child.get_envs().next().unwrap().1, Some(OsStr::new("fit")));
+        let mut plain = Command::new("not-run");
+        apply_scaling_preference(&mut plain, prefs.scaling, |_| true);
+        assert_eq!(plain.get_envs().count(), 0);
     }
 
     #[test]

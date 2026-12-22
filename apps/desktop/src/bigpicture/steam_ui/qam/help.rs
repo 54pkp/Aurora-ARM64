@@ -167,6 +167,16 @@ fn chevrons(p: &egui::Painter, x: f32, y: f32, s: f32) {
     }
 }
 
+fn help_label(p: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(), w::font(SpTypography::FIELD_LABEL * scale),
+        SpPalette::HIGH_EMPHASIS, width.max(1.0),
+    );
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
 /// Content-only renderer. Returns the end of its viewport content, never an
 /// action; button/pointer presses on these rows have no command consumer.
 #[allow(clippy::too_many_arguments)]
@@ -200,7 +210,29 @@ pub(crate) fn draw_help(
         return y;
     }
     for row in rows(model).into_iter().filter(|row| row.enabled) {
-        let row_h = paint::row_height(52.0, s);
+        let width = end_x - span.min;
+        let pad = (10.0 * s).min(width * 0.08);
+        let inner_w = (width - 2.0 * pad).max(1.0);
+        let glyph_s = s.min(inner_w / 140.0);
+        let badge_h = 23.0 * glyph_s;
+        let guide_w = guide_width(&body, model.family, badge_h, glyph_s);
+        let glyph_w = glyphs::measure_glyph(&body, row.glyph, model.family, badge_h, glyph_s);
+        let chord_w = guide_w + 16.0 * glyph_s + glyph_w
+            + if row.glyph == SteamGlyph::LStick { 10.0 * glyph_s } else { 0.0 };
+        let hold = row.hold_ms.map(|ms| body.layout_no_wrap(
+            format!("{ms} ms"), w::font(10.0 * glyph_s), SpPalette::LABEL_SUBTEXT,
+        ));
+        let group_w = chord_w.max(hold.as_ref().map_or(0.0, |g| g.size().x));
+        let group_h = badge_h + hold.as_ref().map_or(0.0, |g| 3.0 * glyph_s + g.size().y);
+        let inline_w = inner_w - group_w - pad;
+        // Budget an actual text column, or put the complete caption underneath.
+        // Measure the same galley we paint: no guessed height or two-line cutoff.
+        let stacked = inline_w < 88.0 * s;
+        let label_w = if stacked { inner_w } else { inline_w };
+        let label = help_label(&body, row.label, label_w, s);
+        let content_h = if stacked { group_h + 5.0*s + label.size().y }
+            else { group_h.max(label.size().y) };
+        let row_h = paint::row_height(52.0, s).max(content_h + 12.0*s);
         let rect = Rect::from_min_max(pos2(span.min, y), pos2(end_x, y + row_h));
         let hit = focus.item(
             ui,
@@ -225,47 +257,33 @@ pub(crate) fn draw_help(
             divider,
         );
 
-        let badge_h = (23.0 * s).min(rect.width() * 0.17).max(1.0);
-        let guide_w = guide_width(&p, model.family, badge_h, s);
-        let glyph_w = glyphs::measure_glyph(&p, row.glyph, model.family, badge_h, s);
-        let mut x = rect.left() + 10.0 * s;
-        let badge_y = rect.center().y - if row.hold_ms.is_some() { 5.0 * s } else { 0.0 };
+        let group_x = rect.left() + pad;
+        let content_top = rect.center().y - 0.5 * content_h;
+        let group_y = if stacked { content_top } else { rect.center().y - group_h * 0.5 };
+        let mut x = group_x + (group_w - chord_w) * 0.5;
+        let badge_y = group_y + badge_h * 0.5;
         let guide =
             Rect::from_center_size(pos2(x + guide_w * 0.5, badge_y), vec2(guide_w, badge_h));
-        paint_guide(&p, guide, model.family, s);
-        x = guide.right() + 8.0 * s;
+        paint_guide(&p, guide, model.family, glyph_s);
+        x = guide.right() + 8.0 * glyph_s;
         let plus_center = Pos2::new(x, badge_y);
-        let plus_stroke = Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_LABEL);
-        for arm in [vec2(3.0 * s, 0.0), vec2(0.0, 3.0 * s)] {
+        let plus_stroke = Stroke::new(glyph_s.max(1.0), SpPalette::FIELD_LABEL);
+        for arm in [vec2(3.0 * glyph_s, 0.0), vec2(0.0, 3.0 * glyph_s)] {
             p.line_segment([plus_center - arm, plus_center + arm], plus_stroke);
         }
-        x += 8.0 * s;
+        x += 8.0 * glyph_s;
         let key = Rect::from_center_size(pos2(x + glyph_w * 0.5, badge_y), vec2(glyph_w, badge_h));
-        glyphs::paint_glyph(&p, key, row.glyph, model.family, GlyphStyle::FooterLight, s);
-        x = key.right();
+        glyphs::paint_glyph(&p, key, row.glyph, model.family, GlyphStyle::FooterLight, glyph_s);
         if row.glyph == SteamGlyph::LStick {
-            chevrons(&p, x + 5.0 * s, badge_y, s);
-            x += 10.0 * s;
+            chevrons(&p, key.right() + 5.0 * glyph_s, badge_y, glyph_s);
         }
-        if let Some(hold) = row.hold_ms {
-            p.text(
-                pos2((guide.left() + key.right()) * 0.5, key.bottom() + 3.0 * s),
-                Align2::CENTER_TOP,
-                format!("{hold} ms"),
-                w::font(10.0 * s),
-                SpPalette::LABEL_SUBTEXT,
-            );
+        if let Some(hold) = hold {
+            p.galley(pos2(group_x + (group_w - hold.size().x) * 0.5, key.bottom() + 3.0 * glyph_s),
+                hold, SpPalette::LABEL_SUBTEXT);
         }
-        x += 10.0 * s;
-        paint::wrapped(
-            &p,
-            pos2(x, rect.top() + 7.0 * s),
-            row.label,
-            w::font(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS,
-            (rect.right() - 10.0 * s - x).max(1.0),
-            2,
-        );
+        let label_at = if stacked { pos2(group_x, group_y + group_h + 5.0*s) }
+            else { pos2(group_x + group_w + pad, rect.center().y - label.size().y * 0.5) };
+        p.galley(label_at, label, SpPalette::HIGH_EMPHASIS);
     }
     y
 }
@@ -299,6 +317,25 @@ mod tests {
             Shape::Vec(children) => children.iter().any(|child| has_text(child, text)),
             _ => false,
         }
+    }
+
+    #[test]
+    fn wave25_help_bilingual_labels_wrap_entire_text_at_narrow_and_wide_widths() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let _out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.5] {
+                for width in [86.0, 165.0, 340.0] {
+                    for text in ["Open the in-game menu using the controller shortcut",
+                        "按住控制器快捷键打开游戏内菜单并返回焦点"] {
+                        let g = help_label(ui.painter(), text, width, s);
+                        assert_eq!(g.text(), text);
+                        assert!(!g.elided && g.size().x <= width + 1.0);
+                        assert!(g.size().y > 0.0);
+                    }
+                }
+            }
+        });
     }
 
     #[test]

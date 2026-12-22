@@ -58,7 +58,6 @@ pub(crate) fn label(key: &str) -> &str {
 pub(crate) struct Update {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     target: Option<client::download::odin::Target>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     owner: model::SteamId,
     id: AppId,
     language: String,
@@ -111,7 +110,6 @@ impl Update {
         Some(Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             owner: 0,
             id: game.app_id,
             language: canonical,
@@ -122,6 +120,12 @@ impl Update {
             previous: state.installed_language.clone(),
             depots,
         })
+    }
+
+    // A review is not a download capability. Revalidate the exact account and
+    // mounted installation at the only point that constructs an Install command.
+    fn can_download(&self, online: bool, viewer: Option<model::SteamId>, current: Option<&Self>) -> bool {
+        online && self.owner != 0 && viewer == Some(self.owner) && current == Some(self)
     }
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
@@ -267,18 +271,15 @@ fn lang_row(
 }
 
 fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, busy: bool) -> Option<Update> {
-    if busy || f.app.demo || !f.app.state.online() || super::identity::viewer(&f.app.state).is_none() || language.is_empty() {
+    let owner = super::identity::viewer(&f.app.state)?;
+    if busy || f.app.demo || language.is_empty() {
         return None;
     }
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
-    let plan = Update::plan(app, game, language, &bp.manage);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let plan = plan.map(|mut update| {
-        update.owner = f.app.state.steam_id;
-        update
-    });
-    plan
+    let mut plan = Update::plan(app, game, language, &bp.manage)?;
+    plan.owner = owner;
+    Some(plan)
 }
 
 // Retain one presentation stamp, never the labels or another game's rows.
@@ -394,7 +395,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             rect,
             icons::DOWNLOAD,
             &t!("Update to use {language}", language = label(&update.language)),
-            "",
+            t!("Preview"),
             true,
         );
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
@@ -486,6 +487,12 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
     let mut y = top + 24.0 * s;
     let id = update.id;
+    let viewer = super::identity::viewer(&f.app.state);
+    if viewer != Some(update.owner) || update.owner == 0 {
+        // Do not render a previous account's captured installation path.
+        bp.back(f.now);
+        return 0.0;
+    }
     let title = f
         .app
         .state
@@ -520,13 +527,31 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     paragraph(ui, f, &mut y, width, &new);
     paragraph(ui, f, &mut y, width, &update.library.display().to_string());
     let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
-    let rows = visit.with((&update.language, &update.library, &update.branch, update.installed_build, update.target_build));
+    let online = f.app.state.online();
+    let eligible = update.can_download(online, viewer, Some(&update));
+    let rows = visit.with((&update.language, &update.library, &update.branch, update.installed_build, update.target_build, eligible));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
+    if !can_act && ui.is_enabled() && super::handoff::focused(ui.ctx())
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog {
+        bp.focus.current = Some(cancel);
+    }
     let row_h = (56.0 * s).max(44.0);
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let cancel_hit = lang_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "", false);
+    if !eligible {
+        // Do not register an affirmative focus target while offline or signed out.
+        if cancel_hit.activated && !bp.focus.moved && can_act { bp.back(f.now); }
+        y += row_h + (10.0 * s).max(6.0);
+        let reason = if !online {
+            t!("Preview only. Reconnect to download this language update.")
+        } else {
+            t!("The game or its installation has changed. Return to the game and try again.")
+        };
+        paragraph(ui, f, &mut y, width, reason);
+        return y - top + 22.0 * s;
+    }
     let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
     let already_focused = bp.focus.current == Some(accept);
     let accept_hit = lang_row(
@@ -565,7 +590,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             plan.target = Some(target.clone());
             Some(plan)
         });
-        let valid = current.as_ref() == Some(&update);
+        let valid = update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref());
         if valid {
             f.app
                 .client
@@ -697,6 +722,24 @@ mod tests {
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
         assert!(Update::plan(&app, &game, "schinese", &read(&game)).is_none());
         assert!(!card.exists() && !root.exists());
+    }
+
+    #[test]
+    fn language_review_is_preview_only_until_exact_online_receipt_matches() {
+        let reviewed = Update {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
+            branch: "public".into(), installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
+        };
+        let moved = Update { library: PathBuf::from("card-b"), ..reviewed.clone() };
+        assert!(!reviewed.can_download(false, Some(11), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, None, Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(12), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(11), Some(&moved)));
+        assert!(!reviewed.can_download(true, Some(11), None));
+        assert!(reviewed.can_download(true, Some(11), Some(&reviewed)));
+        assert_eq!(reviewed.request(std::path::Path::new("internal")).library, reviewed.library);
     }
 
     #[test]

@@ -12,18 +12,20 @@ def package_dir(root, name):
     return root / ("apps/desktop" if name == "aurora" else "crates/" + name)
 
 
-def output_path(root, name, exe):
+def output_path(root, name, exe, profile="release"):
     # Cargo can use either the shared deps layout or a per-unit output directory.
     # Match the unit hash twice so a different unit's directory is not accepted.
     leaf = Path(exe)
     match = re.fullmatch(re.escape(name) + r"-([0-9a-f]{16})", leaf.name)
     if not match:
         return False
-    base = root / "target/release"
+    if profile not in ("debug", "release"):
+        return False
+    base = root / "target" / profile
     return leaf.parent in {base / "deps", base / "build" / name / match[1] / "out"}
 
 
-def artifacts(lines, root):
+def artifacts(lines, root, profile="release"):
     found = {}
     done = False
     for raw in lines:
@@ -59,7 +61,7 @@ def artifacts(lines, root):
                 and message["package_id"].startswith("path+" + folder.as_uri() + "#")
                 and isinstance(message["features"], list) and "odin-standalone" not in message["features"]
                 and isinstance(exe, str) and isinstance(message["filenames"], list) and exe in message["filenames"]
-                and output_path(root, name, exe)):
+                and output_path(root, name, exe, profile)):
             raise ValueError("unrecognized unit-test artifact")
         found[name] = exe
     if not done or found.keys() != PACKAGES:
@@ -81,7 +83,7 @@ def select(root, table, suite, args):
 def main(manifest, suite, *args):
     root = Path.cwd()
     with open(manifest, "rb") as stream:
-        table = artifacts(stream, root)
+        table = artifacts(stream, root, os.environ.get("ODIN3_TEST_PROFILE", "release"))
     for path in table.values():
         exe = Path(path)
         if exe.resolve(strict=True) != exe or not exe.is_file() or not os.access(exe, os.X_OK):

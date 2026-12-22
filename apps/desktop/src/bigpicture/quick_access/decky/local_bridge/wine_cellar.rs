@@ -128,6 +128,7 @@ pub(super) enum BackendConnectionState {
 pub(super) struct BackendHealthTracker {
     state: BackendConnectionState,
     last_transition: Option<Instant>,
+    consecutive_outage_failures:u8,
 }
 
 impl BackendHealthTracker {
@@ -159,7 +160,7 @@ impl BackendHealthTracker {
     pub(super) fn on_connected(&mut self, now: Instant) -> bool {
         if matches!(
             self.state,
-            BackendConnectionState::HaltedUnrecoverable { .. }
+            BackendConnectionState::HaltedUnrecoverable { .. }|BackendConnectionState::RetryExhausted{..}
         ) {
             return false;
         }
@@ -193,6 +194,9 @@ impl BackendHealthTracker {
         {
             return self.state;
         }
+        // A handshake immediately followed by another drop is still the
+        // same outage. An actually stable session earns a new budget.
+        let stable=self.is_connected() && self.last_transition.is_some_and(|t|now.saturating_duration_since(t)>=MAX_RETRY_BACKOFF);
         self.last_transition = Some(now);
         if !reason.is_recoverable() {
             self.state = BackendConnectionState::HaltedUnrecoverable { reason };
@@ -202,11 +206,11 @@ impl BackendHealthTracker {
         let prev_attempts = match self.state {
             BackendConnectionState::RecoverableOffline { attempts, .. }
             | BackendConnectionState::RetryExhausted { attempts, .. } => attempts,
-            BackendConnectionState::Disconnected
-            | BackendConnectionState::Connected
-            | BackendConnectionState::HaltedUnrecoverable { .. } => 0,
+            BackendConnectionState::Connected if !stable=>self.consecutive_outage_failures,
+            _=>0,
         };
         let next_attempts = prev_attempts.saturating_add(1).min(MAX_AUTO_RETRIES);
+        self.consecutive_outage_failures=next_attempts;
         if next_attempts >= MAX_AUTO_RETRIES {
             self.state = BackendConnectionState::RetryExhausted {
                 reason,
@@ -262,8 +266,19 @@ impl BackendHealthTracker {
             .is_none_or(|t| now.saturating_duration_since(t) >= next_retry_after)
     }
 
+    /// Only the owner of a pending page socket can schedule a real retry.
+    /// Repeated opens must not renew the deadline or replenish the budget.
+    pub(super) fn retry_deadline(&self)->Option<Instant>{
+        match self.state {
+            BackendConnectionState::RecoverableOffline{next_retry_after,..} =>
+                self.last_transition?.checked_add(next_retry_after),
+            _=>None
+        }
+    }
+
     /// Allow an explicit user-initiated refresh/reopen to reset retry budget after
     /// `RecoverableOffline` or `RetryExhausted`. Never bypasses `HaltedUnrecoverable`.
+    #[cfg(test)] // A real native reopen creates a new Manager, not an in-page reset.
     pub(super) fn reset_for_manual_retry(&mut self) -> bool {
         if matches!(
             self.state,
@@ -272,6 +287,7 @@ impl BackendHealthTracker {
             return false;
         }
         self.state = BackendConnectionState::Disconnected;
+        self.consecutive_outage_failures=0;
         self.last_transition = None;
         true
     }
@@ -726,7 +742,9 @@ pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, C
 
     let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
     let entries = fs::read_dir(&compat_root).map_err(|e| CompatWriteError::IoFailed(e.to_string()))?;
-    for entry in entries.flatten().take(protocol::MAX_TOOLS) {
+    for entry in entries.take(protocol::MAX_TOOLS + 1) {
+        if raw_entries.len() == protocol::MAX_TOOLS { return Err(CompatWriteError::UnverifiedCompatRoot); }
+        let entry=entry.map_err(|_| CompatWriteError::UnverifiedCompatRoot)?;
         let leaf = entry.file_name().to_string_lossy().into_owned();
         raw_entries.push((leaf, entry.path()));
     }
@@ -860,9 +878,13 @@ pub(super) fn compat_tools_snapshot(
         return None;
     }
     let snapshot_verified = snapshot_tools.is_some_and(Value::is_array);
-    let root_verified = steam_root.is_some_and(|root| {
-        verified_compat_tools_dir(root).is_ok() || root.join("steamapps").is_dir()
-    });
+    let root_verified=if let Some(root)=steam_root {
+        // Never display a stale snapshot as local discovery. Invalid/missing
+        // directories, unreadable entries and incomplete scans are diagnostics.
+        let audit=scan_compat_tool_dir(root).ok()?;
+        if !audit.rejected_entries.is_empty(){return None;}
+        true
+    }else{false};
     if !snapshot_verified && !root_verified {
         return None;
     }
@@ -2404,5 +2426,30 @@ mod tests {
             .expect_err("invalid tool name must fail");
         let zh_control = err_control.actionable_warning_for(i18n::Lang::SimplifiedChinese);
         assert!(notification_envelope(&zh_control).is_some());
+    }
+}
+
+#[cfg(test)]
+mod wave25_backoff {
+    use super::*;
+    #[test]
+    fn duplicate_notices_never_extend_deadlines_and_flapping_has_a_hard_stop(){
+        let mut h=BackendHealthTracker::new();let mut now=Instant::now();
+        for attempt in 1..=MAX_AUTO_RETRIES {
+            let offline=h.on_disconnect(BackendDisconnectReason::Disconnected,now);
+            if attempt==MAX_AUTO_RETRIES {assert!(matches!(offline,BackendConnectionState::RetryExhausted{..}));break;}
+            let deadline=h.retry_deadline().unwrap();assert_eq!(h.on_disconnect(BackendDisconnectReason::Disconnected,now),offline);
+            assert_eq!(h.retry_deadline(),Some(deadline));assert!(!h.can_auto_retry(now));
+            assert!(h.can_auto_retry(deadline));assert!(h.on_connected(deadline));now=deadline+Duration::from_millis(1);
+        }
+        assert!(h.retry_deadline().is_none());assert!(!h.on_connected(now+Duration::from_secs(60)));
+    }
+    #[test]
+    fn only_a_stable_handshake_resets_budget_and_identity_faults_never_retry(){
+        let mut h=BackendHealthTracker::new();let a=Instant::now();h.on_disconnect(BackendDisconnectReason::BackendUnavailable,a);
+        let b=h.retry_deadline().unwrap();h.on_connected(b);
+        assert!(matches!(h.on_disconnect(BackendDisconnectReason::Disconnected,b+MAX_RETRY_BACKOFF),BackendConnectionState::RecoverableOffline{attempts:1,..}));
+        h.on_disconnect(BackendDisconnectReason::BackendChanged,b+MAX_RETRY_BACKOFF);
+        assert!(!h.is_retryable());assert!(!h.reset_for_manual_retry());
     }
 }

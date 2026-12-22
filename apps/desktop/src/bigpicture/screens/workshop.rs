@@ -182,12 +182,13 @@ struct DependencyLink {
 struct LocalInventory {
     installed: BTreeSet<u64>,
     entries: BTreeSet<u64>,
+    incomplete: bool,
 }
 
 impl LocalInventory {
     fn state(&self, id: u64) -> Option<bool> {
         if self.installed.contains(&id) { Some(true) }
-        else if !self.entries.contains(&id) { Some(false) }
+        else if !self.incomplete && !self.entries.contains(&id) { Some(false) }
         else { None } // Present by name but not verified by the Workshop record.
     }
 
@@ -239,7 +240,7 @@ impl LocalInventory {
     }
 
     fn after_delete_at(library: &Path, app: AppId, record: &Path) -> Option<Self> {
-        let mut after = Self::scan_at(library, app, record)?;
+        let mut after = Self::scan_at(library, app, Some(record))?;
         let meta = std::fs::symlink_metadata(&record).ok()?;
         if !meta.is_file() || !Self::plain(&meta) || meta.len() > 8 * 1024 * 1024 { return None; }
         use std::io::Read;
@@ -252,49 +253,13 @@ impl LocalInventory {
     }
 
     fn scan(library: &Path, app: AppId) -> Option<Self> {
-        let record = client::workshop::workshop_record_path(library, app)?;
-        Self::scan_at(library, app, &record)
+        let record = client::workshop::workshop_record_path(library, app);
+        Self::scan_at(library, app, record.as_deref())
     }
 
-    fn scan_at(library: &Path, app: AppId, record: &Path) -> Option<Self> {
-        use std::{fs, io::{ErrorKind, Read}};
-        const MAX_ENTRIES: usize = 32_768;
-        const MAX_RECORD: u64 = 8 * 1024 * 1024;
-        if app == 0 || !library.is_absolute() { return None; }
-        let mut dir = library.join("steamapps");
-        for path in [library, dir.as_path()] {
-            let meta = fs::symlink_metadata(path).ok()?;
-            if !Self::plain(&meta) || !meta.is_dir() { return None; }
-        }
-        // Distinguish a missing content tree in a known library from an
-        // unreadable/offline library. Never search other games or libraries.
-        for leaf in ["workshop", "content", &app.to_string()] {
-            dir.push(leaf);
-            match fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() && Self::plain(&m) => (),
-                Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::default()),
-                _ => return None,
-            }
-        }
-        let mut observed = Self::default();
-        let mut directories = BTreeSet::new();
-        for (i, entry) in fs::read_dir(&dir).ok()?.enumerate() {
-            if i >= MAX_ENTRIES { return None; }
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
-            if id == 0 || name.to_str() != Some(id.to_string().as_str()) { continue; }
-            observed.entries.insert(id);
-            if entry.file_type().ok()?.is_dir() { directories.insert(id); }
-        }
-        if fs::symlink_metadata(record).is_ok_and(|m| m.is_file() && Self::plain(&m) && m.len() <= MAX_RECORD) {
-            let mut raw = String::new();
-            fs::File::open(record).ok()?.take(MAX_RECORD + 1).read_to_string(&mut raw).ok()?;
-            if raw.len() as u64 > MAX_RECORD { return None; }
-            let verified = Self::saved_record_ids(&raw, app)?;
-            observed.installed = directories.intersection(&verified).copied().collect();
-        }
-        Some(observed)
+    fn scan_at(library: &Path, app: AppId, record: Option<&Path>) -> Option<Self> {
+        let view = client::workshop::read_workshop_inventory(library, app, record)?;
+        Some(Self { installed: view.installed, entries: view.entries, incomplete: view.incomplete })
     }
 }
 
@@ -430,6 +395,7 @@ pub(crate) struct History {
     errors: ReadCache<AppId, bool, 32>,
     blocked: ReadCache<(AppId, u64), (), 96>,
     list_anchor: Option<ListAnchor>,
+    local_page: u32,
     dependency: Option<DependencyLink>,
     dependency_path: Vec<u64>,
     restore_on_list: bool,
@@ -794,6 +760,7 @@ impl History {
             return;
         }
         self.catalog_app = app;
+        self.local_page = 1;
         self.search_text.clear();
         self.submitted_search.clear();
         self.search_osk_open = false;
@@ -1142,7 +1109,14 @@ impl History {
             })
             .collect();
         ids.sort_unstable();
-        ids.into_iter().map(|(_, id)| id).collect()
+        let mut ordered: Vec<_> = ids.into_iter().map(|(_, id)| id).collect();
+        if let Some(disk) = self.local_inventory.snapshot(app) {
+            let listed: BTreeSet<_> = ordered.iter().copied().collect();
+            ordered.extend(disk.installed.iter().copied().filter(|id| !listed.contains(id)
+                && *id != UNSUBSCRIBE_REVIEW && !self.blocked.contains_key(&(app, *id))
+                && !self.items.get(id).is_some_and(|r| r.app != app)));
+        }
+        ordered
     }
 
     fn visible_dependencies(&self, app: AppId, parent: u64) -> impl Iterator<Item = (u64, &str)> {
@@ -1177,7 +1151,8 @@ impl History {
                     (Some(true), Some(true)) => t!("Subscribed and installed locally"),
                     (Some(true), None) => t!("Subscribed; local installation unconfirmed"),
                     (None, Some(false)) => t!("Not installed locally; subscription unknown"),
-                    (None, _) => cached.map_or(t!("Details not cached"), Record::summary),
+                    (None, Some(true)) => t!("Installed locally"),
+                    (None, None) => cached.map_or(t!("Details not cached"), Record::summary),
                 };
                 (child, label, state)
             })
@@ -1722,17 +1697,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
 
-    if let Some(id) = selected {
-        bp.workshop.search_osk_open = false;
-        sync_dependency_path(bp, owner, app);
-        // Observe only the selected installation in a healthy library. Even a
-        // leaf item needs pre-delete evidence; no other installation is probed.
+    // This local inventory is not a subscription list. Bind it to the
+    // selected healthy installation, including on the History tab offline.
+    if selected.is_some() || bp.workshop.active_tab != WorkshopTab::Browse {
         let mut copies = f.app.local.games.iter().filter(|game| game.app_id == app).map(|game| &game.library);
         let library = copies.next().filter(|library| library.is_absolute()
             && copies.all(|other| other == *library) && f.app.local.libraries.contains(*library)
             && !f.app.local.incomplete_scans.contains(*library)).map(PathBuf::as_path);
         bp.workshop.local_inventory.observe(ui.ctx(), app, library);
         bp.workshop.refresh_verified_deletions(app);
+    }
+    if let Some(id) = selected {
+        bp.workshop.search_osk_open = false;
+        sync_dependency_path(bp, owner, app);
         if online && bp.workshop.detail_requested.insert((app, id)) {
             f.app.client.send(Command::Hub(hub::Request::Item {
                 file_id: id,
@@ -1775,7 +1752,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .or_else(|| catalog.as_ref().map(|c| clean_description(&c.description)))
             .unwrap_or_default();
 
-        if detail.is_none() && catalog.is_none() && dependency.is_none() {
+        let installed = bp.workshop.local_inventory.snapshot(app).and_then(|disk| disk.state(id));
+        if detail.is_none() && catalog.is_none() && dependency.is_none() && installed != Some(true) {
             caption(ui, f, &mut y, if online { t!("Loading…") } else { t!("No cached Workshop records.") });
             return y - top + 24.0 * s;
         }
@@ -1786,8 +1764,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             header.push_str(&format!(" · {size_str}"));
         }
         caption(ui, f, &mut y, &header);
-        if let Some(installed) = bp.workshop.local_inventory.snapshot(app).and_then(|disk| disk.state(id)) {
+        if let Some(installed) = installed {
             caption(ui, f, &mut y, if installed { t!("Installed locally") } else { t!("Not installed") });
+        }
+        // A matching ACF and folder are evidence of installation only.
+        // Do not offer account mutations on a local-only observation.
+        if detail.is_none() && catalog.is_none() && dependency.is_none() {
+            return y - top + 24.0 * s;
         }
 
         if !desc_text.is_empty() {
@@ -2005,10 +1988,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 )
             };
 
+            // On the Subscribed tab the service remains authoritative. Let a
+            // user open every local installation even when the service is offline.
+            if tab == WorkshopTab::Subscribed && bp.workshop.local_inventory.snapshot(app)
+                .is_some_and(|disk| !disk.installed.is_empty()) {
+                let key = Id::unique(("ws-local-inventory", owner, app));
+                let hit = ws_row(bp, ui, f, key, rect(y), icons::CUBE, t!("Installed locally"), t!("History"));
+                y += row_h + (10.0 * s).max(6.0);
+                if hit.activated && active {
+                    bp.workshop.active_tab = WorkshopTab::History;
+                    bp.workshop.local_page = 1;
+                    ui.ctx().request_repaint();
+                    return y - top + 24.0 * s;
+                }
+            }
             if loading && entries.is_empty() {
                 caption(ui, f, &mut y, t!("Loading…"));
             } else if entries.is_empty() {
-                let empty_msg = if tab == WorkshopTab::Subscribed {
+                let empty_msg = if tab == WorkshopTab::Subscribed && !bp.workshop.sub_loaded {
+                    t!("Subscription unknown")
+                } else if tab == WorkshopTab::Subscribed {
                     t!("You're not subscribed to any Workshop items for this game.")
                 } else {
                     t!("This game has no Workshop items that match.")
@@ -2091,7 +2090,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
         WorkshopTab::History => {
             bp.workshop.search_osk_open = false;
-            caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
+            if bp.workshop.local_inventory.snapshot(app).is_none() {
+                caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
+            }
             let ids = bp.workshop.listed_ids(app);
             let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
             let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
@@ -2110,12 +2111,40 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if ids.is_empty() {
                 caption(ui, f, &mut y, t!("No cached Workshop records."));
             }
+            // Bound UI work just like remote catalog pages. On return from a
+            // detail view, locate its row before drawing the visible page.
+            let pages = catalog_page_count(ids.len() as u64);
+            let mut page = bp.workshop.local_page.clamp(1, pages);
+            if reveal_focus && let Some(current) = bp.focus.current
+                && let Some(index) = ids.iter().position(|id| item_row_id(owner, app, *id) == current) {
+                page = 1 + (index as u64 / CATALOG_PAGE_SIZE) as u32;
+            }
+            bp.workshop.local_page = page;
+            if pages > 1 {
+                caption(ui, f, &mut y, &t!("Page {page} of {pages}", page = page, pages = pages));
+                let pager = [
+                    (Id::unique(("ws-local-prev", owner, app)), Some(icons::CARET_LEFT), t!("Previous"),
+                        if page > 1 { paint::Kind::Secondary } else { paint::Kind::Muted }),
+                    (Id::unique(("ws-local-next", owner, app)), Some(icons::CARET_RIGHT), t!("Next"),
+                        if page < pages { paint::Kind::Secondary } else { paint::Kind::Muted }),
+                ];
+                if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active {
+                    let next = match dir { 0 if page > 1 => page - 1, 1 if page < pages => page + 1, _ => page };
+                    if next != page {
+                        bp.workshop.local_page = next;
+                        ui.ctx().request_repaint();
+                        return y - top + 24.0 * s;
+                    }
+                }
+            }
             let mut first_item = !reveal_focus;
             let mut activated = None;
-            for &id in &ids {
-                let Some((label, hint)) = bp.workshop.detail(app, id).map(|item| {
+            for &id in ids.iter().skip((page - 1) as usize * CATALOG_PAGE_SIZE as usize).take(CATALOG_PAGE_SIZE as usize) {
+                let (label, hint) = if let Some(item) = bp.workshop.detail(app, id) {
                     (format_item_label(id, &item.title), item.summary())
-                }) else { continue };
+                } else {
+                    (format_item_label(id, ""), t!("Installed locally"))
+                };
                 let item_key = item_row_id(owner, app, id);
                 if first_item {
                     bp.preferred = Some(item_key);
@@ -2397,7 +2426,7 @@ mod tests {
         h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
         h.local_inventory.ready = true;
         h.local_inventory.result = Some(LocalInventory {
-            entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(),
+            entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(), ..Default::default()
         });
         (h, UnsubscribeTarget { owner: 41, app: 11, item: 7 })
     }
@@ -2459,7 +2488,7 @@ mod tests {
                 h.local_inventory.reset();
                 h.local_inventory.key = Some((11, PathBuf::from("other-library")));
                 h.local_inventory.result = Some(LocalInventory {
-                    entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(),
+                    entries: [7, 8].into_iter().collect(), installed: [7, 8].into_iter().collect(), ..Default::default()
                 });
             }
             if resubscribing {
@@ -3083,6 +3112,31 @@ mod tests {
     }
 
     #[test]
+    fn steam_only_acf_is_visible_offline_without_manufacturing_a_subscription() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("steamapps/workshop");
+        std::fs::create_dir_all(ws.join("content/11/8")).unwrap();
+        let acf = ws.join("appworkshop_11.acf");
+        let raw = br#""AppWorkshop" { "WorkshopItemsInstalled" { "8" { "manifest" "77" } } "appid" "11" }"#;
+        std::fs::write(&acf, raw).unwrap();
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.local_inventory.key = Some((11, tmp.path().to_owned()));
+        let private = tmp.path().join("private/appworkshop_11.acf");
+        h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
+        assert!(h.listed_ids(11).contains(&8));
+        assert_eq!(h.is_subscribed_in_view(11, 8), None);
+        assert_eq!(h.local_inventory.snapshot(11).unwrap().state(8), Some(true));
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 1)); // subscription still unknown
+        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8,
+            result: Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() }) }));
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 0));
+        assert!(!private.exists());
+        assert_eq!(std::fs::read(acf).unwrap(), raw.as_slice());
+    }
+
+    #[test]
     fn local_inventory_sync_invalidates_missing_folder_and_rescans_verified_install() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("steamapps/workshop");
@@ -3123,7 +3177,7 @@ mod tests {
         h.bind(41);
         let cache = &mut h.local_inventory;
         cache.key = Some((11, tmp.path().to_owned()));
-        cache.result = LocalInventory::scan_at(tmp.path(), 11, &private);
+        cache.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
         cache.ready = true;
         assert_eq!(cache.result.as_ref().unwrap().state(8), Some(false));
         std::fs::create_dir(app_dir.join("8")).unwrap();
@@ -3135,7 +3189,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !h.local_inventory.ready {
             let file = private.clone();
-            h.local_inventory.observe_with(&ctx, 11, Some(tmp.path()), move |lib, app| LocalInventory::scan_at(lib, app, &file));
+            h.local_inventory.observe_with(&ctx, 11, Some(tmp.path()), move |lib, app| LocalInventory::scan_at(lib, app, Some(&file)));
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

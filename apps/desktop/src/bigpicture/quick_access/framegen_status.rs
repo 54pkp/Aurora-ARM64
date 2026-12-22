@@ -383,6 +383,217 @@ pub(super) struct TimingSample {
     pub refresh_mhz: Option<u32>,
 }
 
+/// Independent read-only HUD sampler. Nothing here reads the QAM snapshot.
+type Launch = (model::AppId, u64);
+const HUD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+const HUD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct StandaloneMetrics {
+    pub output_fps: Option<f32>,
+    pub generated: Option<u64>,
+    pub direct: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct Observed {
+    launch: Launch,
+    at: std::time::Instant,
+    layer: Option<(std::time::SystemTime, LayerReport)>,
+    direct: Option<bool>,
+}
+
+impl Observed {
+    fn for_launch(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> StandaloneMetrics {
+        if self.launch != launch || now.checked_duration_since(self.at).is_none_or(|age| age > HUD_MAX_AGE) {
+            return StandaloneMetrics::default();
+        }
+        let layer = self.layer.filter(|(ts, r)| r.launch == launch
+            && wall.duration_since(*ts).is_ok_and(|age| age <= HUD_MAX_AGE)).map(|(_, r)| r);
+        StandaloneMetrics {
+            output_fps: layer.and_then(|r| r.output_mfps).map(|n| n as f32 / 1000.0),
+            generated: layer.and_then(|r| r.generated_count),
+            direct: self.direct,
+        }
+    }
+}
+
+/// Enforce a single in-flight read and a global rate limit, including when
+/// visibility or a launch changes rapidly. Replacing a scope retires its
+/// receiver before any result from the previous scope can be consumed.
+#[derive(Default)]
+pub(crate) struct StandaloneHudSampler {
+    scope: Option<Launch>,
+    last_poll: Option<std::time::Instant>,
+    observed: Option<Observed>,
+    pending: Option<(tokio::sync::oneshot::Receiver<Observed>, tokio::task::JoinHandle<()>)>,
+}
+
+impl StandaloneHudSampler {
+    pub(crate) fn hide(&mut self) {
+        self.scope = None;
+        self.observed = None;
+        if let Some((_, task)) = self.pending.take() { task.abort(); }
+    }
+
+    pub(crate) fn sample(&mut self, launch: Option<Launch>, rt: &tokio::runtime::Runtime,
+        ctx: &egui::Context) -> StandaloneMetrics {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.scope != launch { self.hide(); self.scope = launch; }
+        let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };
+        if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
+        let now = std::time::Instant::now();
+        if let Some((rx, _)) = &mut self.pending {
+            match rx.try_recv() {
+                Ok(value) => { self.pending = None; self.observed = (value.launch == key).then_some(value); }
+                Err(TryRecvError::Closed) => { self.pending = None; self.observed = None; }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.pending.is_none() && self.last_poll.is_none_or(|last| now.duration_since(last) >= HUD_INTERVAL) {
+            self.last_poll = Some(now);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ctx = ctx.clone();
+            let viewport = ctx.viewport_id();
+            let task = rt.spawn(async move {
+                let observed = collect_standalone(key, now).await;
+                if tx.send(observed).is_ok() { ctx.request_repaint_of(viewport); }
+            });
+            self.pending = Some((rx, task));
+        }
+        self.observed.map(|v| v.for_launch(key, now, std::time::SystemTime::now())).unwrap_or_default()
+    }
+}
+
+impl Drop for StandaloneHudSampler {
+    fn drop(&mut self) { self.hide(); }
+}
+
+async fn collect_standalone(launch: Launch, at: std::time::Instant) -> Observed {
+    #[cfg(target_os = "linux")]
+    let layer = tokio::task::spawn_blocking(move || {
+        let since = std::time::SystemTime::now().checked_sub(HUD_MAX_AGE)?;
+        read_layer_report(launch, since)
+    }).await.ok().flatten();
+    #[cfg(not(target_os = "linux"))]
+    let layer = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let direct = {
+        use crate::odin_sway::drm_probe::{LiveScanoutProbe, probe_live_planes_snapshot};
+        match probe_live_planes_snapshot(false).await {
+            LiveScanoutProbe::Snapshot(raw) => panel_scanout(&raw),
+            _ => None,
+        }
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let direct = None;
+    Observed { launch, at, layer, direct }
+}
+
+/// Read the bounded *live* physical panel snapshot, not pre-menu history
+/// or layer configuration. Missing/ambiguous/virtual observations stay None.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn panel_scanout(raw: &[u8]) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Plane {
+        #[serde(rename = "type")] kind: String,
+        crtc: u32, fb: u32, #[serde(default)] panel_crtc: u32,
+        stable: bool, rotation_mask: u64, buffer: Option<[u32; 2]>, destination: [u32; 2],
+    }
+    if raw.is_empty() || raw.len() > 64 * 1024 { return None; }
+    let mut rows = Vec::new();
+    for line in std::str::from_utf8(raw).ok()?.lines().filter(|l| !l.trim().is_empty()) {
+        if rows.len() == 128 { return None; }
+        rows.push(serde_json::from_str::<Plane>(line).ok()?);
+    }
+    let crtc = rows.iter().map(|p| p.panel_crtc).find(|n| *n != 0)?;
+    if rows.iter().any(|p| p.panel_crtc != 0 && p.panel_crtc != crtc) { return None; }
+    let mut primary = None;
+    let mut overlay = false;
+    for p in rows.iter().filter(|p| p.crtc == crtc && p.fb != 0) {
+        match p.kind.as_str() {
+            "primary" if primary.is_none() => primary = Some(p),
+            "overlay" if p.stable => overlay = true,
+            "cursor" => {},
+            _ => return None,
+        }
+    }
+    let p = primary?;
+    let [bw,bh] = p.buffer?;
+    let [dw,dh] = p.destination;
+    if !p.stable || [bw,bh,dw,dh].contains(&0) { return None; }
+    if overlay || (p.rotation_mask == 1 && [bw,bh] == [dw,dh]) { return Some(false); }
+    (matches!(p.rotation_mask, 2 | 8) && dw < dh && bw > bh
+        && ((bw == dh && bh == dw) || (bw <= dh && bh <= 1088))).then_some(true)
+}
+
+/// The existing shared painter enriches from a same-frame QAM observation.
+/// Mask only that frame-local optional input during the standalone paint.
+/// Do not mutate the QAM collector or publish a standalone result into it.
+pub(crate) fn with_standalone_snapshot<R>(ctx: &egui::Context, paint: impl FnOnce() -> R) -> R {
+    use crate::bigpicture::perf_hud_layout::HudObservation;
+    type Saved = ((egui::ViewportId, u64), Option<HudObservation>);
+    let key = egui::Id::unique("w22-scoped-hud");
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let saved = ctx.data_mut(|d| {
+        let v = d.get_temp::<Saved>(key).filter(|(s, _)| *s == stamp)?;
+        d.remove::<Saved>(key);
+        Some(v)
+    });
+    let result = paint();
+    if let Some(v) = saved {
+        ctx.data_mut(|d| if d.get_temp::<Saved>(key).is_none() { d.insert_temp(key, v); });
+    }
+    result
+}
+
+#[cfg(test)]
+mod standalone_tests {
+    use super::*;
+    #[test]
+    fn delayed_results_never_cross_a_launch_or_a_freshness_boundary() {
+        use std::time::{Instant, SystemTime, Duration};
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let layer = LayerReport { launch: (7, 2), native_mfps: Some(41000), output_mfps: Some(82500),
+            generated_count: Some(9) };
+        let sample = Observed { launch: (7, 2), at: now, layer: Some((wall, layer)), direct: Some(false) };
+        assert_eq!(sample.for_launch((7,2),now,wall), StandaloneMetrics {
+            output_fps: Some(82.5), generated: Some(9), direct: Some(false) });
+        for next in [(7, 3), (8, 2)] { assert_eq!(sample.for_launch(next, now, wall), StandaloneMetrics::default()); }
+        assert_eq!(sample.for_launch((7,2),now + Duration::from_secs(6),wall), StandaloneMetrics::default());
+        let stale = sample.for_launch((7,2),now,wall + Duration::from_secs(6));
+        assert_eq!((stale.output_fps, stale.generated, stale.direct), (None,None,Some(false)));
+    }
+    #[test]
+    fn standalone_paint_cannot_read_even_same_frame_qam_evidence() {
+        use crate::bigpicture::perf_hud_layout::{HudObservation, publish_hud_observation};
+        type Saved = ((egui::ViewportId, u64), Option<HudObservation>);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            publish_hud_observation(ctx, Some(HudObservation { launch: (7, 1), native_mfps: None,
+                output_mfps: Some(99999), generated: Some(77), direct: Some(true) }));
+            let read = || ctx.data(|d| d.get_temp::<Saved>(egui::Id::unique("w22-scoped-hud")))
+                .and_then(|(_, v)| v).and_then(|v| v.generated);
+            assert_eq!(with_standalone_snapshot(ctx, read), None);
+            // The standalone draw did not erase the other panel's own reading.
+            assert_eq!(read(), Some(77));
+        });
+    }
+
+    #[test]
+    fn physical_receipt_is_not_an_assumption_about_an_overlay_or_layer() {
+        let direct = r#"{"type":"primary","crtc":1,"fb":3,"panel_crtc":1,"stable":true,"rotation_mask":8,"buffer":[1920,1080],"destination":[1080,1920]}"#;
+        assert_eq!(panel_scanout(direct.as_bytes()), Some(true));
+        assert_eq!(panel_scanout(direct.replace("true","false").as_bytes()), None);
+        assert_eq!(panel_scanout(direct.replace("\"panel_crtc\":1","\"panel_crtc\":0").as_bytes()), None);
+        assert_eq!(panel_scanout(format!("{direct}\n{direct}").as_bytes()), None);
+        let composited = direct.replace("[1920,1080]", "[1080,1920]").replace("\"rotation_mask\":8", "\"rotation_mask\":1");
+        assert_eq!(panel_scanout(composited.as_bytes()), Some(false));
+    }
+}
+
 // ---- Localized summary & status detail formatters ----
 
 pub(crate) fn framegen_row_label() -> &'static str {

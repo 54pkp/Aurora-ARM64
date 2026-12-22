@@ -146,6 +146,7 @@ struct Rows<'a> {
     ui: &'a Ui,
     focus: &'a mut Focus,
     clip: Rect,
+    viewport: Rect,
     span: Rangef,
     y: f32,
     scale: f32,
@@ -232,7 +233,7 @@ impl Rows<'_> {
         // pointer activation and scrolling; avatars are still resolved by host.
         let mut rect = self.next(if let Some(g) = profile { g.px(83.0) / s }
             else if friend { 56.0 } else if timeline { 89.0 } else { 72.0 });
-        let viewport = self.ui.clip_rect();
+        let viewport = self.viewport;
         if timeline {
             // The native timeline starts 20px after the rail, closer than
             // Friends and ordinary fields. Never extend it into the rail.
@@ -240,9 +241,16 @@ impl Rows<'_> {
             rect.min.x = (rect.left() - bleed).max(viewport.left()).min(rect.left());
             rect.max.x = (rect.right() + bleed).min(viewport.right()).max(rect.right());
         }
-        let hit = self.focus.item(self.ui, id, rect, self.clip, self.place);
+        // Keep every row in the navigation sequence so the host can scroll
+        // it into view. A slice at either pane edge must not flash a half-card,
+        // fetch an avatar, or become an invisible pointer/controller action.
+        let whole = rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom()
+            && rect.intersect(viewport).is_positive();
+        let hit_clip = if whole { self.clip } else { Rect::NOTHING };
+        let hit = self.focus.item(self.ui, id, rect, hit_clip, self.place);
+        if !whole && hit.focused { self.focus.hide_ring(); }
         let visible = rect.intersect(viewport);
-        if visible.is_positive() {
+        if whole {
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
                 self.focus.hide_ring();
@@ -350,7 +358,7 @@ impl Rows<'_> {
                 }
             }
         }
-        self.active && hit.activated
+        self.active && whole && hit.activated
     }
 }
 
@@ -379,6 +387,7 @@ pub(crate) fn draw_notifications(
         } else {
             Rect::NOTHING
         },
+        viewport: clip.intersect(ui.clip_rect()),
         span,
         y: start_y,
         scale: primitives::sanitize_scale(scale),
@@ -520,6 +529,7 @@ pub(crate) fn draw_friends(
         } else {
             Rect::NOTHING
         },
+        viewport: clip.intersect(ui.clip_rect()),
         span,
         y: start_y,
         scale: primitives::sanitize_scale(scale),
@@ -971,6 +981,41 @@ mod tests {
         assert!((compact[0].2.width() - 46.0 * 1.495).abs() < 0.02);
         assert!((compact[1].2.top() - compact[0].2.top() - 72.0 * 1.495).abs() < 0.02);
         assert!((compact[0].2.left() - narrow.min - 11.0 * 1.495).abs() < 0.02);
+    }
+
+    #[test]
+    fn wave25_activity_reveals_whole_rows_before_paint_and_activation() {
+        for s in [1.0, 1.5] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let span = Rangef::new(80.0, 380.0);
+            let model = FriendsModel { friends: (0..3).map(|i| FriendRowItem {
+                steam_id: MOCK_FRIEND + i, display_name: format!("Friend {i}"),
+                status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 0,
+            }).collect() };
+            let ctx = egui::Context::default();
+            let first = 80.0 + paint::row_height(36.0, s);
+            let pitch = paint::row_height(56.0, s);
+            // Only the middle row fits; the suggested scroll owner must still
+            // know the full bounds of both hidden neighbours for reveal.
+            let pane = Rect::from_min_max(pos2(60.0, first + pitch / 2.0),
+                pos2(400.0, first + pitch * 2.5));
+            for n in 0..3 {
+                let id = MOCK_FRIEND + n;
+                let mut avatars = Vec::new();
+                let mut action = None;
+                let mut focus = Focus::default();
+                let _out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    avatars.clear();
+                    focus.current = Some(Id::unique(("bp-qa-friend", id)));
+                    focus.begin(ui, None, true);
+                    (_, action) = draw_friends(ui, &mut focus, pane, span, 80.0, s, true, Place::Page,
+                        &model, None, |_, id, _| avatars.push(id));
+                    assert!(focus.exists(Id::unique(("bp-qa-friend", id))));
+                });
+                assert_eq!(avatars, vec![MOCK_FRIEND + 1]);
+                assert_eq!(action, (n == 1).then_some(ActivityAction::OpenChat(id)));
+            }
+        }
     }
 
     #[test]

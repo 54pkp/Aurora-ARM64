@@ -267,6 +267,15 @@ impl ScanoutWatchdog {
     fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
         let now_ms = self.monotonic_now(now_ms);
         if let Some((previous, armed)) = self.active_transition {
+            // Focus/layout/drawer traffic during teardown is not evidence of a
+            // launcher present. Preserve the exit deadline and its retry budget.
+            // A genuinely new game launch may supersede the exit observation.
+            if previous == TransitionKind::GameExit
+                && (self.repaint_attempts < 3 || now_ms.saturating_sub(armed) < 4 * self.config.blank_frame_deadline_ms)
+                && !matches!(kind, TransitionKind::GameExit | TransitionKind::GameLaunch)
+            {
+                return;
+            }
             // Repeated focus/output notifications must neither extend the first
             // deadline indefinitely nor buy a fresh burst for every event.
             if self.repaint_attempts < 3 || now_ms.saturating_sub(armed) < 4 * self.config.blank_frame_deadline_ms {
@@ -317,11 +326,19 @@ impl ScanoutWatchdog {
         outcome: PresentOutcome,
         now_ms: u64,
     ) -> SwapchainRecoveryAction {
+        // Retain the raw observation order before clamping the timer. A
+        // delayed frame from before the current transition cannot settle it.
+        let obsolete = self.active_transition.is_some()
+            && self.last_observed_ms.is_some_and(|observed| now_ms < observed);
         let now_ms = self.monotonic_now(now_ms);
         self.total_presents = self.total_presents.saturating_add(1);
 
         match outcome {
             PresentOutcome::Ok { present_ms } => {
+                if obsolete || !present_ms.is_finite() || present_ms < 0.0 {
+                    self.record_drop();
+                    return self.poll_deadline(now_ms);
+                }
                 self.healthy_presents = self.healthy_presents.saturating_add(1);
                 self.consecutive_recreate_events = 0;
                 self.consecutive_timeouts = 0;
@@ -330,19 +347,14 @@ impl ScanoutWatchdog {
                 self.transition_deadline_tripped = false;
                 self.repaint_attempts = 0;
 
-                if present_ms.is_finite() && present_ms >= 0.0 {
-                    if self.rolling_present_ms.len() == self.config.rolling_window {
-                        self.rolling_present_ms.pop_front();
-                    }
-                    self.rolling_present_ms.push_back(present_ms);
-
-                    if present_ms > self.config.slow_frame_threshold_ms {
-                        self.record_drop();
-                    } else {
-                        self.current_drop_streak = 0;
-                    }
-                } else {
+                if self.rolling_present_ms.len() == self.config.rolling_window {
+                    self.rolling_present_ms.pop_front();
+                }
+                self.rolling_present_ms.push_back(present_ms);
+                if present_ms > self.config.slow_frame_threshold_ms {
                     self.record_drop();
+                } else {
+                    self.current_drop_streak = 0;
                 }
 
                 SwapchainRecoveryAction::None
@@ -949,6 +961,30 @@ mod tests {
         assert!(!summary.transition_pending);
         assert_eq!(summary.health, PresentationHealth::Healthy);
         assert_eq!(wd.poll_deadline(5000), SwapchainRecoveryAction::None);
+    }
+
+    #[test]
+    fn exit_is_not_confirmed_by_drawer_receipts_or_stale_and_invalid_samples() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        w.begin_game_exit(100);
+        w.begin_workspace_return(101);
+        w.begin_overlay_drawer_close(102);
+        w.begin_display_transition(103);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert!(!w.confirm_drawer_window(12, 12));
+        for (ms, time) in [(8.0, 99), (f32::NAN, 104), (f32::INFINITY, 105), (-1.0, 106)] {
+            assert_eq!(w.record_present(PresentOutcome::Ok { present_ms: ms }, time),
+                SwapchainRecoveryAction::None);
+        }
+        assert_eq!(w.health_summary().healthy_presents, 0);
+        assert!(w.health_summary().avg_present_ms.is_none());
+        // No command invocation, swapchain recreation or refresh change.
+        assert_eq!(w.poll_deadline(110), SwapchainRecoveryAction::RequestCompositorRepaint);
+        assert!(w.health_summary().transition_pending);
+        w.record_present(PresentOutcome::Ok { present_ms: 7.5 }, 111);
+        assert!(!w.health_summary().transition_pending);
+        assert_eq!(w.health_summary().healthy_presents, 1);
+        assert_eq!(w.health_summary().total_recreate_events, 0);
     }
 
     #[test]

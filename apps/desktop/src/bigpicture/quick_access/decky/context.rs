@@ -446,14 +446,60 @@ pub(super) fn login_store_from_account(account: Option<&Value>) -> Option<Value>
 
 /// Project the standardized Decky `MainRunningApp` object from a sanitized
 /// snapshot. Returns `None` when idle, ambiguous, logged out, or invalid.
+/// Public launch classification, never a command line, executable path,
+/// account identifier, or a capability to change settings.
+pub(super) fn launcher_class(row:&Value)->Option<&'static str>{
+    if row.get("hidden")==Some(&Value::Bool(true)) || row.get("private")==Some(&Value::Bool(true)){return None;}
+    match row.get("app_type").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()){
+        Some(SHORTCUT)=>Some("non_steam_shortcut"),
+        Some(GAME|DEMO)=>Some(if row.get("global_compat_tools").and_then(Value::as_bool)==Some(true)
+            || row.get("compat_tool").and_then(Value::as_str).is_some_and(|s|!s.trim().is_empty()) {"steam_proton"}else{"steam"}),
+        _=>None,
+    }
+}
+
+fn identity_row(row:&Value,expected:u32)->Option<Value>{
+    if expected==0 || row.get("appid").and_then(Value::as_u64)!=Some(u64::from(expected)){return None;}
+    let name=title(row.get("display_name")?.as_str()?)?;
+    Some(json!({"appid":expected,"display_name":name,"launcher":launcher_class(row)?}))
+}
+
+/// Running and explicitly viewed are independent. An ambiguous runtime
+/// has no effective target; an old app's launch options never fill a gap.
+pub(super) fn game_identity_snapshot(snapshot:&Value)->Value{
+    let mut out=json!({"readOnly":true,"running":null,"selected":null,"target":null,"source":"none"});
+    if snapshot.get("readOnly")!=Some(&Value::Bool(true)){return out;}
+    let active=snapshot.pointer("/runtime/running").and_then(Value::as_bool);
+    if active==Some(true) && let Some(game)=snapshot.get("game")
+        && let Some(id)=game.get("appid").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok())
+        && let Some(row)=identity_row(game,id){out["running"]=row;}
+    if let Some(id)=snapshot.get("viewedAppId").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0){
+        // Use only the selected ID's catalog row. If the complete catalog was
+        // withheld, do not substitute a previous or currently running title.
+        if let Some(rows)=snapshot.get("apps").and_then(Value::as_array){
+            if let Ok(at)=rows.binary_search_by_key(&Some(u64::from(id)),|v|v.get("appid").and_then(Value::as_u64)){
+                let same=|r:Option<&Value>|r.and_then(|v|v.get("appid")).and_then(Value::as_u64)==Some(u64::from(id));
+                if !same(at.checked_sub(1).and_then(|i|rows.get(i))) && !same(rows.get(at+1))
+                    && let Some(row)=identity_row(&rows[at],id){out["selected"]=row;}
+            }
+        }
+    }
+    let source=match active{Some(true) if !out["running"].is_null()=>Some("running"),
+        Some(false) if !out["selected"].is_null()=>Some("selected"),_=>None};
+    if let Some(source)=source {out["target"]=out[source].clone();out["source"]=json!(source);}
+    out
+}
+
 pub(super) fn main_running_app_from_snapshot(snapshot: &Value) -> Option<Value> {
     let ctx = RunningGameContext::from_snapshot(snapshot)?;
     let game = snapshot.get("game")?.as_object()?;
+    if game.get("hidden")==Some(&Value::Bool(true)) || game.get("private")==Some(&Value::Bool(true)){return None;}
     let mut out = json!({
         "appid": ctx.app_id,
         "display_name": ctx.display_name,
         "displayName": ctx.display_name,
     });
+    if let Some(launcher)=snapshot.get("game").and_then(launcher_class){out["launcher"]=json!(launcher);}
     if let Some(app_type) = game.get("app_type").and_then(Value::as_u64) {
         out["app_type"] = json!(app_type);
     }
@@ -470,6 +516,7 @@ pub(super) fn publish_standard_context(data: &mut Value) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| i18n::language().steam_name());
     let locale = locale_for_language(language);
+    let identity=game_identity_snapshot(data);
     let main_app = main_running_app_from_snapshot(data);
     let lifetime = main_app.as_ref()
         .and_then(|app| app.get("appid")?.as_u64())
@@ -487,6 +534,7 @@ pub(super) fn publish_standard_context(data: &mut Value) {
     };
     if let Some(obj) = data.as_object_mut() {
         obj.insert("locale".to_owned(), json!(locale));
+        obj.insert("pluginGameContext".to_owned(), identity);
         obj.insert("MainRunningApp".to_owned(), main_app.unwrap_or(Value::Null));
         obj.insert("RunningApps".to_owned(), running_apps);
         obj.insert("appLifetime".to_owned(), lifetime);
@@ -890,7 +938,13 @@ pub(super) fn telemetry_diff(prev: &Value, next: &Value) -> Option<serde_json::M
     // Patch consumers merge shallowly. Sending changed keys independently can
     // retain an old target on ambiguous/unknown playback when runtime is absent.
     let targets = ["game", "runtime", "MainRunningApp", "RunningApps"];
-    if targets.iter().any(|&k| prev.get(k) != next.get(k)) {
+    let running_changed=targets.iter().any(|&k|prev.get(k)!=next.get(k));
+    let explicit_selection=next.get("viewedAppId").is_some() && (prev.get("viewedAppId")!=next.get("viewedAppId")
+        || game_identity_snapshot(prev)["selected"]!=game_identity_snapshot(next)["selected"]);
+    if running_changed || explicit_selection {
+        let identity=game_identity_snapshot(next);
+        diff.insert("viewedAppId".into(),identity.pointer("/selected/appid").cloned().unwrap_or(Value::Null));
+        diff.insert("pluginGameContext".into(),identity);
         let old_id = RunningGameContext::from_snapshot(prev).map(|g| g.app_id);
         let next_id = RunningGameContext::from_snapshot(next).map(|g| g.app_id);
         let main = main_running_app_from_snapshot(next);
@@ -2325,7 +2379,7 @@ mod tests {
         assert_eq!(running["locale"], "zh-CN");
         assert_eq!(
             running["MainRunningApp"],
-            json!({"appid": 10, "display_name": "Game", "displayName": "Game", "app_type": GAME})
+            json!({"appid": 10, "display_name": "Game", "displayName": "Game", "app_type": GAME, "launcher":launcher_class(&running["game"]).unwrap()})
         );
         assert_eq!(running["RunningApps"], json!([running["MainRunningApp"]]));
         assert_eq!(
@@ -2586,5 +2640,60 @@ mod tests {
         assert_eq!(diff.get("appLifetime"), Some(&json!({"unAppID": 70300, "bRunning": true})));
         assert!(!diff.contains_key("plugins"));
         assert!(telemetry_diff(&next, &next).is_none());
+    }
+}
+
+#[cfg(test)]
+mod wave25_game_identity {
+    use super::*;
+    fn row(id:u32,name:&str,kind:u32)->Value {json!({"appid":id,"display_name":name,"app_type":kind})}
+    #[test]
+    fn running_and_selection_never_mix_names_launchers_or_aliases(){
+        let a=row(15,"Native",GAME);let b=row(72,"Shortcut",SHORTCUT);
+        let mut snapshot=json!({"readOnly":true,"runtime":{"running":true},"game":a,"apps":[a,b],"viewedAppId":72});
+        let x=game_identity_snapshot(&snapshot);
+        assert_eq!(x["running"]["appid"],15);assert_eq!(x["target"]["display_name"],"Native");
+        assert_eq!(x["target"]["launcher"],"steam");assert_eq!(x["selected"]["launcher"],"non_steam_shortcut");
+        snapshot["game"]=b.clone();snapshot["viewedAppId"]=json!(15);
+        let y=game_identity_snapshot(&snapshot);assert_eq!(y["target"]["appid"],72);assert_eq!(y["target"]["display_name"],"Shortcut");
+        assert_eq!(y["selected"]["appid"],15);assert_eq!(y["source"],"running");
+        snapshot["game"]=Value::Null;snapshot["runtime"]=json!({"running":false});
+        let z=game_identity_snapshot(&snapshot);assert!(z["running"].is_null());assert_eq!(z["source"],"selected");
+        snapshot["viewedAppId"]=Value::Null;assert!(game_identity_snapshot(&snapshot)["target"].is_null());
+    }
+    #[test]
+    fn ambiguous_duplicate_hidden_or_absent_rows_cannot_fill_an_old_target(){
+        let a=row(6,"Test",GAME);
+        let mut s=json!({"readOnly":true,"game":null,"apps":[a,a],"viewedAppId":6,"runtime":{"running":false}});
+        assert!(game_identity_snapshot(&s)["selected"].is_null());
+        s["apps"]=json!([a]);s["runtime"]=Value::Null;
+        assert!(game_identity_snapshot(&s)["target"].is_null());
+        s["runtime"]=json!({"running":true});s["game"]=a.clone();s["game"]["private"]=json!(true);
+        assert!(game_identity_snapshot(&s)["running"].is_null());
+        s["readOnly"]=json!(false);assert!(game_identity_snapshot(&s)["selected"].is_null());
+        s["readOnly"]=json!(true);s["apps"]=Value::Null;assert!(game_identity_snapshot(&s)["selected"].is_null());
+    }
+    #[test]
+    fn proton_label_does_not_disclose_paths_or_commands(){
+        let mut g=row(3,"Test",GAME);g["compat_tool"]=json!("Proton");g["launch_options"]=json!("example");
+        let result=identity_row(&g,3).unwrap();assert_eq!(result["launcher"],"steam_proton");
+        assert_eq!(result.as_object().unwrap().len(),3);assert!(identity_row(&g,4).is_none());
+    }
+}
+
+#[cfg(test)]
+mod wave25_atomic_patch {
+    use super::*;
+    #[test]
+    fn exit_or_selection_change_replaces_the_complete_shallow_merge_scope(){
+        let a=json!({"appid":10,"display_name":"Old","app_type":GAME});
+        let b=json!({"appid":20,"display_name":"New","app_type":SHORTCUT});
+        let old=json!({"readOnly":true,"runtime":{"running":true},"game":a,"apps":[a,b],"viewedAppId":10});
+        let idle=json!({"readOnly":true,"runtime":{"running":false},"game":null,"apps":[a,b],"viewedAppId":20});
+        let d=telemetry_diff(&old,&idle).unwrap();
+        assert!(d["game"].is_null() && d["MainRunningApp"].is_null());assert_eq!(d["RunningApps"],json!([]));
+        assert_eq!(d["viewedAppId"],20);assert_eq!(d["pluginGameContext"]["target"]["display_name"],"New");
+        let unknown=json!({"readOnly":true,"game":null});let wipe=telemetry_diff(&idle,&unknown).unwrap();
+        assert!(wipe["pluginGameContext"]["target"].is_null());assert!(wipe["viewedAppId"].is_null());
     }
 }

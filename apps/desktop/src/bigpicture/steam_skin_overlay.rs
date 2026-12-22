@@ -511,9 +511,10 @@ pub(crate) fn paint_ingame_overlay_drawer(
         }
 
         let font_sz = (15.0_f32).min((rect.height() * 0.42).max(10.0));
-        let glyph_x = rect.left() + 18.0;
-        let label_x = rect.left() + 42.0;
-
+        let pad = (rect.height() * 0.25).min(rect.width() * 0.04);
+        let glyph_w = (font_sz * 1.5).min(rect.width() * 0.2);
+        let glyph_x = rect.left() + pad + glyph_w * 0.5;
+        let label_x = rect.left() + pad * 2.0 + glyph_w;
         panel_painter.text(
             pos2(glyph_x, rect.center().y),
             Align2::CENTER_CENTER,
@@ -521,14 +522,12 @@ pub(crate) fn paint_ingame_overlay_drawer(
             w::font(font_sz),
             fg,
         );
-        paint::line(
-            &panel_painter,
-            pos2(label_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            item.localized_label(),
-            if is_focused { w::font_bold(font_sz) } else { w::font_medium(font_sz) },
-            fg,
-            (rect.right() - label_x - 10.0).max(1.0),
+        let label_band = Rect::from_min_max(
+            pos2(label_x, rect.top()), pos2(rect.right() - pad, rect.bottom()),
+        );
+        super::steam_skin_views::fit_label(
+            &panel_painter, label_band, Align2::LEFT_CENTER, item.localized_label(),
+            if is_focused { w::font_bold(font_sz) } else { w::font_medium(font_sz) }, fg,
         );
     }
 
@@ -1144,6 +1143,12 @@ fn compute_chord_sheet_layout_with_entries(
     }
 }
 
+fn chord_needs_caption_row(
+    width: f32, height: f32, chord_width: f32, chord_height: f32, label_width: f32, em: f32,
+) -> bool {
+    chord_width + label_width > width && height >= chord_height + em * 1.25
+}
+
 /// Paint a crisp SteamOS button glyph pill or circle centered vertically at `(left_x, center_y)`.
 /// Returns the painted glyph rect.
 fn paint_chord_glyph(
@@ -1325,7 +1330,22 @@ pub(crate) fn paint_chord_sheet_for_family(
         let cell_painter = modal_painter.with_clip_rect(cell.rect.intersect(modal_painter.clip_rect()));
         let pad = (12.0_f32).min(cell.rect.width() * 0.05);
         let glyph_h = (28.0_f32).min(cell.rect.height() * 0.62);
-        let cy = cell.rect.center().y;
+        let (key_glyph, action_label) = localized_chord_copy(&cell.entry);
+        let action_font = w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0)));
+        let cap_font = w::font_bold((glyph_h * 0.48).clamp(8.0, 15.0));
+        let guide_width = (paint::text_width(&cell_painter, guide_label, cap_font.clone())
+            + glyph_h * 0.65).max(glyph_h);
+        let key_width = if cell.entry.round_glyph { glyph_h } else {
+            (paint::text_width(&cell_painter, key_glyph, cap_font) + glyph_h * 0.65).max(glyph_h)
+        };
+        let label_width = paint::text_width(&cell_painter, action_label, action_font.clone());
+        // Keep the chord together. If the action cannot fit beside it, give the
+        // caption the entire next line; the two key caps still share a center.
+        let stacked = chord_needs_caption_row(
+            cell.rect.width() - 2.0 * pad, cell.rect.height(),
+            guide_width + 16.0 + key_width + 12.0, glyph_h, label_width, action_font.size,
+        );
+        let cy = if stacked { cell.rect.top() + glyph_h * 0.5 } else { cell.rect.center().y };
 
         let steam_rect = paint_chord_glyph(
             &cell_painter,
@@ -1347,7 +1367,6 @@ pub(crate) fn paint_chord_sheet_for_family(
             COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
         );
 
-        let (key_glyph, action_label) = localized_chord_copy(&cell.entry);
         let key_rect = paint_chord_glyph(
             &cell_painter,
             plus_x + 8.0,
@@ -1359,16 +1378,17 @@ pub(crate) fn paint_chord_sheet_for_family(
             false,
         );
 
-        let label_left = key_rect.right() + 12.0;
-        let label_w = (cell.rect.right() - label_left - pad).max(1.0);
-        paint::line(
-            &cell_painter,
-            pos2(label_left, cy),
-            Align2::LEFT_CENTER,
-            action_label,
-            w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0))),
-            COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
-            label_w,
+        let label_start = if stacked {
+            pos2(cell.rect.left() + pad, key_rect.bottom())
+        } else {
+            pos2(key_rect.right() + 12.0, cell.rect.top())
+        };
+        let band = Rect::from_min_max(
+            label_start, pos2(cell.rect.right() - pad, cell.rect.bottom()),
+        );
+        super::steam_skin_views::fit_label(
+            &cell_painter, band, Align2::LEFT_CENTER, action_label,
+            action_font, COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
         );
     }
 
@@ -1816,6 +1836,13 @@ mod tests {
             assert!(painted.is_some());
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn chord_captions_reflow_on_measured_content_not_viewport_ids() {
+        assert!(!chord_needs_caption_row(300.0, 60.0, 100.0, 28.0, 80.0, 14.0));
+        assert!(chord_needs_caption_row(300.0, 60.0, 100.0, 28.0, 240.0, 14.0));
+        assert!(!chord_needs_caption_row(300.0, 36.0, 100.0, 28.0, 240.0, 14.0));
     }
 
     #[test]

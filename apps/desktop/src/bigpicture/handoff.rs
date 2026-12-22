@@ -5,6 +5,9 @@ use egui::{Color32, Context, Event, Key, ModalResponse, PointerButton, Response}
 use std::time::{Duration, Instant};
 
 const TAP: Duration = Duration::from_millis(650);
+// Local UI upper bound; the session's owner, request ID and login generation
+// checks remain authoritative and can revoke an offer much earlier.
+const MAX_HANDOFF_REVIEW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub(crate) struct Input {
@@ -94,13 +97,34 @@ impl Input {
     }
 }
 
-#[derive(Default)]
+// One bounded entry per egui context, not one timer per historical request.
+// Losing window focus resets Consent in the caller; it must not extend a
+// displayed notice's life or resurrect a choice already sent to the client.
+#[derive(Clone, Copy)]
+struct ReviewWindow {
+    layer: egui::LayerId,
+    id: u64,
+    created: Instant,
+    resolved: bool,
+}
+
 pub(crate) struct Consent {
+    created: Instant,
+    bound_request: Option<u64>,
     shown: Option<u64>,
     last_frame: Option<u64>,
     selected: Option<Instant>,
     held: Option<(Button, f64)>,
     resolved_request: Option<u64>,
+}
+
+impl Default for Consent {
+    fn default() -> Self {
+        Self {
+            created: Instant::now(), bound_request: None, shown: None,
+            last_frame: None, selected: None, held: None, resolved_request: None,
+        }
+    }
 }
 
 pub(crate) fn focused(ctx: &Context) -> bool {
@@ -130,16 +154,53 @@ impl Consent {
         modal: &ModalResponse<(Response, Response)>,
         accent: Color32,
     ) -> Option<bool> {
-        if self.resolved_request == Some(request_id) {
-            self.held = None;
-            self.selected = None;
+        self.decide_for_request_at(request_id, input, modal, accent, Instant::now())
+    }
+
+    fn decide_for_request_at(
+        &mut self, request_id: u64, input: Input,
+        modal: &ModalResponse<(Response, Response)>, accent: Color32, now: Instant,
+    ) -> Option<bool> {
+        let cancel = &modal.inner.0;
+        let ctx = &cancel.ctx;
+        // A Consent belongs to the notice constructed by the current login.
+        // Never pair its pending press with another notice's release.
+        if self.bound_request.is_some_and(|id| id != request_id) {
+            self.reset_interaction();
+            cancel.request_focus();
             return None;
         }
-        let decision = self.decide(input, modal, accent);
+        self.bound_request = Some(request_id);
+        let slot = egui::Id::unique("aurora-steam-handoff-review-window");
+        let mut window = ctx.data_mut(|d| {
+            let old = d.get_temp::<ReviewWindow>(slot);
+            let current = old.filter(|w| w.layer == cancel.layer_id && w.id == request_id)
+                .unwrap_or(ReviewWindow {
+                    layer: cancel.layer_id, id: request_id, created: self.created, resolved: false,
+                });
+            d.insert_temp(slot, current);
+            current
+        });
+        if self.resolved_request == Some(request_id) || window.resolved {
+            self.reset_interaction();
+            return None;
+        }
+        let remaining = now.checked_duration_since(window.created)
+            .and_then(|age| MAX_HANDOFF_REVIEW.checked_sub(age))
+            .filter(|time| !time.is_zero());
+        let decision = if let Some(remaining) = remaining {
+            ctx.request_repaint_after(remaining);
+            self.decide(input, modal, accent)
+        } else {
+            // Check before consuming a same-frame click or A/Enter release.
+            cancel.request_focus();
+            Some(false)
+        };
         if decision.is_some() {
             self.resolved_request = Some(request_id);
-            self.held = None;
-            self.selected = None;
+            self.reset_interaction();
+            window.resolved = true;
+            ctx.data_mut(|d| d.insert_temp(slot, window));
         }
         decision
     }
@@ -362,6 +423,58 @@ mod tests {
         assert_eq!(run(77, Input::take(&mut bp)), None);
         bp.queued.push(Press::B);
         assert_eq!(run(77, Input::take(&mut bp)), None);
+    }
+
+    fn request_frame(
+        ctx: &Context, gate: &mut Consent, id: u64, mut input: Input, now: Instant,
+    ) -> Option<bool> {
+        let mut decision = None;
+        let _ = ctx.run_ui(Default::default(), |_| {
+            let modal = egui::Modal::new(egui::Id::unique(("receipt", id)))
+                .show(ctx, |ui| (ui.button("cancel"), ui.button("open")));
+            decision = decision.or_else(|| gate.decide_for_request_at(
+                id, std::mem::take(&mut input), &modal, Color32::WHITE, now,
+            ));
+        });
+        decision
+    }
+
+    #[test]
+    fn displayed_request_expires_even_after_focus_resets_consent() {
+        let ctx = Context::default();
+        let mut gate = Consent::default();
+        let start = gate.created;
+        assert_eq!(request_frame(&ctx, &mut gate, 7, Input::default(), start), None);
+        // Production can reset the input state while hidden; the request's
+        // deadline must not slide when an old A release arrives on return.
+        let deadline = start + MAX_HANDOFF_REVIEW;
+        let mut restored = Consent { created: deadline, ..Default::default() };
+        assert_eq!(request_frame(&ctx, &mut restored, 7,
+            Input { up: Some(Button::Pad), tap: Some(start), ..Default::default() }, deadline),
+            Some(false));
+        let mut duplicate = Consent { created: deadline, ..Default::default() };
+        assert_eq!(request_frame(&ctx, &mut duplicate, 7, Input::default(), deadline), None);
+    }
+
+    #[test]
+    fn replaced_request_cannot_inherit_an_armed_action_or_release() {
+        let ctx = Context::default();
+        let mut gate = Consent::default();
+        let start = gate.created;
+        assert_eq!(request_frame(&ctx, &mut gate, 8, Input::default(), start), None);
+        gate.selected = Some(start);
+        gate.held = Some((Button::Pad, 0.0));
+        assert_eq!(request_frame(&ctx, &mut gate, 9,
+            Input { up: Some(Button::Pad), ..Default::default() }, start), None);
+        assert!(gate.held.is_none() && gate.selected.is_none());
+        // A new owner's/request's genuine notice starts neutral on its own gate.
+        let mut fresh = Consent::default();
+        let now = fresh.created;
+        for _ in 0..3 {
+            assert_eq!(request_frame(&ctx, &mut fresh, 9, Input::default(), now), None);
+        }
+        assert_eq!(request_frame(&ctx, &mut fresh, 9,
+            Input { down: Some(Button::Pad), ..Default::default() }, now), Some(false));
     }
 
     #[test]

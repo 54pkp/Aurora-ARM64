@@ -342,6 +342,15 @@ pub(crate) struct ControllerSkinLayout {
     pub binding_row_height: f32,
 }
 
+/// Local x-extents of both bumper caps plus their common height. Keeping the
+/// calculation in points makes it independent of viewport origin and pixel ratio.
+fn bumper_dimensions(width: f32, height: f32, scale: f32) -> (f32, f32, f32) {
+    let pad = (12.0 * scale).min(width * 0.04);
+    let cap_w = (30.0 * scale).min(width * 0.08);
+    let cap_h = (22.0 * scale).min(height * 0.8);
+    (pad, cap_w, cap_h)
+}
+
 impl ControllerSkinLayout {
     /// Returns the active gyro warning banner rect when `!gyro_supported`, or `None` when supported.
     pub(crate) fn gyro_banner_rect(&self, gyro_supported: bool) -> Option<Rect> {
@@ -361,18 +370,28 @@ impl ControllerSkinLayout {
         }
     }
 
+    /// Use the same measured bumper lanes for painting and hit geometry.
+    fn bumper_rects(&self, scale: f32) -> [Rect; 2] {
+        let bar = self.action_set_bar;
+        let s = sanitize_scale(scale);
+        let (pad, w, h) = bumper_dimensions(bar.width(), bar.height(), s);
+        [bar.left() + pad + w * 0.5, bar.right() - pad - w * 0.5]
+            .map(|x| Rect::from_center_size(pos2(x, bar.center().y), vec2(w, h)))
+    }
+
     /// Computes non-overlapping horizontal tab rects inside `action_set_bar`,
     /// reserving left/right LB & RB bumper hint caps.
-    pub(crate) fn action_set_tab_rects(&self, count: usize) -> Vec<Rect> {
+    pub(crate) fn action_set_tab_rects(&self, count: usize, scale: f32) -> Vec<Rect> {
         if count == 0 || !self.action_set_bar.is_positive() {
             return Vec::new();
         }
         let bar = self.action_set_bar;
-        let pad_x = 12.0_f32.min(bar.width() * 0.04);
-        let pad_y = 4.0_f32.min(bar.height() * 0.12);
-        let bumper_w = 42.0_f32.min(bar.width() * 0.12);
-        let inner_left = (bar.left() + pad_x + bumper_w).min(bar.right());
-        let inner_right = (bar.right() - pad_x - bumper_w).max(inner_left);
+        let s = sanitize_scale(scale);
+        let [lb, rb] = self.bumper_rects(s);
+        let edge_gap = (8.0 * s).min(bar.width() * 0.03);
+        let pad_y = (4.0 * s).min(bar.height() * 0.12);
+        let inner_left = (lb.right() + edge_gap).min(bar.right());
+        let inner_right = (rb.left() - edge_gap).max(inner_left);
         let avail_w = (inner_right - inner_left).max(0.0);
         let top = bar.top() + pad_y;
         let bottom = (bar.bottom() - pad_y).max(top);
@@ -383,7 +402,7 @@ impl ControllerSkinLayout {
             0.0
         };
         let total_gaps = gap * (count.saturating_sub(1) as f32);
-        let max_tab_w = 180.0_f32;
+        let max_tab_w = 180.0 * s;
         let tab_w = ((avail_w - total_gaps).max(0.0) / count as f32).min(max_tab_w);
 
         let mut rects = Vec::with_capacity(count);
@@ -670,19 +689,19 @@ pub(crate) fn paint_action_set_tabs(
     );
 
     // LB / RB bumper caps
-    let cap_h = (22.0 * s).min((bar.height() - 6.0 * s).max(0.0));
-    let cap_w = (30.0 * s).min(bar.width() * 0.08);
-    if cap_h > 4.0 && cap_w > 8.0 {
-        let lb = Rect::from_center_size(pos2(bar.left() + 12.0 * s + cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
-        let rb = Rect::from_center_size(pos2(bar.right() - 12.0 * s - cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
+    let [lb, rb] = layout.bumper_rects(s);
+    if lb.height() > 4.0 && lb.width() > 8.0 {
         for (cap, text) in [(lb, "LB"), (rb, "RB")] {
-            painter.rect_filled(cap, paint::radius(4.0 * s), SP_SURFACE_CARD);
-            painter.rect_stroke(cap, paint::radius(4.0 * s), Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
-            painter.text(cap.center(), Align2::CENTER_CENTER, text, w::font_bold(11.0 * s), SP_TEXT_SECONDARY);
+            let radius = paint::radius(cap.height() * 0.5);
+            painter.rect_filled(cap, radius, SP_SURFACE_CARD);
+            painter.rect_stroke(cap, radius, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+            super::steam_skin_views::fit_label(
+                painter, cap, Align2::CENTER_CENTER, text, w::font_bold(11.0 * s), SP_TEXT_SECONDARY,
+            );
         }
     }
 
-    let tabs = layout.action_set_tab_rects(spec.action_set_names.len());
+    let tabs = layout.action_set_tab_rects(spec.action_set_names.len(), s);
     let active_idx = spec.clamped_action_set();
     for (idx, (tab_rect, name)) in tabs.into_iter().zip(spec.action_set_names.iter()).enumerate() {
         if !tab_rect.is_positive() {
@@ -711,14 +730,9 @@ pub(crate) fn paint_action_set_tabs(
                 painter.rect_filled(underline, paint::radius(1.5 * s), SP_ACCENT_BLUE);
             }
         }
-        paint::line(
-            painter,
-            tab_rect.center(),
-            Align2::CENTER_CENTER,
-            name,
-            if is_active { w::font_semibold(13.0 * s) } else { w::font(13.0 * s) },
-            ink,
-            (tab_rect.width() - 12.0 * s).max(1.0),
+        super::steam_skin_views::fit_label(
+            painter, tab_rect.shrink2(vec2(6.0 * s, 0.0)), Align2::CENTER_CENTER, name,
+            if is_active { w::font_semibold(13.0 * s) } else { w::font(13.0 * s) }, ink,
         );
     }
 }
@@ -1595,7 +1609,7 @@ mod tests {
         assert_no_overlap(l.gyro_banner_slot, l.binding_list_with_banner, "gyro_banner vs list");
 
         // Action-set tab rects non-overlapping and contained
-        let tabs = l.action_set_tab_rects(4);
+        let tabs = l.action_set_tab_rects(4, 1.0);
         for tab in &tabs {
             assert_non_negative(*tab, "action_set_tab");
             assert_contained(*tab, l.action_set_bar, "action_set_tab");
@@ -1607,6 +1621,33 @@ mod tests {
         }
 
         l
+    }
+
+    #[test]
+    fn bumper_dimensions_scale_continuously_and_leave_the_middle_for_tabs() {
+        for width in [1280.0, 853.3333, 375.0, 128.0, 3.0] {
+            for scale in [0.8, 1.0, 1.25, 1.5, 1.75] {
+                let height = 38.0 * scale;
+                let (pad, w, h) = bumper_dimensions(width, height, scale);
+                assert!(pad >= 0.0 && w > 0.0 && h > 0.0 && h <= height);
+                assert!((pad + w) * 2.0 < width);
+                assert!(w <= width * 0.08 && h <= height * 0.8);
+            }
+        }
+        assert_eq!(bumper_dimensions(1280.0, 57.0, 1.5), (18.0, 45.0, 33.0));
+    }
+
+    #[test]
+    fn bumper_and_tab_lanes_do_not_intersect_at_fractional_scales() {
+        for (width, scale) in [(1280.0, 1.5), (1280.0, 1.0), (375.0, 1.25)] {
+            let layout = compute_controller_layout(Rect::from_min_size(pos2(17.0, 9.0), vec2(width, 720.0)), scale);
+            let [lb, rb] = layout.bumper_rects(scale);
+            assert_eq!(lb.center().y, rb.center().y);
+            for tab in layout.action_set_tab_rects(5, scale) {
+                assert!(tab.left() >= lb.right() && tab.right() <= rb.left());
+                assert!((tab.center().y - lb.center().y).abs() < 0.01);
+            }
+        }
     }
 
     #[test]

@@ -8,8 +8,8 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,8 @@ pub(super) const MIN_HEALTHY_UPTIME_SECS: u64 = 15;
 
 const STATE_ENV: &str = "AURORA_SWAY_BOOT_GUARD_STATE";
 const MAX_ERROR_LEN: usize = 200;
+// A counter plus the bounded diagnostic fits comfortably within this limit.
+const MAX_STATE_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct BootGuardState {
@@ -78,9 +80,28 @@ pub(super) fn state_path() -> Option<PathBuf> {
 }
 
 pub(super) fn load(path: &Path) -> BootGuardState {
-    match fs::read(path) {
+    // A damaged update must not block session startup on a FIFO or allocate
+    // from an unbounded record. Read only the published, regular state file.
+    let bytes = (|| -> io::Result<Vec<u8>> {
+        let file = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let info = file.metadata()?;
+        if !info.is_file() || info.len() > MAX_STATE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid boot guard record"));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "boot guard record grew"));
+        }
+        Ok(bytes)
+    })();
+    match bytes {
         Ok(bytes) => match serde_json::from_slice::<BootGuardState>(&bytes) {
-            Ok(state) => state,
+            Ok(mut state) => {
+                state.last_error = sanitize_error(&state.last_error);
+                state
+            },
             Err(e) => {
                 eprintln!(
                     "aurora-sway: ignoring corrupt boot guard state {}: {e}",
@@ -117,11 +138,17 @@ pub(super) fn save(path: &Path, state: &BootGuardState) -> io::Result<()> {
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    // Sync the directory entry as well as the bytes: an update interrupted
+    // after rename must not silently discard the newest failure receipt.
+    fs::File::open(parent)?.sync_all()
 }
 
 pub(super) fn clear(path: &Path) {
-    if let Err(e) = fs::remove_file(path) {
+    let result = fs::remove_file(path).and_then(|()| {
+        let parent = path.parent().ok_or_else(|| io::Error::other("missing guard directory"))?;
+        fs::File::open(parent)?.sync_all()
+    });
+    if let Err(e) = result {
         if e.kind() != io::ErrorKind::NotFound {
             eprintln!(
                 "aurora-sway: could not clear boot guard state {}: {e}",
@@ -131,14 +158,19 @@ pub(super) fn clear(path: &Path) {
     }
 }
 
+// A stale future timestamp after an RTC correction must not pin fallback
+// indefinitely. Both the decision and the next recorded failure use this rule.
+fn recent_failure(state: &BootGuardState, now: u64) -> bool {
+    state.consecutive_failures > 0
+        && now.checked_sub(state.last_failure_epoch).is_some_and(|age| age <= FAILURE_WINDOW_SECS)
+}
+
 pub(super) fn evaluate(
     state: &BootGuardState,
     now: u64,
     has_stock_fallback: bool,
 ) -> BootDecision {
-    if state.consecutive_failures == 0
-        || now.saturating_sub(state.last_failure_epoch) > FAILURE_WINDOW_SECS
-    {
+    if !recent_failure(state, now) {
         return BootDecision::Proceed;
     }
     if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
@@ -170,9 +202,7 @@ fn sanitize_error(error: &str) -> String {
 
 /// Record a startup failure. Returns `true` if the anti-boot-loop threshold is now reached.
 pub(super) fn record_failure(state: &mut BootGuardState, now: u64, error: &str) -> bool {
-    if state.consecutive_failures > 0
-        && now.saturating_sub(state.last_failure_epoch) > FAILURE_WINDOW_SECS
-    {
+    if !recent_failure(state, now) {
         state.consecutive_failures = 0;
         state.fallback_triggered = false;
     }
@@ -467,6 +497,37 @@ if "$bundle/launch-aurora" --return-to-game-mode "$XDG_RUNTIME_DIR"; then exit 9
         assert_eq!(evaluate(&fresh, 105, false), BootDecision::Proceed);
         assert!(!record_failure(&mut fresh, 106, "new failure"));
         assert_eq!(fresh.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn clock_rollback_restarts_a_streak_and_window_boundary_is_inclusive() {
+        let mut s = BootGuardState::default();
+        for _ in 0..MAX_CONSECUTIVE_FAILURES { record_failure(&mut s, 5_000, "interrupted"); }
+        assert!(matches!(evaluate(&s, 5_000 + FAILURE_WINDOW_SECS, false),
+            BootDecision::FallbackToDesktop { .. }));
+        assert_eq!(evaluate(&s, 4_999, true), BootDecision::Proceed);
+        assert!(!record_failure(&mut s, 4_999, "new clock"));
+        assert_eq!(s.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn interrupted_unpublished_update_preserves_last_committed_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("guard.json");
+        let mut last = BootGuardState::default();
+        record_failure(&mut last, 12, "previous");
+        save(&path, &last).unwrap();
+        // A crash before publish leaves an unrelated incomplete sibling.
+        fs::write(tmp.path().join(".incomplete"), b"{").unwrap();
+        assert_eq!(load(&path), last);
+        record_failure(&mut last, 13, "again");
+        save(&path, &last).unwrap();
+        assert_eq!(load(&path), last);
+        let alias = tmp.path().join("not-a-record");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert_eq!(load(&alias), BootGuardState::default());
+        fs::write(&path, vec![b' '; MAX_STATE_BYTES as usize + 1]).unwrap();
+        assert_eq!(load(&path), BootGuardState::default());
     }
 
     #[test]

@@ -211,10 +211,36 @@ fn region_online(state: &client::State) -> bool {
     state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn && state.online()
 }
 
+/// A worker can publish the control state before its speed counters drain.
+pub(crate) fn live_rates(d: &model::DownloadStatus, online: bool) -> (u64, u64) {
+    use model::DownloadPhase::*;
+    if d.paused || d.error.is_some() { return (0, 0); }
+    match d.phase {
+        Downloading => (if online { d.speed } else { 0 }, d.disk_speed),
+        Checking | Verifying | Finishing => (0, d.disk_speed),
+        Queued | Preparing | Done | Failed => (0, 0),
+    }
+}
+
 fn throughput_now<'a>(rows: impl Iterator<Item = &'a model::DownloadStatus>, online: bool) -> (u64, u64) {
-    rows.filter(|d| is_running(d) && !d.paused).fold((0u64, 0u64), |(net, disk), d|
-        (net.saturating_add(if online && d.phase == model::DownloadPhase::Downloading { d.speed } else { 0 }),
-         disk.saturating_add(d.disk_speed)))
+    rows.map(|d| live_rates(d, online)).fold((0u64, 0u64), |(net, disk), (n, w)|
+        (net.saturating_add(n), disk.saturating_add(w)))
+}
+
+/// Keep historical buckets, but publish pause/failure to the current graph
+/// endpoint immediately rather than waiting for the next one-second tick.
+fn record_rates(
+    history: &mut std::collections::VecDeque<(u64, u64)>, last: &mut Option<std::time::Instant>,
+    now: std::time::Instant, live: Option<(u64, u64)>,
+) {
+    let Some(rates) = live else { history.clear(); *last = None; return };
+    if last.is_some_and(|start| now.saturating_duration_since(start).as_secs() == 0) {
+        if let Some(tail) = history.back_mut() { *tail = rates; }
+        return;
+    }
+    *last = Some(now);
+    history.push_back(rates);
+    if history.len() > HISTORY { history.pop_front(); }
 }
 
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
@@ -659,20 +685,9 @@ impl Downloads {
     /// Record the current speeds once a second while anything runs; the
     /// graph starts over when downloads stop.
     fn sample(&mut self, ctx: &Ctx) {
-        if running(ctx.state).next().is_none() {
-            self.history.clear();
-            self.last_sample = None;
-            return;
-        }
-        let now = std::time::Instant::now();
-        if self.last_sample.is_some_and(|t| now.duration_since(t).as_secs_f32() < 1.0) {
-            return;
-        }
-        self.last_sample = Some(now);
-        self.history.push_back(throughput_now(ctx.state.downloads.values(), ctx.state.online()));
-        while self.history.len() > HISTORY {
-            self.history.pop_front();
-        }
+        let active = running(ctx.state).next().is_some();
+        let live = active.then(|| throughput_now(ctx.state.downloads.values(), ctx.state.online()));
+        record_rates(&mut self.history, &mut self.last_sample, std::time::Instant::now(), live);
     }
 }
 
@@ -2006,8 +2021,28 @@ mod download_policy_tests {
             row(P::Verifying, false, 999, 0),
             row(P::Downloading, true, 900, 900), row(P::Failed, false, 90, 90)];
         assert_eq!(throughput_now(rows.iter(), true), (5, 5));
+        let failed_early = D { error: Some("stopped".into()), ..row(P::Downloading, false, 123, 456) };
+        let stale = [failed_early, row(P::Preparing, false, 987, 654), row(P::Done, false, 8, 8)];
+        assert_eq!(throughput_now(rows.iter().chain(stale.iter()), true), (5, 5));
+        assert_eq!(throughput_now(stale.iter(), true), (0, 0));
+        assert_eq!(live_rates(&row(P::Finishing, false, 75, 9), true), (0, 9));
         assert_eq!(throughput_now(rows.iter(), false), (0, 5));
         assert_eq!(throughput_now([&row(P::Downloading, false, u64::MAX, u64::MAX), &rows[0]].into_iter(), true), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn graph_tail_zeroes_on_pause_in_the_same_second_without_erasing_past_samples() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut history = std::collections::VecDeque::new();
+        let mut last = None;
+        record_rates(&mut history, &mut last, now, Some((9, 2)));
+        record_rates(&mut history, &mut last, now + Duration::from_secs(1), Some((7, 4)));
+        record_rates(&mut history, &mut last, now + Duration::from_millis(1010), Some((0, 0)));
+        assert_eq!(history.into_iter().collect::<Vec<_>>(), [(9, 2), (0, 0)]);
+        let mut history = [(9, 7)].into_iter().collect();
+        record_rates(&mut history, &mut last, now + Duration::from_secs(2), None);
+        assert!(history.is_empty() && last.is_none());
     }
 
     #[test]

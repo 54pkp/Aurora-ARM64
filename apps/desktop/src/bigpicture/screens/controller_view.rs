@@ -174,7 +174,7 @@ fn begin(
         evidence.and_then(|asset| asset.document.as_ref()),
         evidence.and_then(|asset| asset.template.as_ref()),
         evidence.and_then(|asset| asset.cfg.as_ref()),
-        super::controller_layout::locale_code(),
+        i18n::language().code(),
     ) else { return false };
     state.active = Some(ActiveView {
         origin, scope, choice: choice.clone(), snapshot,

@@ -96,6 +96,8 @@ fn sanitize_launch_options(raw: &str) -> Option<&str> {
 /// Return raw borrowed word spans so quoting, whitespace and empty arguments
 /// in the original Launch Options remain byte-for-byte untouched.
 fn literal_launch_words(raw: &str) -> Option<Vec<&str>> {
+    const MAX_WRAPPER_WORDS:usize=96;
+    if raw.len()>MAX_LAUNCH_OPTIONS_BYTES{return None;}
     let mut words = Vec::new();
     let (mut start, mut quote, mut escaped) = (None, None, false);
     for (at, c) in raw.char_indices() {
@@ -108,7 +110,7 @@ fn literal_launch_words(raw: &str) -> Option<Vec<&str>> {
             continue;
         }
         if c.is_whitespace() {
-            if let Some(i) = start.take() { words.push(&raw[i..at]); }
+            if let Some(i)=start.take(){if words.len()>=MAX_WRAPPER_WORDS{return None;}words.push(&raw[i..at]);}
         } else {
             start.get_or_insert(at);
             if c == '"' || c == '\'' { quote = Some(c); }
@@ -116,20 +118,20 @@ fn literal_launch_words(raw: &str) -> Option<Vec<&str>> {
         }
     }
     if escaped || quote.is_some() { return None; }
-    if let Some(i) = start { words.push(&raw[i..]); }
+    if let Some(i)=start{if words.len()>=MAX_WRAPPER_WORDS{return None;}words.push(&raw[i..]);}
     Some(words)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WrapperReadout { names: Vec<&'static str>, duplicates: Vec<&'static str>, conflicts: Vec<&'static str> }
+struct WrapperReadout { names: Vec<&'static str>, duplicates: Vec<&'static str>, conflicts: Vec<&'static str>, out_of_range:Vec<&'static str> }
 
 fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
     let words = literal_launch_words(sanitize_launch_options(raw)?)?;
     let marker = words.iter().position(|&word| word == "%command%")?;
     if words[marker+1..].contains(&"%command%") { return None; }
     let mut out = WrapperReadout::default();
-    let mut disabled = [false; 3];
-    let labels = ["lsfg-vk", "vela", "armada"];
+    let mut disabled = [false; 4];
+    let labels = ["lsfg-vk", "vela", "armada","sgsr"];
     let mut prefix = true;
     for raw in &words[..marker] {
         // A quoted full path is an argument, not several wrapper names. Only
@@ -146,14 +148,22 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
                 if key.is_empty() || !key.as_bytes()[0].is_ascii_alphabetic() && !key.starts_with('_')
                     || !key.bytes().all(|c|c.is_ascii_alphanumeric() || c == b'_') { return None; }
                 let (id, on) = match key {
-                    "ENABLE_LSFG_VK" => (0,true), "DISABLE_LSFG_VK" => (0,false),
+                    "ENABLE_LSFG"|"ENABLE_LSFG_VK" => (0,true), "DISABLE_LSFG_VK" => (0,false),
+                    "DISABLE_LSFG_SGSR" => (3,false),
+                    "LSFG_MULTIPLIER"=>{
+                        if !value.parse::<u8>().ok().is_some_and(|n|(2..=4).contains(&n))
+                            && !out.out_of_range.contains(&"lsfg-multiplier"){out.out_of_range.push("lsfg-multiplier");}
+                        continue;
+                    }
                     "ENABLE_VELA" => (1,true), "DISABLE_VELA" => (1,false),
                     "ENABLE_ARMADA_CONTROL" => (2,true), "DISABLE_ARMADA_CONTROL" => (2,false),
                     _ => continue,
                 };
                 match value {
                     "1" if on => id, "0" if on => { disabled[id] = true; continue; }
-                    "1" => { disabled[id] = true; continue; } "0" => continue,
+                    "1" => { disabled[id] = true; continue; }
+                    "0" if matches!(key,"DISABLE_LSFG_SGSR"|"DISABLE_LSFG_VK")=>id,
+                    "0" => continue,
                     _ => return None,
                 }
             }
@@ -166,6 +176,7 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
         } else { out.names.push(name); }
     }
     if out.names.contains(&labels[0]) && out.names.contains(&labels[1]) { out.conflicts.push("frame-generation"); }
+    if out.names.contains(&"sgsr") && out.names.contains(&"vela"){out.conflicts.push("upscaling");}
     for (idx, name) in labels.iter().enumerate() {
         if disabled[idx] && out.names.contains(name) { out.conflicts.push(name); }
     }
@@ -255,6 +266,7 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
     let id = app_id(row.get("appid")?)?;
     let name = title(row.get("display_name")?.as_str()?)?;
     let mut value = json!({"appid":id,"display_name":name});
+    if let Some(launcher)=super::context::launcher_class(row){value["launcher"]=json!(launcher);}
     if let Some(kind @ (GAME | DEMO | SHORTCUT)) = row.get("app_type").and_then(app_id) {
         value["app_type"] = json!(kind);
     }
@@ -265,7 +277,7 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
         value["launch_options"] = json!(opts);
         if let Some(summary) = launch_wrapper_readout(opts) {
             value["wrapper_summary"] = json!({"wrappers":summary.names,
-                "duplicates":summary.duplicates, "conflicts":summary.conflicts});
+                "duplicates":summary.duplicates, "conflicts":summary.conflicts,"out_of_range":summary.out_of_range});
         }
     }
     if let Some(res) = resolution(row) {
@@ -286,6 +298,8 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
 pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Value> {
     if let Some(review) = tech::stage(snapshot, method, args) { return Some(review); }
     match method {
+        "get_game_context" if args.as_object()?.is_empty() && snapshot.get("readOnly")==Some(&Value::Bool(true)) =>
+            Some(super::context::game_identity_snapshot(snapshot)),
         "get_app_details" => details(snapshot, requested_app(snapshot, args)?),
         "get_resolution" => resolution(requested_app(snapshot, args)?),
         "get_launch_options" => {
@@ -2921,5 +2935,28 @@ mod tests {
             "data": encode_base64(&png),
         }))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod wave25_wrapper_bounds {
+    use super::*;
+    #[test]
+    fn sgsr_conflicts_are_scoped_to_literal_prefix_only(){
+        let x=launch_wrapper_readout("DISABLE_LSFG_SGSR=0 ENABLE_VELA=1 %command%").unwrap();
+        assert!(x.names.contains(&"sgsr"));assert!(x.conflicts.contains(&"upscaling"));
+        let no=launch_wrapper_readout("%command% DISABLE_LSFG_SGSR=0 ENABLE_VELA=1").unwrap();
+        assert!(no.names.is_empty());assert!(no.conflicts.is_empty());
+        let both=launch_wrapper_readout("DISABLE_LSFG_SGSR=0 DISABLE_LSFG_SGSR=1 %command%").unwrap();
+        assert!(both.conflicts.contains(&"sgsr"));
+    }
+    #[test]
+    fn wrapper_length_word_and_numeric_bounds_do_not_rewrite_launch_options(){
+        for (n,bad) in [("1",true),("2",false),("4",false),("5",true),("unknown",true)]{
+            let raw=format!("LSFG_MULTIPLIER={n} ENABLE_LSFG=1 %command%");
+            assert_eq!(launch_wrapper_readout(&raw).unwrap().out_of_range.contains(&"lsfg-multiplier"),bad);
+        }
+        assert!(launch_wrapper_readout(&format!("{} %command%","env ".repeat(96))).is_none());
+        assert!(launch_wrapper_readout(&format!("{} %command%","x".repeat(2049))).is_none());
     }
 }

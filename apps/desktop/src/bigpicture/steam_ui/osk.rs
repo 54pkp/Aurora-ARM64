@@ -39,14 +39,24 @@ fn remap_face(glyph: SteamGlyph, family: GlyphFamily, swapped_ab: bool) -> Steam
     }
 }
 
+// A compact face (not its touch target) may not have room to stack two
+// legends. Reserve a leading cell for its shortcut without moving focus.
+fn inline_legend_gutter(width: f32, height: f32, scale: f32, has_legend: bool) -> f32 {
+    if has_legend && height < 36.0 * scale {
+        (16.0 * scale).min(width * 0.3)
+    } else {
+        0.0
+    }
+}
+
 fn cap_colors(
     kind: SteamOskKeyKind, focused: bool, touched: bool, colors: &OskSkinColors,
 ) -> (Color32, Color32, Color32, GlyphStyle) {
     if focused {
-        return (colors.key_focused, colors.key_focus_text, colors.border_subtle, GlyphStyle::TabFlank);
+        return (colors.key_focused, colors.key_focus_text, colors.key_focus_text, GlyphStyle::TabFlank);
     }
     if touched {
-        return (colors.key_accent, Color32::WHITE, Color32::WHITE, GlyphStyle::FooterLight);
+        return (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT, GlyphStyle::TabFlank);
     }
     let (fill, ink, secondary) = match kind {
         SteamOskKeyKind::Character => (colors.key_idle, colors.key_text, colors.key_secondary_text),
@@ -81,11 +91,12 @@ pub(crate) fn paint_host_cap(
     let p = p.with_clip_rect(clip);
     let s = sanitize_scale(scale);
     let (fill, ink, secondary_ink, glyph_style) = cap_colors(cap.kind, focused, touched, colors);
-    let radius = paint::radius(2.0 * s);
+    let radius = paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22));
     p.rect_filled(rect, radius, fill);
     if focused {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
     }
+    let legend = inline_legend_gutter(rect.width(), rect.height(), s, cap.secondary_label.is_some());
     if let Some(label) = cap.secondary_label {
         // Only a dual-legend character key has a shifted symbol. Auxiliary
         // captions (IME/action hints, for example) keep their own styling.
@@ -93,12 +104,19 @@ pub(crate) fn paint_host_cap(
             && cap.label.chars().count() == 1
             && label.chars().count() == 1
             && label != cap.label;
-        let (x, align, size) = if shifted_symbol {
+        let (x, align, size) = if legend > 0.0 {
+            (rect.left() + legend * 0.5, Align2::CENTER_CENTER, (11.0*s).min(legend))
+        } else if shifted_symbol {
             (rect.right() - 6.0 * s, Align2::RIGHT_TOP, 14.0 * s)
         } else {
             (rect.left() + 6.0 * s, Align2::LEFT_TOP, (11.0 * s).clamp(9.0, 14.0))
         };
-        p.text(pos2(x, rect.top() + 4.0 * s), align, label, w::font_medium(size), secondary_ink);
+        let y = if legend > 0.0 { rect.center().y } else { rect.top() + 4.0*s };
+        if legend > 0.0 {
+            paint::line(&p, pos2(x, y), align, label, w::font_medium(size), secondary_ink, legend);
+        } else {
+            p.text(pos2(x, y), align, label, w::font_medium(size), secondary_ink);
+        }
     }
     let family = family.filter(|family| *family != GlyphFamily::Keyboard);
     let mut badge_w = 0.0;
@@ -113,14 +131,15 @@ pub(crate) fn paint_host_cap(
     }
     let single = cap.label.chars().count() == 1;
     let mut size = if single { (20.0 * s).clamp(14.0, 26.0) } else { (14.0 * s).clamp(10.0, 18.0) };
-    if !single {
+    if !single || legend > 0.0 {
         let width = p.layout_no_wrap(cap.label.to_owned(), w::font_semibold(size), ink).size().x;
-        let cap = (rect.width() - 8.0 * s - badge_w).max(1.0);
+        let cap = (rect.width() - 8.0 * s - badge_w - legend).max(1.0);
         if width > cap {
-            size = (size * cap / width).clamp(9.0, size);
+            size = (size * cap / width).clamp(if legend > 0.0 { 1.0 } else { 9.0 }, size);
         }
     }
-    p.text(pos2(rect.center().x + badge_w * 0.5, rect.center().y), Align2::CENTER_CENTER,
+    let text_area = Rect::from_min_max(pos2(rect.left() + badge_w + legend, rect.top()), rect.max);
+    p.text(text_area.center(), Align2::CENTER_CENTER,
         cap.label, w::font_semibold(size), ink);
 }
 
@@ -191,7 +210,7 @@ pub(crate) fn paint_extended_row(
         } else {
             (colors.key_idle, colors.key_text)
         };
-        let radius = paint::radius(2.0 * s);
+        let radius = paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22));
         p.rect_filled(rect, radius, fill);
         if focused {
             p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
@@ -265,6 +284,16 @@ pub(crate) fn paint_host_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w25_compact_candidate_legend_only_uses_a_bounded_noninteractive_gutter() {
+        for s in [1.0, 1.25, 1.5] {
+            assert_eq!(inline_legend_gutter(62.0*s,28.0*s,s,true), 16.0*s);
+            assert_eq!(inline_legend_gutter(62.0*s,44.0*s,s,true), 0.0);
+            assert_eq!(inline_legend_gutter(62.0*s,28.0*s,s,false), 0.0);
+            assert!(inline_legend_gutter(20.0*s,28.0*s,s,true) <= 6.01*s);
+        }
+    }
 
     fn has_text(shape: &egui::Shape, target: &str) -> bool {
         match shape {

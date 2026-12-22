@@ -1720,14 +1720,27 @@ fn paint_detail_art(ui: &Ui, rect: Rect, art: egui::load::SizedTexture, contain:
 fn paint_hero_title(p: &Painter, safe: Rect, title: &str, s: f32) -> Rect {
     let size = (SpTypography::PAGE_TITLE * 1.85 * s).clamp(24.0 * s, 44.0 * s);
     let ink = SpPalette::HIGH_EMPHASIS;
-    let mut job = egui::text::LayoutJob::simple(title.to_owned(), w::font_bold(size), ink, safe.width().max(1.0));
-    job.wrap.max_rows = 2;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
+    if !safe.is_positive() { return Rect::from_min_size(safe.min, egui::Vec2::ZERO); }
+    let shape_title = |size: f32, rows: usize| {
+        let mut job = egui::text::LayoutJob::simple(title.to_owned(), w::font_bold(size), ink, safe.width());
+        job.wrap.max_rows = rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    };
+    let mut galley = shape_title(size, 2);
+    // A short hero can have width for only part of a second line. Re-shape
+    // rather than clipping off the first line of the name above its safe area.
+    if galley.size().y > safe.height() {
+        galley = shape_title(size, 1);
+        if galley.size().y > safe.height() {
+            let fitted = (size * safe.height() / galley.size().y).min(size);
+            galley = shape_title(fitted.max(1.0), 1);
+        }
+    }
     let bounds = Align2::LEFT_BOTTOM.anchor_size(safe.left_bottom(), galley.size());
     p.with_clip_rect(safe.intersect(p.clip_rect())).galley(bounds.min, galley, ink);
-    bounds
+    bounds.intersect(safe)
 }
 
 /// The localization is for display only; never match the localized Cloud
@@ -1825,14 +1838,18 @@ fn paint_inline_metadata(
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
 
     let mut x = stats_rect.left();
-    for (label, value, progress) in &entries {
+    for (i, (label, value, progress)) in entries.iter().enumerate() {
         let remaining = stats_rect.right() - x;
         if remaining < 56.0 * s {
             break;
         }
         let lw = paint::text_width(p, label, label_font.clone());
         let vw = paint::text_width(p, value, value_font.clone());
-        let hi = (180.0 * s).min(remaining);
+        // Before painting a long status/date, reserve readable slots for the
+        // following facts if this model includes play time. Never fabricate a
+        // positive column when the strip cannot actually fit another one.
+        let following = if model.play_time.is_empty() { 0 } else { entries.len() - i - 1 };
+        let hi = inline_metadata_cap(remaining, following, col_gap, s);
         let lo = (64.0 * s).min(hi);
         let desired = if progress.is_some() { vw.ceil() + 72.0 * s + 1.0 } else { vw };
         let col_w = lw.max(desired).clamp(lo, hi);
@@ -1870,6 +1887,13 @@ fn paint_inline_metadata(
         }
         x += col_w + col_gap;
     }
+}
+
+fn inline_metadata_cap(remaining: f32, following: usize, gap: f32, scale: f32) -> f32 {
+    let min_column = 56.0 * scale;
+    let fit = ((remaining - min_column).max(0.0) / (min_column + gap)).floor() as usize;
+    let reserved = following.min(fit) as f32 * (min_column + gap);
+    (remaining - reserved).max(0.0).min(180.0 * scale)
 }
 
 /// Unknown / absent achievements are not modeled as a zero-percent bar.
@@ -3914,6 +3938,28 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wave25_detail_long_title_and_playtime_budget_survive_fractional_scale() {
+        for s in [0.8, 1.0, 1.25, 1.5, 2.0] {
+            let gap = STATS_GAP_PX * s;
+            for w in [56.0, 60.0, 130.0, 154.0, 208.0, 360.0, 900.0] {
+                let remaining = w * s;
+                let cap = inline_metadata_cap(remaining, 3, gap, s);
+                assert!(cap > 0.0 && cap <= remaining);
+                if remaining >= 112.0*s + gap {
+                    assert!(remaining - cap - gap >= 56.0*s - 0.01);
+                }
+            }
+            let ctx = egui::Context::default();
+            let safe = Rect::from_min_size(pos2(8.0, 4.0), vec2(136.0*s, 35.0*s));
+            let _out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = paint_hero_title(ui.painter(), safe, "Long Game Title 这是游戏名称 ".repeat(6).as_str(), s);
+                assert!(r.is_positive() && safe.contains_rect(r));
+                assert!((r.bottom() - safe.bottom()).abs() < 0.01);
+            });
         }
     }
 

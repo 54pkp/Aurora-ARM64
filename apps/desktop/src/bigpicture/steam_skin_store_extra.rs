@@ -534,10 +534,10 @@ pub(crate) fn paint_discovery_card(
         p.rect_filled(*rect, r, fill);
         if focused {
             p.rect_stroke(
-                rect.expand(1.5 * s),
-                paint::radius(7.5 * s),
+                *rect,
+                r,
                 Stroke::new(2.0 * s, pal.accent),
-                StrokeKind::Outside,
+                StrokeKind::Inside,
             );
         } else {
             p.rect_stroke(*rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
@@ -548,14 +548,9 @@ pub(crate) fn paint_discovery_card(
         } else {
             action.label()
         };
-        paint::line(
-            p,
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            w::font_semibold(15.0 * s),
-            ink,
-            (rect.width() - 12.0 * s).max(1.0),
+        super::steam_skin_views::fit_label(
+            p, rect.shrink2(vec2(6.0 * s, 0.0)), Align2::CENTER_CENTER,
+            label, w::font_semibold(15.0 * s), ink,
         );
     }
 }
@@ -1090,10 +1085,10 @@ pub(crate) fn paint_market_listing_row(
     p.rect_filled(row_rect, r, fill);
     if spec.focused {
         p.rect_stroke(
-            row_rect.expand(1.0 * s),
-            paint::radius(7.0 * s),
+            row_rect,
+            r,
             Stroke::new(2.0 * s, pal.accent),
-            StrokeKind::Outside,
+            StrokeKind::Inside,
         );
     } else {
         p.rect_stroke(row_rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
@@ -1103,14 +1098,8 @@ pub(crate) fn paint_market_listing_row(
     let font_size = (14.5 * s).min(row_rect.height() * 0.65).max(8.0);
 
     if rect_is_valid(name_rect) {
-        paint::line(
-            p,
-            pos2(name_rect.left(), name_rect.center().y),
-            Align2::LEFT_CENTER,
-            spec.item_name,
-            w::font_semibold(font_size),
-            name_col,
-            name_rect.width().max(1.0),
+        super::steam_skin_views::fit_label(
+            p, name_rect, Align2::LEFT_CENTER, spec.item_name, w::font_semibold(font_size), name_col,
         );
     }
     if rect_is_valid(price_rect) {

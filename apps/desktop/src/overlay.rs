@@ -569,6 +569,7 @@ pub struct Overlay {
     fps: Option<u32>,
     /// Rolling frametime history (ms) feeding the native 5-level SteamOS Perf HUD.
     frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
+    standalone_sample: crate::bigpicture::quick_access::framegen_status::StandaloneHudSampler,
     /// Active SteamOS performance overlay level (0..=4).
     perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel,
     /// Whether the Steam hold-Guide chord cheat-sheet overlay is currently shown.
@@ -714,6 +715,7 @@ impl Overlay {
             pending: Vec::new(),
             fps: None,
             frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing::default(),
+            standalone_sample: Default::default(),
             perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel::FpsOnly,
             show_chord_sheet: false,
             steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
@@ -821,6 +823,7 @@ impl Overlay {
     /// (see `sync_hotkey`), so it keeps working normally everywhere else
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
+        self.standalone_sample.hide();
         self.confirm_stop = None;
         self.flush_notes();
         let switched = self.panels.begin_game(app_id);
@@ -958,6 +961,7 @@ impl Overlay {
     }
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
+        self.standalone_sample.hide();
         self.confirm_stop = None;
         if self.ingame.is_none() && (self.open || self.passthrough.is_some()) {
             repaint_fallback(ctx);
@@ -3146,7 +3150,7 @@ fn content(
         return confirm_stop_frame(app, &ctx, chrome_t, exit);
     }
     let in_game_renderer = capture.is_some();
-    fps_hud(app, &ctx, chrome_t, in_game_renderer);
+    fps_hud(app, &ctx, chrome_t, capture);
     let popups = app.refresh_popups();
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
@@ -4935,9 +4939,13 @@ fn perf_hud_snapshot_for_overlay(
     history: &crate::bigpicture::perf_hud_layout::FrametimeRing,
     battery_percent: Option<f32>,
     ingame: bool,
+    metrics: crate::bigpicture::quick_access::framegen_status::StandaloneMetrics,
 ) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
     let mut snap = crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
         native_fps: Some(fps as f32),
+        framegen_output_fps: metrics.output_fps,
+        generated_frames: metrics.generated,
+        direct_scanout: metrics.direct,
         frametime_ms: (fps > 0).then(|| 1000.0_f32 / fps as f32),
         frametime_history: history.clone(),
         battery_percent,
@@ -4956,16 +4964,29 @@ fn perf_hud_snapshot_for_overlay(
     snap
 }
 
-fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, in_game_renderer: bool) {
+fn standalone_scope(
+    level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel, visible: bool,
+    playing: Option<(AppId, u64)>, rendered: Option<AppId>,
+) -> Option<(AppId, u64)> {
+    use crate::bigpicture::perf_hud_layout::PerfOverlayLevel as Level;
+    if !visible || !matches!(level, Level::DetailVertical | Level::FullVertical) { return None; }
+    playing.filter(|(app, _)| *app != 0 && Some(*app) == rendered)
+}
+
+fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
     use crate::bigpicture::perf_hud_layout::{self, HudCorner, PerfOverlayLevel};
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
     let Some(hud_corner) = HudCorner::from_fps_corner(corner) else {
+        app.overlay.standalone_sample.hide();
         return;
     };
-    let Some(fps) = app.overlay.fps else { return };
+    let Some(fps) = app.overlay.fps else { app.overlay.standalone_sample.hide(); return };
     let steam_skin = is_steam_skin(app, ctx);
     let level = app.overlay.perf_overlay_level;
+    let scope = standalone_scope(level, !app.overlay.suspended, app.standalone_hud_launch(),
+        capture.or_else(|| app.overlay.game.as_ref().map(|(id, _)| *id)));
+    let measured = app.overlay.standalone_sample.sample(scope, &app._rt, ctx);
     if steam_skin || level > PerfOverlayLevel::FpsOnly {
         let active_level = if level == PerfOverlayLevel::Off {
             PerfOverlayLevel::FpsOnly
@@ -4976,9 +4997,12 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, in_game_renderer: boo
             fps,
             &app.overlay.frametime_history,
             app.bigpicture.sys_status.battery_percent.map(f32::from),
-            in_game_renderer,
+            capture.is_some(),
+            measured,
         );
-        let _ = perf_hud_layout::paint_perf_hud_current_locale(ctx, active_level, &snapshot, hud_corner);
+        crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
+            let _ = perf_hud_layout::paint_perf_hud_current_locale(ctx, active_level, &snapshot, hud_corner);
+        });
         return;
     }
     let (align, offset) = match corner {
@@ -5599,6 +5623,18 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn standalone_sampler_requires_visible_detail_and_matching_renderer() {
+        use crate::bigpicture::perf_hud_layout::PerfOverlayLevel as Level;
+        for level in Level::ALL {
+            let yes = matches!(level, Level::DetailVertical | Level::FullVertical);
+            assert_eq!(standalone_scope(level, true, Some((7, 9)), Some(7)), yes.then_some((7, 9)));
+            assert_eq!(standalone_scope(level, false, Some((7, 9)), Some(7)), None);
+            assert_eq!(standalone_scope(level, true, Some((7, 9)), Some(8)), None);
+            assert_eq!(standalone_scope(level, true, None, Some(7)), None);
+        }
+    }
+
+    #[test]
     fn perf_hud_snapshot_populates_frametime_and_renders_all_levels() {
         use crate::bigpicture::perf_hud_layout::{
             FrametimeRing, HudCorner, PerfOverlayLevel, paint_perf_hud_current_locale,
@@ -5606,7 +5642,12 @@ mod overlay_page_tests {
         let mut ring = FrametimeRing::new(8);
         ring.push(16.67);
         ring.push(16.5);
-        let snap = perf_hud_snapshot_for_overlay(60, &ring, Some(82.0), true);
+        let snap = perf_hud_snapshot_for_overlay(60, &ring, Some(82.0), true,
+            crate::bigpicture::quick_access::framegen_status::StandaloneMetrics {
+                output_fps: Some(105.0), generated: Some(5), direct: Some(false),
+            });
+        assert_eq!((snap.framegen_output_fps, snap.generated_frames, snap.direct_scanout),
+            (Some(105.0), Some(5), Some(false)));
         assert_eq!(snap.native_fps, Some(60.0));
         assert!(snap.frametime_ms.is_some_and(|ms| (ms - 16.666_666).abs() < 0.01));
         assert_eq!(snap.frametime_history.len(), 2);

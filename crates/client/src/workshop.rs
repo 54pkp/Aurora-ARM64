@@ -1,6 +1,6 @@
-//! Downloading subscribed Workshop items, the way Steam does: into
-//! the selected library's Workshop content tree. Aurora records installs in
-//! its own per-library data directory; Steam's ACF/VDF is never a write target.
+//! Workshop downloads and records belong to Aurora's per-library data directory.
+//! A selected Steam library contributes an additional read-only inventory;
+//! its ACF and content are never mutation targets.
 //!
 //! Most items are depot content: the item's `hcontent_file` is a manifest in
 //! the game's own depot (depot id = app id), fetched and installed like a
@@ -10,7 +10,7 @@ use model::{AppId, SteamId};
 use net::Connection;
 use proto::*;
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,14 +231,17 @@ where
 {
     let ids = if items.is_empty() { subscriptions.await? } else { items };
     let mut report = Report::default();
-    let ws = library.join("steamapps").join("workshop");
     let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
     if seed_ids.is_empty() {
         return Ok(report);
     }
 
     let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record directory unavailable")?;
-    let record = Record::read(owned.parent().ok_or("invalid Aurora Workshop record")?, app).map_err(|e| e.to_string())?;
+    let private = owned.parent().ok_or("invalid Aurora Workshop record")?;
+    let ws = private.join("workshop");
+    let record = Record::read(&owned, app).map_err(|e| e.to_string())?;
+    let external = depot::install::resolve_inside(library, "steamapps/workshop").ok();
+    let external_items = external.as_deref().and_then(|p| steam_records(p, app).ok()).unwrap_or_default();
     let (resolved, _, gaps) = resolve_dependencies_bfs(
         seed_ids,
         MAX_DEPENDENCY_DEPTH,
@@ -292,7 +295,16 @@ where
                 continue;
             }
         };
-        if record.installed.get(&id).is_some_and(|i| i.manifest == manifest && i.updated >= d.time_updated()) && dir.is_dir() {
+        let external_dir = external.as_deref().and_then(|ws|
+            depot::install::resolve_inside(ws, &format!("content/{app}/{id}")).ok()
+        ).is_some_and(|p| p.is_dir());
+        let owned_current = record.installed.get(&id)
+            .is_some_and(|i| i.manifest == manifest && i.updated >= d.time_updated());
+        let steam_current = external_items.get(&id).is_some_and(|(m, t)|
+            *m == Some(manifest) && t.is_some_and(|n| n >= u64::from(d.time_updated())));
+        // Also recognize pre-isolation Aurora records whose files are still
+        // in the old library. Never overwrite or purge those files.
+        if (owned_current && (dir.is_dir() || external_dir)) || (external_dir && steam_current) {
             continue;
         }
         let result = if manifest != 0 {
@@ -577,7 +589,8 @@ async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> 
     {
         return Err("refusing symlink Workshop file".into());
     }
-    std::fs::write(target, &bytes).map_err(|e| e.to_string())?;
+    // Publish a new private inode; do not mutate a pre-existing linked file.
+    crate::store::write_private(&target, &bytes).map_err(|e| e.to_string())?;
     Ok(bytes.len() as u64)
 }
 
@@ -691,28 +704,51 @@ fn plain_record_part(meta: &std::fs::Metadata) -> bool {
     !meta.file_type().is_symlink()
 }
 
-/// Private, compatible ACF representation. Never use a Steam manifest as a
-/// template, migration source, fallback, or destination.
+/// Private, writable ACF. A read-only Steam observation never becomes a
+/// private ownership record or a template for a subsequent write.
 #[derive(Default)]
 struct Record {
     installed: BTreeMap<u64, Installed>,
 }
 
+// Shared, bounded, non-creating reader. Missing ACF is a valid empty source.
+fn read_acf(file: &Path) -> std::io::Result<Option<vdf::Obj>> {
+    use std::io::{Error, ErrorKind, Read};
+    const MAX: u64 = 8 * 1024 * 1024;
+    let bad = || Error::new(ErrorKind::InvalidData, "invalid Workshop ACF");
+    let meta = match std::fs::symlink_metadata(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() || !plain_record_part(&meta) || meta.len() > MAX { return Err(bad()); }
+    let mut text = String::new();
+    std::fs::File::open(file)?.take(MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX { return Err(bad()); }
+    vdf::parse(text.trim_start_matches('\u{feff}')).map(Some).map_err(|_| bad())
+}
+
+// Tolerate real Steam ACF field order, extra fields and missing Details.
+// Only installed rows are evidence of installations; Details may list pending items.
+fn steam_records(ws: &Path, app: AppId) -> std::io::Result<BTreeMap<u64, (Option<u64>, Option<u64>)>> {
+    use std::io::{Error, ErrorKind};
+    let mut ids = BTreeMap::new();
+    let Some(doc) = read_acf(&ws.join(format!("appworkshop_{app}.acf")))? else { return Ok(ids) };
+    let bad = || Error::new(ErrorKind::InvalidData, "mismatched Steam Workshop ACF");
+    let root = doc.path(&["AppWorkshop"]).filter(|r| r.u64("appid") == Some(u64::from(app))).ok_or_else(bad)?;
+    if let Some(items) = root.obj("WorkshopItemsInstalled") {
+        for (key, entry) in items.iter() {
+            let Some(id) = key.parse::<u64>().ok().filter(|n| *n != 0 && n.to_string() == key) else { continue };
+            let Some(entry) = entry.as_obj() else { continue };
+            if ids.insert(id, (entry.u64("manifest"), entry.u64("timeupdated"))).is_some() { return Err(bad()); }
+        }
+    }
+    Ok(ids)
+}
+
 impl Record {
-    fn read(dir: &Path, app: AppId) -> std::io::Result<Self> {
-        use std::io::{Error, ErrorKind, Read};
-        let file = dir.join(format!("appworkshop_{app}.acf"));
-        let invalid = || Error::new(ErrorKind::InvalidData, "invalid Aurora Workshop record");
-        let meta = match std::fs::symlink_metadata(&file) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            result => result?,
-        };
-        const MAX: u64 = 8 * 1024 * 1024;
-        if !meta.is_file() || !plain_record_part(&meta) || meta.len() > MAX { return Err(invalid()); }
-        let mut text = String::new();
-        std::fs::File::open(file)?.take(MAX + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > MAX { return Err(invalid()); }
-        let doc = vdf::parse(&text).map_err(|_| invalid())?;
+    fn read(file: &Path, app: AppId) -> std::io::Result<Self> {
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Aurora Workshop record");
+        let Some(doc) = read_acf(file)? else { return Ok(Self::default()) };
         let root = doc.path(&["AppWorkshop"]).ok_or_else(invalid)?;
         if root.u64("appid") != Some(u64::from(app)) { return Err(invalid()); }
         let details = root.obj("WorkshopItemDetails").ok_or_else(invalid)?;
@@ -735,7 +771,7 @@ impl Record {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = LOCK.lock().map_err(|_| std::io::Error::other("Workshop record unavailable"))?;
         let dir = path.parent().ok_or_else(|| std::io::Error::other("missing private record directory"))?;
-        let mut record = Self::read(dir, app)?;
+        let mut record = Self::read(path, app)?;
         if !change(&mut record)? { return Ok(false); }
         record.save(dir, app)?;
         Ok(true)
@@ -791,15 +827,20 @@ pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Resu
     if app == 0 || file_id == 0 {
         return Err("invalid Workshop item identifier".into());
     }
-    let ws = library.join("steamapps").join("workshop");
-    let item = workshop_item_handle(&ws, app, file_id, 0, 0);
     let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record unavailable")?;
+    let ws = owned.parent().ok_or("invalid Aurora Workshop record")?.join("workshop");
+    let item = workshop_item_handle(&ws, app, file_id, 0, 0);
     Record::update(&owned, app, |record| {
         if !record.installed.contains_key(&file_id) {
             return Err(std::io::Error::other("No Aurora-owned record for the selected Workshop item"));
         }
-        // No remote subscription path reaches this: a separately confirmed
-        // local deletion is limited to a currently recorded owned item.
+        // A legacy record may correspond to content under Steam's tree.
+        // Neither an external observation nor that old record grants deletion there.
+        if !depot::install::resolve_inside(&ws, &format!("content/{app}/{file_id}"))
+            .is_ok_and(|p| p.is_dir()) {
+            return Err(std::io::Error::other("No verified private Workshop directory for this item"));
+        }
+        // No remote subscription path reaches this separate local action.
         local::manage::delete_workshop_files(&item).map_err(std::io::Error::other)?;
         record.installed.remove(&file_id);
         Ok(true)
@@ -816,24 +857,75 @@ pub enum LocalDeleteConfirmation {
     ConfirmedDelete,
 }
 
-/// Return the set of Workshop item IDs currently recorded and present on disk for `app`.
-pub fn installed_ids(library: &Path, app: AppId) -> std::collections::BTreeSet<u64> {
-    if app == 0 {
-        return std::collections::BTreeSet::new();
+/// Read-only inventory for an app in the selected library. A named entry is
+/// not necessarily a verified installation (e.g. orphan, link or stale ACF).
+#[derive(Default)]
+pub struct WorkshopInventory {
+    pub installed: BTreeSet<u64>,
+    pub entries: BTreeSet<u64>,
+    pub incomplete: bool,
+}
+
+fn inspect_content(ws: &Path, app: AppId, records: &BTreeSet<u64>, view: &mut WorkshopInventory) -> Option<()> {
+    let folder = depot::install::resolve_inside(ws, &format!("content/{app}")).ok()?;
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    for (i, entry) in entries.enumerate() {
+        if i >= 32_768 { return None; }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+        if id == 0 || name.to_str() != Some(id.to_string().as_str()) { continue; }
+        view.entries.insert(id);
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if records.contains(&id) && meta.is_dir() && plain_record_part(&meta) {
+            view.installed.insert(id);
+        }
     }
-    let ws = library.join("steamapps").join("workshop");
-    let Some(record) = workshop_record_path(library, app)
-        .and_then(|p| Record::read(p.parent()?, app).ok()) else { return Default::default() };
-    record
-        .installed
-        .keys()
-        .copied()
-        .filter(|&id| {
-            id != 0
-                && depot::install::resolve_inside(&ws, &format!("content/{app}/{id}"))
-                    .is_ok_and(|p| p.is_dir())
-        })
-        .collect()
+    Some(())
+}
+
+/// The optional private record is provided by workshop_record_path. Reading
+/// either source never creates a directory and never imports Steam records.
+pub fn read_workshop_inventory(library: &Path, app: AppId, private_record: Option<&Path>) -> Option<WorkshopInventory> {
+    if app == 0 || !library.is_absolute() { return None; }
+    let meta = std::fs::symlink_metadata(library).ok()?;
+    if !meta.is_dir() || !plain_record_part(&meta) { return None; }
+    let mut view = WorkshopInventory::default();
+    let mut private_rows = BTreeSet::new();
+    if let Some(file) = private_record {
+        match Record::read(file, app) {
+            Ok(record) => private_rows.extend(record.installed.into_keys()),
+            Err(_) => view.incomplete = true,
+        }
+        let ws = file.parent()?.join("workshop");
+        if inspect_content(&ws, app, &private_rows, &mut view).is_none() { view.incomplete = true; }
+    } else {
+        view.incomplete = true;
+    }
+    // Pre-isolation private records may point into this same external content
+    // tree. They are read-only too; prune/sync never select this as a target.
+    match depot::install::resolve_inside(library, "steamapps/workshop") {
+        Ok(ws) => {
+            let mut external_rows = private_rows;
+            match steam_records(&ws, app) {
+                Ok(items) => external_rows.extend(items.into_keys()),
+                Err(_) => view.incomplete = true,
+            }
+            if inspect_content(&ws, app, &external_rows, &mut view).is_none() { view.incomplete = true; }
+        }
+        Err(_) => view.incomplete = true,
+    }
+    Some(view)
+}
+
+/// Only IDs with a matching record *and* a real local item directory.
+pub fn installed_ids(library: &Path, app: AppId) -> BTreeSet<u64> {
+    let record = workshop_record_path(library, app);
+    read_workshop_inventory(library, app, record.as_deref()).map(|v| v.installed).unwrap_or_default()
 }
 
 /// Identify required dependency IDs that are missing (not subscribed or not installed locally).
@@ -897,7 +989,7 @@ pub(crate) mod workshop_preserve_fixture {
     }
 
     fn ws(lib: &Path) -> PathBuf {
-        lib.join("steamapps").join("workshop")
+        acf(lib, APP).parent().unwrap().join("workshop")
     }
 
     fn acf(lib: &Path, app: AppId) -> PathBuf {
@@ -913,6 +1005,7 @@ pub(crate) mod workshop_preserve_fixture {
     }
 
     fn add(lib: &Path, app: AppId, items: &[(u64, &[u8])]) -> Vec<u8> {
+        std::fs::create_dir_all(lib.join("steamapps/workshop")).unwrap();
         let mut record = Record {
             installed: BTreeMap::new(),
         };
@@ -1217,7 +1310,7 @@ mod tests {
                 Ok(true)
             }).unwrap();
         }
-        assert_eq!(Record::read(&dir,42).unwrap().installed.keys().copied().collect::<Vec<_>>(), [12,23]);
+        assert_eq!(Record::read(&private,42).unwrap().installed.keys().copied().collect::<Vec<_>>(), [12,23]);
         assert!(!foreign.exists());
         std::fs::write(&private, b"invalid fixture").unwrap();
         assert!(Record::update(&private,42, |_| panic!("do not overwrite unreadable records")).is_err());
@@ -1231,7 +1324,7 @@ mod tests {
         let mut r = Record { installed: BTreeMap::new() };
         r.installed.insert(42, Installed { size: 10, updated: 5, manifest: 7, subscribed_by: 9 });
         r.save(&dir, 477160).unwrap();
-        let back = Record::read(&dir, 477160).unwrap();
+        let back = Record::read(&dir.join("appworkshop_477160.acf"), 477160).unwrap();
         let i = &back.installed[&42];
         assert_eq!((i.size, i.updated, i.manifest, i.subscribed_by), (10, 5, 7, 9));
         let _ = std::fs::remove_dir_all(dir);
@@ -1288,7 +1381,9 @@ mod tests {
     fn unsubscribe_never_auto_deletes_local_files_without_explicit_confirmation() {
         let lib = std::env::temp_dir().join(format!("sir-ws-unsub-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&lib);
-        let ws = lib.join("steamapps").join("workshop");
+        std::fs::create_dir_all(&lib).unwrap();
+        let record_path = workshop_record_path(&lib, 477160).unwrap();
+        let ws = record_path.parent().unwrap().join("workshop");
         let item_dir = ws.join("content").join("477160").join("9001");
         std::fs::create_dir_all(&item_dir).unwrap();
         let user_file = item_dir.join("custom_mod.pak");
@@ -1311,6 +1406,60 @@ mod tests {
         assert!(!installed_ids(&lib, 477160).contains(&9001));
 
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn private_and_steam_inventory_merge_without_granting_ownership_or_rewriting_steam() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path();
+        let private = workshop_record_path(library, 42).unwrap();
+        let ws = library.join("steamapps/workshop");
+        let owned_ws = private.parent().unwrap().join("workshop");
+        for id in [1, 2, 3, 5] { std::fs::create_dir_all(ws.join(format!("content/42/{id}"))).unwrap(); }
+        for id in [2, 4] { std::fs::create_dir_all(owned_ws.join(format!("content/42/{id}"))).unwrap(); }
+        let acf = ws.join("appworkshop_42.acf");
+        // Real Steam need not write our canonical schema; a pending Details-only
+        // item (3) and a missing folder (6) must not be counted as installed.
+        let official = br#""AppWorkshop" { "Extra" "ok" "appid" "42"
+            "WorkshopItemDetails" { "3" { "subscribedby" "7" } }
+            "WorkshopItemsInstalled" { "1" { "manifest" "17" } "2" { } "6" { } } }"#;
+        std::fs::write(&acf, official).unwrap();
+        std::fs::write(ws.join("content/42/1/local.txt"), b"user edit").unwrap();
+        Record::update(&private, 42, |r| {
+            for id in [2, 4, 5] {
+                r.installed.insert(id, Installed { size: 1, updated: 2, manifest: 17, subscribed_by: 7 });
+            }
+            Ok(true)
+        }).unwrap();
+        let ids = installed_ids(library, 42);
+        assert_eq!(ids, [1, 2, 4, 5].into()); // 5 is a legacy, read-only installation.
+        assert_eq!(missing_dependencies(&[6, 1, 3, 2, 4, 3], &[1, 2, 3, 4, 6].into(), &ids), [6, 3]);
+        assert!(!apply_unsubscribe_local_policy(library, 42, 1, LocalDeleteConfirmation::KeepLocalFiles).unwrap());
+        assert!(prune_unsubscribed_item(library, 42, 1).is_err()); // official only
+        assert!(prune_unsubscribed_item(library, 42, 5).is_err()); // old private record, external payload
+        assert!(prune_unsubscribed_item(library, 42, 2).unwrap()); // only the private copy
+        assert!(ws.join("content/42/2").is_dir());
+        assert!(!owned_ws.join("content/42/2").exists());
+        assert_eq!(installed_ids(library, 42), [1, 2, 4, 5].into());
+        assert_eq!(std::fs::read(&acf).unwrap(), official.as_slice());
+        assert_eq!(std::fs::read(ws.join("content/42/1/local.txt")).unwrap(), b"user edit");
+        assert!(!Record::read(&private, 42).unwrap().installed.contains_key(&1));
+        // A malformed/wrong-app source must not suppress the other good source.
+        std::fs::write(&acf, br#""AppWorkshop" { "appid" "43" "WorkshopItemsInstalled" { "1" {} } }"#).unwrap();
+        assert_eq!(installed_ids(library, 42), [4, 5].into());
+        std::fs::write(&acf, official).unwrap();
+        std::fs::write(&private, b"malformed").unwrap();
+        assert_eq!(installed_ids(library, 42), [1, 2].into());
+    }
+
+    #[test]
+    fn external_scan_never_creates_a_file_or_private_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = workshop_record_path(tmp.path(), 42).unwrap();
+        assert!(installed_ids(tmp.path(), 42).is_empty());
+        assert!(!record.exists());
+        assert!(!record.parent().unwrap().exists());
+        assert!(!tmp.path().join("steamapps").exists());
     }
 
     #[test]

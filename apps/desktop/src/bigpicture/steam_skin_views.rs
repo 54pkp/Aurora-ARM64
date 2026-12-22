@@ -64,6 +64,32 @@ fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
+/// Fit localized copy to its assigned band. Prefer wrapping at the design size
+/// to shrinking every label. Keep using the regular paint path for QA bounds.
+pub(super) fn fit_label(
+    p: &Painter, band: Rect, align: Align2, text: &str, font: egui::FontId, ink: Color32,
+) {
+    if text.is_empty() || !rect_is_finite(band) || band.width() < 1.0 || band.height() < 1.0 {
+        return;
+    }
+    let painter = p.with_clip_rect(band.intersect(p.clip_rect()));
+    for factor in [1.0, 0.9, 0.8] {
+        let mut f = font.clone();
+        f.size *= factor;
+        let galley = p.layout(text.to_owned(), f.clone(), ink, band.width());
+        if galley.size().x <= band.width() && galley.size().y <= band.height() {
+            let placed = align.align_size_within_rect(galley.size(), band);
+            paint::wrapped(&painter, placed.min, text, f, ink, band.width(), galley.rows.len().max(1));
+            return;
+        }
+    }
+    // Unbounded user titles have no finite fit. Ellipsize instead of bleeding
+    // into the next control; ordinary translated actions took the wrapping path.
+    let mut f = font;
+    f.size *= 0.8;
+    paint::line(&painter, align.pos_in_rect(&band), align, text, f, ink, band.width());
+}
+
 /// The launch card needs a readable title/label and space for its controls.
 pub(crate) fn launch_preparation_fits(view: Rect, scale: f32) -> bool {
     rect_is_finite(view) && scale.is_finite() && scale > 0.0
@@ -148,22 +174,8 @@ pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scal
     let s = clamp_scale(scale);
     let rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
     let r = paint::radius(rounding);
-    // Subtle outer drop-glow shadow (single-ring policy matching steam_skin_library.rs:
-    // no extra rect_stroke calls that could look like a double border).
-    let halo_shadow = egui::epaint::Shadow {
-        offset: [0, 0],
-        blur: (18.0 * s).clamp(1.0, 255.0) as u8,
-        spread: (3.0 * s).clamp(0.0, 255.0) as u8,
-        color: Color32::from_rgba_unmultiplied(185, 224, 255, 72),
-    };
-    p.add(halo_shadow.as_shape(rect, r));
-    // Single crisp 2.5px #ffffff white focus ring.
-    p.rect_stroke(
-        rect.expand(1.0 * s),
-        paint::radius(rounding + 1.0 * s),
-        Stroke::new(2.5 * s, STEAM_FOCUS_RING),
-        StrokeKind::Outside,
-    );
+    // Keep the only focus outline inside the hit box, even at fractional DPI.
+    p.rect_stroke(rect, r, Stroke::new(2.5 * s, STEAM_FOCUS_RING), StrokeKind::Inside);
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,16 +1528,11 @@ pub(crate) fn paint_filter_dropdown_pill(
     let arrow_size = 8.5 * s;
     let arrow_right_pad = 14.0 * s;
     let arrow_center = pos2(rect.right() - arrow_right_pad - arrow_size * 0.5, rect.center().y);
-    let text_max_w = (rect.width() - 28.0 * s - arrow_size - 8.0 * s).max(1.0);
-    paint::line(
-        p,
-        pos2(rect.left() + 14.0 * s, rect.center().y),
-        Align2::LEFT_CENTER,
-        &label,
-        w::font_semibold(14.5 * s),
-        STEAM_TEXT_PRIMARY,
-        text_max_w,
+    let label_band = Rect::from_min_max(
+        pos2(rect.left() + arrow_right_pad, rect.top()),
+        pos2(arrow_center.x - arrow_size * 0.5 - 8.0 * s, rect.bottom()),
     );
+    fit_label(p, label_band, Align2::LEFT_CENTER, &label, w::font_semibold(14.5 * s), STEAM_TEXT_PRIMARY);
     if filter.dropdown_open {
         paint::chevron_triangle_up(p, arrow_center, arrow_size, STEAM_TEXT_PRIMARY);
     } else {
@@ -1576,12 +1583,15 @@ pub(crate) fn paint_media_tile_with_texture(
         );
     }
 
-    let border_stroke = if selected && !focused {
-        Stroke::new((2.0 * s).max(1.5), STEAM_DOWNLOAD_NET_BLUE)
-    } else {
-        Stroke::new(1.0, STEAM_BORDER_SUBTLE)
-    };
-    p.rect_stroke(tile.rect, r, border_stroke, StrokeKind::Inside);
+    // A focused tile owns exactly one stroke, painted above its artwork.
+    if !focused {
+        let stroke = if selected {
+            Stroke::new((2.0 * s).max(1.5), STEAM_DOWNLOAD_NET_BLUE)
+        } else {
+            Stroke::new(1.0, STEAM_BORDER_SUBTLE)
+        };
+        p.rect_stroke(tile.rect, r, stroke, StrokeKind::Inside);
+    }
 
     // Bottom caption scrim inside the 16:9 tile.
     let scrim_h = (34.0 * s).min(tile.rect.height() * 0.45);
@@ -1606,15 +1616,8 @@ pub(crate) fn paint_media_tile_with_texture(
         } else {
             item.game_name.as_str()
         };
-        paint::line(
-            p,
-            pos2(scrim_rect.left() + 10.0 * s, scrim_rect.center().y),
-            Align2::LEFT_CENTER,
-            caption,
-            w::font_semibold(13.0 * s),
-            STEAM_TEXT_PRIMARY,
-            (scrim_rect.width() - 20.0 * s).max(1.0),
-        );
+        fit_label(p, scrim_rect.shrink2(vec2(10.0 * s, 0.0)), Align2::LEFT_CENTER,
+                  caption, w::font_semibold(13.0 * s), STEAM_TEXT_PRIMARY);
     }
 
     // Mandatory local-only badge (`仅本地`).
@@ -2140,6 +2143,30 @@ mod tests {
                 assert_eq!(redact_preview("", true), "");
                 assert_eq!(redact_preview("secret", false), "secret");
             });
+        }
+    }
+
+    #[test]
+    fn fitted_copy_wraps_without_eliding_and_focus_has_only_one_inside_stroke() {
+        let text = "Long localization / 通知设置和控制器布局";
+        let band = Rect::from_min_size(pos2(16.0, 16.0), vec2(104.0, 82.0));
+        for dpi in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpi);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                fit_label(ui.painter(), band, Align2::CENTER_CENTER, text,
+                          egui::FontId::proportional(15.0), Color32::WHITE);
+                paint_focus_glow_ring(ui.painter(), band, 8.0, 1.0);
+            });
+            output.textures_delta.clear();
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == text => Some(t), _ => None,
+            }).expect("localized copy");
+            assert!(!label.galley.elided && label.galley.rows.len() > 1);
+            assert!(band.expand(0.1).contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
+            assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
+                Shape::Rect(r) if r.rect == band && r.stroke.color == STEAM_FOCUS_RING
+                    && r.stroke_kind == StrokeKind::Inside)).count(), 1);
         }
     }
 

@@ -314,6 +314,24 @@ fn family_commands_are_stamped_before_the_connection_changes() {
     assert!(family_request(&after.command) && after.issued > reconnect);
 }
 
+// Both job creation and command admission use held::ticket(). A command
+// queued before a replacement job must not reach that job, even for the
+// same AppId and account. This check does not invent sleep ownership from
+// an untyped UI command; issuance order is only a rejection criterion.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn controls_current_worker(issued: u64, app: AppId, worker: Option<(AppId, u64)>) -> bool {
+    worker.is_some_and(|(active, job)| active == app && job != 0 && issued > job)
+}
+
+#[cfg(test)]
+#[test]
+fn pause_or_wake_queued_before_a_same_app_replacement_is_stale() {
+    assert!(controls_current_worker(22, 17, Some((17, 21))));
+    for worker in [None, Some((18, 21)), Some((17, 0)), Some((17, 22)), Some((17, 23))] {
+        assert!(!controls_current_worker(22, 17, worker));
+    }
+}
+
 // Stamp before enqueueing. A StopGame already waiting in the channel
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
@@ -3459,6 +3477,9 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::PauseDownload { app_id } | Command::ResumeDownload { app_id })
+                    if !controls_current_worker(issued, app_id, st.held.worker()) => continue,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if workshop_change(cmd)
                     && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
                 // Untagged text links, attachments and invitations also belong
@@ -5883,6 +5904,9 @@ impl Online {
         { self.throttle.priority = self.manual_requests.remove(&app_id); }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if self.restored_paused.remove(&app_id) {
+            // Persisted pauses require explicit user recovery. A connectivity
+            // or gameplay transition must not promote this to a sleep ticket.
+            self.throttle.manual(false, false);
             progress.paused.store(true, std::sync::atomic::Ordering::Release);
         }
         self.active = Some((app_id, progress.clone()));

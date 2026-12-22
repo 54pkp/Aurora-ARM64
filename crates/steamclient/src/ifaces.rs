@@ -1516,12 +1516,39 @@ fn send_rich_presence() {
 
 extern "C" fn st_request_current(_t: This) -> bool {
     let mut g = lock();
-    if g.session.is_none() {
-        return false;
+    let Some(scope @ (app, me, _)) = g.stats_scope() else { return false };
+    // Never replace uncommitted game edits. A subsequent request when clean
+    // performs a fresh read rather than replaying startup data indefinitely.
+    if !g.stats.clean_for_refresh() || g.session.as_ref().is_some_and(|s| s.offline) {
+        let result = if g.stats.loaded { state::RESULT_OK } else { state::RESULT_FAIL };
+        g.post(cb::USER_STATS_RECEIVED, state::user_stats_received(app, result, me));
+        return true;
     }
-    let (app, me, ok) = (g.app_id(), g.me(), g.stats.loaded);
-    g.post(cb::USER_STATS_RECEIVED, state::user_stats_received(app, if ok { state::RESULT_OK } else { state::RESULT_FAIL }, me));
+    if g.stats.refresh_ticket.is_some() { return true; }
+    let ticket = g.new_call();
+    g.stats.refresh_ticket = Some(ticket);
+    drop(g);
+    std::thread::spawn(move || {
+        let reply = crate::ipc::request(Request::UserStats { steam_id: me });
+        finish_stats_refresh(&mut lock(), scope, ticket, reply);
+    });
     true
+}
+
+fn finish_stats_refresh(g: &mut Global, scope: (u32, u64, u64), ticket: u64, reply: Option<Reply>) {
+    if g.stats_scope() != Some(scope) { return; }
+    let current = g.stats.refresh_ticket == Some(ticket);
+    if current { g.stats.refresh_ticket = None; }
+    let code = match reply {
+        Some(Reply::Stats { result: Ok(snapshot) }) if current && g.stats.clean_for_refresh() => {
+            g.stats.load(&snapshot);
+            state::RESULT_OK
+        }
+        Some(Reply::Stats { result: Ok(_) }) if g.stats.loaded => state::RESULT_OK,
+        None => state::RESULT_NO_CONNECTION,
+        _ => state::RESULT_FAIL,
+    };
+    g.post(cb::USER_STATS_RECEIVED, state::user_stats_received(scope.0, code, scope.1));
 }
 extern "C" fn st_get_int(_t: This, name: *const c_char, out: *mut i32) -> bool {
     let n = unsafe { text(name) };
@@ -1734,12 +1761,12 @@ fn apply_store_stats_reply(
             }
             g.post(cb::USER_STATS_STORED, stats_stored(app, state::RESULT_OK));
         }
-        Some(Reply::Stored { eresult, crc, synced: false, reverted }) if !reverted.is_empty() => {
+        Some(Reply::Stored { eresult: 8, crc, synced: false, reverted }) if !reverted.is_empty() => {
             g.stats.crc = crc;
             for (id, remote) in reverted {
                 if let Some(s) = g.stats.stats.iter_mut().find(|s| s.def.id == id) {
                     // Preserve a newer game edit made while the rejected batch was in flight.
-                    let acked_input = changes.iter().find(|r| r.0 == id).map(|r| r.1).unwrap_or(s.stored);
+                    let Some(&(_, acked_input)) = changes.iter().find(|r| r.0 == id) else { continue };
                     if s.value == acked_input {
                         s.value = remote;
                         s.avg_weight = s.def.avg_window.filter(|_| s.def.kind == 3 && remote != s.def.default).unwrap_or(0.0);
@@ -1753,8 +1780,7 @@ fn apply_store_stats_reply(
                     }
                 }
             }
-            let code = if eresult == state::RESULT_OK { state::RESULT_FAIL } else { eresult };
-            g.post(cb::USER_STATS_STORED, stats_stored(app, code));
+            g.post(cb::USER_STATS_STORED, stats_stored(app, 8));
         }
         other => {
             crate::log!("storing stats did not sync to Steam: {other:?}");
@@ -1769,9 +1795,14 @@ fn apply_store_stats_reply(
 }
 
 fn store_stats() -> bool {
+    store_stats_for(None)
+}
+
+fn store_stats_for(expected: Option<(u32, u64, u64)>) -> bool {
     let (changes, crc, reset, scope) = {
         let mut g = lock();
-        if g.session.is_none() || !g.stats.loaded {
+        let Some(scope) = g.stats_scope() else { return false };
+        if expected.is_some_and(|e| e != scope) || !g.stats.loaded {
             return false;
         }
         if g.stats.storing {
@@ -1786,14 +1817,15 @@ fn store_stats() -> bool {
             return true;
         }
         g.stats.storing = true;
-        (changes, g.stats.crc, reset, (g.app_id(), g.me()))
+        g.stats.refresh_ticket = None; // older async reads must not overwrite this write
+        (changes, g.stats.crc, reset, scope)
     };
     crate::log!("storing {} stat(s)", changes.len());
     std::thread::spawn(move || {
         let reply = crate::ipc::request(Request::StoreStats { stats: changes.clone(), crc, reset });
         let (unlocked_toasts, again) = {
             let mut g = lock();
-            if g.session.is_none() || (g.app_id(), g.me()) != scope { return; }
+            if g.stats_scope() != Some(scope) { return; }
             if reset && !matches!(&reply, Some(Reply::Stored { eresult: state::RESULT_OK, synced: true, .. })
                 | Some(Reply::Stored { eresult: 8, .. })) { g.stats.reset = true; }
             let confirmed = matches!(&reply, Some(Reply::Stored { eresult: state::RESULT_OK, synced: true, reverted, .. }) if reverted.is_empty());
@@ -1806,12 +1838,16 @@ fn store_stats() -> bool {
             (toasts, again)
         };
         if again {
-            store_stats();
+            store_stats_for(Some(scope));
         }
         // A notification can fail independently of the stats write. Batch it
         // separately to stay below the IPC request size limit.
         for unlocks in unlocked_toasts.chunks(32) {
-            let _ = crate::ipc::request(Request::AchievementsUnlocked { unlocks: unlocks.to_vec() });
+            if lock().stats_scope() != Some(scope) { break; }
+            if !matches!(crate::ipc::request(Request::AchievementsUnlocked { unlocks: unlocks.to_vec() }), Some(Reply::Ok)) {
+                // Do not retry an ambiguous notification (it could duplicate a toast).
+                crate::log!("achievement toast delivery was not confirmed");
+            }
         }
     });
     true
@@ -1819,22 +1855,39 @@ fn store_stats() -> bool {
 
 extern "C" fn st_request_user(_t: This, user: u64) -> u64 {
     let mut g = lock();
-    let (app, me) = (g.app_id(), g.me());
+    let Some(scope @ (app, me, _)) = g.stats_scope() else { return 0 };
+    if user == 0 { return 0; }
     let call = g.new_call();
     if user == me && g.stats.loaded {
         g.complete(call, cb::USER_STATS_RECEIVED, state::user_stats_received(app, state::RESULT_OK, user), false);
         return call;
     }
+    g.stats.user_reads.insert(user, call);
     drop(g);
     std::thread::spawn(move || {
         let reply = crate::ipc::request(Request::UserStats { steam_id: user });
         let mut g = lock();
+        if g.stats_scope() != Some(scope) { return; }
+        // The newer request owns the cache; complete the older handle without
+        // replacing its successor's snapshot or broadcasting stale stats.
+        if g.stats.user_reads.get(&user) != Some(&call) {
+            g.complete(call, cb::USER_STATS_RECEIVED, state::user_stats_received(app, state::RESULT_FAIL, user), false);
+            return;
+        }
+        g.stats.user_reads.remove(&user);
         let result = match reply {
-            Some(Reply::Stats { result: Ok(stats) }) => {
-                g.other_stats.insert(user, stats);
+            Some(Reply::Stats { result: Ok(snapshot) }) => {
+                if user == me {
+                    if !g.stats.loaded && g.stats.clean_for_refresh() { g.stats.load(&snapshot); }
+                } else {
+                    g.other_stats.insert(user, snapshot);
+                }
                 state::RESULT_OK
             }
-            _ => state::RESULT_FAIL,
+            failed => {
+                g.other_stats.remove(&user);
+                if failed.is_none() { state::RESULT_NO_CONNECTION } else { state::RESULT_FAIL }
+            }
         };
         let data = state::user_stats_received(app, result, user);
         g.complete(call, cb::USER_STATS_RECEIVED, data.clone(), false);
@@ -2395,6 +2448,37 @@ mod tests {
     }
 
     #[test]
+    fn current_stats_receipts_do_not_write_across_scope_or_local_edits() {
+        use crate::protocol::{Stat, Stats};
+        let mut g = Global::default();
+        g.session = Some(Session { app_id: 480, steam_id: 7, ..Default::default() });
+        g.stats.session_epoch = 11;
+        let scope = g.stats_scope().unwrap();
+        let snapshot = |v| Stats { stats: vec![Stat { id: 1, name: "wins".into(), kind: 1, value: v, ..Default::default() }], ..Default::default() };
+        g.stats.load(&snapshot(1));
+        g.stats.refresh_ticket = Some(10);
+        finish_stats_refresh(&mut g, (480, 7, 10), 10, Some(Reply::Stats { result: Ok(snapshot(8)) }));
+        assert_eq!(g.stats.refresh_ticket, Some(10));
+        assert!(g.queue.is_empty());
+        g.stats.stats[0].value = 9; // edit after the request started
+        finish_stats_refresh(&mut g, scope, 10, Some(Reply::Stats { result: Ok(snapshot(8)) }));
+        assert_eq!((g.stats.stats[0].value, g.stats.stats[0].stored), (9, 1));
+        g.stats.stats[0].stored = 9;
+        g.stats.refresh_ticket = Some(12);
+        finish_stats_refresh(&mut g, scope, 11, Some(Reply::Stats { result: Ok(snapshot(6)) }));
+        assert_eq!(g.stats.stats[0].value, 9);
+        assert_eq!(g.stats.refresh_ticket, Some(12));
+        finish_stats_refresh(&mut g, scope, 12, Some(Reply::Stats { result: Ok(snapshot(20)) }));
+        assert_eq!((g.stats.stats[0].value, g.stats.stats[0].stored), (20, 20));
+        assert_eq!(g.stats.refresh_ticket, None);
+        g.stats.refresh_ticket = Some(13);
+        finish_stats_refresh(&mut g, scope, 13, None);
+        let (id, bytes) = g.queue.back().unwrap();
+        assert_eq!((*id, i32::from_le_bytes(bytes[8..12].try_into().unwrap())), (cb::USER_STATS_RECEIVED, state::RESULT_NO_CONNECTION));
+        assert_eq!(g.stats.stats[0].value, 20);
+    }
+
+    #[test]
     fn offline_and_failed_store_stats_never_report_synced_to_steam() {
         use crate::protocol::{Achievement, Stat, Stats};
         let _guard = state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2456,6 +2540,12 @@ mod tests {
         assert_eq!(g.stats.crc, 11);
         assert_eq!(g.stats.stats[0].stored, 4);
         assert!(g.stats.achs[0].stored);
+        // Duplicate confirmations cannot enqueue a second unlock or toast.
+        let before = g.queue.iter().filter(|(k, _)| *k == cb::USER_ACHIEVEMENT_STORED).count();
+        assert!(apply_store_stats_reply(&mut g, &changes, Some(Reply::Stored {
+            eresult: 1, crc: 11, synced: true, reverted: vec![]
+        })).is_empty());
+        assert_eq!(g.queue.iter().filter(|(k, _)| *k == cb::USER_ACHIEVEMENT_STORED).count(), before);
         assert!(g.queue.iter().any(|(k, _)| *k == cb::USER_ACHIEVEMENT_STORED));
         let stored_cb = g.queue.iter().find(|(k, _)| *k == cb::USER_STATS_STORED).unwrap();
         assert_eq!(i32::from_le_bytes(stored_cb.1[8..12].try_into().unwrap()), state::RESULT_OK);
@@ -2471,6 +2561,12 @@ mod tests {
         assert!(g.stats.achs[0].stored && g.stats.achs[0].unlocked);
         assert_eq!(g.queue.len(), 1);
         assert_eq!(i32::from_le_bytes(g.queue[0].1[8..12].try_into().unwrap()), 8);
+        let rejected = Reply::Stored { eresult: 8, crc: 15, synced: false, reverted: vec![(1, 1000)] };
+        assert!(apply_store_stats_reply(&mut g, &[(21, 0)], Some(rejected)).is_empty());
+        assert_eq!((g.stats.stats[0].stored, g.stats.stats[0].value), (3, 7));
+        let failed = Reply::Stored { eresult: 2, crc: 999, synced: false, reverted: vec![(1, 0)] };
+        assert!(apply_store_stats_reply(&mut g, &[(1, 7)], Some(failed)).is_empty());
+        assert_eq!((g.stats.crc, g.stats.stats[0].stored, g.stats.stats[0].value), (15, 3, 7));
         g.queue.clear();
         g.session = None;
     }

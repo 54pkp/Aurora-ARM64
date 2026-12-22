@@ -359,6 +359,10 @@ impl MenuPane {
     }
 }
 
+fn menu_trailing_inset(room: f32, measured: f32, preferred: f32, minimum: f32) -> f32 {
+    (room - measured).clamp(minimum.min(preferred), preferred)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_menu_row(
     ui: &Ui,
@@ -408,6 +412,7 @@ fn paint_menu_row(
     };
 
     let p = ui.painter();
+    let focus_radius = primitives::corner_radius((8.0 * s).min(rect.height() * 0.25));
 
     // Row focus / hover surface: verbatim `ItemFocusAnim-translucent-white-20`
     // (or solid `#ffffff` only under high-contrast; `#de3618` on focused destructive rows).
@@ -419,14 +424,14 @@ fn paint_menu_row(
         } else {
             SpPalette::SURFACE_TRANSLUCENT_20
         };
-        p.rect_filled(rect, CornerRadius::ZERO, bg);
+        p.rect_filled(rect, focus_radius, bg);
     } else if glow > 0.01 {
         let fade_bg = if row.danger {
             SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35 * glow)
         } else {
             SpPalette::SURFACE_TRANSLUCENT_20.gamma_multiply(glow)
         };
-        p.rect_filled(rect, CornerRadius::ZERO, fade_bg);
+        p.rect_filled(rect, focus_radius, fade_bg);
     }
 
     // Active top-level route indicator (`.ActiveDot`: 3x24px, 6px radius, `#1a9fff`).
@@ -482,18 +487,24 @@ fn paint_menu_row(
     };
     let badge_gap = if badge_w > 0.0 { 8.0 * s } else { 0.0 };
 
-    let label_x = rect.left() + pad_left + 30.0 * s + (content_scale - 1.0) * 6.0 * s;
-    let label_max_w = (rect.right() - pad_right - badge_w - badge_gap - label_x).max(1.0);
-    let label_size = SpTypography::MENU_ITEM * s * content_scale;
-    paint::line(
-        p,
-        pos2(label_x, cy),
-        Align2::LEFT_CENTER,
-        &row.label,
-        w::font_medium(label_size),
-        fg,
-        label_max_w,
-    );
+    // Keep a single icon/label column through the focus animation. Give
+    // localized text the trailing gutter before reducing type or wrapping.
+    let label_x = rect.left() + pad_left + 30.0 * s;
+    let size = SpTypography::MENU_ITEM * s * content_scale;
+    let measured = paint::text_width(p, &row.label, w::font_medium(size));
+    let room = rect.right() - badge_w - badge_gap - label_x;
+    let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * s);
+    let width = (room - pad_right).max(1.0);
+    let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
+    if measured * fitted / size <= width + 0.01 {
+        paint::line(p, pos2(label_x, cy), Align2::LEFT_CENTER, &row.label,
+            w::font_medium(fitted), fg, width);
+    } else {
+        // Keep arbitrary game titles bounded; real route labels get two lines.
+        let font = w::font_medium(fitted.min(rect.height() * 0.35));
+        let h = p.layout_no_wrap("M".to_owned(), font.clone(), fg).size().y;
+        paint::wrapped(p, pos2(label_x, cy - h), &row.label, font, fg, width, 2);
+    }
 
     if badge_w > 0.0 {
         paint::line(
@@ -641,6 +652,16 @@ pub(crate) fn draw(
 mod tests {
     use super::*;
     use super::super::super::focus::Dir;
+
+    #[test]
+    fn w25_menu_gutter_yields_to_long_labels_before_wrapping() {
+        for s in [0.9, 1.0, 1.5, 1.9] {
+            let inset = |ink| menu_trailing_inset(180.0*s, ink*s, 50.0*s, 6.0*s);
+            assert_eq!(inset(80.0), 50.0*s);
+            assert!((inset(160.0) - 20.0*s).abs() < 0.001);
+            assert_eq!(inset(260.0), 6.0*s);
+        }
+    }
 
     fn collect_shapes<'a>(clipped: &'a [egui::epaint::ClippedShape]) -> Vec<&'a egui::Shape> {
         fn push_shape<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {

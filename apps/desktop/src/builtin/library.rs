@@ -7518,6 +7518,7 @@ mod themed_library_tests {
     #[test]
     fn library_sorts_uninstalled_account_history_and_isolates_other_accounts() {
         let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
         state.steam_id = 10;
         state.apps = Some([(2, model::OwnedApp {
             app_id: 2, name: "Zulu".into(), kind: "game".into(), ..Default::default()

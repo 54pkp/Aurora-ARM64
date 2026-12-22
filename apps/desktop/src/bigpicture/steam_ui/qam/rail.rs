@@ -196,9 +196,23 @@ pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
     let pad = (8.0 * s).min(rail_rect.height() * 0.05);
     let slot_h = (SpMetrics::QAM_RAIL_TAB_HEIGHT * s)
         .max(rail_rect.width() * NATIVE_SLOT_TO_RAIL_WIDTH);
+    let limit = slots.get(stock_count).map_or(rail_rect.bottom() - pad, |dock| dock.rect.top());
+    // All six live highlight/hit bands share the available rail. Shrink or
+    // slide the stack continuously when a dock or zoom consumes its margin;
+    // the older five-entry route still preserves its intentional Media gap.
+    if stock_count == 6 {
+        let start = rail_rect.top() + pad;
+        let (top, h) = six_band_stack(start, limit, rail_rect.center().y, slot_h);
+        for (i, slot) in slots[..stock_count].iter_mut().enumerate() {
+            slot.rect = Rect::from_min_max(
+                pos2(rail_rect.left(), (top + i as f32 * h).min(limit)),
+                pos2(rail_rect.right(), (top + (i + 1) as f32 * h).min(limit)),
+            );
+        }
+        return slots;
+    }
     let top = rail_rect.center().y - 3.0 * slot_h;
     let stock_bottom = top + 6.0 * slot_h;
-    let limit = slots.get(stock_count).map_or(rail_rect.bottom() - pad, |dock| dock.rect.top());
     if top < rail_rect.top() + pad || stock_bottom > limit {
         return slots;
     }
@@ -210,6 +224,12 @@ pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
         );
     }
     slots
+}
+
+fn six_band_stack(start: f32, end: f32, center: f32, preferred: f32) -> (f32, f32) {
+    let h = preferred.min((end - start).max(0.0) / 6.0);
+    let top = (center - 3.0*h).clamp(start, (end - 6.0*h).max(start));
+    (top, h)
 }
 
 /// Mirrored inner-left rail horizontal D-pad arbitration:
@@ -329,6 +349,17 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn w25_six_live_bands_fit_above_dock_without_a_height_jump() {
+        let mut previous = 0.0;
+        for end in 420..900 {
+            let (top,h) = six_band_stack(22.0,end as f32,412.0,110.0);
+            assert!(h > 0.0 && top >= 22.0 && top+6.0*h <= end as f32 + 0.001);
+            assert!(previous == 0.0 || (h-previous).abs() <= 1.0/6.0 + 0.001);
+            previous = h;
+        }
+    }
 
     fn keys() -> [Id; 6] {
         [

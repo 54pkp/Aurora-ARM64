@@ -569,7 +569,7 @@ fn retirement_error(detail:&str)->String{
 }
 pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:AppId)->f32 {
     use std::sync::mpsc::TryRecvError;
-    let (width,mut y)=(f.view.width()-f.pad*2.0,top+f.pad);
+    let (width,mut y)=(f.view.width()-f.pad*2.0,f.view.top()+f.pad);
     let Some(mut panel)=bp.manage.retire.take() else{
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     };

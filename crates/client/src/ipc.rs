@@ -468,6 +468,23 @@ mod msg {
 
 const EMSG_GET_USER_STATS: u32 = 818;
 const EMSG_STORE_USER_STATS2: u32 = 5466;
+// A job id identifies the request, not the protobuf schema. Several Steam
+// replies start with the same field tags and can otherwise decode as success.
+const EMSG_GET_USER_STATS_RESPONSE: u32 = 819;
+const EMSG_STORE_USER_STATS_RESPONSE: u32 = 821;
+const EMSG_LBS_SET_SCORE_RESPONSE: u32 = 5415;
+const EMSG_LBS_FIND_OR_CREATE_RESPONSE: u32 = 5417;
+const EMSG_LBS_GET_ENTRIES_RESPONSE: u32 = 5419;
+
+fn scoped_stats_body<M: prost::Message + Default>(packet: &net::Packet, app: AppId, kind: u32) -> net::Result<M> {
+    if packet.emsg != kind || packet.header.routing_appid.is_some_and(|id| id != 0 && id != app) {
+        return Err(net::Error::EResult(net::eresult::FAIL, "unexpected stats response type or app".into()));
+    }
+    if let Some(code) = packet.header.eresult.filter(|&code| code != net::eresult::OK) {
+        return Err(net::Error::EResult(code, "stats response header".into()));
+    }
+    packet.body()
+}
 const EMSG_RICH_PRESENCE_UPLOAD: u32 = 7501;
 const EMSG_CURRENT_PLAYERS: u32 = 5592;
 
@@ -476,7 +493,7 @@ const EMSG_CURRENT_PLAYERS: u32 = 5592;
 pub async fn user_stats(conn: &Connection, app_id: AppId, steam_id: u64, language: &str) -> Result<Stats, String> {
     let req = msg::GetUserStats { game_id: Some(app_id as u64), crc_stats: Some(0), schema_local_version: Some(-1), steam_id_for_user: Some(steam_id) };
     let reply = conn.request(EMSG_GET_USER_STATS, &req).await.map_err(|e| e.to_string())?;
-    let r: msg::GetUserStatsResponse = reply.body().map_err(|e| e.to_string())?;
+    let r: msg::GetUserStatsResponse = scoped_stats_body(&reply, app_id, EMSG_GET_USER_STATS_RESPONSE).map_err(|e| e.to_string())?;
     if r.game_id.is_some_and(|id| id != u64::from(app_id)) {
         return Err("mismatched game in user stats response".into());
     }
@@ -484,9 +501,25 @@ pub async fn user_stats(conn: &Connection, app_id: AppId, steam_id: u64, languag
     if code != net::eresult::OK {
         return Err(net::eresult::describe(code, "user stats"));
     }
-    let values: HashMap<u32, u32> = r.stats.iter().map(|s| (s.stat_id.unwrap_or(0), s.stat_value.unwrap_or(0))).collect();
-    let times: HashMap<u32, Vec<u32>> = r.achievement_blocks.iter().map(|b| (b.achievement_id.unwrap_or(0), b.unlock_time.clone())).collect();
-    let schema = r.schema.as_deref().and_then(|s| vdf::binary::parse(s).ok()).unwrap_or_default();
+    let mut values = HashMap::new();
+    for row in &r.stats {
+        let Some(id) = row.stat_id else { return Err("missing stat id".into()) };
+        // Optional numeric payloads use the protobuf zero default.
+        if values.insert(id, row.stat_value.unwrap_or(0)).is_some() { return Err("duplicate stat row".into()); }
+    }
+    let mut times = HashMap::new();
+    for row in &r.achievement_blocks {
+        let Some(id) = row.achievement_id else { return Err("missing achievement block id".into()) };
+        if times.insert(id, &row.unlock_time).is_some() { return Err("duplicate achievement block".into()); }
+    }
+    let schema = match r.schema.as_deref() {
+        Some(bytes) if !bytes.is_empty() => vdf::binary::parse(bytes).map_err(|_| "invalid user stats schema".to_owned())?,
+        _ if values.is_empty() && times.is_empty() => Default::default(),
+        _ => return Err("missing user stats schema".into()),
+    };
+    if schema.iter().next().is_some() && stats_schema_root(&schema, app_id).is_none() {
+        return Err("wrong game in user stats schema".into());
+    }
     let mut stats = parse_schema(&schema, app_id, language);
     stats.crc = r.crc_stats.unwrap_or(0);
     for s in &mut stats.stats {
@@ -502,11 +535,23 @@ pub async fn user_stats(conn: &Connection, app_id: AppId, steam_id: u64, languag
     Ok(stats)
 }
 
+// Keep support for an unkeyed stats body or a single non-numeric wrapper.
+// A numeric root, however, always identifies a game: never borrow its rows
+// for another game, even when it is the only entry in the packet.
+fn stats_schema_root(schema: &vdf::Obj, app: AppId) -> Option<&vdf::Obj> {
+    if let Some(root) = schema.obj(&app.to_string()) { return Some(root); }
+    if schema.iter().any(|(key, _)| key.parse::<u64>().is_ok()) { return None; }
+    if schema.obj("stats").is_some() { return Some(schema); }
+    let mut candidates = schema.iter().filter_map(|(_, v)| v.as_obj()).filter(|root| root.obj("stats").is_some());
+    let root = candidates.next()?;
+    candidates.next().is_none().then_some(root)
+}
+
 /// Stat and achievement definitions from the schema Steam sends with user
 /// stats (binary KeyValues: `<appid> { stats { <id> { type name … bits { <bit> { name display {…} } } } } }`).
 pub fn parse_schema(schema: &vdf::Obj, app_id: AppId, language: &str) -> Stats {
     let mut out = Stats::default();
-    let root = schema.obj(&app_id.to_string()).or_else(|| schema.iter().find_map(|(_, v)| v.as_obj()));
+    let root = stats_schema_root(schema, app_id);
     let Some(stats) = root.and_then(|r| r.obj("stats")) else { return out };
     for (key, v) in stats.iter() {
         let Some(o) = v.as_obj() else { continue };
@@ -542,7 +587,7 @@ pub fn parse_schema(schema: &vdf::Obj, app_id: AppId, language: &str) -> Stats {
                 out.stats.push(Stat { id, name: String::new(), kind: 4, ..Default::default() });
                 for (bit_key, bit) in o.obj("bits").map(|b| b.iter().collect::<Vec<_>>()).unwrap_or_default() {
                     let Some(b) = bit.as_obj() else { continue };
-                    let bit_no = b.str("bit").or(Some(bit_key)).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let Some(bit_no) = b.str("bit").unwrap_or(bit_key).parse::<u32>().ok().filter(|&bit| bit < 32) else { continue };
                     let display = b.obj("display");
                     let text = |k: &str| display.and_then(|d| d.get(k)).map(|v| localized(v, language)).unwrap_or_default();
                     out.achievements.push(Achievement {
@@ -583,6 +628,10 @@ fn checked_store_result(app: AppId, previous: u32, r: msg::StoreUserStatsRespons
         return (net::eresult::FAIL, previous, Vec::new());
     }
     let code = r.eresult.unwrap_or(net::eresult::FAIL);
+    if code != net::eresult::OK && code != 8 {
+        // A refusal/transport failure is not an authoritative state update.
+        return (code, previous, Vec::new());
+    }
     let rejected = !r.stats_failed_validation.is_empty() || r.stats_out_of_date == Some(true);
     let code = if code == net::eresult::OK && rejected { 8 /* InvalidParam */ } else { code };
     let reverted = r.stats_failed_validation.iter().filter_map(|s| Some((s.stat_id?, s.stat_value?))).collect();
@@ -598,11 +647,9 @@ pub(super) async fn store_checked(conn: &Connection, app_id: AppId, me: u64, sta
         explicit_reset: Some(reset),
         stats: stats.iter().map(|&(id, v)| msg::StatValue { stat_id: Some(id), stat_value: Some(v) }).collect(),
     };
-    match conn.request(EMSG_STORE_USER_STATS2, &req).await {
-        Ok(p) => match p.body::<msg::StoreUserStatsResponse>() {
-            Ok(r) => checked_store_result(app_id, crc, r),
-            Err(_) => (net::eresult::FAIL, crc, Vec::new()),
-        },
+    match conn.request(EMSG_STORE_USER_STATS2, &req).await
+        .and_then(|p| scoped_stats_body(&p, app_id, EMSG_STORE_USER_STATS_RESPONSE)) {
+        Ok(r) => checked_store_result(app_id, crc, r),
         Err(e) => {
             tracing::warn!("storing stats for {app_id}: {e}");
             // A server refusal or an ambiguous timeout isn't permission to replay a write.
@@ -1311,8 +1358,25 @@ pub async fn lb_find(conn: &Connection, app_id: AppId, name: &str, create: bool,
         create_if_not_found: Some(create),
         leaderboard_name: Some(name.to_string()),
     };
-    match mms_request(conn, app_id, EMSG_LBS_FIND_OR_CREATE, &req).await.and_then(|p| p.body::<lbs::FindOrCreateResponse>()) {
-        Ok(r) if r.eresult.unwrap_or(2) == 1 && r.leaderboard_id.unwrap_or(0) > 0 => Reply::LbFound {
+    let reply = mms_request(conn, app_id, EMSG_LBS_FIND_OR_CREATE, &req).await
+        .and_then(|p| scoped_stats_body(&p, app_id, EMSG_LBS_FIND_OR_CREATE_RESPONSE));
+    leaderboard_find_reply(name, reply)
+}
+
+fn leaderboard_error(op: &str, error: net::Error) -> Reply {
+    let detail = match error {
+        net::Error::Disconnected | net::Error::NoServers => "disconnected".into(),
+        net::Error::Timeout => "timed out".into(),
+        net::Error::EResult(code, _) => format!("Steam result {code}"),
+        _ => "invalid response or transport failure".into(),
+    };
+    Reply::Err { message: format!("leaderboard {op}: {detail}") }
+}
+
+fn leaderboard_find_reply(name: &str, reply: net::Result<lbs::FindOrCreateResponse>) -> Reply {
+    match reply {
+        Ok(r) if r.eresult == Some(net::eresult::OK) && r.leaderboard_id() > 0 && r.leaderboard_entry_count() >= 0
+            && r.leaderboard_name.as_deref().is_none_or(|actual| actual.eq_ignore_ascii_case(name)) => Reply::LbFound {
             found: true,
             id: r.leaderboard_id(),
             count: r.leaderboard_entry_count(),
@@ -1320,9 +1384,10 @@ pub async fn lb_find(conn: &Connection, app_id: AppId, name: &str, create: bool,
             display: r.leaderboard_display_type(),
             name: r.leaderboard_name.unwrap_or_else(|| name.to_string()),
         },
-        Ok(r) if r.eresult == Some(9) || (r.eresult == Some(net::eresult::OK) && r.leaderboard_id() == 0) =>
+        Ok(r) if r.eresult == Some(9) || (r.eresult == Some(net::eresult::OK) && r.leaderboard_id == Some(0)) =>
             Reply::LbFound { found: false, id: 0, count: 0, sort: 0, display: 0, name: name.to_string() },
-        _ => Reply::Err { message: "leaderboard lookup unavailable".into() },
+        Ok(r) => Reply::Err { message: format!("leaderboard lookup: invalid or rejected reply ({:?})", r.eresult) },
+        Err(e) => leaderboard_error("lookup", e),
     }
 }
 
@@ -1346,13 +1411,15 @@ pub async fn lb_entries(conn: &Connection, app_id: AppId, lb: i32, request: i32,
     };
     let reply = mms_request(conn, app_id, EMSG_LBS_GET_ENTRIES, &req)
         .await
-        .and_then(|p| p.body::<lbs::GetEntriesResponse>());
+        .and_then(|p| scoped_stats_body(&p, app_id, EMSG_LBS_GET_ENTRIES_RESPONSE));
     leaderboard_entries_reply(lb, reply)
 }
 
 fn leaderboard_entries_reply(lb: i32, reply: net::Result<lbs::GetEntriesResponse>) -> Reply {
     match reply {
-        Ok(r) if r.eresult == Some(net::eresult::OK) => Reply::LbEntries {
+        Ok(r) if r.eresult == Some(net::eresult::OK) && r.leaderboard_entry_count() >= 0
+            && r.entries.iter().all(|e| e.steam_id_user() != 0 && e.global_rank() > 0
+                && e.details().len() <= 64 * 4 && e.details().len() % 4 == 0) => Reply::LbEntries {
             total: r.leaderboard_entry_count(),
             entries: r
                 .entries
@@ -1366,10 +1433,8 @@ fn leaderboard_entries_reply(lb: i32, reply: net::Result<lbs::GetEntriesResponse
                 })
                 .collect(),
         },
-        other => {
-            tracing::info!("leaderboard {lb} entries: {other:?}");
-            Reply::Err { message: "leaderboard entries unavailable".into() }
-        }
+        Ok(r) => Reply::Err { message: format!("leaderboard {lb} entries: invalid or rejected reply ({:?})", r.eresult) },
+        Err(e) => leaderboard_error("entries", e),
     }
 }
 
@@ -1378,15 +1443,21 @@ pub async fn lb_upload(conn: &Connection, app_id: AppId, lb: i32, method: i32, s
         return Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 };
     }
     let req = lbs::SetScore { app_id: Some(app_id), leaderboard_id: Some(lb), score: Some(score), details: Some(details_bytes(details)), upload_score_method: Some(method) };
-    match mms_request(conn, app_id, EMSG_LBS_SET_SCORE, &req).await.and_then(|p| p.body::<lbs::SetScoreResponse>()) {
-        Ok(r) if r.eresult == Some(net::eresult::OK) => Reply::LbUploaded {
+    let reply = mms_request(conn, app_id, EMSG_LBS_SET_SCORE, &req).await
+        .and_then(|p| scoped_stats_body(&p, app_id, EMSG_LBS_SET_SCORE_RESPONSE));
+    leaderboard_upload_reply(reply)
+}
+
+fn leaderboard_upload_reply(reply: net::Result<lbs::SetScoreResponse>) -> Reply {
+    match reply {
+        Ok(r) if r.eresult == Some(net::eresult::OK) && r.global_rank_previous() >= 0 && r.global_rank_new() >= 0
+            && (!r.score_changed() || r.global_rank_new() > 0) => Reply::LbUploaded {
             ok: true, changed: r.score_changed(), rank_new: r.global_rank_new(), rank_prev: r.global_rank_previous(),
         },
-        Ok(_) => Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 },
-        Err(e) => {
-            tracing::info!("leaderboard {lb} upload: {e}");
-            Reply::Err { message: "leaderboard upload unavailable".into() }
-        }
+        Ok(r) if r.eresult.is_some_and(|code| code != net::eresult::OK) =>
+            Reply::LbUploaded { ok: false, changed: false, rank_new: 0, rank_prev: 0 },
+        Ok(_) => Reply::Err { message: "invalid leaderboard upload receipt".into() },
+        Err(e) => leaderboard_error("upload", e),
     }
 }
 
@@ -1575,6 +1646,10 @@ mod tests {
         let mut bin = Vec::new();
         kv(&obj, &mut bin);
         let parsed = vdf::binary::parse(&bin).unwrap();
+        let wrong_game = parse_schema(&parsed, 730, "russian");
+        assert!(wrong_game.stats.is_empty() && wrong_game.achievements.is_empty());
+        let unkeyed = parsed.obj("480").unwrap();
+        assert_eq!(parse_schema(unkeyed, 480, "english").achievements.len(), 2);
         let s = parse_schema(&parsed, 480, "russian");
         assert_eq!(s.stats.iter().filter(|s| s.kind != 4).count(), 2);
         let games = s.stats.iter().find(|s| s.name == "NumGames").unwrap();
@@ -1715,6 +1790,47 @@ mod tests {
         ] {
             assert!(matches!(leaderboard_entries_reply(board, failed), Reply::Err { .. }));
         }
+    }
+
+    #[test]
+    fn stats_response_checks_schema_and_routing_before_decoding() {
+        use prost::Message;
+        let mut packet = net::Packet {
+            emsg: EMSG_LBS_SET_SCORE_RESPONSE,
+            header: proto::CMsgProtoBufHeader { routing_appid: Some(480), ..Default::default() },
+            body: lbs::SetScoreResponse { eresult: Some(1), ..Default::default() }.encode_to_vec(),
+        };
+        // The same bytes decode under both schemas; job correlation alone is insufficient.
+        assert!(packet.body::<lbs::FindOrCreateResponse>().is_ok());
+        assert!(scoped_stats_body::<lbs::FindOrCreateResponse>(&packet, 480, EMSG_LBS_FIND_OR_CREATE_RESPONSE).is_err());
+        assert!(scoped_stats_body::<lbs::SetScoreResponse>(&packet, 730, EMSG_LBS_SET_SCORE_RESPONSE).is_err());
+        assert!(scoped_stats_body::<lbs::SetScoreResponse>(&packet, 480, EMSG_LBS_SET_SCORE_RESPONSE).is_ok());
+        packet.header.eresult = Some(2);
+        assert!(scoped_stats_body::<lbs::SetScoreResponse>(&packet, 480, EMSG_LBS_SET_SCORE_RESPONSE).is_err());
+        for (game, code) in [(480, 2), (730, 1)] {
+            let response = msg::StoreUserStatsResponse { game_id: Some(game), eresult: Some(code), crc_stats: Some(999),
+                stats_failed_validation: vec![msg::StatValue { stat_id: Some(1), stat_value: Some(99) }], ..Default::default() };
+            assert_eq!(checked_store_result(480, 7, response), (2, 7, vec![]));
+        }
+    }
+
+    #[test]
+    fn leaderboards_keep_not_found_rejection_and_transport_distinct() {
+        for (id, absent) in [(None, false), (Some(0), true), (Some(-1), false)] {
+            let reply = leaderboard_find_reply("wins", Ok(lbs::FindOrCreateResponse {
+                eresult: Some(1), leaderboard_id: id, ..Default::default()
+            }));
+            assert_eq!(matches!(reply, Reply::LbFound { found: false, .. }), absent);
+        }
+        assert!(matches!(leaderboard_entries_reply(1, Err(net::Error::Disconnected)), Reply::Err { message } if message.contains("disconnected")));
+        let wrong_name = lbs::FindOrCreateResponse { eresult: Some(1), leaderboard_id: Some(3), leaderboard_name: Some("losses".into()), ..Default::default() };
+        assert!(matches!(leaderboard_find_reply("wins", Ok(wrong_name)), Reply::Err { .. }));
+        let row = lbs::Entry { steam_id_user: Some(1), global_rank: Some(1), score: Some(0), details: Some(vec![42]), ..Default::default() };
+        assert!(matches!(leaderboard_entries_reply(1, Ok(lbs::GetEntriesResponse { eresult: Some(1), entries: vec![row], ..Default::default() })), Reply::Err { .. }));
+        assert!(matches!(leaderboard_upload_reply(Ok(lbs::SetScoreResponse { eresult: Some(15), ..Default::default() })), Reply::LbUploaded { ok: false, .. }));
+        assert!(matches!(leaderboard_upload_reply(Err(net::Error::Disconnected)), Reply::Err { message } if message.contains("disconnected")));
+        assert!(matches!(leaderboard_upload_reply(Ok(lbs::SetScoreResponse { eresult: Some(1), score_changed: Some(true), ..Default::default() })), Reply::Err { .. }));
+        assert!(matches!(leaderboard_upload_reply(Ok(lbs::SetScoreResponse { eresult: Some(1), score_changed: Some(false), ..Default::default() })), Reply::LbUploaded { ok: true, changed: false, .. }));
     }
 
     #[test]

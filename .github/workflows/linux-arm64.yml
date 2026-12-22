@@ -223,41 +223,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check isolated presentation accounting and packaging guards
-        run: |
-          python3 -B tools/test_odin3_progress.py
-          python3 -I -B -m unittest discover -s tools -p test_odin3_compat.py -v
-          python3 tools/odin3-progress.py --check
-          python3 -I -B tools/odin3-core-coverage.py --check
-          python3 -I -B tools/test_odin3_core_results.py
-          python3 -I -B tools/test_odin3_test_target.py
-          python3 -I -B tools/test_odin3_guest_pair.py
-          python3 -I -B tools/test_odin3_guest_source.py
-          python3 -I -B tools/test_odin3_guest_preflight.py
-          python3 -I -B tools/test_odin3_package_guide.py
-          python3 -B tools/test_odin3_hdr_report.py
-          python3 tools/test_odin3_scanout.py
-          python3 tools/test_odin3_panel_report.py
-          python3 -B tools/test_odin3_decky_audit.py
-          python3 -I -B tools/test_odin3_decky_capabilities.py
-          python3 -B tools/test_odin3_decky_preview.py
-          python3 -B tools/test_odin3_compositor_compare.py
-          python3 -B tools/test_odin3_power_window.py
-          python3 -B tools/test_odin3_virtual_timing.py
-          python3 -B tools/test_odin3_plan.py
-          python3 -B tools/test_odin3_session.py
-          python3 -B tools/test_odin3_clarion.py
-          python3 -B tools/test_odin3_ranking.py
-          python3 -B tools/test_odin3_pilot.py
-          python3 -B tools/test_odin3_bundle_publish.py
-          python3 -I -B tools/test_odin3_client.py
-          python3 -B tools/test_odin3_kwin_cleanup.py
-          python3 -B tools/test_odin3_kwin_seed.py
-          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
-          python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
-          python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
-          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
-          python3 -B tools/test_odin3_layer.py
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -275,16 +240,19 @@ jobs:
           sh -n start-host
           python3 -I -B -c 'from pathlib import Path; compile(Path("bridge.py").read_bytes(), "bridge.py", "exec")'
           node --check dist/host.js
-      - name: Install native build and display dependencies
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
             libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
-            dbus-x11 xauth x11-utils xvfb libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 fonts-noto-cjk weston
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - name: Install optional display dependencies
+        if: github.event_name == 'workflow_dispatch' && inputs.virtual_displays
+        run: sudo apt-get install -y --no-install-recommends dbus-x11 fonts-noto-cjk weston xvfb x11-utils xauth
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -523,15 +491,80 @@ jobs:
           EOF
       - name: Verify offline Odin color tables without DRM or a session
         run: python3 -I -B tools/odin3-color-test.py dist/Aurora-Linux-aarch64/aurora
-      - name: Exercise suspend and resume with a private D-Bus peer
-        run: python3 -B tools/test_odin3_resume.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Aurora-Linux-aarch64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  linux-arm64-tests:
+    needs: []
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-debug-tests
+          cache-on-failure: true
+      - name: Check isolated presentation accounting and packaging guards
+        run: |
+          python3 -B tools/test_odin3_progress.py
+          python3 -I -B -m unittest discover -s tools -p test_odin3_compat.py -v
+          python3 tools/odin3-progress.py --check
+          python3 -I -B tools/odin3-core-coverage.py --check
+          python3 -I -B tools/test_odin3_core_results.py
+          python3 -I -B tools/test_odin3_test_target.py
+          python3 -I -B tools/test_odin3_guest_pair.py
+          python3 -I -B tools/test_odin3_guest_source.py
+          python3 -I -B tools/test_odin3_guest_preflight.py
+          python3 -I -B tools/test_odin3_package_guide.py
+          python3 -B tools/test_odin3_hdr_report.py
+          python3 tools/test_odin3_scanout.py
+          python3 tools/test_odin3_panel_report.py
+          python3 -B tools/test_odin3_decky_audit.py
+          python3 -I -B tools/test_odin3_decky_capabilities.py
+          python3 -B tools/test_odin3_decky_preview.py
+          python3 -B tools/test_odin3_compositor_compare.py
+          python3 -B tools/test_odin3_power_window.py
+          python3 -B tools/test_odin3_virtual_timing.py
+          python3 -B tools/test_odin3_plan.py
+          python3 -B tools/test_odin3_session.py
+          python3 -B tools/test_odin3_clarion.py
+          python3 -B tools/test_odin3_ranking.py
+          python3 -B tools/test_odin3_pilot.py
+          python3 -B tools/test_odin3_bundle_publish.py
+          python3 -I -B tools/test_odin3_client.py
+          python3 -B tools/test_odin3_kwin_cleanup.py
+          python3 -B tools/test_odin3_kwin_seed.py
+          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
+          python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
+          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
+          python3 -B tools/test_odin3_layer.py
       - name: Run platform-neutral tests
-        run: cargo test --release --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
+        run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
       - name: Check shortcut launch, controller UI and local metadata on ARM64
+        env:
+          ODIN3_TEST_PROFILE: debug
         run: |
           set -eo pipefail
           artifacts=$(mktemp "$RUNNER_TEMP/odin3-artifacts.XXXXXX")
-          cargo test --release --locked -p local -p client -p depot -p net -p steamclient \
+          cargo test --locked -p local -p client -p depot -p net -p steamclient \
             -p aurora -p store -p plugins -p video --lib --bin aurora --no-run \
             --message-format=json-render-diagnostics > "$artifacts"
           rustlib=$(rustc --print target-libdir)
@@ -540,9 +573,9 @@ jobs:
             shift
             result=$(mktemp "$RUNNER_TEMP/odin3-tests.XXXXXX")
             if [[ "$suite" == steamclient-standalone ]]; then
-              cargo test --release --locked "$@" --format pretty --color never | tee "$result"
+              cargo test --locked "$@" --format pretty --color never | tee "$result"
             else
-              LD_LIBRARY_PATH="$PWD/target/release/deps:$PWD/target/release:$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              LD_LIBRARY_PATH="$PWD/target/debug/deps:$PWD/target/debug:$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
                 python3 -I -B tools/odin3-test-target.py "$artifacts" "$suite" "$@" | tee "$result"
             fi
             python3 -I -B tools/odin3-core-results.py "$suite" < "$result"
@@ -647,10 +680,6 @@ jobs:
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
           checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Aurora-Linux-aarch64
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
-          if-no-files-found: error
+      # The resume fixture runs offline, after the workspace tests populate Cargo's registry.
+      - name: Exercise suspend and resume with a private D-Bus peer
+        run: python3 -B tools/test_odin3_resume.py

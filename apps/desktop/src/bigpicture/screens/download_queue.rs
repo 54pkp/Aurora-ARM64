@@ -257,14 +257,12 @@ fn transfer_state(target: Target, status: Option<&DownloadStatus>, online: bool,
 }
 
 fn transfer_rates(status: &DownloadStatus, online: bool, display: QueueVisualState) -> (u64, u64) {
-    use model::DownloadPhase::*;
-    if display != QueueVisualState::Active || status.paused || status.error.is_some() {
-        return (0, 0);
-    }
-    match status.phase {
-        Downloading => (if online { status.speed } else { 0 }, status.disk_speed),
-        Checking | Verifying | Finishing => (0, status.disk_speed),
-        Queued | Preparing | Done | Failed => (0, 0),
+    // A disconnected wire can coexist with a real disk write. A held,
+    // paused, terminal or failed worker never contributes an old sample.
+    if display == QueueVisualState::Active || (!online && display == QueueVisualState::OfflineRetry) {
+        crate::builtin::downloads::live_rates(status, online)
+    } else {
+        (0, 0)
     }
 }
 
@@ -304,7 +302,7 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     // while a local stage is checked or finished. It is never a wire rate/ETA.
     let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
-    } else if state != QueueVisualState::Active || (net == 0 && disk == 0) {
+    } else if net == 0 && disk == 0 {
         // A pre-pause or pre-failure throughput sample is not current evidence.
         String::new()
     } else {
@@ -839,6 +837,9 @@ mod tests {
         assert_eq!(transfer_rates(&d, true, QueueVisualState::Active), (300, 700));
         assert_eq!(transfer_rates(&d, false, QueueVisualState::Active), (0, 700));
         assert_eq!(transfer_rates(&d, true, QueueVisualState::OfflineRetry), (0, 0));
+        assert_eq!(transfer_rates(&d, false, QueueVisualState::OfflineRetry), (0, 700));
+        assert_eq!(transfer_metrics(&d, false, QueueVisualState::OfflineRetry).rate_eta_line,
+            t!("disk {rate}", rate = format!("{}/s", ui::bytes(700))));
         d.phase = Phase::Finishing;
         assert_eq!(transfer_rates(&d, true, QueueVisualState::Active), (0, 700));
         d.paused = true;

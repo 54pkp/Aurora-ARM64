@@ -708,19 +708,19 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P01b | Decky Clash ARM64 · 缺口 | 使用隔离样本测试订阅导入、编辑、复制、排序、更新、删除、地理数据、升级取消和 WebDAV 备份恢复 | 选中项准确，失败可回退，备份可还原。外部请求另获用户许可，地址和凭据不公开 |
 | P02a | Armada Control · 缺口 | 切换全局和游戏电源配置、性能调整、风扇曲线、充电散热与灯效 | 指定配置可读回，实际状态一致。切换游戏恢复原配置，温度和风扇更新可靠 |
 | P02b | Armada Control · 缺口 | 测试控制器类型、陀螺仪方向、手势、校准取消、屏幕刷新率和附属屏幕检测 | 控制器无双重输入，校准可取消并还原。无对应硬件的选项有明确说明 |
-| P02c | Armada Control · 缺口 | 检查 SSH、MTP、桌面、休眠及日志、兼容映射和游戏缓存维护 | 不误关远程管理连接。重启和会话切换逐次确认，缓存与前缀按目标区分，取消后未删除数据 |
+| P02c | Armada Control · 缺口 | 检查 SSH、MTP、桌面、休眠及日志、兼容映射和游戏缓存维护。[Wave 21/22](#wave-2122-块-a--插件大考实机回填)已实机打通会话信任与兼容映射读回（`P02c.01`/`.07` 通过，`Error: Aurora 服务不可用` 消除）；SSH/MTP/桌面/休眠/日志/缓存清理待逐项实测。 | 不误关远程管理连接。重启和会话切换逐次确认，缓存与前缀按目标区分，取消后未删除数据 |
 | P03a | Armada Emulation · 缺口 | 浏览目录和安装状态，测试模拟器安装、替换、更新、取消、卸载和配置重置 | 任务可追踪和取消，失败保留可用版本，配置重置不牵连游戏或存档 |
 | P03b | Armada Emulation · 缺口 | 为隔离样本建立快捷方式、实际启动并移除，检查重载与桌面入口 | Aurora 中存在可运行条目，仅清理本次由插件创建的条目，不改原 Steam 库 |
 | P04a | Armada Store · 缺口 | 测试目录、Android 搜索与手选导入、安装、替换、批量更新、取消、失败后重试 | 所选应用与实际任务一致，失败无虚假成功或重复安装，未选择的应用不导入 |
 | P04b | Armada Store · 缺口 | 从商店创建 Aurora 快捷方式，启动、退出、移除、重载和切换应用 | 名称、图标、参数和归属可复核。卸载保留用户自建项，不写回 Steam |
-| P05a | Wine Cellar · 开发中 | 测试设置读取与保存、工具管理服务连接、版本列表和后端恢复。原界面可见，独立连接受限，后端状态不可用。 | 断线可重试，实际工具目录与展示一致。读写设置成功不代替版本管理 |
+| P05a | Wine Cellar · 开发中 | 测试设置读取与保存、工具管理服务连接、版本列表和后端恢复。[Wave 21/22](#wave-2122-块-a--插件大考实机回填)已实机打通本地声明式桥接与 `127.0.0.1:8887` WebSocket 连接、4 次 `UpdateState` 读取及 10 个 `available_compat_tools` 列表展示（`P05a.01–.03/.05–.06` 通过）；保存设置（`P05a.04`）待写回验证。 | 断线可重试，实际工具目录与展示一致。读写设置成功不代替版本管理 |
 | P05b | Wine Cellar · 缺口 | 为测试游戏选择不同 Wine 或 Proton 版本，测试安装、移除和全局默认检测 | 实际进程使用目标版本，正在使用的工具受保护。失效选择有明确提示，原 Steam 配置不变 |
 | P06a | LSFG-VK + SGSR · 开发中 | 设置全局与逐游戏超分、补帧、帧率优化、分区覆盖与重置，检查语言和 DLL 重扫 | 游戏启动参数和实际输出匹配，真实帧率与补帧后输出分列，切换游戏不串配置 |
 | P06d | LSFG-VK + SGSR · 开发中 | 在插件原界面核对全局、逐游戏及层的最新上报 | 识别当前游戏，分清保存值、原生帧与输出帧。处理过期上报，读取时不意外改写 Vela |
 | P06e | LSFG-VK + SGSR · 开发中 | 在原界面编辑、取消并确认补帧与超分设置 | 合成数据已验证标签切换。真实保存及回退待测。旧版[图层记录](archive/odin3-decky-research.zh-CN.md#图层热切换焦点和帧率数据)只作为历史基线 |
 | P06b | LSFG-VK + SGSR · 缺口 | 通过 Armada Control 切换 Turnip 动态、sysmem 与 GMEM，复核面板刷新率、校准与还原 | 原版帧数优化页已显示。跨插件授权与写入尚未接通，启动器按现有已存配置选择环境 |
 | P06c | LSFG-VK + SGSR · 缺口 | 查看任务，用隔离的可终止测试进程验证结束操作和资源清理的取消路径 | 目标信息准确，取消无副作用，授权后仅处理选中任务，保护会话、游戏和系统服务 |
-| P07 | Odin3 NPU Power · 实机已验证 | 仅查看 NPU 状态、各档实际参数和 Vela 服务，不开放写入。12 月 16 日 120 Hz Sway Vulkan 实机在 QAM → Decky 打开原装面板（`d_npu4`–`d_npu6.png`）：顶部明确标示「只读」，实时显示 `NPU 空闲 (当前无推理任务)`、`HMX 48.2°C · HVX 47.5°C · DDR 49.8°C`、`整机 2.5 W (USB-PD) · 电量 100%`、`补帧引擎 已接管 · 系统 NPU 守护 已接管`；全部性能/功耗档位、核心/总线电压上限（`SVS..MAX`）、帧间深度休眠与 `vela-npu.service` 开关均呈置灰只读态，且与底层 `systemctl is-active vela-npu.service`（`active`、`fsr4npud --power-preset auto`）一致，`/run/vela-npu/power/` 目录零写入。 | 状态与 Vela 一致，读状态无写入。后端修复并重新确认前不调档、不重装、不切服务 · [Wave 9 回填](#wave-9-实机回填)：历史状态只签只读面板；生产写入不在已验证范围。 |
+| P07 | Odin3 NPU Power · 实机已验证 | 仅查看 NPU 状态、各档实际参数和 Vela 服务，不开放写入。12 月 16 日 120 Hz Sway Vulkan 实机在 QAM → Decky 打开原装面板（`d_npu4`–`d_npu6.png`）：顶部明确标示「只读」，实时显示 `NPU 空闲 (当前无推理任务)`、`HMX 48.2°C · HVX 47.5°C · DDR 49.8°C`、`整机 2.5 W (USB-PD) · 电量 100%`、`补帧引擎 已接管 · 系统 NPU 守护 已接管`；全部性能/功耗档位、核心/总线电压上限（`SVS..MAX`）、帧间深度休眠与 `vela-npu.service` 开关均呈置灰只读态，且与底层 `systemctl is-active vela-npu.service`（`active`、`fsr4npud --power-preset auto`）一致，`/run/vela-npu/power/` 目录零写入。 | 状态与 Vela 一致，读状态无写入。后端修复并重新确认前不调档、不重装、不切服务 · [Wave 9 回填](#wave-9-实机回填)：历史状态只签只读面板；生产写入不在已验证范围 · [Wave 21/22](#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` 实机已通过原生显式确认完成 `set_npu_profile ["eco", null]` 真写入（`/run/odin3-npu-governor/config.bin` `seq 1668→1670`、`preset_id 6(auto)→0(eco)`，`/run/vela-npu/power/` 写入 = 0），`Auto` 切回待下次复验。 |
 | P08 | Tech Collections · 缺口 | 加载数据，筛选并预览匹配项，手选生成、修改、重复导入、删除测试收藏夹 | Aurora 本地收藏成员匹配且重开保留。相同数据幂等，无自动导入、误删及 Steam 写回 |
 | P09a | Vela · 缺口 | 检查逐游戏目标、模型、分辨率、快速网格、精确模式、NPU 超分与补帧、全局暂停及重置 | 模型和输出实际切换，全局暂停可恢复，启动、退出和窗口修复只影响目标游戏 |
 | P09b | Vela · 缺口 | 验证功耗联动、冲突提示、更新准备、迁移、取消、回退和报告预览 | 与 NPU 插件一致。取消后无安装、卸载或外发。报告先脱敏、预览，获明确授权后才发送 · [Wave 20 块 C 实机大考](#wave-20-块-c-实机大考)：`P09b.03` 已实机验证 Vela `set_npu_power_mode ["perf",null]` 显式确认切换性能档并还原 `["auto",null]`，`/run/vela-npu/power/` 零写入；更新准备、迁移、回退与报告预览待验。 |
@@ -752,3 +752,11 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - `P06d.02` 转**通过**：活动游戏 `The Witness` 运行中打开 `LSFG-VK + SGSR` Tab 3 `Odin3`，准确识别单游戏目标 `The Witness`（跟随全局）；`P06d.04`（独立逐游戏状态）与 `P06d.05`（原生/输出帧率对照）仍保持受阻。
 - Tab 4 `SGSR` 与 Tab 5 `帧数优化` 面板可读/渲染复验：`P06b.01`（帧数优化页显示）原已为通过；`P06b.02–.06`（Turnip 动态/sysmem/GMEM 跨插件写入、刷新率联动、校准还原）与 `P06c.01–.03`（任务列表/结束指定测试进程/清理资源取消）均超出面板渲染范围，保持受阻。
 - 既绿项复核与受阻项边界：`G07.01`、`G08.15`、`G09.08`、`S05.07` 原已为通过（本轮作为块 D 锚点补证，不重复计数）；`A04.06/.07`（独立桌面 Plasma 窗口归属与手柄持有者往返）仍缺实机往返证据，保持受阻。
+
+## Wave 21/22 块 A & 插件大考实机回填
+
+- 范围：Odin 3 实机基于 `aurora.wave21`（块 A）与 `aurora.wave22`（QA-v5 插件大考）执行全量验收回填，严守各细项原始定义，未改写或未闭环切回的项均不虚报。
+- `P05` `Wine Cellar 0.1.7`（`P05a.02`、`.03`、`.05` 转**通过**）：`NotLoaderOwned` 彻底消除，`aurora-decky-bridge: declared local bridge prepared/open/verify_backend declaration="wine-cellar-0.1.7-local-read" outcome="verified"`；`127.0.0.1:8887` WebSocket 实连收到 10 个 `available_compat_tools`（`Proton 10.0/11.0/ARM64/Experimental/GE-Proton/Armada Proton/CachyOS`）与 4 次 `UpdateState`；放行「允许本次打开期间」后 `< Wine Cellar` 管理页展示 `Dashboard / ProtonGE / Luxtorp / Installed` 真实工具列表且无红字报错。未做写入验证的 `P05a.04`（保存设置）及 `P05b.01–.04`（指定版本/安装/移除）保持受阻，`P05a` 场景维持开发中（5/6 通过）。
+- `P02` `Armada Control 0.1.0`（`P02c.07` 转**通过**，`P02c.01` 补证）：`get_compat_applied []` 选「本次会话信任此插件」后 `get_initial_config []` 不再二次弹窗，放行后进入 `< Armada Control` 主设置面板（`默认设置: 默认 Proton: Proton 11.0 CachyOS (ARM64)`、`应用于新游戏`、`游戏分辨率: 默认`），`Error: Aurora 服务不可用` 彻底消失。未实测写入的 `P02a.01–.06`、`P02b.01–.06`、`P02c.02–.06/.08` 保持受阻。
+- `P07` `Odin3 NPU Power 0.1.1`（`P07.01–.10` 原已全绿，补记真写入实证）：原生确认框显示 `set_npu_profile ["eco", null]`，放行「仅允许这一次」后 `PluginLoader[2173]: NPU profile -> eco`、`/run/odin3-npu-governor/config.bin`（128B `UPNO` seqlock）字节实证 `seq: 1668 -> 1670`、`preset_id: 6(auto) -> 0(eco)`、`/run/vela-npu/power/` 写入 = 0、底部 Toast 与 `✓ 省电静音档 Eco` 实屏通过；`Auto` 切回待下次复验。
+- 全 6 类真实 Steam 游戏矩阵（`aurora.wave21` 块 A + `aurora.wave22` QA-v5）：《The Witness》（`210970` 多窗启动器）、《TUNIC》（`553420` Win64 DX11）、《Katana ZERO》（`460950` Win32 PE32 SD 卡）、《VVVVVV》（`70300` Linux FEX + 3 份云存档）、《Megabonk》（`3405340` Win64 强 Steam Input）等 6 类实机全通，均满足 Sway `focused=true visible=true fs=1` + Steamclient `Request::Hello` + Vulkan Overlay + 退游 `restore-home` 零残留 + 云存档 `remotecache.vdf` 零破坏 + DPU 增量 0。对应 `W11`、`W16`、`G01a/b`、`G06`、`G12`、`G17.07` 台账均已维持通过态（本轮作为稳态复验补证，不重复计数）。

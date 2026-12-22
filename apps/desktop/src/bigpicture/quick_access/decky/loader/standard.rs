@@ -32,6 +32,7 @@ pub(in super::super) const EVENT_RING_CAPACITY: usize = 64;
 struct EventRingState {
     queue: VecDeque<Event>,
     closed: bool,
+    close_reason: Option<Failure>,
     dropped: u64,
 }
 
@@ -51,6 +52,7 @@ impl EventRing {
             state: std::sync::Mutex::new(EventRingState {
                 queue: VecDeque::with_capacity(EVENT_RING_CAPACITY),
                 closed: false,
+                close_reason: None,
                 dropped: 0,
             }),
             notify: Notify::new(),
@@ -61,7 +63,7 @@ impl EventRing {
     fn push(&self, event: Event) -> Result<bool, Failure> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
-            return Err(Failure::Interrupted);
+            return Err(state.close_reason.unwrap_or(Failure::Interrupted));
         }
         let mut dropped_oldest = false;
         while state.queue.len() >= EVENT_RING_CAPACITY {
@@ -81,7 +83,7 @@ impl EventRing {
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.closed {
-                    return Err(Failure::Interrupted);
+                    return Err(state.close_reason.unwrap_or(Failure::Interrupted));
                 }
                 if let Some(event) = state.queue.pop_front() {
                     return Ok(event);
@@ -92,8 +94,15 @@ impl EventRing {
     }
 
     fn close(&self) {
+        self.close_with(Failure::Interrupted);
+    }
+
+    fn close_with(&self, reason: Failure) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.closed = true;
+        if !state.closed {
+            state.closed = true;
+            state.close_reason = Some(reason);
+        }
         state.queue.clear();
         drop(state);
         self.notify.notify_waiters();
@@ -1393,14 +1402,31 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
     wire.bound = true;
     let task = async move {
         let _lease = lease;
+        let mut close_reason = Failure::Interrupted;
+        let mut disconnect_cause: Option<&'static str> = None;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut revoked => break,
                 _ = wire.events.closed() => break,
                 frame = wire.socket.next() => {
-                    if !matches!(timeout(CLOSE_TIME, wire.receive(frame, None)).await, Ok(Ok(None))) {
-                        break;
+                    match timeout(CLOSE_TIME, wire.receive(frame, None)).await {
+                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some(_))) => {
+                            close_reason = Failure::Invalid;
+                            disconnect_cause = Some("unexpected_idle_reply");
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            close_reason = err;
+                            disconnect_cause = Some("idle_frame_error");
+                            break;
+                        }
+                        Err(_) => {
+                            close_reason = Failure::Timeout;
+                            disconnect_cause = Some("idle_frame_timeout");
+                            break;
+                        }
                     }
                 }
                 command = rx.recv() => {
@@ -1413,6 +1439,10 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         continue;
                     }
                     // Control writes never use the short-lived inventory cache.
+                    let is_npu_profile = matches!(
+                        &call.dispatch,
+                        Dispatch::Npu(req) if matches!(req.change, NpuChange::Profile { .. })
+                    );
                     let needs_verify = matches!(&call.dispatch, Dispatch::Npu(_)) || wire
                         .post_bind_verified_at
                         .is_none_or(|at| Instant::now().saturating_duration_since(at) >= VERIFY_CACHE_TTL);
@@ -1436,6 +1466,8 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         }
                     };
                     if let Err(error) = verified {
+                        close_reason = error;
+                        disconnect_cause = Some("preflight_verify_failed");
                         let _ = call.response.send(Err(error));
                         break;
                     }
@@ -1460,17 +1492,32 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         _ = call.response.closed() => break,
                         result = timeout_at(call.deadline, run_call) => result.unwrap_or(Err(Failure::Timeout)),
                     };
-                    let fatal = !matches!(result, Ok(_) | Err(Failure::Rejected));
+                    let fatal = if is_npu_profile {
+                        matches!(result, Err(Failure::Interrupted | Failure::Timeout))
+                    } else {
+                        !matches!(result, Ok(_) | Err(Failure::Rejected))
+                    };
+                    let err_reason = result.as_ref().err().copied();
                     let _ = call.response.send(result);
                     if fatal {
+                        close_reason = err_reason.unwrap_or(Failure::Interrupted);
+                        disconnect_cause = Some("call_fatal");
                         break;
                     }
                 }
             }
         }
+        if let Some(cause) = disconnect_cause {
+            tracing::warn!(
+                plugin = %wire.identity.name,
+                cause,
+                failure = ?close_reason,
+                "decky standard session worker terminated"
+            );
+        }
         // Invalidate queued events before waiting for the close handshake.
         drop(rx);
-        wire.events.close();
+        wire.events.close_with(close_reason);
         let _ = timeout(CLOSE_TIME, wire.socket.close(None)).await;
     };
     let worker = tokio::spawn(task.with_subscriber(tracing::subscriber::NoSubscriber::default()));
@@ -1539,7 +1586,16 @@ impl Wire {
             self.event(msg)?;
             return Ok(None);
         }
-        let id = msg["id"].as_u64().ok_or(Failure::Invalid)?;
+        let Some(raw_id) = msg.get("id").filter(|v| !v.is_null()) else {
+            // Tolerate benign id-less broadcast/notification frames emitted by
+            // Decky Loader v3.3.1, while keeping strict id validation on RPC
+            // reply frames (types 1, -1, 2).
+            if matches!(kind, 1 | -1 | 2) {
+                return Err(Failure::Invalid);
+            }
+            return Ok(None);
+        };
+        let id = raw_id.as_u64().ok_or(Failure::Invalid)?;
         if Some(id) != active {
             return Ok(None);
         }
@@ -1568,7 +1624,17 @@ impl Wire {
             // While opening, discard data from any previous view, but keep
             // watching for unload, disable and import during verification.
             Some("loader/plugin_event") if self.bound => {
-                let Some([payload]) = msg.get_mut("args").and_then(Value::as_array_mut).map(Vec::as_mut_slice) else {
+                let Some(args_slice) = msg.get_mut("args").and_then(Value::as_array_mut) else {
+                    return Err(Failure::Invalid);
+                };
+                if args_slice
+                    .first()
+                    .and_then(|p| p["plugin"].as_str())
+                    .is_some_and(|plugin| plugin != name)
+                {
+                    return Ok(());
+                }
+                let [payload] = args_slice.as_mut_slice() else {
                     return Err(Failure::Invalid);
                 };
                 if payload["plugin"].as_str() != Some(name) {
@@ -1664,9 +1730,10 @@ mod wave11b_npu_tests {
             inventory(&mut peer)
         );
         assert_eq!(result, Err(Failure::Unavailable));
-        // No mutation message can appear between inventory and the close frame.
-        assert!(matches!(timeout(CALL_TIME, peer.next()).await, Ok(Some(Ok(Message::Close(_)))) | Ok(None)));
-        session.close().await;
+        // Non-transport NPU business errors keep the healthy session alive; closing
+        // emits Close with no mutation message between inventory and close.
+        let ((), next_frame) = tokio::join!(session.close(), timeout(CALL_TIME, peer.next()));
+        assert!(matches!(next_frame, Ok(Some(Ok(Message::Close(_)))) | Ok(None)));
     }
 
     #[test]
@@ -2202,5 +2269,184 @@ mod resilience_tests {
         assert!(formatted.chars().count() < 600);
         assert!(format_reviewable_args(&[json!("x".repeat(MAX_REVIEWABLE_ARGS_BYTES + 1))]).is_none());
         assert!(format_reviewable_args(&[json!("\u{202e}spoof")]).is_none());
+    }
+
+    #[tokio::test]
+    async fn event_ring_preserves_real_worker_termination_failure() {
+        let ring = EventRing::new();
+        ring.close_with(Failure::Unavailable);
+        assert_eq!(ring.recv().await.err(), Some(Failure::Unavailable));
+        assert_eq!(
+            ring.push(Event {
+                name: "tick".into(),
+                args: vec![],
+            }),
+            Err(Failure::Unavailable)
+        );
+        // Subsequent default close does not overwrite the original root cause.
+        ring.close();
+        assert_eq!(ring.recv().await.err(), Some(Failure::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn wire_receive_tolerates_benign_idless_and_foreign_broadcasts_without_dropping_session() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let client_ws = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+        let mut server_ws = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+        let identity = Identity {
+            name: NPU.into(),
+            version: "0.1.1".into(),
+            api_version: 1,
+            root: true,
+        };
+        let list = json!([{"name": NPU, "version": "0.1.1", "disabled": false, "load_type": 1}]);
+        async fn allow() -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn read_json(ws: &mut Socket) -> Value {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("expected text frame");
+            };
+            serde_json::from_str(&text).unwrap()
+        }
+        async fn reply_and_ack(ws: &mut Socket, id: u64, result: Value) {
+            ws.send(Message::Text(
+                json!({"type": 1, "id": id, "result": result}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(read_json(ws).await, acknowledge(id));
+        }
+
+        let lease = CONNECTION.lock().await;
+        let (session, ()) = tokio::join!(
+            start(identity, client_ws, lease, allow, std::future::pending()),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+            }
+        );
+        let session = session.unwrap();
+
+        // Send benign id-less broadcasts and a foreign plugin event while idle.
+        for frame in [
+            json!({"type": 3, "event": "heartbeat"}),
+            json!({"type": 4, "id": null}),
+            json!({"type": 5, "event": "loader/plugin_event", "args": [{"plugin": "OtherPlugin", "event": "tick", "args": []}, "extra"]}),
+        ] {
+            server_ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+
+        // Session must remain healthy and serve a subsequent read-only RPC.
+        let (res, ()) = tokio::join!(
+            session.call("get_npu_status", vec![], Approval::Automatic),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+                let call = read_json(&mut server_ws).await;
+                assert_eq!(call["args"], json!([NPU, "get_npu_status"]));
+                reply_and_ack(&mut server_ws, call["id"].as_u64().unwrap(), json!({"preset": "eco"})).await;
+            }
+        );
+        assert_eq!(res, Ok(json!({"preset": "eco"})));
+
+        // Malformed id-less RPC reply (type 1 without id) must still fail closed with Failure::Invalid.
+        server_ws
+            .send(Message::Text(json!({"type": 1, "result": "bad"}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(session.next_event().await.err(), Some(Failure::Invalid));
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn set_npu_profile_business_error_keeps_healthy_session_alive() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let client_ws = Socket::from_raw_socket(client.unwrap(), Role::Client, None).await;
+        let mut server_ws = Socket::from_raw_socket(server.unwrap().0, Role::Server, None).await;
+        let identity = Identity {
+            name: NPU.into(),
+            version: "0.1.1".into(),
+            api_version: 1,
+            root: true,
+        };
+        let list = json!([{"name": NPU, "version": "0.1.1", "disabled": false, "load_type": 1}]);
+        async fn allow() -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn read_json(ws: &mut Socket) -> Value {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("expected text frame");
+            };
+            serde_json::from_str(&text).unwrap()
+        }
+        async fn reply_and_ack(ws: &mut Socket, id: u64, result: Value) {
+            ws.send(Message::Text(
+                json!({"type": 1, "id": id, "result": result}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(read_json(ws).await, acknowledge(id));
+        }
+
+        let lease = CONNECTION.lock().await;
+        let (session, ()) = tokio::join!(
+            start(identity, client_ws, lease, allow, std::future::pending()),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+            }
+        );
+        let session = session.unwrap();
+
+        // Offline host-check returns Failure::Unavailable (non-transport business error).
+        let (write_res, ()) = tokio::join!(
+            session.call_npu(
+                "set_npu_profile",
+                vec![json!("eco")],
+                Approval::ExplicitConfirm(1),
+                CALL_TIME,
+                Some(&SYSTEM_NPU_WRITER),
+            ),
+            async {
+                let inv = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, inv["id"].as_u64().unwrap(), list.clone()).await;
+                let dis = read_json(&mut server_ws).await;
+                reply_and_ack(&mut server_ws, dis["id"].as_u64().unwrap(), json!([])).await;
+            }
+        );
+        assert_eq!(write_res, Err(Failure::Unavailable));
+
+        // The healthy WebSocket session must still be alive for follow-up status reads.
+        let (read_res, ()) = tokio::join!(
+            session.call("get_npu_status", vec![], Approval::Automatic),
+            async {
+                let call = read_json(&mut server_ws).await;
+                assert_eq!(call["args"], json!([NPU, "get_npu_status"]));
+                reply_and_ack(&mut server_ws, call["id"].as_u64().unwrap(), json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(read_res, Ok(json!({"ok": true})));
+        session.close().await;
     }
 }

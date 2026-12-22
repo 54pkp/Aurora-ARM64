@@ -81,6 +81,15 @@ mod managed_session {
     }
 
     pub(super) fn published(handoff: &Path) -> bool {
+        // A successful helper exit alone is not a live Aurora -> Plasma receipt.
+        // Recheck the private session and phase after the helper returns.
+        let uid = unsafe { libc::geteuid() };
+        if !private_dir(handoff, uid)
+            || !handoff.parent().is_some_and(|dir| safe_dirs(dir, uid) && private_dir(dir, uid))
+            || marker(&handoff.join("phase"), b"aurora\n", 1).is_none()
+        {
+            return false;
+        }
         // The bundle publishes a hard link, not just a caller-provided string.
         let a = marker(&handoff.join("to-plasma"), b"plasma\n", 2);
         let b = marker(&handoff.join("next"), b"plasma\n", 2);
@@ -149,6 +158,9 @@ fn managed_switch_rejects_foreign_or_linked_targets_and_checks_publication() {
     assert!(!managed_session::published(&dir));
     fs::hard_link(&plasma, dir.join("next")).unwrap();
     assert!(managed_session::published(&dir));
+    fs::write(&phase, b"plasma\n").unwrap();
+    assert!(!managed_session::published(&dir));
+    fs::write(&phase, b"aurora\n").unwrap();
     assert!(!valid()); // pending request may not be sent twice
     fs::remove_file(dir.join("next")).unwrap();
     fs::rename(&launcher, bundle.join("real")).unwrap();
@@ -559,7 +571,11 @@ impl DownloadConsent {
         let mut queued = state.download_queue.clone();
         queued.sort_unstable();
         queued.dedup();
-        Self { worker: state.held.worker(), rows, queued }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker = state.held.worker();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker = None;
+        Self { worker, rows, queued }
     }
 
     /// Recheck at frame review AND at activation; the latter closes the gap
@@ -708,11 +724,12 @@ impl ConfirmModal {
 
     /// Move focus inside the modal; once invalidated, focus remains on Cancel.
     pub(crate) fn set_focus(&mut self, focus: ConfirmFocus) {
-        if self.invalidated {
-            self.focus = ConfirmFocus::Cancel;
+        // Do not save a confirm intent that arrived on the opening frame.
+        self.focus = if self.invalidated || self.reviewed.is_none() {
+            ConfirmFocus::Cancel
         } else {
-            self.focus = focus;
-        }
+            focus
+        };
     }
 
     /// Cancel or blur the modal: revokes review state and restores Cancel focus.
@@ -1111,6 +1128,9 @@ impl PowerMonitor {
     pub(crate) fn on_wake_confirmed(&self) {
         let mut state = lock(&self.shared);
         state.confirmed_wakes = state.confirmed_wakes.wrapping_add(1);
+        // Revoke *all* queued confirmations even if a coalesced prepare/resume
+        // notification supplied no new monitor stamp. Only a new probe can arm one.
+        state.gate.generation = state.gate.generation.wrapping_add(1);
         if state.published.indeterminate == Some(PowerAction::Sleep) {
             state.published.indeterminate = None;
         }
@@ -1256,9 +1276,6 @@ fn run(shared: Shared, mut bus: impl Bus) {
         } else {
             None
         };
-        if let Some(hook) = pre_sleep_hook {
-            hook();
-        }
         let gate = Arc::clone(&shared);
         let allowed = move |generation: u64| {
             let state = gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1266,7 +1283,7 @@ fn run(shared: Shared, mut bus: impl Bus) {
                 && state.gate.allowed()
                 && (!is_sleep || state.confirmed_wakes == wakes_at_dispatch)
         };
-        let result = execute(&mut bus, job, &allowed);
+        let result = execute(&mut bus, job, &allowed, pre_sleep_hook.as_deref());
         let mut state = lock(&shared);
         if state.shutdown {
             return;
@@ -1312,7 +1329,12 @@ fn query(bus: &mut impl Bus) -> [Availability; 4] {
 /// Execute one job. `allowed` is checked immediately before the bus write, so
 /// a sleep notification that arrived while waiting cannot turn into a queued
 /// action after wake. It is also checked around the probe.
-fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn(u64) -> bool) -> JobResult {
+fn execute(
+    bus: &mut impl Bus,
+    job: Job,
+    allowed: &dyn Fn(u64) -> bool,
+    pre_sleep_hook: Option<&(dyn Fn() + Send + Sync)>,
+) -> JobResult {
     match job {
         Job::Probe { gate, seq } => {
             if !allowed(gate) {
@@ -1346,6 +1368,13 @@ fn execute(bus: &mut impl Bus, job: Job, allowed: &dyn Fn(u64) -> bool) -> JobRe
             }
             if !allowed(gate) {
                 return JobResult::Dropped;
+            }
+            // Do not release the keep-alive on a stale or refused confirmation.
+            if action == PowerAction::Sleep && let Some(hook) = pre_sleep_hook {
+                hook();
+                if !allowed(gate) {
+                    return JobResult::Dropped;
+                }
             }
             match bus.perform(action) {
                 Ok(()) => JobResult::Perform { action, result: Ok(()), refreshed: None, attempted: true },
@@ -2315,6 +2344,41 @@ mod tests {
     }
 
     #[test]
+    fn wake_during_restart_preflight_without_prepare_edge_revokes_the_write() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        let (started, release) = fake.block_availability();
+        assert!(monitor.perform(PowerAction::Restart));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        monitor.on_wake_confirmed();
+        release.send(()).unwrap();
+        let status = loaded(&monitor);
+        assert!(status.in_flight.is_none());
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+    }
+
+    #[test]
+    fn refused_sleep_preserves_keep_alive_and_opening_intent_is_not_remembered() {
+        let mut fake = Fake::with([Availability::Blocked(Blocked::Inhibited); 4]);
+        let res = execute(
+            &mut fake, Job::Perform { action: PowerAction::Sleep, gate: 0 },
+            &|_| true, Some(&|| panic!("refused Sleep released keep-alive")),
+        );
+        assert!(matches!(res, JobResult::Perform { attempted: false, .. }));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+        let mut modal = ConfirmModal::open(DestructiveAction::SwitchDesktop);
+        let ctx = ConfirmContext::default();
+        modal.set_focus(ConfirmFocus::Confirm);
+        assert!(!modal.review(ctx));
+        assert_eq!(modal.try_confirm(ctx), None);
+        assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+        modal.set_focus(ConfirmFocus::Confirm);
+        assert_eq!(modal.try_confirm(ctx), Some(DestructiveAction::SwitchDesktop));
+    }
+
+    #[test]
     fn confirmed_wake_never_clears_indeterminate_restart_or_shutdown() {
         for action in [PowerAction::Restart, PowerAction::ShutDown] {
             let fake = Fake::ready();
@@ -2596,7 +2660,7 @@ mod tests {
 
         // Defense-in-depth inside execute(): even a direct Lock job never calls bus.perform().
         let mut fake = Fake::ready();
-        let result = execute(&mut fake, Job::Perform { action: PowerAction::Lock, gate: 0 }, &|_| true);
+        let result = execute(&mut fake, Job::Perform { action: PowerAction::Lock, gate: 0 }, &|_| true, None);
         assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
         match result {
             JobResult::Perform { action, result, attempted, .. } => {

@@ -489,7 +489,11 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
             / super::super::ui_motion::CARD_SCALE_FOCUSED;
         ((width + gap) / (fit + gap)).ceil() as usize
     } else { 1 };
-    let cols = preferred.max(vertical).clamp(1, 10);
+    // A resized logical viewport (including a desktop at fractional DPI) can
+    // still fit five legible covers even when the zoom-based ideal asks for four.
+    // Do not force five below the minimum card width or cap genuinely wide grids.
+    let readable = ((available + gap) / (128.0 * s + gap)).floor() as usize;
+    let cols = preferred.max(readable.min(5)).max(vertical).clamp(1, 10);
     let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     LibraryGridMetrics {
         gutter, cols, gap, row_gap: card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH,
@@ -579,7 +583,25 @@ fn drawer_sort_id(mode: LibrarySortMode) -> Id {
 }
 
 fn drawer_tag_id(tag: &str) -> Id {
-    Id::unique(("bp-steam-lib-drawer-tag", tag))
+    // Same identity rule as selected_tag: a catalog refresh may change its casing.
+    Id::unique(("bp-steam-lib-drawer-tag", tag.to_ascii_lowercase()))
+}
+
+fn drawer_tags<'a>(available: &'a [String], selected: Option<&'a str>) -> Vec<&'a str> {
+    let mut shown = Vec::<&str>::with_capacity(MAX_VISIBLE_DRAWER_TAGS);
+    for tag in available.iter().take(MAX_VISIBLE_DRAWER_TAGS).map(String::as_str) {
+        if !tag.is_empty() && !shown.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
+            shown.push(tag);
+        }
+    }
+    // Keep a live selection reachable and removable when top tags get reordered.
+    if let Some(tag) = selected.filter(|t| !t.is_empty())
+        && !shown.iter().any(|known| known.eq_ignore_ascii_case(tag))
+    {
+        if shown.len() == MAX_VISIBLE_DRAWER_TAGS { shown.pop(); }
+        shown.push(tag);
+    }
+    shown
 }
 
 fn drawer_clear_filters_id() -> Id {
@@ -3572,7 +3594,9 @@ fn draw_filter_drawer(
 
     let dir = state.dir.take();
     let press = std::mem::take(&mut state.press);
-    state.focus.begin_drawer(ui, dir, press, |_| false, false);
+    // Match the sort dialog: navigation and A in the same frame move focus
+    // only, rather than staging a filter on the newly focused row.
+    state.focus.begin_drawer(ui, dir, press && dir.is_none(), |_| false, false);
 
     // Drawer header (`Library Filters` — zero `×` close button per SteamOS QAM/drawer spec).
     let drawer_header_h = 54.0 * s;
@@ -3803,12 +3827,13 @@ fn draw_filter_drawer(
     y += sec_gap;
 
     // 4. Optional Tags section (top available tags).
-    if !model.available_tags.is_empty() {
+    let tags = drawer_tags(&model.available_tags, model.selected_tag.as_deref());
+    if !tags.is_empty() {
         let tags_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
         primitives::sp_section_header(body_ui.painter(), tags_hdr, t!("Tags"), s);
         y = tags_hdr.bottom();
 
-        for tag in model.available_tags.iter().take(MAX_VISIBLE_DRAWER_TAGS) {
+        for tag in tags {
             let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
             let selected = model
                 .selected_tag
@@ -3832,7 +3857,7 @@ fn draw_filter_drawer(
                 action = Some(LibraryAction::ToggleTag(if selected {
                     None
                 } else {
-                    Some(tag.clone())
+                    Some(tag.to_owned())
                 }));
             }
             y = row_rect.bottom();
@@ -5590,6 +5615,54 @@ mod tests {
             assert_eq!(labels.iter().any(|sh| matches!(sh, Shape::Text(t) if t.galley.text() == status.as_str())),
                 show_status, "status visibility for {sort:?}/{filters}");
         }
+    }
+
+    #[test]
+    fn wave25_sort_shortcut_respects_skin_ownership_and_returns_to_opener() {
+        use super::super::super::{Page, Tab, steam_skin_switch::ActiveSkin};
+        let page = Page::Tab(Tab::Library);
+        let model = sample_model(LibraryTab::AllGames);
+        for skin in ActiveSkin::ALL {
+            for (w, h, zoom) in [(1280.0, 720.0, 1.0), (1280.0, 720.0, 1.5), (1640.0, 900.0, 1.25)] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(skin);
+                bp.tab = Tab::Library;
+                bp.stack.clear();
+                let opener = model.games[0].focus_id;
+                bp.focus.current = Some(opener);
+                let opened = bp.consume_library_sort_open(&page, &[(Press::Start, false)], 1.0);
+                assert_eq!(opened, skin.is_steam_game_mode());
+                if let Some(state) = bp.library_filter_drawer.as_mut() {
+                    let (action, close, _) = w07_sort_frame(&ctx, state, screen, zoom, &model, vec![]);
+                    assert_eq!((action, close), (None, false));
+                    assert_eq!(state.focus.current, Some(sort_menu_id(model.sort_mode)));
+                    assert!(state.handle_press(Press::B, 2.0));
+                    bp.close_library_filter_drawer();
+                }
+                assert_eq!(bp.focus.current, Some(opener));
+            }
+        }
+    }
+
+    #[test]
+    fn wave25_library_scales_by_logical_space_and_keeps_active_tag_focus() {
+        for (physical, ppp) in [(egui::vec2(1280.0, 720.0), 1.0), (egui::vec2(1920.0, 1080.0), 1.5)] {
+            let v = Rect::from_min_size(pos2(11.0, 17.0), physical / ppp);
+            for s in [1.0, 1.25, 1.5] {
+                let m = compute_library_grid_metrics(v, s);
+                assert_eq!(m.cols, 5);
+                assert!((2.0*m.gutter + m.card_w*5.0 + m.gap*4.0 - v.width()).abs() < 0.01);
+            }
+        }
+        let all: Vec<_> = (0..20).map(|n| format!("tag-{n}")).collect();
+        let visible = drawer_tags(&all, Some("Tag-19"));
+        assert_eq!(visible.len(), MAX_VISIBLE_DRAWER_TAGS);
+        assert_eq!(visible.last(), Some(&"Tag-19"));
+        assert_eq!(drawer_tag_id("Tag-19"), drawer_tag_id("tag-19"));
+        let duplicates = vec!["RPG".into(), "rpg".into()];
+        assert_eq!(drawer_tags(&duplicates, Some("Rpg")), vec!["RPG"]);
     }
 
     #[test]

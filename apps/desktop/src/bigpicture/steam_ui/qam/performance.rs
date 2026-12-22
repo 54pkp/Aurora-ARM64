@@ -297,6 +297,17 @@ pub(crate) fn draw_readout(
     );
     let left = rect.left() + (42.0 * s).min(rect.width() * 0.25);
     let width = (rect.right() - 10.0 * s - left).max(1.0);
+    let font_size = SpTypography::ACTIVITY_META * s;
+    let title_width = paint::text_width(&p, label, w::font_semibold(font_size));
+    let value_width = paint::text_width(&p, model.value, w::font_medium(font_size));
+    if !model.value.contains('\n') && inline_readout(width, title_width, value_width, s) {
+        let y = rect.center().y;
+        paint::line(&p, pos2(left, y), Align2::LEFT_CENTER, label,
+            w::font_semibold(font_size), title_fg, width - value_width - 8.0*s);
+        paint::line(&p, pos2(left + width, y), Align2::RIGHT_CENTER, model.value,
+            w::font_medium(font_size), value_fg, value_width + 1.0);
+        return;
+    }
     paint::line(
         &p,
         pos2(left, rect.top() + 7.0 * s),
@@ -317,11 +328,23 @@ pub(crate) fn draw_readout(
     );
 }
 
+fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
+    label + value + 12.0 * scale <= available
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn w25_readout_uses_inline_only_when_both_complete_strings_fit() {
+        for s in [0.85, 1.0, 1.5] {
+            assert!(inline_readout(202.0*s, 110.0*s, 79.0*s, s));
+            assert!(!inline_readout(200.0*s, 110.0*s, 79.0*s, s));
+        }
+    }
 
     #[test]
     fn w13_battery_hero_does_not_turn_unknown_or_faults_into_a_full_battery() {

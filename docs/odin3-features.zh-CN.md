@@ -830,13 +830,13 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02b.04 | Armada Control · 校准取消 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
-| P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 |
+| P02c.01 | Armada Control · 持续读取控制面板 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 只读渲染控制面板实时界面，安全拒绝 setter 且零重复弹窗 · [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填)：`aurora.wave22` `get_compat_applied []` 会话信任后 `get_initial_config []` 不再二次弹窗，`Error: Aurora 服务不可用` 消除 |
 | P02c.02 | Armada Control · SSH状态控制 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.03 | Armada Control · MTP | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.04 | Armada Control · 桌面入口 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.05 | Armada Control · 插件休眠 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.06 | Armada Control · 日志查看 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02c.07 | Armada Control · 兼容映射 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.07 | Armada Control · 兼容映射 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行 `get_compat_applied []`（「本次会话信任此插件」）后免二次弹窗读回 `get_initial_config []`，`< Armada Control` 主设置面板完整展示兼容映射（`默认 Proton: Proton 11.0 CachyOS (ARM64)`、`应用于新游戏`、`游戏分辨率: 默认`），`Error: Aurora 服务不可用` 彻底消失 |
 | P02c.08 | Armada Control · 游戏缓存取消清理 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
 | P03a.02 | Armada Emulation · 安装状态 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 工具页准确呈现已安装状态（`Steam ROM Manager ✓`）且零改动 |
@@ -866,10 +866,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P05a.02 | Wine Cellar · 工具管理服务连接 | 受阻 | [Wave 16–17](odin3-game-mode.zh-CN.md#wave-1617-实机回填) · Wine Cellar 0.1.7 的 prepare/ready 与 open 已走通，verify_backend 仍报 NotLoaderOwned（非 root 读取 root PluginLoader 的 exe 得到 EACCES）；工具管理服务未连通。 |
-| P05a.03 | Wine Cellar · 读取设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
-| P05a.04 | Wine Cellar · 保存设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
-| P05a.05 | Wine Cellar · 可用版本列表 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05a.02 | Wine Cellar · 工具管理服务连接 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `NotLoaderOwned` 彻底消除，`aurora-decky-bridge: declared local bridge prepared/open/verify_backend declaration="wine-cellar-0.1.7-local-read" outcome="verified"`，`127.0.0.1:8887` WebSocket 实连成功 |
+| P05a.03 | Wine Cellar · 读取设置 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行「允许本次打开期间」后经 `127.0.0.1:8887` WebSocket 实收 4 次 `UpdateState`，`< Wine Cellar` 管理页展示真实状态与 `Dashboard / ProtonGE / Luxtorp / Installed` 无红字报错 |
+| P05a.04 | Wine Cellar · 保存设置 | 受阻 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · 工具管理服务与只读状态已连通，保存设置并读回尚未实机写入验证 |
+| P05a.05 | Wine Cellar · 可用版本列表 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `127.0.0.1:8887` 实收 10 个 `available_compat_tools`（`Proton 10.0/11.0/ARM64/Experimental/GE-Proton/Armada Proton/CachyOS`），`< Wine Cellar` 管理页 `Dashboard / ProtonGE / Luxtorp / Installed` 真实展示工具列表且无红字报错 |
 | P05a.06 | Wine Cellar · 后端恢复 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` 拒绝只读连接后优雅提示重开再询并稳定落回 `Manage`，零永久授权 |
 | P05b.01 | Wine Cellar · 指定Wine版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05b.02 | Wine Cellar · 指定Proton版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |

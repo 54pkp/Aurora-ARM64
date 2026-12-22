@@ -402,6 +402,8 @@ pub struct ControllerSlotManager {
     max_slots: usize,
     has_inventory: bool,
     preferred_order: Vec<PhysicalDeviceKey>,
+    // Bounded identity affinity, never a reservation: only live winners occupy slots.
+    hotplug_order: Vec<PhysicalDeviceKey>,
     slots: Vec<SlotAssignment>,
     suppressed_stream_ids: BTreeSet<u32>,
     active_samples: HashMap<u32, LauncherPadSample>,
@@ -424,9 +426,10 @@ impl Default for ControllerSlotManager {
 impl ControllerSlotManager {
     pub fn new(max_slots: usize) -> Self {
         Self {
-            max_slots: max_slots.max(1),
+            max_slots: max_slots.clamp(1, DEFAULT_MAX_SLOTS),
             has_inventory: false,
             preferred_order: Vec::new(),
+            hotplug_order: Vec::new(),
             slots: Vec::new(),
             suppressed_stream_ids: BTreeSet::new(),
             active_samples: HashMap::new(),
@@ -496,7 +499,11 @@ impl ControllerSlotManager {
             }
         }
 
-        // 2. Sort winners deterministically using preferred_order, then transport & hardware key.
+        // Manual order wins. Previously assigned identities keep their relative order;
+        // transport only orders newcomers (a newly plugged USB must not steal a live BT P1).
+        let affinity = |key: &PhysicalDeviceKey| {
+            self.hotplug_order.iter().position(|k| k == key).unwrap_or(usize::MAX)
+        };
         winners.sort_by(|a, b| {
             let pref_a = self
                 .preferred_order
@@ -510,6 +517,7 @@ impl ControllerSlotManager {
                 .unwrap_or(usize::MAX);
             (
                 pref_a,
+                affinity(&a.physical_key),
                 a.transport,
                 &a.physical_key,
                 a.vendor_id,
@@ -519,6 +527,7 @@ impl ControllerSlotManager {
             )
                 .cmp(&(
                     pref_b,
+                    affinity(&b.physical_key),
                     b.transport,
                     &b.physical_key,
                     b.vendor_id,
@@ -529,10 +538,32 @@ impl ControllerSlotManager {
         });
 
         // Cap to max_slots; overflow streams are suppressed deterministically.
-        if winners.len() > self.max_slots {
-            for overflow in winners.drain(self.max_slots..) {
-                suppressed.insert(overflow.stream_id);
+        let live = |d: &DiscoveredDevice| self.slots.iter().any(|s| s.physical_key == d.physical_key);
+        if winners.len() > self.max_slots && self.preferred_order.is_empty() {
+            // Remembering an old P1 is not a license to evict one of four live players.
+            let mut vacant = self.max_slots.saturating_sub(winners.iter().filter(|d| live(d)).count());
+            winners.retain(|d| {
+                if live(d) { return true; }
+                if vacant > 0 { vacant -= 1; return true; }
+                suppressed.insert(d.stream_id);
+                false
+            });
+        } else if winners.len() > self.max_slots {
+            for overflow in winners.drain(self.max_slots..) { suppressed.insert(overflow.stream_id); }
+        }
+        if self.preferred_order.is_empty() && winners.iter().any(|d| !live(d))
+            && winners.iter().filter(|d| !live(d)).all(|d| !self.hotplug_order.contains(&d.physical_key)) {
+            // A simultaneous replacement fills the vacated seat, rather than renumbering
+            // the surviving P2-P4. Genuine returning identities use their remembered rank.
+            let mut fixed = vec![None; winners.len()];
+            let mut loose = Vec::new();
+            for d in winners {
+                let old = self.slots.iter().find(|s| s.physical_key == d.physical_key);
+                if let Some(place) = old.and_then(|s| fixed.get_mut(s.slot)) { *place = Some(d); }
+                else { loose.push(d); }
             }
+            let mut loose = loose.into_iter();
+            winners = fixed.into_iter().filter_map(|seat| seat.or_else(|| loose.next())).collect();
         }
 
         let new_slots: Vec<SlotAssignment> = winners
@@ -556,6 +587,24 @@ impl ControllerSlotManager {
             .collect();
         let next_keys: BTreeSet<PhysicalDeviceKey> =
             new_slots.iter().map(|s| s.physical_key.clone()).collect();
+
+        for slot in &new_slots {
+            if !self.hotplug_order.contains(&slot.physical_key) {
+                self.hotplug_order.push(slot.physical_key.clone());
+            }
+        }
+        // Persist a replacement's position between inventory snapshots, leaving absent
+        // identities in the ranking so a later return to a free seat can recover affinity.
+        let mut ordered = new_slots.iter();
+        for key in &mut self.hotplug_order {
+            if next_keys.contains(key) && let Some(s) = ordered.next() { *key = s.physical_key.clone(); }
+        }
+        // Retain up to one additional full set for quick reattachment. No device
+        // absent from this snapshot can keep P1 empty or consume one of P1-P4.
+        while self.hotplug_order.len() > 2 * self.max_slots {
+            let Some(old) = self.hotplug_order.iter().position(|k| !next_keys.contains(k)) else { break };
+            self.hotplug_order.remove(old);
+        }
 
         let mut connected_keys = Vec::new();
         for s in &new_slots {
@@ -644,6 +693,7 @@ impl ControllerSlotManager {
                 next_pref.push(old_key.clone());
             }
         }
+        next_pref.truncate(2 * self.max_slots);
         self.preferred_order = next_pref;
         true
     }
@@ -660,6 +710,7 @@ impl ControllerSlotManager {
     /// default deterministic transport ordering (`BuiltIn -> Usb -> Bluetooth`).
     pub fn reset_order(&mut self) {
         self.preferred_order.clear();
+        self.hotplug_order.clear();
     }
 
     /// Filter a live [`LauncherPadFrame`] through the slot manager:
@@ -671,7 +722,7 @@ impl ControllerSlotManager {
     ///    disappeared mid-frame, and arms the reconnect guard so a reconnecting pad
     ///    with held buttons/axes never causes stuck inputs or phantom repeats.
     pub fn filter_frame(&mut self, frame: &mut LauncherPadFrame) -> Vec<LauncherPadSample> {
-        let mut unique: Vec<LauncherPadSample> = Vec::with_capacity(frame.pads.len());
+        let mut unique: Vec<LauncherPadSample> = Vec::with_capacity(frame.pads.len().min(self.max_slots));
         for mut sample in frame.pads.drain(..) {
             if self.suppressed_stream_ids.contains(&sample.id)
                 || (self.has_inventory && !self.slots.iter().any(|slot| slot.stream_id == sample.id)) {
@@ -680,7 +731,7 @@ impl ControllerSlotManager {
             sanitize_sample(&mut sample);
             if let Some(existing) = unique.iter_mut().find(|p| p.id == sample.id) {
                 *existing = sample;
-            } else {
+            } else if unique.len() < self.max_slots {
                 unique.push(sample);
             }
         }
@@ -756,6 +807,7 @@ impl ControllerSlotManager {
         self.reconnect_suppression.clear();
         self.awaiting_clean_reconnect.clear();
         self.slots.clear();
+        self.hotplug_order.clear();
         self.has_inventory = false;
         self.suppressed_stream_ids.clear();
 
@@ -1382,6 +1434,56 @@ mod tests {
         frame.pads.clear();
         assert_eq!(mgr.filter_frame(&mut frame), [neutral_sample(9)]);
         assert!(mgr.shutdown().released_samples.is_empty());
+    }
+
+    #[test]
+    fn live_bt_keeps_p1_while_usb_slots_fill_and_pinned_targets_change() {
+        use InputSourceKind::{Evdev, Sdl3};
+        use TransportKind::{Bluetooth, BuiltIn, Usb};
+        let bt = dev(90, 1, 1, Some("bt-serial"), "External BT", Bluetooth, Sdl3);
+        let usb = dev(20, 2, 2, Some("usb-serial"), "External USB", Usb, Sdl3);
+        let other = dev(40, 2, 2, Some("different-serial"), "External USB", Usb, Sdl3);
+        let deck = dev(10, 0x28de, 0x1205, Some("sdl-10-3#ip=odin-0"), "deck-uhid", BuiltIn, Sdl3);
+        let ds5 = dev(11, 0x054c, 0x0ce6, Some("linux-event4-19#ip=odin-0"), "ds5", BuiltIn, Evdev);
+        let xb = dev(12, 0x045e, 0x028e, Some("sdl-12-21#ip=odin-0"), "xb360", BuiltIn, Sdl3);
+        let mut m = ControllerSlotManager::new(usize::MAX);
+        let ids = |r: &ReconcileResult| r.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>();
+        m.reconcile(std::slice::from_ref(&bt));
+        let joined = m.reconcile(&[deck.clone(), other.clone(), usb.clone(), bt.clone(), ds5.clone()]);
+        assert_eq!(joined.slots.len(), 4);
+        assert_eq!(joined.slots[0].stream_id, 90);
+        assert_eq!(joined.suppressed_stream_ids, [11]);
+        let ds = m.reconcile(&[usb.clone(), bt.clone(), ds5.clone(), other.clone()]);
+        assert_eq!(ds.slots[1].stream_id, 11);
+        assert_eq!(ds.disconnect_releases, [neutral_sample(10)]);
+        let unpl = m.reconcile(&[usb.clone(), other.clone(), xb.clone()]);
+        assert_eq!(unpl.slots[0].stream_id, 12);
+        assert!(unpl.slots.iter().enumerate().all(|(i,s)| s.slot == i));
+        let mut again = bt.clone();
+        again.stream_id = 199;
+        let back = m.reconcile(&[other.clone(), xb.clone(), again.clone(), usb.clone(), ds5]);
+        assert_eq!(ids(&back), [199, 12, joined.slots[2].stream_id, joined.slots[3].stream_id]);
+        assert!(!m.reorder(usize::MAX, 0) && !m.move_to_slot(&again.physical_key, usize::MAX));
+        let extra = dev(22, 3, 3, Some("new"), "Fifth", Usb, Sdl3);
+        let cap = m.reconcile(&[extra, other, usb, xb, again]);
+        assert_eq!(ids(&cap), ids(&back));
+        assert_eq!(cap.suppressed_stream_ids, [22]);
+    }
+
+    #[test]
+    fn hotplug_replacement_preserves_live_middle_seats_and_no_stale_p1_eviction() {
+        let pad = |id| dev(id, 1, 1, Some(&format!("port-{id}")), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        let mut m = ControllerSlotManager::default();
+        let order = |m: &mut ControllerSlotManager, ids: &[u32]| {
+            let devices: Vec<_> = ids.iter().map(|&id| pad(id)).collect();
+            m.reconcile(&devices).slots.into_iter().map(|s| s.stream_id).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&mut m, &[1,2,3,4]), [1,2,3,4]);
+        assert_eq!(order(&mut m, &[5,4,1,3]), [1,5,3,4]);
+        assert_eq!(order(&mut m, &[3,1,4,5]), [1,5,3,4]);
+        assert_eq!(order(&mut m, &[6,5,3,4]), [6,5,3,4]);
+        assert_eq!(order(&mut m, &[1,6,5,3,4]), [6,5,3,4]);
+        assert_eq!(order(&mut m, &[1,5,3,4]), [1,5,3,4]);
     }
 
     #[test]

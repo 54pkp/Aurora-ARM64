@@ -63,6 +63,11 @@ pub struct AchEntry {
 
 #[derive(Default)]
 pub struct StatsState {
+    // Generation of the accepted Hello. App/user alone cannot distinguish a
+    // relaunch of the same game/account from an old in-flight IPC request.
+    pub session_epoch: u64,
+    pub refresh_ticket: Option<u64>,
+    pub user_reads: HashMap<u64, u64>,
     pub loaded: bool,
     pub crc: u32,
     pub stats: Vec<StatEntry>,
@@ -73,6 +78,10 @@ pub struct StatsState {
 }
 
 impl StatsState {
+    pub fn clean_for_refresh(&self) -> bool {
+        !self.storing && !self.store_again && !self.reset && self.stats.iter().all(|s| s.value == s.stored)
+    }
+
     pub fn load(&mut self, s: &Stats) {
         self.loaded = true;
         self.storing = false;
@@ -83,15 +92,28 @@ impl StatsState {
             def: d.clone(), value: d.value, stored: d.value,
             avg_weight: if d.kind == 3 && d.value != d.default { d.avg_window.unwrap_or(0.0) } else { 0.0 },
         }).collect();
-        self.achs = s.achievements.iter().map(|a| AchEntry { def: a.clone(), unlocked: a.unlocked, time: a.unlock_time, stored: a.unlocked }).collect();
-        // Every achievement needs its block stat to set bits in.
-        for a in &s.achievements {
+        let mut names = HashSet::new();
+        let mut bits = HashSet::new();
+        let ordinary: HashSet<_> = self.stats.iter().filter(|s| !matches!(s.def.kind, 4 | 5))
+            .map(|s| s.def.id).collect();
+        self.achs = s.achievements.iter().filter_map(|a| {
+            // APIs address an unlock by name, Steam persists it by (block, bit).
+            // Duplicate or invalid definitions must not create duplicate receipts.
+            let name = a.name.to_ascii_lowercase();
+            if a.bit >= 32 || name.trim().is_empty() || names.contains(&name) || bits.contains(&(a.block, a.bit))
+                || ordinary.contains(&a.block) { return None; }
+            names.insert(name);
+            bits.insert((a.block, a.bit));
+            Some(AchEntry { def: a.clone(), unlocked: a.unlocked, time: a.unlock_time, stored: a.unlocked })
+        }).collect();
+        // Every accepted achievement needs its block stat to set bits in.
+        for a in self.achs.iter().map(|entry| &entry.def) {
             if !self.stats.iter().any(|x| x.def.id == a.block) {
                 let def = Stat { id: a.block, name: String::new(), kind: 4, ..Default::default() };
                 self.stats.push(StatEntry { def, value: 0, stored: 0, avg_weight: 0.0 });
             }
         }
-        for a in s.achievements.iter().filter(|a| a.unlocked) {
+        for a in self.achs.iter().map(|entry| &entry.def).filter(|a| a.unlocked) {
             if let Some(b) = self.stats.iter_mut().find(|x| x.def.id == a.block) {
                 let mask = 1u32.checked_shl(a.bit).unwrap_or(0);
                 b.value |= mask;
@@ -296,28 +318,32 @@ pub struct Global {
     pub gamepad_text: GamepadTextInputState,
 }
 
-static G: LazyLock<Mutex<Global>> = LazyLock::new(|| {
-    Mutex::new(Global {
-        session: None,
-        hello_attempts: 0,
-        started: Instant::now(),
-        queue: VecDeque::new(),
-        current: None,
-        calls: HashMap::new(),
-        next_call: 1,
-        stats: StatsState::default(),
-        other_stats: HashMap::new(),
-        rich: Vec::new(),
-        strings: HashSet::new(),
-        streams: HashMap::new(),
-        next_handle: 1,
-        read_results: HashMap::new(),
-        files: Vec::new(),
-        tickets: HashMap::new(),
-        encrypted_ticket: None,
-        gamepad_text: GamepadTextInputState::default(),
-    })
-});
+impl Default for Global {
+    fn default() -> Self {
+        Self {
+            session: None,
+            hello_attempts: 0,
+            started: Instant::now(),
+            queue: VecDeque::new(),
+            current: None,
+            calls: HashMap::new(),
+            next_call: 1,
+            stats: StatsState::default(),
+            other_stats: HashMap::new(),
+            rich: Vec::new(),
+            strings: HashSet::new(),
+            streams: HashMap::new(),
+            next_handle: 1,
+            read_results: HashMap::new(),
+            files: Vec::new(),
+            tickets: HashMap::new(),
+            encrypted_ticket: None,
+            gamepad_text: GamepadTextInputState::default(),
+        }
+    }
+}
+
+static G: LazyLock<Mutex<Global>> = LazyLock::new(|| Mutex::new(Global::default()));
 
 pub fn lock() -> MutexGuard<'static, Global> {
     G.lock().unwrap_or_else(|e| e.into_inner())
@@ -396,6 +422,10 @@ impl Global {
 
     pub fn app_id(&self) -> u32 {
         self.session.as_ref().map(|s| s.app_id).filter(|a| *a != 0).unwrap_or_else(env_app_id)
+    }
+
+    pub fn stats_scope(&self) -> Option<(u32, u64, u64)> {
+        self.session.as_ref().map(|s| (s.app_id, s.steam_id, self.stats.session_epoch))
     }
 
     pub fn me(&self) -> u64 {
@@ -482,6 +512,9 @@ pub fn ensure_session() -> bool {
         Some(Reply::Hello(s)) => {
             let (app, me, ok) = (s.app_id, s.steam_id, s.stats.is_some());
             let stats_count = s.stats.as_ref().map(|x| x.stats.len()).unwrap_or(0);
+            let session_epoch = g.new_call();
+            g.stats = StatsState { session_epoch, ..Default::default() };
+            g.other_stats.clear();
             if let Some(stats) = &s.stats {
                 g.stats.load(stats);
             }
@@ -571,6 +604,27 @@ mod tests {
         assert_eq!(block.stored, 0b100);
         assert!(s.stat("NumGames").is_some());
         assert!(s.stat("").is_none(), "block stats aren't visible by name");
+    }
+
+    #[test]
+    fn stats_snapshot_deduplicates_unlock_keys_and_gates_refresh() {
+        let mut s = StatsState::default();
+        let defs = [("First", 4, 1), ("FIRST", 5, 2), ("Alias", 4, 1), ("Bad", 4, 32), ("", 4, 2), ("Next", 4, 3)];
+        s.load(&Stats {
+            achievements: defs.into_iter().map(|(name, block, bit)| Achievement { name: name.into(), block, bit, ..Default::default() }).collect(),
+            ..Default::default()
+        });
+        assert_eq!(s.achs.len(), 2);
+        assert!(s.clean_for_refresh());
+        let i = s.ach("first").unwrap();
+        s.set_ach(i, true);
+        s.set_ach(i, true);
+        assert!(!s.clean_for_refresh());
+        assert_eq!(s.stats[0].value, 2);
+        s.set_ach(i, false);
+        assert!(s.clean_for_refresh());
+        s.storing = true;
+        assert!(!s.clean_for_refresh());
     }
 
     #[test]
