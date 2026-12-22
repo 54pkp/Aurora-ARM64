@@ -7,7 +7,7 @@ use ui::{icons, widgets as w};
 use super::super::super::{
     paint,
     steam_skin::{SpPalette, SpTypography},
-    steam_skin_panels::SteamSkinPalette,
+    steam_skin_panels::{SteamSkinPalette, paint_qam_focused_surface},
 };
 use super::super::primitives;
 
@@ -130,7 +130,7 @@ pub(crate) fn draw_battery_hero(
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(visible);
     if focused {
-        p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_8);
+        paint_qam_focused_surface(&p, rect, egui::CornerRadius::ZERO, s);
     }
     let (primary, fraction, fill, charging) = model.visual();
     // o-70 measured a 43x76px battery outline (including its tip) in
@@ -357,6 +357,41 @@ mod tests {
         for s in [0.85, 1.0, 1.5] {
             assert!(inline_readout(202.0*s, 110.0*s, 79.0*s, s));
             assert!(!inline_readout(200.0*s, 110.0*s, 79.0*s, s));
+        }
+    }
+
+    #[test]
+    fn w41a_battery_focus_frame_is_inside_the_unchanged_hero_rect() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let s = 1.495;
+        let rect = Rect::from_min_size(pos2(1380., 224.), vec2(509.2, 66.0 * s));
+        for focused in [false, true] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(w::font_medium(14.).family, fallback);
+            ctx.set_fonts(fonts);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                draw_battery_hero(ui, rect, rect, s, focused, &BatteryHero {
+                    percent: Some(75), full: false, charging: false, fault: false, detail: "75%", compact_detail: None,
+                });
+            });
+            let mut fills = 0;
+            let mut edges = 0;
+            for entry in &out.shapes {
+                let Shape::Rect(r) = &entry.shape else { continue };
+                if r.fill == SpPalette::GREYNEUTRAL_8 && r.rect == rect {
+                    fills += 1;
+                }
+                if r.rect == rect && r.stroke.width > 0.0 && r.stroke.color == SpPalette::FOCUS_BG {
+                    assert_eq!(r.stroke.width, (2.0 * s).max(1.5));
+                    assert_eq!(r.stroke_kind, egui::StrokeKind::Inside);
+                    assert_eq!(r.corner_radius, egui::CornerRadius::ZERO);
+                    assert!(entry.clip_rect.contains_rect(rect));
+                    edges += 1;
+                }
+            }
+            assert_eq!((fills, edges), if focused { (1, 1) } else { (0, 0) });
         }
     }
 

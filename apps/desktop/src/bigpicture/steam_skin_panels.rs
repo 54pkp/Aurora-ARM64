@@ -259,11 +259,18 @@ pub(crate) fn paint_qam_rail_slot(
     paint_qam_glyph(painter, slot.rect.center(), size, glyph, icon_color, cut);
 }
 
-/// Flat body fields do not use the rail's white focus or Aurora's bordered cards.
+/// The body retains its dark focus fill; the contrasting edge stays inside its hit target.
+pub(super) fn paint_qam_focused_surface(p: &Painter, rect: Rect, radius: egui::CornerRadius, s: f32) {
+    p.rect(rect, radius, SpPalette::GREYNEUTRAL_8,
+        Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
+}
+
+/// Flat fields keep their existing separator and rounded focus surface.
 pub fn paint_qam_field_surface(p: &Painter, rect: Rect, focused: bool, scale: f32) {
     if !rect_is_finite(rect) || !rect.is_positive() { return; }
     if focused {
-        p.rect_filled(rect, paint::radius((4.0 * sanitize_scale(scale)).min(rect.height() * 0.5)), SpPalette::GREYNEUTRAL_8);
+        let s = sanitize_scale(scale);
+        paint_qam_focused_surface(p, rect, paint::radius((4.0 * s).min(rect.height() * 0.5)), s);
     }
     let stroke = Stroke::new(sanitize_scale(scale), SpPalette::FIELD_SEPARATOR);
     p.line_segment(
@@ -302,7 +309,7 @@ fn action_columns(row: Rect, scale: f32, has_icon: bool, label_width: f32, value
 }
 
 /// Paints a Steam Game Mode QAM action/navigation row with crisp `#ffffff`/`#0e141b`
-/// rail distinction: body fields use a dark focus fill and a single separator.
+/// rail distinction: body actions keep a dark capsule with an inset focus edge.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_qam_action_row(
     painter: &Painter,
@@ -318,10 +325,9 @@ pub fn paint_qam_action_row(
     let s = sanitize_scale(scale);
     if !rect_is_finite(row_rect) || !row_rect.is_positive() { return; }
     if focused {
-        // An action has a single filled capsule. Do not paint a field outline
-        // or the row separator through its rounded ends.
+        // Use the same capsule for fill and inset stroke; no separator crosses its ends.
         let radius = paint::radius(row_rect.width().min(row_rect.height()) * 0.5);
-        painter.rect_filled(row_rect, radius, SpPalette::GREYNEUTRAL_8);
+        paint_qam_focused_surface(painter, row_rect, radius, s);
     } else {
         paint_qam_field_surface(painter, row_rect, false, s);
     }
@@ -361,6 +367,49 @@ pub(super) fn paint_action_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w41a_qam_field_and_action_keep_their_fill_and_inset_focus_edge() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+        let row = Rect::from_min_size(pos2(1380., 224.), vec2(510., 72.));
+        for scale in [0.5_f32, 1.495] {
+            for action in [false, true] {
+                for focused in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut fonts = egui::FontDefinitions::default();
+                    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                    fonts.families.insert(w::font_medium(14.).family, fallback);
+                    ctx.set_fonts(fonts);
+                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let p = ui.painter().with_clip_rect(row);
+                        if action {
+                            paint_qam_action_row(&p, row, "", "Profile", "", focused, false, scale, &SteamSkinPalette::default());
+                        } else {
+                            paint_qam_field_surface(&p, row, focused, scale);
+                        }
+                    });
+                    let radius = paint::radius(if action { row.height() * 0.5 } else { 4.0 * scale });
+                    let mut fills = 0;
+                    let mut edges = 0;
+                    for entry in &out.shapes {
+                        let egui::Shape::Rect(r) = &entry.shape else { continue };
+                        if r.fill == SpPalette::GREYNEUTRAL_8 {
+                            assert_eq!((r.rect, r.corner_radius), (row, radius));
+                            fills += 1;
+                        }
+                        if r.stroke.color == SpPalette::FOCUS_BG && r.stroke.width > 0.0 {
+                            assert_eq!((r.rect, r.corner_radius), (row, radius));
+                            assert_eq!(r.stroke_kind, egui::StrokeKind::Inside);
+                            assert_eq!(r.stroke.width, (2.0 * scale).max(1.5));
+                            assert!(entry.clip_rect.contains_rect(row));
+                            edges += 1;
+                        }
+                    }
+                    assert_eq!((fills, edges), if focused { (1, 1) } else { (0, 0) });
+                }
+            }
+        }
+    }
 
     #[test]
     fn w27_action_columns_stay_disjoint_for_long_values_and_missing_icons() {
