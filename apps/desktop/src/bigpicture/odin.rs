@@ -1165,6 +1165,9 @@ impl Drawer {
                 root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
             }
             if let Some(editor) = &mut self.editor {
+                if let Some(qa) = &mut bp.quick_access {
+                    qa.capture_receipt_text(ui.ctx(), None);
+                }
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
                 let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, skin_before);
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
@@ -1181,6 +1184,12 @@ impl Drawer {
                 bp.drafts.cancel_confirmation();
                 std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 return;
+            }
+            let receipt_owner = (!bp.chat_input_blocked && bp.menu.is_none() && !bp.pin_modal_open()
+                && !bp.is_lock_screen_active() && app.state.phase == client::state::Phase::LoggedIn)
+                .then_some(app.state.steam_id);
+            if let Some(qa) = &mut bp.quick_access {
+                qa.capture_receipt_text(ui.ctx(), receipt_owner);
             }
             let mut presses: Vec<_> = input::keyboard(ui.ctx(), false).into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));

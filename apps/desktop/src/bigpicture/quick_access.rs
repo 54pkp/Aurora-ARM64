@@ -399,6 +399,12 @@ pub struct QuickAccess {
     display_color: DisplayColorEngine,
     #[cfg(target_os = "linux")]
     decky: decky::Panel,
+    // One input/paint frame stays owned even if a permission or view
+    // transition has already retired its native receipt text draft.
+    #[cfg(target_os = "linux")]
+    receipt_text_shield: bool,
+    #[cfg(target_os = "linux")]
+    receipt_text_retired: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     color: color::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -446,9 +452,12 @@ impl QuickAccess {
         self.color.invalidate();
         self.perf_profile.invalidate();
         self.perf_status.invalidate();
+        let editing = self.decky.has_receipt_text();
         if self.section != Section::Decky || !self.decky.revoke_view(&mut self.sections[Section::Decky.index()]) {
             return false;
         }
+        self.receipt_text_retired |= editing;
+        self.receipt_text_shield |= editing;
         self.protect_decky = true;
         true
     }
@@ -472,6 +481,10 @@ impl QuickAccess {
             display_color: DisplayColorEngine::default(),
             #[cfg(target_os = "linux")]
             decky: decky::Panel::default(),
+            #[cfg(target_os = "linux")]
+            receipt_text_shield: false,
+            #[cfg(target_os = "linux")]
+            receipt_text_retired: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color: color::Panel::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -508,6 +521,9 @@ impl QuickAccess {
             self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.stop.0 = None;
+            self.receipt_text_retired |= self.decky.has_receipt_text();
+            self.receipt_text_shield |= self.receipt_text_retired;
+            self.decky.cancel_receipt_text();
         }
     }
 
@@ -576,7 +592,10 @@ impl QuickAccess {
         detail: Option<u32>,
         state: &client::State,
     ) -> bool {
+        let editing = self.decky.has_receipt_text();
         let detached = self.decky.detach_if_stale(focused, target, detail, state);
+        self.receipt_text_retired |= editing && detached;
+        self.receipt_text_shield |= editing && detached;
         if !focused || detached {
             self.protect_decky = true;
             self.stop.0 = None;
@@ -761,8 +780,38 @@ impl QuickAccess {
         self.stop.0 = None;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn capture_receipt_text(&mut self, ctx: &egui::Context, owner: Option<u64>) {
+        let owner = owner.filter(|_| {
+            self.section == Section::Decky && !self.help_active && self.closing.is_none()
+                && !self.protect_decky && super::handoff::focused(ctx)
+        });
+        let retired = std::mem::take(&mut self.receipt_text_retired);
+        self.receipt_text_shield = self.decky.capture_receipt_text(ctx, owner, retired);
+        if self.receipt_text_shield {
+            self.pending = PendingInput::default();
+        }
+    }
+
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
         if self.closing.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.receipt_text_shield || self.decky.has_receipt_text() {
+            self.receipt_text_shield = true;
+            self.pending = PendingInput::default();
+            for &(p, from_keys) in presses {
+                if p == Press::QuickAccess {
+                    self.close(now);
+                    break;
+                }
+                if !from_keys {
+                    self.decky.receipt_text_press(p);
+                }
+            }
+            // Keep this gate latched through paint. Odin calls input for
+            // each edge separately; an A after B must not reach the shelf.
             return;
         }
         if self.protect_decky {
@@ -1030,6 +1079,26 @@ fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Durat
     (retired_this_frame && !layer).then_some(Duration::from_millis(16))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn p08_receipt_frame_shield_protects_individually_dispatched_suffix_edges() {
+    let mut drawer = QuickAccess::new(1.0, Section::System);
+    let section = drawer.section;
+    drawer.receipt_text_shield = true; // authority retired before any of these edges
+    for press in [Press::B, Press::A, Press::Rb, Press::Move(Dir::Down)] {
+        drawer.input(&[(press, false)], 2.0);
+        assert_eq!(drawer.section, section);
+        assert!(!drawer.pending.press && drawer.pending.dir.is_none());
+        assert!(drawer.closing.is_none());
+    }
+    drawer.receipt_text_shield = false; // next independent input frame
+    drawer.input(&[(Press::Rb, false)], 3.0);
+    assert_ne!(drawer.section, section);
+    drawer.receipt_text_shield = true;
+    drawer.input(&[(Press::QuickAccess, true)], 4.0);
+    assert!(drawer.closing.is_some()); // preserve the actual global QAM close
+}
+
 #[test]
 fn only_the_frame_that_retires_a_root_drawer_wakes_background_focus() {
     assert_eq!(qam_close_settle_delay(true, false), Some(Duration::from_millis(16)));
@@ -1105,7 +1174,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         (panel, clicked, panel)
     };
     #[cfg(target_os="linux")]
-    let editing = !drawer.help_active && drawer.decky.editing();
+    let editing = drawer.receipt_text_shield || drawer.decky.has_receipt_text()
+        || (!drawer.help_active && drawer.decky.editing());
     #[cfg(not(target_os="linux"))]
     let editing = false;
     // A game layer's RawInput is synthetic. Use its actual seat focus
@@ -1578,7 +1648,23 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         if changed || pointer_changed { ui.ctx().request_repaint(); }
     }
     #[cfg(target_os="linux")]
-    if drawer.closing.is_none(){drawer.decky.keyboard(ui,screen,s,&theme,now);}
+    {
+        if drawer.closing.is_none() {
+            let owner = (focused && !drawer.help_active && drawer.section == Section::Decky
+                && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+                && f.app.state.phase == client::state::Phase::LoggedIn).then_some(f.app.state.steam_id);
+            if let Some(id) = drawer.decky.keyboard(ui, screen, s, &theme, now, owner, drawer.receipt_text_shield) {
+                drawer.pending = PendingInput::default();
+                let focus = drawer.active_focus_mut();
+                focus.current = Some(id);
+                focus.by_pointer = false;
+                focus.take_press();
+            }
+        }
+        drawer.receipt_text_shield = false;
+    }
     bp.quick_access = Some(drawer);
 }
 

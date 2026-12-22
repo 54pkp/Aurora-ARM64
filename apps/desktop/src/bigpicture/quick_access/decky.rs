@@ -17,6 +17,7 @@ mod services;
 pub(crate) mod theme_bridge;
 
 use super::{Dir, DrawerRows, Frame, Press, SectionState, paint, qa_id};
+use crate::bigpicture::osk;
 use egui::{Align2, Id, vec2};
 use health_guard::{DisconnectRecovery, RecoveryDecision};
 use i18n::t;
@@ -606,23 +607,32 @@ impl Panel {
                             || !t.live()
                     }) { self.tech_review = None; }
                     if self.native_modals.has_active() {
-                        if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
+                        if let Some(t) = self.tech_review.as_mut() {
+                            t.entry = P08Entry::default();
+                            t.text_edit = None;
+                        }
                         return self.native_modals.show(rows);
                     }
                     // Drain notices even if the native collection review is
                     // already open. A newly arrived consent/editor owns input.
                     if let Some(nav) = h.prepare_show(rows.ui.ctx(), plugin) {
-                        if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
+                        if let Some(t) = self.tech_review.as_mut() {
+                            t.entry = P08Entry::default();
+                            t.text_edit = None;
+                        }
                         return Some(nav);
                     }
                     if let Some(t) = self.tech_review.as_mut() {
-                        if rows.active && h.allows_collection_entry() {
+                        // An active local OSK disables the background rows but
+                        // still mirrors its draft in the authorized editor.
+                        if (rows.active || t.text_edit.is_some()) && h.allows_collection_entry() {
                             if t.show(rows, f, plugin) {
                                 h.cancel_touch();
                                 return None;
                             }
                         } else {
                             t.entry = P08Entry::default();
+                            t.text_edit = None;
                         }
                     }
                     if let Some((toast, _)) = self.status_toast {
@@ -826,6 +836,44 @@ impl Panel {
     fn reset_collection_entry(&mut self) {
         if let Some(t) = self.tech_review.as_mut() {
             t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+    }
+
+    pub(super) fn has_receipt_text(&self) -> bool {
+        self.tech_review.as_ref().is_some_and(|t| t.text_edit.is_some())
+    }
+
+    fn owns_receipt_text(&self, owner: Option<u64>) -> bool {
+        let Some(owner) = owner else { return false; };
+        !self.lock_screen_active && !self.native_modals.has_active() && context::p08_local_surface()
+            && self.host.as_ref().is_some_and(|h| !h.editing())
+            && self.tech_review.as_ref().is_some_and(|t| t.owns_text(owner) && t.live())
+    }
+
+    pub(super) fn cancel_receipt_text(&mut self) {
+        if let Some(t) = self.tech_review.as_mut() {
+            t.text_edit = None;
+        }
+    }
+
+    pub(super) fn capture_receipt_text(&mut self, ctx: &egui::Context, owner: Option<u64>, retired: bool) -> bool {
+        if !retired && !self.has_receipt_text() {
+            return false;
+        }
+        if !self.owns_receipt_text(owner) {
+            self.cancel_receipt_text();
+        }
+        // Host messages have not been drained yet. Save only this frame's
+        // draft-owned events; do not apply them before prepare_show resolves
+        // a possibly queued consent or keyboard owner.
+        capture_receipt_text_keys(ctx, self.tech_review.as_mut().and_then(|t| t.text_edit.as_mut()));
+        true
+    }
+
+    pub(super) fn receipt_text_press(&mut self, p: Press) {
+        if let Some(edit) = self.tech_review.as_mut().and_then(|t| t.text_edit.as_mut()) {
+            edit.press(p);
         }
     }
 
@@ -891,10 +939,46 @@ impl Panel {
     pub(super) fn editing(&self) -> bool {
         self.host.as_ref().is_some_and(host::Host::editing)
     }
-    pub(super) fn keyboard(&mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64) {
+    pub(super) fn keyboard(
+        &mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64,
+        owner: Option<u64>, text_frame: bool,
+    ) -> Option<Id> {
+        if self.has_receipt_text() {
+            let drawn = self.tech_review.as_ref().and_then(|p| p.text_edit.as_ref()).is_some_and(|edit| {
+                edit.painted == Some(ui.ctx().cumulative_frame_nr())
+                    || edit.opened_frame == ui.ctx().cumulative_frame_nr()
+            });
+            if drawn && self.owns_receipt_text(owner) {
+                let panel = self.tech_review.as_mut()?;
+                let edit = panel.text_edit.as_mut()?;
+                if !self.host.as_ref().is_some_and(host::Host::allows_collection_entry) {
+                    // A message arrived after painting the draft. Let the
+                    // next normal Host drain classify it before any edit.
+                    edit.physical_events.clear();
+                    edit.input = Default::default();
+                    ui.ctx().request_repaint();
+                    return None;
+                }
+                if let Some(done) = edit.frame(ui, screen, s, t, now) {
+                    ui.ctx().request_repaint();
+                    return panel.finish_text(owner?, done);
+                }
+            } else {
+                self.cancel_receipt_text();
+                ui.ctx().request_repaint();
+            }
+            return None;
+        }
+        if text_frame {
+            // A new Host/editor can take over only with fresh input, never
+            // with this frame's pointer/key edges from a retired native draft.
+            ui.ctx().request_repaint();
+            return None;
+        }
         if let Some(h) = self.host.as_mut().filter(|h| h.editing()) {
             h.keyboard(ui, screen, s, t, now);
         }
+        None
     }
 
     pub(super) fn in_subpage(&self) -> bool {
@@ -1406,6 +1490,172 @@ impl P08Entry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptField {
+    Name,
+    AppId,
+}
+
+impl ReceiptField {
+    fn id(self) -> Id {
+        qa_id(match self {
+            Self::Name => "p08-edit-name",
+            Self::AppId => "p08-edit-app",
+        })
+    }
+
+    fn row(self, rows: &mut DrawerRows<'_>, value: &str, draft: Option<&mut ReceiptTextEdit>) -> bool {
+        let label = match self {
+            Self::Name => t!("Collection name"),
+            Self::AppId => t!("Visible game App ID"),
+        };
+        let rect = rows.next_rect(56.0);
+        let hit = rows.tile(self.id(), rect);
+        if let Some(draft) = draft {
+            rows.button_text(rect, icons::GEAR, label, "", rows.theme.text);
+            let preview = egui::Rect::from_min_max(
+                egui::pos2(rect.right() - rect.width() * 0.40, rect.top() + 4.0),
+                egui::pos2(rect.right() - 15.0 * rows.s, rect.bottom() - 4.0),
+            ).intersect(rows.clip);
+            if preview.is_positive() {
+                draft.keyboard.field_rect = Some(preview);
+                rows.ui.painter().rect_filled(preview, 3.0, rows.theme.surface);
+                osk::paint_single_line_selection(
+                    rows.ui.painter(), preview, &draft.value, "", w::font(18.0 * rows.s), rows.theme,
+                    rows.ui.input(|i| i.time), true, draft.keyboard.caret,
+                    draft.keyboard.selected_all.then(|| 0..draft.value.chars().count()),
+                );
+            }
+            draft.painted = Some(rows.ui.ctx().cumulative_frame_nr());
+        } else {
+            rows.button_text(rect, icons::GEAR, label, value, rows.theme.text);
+        }
+        rows.active && hit.activated
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReceiptTextTarget {
+    owner: u64,
+    view: u64,
+    receipt: u64,
+    field: ReceiptField,
+}
+
+const RECEIPT_TEXT_LIMIT: usize = 128;
+
+struct ReceiptTextEdit {
+    target: ReceiptTextTarget,
+    value: String,
+    keyboard: osk::OskState,
+    input: osk::OskInput,
+    physical_events: Vec<egui::Event>,
+    opened_frame: u64,
+    painted: Option<u64>,
+    cancel: bool,
+}
+
+impl ReceiptTextEdit {
+    fn new(target: ReceiptTextTarget, value: String, frame: u64) -> Self {
+        let mut keyboard = osk::OskState::game_draft();
+        keyboard.allow_pinyin(target.field == ReceiptField::Name && i18n::language() == i18n::Lang::SimplifiedChinese);
+        keyboard.sync_target(target.field.id().with((target.owner, target.view, target.receipt)), &value);
+        Self {
+            target, value, keyboard, input: Default::default(), physical_events: Vec::new(),
+            opened_frame: frame, painted: None, cancel: false,
+        }
+    }
+
+    fn physical(&mut self, ctx: &egui::Context) {
+        if self.physical_events.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.physical_events);
+        let outside = ctx.input_mut(|i| std::mem::replace(&mut i.events, events));
+        let before = self.value.clone();
+        let caret = self.keyboard.caret;
+        let selected = self.keyboard.selected_all;
+        // Cut and Copy were removed by the caller. Use the existing local editor
+        // for scalar caret motion, select-all, literal paste and Pinyin.
+        let (changed, _) = osk::edit_physical_segment(
+            &mut self.keyboard, &mut self.value, ctx, false, false, true, false,
+        );
+        ctx.input_mut(|i| i.events = outside);
+        if self.value.chars().count() > RECEIPT_TEXT_LIMIT
+            || self.value.chars().any(|c| matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            self.value = before;
+            self.keyboard.caret = caret;
+            self.keyboard.selected_all = selected;
+        }
+        if self.keyboard.caret != caret || self.keyboard.selected_all != selected || changed {
+            ctx.request_repaint();
+        }
+    }
+
+    fn press(&mut self, press: Press) {
+        if matches!(press, Press::B | Press::ToggleOsk) {
+            self.cancel = true;
+            self.input = Default::default();
+        } else if !self.cancel {
+            self.input.handle_press(press, false);
+        }
+    }
+
+    fn frame(&mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, theme: &ui::Theme, now: f64) -> Option<bool> {
+        if self.cancel {
+            return Some(false);
+        }
+        if self.opened_frame == ui.ctx().cumulative_frame_nr() {
+            // The field's pointer release/A also opened us. Do not even
+            // create keyboard hit targets until a later frame.
+            ui.ctx().request_repaint();
+            return None;
+        }
+        self.physical(ui.ctx());
+        let input = std::mem::take(&mut self.input);
+        for action in osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, t!("Done"), input) {
+            let result = osk::apply_overlay_action(
+                &mut self.keyboard, &mut self.value, action, Some(RECEIPT_TEXT_LIMIT), false,
+            );
+            if result.hide {
+                return Some(false);
+            }
+            if result.changed {
+                ui.ctx().request_repaint();
+            }
+            if result.submitted {
+                return Some(true);
+            }
+        }
+        None
+    }
+}
+
+// Suppress the non-typing QAM map, not real global Guide/Menu/QAM keys.
+// This also consumes text from a draft invalidated before the mapping stage.
+fn capture_receipt_text_keys(ctx: &egui::Context, draft: Option<&mut ReceiptTextEdit>) {
+    use egui::{Event, ImeEvent, Key};
+    let events = ctx.input_mut(|i| {
+        let mut events = Vec::new();
+        i.events.retain(|event| {
+            match event {
+                Event::Key { key: Key::F1 | Key::F2 | Key::Home, modifiers, .. } if modifiers.is_none() => return true,
+                Event::Ime(ImeEvent::Commit(text)) => events.push(Event::Text(text.clone())),
+                Event::Key { .. } | Event::Text(_) | Event::Paste(_) => events.push(event.clone()),
+                Event::Ime(_) | Event::Copy | Event::Cut => {}
+                _ => return true,
+            }
+            false
+        });
+        events
+    });
+    if let Some(draft) = draft {
+        draft.cancel |= events.iter().any(osk::draft_escape_edge);
+        draft.physical_events = events;
+    }
+}
+
 struct TechPanel {
     source: std::sync::Arc<services::tech::Source>,
     view_token: u64,
@@ -1414,6 +1664,7 @@ struct TechPanel {
     preview: Option<collection_preview::ManualPreview>,
     receipts: services::tech::Receipts,
     editing: Option<u64>,
+    text_edit: Option<ReceiptTextEdit>,
     rename: String,
     member: String,
     delete_confirm: Option<u64>,
@@ -1431,7 +1682,7 @@ impl Drop for TechPanel {
 impl TechPanel {
     fn new(source: std::sync::Arc<services::tech::Source>, view_token: u64) -> Self {
         Self { source, view_token, entry: P08Entry::default(), open: false, preview: None, receipts: Default::default(),
-            editing: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None,
+            editing: None, text_edit: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             native: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1451,6 +1702,7 @@ impl TechPanel {
         if let Some(mut preview) = self.preview.take() { preview.cancel(); }
         self.open = false;
         self.editing = None;
+        self.text_edit = None;
         self.delete_confirm = None;
         self.member.clear();
         self.rename.clear();
@@ -1491,8 +1743,56 @@ impl TechPanel {
         ui.set_clip_rect(rows.clip);
         ui.add_enabled(rows.active, egui::TextEdit::singleline(value).char_limit(128));
     }
+    fn owns_text(&self, owner: u64) -> bool {
+        self.text_edit.as_ref().is_some_and(|edit| {
+            let target = edit.target;
+            self.open && self.delete_confirm.is_none() && owner != 0
+                && owner == self.source.owner && target.owner == owner && target.view == self.view_token
+                && self.editing == Some(target.receipt) && self.receipts.issued.contains_key(&target.receipt)
+        })
+    }
+
+    fn finish_text(&mut self, owner: u64, done: bool) -> Option<Id> {
+        let valid = self.owns_text(owner) && self.live();
+        let edit = self.text_edit.take()?;
+        if !valid {
+            return None;
+        }
+        if done {
+            // No Shelf/service call here. Only a new, explicit row activation
+            // can apply this candidate draft using the original receipt.
+            match edit.target.field {
+                ReceiptField::Name => self.rename = edit.value,
+                ReceiptField::AppId => self.member = edit.value,
+            }
+        }
+        Some(edit.target.field.id())
+    }
+
+    fn receipt_fields(&mut self, rows: &mut DrawerRows<'_>, key: u64) -> bool {
+        for (field, value) in [(ReceiptField::Name, &self.rename), (ReceiptField::AppId, &self.member)] {
+            let active = rows.active;
+            rows.active &= self.delete_confirm.is_none() && self.text_edit.is_none();
+            let draft = self.text_edit.as_mut().filter(|edit| edit.target.field == field);
+            let begin = field.row(rows, value, draft);
+            rows.active = active;
+            if begin {
+                let target = ReceiptTextTarget { owner: self.source.owner, view: self.view_token, receipt: key, field };
+                self.text_edit = Some(ReceiptTextEdit::new(target, value.clone(), rows.ui.ctx().cumulative_frame_nr()));
+                rows.focus.take_press();
+                rows.ui.ctx().request_repaint();
+                return true;
+            }
+        }
+        self.text_edit.is_some()
+    }
+
     fn editor(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, key: u64) {
-        let Some(old) = self.receipts.issued.get(&key) else { self.editing = None; return; };
+        let Some(old) = self.receipts.issued.get(&key) else {
+            self.editing = None;
+            self.text_edit = None;
+            return;
+        };
         rows.heading(&old.name);
         rows.note(&old.appids.iter().take(32).map(u32::to_string).collect::<Vec<_>>().join(", "));
         if rows.button(qa_id("p08-edit-back"), icons::BACK, t!("Back"), "", false) {
@@ -1500,12 +1800,13 @@ impl TechPanel {
             self.delete_confirm = None;
             return;
         }
-        Self::field(rows,"p08-edit-name",t!("Collection name"),&mut self.rename);
+        if self.receipt_fields(rows, key) {
+            return; // an editor opening edge is never a mutation edge
+        }
         if rows.button(qa_id("p08-rename"), icons::CHECK, t!("Rename local shelf"), "", false) {
             let name = self.rename.trim().to_owned();
             self.apply(f,key,services::tech::Change::Rename(&name));
         }
-        Self::field(rows,"p08-edit-app",t!("Visible game App ID"),&mut self.member);
         if let Ok(id) = self.member.trim().parse::<u32>() {
             for (key_s,label,add) in [
                 ("p08-add", t!("Add game to local shelf"), true),
@@ -1623,7 +1924,10 @@ impl TechPanel {
         }
         if let Some(msg) = self.notice { rows.note(msg); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.show_native(rows, f, plugin) { return true; }
+        if self.show_native(rows, f, plugin) {
+            self.text_edit = None;
+            return true;
+        }
         if let Some(key) = self.editing { self.editor(rows,f,key); return true; }
         if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
             self.refresh(f,plugin);
@@ -2916,6 +3220,176 @@ mod tests {
         assert_eq!(plugin_subpage_focus(false, None, Some(Failure::Session)), "decky-back");
         // A healthy host never steals focus for a stale detail error.
         assert_eq!(plugin_subpage_focus(true, None, Some(Failure::Busy)), "decky-back");
+    }
+
+    fn receipt_editor_fixture() -> TechPanel {
+        let mut info = serde_json::json!({});
+        let source = services::tech::Source::disclosed(42, 42, "Tech Collections", "test", &mut info).unwrap();
+        let view = info["auroraNativeReview"].as_str().unwrap().parse::<u64>().unwrap();
+        let mut panel = TechPanel::new(source, view);
+        panel.open = true;
+        panel.editing = Some(69);
+        panel.rename = "Initial".to_owned();
+        panel.receipts.issued.insert(69, collection_preview::ExistingCollection {
+            name: panel.rename.clone(),
+            appids: [570].into_iter().collect(),
+        });
+        panel
+    }
+
+    fn receipt_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn p08_receipt_fields_share_real_pad_enter_and_pointer_activation() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
+        for wanted in [ReceiptField::Name, ReceiptField::AppId] {
+            for input in 0..3 {
+                let ctx = egui::Context::default();
+                let mut panel = receipt_editor_fixture();
+                let mut focus = Focus::default();
+                let theme = ui::Theme::default();
+                let mut time = 1.0;
+                let mut draw = |panel: &mut TechPanel, focus: &mut Focus, dir, press, events| {
+                    time += 0.1;
+                    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                        let keyboard = crate::bigpicture::input::keyboard(ui.ctx(), false);
+                        focus.begin_drawer(ui, dir, press || keyboard.contains(&Press::A), |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus, clip: screen, span: screen.x_range(), y: 8.0,
+                            s: 1.0, active: true, place: Place::Page, open_style: true,
+                        };
+                        panel.receipt_fields(&mut rows, 69);
+                    });
+                };
+                draw(&mut panel, &mut focus, None, false, vec![]);
+                if input == 2 {
+                    let click = ctx.read_response(wanted.id()).unwrap().interact_rect.center();
+                    let button = |pressed| Event::PointerButton {
+                        pos: click, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                    };
+                    draw(&mut panel, &mut focus, None, false, vec![Event::PointerMoved(click)]);
+                    draw(&mut panel, &mut focus, None, false, vec![button(true)]);
+                    assert!(panel.text_edit.is_none());
+                    draw(&mut panel, &mut focus, None, false, vec![button(false)]);
+                } else {
+                    focus.current = Some(ReceiptField::Name.id());
+                    if wanted == ReceiptField::AppId {
+                        draw(&mut panel, &mut focus, Some(Dir::Down), false, vec![]);
+                    }
+                    assert_eq!(focus.current, Some(wanted.id()));
+                    if input == 0 {
+                        draw(&mut panel, &mut focus, None, true, vec![]);
+                    } else {
+                        draw(&mut panel, &mut focus, None, false, vec![receipt_key(Key::Enter, Modifiers::NONE)]);
+                    }
+                }
+                let edit = panel.text_edit.as_ref().unwrap();
+                assert_eq!(edit.target.field, wanted);
+                assert_eq!(edit.target.receipt, 69);
+                assert_eq!(edit.target.view, panel.view_token);
+                assert_eq!(panel.receipts.issued[&69].name, "Initial");
+                assert_eq!(panel.receipts.issued[&69].appids, std::collections::BTreeSet::from([570]));
+            }
+        }
+    }
+
+    #[test]
+    fn p08_receipt_physical_events_do_not_reach_qam_or_a_new_text_owner() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut panel = receipt_editor_fixture();
+        let target = ReceiptTextTarget { owner: 42, view: panel.view_token, receipt: 69, field: ReceiptField::Name };
+        let mut edit = ReceiptTextEdit::new(target, panel.rename.clone(), 0);
+        let ctrl_a = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |k| receipt_key(k, Modifiers::NONE);
+        let _ = ctx.run_ui(egui::RawInput {
+            events: vec![
+                receipt_key(Key::A, ctrl_a),
+                key(Key::Q), Event::Text("q".into()), key(Key::E), Event::Text("e".into()),
+                key(Key::ArrowLeft), key(Key::Enter), key(Key::Tab), key(Key::F2),
+            ],
+            ..Default::default()
+        }, |ui| {
+            capture_receipt_text_keys(ui.ctx(), Some(&mut edit));
+            assert_eq!(crate::bigpicture::input::keyboard(ui.ctx(), false), [Press::QuickAccess]);
+            // The higher-priority Host arbitration happens between capture and this draft edit.
+            assert_eq!(edit.value, "Initial");
+            edit.physical(ui.ctx());
+            assert_eq!(edit.value, "qe");
+            assert_eq!(edit.keyboard.caret, 1);
+            assert!(edit.physical_events.is_empty());
+        });
+        assert_eq!(panel.rename, "Initial");
+        panel.text_edit = Some(edit);
+        assert_eq!(panel.finish_text(42, true), Some(ReceiptField::Name.id()));
+        assert_eq!(panel.rename, "qe");
+        assert_eq!(panel.receipts.issued[&69].name, "Initial");
+
+        let mut edit = ReceiptTextEdit::new(target, "No write".into(), 0);
+        let _ = ctx.run_ui(egui::RawInput {
+            events: vec![key(Key::Escape), Event::Text("stale".into())], ..Default::default()
+        }, |ui| {
+            capture_receipt_text_keys(ui.ctx(), Some(&mut edit));
+            edit.press(Press::A); // a separately dispatched suffix edge
+            assert_eq!(edit.frame(ui, ui.max_rect(), 1.0, &ui::Theme::default(), 2.0), Some(false));
+            assert!(crate::bigpicture::input::keyboard(ui.ctx(), false).is_empty());
+        });
+        panel.text_edit = Some(edit);
+        assert_eq!(panel.finish_text(42, false), Some(ReceiptField::Name.id()));
+        assert_eq!(panel.rename, "qe");
+        assert_eq!(panel.receipts.issued[&69].name, "Initial");
+    }
+
+    #[test]
+    fn p08_receipt_text_scope_loses_draft_on_view_account_lock_or_grant_change() {
+        for case in 0..5 {
+            let mut tech = receipt_editor_fixture();
+            let target = ReceiptTextTarget { owner: 42, view: tech.view_token, receipt: 69, field: ReceiptField::AppId };
+            tech.text_edit = Some(ReceiptTextEdit::new(target, "440".into(), 0));
+            let mut owner = 42;
+            match case {
+                0 => tech.view_token += 1,
+                1 => owner += 1,
+                2 => tech.source.revoke(),
+                3 => tech.editing = Some(70),
+                _ => tech.delete_confirm = Some(69),
+            }
+            assert_eq!(tech.finish_text(owner, true), None);
+            assert_eq!(tech.member, "");
+            assert_eq!(tech.receipts.issued[&69].appids, std::collections::BTreeSet::from([570]));
+        }
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        let mut tech = receipt_editor_fixture();
+        let target = ReceiptTextTarget { owner: 42, view: tech.view_token, receipt: 69, field: ReceiptField::Name };
+        tech.text_edit = Some(ReceiptTextEdit::new(target, "Reject".into(), 0));
+        panel.tech_review = Some(tech);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // The shared call sites pass no owner on seat/window blur or a
+            // higher-priority sheet. Still consume the old frame.
+            assert!(panel.capture_receipt_text(ui.ctx(), None, false));
+            assert!(!panel.has_receipt_text());
+            assert_eq!(panel.tech_review.as_ref().unwrap().rename, "Initial");
+            assert!(!panel.capture_receipt_text(ui.ctx(), None, false));
+        });
+    }
+
+    #[test]
+    fn p08_non_receipt_input_is_left_for_existing_host_and_qam_mapping() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        let _ = ctx.run_ui(egui::RawInput {
+            events: [egui::Key::Q, egui::Key::E].into_iter()
+                .map(|k| receipt_key(k, egui::Modifiers::NONE)).collect(),
+            ..Default::default()
+        }, |ui| {
+            assert!(!panel.capture_receipt_text(ui.ctx(), Some(42), false));
+            assert_eq!(crate::bigpicture::input::keyboard(ui.ctx(), false), [Press::Lb, Press::Rb]);
+        });
     }
 
     const W21_LOADER_LABEL: &str = "Decky Loader v3.3.1";
