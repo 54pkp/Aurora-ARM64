@@ -921,3 +921,40 @@ fn wave4_rejects_unsupported_versions_and_keeps_npu_pinned() {
         assert_eq!(HostSafetyPolicy::local_surface_flags(remote, isolated), expected);
     }
 }
+
+#[test]
+fn wave9b_trust_bit_does_not_promote_unknown_reads_writes_or_sensitive_actions() {
+    for (plugin, method) in [
+        ("Armada Control", "get_fans_state"), ("Armada Control", "set_tdp"),
+        ("Armada Store", "get_status"), ("Armada Store", "get_future_capability"),
+        ("Armada Store", "get_initial_config"), ("Other", "get_status"),
+    ] {
+        for trusted in [false, true] {
+            assert_eq!(HostSafetyPolicy::session_access(plugin, method, &[], trusted), Access::Confirm);
+        }
+    }
+    for method in [
+        "runAsRoot", "reboot", "switch_to_desktop", "switchToDesktop", "clearCache",
+        "delete_cache", "stopSSH", "stop_sshd", "setSSHServiceEnabled", "externalUpdate",
+    ] {
+        assert!(HostSafetyPolicy::is_sensitive_method(method), "{method}");
+        assert_eq!(HostSafetyPolicy::session_access("Armada Control", method, &[], true), Access::Confirm);
+    }
+    assert!(HostSafetyPolicy::is_stop_ssh("stopSSHService"));
+    assert!(HostSafetyPolicy::is_stop_ssh("set_ssh_enabled"));
+    assert!(!HostSafetyPolicy::is_stop_ssh("get_ssh_status"));
+    assert!(!HostSafetyPolicy::is_stop_ssh("get_ssh_settings"));
+}
+
+#[test]
+fn wave9b_reserved_npu_identities_and_controls_stay_denied() {
+    for name in ["Odin3 NPU Power", "odin3-npu-power", "ODIN3_NPU_POWER"] {
+        for method in ["set_tdp", "set_npu_power_mode", "setNpuProfile"] {
+            assert_eq!(HostSafetyPolicy::session_access(name, method, &[], true), Access::Denied);
+        }
+        assert!(validate_allowlisted_backend_route("loader/reload_plugin", &[json!(name)]).is_err());
+    }
+    assert_eq!(HostSafetyPolicy::base_access("Vela", "setNpuPowerMode", &[]), Access::Denied);
+    assert_eq!(HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[]), Access::ReadOnly);
+    assert_eq!(HostSafetyPolicy::base_access("Odin3 NPU Power", "get_npu_status", &[Value::Null]), Access::Denied);
+}

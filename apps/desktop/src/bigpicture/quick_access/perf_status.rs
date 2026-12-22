@@ -17,8 +17,8 @@ use super::super::perf_hud_layout::PerfHudSnapshot;
 use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
-    FrameGenSnapshot, detect_framegen_live, format_framegen_fallback_notice,
-    format_framegen_summary_for_output, framegen_row_label,
+    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, format_layer_rates,
+    format_inventory, format_scanout_hint, framegen_row_label, fresh_layer_report,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
 use egui::{Align2, pos2, vec2};
@@ -51,7 +51,6 @@ pub(super) enum Lifecycle {
     Ready,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ChargeState {
     #[default]
@@ -96,7 +95,6 @@ pub(super) struct ThermalTelemetry {
     pub gpu_tenths_c: Option<i16>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum DisplayTopology {
     #[default]
@@ -114,7 +112,6 @@ pub(super) enum DisplayTopology {
     Virtual,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HdrStatus {
     #[default]
@@ -147,7 +144,6 @@ pub(super) enum CompositorKind {
     Unknown,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DirectScanoutStatus {
     #[default]
@@ -174,23 +170,20 @@ impl DirectScanoutStatus {
     /// Returns `true` only when live DRM or presentation feedback confirms
     /// hardware direct scanout on a physical display. Virtual outputs and
     /// missing/unconfirmed feedback always return `false`.
-    #[allow(dead_code)]
     pub(super) fn is_hardware_direct(self) -> bool {
         matches!(self, Self::HardwareDirect { .. } | Self::Active { .. })
     }
 
-    #[allow(dead_code)]
     pub(super) fn is_virtual(self) -> bool {
         matches!(self, Self::VirtualOutput | Self::Virtual(_))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn is_missing_feedback(self) -> bool {
         matches!(self, Self::Unavailable | Self::Unconfirmed | Self::NoRecentFrames)
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DeckyPluginsStatus {
     #[default]
@@ -372,7 +365,7 @@ fn detect_virtual_output_from_env() -> bool {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "linux"))]
 fn is_virtual_connector_name(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -1383,7 +1376,7 @@ pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
     format_scanout_summary_for_lang(scanout, i18n::language())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn format_compositor_summary(compositor: CompositorKind, scanout: DirectScanoutStatus) -> String {
     let comp = compositor_label(compositor);
     let scan = format_scanout_summary(scanout);
@@ -1692,7 +1685,9 @@ fn collect_linux_drm_topology() -> DisplayTopology {
     }))
 }
 
-fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
+fn collect_snapshot_blocking(
+    isolated: bool, scope: Option<(model::AppId, std::time::SystemTime)>,
+) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
         return TelemetrySnapshot {
@@ -1700,7 +1695,14 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
             ..Default::default()
         };
     }
-    let framegen = detect_framegen_live();
+    let framegen = {
+        let mut snapshot = detect_framegen_live();
+        #[cfg(target_os = "linux")]
+        { snapshot.report = scope.and_then(|(app, since)| super::framegen_status::read_layer_report(app, since)); }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = scope; snapshot.report = None; }
+        snapshot
+    };
     let virtual_env = detect_virtual_output_from_env();
     #[cfg(target_os = "linux")]
     {
@@ -1778,6 +1780,8 @@ fn should_probe_planes(
 pub(super) struct Panel {
     lifecycle: Lifecycle,
     playing_scope: Option<(Option<model::AppId>, u64)>,
+    scope_started: Option<std::time::SystemTime>,
+    wake_epoch: u64,
     snapshot: Option<TelemetrySnapshot>,
     pending: Option<(oneshot::Receiver<TelemetrySnapshot>, JoinHandle<()>)>,
     last_updated: Option<Instant>,
@@ -1814,6 +1818,7 @@ impl Panel {
         self.abort_pending();
         self.snapshot = None;
         self.playing_scope = None;
+        self.scope_started = None;
         self.last_updated = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -1850,6 +1855,7 @@ impl Panel {
         if self.playing_scope != Some(scope) {
             self.invalidate();
             self.playing_scope = Some(scope);
+            self.scope_started = Some(std::time::SystemTime::now());
         }
     }
 
@@ -1886,9 +1892,10 @@ impl Panel {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
+        let scope = self.playing_scope.and_then(|(id, _)| id).zip(self.scope_started);
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated))
+            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, scope))
                 .await
                 .unwrap_or_default();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1924,6 +1931,11 @@ impl Panel {
         // Reject even a ready result from a previous launch of the same app.
         // Invalidation aborts the receiver before polling; old plane snapshots
         // cannot become evidence about a different game or the launcher.
+        let wake = super::current_wake_epoch();
+        if self.wake_epoch != wake {
+            self.invalidate();
+            self.wake_epoch = wake;
+        }
         self.observe_playing(f.app.state.playing, f.app.state.playing_revision);
         self.poll_pending(now);
         if demo {
@@ -1992,23 +2004,14 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let framegen_text = if self.snapshot.is_none() {
+        let framegen_text = if self.snapshot.is_none() || demo {
             t!("Frame generation status unavailable").to_owned()
         } else if f.app.state.playing.is_none() {
             t!("No active game").to_owned()
-        } else if let super::framegen_status::FrameGenState::Active { multiplier, .. } = view.framegen.state {
-            t!("Session requests LSFG-VK ({multiplier}x); game output FPS is not measured", multiplier = multiplier)
-        } else if !view.scanout.is_hardware_direct() && !view.scanout.is_virtual()
-            && !view.scanout.is_missing_feedback()
-            && view.framegen.direct_scanout_preserved {
-            t!("No session frame generation detected; direct scanout not confirmed").to_owned()
         } else {
-            format_framegen_summary_for_output(
-                &view.framegen,
-                view.scanout.is_virtual() || matches!(view.display.topology, DisplayTopology::Virtual),
-                view.scanout.is_missing_feedback(),
-                i18n::language(),
-            )
+            format!("{} · {}", format_framegen_summary(&view.framegen), format_scanout_hint(
+                &view.framegen, view.scanout.is_hardware_direct(), view.scanout.is_virtual(),
+            ))
         };
         let measured_mhz = match &view.display.topology {
             DisplayTopology::Internal { refresh_mhz } | DisplayTopology::DockedExternal { refresh_mhz, .. }
@@ -2038,9 +2041,14 @@ impl Panel {
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
-        let auto_hdr_active = matches!(view.display.hdr, HdrStatus::Active) || crate::bigpicture::color_pass::live_output_hdr_active();
-        if let Some(notice) = format_framegen_fallback_notice(&view.framegen, auto_hdr_active) {
-            rows.note(&notice);
+        if self.snapshot.is_some() && !demo && f.app.state.playing.is_some() {
+            rows.note(&format_layer_rates(fresh_layer_report(view.framegen.report, std::time::SystemTime::now())));
+            if let Some(inventory) = format_inventory(&view.framegen) {
+                rows.note(&inventory);
+            }
+            if matches!(view.framegen.state, super::framegen_status::FrameGenState::Unavailable) {
+                rows.note(t!("LSFG layer unavailable. Auto-HDR settings have not been changed."));
+            }
         }
 
         let refresh_badge = if self.lifecycle == Lifecycle::Refreshing {
@@ -3384,61 +3392,17 @@ POWER_SUPPLY_POWER_NOW=72433729";
 
     #[test]
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
-        use super::super::framegen_status::{
-            FrameGenBackend, FrameGenEnv, FrameGenState, detect_framegen_from,
-            format_framegen_summary,
-        };
-
-        // Default and isolated snapshots keep frame-gen off and direct scanout preserved.
-        let default_snap = TelemetrySnapshot::default();
-        assert_eq!(default_snap.framegen, FrameGenSnapshot::default());
-        assert!(default_snap.framegen.direct_scanout_preserved);
-        assert_eq!(framegen_row_label(), t!("Frame generation"));
-        assert_eq!(
-            format_framegen_summary(&default_snap.framegen),
-            t!("Off · Direct scanout preserved")
-        );
-
-        let isolated_snap = collect_snapshot_blocking(true);
-        assert_eq!(isolated_snap.framegen, FrameGenSnapshot::default());
-        assert!(isolated_snap.framegen.direct_scanout_preserved);
-
-        // Installed-but-inactive LSFG-VK reports ready (off) while preserving direct scanout.
-        let ready_snap = TelemetrySnapshot {
-            framegen: detect_framegen_from(true, true, &FrameGenEnv::default()),
-            ..Default::default()
-        };
-        assert_eq!(ready_snap.framegen.backend, FrameGenBackend::LsfgVk);
-        assert_eq!(ready_snap.framegen.state, FrameGenState::InstalledInactive);
-        assert!(ready_snap.framegen.direct_scanout_preserved);
-        assert_eq!(
-            format_framegen_summary(&ready_snap.framegen),
-            t!("LSFG-VK ready (off) · Direct scanout preserved")
-        );
-
-        // Explicitly enabled LSFG-VK (2x) reports active status and honest scanout bypass.
-        let active_env = FrameGenEnv {
-            enable_lsfg_vk: Some("1".into()),
-            multiplier: Some("2".into()),
-            ..Default::default()
-        };
-        let active_snap = TelemetrySnapshot {
-            framegen: detect_framegen_from(true, true, &active_env),
-            ..Default::default()
-        };
-        assert_eq!(active_snap.framegen.backend, FrameGenBackend::LsfgVk);
-        assert_eq!(
-            active_snap.framegen.state,
-            FrameGenState::Active {
-                multiplier: 2,
-                present_mode: None,
-            }
-        );
-        assert!(!active_snap.framegen.direct_scanout_preserved);
-        assert_eq!(
-            format_framegen_summary(&active_snap.framegen),
-            t!("LSFG-VK active ({multiplier}x)", multiplier = 2)
-        );
+        use super::super::framegen_status::{FrameGenEnv, FrameGenState, detect_framegen_from};
+        let isolated = collect_snapshot_blocking(true, None);
+        assert_eq!(isolated.framegen, FrameGenSnapshot::default());
+        assert_eq!(isolated.framegen.report, None);
+        let cfg = FrameGenEnv { enable_lsfg_vk: Some("1".into()), ..Default::default() };
+        let requested = detect_framegen_from(true, true, &cfg);
+        assert!(matches!(requested.state, FrameGenState::Requested { multiplier: 2, .. }));
+        assert!(format_framegen_summary(&requested).contains("2x"));
+        assert_eq!(requested.report, None);
+        assert_eq!(format_scanout_hint(&requested, true, false), t!("Direct scanout observed"));
+        assert_eq!(format_scanout_hint(&requested, false, true), t!("Virtual output; no physical scanout"));
     }
 
     #[test]

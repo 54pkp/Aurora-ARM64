@@ -267,7 +267,9 @@ pub(crate) fn file_display_name(name: &str, max_chars: usize) -> String {
 }
 
 fn report_ready(report: &CloudReport) -> bool {
+    let mut names = std::collections::BTreeSet::new();
     !report.conflicts.is_empty() && report.errors.is_empty() && report.review.is_some()
+        && report.conflicts.iter().all(|c| !c.name.is_empty() && names.insert(c.name.as_str()))
 }
 
 /// Whether an explicit action can safely be applied to this report right now.
@@ -297,7 +299,7 @@ pub(crate) fn conflict_names(report: &CloudReport) -> Vec<String> {
 /// restores all conflicts that have a remote copy while keeping local-only
 /// Auto-Cloud files out of `keep_cloud` so they are never deleted or rejected.
 pub(crate) fn cloud_restore_choice(report: &CloudReport) -> client::cloud::ConflictChoice {
-    if !crate::offline_ui::can_restore_cloud(report) {
+    if !report_ready(report) || !crate::offline_ui::can_restore_cloud(report) {
         return client::cloud::ConflictChoice::Cancel;
     }
     let (remote_conflicts, local_only) = crate::offline_ui::partition_conflicts(report);
@@ -1121,6 +1123,14 @@ pub(crate) fn show(
                 };
                 (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
             }
+        } else if summary.can_use_cloud && summary.cloud_file_count < summary.local_file_count {
+            (
+                icons::SHIELD,
+                std::borrow::Cow::Borrowed(t!(
+                    "Cloud restore backs up files it replaces. Files found only on this device stay here and are not uploaded."
+                )),
+                t.text_dim,
+            )
         } else if summary.can_use_cloud {
             (
                 icons::SHIELD,
@@ -2178,6 +2188,17 @@ mod tests {
         let done = CloudReport { app_id: 440, downloaded: 1, ..Default::default() };
         modal.revalidate(owner, true, |_| false, None, None, |_| Some(&done));
         assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn duplicate_or_unverified_conflicts_cannot_trigger_a_cloud_restore() {
+        let mut report = sample_report(false);
+        report.conflicts.push(report.conflicts[0].clone());
+        assert_eq!(cloud_restore_choice(&report), client::cloud::ConflictChoice::Cancel);
+        assert!(!action_allowed(ConflictAction::KeepLocalUpload, &report, false));
+        let mut report = sample_report(true);
+        report.review = None;
+        assert_eq!(cloud_restore_choice(&report), client::cloud::ConflictChoice::Cancel);
     }
 
     #[test]

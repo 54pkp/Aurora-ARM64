@@ -9,11 +9,14 @@
 //!
 //! Persists strictly under Aurora's local per-app config without mutating Steam's global config.
 
+#[cfg(any(target_os = "linux", test))]
 use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset};
+#[cfg(any(target_os = "linux", test))]
 use client::runtime_config::{
     BinaryKind, CompatToolOrigin, DiscoveredTool, EffectiveRuntime, GameRuntimeSnapshot,
     GuestSteamclientState, ProtonWaylandState, tool_name_matches,
 };
+#[cfg(any(target_os = "linux", test))]
 use i18n::t;
 
 #[cfg(target_os = "linux")]
@@ -107,7 +110,7 @@ impl Panel {
 }
 
 /// Human-readable label for the detected executable architecture / translation target.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn binary_label(kind: BinaryKind) -> &'static str {
     match kind {
         BinaryKind::NativeArm64 => t!("Native ARM64"),
@@ -122,7 +125,7 @@ pub(super) fn binary_label(kind: BinaryKind) -> &'static str {
 }
 
 /// One-line summary of the active runtime and whether it needs user attention.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
     match effective {
         EffectiveRuntime::NativeArm64 => (t!("Native ARM64").to_owned(), false),
@@ -141,13 +144,13 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn clean_label(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(96).collect()
 }
 
 /// One selectable option in the per-game Compatibility Tool picker.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ToolOption {
     pub(super) value: Option<String>,
@@ -157,7 +160,7 @@ pub(super) struct ToolOption {
 
 /// Build the ordered list of per-game compatibility tool choices:
 /// Automatic, optional Native / Default Proton, then discovered Proton and Wine Cellar versions.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn tool_choices(
     has_native_build: bool,
     has_windows_build: bool,
@@ -218,7 +221,7 @@ pub(super) fn tool_choices(
     out
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
     match snap.config.compat_tool.as_deref() {
         None => t!("Automatic").to_owned(),
@@ -250,15 +253,27 @@ pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
     }
 }
 
+/// Show remediation even when the picker is collapsed or hosted by Steam Properties.
+#[cfg(any(target_os = "linux", test))]
+fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<&'static str> {
+    if !snap.resolution.selected_tool_valid {
+        Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh."))
+    } else if snap.has_windows_build && !snap.has_native_build && snap.tools.is_empty() {
+        Some(t!("Install a compatible Proton tool, then refresh compatibility tools."))
+    } else {
+        None
+    }
+}
+
 /// Whether the user can toggle the per-game `AURORA_ARM_GUEST_STEAMCLIENT` option.
 /// Turning OFF is always allowed; turning ON is refused when DRM or anti-cheat is detected.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn can_toggle_guest_layer(opted_in: bool, state: &GuestSteamclientState) -> bool {
     opted_in || (!state.is_blocked() && !matches!(state, GuestSteamclientState::NotApplicable))
 }
 
 /// Status text shown on the right of the `AURORA_ARM_GUEST_STEAMCLIENT` opt-in row.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn guest_toggle_status(opted_in: bool, state: &GuestSteamclientState) -> &'static str {
     match state {
         GuestSteamclientState::BlockedDrm => t!("Blocked (Steam DRM)"),
@@ -277,7 +292,7 @@ pub(super) fn guest_toggle_status(opted_in: bool, state: &GuestSteamclientState)
 }
 
 /// Optional contextual notice explaining why the opt-in guest layer is currently inactive.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn guest_status_notice(state: &GuestSteamclientState) -> Option<String> {
     match state {
         GuestSteamclientState::BlockedDrm => {
@@ -294,13 +309,13 @@ pub(super) fn guest_status_notice(state: &GuestSteamclientState) -> Option<Strin
 
 /// Whether the user can toggle the per-game Proton Wayland driver opt-in.
 /// Turning OFF is always allowed; turning ON requires a Proton/Windows runtime.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn can_toggle_wayland_proton(opted_in: bool, state: ProtonWaylandState) -> bool {
     opted_in || !matches!(state, ProtonWaylandState::NotApplicable)
 }
 
 /// Status text shown on the right of the per-game Proton Wayland opt-in row.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn wayland_proton_status(opted_in: bool, state: ProtonWaylandState) -> &'static str {
     match state {
         ProtonWaylandState::Enabled => t!("On (Wayland)"),
@@ -317,7 +332,7 @@ pub(super) fn wayland_proton_status(opted_in: bool, state: ProtonWaylandState) -
 }
 
 /// Optional notice when Proton Wayland opt-in is enabled for an older/unrecognized Proton build.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn wayland_proton_notice(state: ProtonWaylandState) -> Option<String> {
     match state {
         ProtonWaylandState::UnsupportedTool => Some(
@@ -329,7 +344,7 @@ pub(super) fn wayland_proton_notice(state: ProtonWaylandState) -> Option<String>
 }
 
 /// Selectable per-game handheld device emulation presets in Manage -> Compatibility.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
     DeviceEmulationPreset::NativeOdin3,
     DeviceEmulationPreset::SteamDeckOled,
@@ -338,7 +353,7 @@ pub(super) const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
 ];
 
 /// Localized label for a per-game handheld device emulation preset.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
     match preset {
         DeviceEmulationPreset::NativeOdin3 => t!("Native Odin 3"),
@@ -351,7 +366,7 @@ pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str
 
 /// Update only `preset` in Aurora's per-game `device-emulation.json` store,
 /// preserving any saved `face_layout` and `custom_env` without clobbering.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn save_device_preset_preserving_at(
     path: &std::path::Path,
     app_id: model::AppId,
@@ -377,7 +392,7 @@ fn save_device_preset_preserving(
     Some(updated.preset)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
     match (saved, option) {
         (None, None) => true,
@@ -487,6 +502,11 @@ pub(super) fn show(
     *y = card.bottom() + 12.0 * s;
 
     // 2. Per-game Compatibility Tool selector (Automatic / Proton / Wine Cellar).
+    let remedy = tool_remedy(&snap);
+    if let Some(text) = remedy {
+        *y = paint::wrapped(ui.painter(), pos2(left + 4.0 * s, *y), text,
+            w::font_medium(17.5 * s), text_warn, width - 8.0 * s, usize::MAX).bottom() + 8.0 * s;
+    }
     if !external_tool_picker {
     let tool_icon = if snap
         .config
@@ -526,30 +546,12 @@ pub(super) fn show(
             snap.default_tool_display.as_deref(),
             &snap.tools,
         );
-        if !snap.resolution.selected_tool_valid {
-            *y = paint::wrapped(
-                ui.painter(),
-                pos2(left + indent, *y),
-                t!("The saved compatibility choice is unavailable for this installation."),
-                w::font(17.5 * s),
-                text_warn,
-                sub_w,
-                usize::MAX,
-            )
-            .bottom()
-                + 10.0 * s;
-        } else if snap.tools.is_empty() && snap.has_windows_build {
-            *y = paint::wrapped(
-                ui.painter(),
-                pos2(left + indent, *y),
-                t!("No installed Proton versions found."),
-                w::font(17.5 * s),
-                text_dim,
-                sub_w,
-                usize::MAX,
-            )
-            .bottom()
-                + 10.0 * s;
+        if remedy.is_none() && snap.has_windows_build && snap.tools.is_empty() {
+            // A native title can still offer Windows as an alternative: inform the
+            // expanded picker without flagging a healthy automatic native runtime.
+            *y = paint::wrapped(ui.painter(), pos2(left + indent, *y),
+                t!("No installed Proton versions found."), w::font(17.5 * s), text_dim,
+                sub_w, usize::MAX).bottom() + 10.0 * s;
         }
         for opt in choices {
             let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
@@ -585,7 +587,9 @@ pub(super) fn show(
                 && !busy
                 && !selected
             {
-                let _ = runtime_config::set_compat_tool(id, opt.value.clone());
+                if let Err(err) = runtime_config::set_compat_tool(id, opt.value.clone()) {
+                    f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string())));
+                }
                 bp.compat_cache = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
@@ -596,23 +600,23 @@ pub(super) fn show(
             }
             *y += sub_step;
         }
-        if runtime_row(
-            bp,
-            ui,
-            f,
-            Id::unique(("bp-manage-compat-refresh", id)),
-            Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
-            icons::REFRESH,
-            t!("Refresh compatibility tools"),
-            "",
-        )
-        .activated
+    }
+    }
+    let inline_refresh = !external_tool_picker && bp.manage.runtime.tools_open;
+    if remedy.is_some() || inline_refresh {
+        let (x, w, h, step) = if inline_refresh {
+            (left + 20.0 * s, (width - 20.0 * s).max(200.0 * s), 52.0 * s, 64.0 * s)
+        } else {
+            (left, width, row_h, row_step)
+        };
+        if runtime_row(bp, ui, f, Id::unique(("bp-manage-compat-refresh", id)),
+            Rect::from_min_size(pos2(x, *y), vec2(w, h)),
+            icons::REFRESH, t!("Refresh compatibility tools"), "").activated
         {
             bp.compat_cache = None;
             bp.manage.runtime.invalidate();
         }
-        *y += sub_step + 6.0 * s;
-    }
+        *y += step;
     }
 
     // 3. Per-game opt-in toggle for Aurora's offline-verified 32/64-bit Steamworks guest layer.
@@ -696,7 +700,9 @@ pub(super) fn show(
         && !busy
         && can_toggle_wayland_proton(wayland_opted_in, wayland_state)
     {
-        let _ = runtime_config::set_prefer_wayland_proton(id, !wayland_opted_in);
+        if runtime_config::set_prefer_wayland_proton(id, !wayland_opted_in).is_err() {
+            f.actions.push(extensions::Action::Toast(t!("Could not save the display preference for this game. Try again.").to_owned()));
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             bp.odin_display_cache = None;
@@ -922,6 +928,32 @@ mod tests {
                 selected_tool_valid: true,
             },
         }
+    }
+
+    #[test]
+    fn wave9b_tool_remedy_and_display_preference_stay_per_title() {
+        use client::runtime_config::{load_from, save_to};
+        let mut snap = snapshot_with(config_with_tool(None), vec![], None,
+            EffectiveRuntime::NativeArm64, BinaryKind::NativeArm64);
+        assert_eq!(tool_remedy(&snap), None); // Automatic native games do not need Proton.
+        snap.has_native_build = false;
+        let missing = tool_remedy(&snap).unwrap();
+        snap.resolution.selected_tool_valid = false;
+        assert_ne!(tool_remedy(&snap), Some(missing));
+        snap.resolution.selected_tool_valid = true;
+        snap.tools = sample_tools();
+        assert_eq!(tool_remedy(&snap), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_with_tool(Some("WC-Proton-10"));
+        cfg.prefer_wayland_proton = true;
+        save_to(dir.path(), 10, &cfg).unwrap();
+        let saved = load_from(dir.path(), 10);
+        assert!(saved.prefer_wayland_proton);
+        assert_eq!(saved.compat_tool.as_deref(), Some("WC-Proton-10"));
+        assert!(!load_from(dir.path(), 11).prefer_wayland_proton);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(dir.path().join("app-config").join("10.json").is_file());
     }
 
     #[test]

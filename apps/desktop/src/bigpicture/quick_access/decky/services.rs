@@ -195,10 +195,12 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
     Some(value)
 }
 
-/// O(log n) application lookup, no filesystem reads or plugin/backend calls.
+/// Application lookup and bounded native review staging. Neither performs
+/// filesystem reads, persistent writes or plugin/backend calls.
 /// Return None for an unavailable fact or unsupported command. In particular
 /// settingsStore is populated by explicit snapshot values, not an RPC here.
 pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Value> {
+    if let Some(review) = tech::stage(snapshot, method, args) { return Some(review); }
     match method {
         "get_app_details" => details(snapshot, requested_app(snapshot, args)?),
         "get_resolution" => resolution(requested_app(snapshot, args)?),
@@ -264,6 +266,362 @@ pub(super) fn answer(snapshot: &Value, method: &str, args: &Value) -> Option<Val
         }
         _ => None,
     }
+}
+
+
+// P08: the renderer may suggest rows, never authorize persistence. A dropped
+// native view invalidates its inbox; a scope string alone grants nothing.
+pub(super) mod tech {
+    use super::{MAX_COLLECTION_SYNC_APPS, Value, json};
+    use super::super::collection_preview::{
+        CandidateInput, ExistingCollection, ImportTarget, ManualPreview, Preview,
+        PreviewState, normalize_collection_name,
+    };
+    use super::super::context::title;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
+
+    pub(in super::super) fn is_plugin(name: &str) -> bool {
+        name.trim().eq_ignore_ascii_case("Tech Collections")
+    }
+
+    type Registry = Mutex<BTreeMap<u64, Weak<Source>>>;
+    static SOURCES: OnceLock<Registry> = OnceLock::new();
+    const TOKEN: &str = "auroraNativeReview";
+    const MAX_ROWS: usize = 64;
+
+    pub(in super::super) struct Source {
+        token: u64,
+        pub(in super::super) owner: u64,
+        pub(in super::super) version: String,
+        scope: String,
+        proposals: Mutex<BTreeMap<String, CandidateInput>>,
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            if let Some(map) = SOURCES.get() && let Ok(mut entries) = map.lock() {
+                entries.remove(&self.token);
+            }
+        }
+    }
+    impl Source {
+        pub(in super::super) fn disclosed(
+            owner: u64, approved: u64, name: &str, version: &str, info: &mut Value,
+        ) -> Option<Arc<Self>> {
+            if !is_plugin(name) || version.is_empty() || !info.is_object() || info["syntheticOnly"] == true {
+                return None;
+            }
+            let scope = Preview::for_view(owner, Some(approved), name)?.scope_for(owner)?.to_owned();
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let token = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+            let source = Arc::new(Self {
+                token, owner, version: version.to_owned(), scope, proposals: Mutex::default(),
+            });
+            SOURCES.get_or_init(Mutex::default).lock().ok()?.insert(token, Arc::downgrade(&source));
+            info.as_object_mut()?.insert(TOKEN.into(), json!(token.to_string()));
+            Some(source)
+        }
+        pub(in super::super) fn count(&self) -> usize {
+            self.proposals.lock().map(|rows| rows.len()).unwrap_or_default()
+        }
+        pub(in super::super) fn proposals(&self) -> Vec<CandidateInput> {
+            self.proposals.lock().map(|p| p.values().cloned().collect()).unwrap_or_default()
+        }
+    }
+
+    /// A read of native intent state, not the implementation of a durable
+    /// write. Explicitly report NOT saved to the old synchronous adapter.
+    pub(super) fn stage(snapshot: &Value, method: &str, args: &Value) -> Option<Value> {
+        if !matches!(method, "collection_sync_local" | "collection_remove_apps" | "collection_delete_local") {
+            return None;
+        }
+        let token = snapshot[TOKEN].as_str()?.parse::<u64>().ok()?;
+        let deny = || json!({"ok":false,"saved":false,"requiresNativeReview":true});
+        // Hold no registry lock while accessing this source or dropping its Arc.
+        let weak = SOURCES.get().and_then(|r| r.lock().ok()?.get(&token).cloned());
+        let Some(source) = weak.and_then(|s| s.upgrade()) else { return Some(deny()) };
+        if method != "collection_sync_local" || snapshot["syntheticOnly"] == true
+            || snapshot["accountScope"].as_str() != Some(source.scope.as_str())
+            || !snapshot["collections"].is_array()
+        { return Some(deny()); }
+        let Some(name) = args["name"].as_str().and_then(title).filter(|v| v.chars().count() <= 128) else {
+            return Some(deny());
+        };
+        let Some(ids) = args["appids"].as_array().filter(|v| !v.is_empty() && v.len() <= MAX_COLLECTION_SYNC_APPS) else {
+            return Some(deny());
+        };
+        let Some(appids) = ids.iter().map(|v| {
+            v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|id| *id != 0)
+        }).collect::<Option<Vec<_>>>() else { return Some(deny()) };
+        let key = normalize_collection_name(name);
+        if let Ok(mut map) = source.proposals.lock()
+            && (map.len() < MAX_ROWS || map.contains_key(&key))
+        {
+            map.insert(key, CandidateInput {
+                name: name.to_owned(), category: Some("Plugin".into()), appids,
+            });
+        }
+        Some(deny())
+    }
+
+    pub(in super::super) enum Change<'a> {
+        Rename(&'a str),
+        Member(u32, bool),
+        Delete,
+    }
+    pub(in super::super) trait Local {
+        fn rows(&self) -> Vec<(u64, ExistingCollection)>;
+        fn create(&mut self, row: &ExistingCollection) -> Result<u64, ()>;
+        fn change(&mut self, id: u64, edit: Change<'_>) -> Result<(), ()>;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(in super::super) fn local<R>(owner: u64, f: impl FnOnce(&mut dyn Local) -> Result<R, ()>) -> Result<R, ()> {
+        use client::collections::local::{Edit, Shelf};
+        struct Bound(u64, Shelf);
+        impl Local for Bound {
+            fn rows(&self) -> Vec<(u64, ExistingCollection)> {
+                self.1.groups().iter().enumerate().map(|(i,g)| (self.1.id(i), ExistingCollection {
+                    name: g.name.clone(), appids: g.games.clone(),
+                })).collect()
+            }
+            fn create(&mut self, row: &ExistingCollection) -> Result<u64, ()> {
+                self.1.apply(self.0, Edit::CreateMany(&row.name, row.appids.iter().copied().collect())).map_err(|_| ())?;
+                let i = self.1.groups().iter().position(|g| g.name == row.name && g.games == row.appids).ok_or(())?;
+                Ok(self.1.id(i))
+            }
+            fn change(&mut self, key: u64, change: Change<'_>) -> Result<(), ()> {
+                let edit = match change {
+                    Change::Rename(name) => Edit::Rename(key, name),
+                    Change::Member(id, add) => Edit::Set(key, id, add),
+                    Change::Delete => Edit::Delete(key),
+                };
+                self.1.apply(self.0, edit).map_err(|_| ())
+            }
+        }
+        if owner == 0 { return Err(()); }
+        f(&mut Bound(owner, Shelf::load(owner).map_err(|_| ())?))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    pub(in super::super) fn local<R>(_owner: u64, _f: impl FnOnce(&mut dyn Local) -> Result<R, ()>) -> Result<R, ()> {
+        Err(())
+    }
+
+    /// Operation capabilities are minted only by a successful CreateMany
+    /// here, never inferred from a name or a row returned by a plugin. The
+    /// shelf survives closing this view; its destructive capability does not.
+    #[derive(Default)]
+    pub(in super::super) struct Receipts {
+        owner: Option<u64>,
+        pub(in super::super) issued: BTreeMap<u64, ExistingCollection>,
+        // Keep exact replay a no-op even after an explicit rename/member edit.
+        origins: BTreeMap<String, u64>,
+    }
+    impl Receipts {
+        fn check(&self, owner: u64) -> Result<(), ()> {
+            if owner == 0 || self.owner.is_some_and(|old| old != owner) { Err(()) } else { Ok(()) }
+        }
+        pub(in super::super) fn import(
+            &mut self, owner: u64, visible: &BTreeSet<u32>, preview: &mut ManualPreview, store: &mut dyn Local,
+        ) -> Result<usize, ()> {
+            self.check(owner)?;
+            if preview.owner() != owner || !is_plugin(preview.plugin()) || preview.is_cancelled() { return Err(()); }
+            if preview.state() == PreviewState::Committed { return Ok(0); }
+            let mut staged = preview.clone();
+            let plan = staged.commit_plan(owner, &[]).map_err(|_| ())?;
+            if plan.owner != owner || plan.touches_steam_files || plan.target != ImportTarget::AuroraLocalOnly {
+                return Err(());
+            }
+            let rows: BTreeMap<_, _> = store.rows().into_iter().collect();
+            let existing: BTreeMap<_, _> = rows.values()
+                .map(|row| (normalize_collection_name(&row.name), row)).collect();
+            let mut pending = Vec::new();
+            let mut ids = BTreeSet::new();
+            for item in plan.collections {
+                if !ids.insert(item.id.clone()) || item.appids.is_empty() || !item.appids.is_subset(visible) {
+                    return Err(());
+                }
+                if let Some(id) = self.origins.get(&item.id) {
+                    if rows.get(id).is_none() || rows.get(id) != self.issued.get(id) { return Err(()); }
+                    continue;
+                }
+                let key = normalize_collection_name(&item.name);
+                if let Some(old) = existing.get(&key) {
+                    // Exact replay is a no-op; never adopt the existing stable ID.
+                    if old.appids != item.appids { return Err(()); }
+                    continue;
+                }
+                pending.push((item.id, ExistingCollection { name: item.name, appids: item.appids }));
+            }
+            let mut created = 0;
+            for (origin, row) in pending {
+                let id = store.create(&row)?;
+                self.owner = Some(owner);
+                self.issued.insert(id, row);
+                self.origins.insert(origin, id);
+                created += 1;
+            }
+            *preview = staged;
+            Ok(created)
+        }
+        pub(in super::super) fn change(
+            &mut self, owner: u64, visible: &BTreeSet<u32>, key: u64, edit: Change<'_>, store: &mut dyn Local,
+        ) -> Result<(), ()> {
+            self.check(owner)?;
+            let receipt = self.issued.get(&key).ok_or(())?;
+            let rows = store.rows();
+            if self.owner != Some(owner) || !receipt.appids.is_subset(visible)
+                || !rows.iter().any(|(id,row)| *id == key && row == receipt)
+            { return Err(()); }
+            let mut next = receipt.clone();
+            let delete = matches!(&edit, Change::Delete);
+            match &edit {
+                Change::Rename(name) => {
+                    if title(name) != Some(*name) || name.chars().count() > 128
+                        || name.split(|c: char| !c.is_ascii_digit()).any(|part| part == owner.to_string())
+                        || rows.iter().any(|(id,row)| *id != key && normalize_collection_name(&row.name) == normalize_collection_name(name))
+                    { return Err(()); }
+                    next.name = (*name).to_owned();
+                }
+                Change::Member(id, add) => {
+                    if !visible.contains(id) || *id == 0 { return Err(()); }
+                    if *add { next.appids.insert(*id); } else { next.appids.remove(id); }
+                }
+                Change::Delete => {}
+            }
+            if !delete && next == *receipt { return Ok(()); }
+            store.change(key, edit)?;
+            if delete {
+                self.issued.remove(&key);
+                self.origins.retain(|_, id| *id != key);
+            } else {
+                self.issued.insert(key, next);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use super::super::super::collection_preview::PreviewFilter;
+
+        #[derive(Default)]
+        struct Fixture {
+            rows: BTreeMap<u64, ExistingCollection>,
+            next: u64,
+            writes: usize,
+        }
+        impl Local for Fixture {
+            fn rows(&self) -> Vec<(u64, ExistingCollection)> {
+                self.rows.iter().map(|(k,v)|(*k,v.clone())).collect()
+            }
+            fn create(&mut self,row:&ExistingCollection)->Result<u64,()> {
+                self.next += 1;
+                self.rows.insert(self.next,row.clone());
+                self.writes += 1;
+                Ok(self.next)
+            }
+            fn change(&mut self,key:u64,edit:Change<'_>)->Result<(),()> {
+                let row=self.rows.get_mut(&key).ok_or(())?;
+                match edit {
+                    Change::Rename(n)=>row.name=n.into(),
+                    Change::Member(id,true)=>{row.appids.insert(id);},
+                    Change::Member(id,false)=>{row.appids.remove(&id);},
+                    Change::Delete=>{self.rows.remove(&key);},
+                }
+                self.writes+=1;
+                Ok(())
+            }
+        }
+        fn input(name:&str, cat:&str, ids:&[u32])->CandidateInput {
+            CandidateInput { name:name.into(),category:Some(cat.into()),appids:ids.to_vec() }
+        }
+        #[test]
+        fn p08_disclosure_scopes_proposals_and_revokes_late_requests() {
+            let args=json!({"name":"DX12","appids":[10,20]});
+            let mut data=json!({"apps":[],"collections":[]});
+            assert!(Source::disclosed(718,719,"Tech Collections","1",&mut data).is_none());
+            assert!(Source::disclosed(718,718,"Odin3 NPU Power","1",&mut data).is_none());
+            let source=Source::disclosed(718,718,"Tech Collections","1",&mut data).unwrap();
+            data["accountScope"]=json!("unrelated-scope");
+            assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["ok"],false);
+            assert!(source.proposals().is_empty());
+            data["accountScope"]=json!(source.scope);
+            assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["saved"],false);
+            assert_eq!(source.proposals(),[input("DX12","Plugin",&[10,20])]);
+            let mut other=json!({"apps":[],"collections":[]});
+            let other_source=Source::disclosed(719,719,"Tech Collections","1",&mut other).unwrap();
+            other["accountScope"]=json!(source.scope);
+            stage(&other,"collection_sync_local",&args);
+            assert!(other_source.proposals().is_empty());
+            drop(source);
+            assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["ok"],false);
+        }
+
+        #[test]
+        fn p08_filtered_manual_import_is_idempotent_and_cannot_adopt_an_existing_shelf() {
+            let visible=BTreeSet::from([10,20,30]);
+            let inputs=[input("DX12","API",&[10,20,999]),input("Other","Runtime",&[30])];
+            let preview=|| ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],&inputs).unwrap();
+            let mut view=preview();
+            view.set_filter(PreviewFilter {query:"dx".into(),category:Some("api".into()),min_games:2,hide_duplicates:true});
+            assert_eq!(view.summary().visible_candidates,1);
+            assert_eq!(view.selected_count(),0);
+            let key=view.filtered_candidates()[0].id.clone();
+            let mut receipts=Receipts::default();
+            let mut shelf=Fixture::default();
+            assert!(receipts.import(718,&visible,&mut view,&mut shelf).is_err());
+            assert!(view.toggle(&key));
+            assert!(receipts.import(719,&visible,&mut view,&mut shelf).is_err());
+            assert!(receipts.import(718,&BTreeSet::from([10]),&mut view,&mut shelf).is_err());
+            assert_eq!(shelf.writes,0);
+            assert_eq!(receipts.import(718,&visible,&mut view,&mut shelf),Ok(1));
+            let id=*receipts.issued.keys().next().unwrap();
+            assert_eq!(shelf.rows[&id].appids,BTreeSet::from([10,20]));
+            assert_eq!(receipts.import(718,&visible,&mut view,&mut shelf),Ok(0));
+            let mut replay=preview();
+            assert!(replay.toggle(&key));
+            let mut another_view=Receipts::default();
+            assert_eq!(another_view.import(718,&visible,&mut replay,&mut shelf),Ok(0));
+            assert!(another_view.issued.is_empty());
+            assert!(another_view.change(718,&visible,id,Change::Delete,&mut shelf).is_err());
+            assert_eq!(shelf.writes,1);
+        }
+
+        #[test]
+        fn p08_edit_members_rename_and_delete_only_exact_local_test_receipts() {
+            let visible=BTreeSet::from([10,20,30]);
+            let mut shelf=Fixture::default();
+            let ordinary=shelf.create(&ExistingCollection { name:"User shelf".into(),appids:BTreeSet::from([30]) }).unwrap();
+            let mut view=ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],
+                &[input("Test","API",&[10])]).unwrap();
+            let candidate=view.candidates()[0].id.clone();
+            assert!(view.toggle(&candidate));
+            let mut receipts=Receipts::default();
+            assert_eq!(receipts.import(718,&visible,&mut view,&mut shelf),Ok(1));
+            let id=*receipts.issued.keys().next().unwrap();
+            assert!(receipts.change(718,&visible,ordinary,Change::Delete,&mut shelf).is_err());
+            assert!(receipts.change(719,&visible,id,Change::Delete,&mut shelf).is_err());
+            assert!(receipts.change(718,&visible,id,Change::Member(999,true),&mut shelf).is_err());
+            assert!(receipts.change(718,&visible,id,Change::Rename("User shelf"),&mut shelf).is_err());
+            receipts.change(718,&visible,id,Change::Member(20,true),&mut shelf).unwrap();
+            receipts.change(718,&visible,id,Change::Member(10,false),&mut shelf).unwrap();
+            receipts.change(718,&visible,id,Change::Rename("Updated test"),&mut shelf).unwrap();
+            assert_eq!(shelf.rows[&id],ExistingCollection {name:"Updated test".into(),appids:BTreeSet::from([20])});
+            let mut same_input=ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],
+                &[input("Test","API",&[10])]).unwrap();
+            same_input.toggle(&candidate);
+            assert_eq!(receipts.import(718,&visible,&mut same_input,&mut shelf),Ok(0));
+            assert_eq!(shelf.rows[&id].name,"Updated test");
+            shelf.rows.get_mut(&id).unwrap().name="External change".into();
+            assert!(receipts.change(718,&visible,id,Change::Delete,&mut shelf).is_err());
+            shelf.rows.get_mut(&id).unwrap().name="Updated test".into();
+            receipts.change(718,&visible,id,Change::Delete,&mut shelf).unwrap();
+            assert!(!shelf.rows.contains_key(&id));
+            assert_eq!(shelf.rows[&ordinary].name,"User shelf");
+        }
+    }
+
 }
 
 /// Find only the exact registered name. Aurora's @native and @proton

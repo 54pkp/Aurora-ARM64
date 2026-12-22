@@ -376,6 +376,8 @@ pub struct ArmadaPowerTelemetry {
     #[serde(default)] pub cpu_lavd: Option<bool>,
     /// Number of active low-power download leases; None means unsupported/unknown.
     #[serde(default)] pub download_leases: Option<u32>,
+    /// Kernel readback, not the user's desired charge-limit policy.
+    #[serde(default)] pub charge_threshold_pct: Option<u8>,
 }
 
 /// Raw `busctl get-property` outputs for assembling [`ArmadaPowerTelemetry`].
@@ -901,7 +903,6 @@ impl ChargeLimitPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChargeLimitSupport {
     pub supported: bool,
-    #[cfg(test)]
     pub current_threshold_pct: Option<u8>,
     #[cfg(test)]
     pub supply_name: Option<String>,
@@ -911,7 +912,6 @@ impl ChargeLimitSupport {
     pub(crate) const fn unsupported() -> Self {
         Self {
             supported: false,
-            #[cfg(test)]
             current_threshold_pct: None,
             #[cfg(test)]
             supply_name: None,
@@ -972,15 +972,14 @@ pub(crate) fn probe_charge_control_from_dir(power_supply_root: &Path) -> ChargeL
         } else {
             1
         };
-        let clamped = clamp_charge_limit_pct(parsed as u8);
-        if best.as_ref().is_none_or(|(p, _, _)| priority > *p) {
-            best = Some((priority, name, clamped));
+        // Unlike a user-selected policy, hardware readback must never be clamped.
+        if best.as_ref().is_none_or(|(p, n, _)| priority > *p || (priority == *p && name < *n)) {
+            best = Some((priority, name, parsed as u8));
         }
     }
     match best {
         Some((_, _supply_name, _pct)) => ChargeLimitSupport {
             supported: true,
-            #[cfg(test)]
             current_threshold_pct: Some(_pct),
             #[cfg(test)]
             supply_name: Some(_supply_name),
@@ -1490,6 +1489,10 @@ mod tests {
         assert!(supported.supported);
         assert_eq!(supported.current_threshold_pct, Some(80));
         assert_eq!(supported.supply_name.as_deref(), Some("qcom-battmgr-bat"));
+
+        // Hardware can expose a value below the user slider's minimum.
+        std::fs::write(bat_dir.join("charge_control_end_threshold"), "55\n").unwrap();
+        assert_eq!(probe_charge_control_from_dir(&root).current_threshold_pct, Some(55));
 
         // 3. Zero NPU path invariant: /run/vela-npu/power is strictly rejected.
         let npu_probe = probe_charge_control_from_dir(Path::new(FORBIDDEN_NPU_PREFIX));

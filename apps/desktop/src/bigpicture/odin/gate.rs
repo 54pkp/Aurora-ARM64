@@ -92,8 +92,6 @@ pub(super) enum Step {
     Acquire,
     Key(Key),
     Release,
-    #[allow(dead_code)]
-    Abort,
 }
 
 #[derive(Default, Debug)]
@@ -361,27 +359,22 @@ impl Gate {
             self.guide_chord = self.held & Key::Guide.mask() != 0;
             return self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now);
         }
-        if down && matches!(key, Key::West | Key::North) && within_guide_window && !self.guide_chord {
+        // The D-Bus partner may follow a short Guide release by one packet.
+        // Consume exactly one partner, including A/RB, before the menu timer.
+        if down && within_guide_window && !self.guide_chord
+            && matches!(key, Key::South | Key::West | Key::North | Key::R1)
+        {
             self.pending_guide = None;
             self.guide_chord = true;
-            return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
+            return self.guide_partner(key, now);
         }
         if !down || self.held & Key::Quick.mask() != 0 {
             return Step::Ignore;
         }
         if self.held & Key::Guide.mask() != 0 {
-            if !self.guide_chord && matches!(key, Key::South | Key::West | Key::North) {
+            if !self.guide_chord && matches!(key, Key::South | Key::West | Key::North | Key::R1) {
                 self.guide_chord = true;
-                let (trigger, emitted) = if key == Key::South {
-                    (ChordTrigger::QuickAccess, Key::Quick)
-                } else {
-                    (ChordTrigger::Keyboard, Key::Keyboard)
-                };
-                return self.send_chord(trigger, emitted, now);
-            }
-            if !self.guide_chord && key == Key::R1 {
-                self.guide_chord = true;
-                return self.send_screenshot_chord(now);
+                return self.guide_partner(key, now);
             }
             if !self.guide_chord && key == Key::Select {
                 self.guide_chord = true;
@@ -409,6 +402,15 @@ impl Gate {
             self.last_back = Some(now);
         }
         self.send(key, now)
+    }
+
+    fn guide_partner(&mut self, key: Key, now: Instant) -> Step {
+        match key {
+            Key::South => self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now),
+            Key::West | Key::North => self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now),
+            Key::R1 => self.send_screenshot_chord(now),
+            _ => Step::Ignore,
+        }
     }
 
     fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
@@ -512,7 +514,11 @@ impl Gate {
         self.visible = false;
         self.opening = Some(now + Duration::from_secs(4));
         self.escape = None;
-        // A host-opened overlay starts a new input generation.
+        // A host-opened overlay starts a new input generation. Do not let
+        // a queued keyboard ACK or a shadow edge from its predecessor open it.
+        self.direct_keyboard_pending = false;
+        self.direct_keyboard_until = None;
+        self.last_target_x_down = None;
         self.pending_guide = None;
         self.guide_down_at = None;
         self.awaiting = None;
@@ -555,12 +561,11 @@ impl Gate {
         self.draining
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_captured(&self) -> bool {
         self.captured
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn held_mask(&self) -> u32 {
         self.held
     }
@@ -568,7 +573,7 @@ impl Gate {
     /// Immediately release grab on abnormal overlay exit or compositor fault.
     /// Any buttons still physically held are moved to `blocked` so their later
     /// release never triggers a stale chord or re-acquires capture.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn force_release(&mut self) -> Step {
         if !self.captured {
             self.blocked |= self.held;
@@ -576,21 +581,14 @@ impl Gate {
             self.repeat = None;
             return Step::Ignore;
         }
-        let blocked = self.blocked | self.held;
-        let debouncer = self.debouncer;
-        *self = Self {
-            blocked,
-            debouncer,
-            ..Self::default()
-        };
-        Step::Release
+        self.release()
     }
 
     /// Clear held keys belonging to a controller that disconnected mid-press.
     /// Unlike normal key-up, unplugging a held `Guide` or `Quick` button never
     /// synthesizes an open tap, and immediately releases grab if draining or
     /// still waiting on an unmapped transient capture.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn cancel_held_keys(&mut self, released_mask: u32) -> Step {
         if released_mask == 0 {
             return Step::Ignore;
@@ -614,6 +612,9 @@ impl Gate {
         *self = Self {
             blocked: self.blocked | self.held,
             debouncer: self.debouncer,
+            // The same fd survives drawer close. A continuously held X is
+            // not an unread new edge when the next Guide snapshots it.
+            target_x_held: self.target_x_held,
             ..Self::default()
         };
         Step::Release
@@ -666,7 +667,7 @@ impl Gate {
 /// Multiple InputPlumber virtual targets (for example `deck-uhid` + `xb360`
 /// backed by the same `CompositeDevice0`) share one `physical_id` so only one
 /// active stream emits actions per physical pad.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PadStream {
     pub stream_id: String,
@@ -675,7 +676,7 @@ pub(super) struct PadStream {
     pub builtin: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn canonical_physical_id(composite_path: Option<&str>, transport_id: &str) -> String {
     if let Some(composite) = composite_path.map(str::trim).filter(|s| !s.is_empty()) {
         format!("composite:{composite}")
@@ -684,7 +685,7 @@ pub(super) fn canonical_physical_id(composite_path: Option<&str>, transport_id: 
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn stream_priority(target_kind: &str) -> u8 {
     match target_kind.trim().to_ascii_lowercase().as_str() {
         "deck-uhid" | "deck" => 3,
@@ -694,7 +695,7 @@ fn stream_priority(target_kind: &str) -> u8 {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug)]
 struct PhysicalPad {
     physical_id: String,
@@ -704,8 +705,8 @@ struct PhysicalPad {
     held: u32,
 }
 
+#[cfg(test)]
 impl PhysicalPad {
-    #[cfg_attr(not(test), allow(dead_code))]
     fn best_stream_id(&self) -> Option<&str> {
         self.streams
             .iter()
@@ -730,14 +731,14 @@ impl PhysicalPad {
 ///   gate was draining on those buttons.
 /// - Stable controller ordering: built-in pad stays slot 0 when connected and
 ///   external USB/BT pads retain relative connection order across hotplugs.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Default, Debug)]
 pub(super) struct MultiPadRouter {
     pads: Vec<PhysicalPad>,
     gate: Gate,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 impl MultiPadRouter {
     pub fn connect(&mut self, stream: PadStream) -> bool {
         let stream_id = stream.stream_id.trim();
@@ -903,6 +904,51 @@ impl MultiPadRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w9a_late_guide_partners_only_fire_once_and_drain() {
+        for (alias, key) in [("ui_action", Key::Keyboard), ("ui_context", Key::Keyboard),
+                             ("ui_accept", Key::Quick), ("ui_r1", Key::Screenshot)] {
+            for skew in [0, 12, 119] {
+                let t = Instant::now();
+                let mut g = Gate::default();
+                assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+                let released = t + Duration::from_millis(12);
+                assert_eq!(g.event("ui_guide", 0.0, released), Step::Ignore);
+                let at = released + Duration::from_millis(skew);
+                assert_eq!(g.event(alias, 1.0, at), Step::Key(key));
+                assert_eq!(g.event(alias, 1.0, at), Step::Ignore);
+                if key != Key::Screenshot {
+                    g.mapped();
+                    assert_eq!(g.closed(at), Step::Ignore);
+                }
+                assert_eq!(g.event(alias, 0.0, at), Step::Release);
+                assert_eq!(g.due(released + GUIDE_CHORD_WINDOW), Step::Ignore);
+            }
+        }
+    }
+
+    #[test]
+    fn w9a_held_shadow_is_not_a_new_press_on_next_guide_or_host_acquire() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        assert_eq!(g.target_x_shadow(true, t), Step::Ignore);
+        assert_eq!(g.profile_event_with_target_x("ui_guide", 1.0, t, Some(true)), Step::Acquire);
+        assert_eq!(g.captured_keyboard(t), Some(Key::Keyboard));
+        g.mapped();
+        assert_eq!(g.event("ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(g.closed(t), Step::Release);
+        let later = t + Duration::from_secs(1);
+        assert_eq!(g.profile_event_with_target_x("ui_guide", 1.0, later, Some(true)), Step::Acquire);
+        assert_eq!(g.captured_keyboard(later), None);
+        assert_eq!(g.target_x_shadow(false, later), Step::Ignore);
+        assert_eq!(g.target_x_shadow(true, later), Step::Key(Key::Keyboard));
+
+        let mut pending = Gate::default();
+        assert_eq!(pending.profile_event_with_target_x("ui_guide", 1.0, t, Some(true)), Step::Acquire);
+        assert_eq!(pending.acquire(t), Step::Ignore);
+        assert_eq!(pending.captured_keyboard(t), None);
+    }
 
     #[test]
     fn invalidation_cancels_held_repeats_chords_and_stale_releases() {

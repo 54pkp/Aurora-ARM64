@@ -138,7 +138,10 @@ fn play_policy_tracks_late_workers_and_live_settings() {
 #[derive(Default)]
 struct DesktopPlayGuard {
     running_games: Vec<model::AppId>,
-    auto_paused: Vec<model::AppId>,
+    // One decision per transfer while a game is running. Keep pre-paused
+    // or manually resumed rows visible without claiming their pause.
+    seen: std::collections::HashSet<model::AppId>,
+    auto_paused: std::collections::HashMap<model::AppId, bool>,
     blocking: bool,
 }
 
@@ -146,6 +149,7 @@ struct DesktopPlayGuard {
 impl DesktopPlayGuard {
     fn clear(&mut self) {
         self.running_games.clear();
+        self.seen.clear();
         self.auto_paused.clear();
         self.blocking = false;
     }
@@ -172,45 +176,45 @@ impl DesktopPlayGuard {
             }
         }
 
+        let eligible = |d: &model::DownloadStatus| {
+            d.error.is_none() && matches!(d.phase,
+                model::DownloadPhase::Preparing | model::DownloadPhase::Checking | model::DownloadPhase::Downloading)
+        };
         let now_blocking = !allow_while_playing && !self.running_games.is_empty();
-        if !self.blocking && now_blocking {
+        if now_blocking {
             self.blocking = true;
-            let mut active: Vec<model::AppId> = downloads
-                .iter()
-                .filter(|(_, d)| {
-                    matches!(
-                        d.phase,
-                        model::DownloadPhase::Preparing
-                            | model::DownloadPhase::Checking
-                            | model::DownloadPhase::Downloading
-                    ) && !d.paused
-                })
-                .map(|(&id, _)| id)
-                .collect();
-            active.sort_unstable();
+            self.seen.retain(|id| downloads.get(id).is_some_and(&eligible));
+            self.auto_paused.retain(|id, observed_pause| {
+                let Some(d) = downloads.get(id).filter(|d| eligible(d)) else { return false };
+                if d.paused { *observed_pause = true; }
+                // After acknowledgement, an unpaused sample is a manual
+                // resume. Do not claim any subsequent manual pause.
+                d.paused || !*observed_pause
+            });
+            let mut new = downloads.iter()
+                .filter(|(_, d)| eligible(d))
+                .map(|(&id, d)| (id, d.paused))
+                .collect::<Vec<_>>();
+            new.sort_unstable_by_key(|&(id, _)| id);
             let mut paused_any = false;
-            for id in active {
-                if !self.auto_paused.contains(&id) {
-                    self.auto_paused.push(id);
+            for (id, was_paused) in new {
+                if self.seen.insert(id) && !was_paused {
+                    self.auto_paused.insert(id, false);
+                    send(client::Command::PauseDownload { app_id: id });
+                    paused_any = true;
                 }
-                send(client::Command::PauseDownload { app_id: id });
-                paused_any = true;
             }
             return paused_any;
         }
-        if self.blocking && !now_blocking {
+        if self.blocking {
             self.blocking = false;
-            let mut to_resume: Vec<model::AppId> = self.auto_paused.drain(..).collect();
-            to_resume.sort_unstable();
-            for id in to_resume {
-                if downloads.get(&id).is_some_and(|d| {
-                    matches!(
-                        d.phase,
-                        model::DownloadPhase::Preparing
-                            | model::DownloadPhase::Checking
-                            | model::DownloadPhase::Downloading
-                    ) && d.paused
-                }) {
+            self.seen.clear();
+            let mut owned = self.auto_paused.drain().collect::<Vec<_>>();
+            owned.sort_unstable_by_key(|&(id, _)| id);
+            for (id, acknowledged) in owned {
+                // Commands are FIFO. If the game exits before the first
+                // paused sample, release our pending pause on this job.
+                if downloads.get(&id).is_some_and(|d| eligible(d) && (d.paused || !acknowledged)) {
                     send(client::Command::ResumeDownload { app_id: id });
                 }
             }
@@ -881,7 +885,16 @@ impl Extension for Downloads {
             client::Event::GameStopped { app_id } => {
                 self.sync_desktop_play(ctx, Some((*app_id, false)));
             }
-            client::Event::Download(_) => self.sample(ctx),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            client::Event::DownloadFinished { app_id, .. } => {
+                self.play_guard.seen.remove(app_id);
+                self.play_guard.auto_paused.remove(app_id);
+            }
+            client::Event::Download(_) => {
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                self.sync_desktop_play(ctx, None);
+                self.sample(ctx);
+            }
             _ => {}
         }
         self.sync_limits(ctx);
@@ -1110,6 +1123,9 @@ impl Downloads {
                             )
                         };
                         ui.label(w::text(line, 12.5, t.text_dim));
+                        if d.reused > 0 {
+                            ui.label(w::text(t!("Verified and reused locally: {size}", size = ui::bytes(d.reused)), 12.5, t.text_dim));
+                        }
                         notes(ui, t, d);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if d.paused && d.phase != model::DownloadPhase::Finishing {
@@ -2498,6 +2514,36 @@ mod download_policy_tests {
         guard.clear();
         let (toast, cmds) = run(&mut guard, &downloads, false, Some((301, false)));
         assert!(!toast && cmds.is_empty());
+    }
+
+    #[test]
+    fn wave9_game_already_running_pauses_late_job_once_without_stealing_a_manual_pause() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        let mut guard = DesktopPlayGuard::default();
+        let mut rows = std::collections::HashMap::new();
+        let mut sent = Vec::new();
+        let mut sync = |guard: &mut DesktopPlayGuard, rows: &_, edge| {
+            sent.clear();
+            guard.sync(rows, false, edge, |cmd| match cmd {
+                client::Command::PauseDownload { app_id } => sent.push((app_id, true)),
+                client::Command::ResumeDownload { app_id } => sent.push((app_id, false)),
+                _ => panic!("unexpected command"),
+            });
+            sent.clone()
+        };
+        assert!(sync(&mut guard, &rows, Some((30, true))).is_empty());
+        rows.insert(9, D { app_id: 9, phase: P::Downloading, ..Default::default() });
+        rows.insert(8, D { app_id: 8, phase: P::Downloading, paused: true, ..Default::default() });
+        assert_eq!(sync(&mut guard, &rows, None), [(9, true)]);
+        assert!(sync(&mut guard, &rows, None).is_empty());
+        rows.get_mut(&9).unwrap().paused = true;
+        assert!(sync(&mut guard, &rows, None).is_empty());
+        rows.get_mut(&9).unwrap().paused = false; // manually resumed
+        assert!(sync(&mut guard, &rows, None).is_empty());
+        rows.get_mut(&9).unwrap().paused = true; // user's pause
+        rows.insert(11, D { app_id: 11, phase: P::Preparing, ..Default::default() });
+        assert_eq!(sync(&mut guard, &rows, None), [(11, true)]);
+        assert_eq!(sync(&mut guard, &rows, Some((30, false))), [(11, false)]);
     }
 
     #[test]

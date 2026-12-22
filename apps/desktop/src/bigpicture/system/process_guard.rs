@@ -9,7 +9,6 @@
 use serde_json::Value;
 
 /// Reason a process termination or cleanup target was rejected.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProtectionReason {
     /// PID 0 (kernel/process group) or PID 1 (init/systemd).
@@ -25,7 +24,6 @@ pub(crate) enum ProtectionReason {
 }
 
 /// Outcome of evaluating a termination or cleanup candidate.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TerminationVerdict {
     Allowed,
@@ -33,12 +31,6 @@ pub(crate) enum TerminationVerdict {
 }
 
 impl TerminationVerdict {
-    #[allow(dead_code)]
-    pub(crate) fn is_allowed(self) -> bool {
-        matches!(self, Self::Allowed)
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn blocked_reason(self) -> Option<ProtectionReason> {
         match self {
             Self::Allowed => None,
@@ -66,7 +58,6 @@ impl ProcessContext {
 }
 
 /// Metadata describing a candidate process for termination or cleanup.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcessCandidate<'a> {
     pub pid: u32,
@@ -153,7 +144,6 @@ pub(crate) fn is_protected_process_name(name: &str) -> Option<&'static str> {
 /// Evaluate whether `candidate` may be targeted by a task-kill or cleanup
 /// action. Fails closed on invalid PIDs, missing/spoofed names, Aurora itself,
 /// critical system/session services, and the active game session root.
-#[allow(dead_code)]
 pub(crate) fn check_termination_target(
     candidate: &ProcessCandidate<'_>,
     ctx: &ProcessContext,
@@ -169,7 +159,7 @@ pub(crate) fn check_termination_target(
     {
         return TerminationVerdict::Blocked(ProtectionReason::ActiveGameSessionRoot);
     }
-    if normalize_process_token(candidate.comm).is_none() {
+    if candidate.ppid == Some(candidate.pid) || normalize_process_token(candidate.comm).is_none() {
         return TerminationVerdict::Blocked(ProtectionReason::UnverifiedProcess);
     }
     if let Some(service) = is_protected_process_name(candidate.comm) {
@@ -203,6 +193,7 @@ pub(crate) fn is_termination_rpc_method(method: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
+    // Task cleanup is not a read even when supplied with an empty or opaque selector.
     let has_kill_verb = [
         "kill",
         "terminate",
@@ -217,32 +208,34 @@ pub(crate) fn is_termination_rpc_method(method: &str) -> bool {
         "cleanup_process",
         "clean_process",
         "reap_process",
+        "end_task",
+        "stop_task",
+        "clean_task",
+        "cleanup_task",
+        "clean_up",
+        "cleanup",
+        "clean_memory",
+        "signal_process",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
     if !has_kill_verb {
         return false;
     }
-    // Exclude benign status queries like `get_kill_switch_state`.
-    !lower.starts_with("get_") && !lower.starts_with("list_") && !lower.starts_with("read_")
+    // A getter-looking prefix is not a capability check. Only known, exact
+    // status queries are exempt; arbitrary cleanup aliases still fail closed.
+    !matches!(lower.as_str(), "get_kill_switch_state" | "get_cleanup_status" | "get_last_cleanup")
 }
 
 fn inspect_pid_value(pid: i64, ctx: &ProcessContext) -> Option<ProtectionReason> {
-    if pid <= 1 {
-        return Some(ProtectionReason::InvalidOrKernelPid);
-    }
-    let Ok(pid_u32) = u32::try_from(pid) else {
+    let Ok(pid) = u32::try_from(pid) else {
         return Some(ProtectionReason::InvalidOrKernelPid);
     };
-    if ctx.self_pid > 1 && pid_u32 == ctx.self_pid {
-        return Some(ProtectionReason::CurrentProcess);
-    }
-    if ctx.active_game_root_pid == Some(pid_u32)
-        || ctx.protected_ancestor_pids.contains(&pid_u32)
-    {
-        return Some(ProtectionReason::ActiveGameSessionRoot);
-    }
-    None
+    // RPC names and metadata are renderer-controlled. Even a valid-looking
+    // PID is not a verified, lifetime-pinned process handle. Use the same
+    // policy as native targets but never supply a made-up process identity.
+    let candidate = ProcessCandidate { pid, ppid: None, comm: "", exe_name: None, cmdline: None };
+    check_termination_target(&candidate, ctx).blocked_reason()
 }
 
 fn inspect_rpc_arg(value: &Value, key_hint: Option<&str>, ctx: &ProcessContext) -> Option<ProtectionReason> {
@@ -303,7 +296,11 @@ pub(crate) fn is_protected_termination_rpc(
     if args.is_empty() {
         return Some(ProtectionReason::UnverifiedProcess);
     }
+    // The Loader accepts selectors, not identity-pinned handles. Do not let
+    // otherwise-unrecognized text, nested objects or a recycled PID fall
+    // through to a confirmed (or previously trusted) destructive operation.
     args.iter().find_map(|arg| inspect_rpc_arg(arg, None, ctx))
+        .or(Some(ProtectionReason::UnverifiedProcess))
 }
 
 #[cfg(test)]
@@ -418,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn p06c_04_rpc_guard_blocks_protected_targets_and_allows_unprotected_for_confirmation() {
+    fn p06c_04_rpc_guard_blocks_protected_and_unverified_targets() {
         let context = ctx();
         assert_eq!(
             is_protected_termination_rpc("kill_process", &[json!("systemd")], &context),
@@ -444,11 +441,18 @@ mod tests {
             is_protected_termination_rpc("kill_process", &[], &context),
             Some(ProtectionReason::UnverifiedProcess)
         );
-        // Unprotected target passes the hard-denylist (still requires user confirmation in runtime).
+        // Unknown PIDs and untrusted names are never proof of ownership.
         assert_eq!(
             is_protected_termination_rpc("send_signal", &[json!({"pid": 22222, "signal": 15})], &context),
-            None
+            Some(ProtectionReason::UnverifiedProcess)
         );
+        for method in ["end_task", "stop_task", "cleanup_tasks", "get_cleanup_process", "kill_all_tasks"] {
+            assert_eq!(
+                is_protected_termination_rpc(method, &[json!({"name": "an unverified worker"})], &context),
+                Some(ProtectionReason::UnverifiedProcess),
+            );
+        }
+        assert_eq!(is_protected_termination_rpc("get_cleanup_status", &[], &context), None);
         // Non-termination methods are unaffected.
         assert_eq!(
             is_protected_termination_rpc("get_service_status", &[json!("systemd")], &context),

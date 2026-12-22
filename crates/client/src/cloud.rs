@@ -685,7 +685,7 @@ fn is_valid_cloud_segment(seg: &str) -> bool {
     if seg.contains(['/', '\\', ':', '\0']) || seg.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
-    if seg.to_ascii_lowercase().ends_with(".sircloud") || is_windows_reserved(seg) {
+    if seg.eq_ignore_ascii_case("remotecache.vdf") || seg.to_ascii_lowercase().ends_with(".sircloud") || is_windows_reserved(seg) {
         return false;
     }
     let mut comps = Path::new(seg).components();
@@ -986,11 +986,9 @@ fn clean_name(name: &str) -> String {
     out
 }
 
-fn save_snapshot(t: &Target, s: &Snapshot) {
-    let p = snapshot_path(t);
-    if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = crate::store::write_private(&p, text.as_bytes());
-    }
+fn save_snapshot(t: &Target, s: &Snapshot) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    crate::store::write_private(&snapshot_path(t), &bytes).map_err(|e| e.to_string())
 }
 
 /// Format a Unix timestamp (seconds, UTC) as `YYYYMMDD-HHMMSS` for rollback backup folders.
@@ -1131,6 +1129,33 @@ pub fn latest_backup(app_id: AppId, account: u64) -> Option<BackupReceipt> {
             .then_with(|| b.backup_dir.cmp(&a.backup_dir))
     });
     receipts.into_iter().next()
+}
+
+/// Roll back only files that still resolve to the selected account, installation
+/// and current Steam Cloud rules. Do not follow an old manifest onto a moved copy.
+pub fn restore_backup_for_game(
+    receipt: &BackupReceipt, owner: u64, app: &model::OwnedApp,
+    install_dir: &Path, steam_root: &Path,
+) -> Result<RestoreOutcome, String> {
+    if owner == 0 || owner != receipt.account || app.app_id != receipt.app_id
+        || !install_dir.is_absolute() || !steam_root.is_absolute() || app.cloud.is_none()
+        || receipt.backup_dir.parent() != Some(backups_dir(app.app_id).as_path())
+    {
+        return Err(review::CHANGED.into());
+    }
+    let target = Target {
+        app_id: app.app_id, steam_id: owner, install_dir: install_dir.to_owned(),
+        steam_root: Some(steam_root.to_owned()), config: app.cloud.clone(), cell_id: 0,
+        prefix_user: crate::launch::proton_user_dir(app, install_dir),
+    };
+    let storage = Storage::capture(&target).map_err(|_| SCAN_FAILED.to_owned())?;
+    review::restore_checked(receipt, |entry| {
+        storage.verify()?;
+        if target.local_path(&entry.cloud_name).as_ref() != Some(&entry.original_path) {
+            return Err(review::CHANGED.into());
+        }
+        Ok(())
+    })
 }
 
 /// Restore the most recent verified atomic rollback backup for `app_id` (and `account`).
@@ -1718,6 +1743,7 @@ async fn sync_reviewed_inner(
     let stamp = now();
     let mut uploads: Vec<(String, PathBuf, String, u64)> = Vec::new();
     let mut downloads = Vec::new();
+    let mut converged = Vec::new();
     let mut conflicts = Vec::new();
 
     for (name, path) in &local {
@@ -1775,6 +1801,11 @@ async fn sync_reviewed_inner(
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
+                if matches!(mode, Mode::Sync | Mode::Download) && let Some(r) = r {
+                    converged.push(review::PlannedTransfer {
+                        cloud_name: r.raw.clone(), local_path: path.clone(), target_sha: r.sha.clone(),
+                    });
+                }
                 if let Some(sha) = local_sha {
                     snap.record(t, name.clone(), sha);
                 }
@@ -1883,7 +1914,11 @@ async fn sync_reviewed_inner(
             // files untouched on disk instead of uploading them unexpectedly.
             let cloud_restore_only = !resolved_cloud.is_empty()
                 && conflicts.iter().all(|(name, _, _, _, _)| resolved_cloud.contains(*name));
-            if !cloud_restore_only {
+            if cloud_restore_only {
+                // API-directory files can be ordinary uploads rather than conflict rows.
+                // A cloud-restore decision does not authorize sending those new local files.
+                uploads.retain(|(raw, _, _, _)| remote.contains_key(&clean_name(raw)));
+            } else {
                 uploads.extend(local_only);
             }
             for (name, path, remote, sha, local_size) in conflicts {
@@ -1927,15 +1962,14 @@ async fn sync_reviewed_inner(
             })
             .collect();
         let backup_base = backups_dir(t.app_id);
-        let journal_path = backup_base.join("retry-download-journal.json");
-        let mut journal = review::RetryJournal::load_or_new(
-            &journal_path,
-            t.steam_id,
-            t.app_id,
-            review::RetryDirection::CloudWins,
-            &planned_downloads,
-        )
-        .ok();
+        let journal_path = backup_base.join(format!("retry-download-{}.json", t.steam_id));
+        let mut journal = match review::RetryJournal::load_or_new(
+            &journal_path, t.steam_id, t.app_id, review::RetryDirection::CloudWins,
+            &planned_downloads, &converged,
+        ) {
+            Ok(j) => j,
+            Err(e) => { report.errors.push((String::new(), e)); return report; }
+        };
         let overwrite_targets: Vec<(String, PathBuf, String)> = downloads
             .iter()
             .filter_map(|(_, path, remote, local_sha)| {
@@ -1950,13 +1984,7 @@ async fn sync_reviewed_inner(
             if revoked(&mut report, valid) {
                 return report;
             }
-            if let Some(existing_receipt) = journal.as_ref().and_then(|j| j.backup_receipt()) {
-                if let Err(e) = existing_receipt.verify() {
-                    report.errors.push((String::new(), format!("Existing rollback backup failed verification: {e}")));
-                    return report;
-                }
-                true
-            } else if journal.as_ref().is_some_and(|j| j.has_committed()) {
+            if journal.backup_receipt().is_some_and(|receipt| receipt.covers(&overwrite_targets)) {
                 true
             } else {
                 let backup_root = backup_base.clone();
@@ -1996,13 +2024,13 @@ async fn sync_reviewed_inner(
                             t.app_id,
                             receipt.backup_dir.display()
                         );
-                        if let Some(j) = journal.as_mut() {
-                            j.attach_backup(receipt);
-                            let _ = j.save(&journal_path);
-                        }
+                        journal.attach_backup(receipt);
                         true
                     }
-                    Ok(None) => false,
+                    Ok(None) => {
+                        report.errors.push((String::new(), review::CHANGED.into()));
+                        return report;
+                    }
                     Err(e) => {
                         report.errors.push((String::new(), format!("Could not back up local saves before overwriting: {e}")));
                         return report;
@@ -2012,15 +2040,16 @@ async fn sync_reviewed_inner(
         } else {
             false
         };
+        if let Err(e) = journal.save(&journal_path) {
+            report.errors.push((String::new(), e));
+            return report;
+        }
         for (name, path, remote, local_sha) in downloads {
             if revoked(&mut report, valid) {
                 return report;
             }
-            if journal.as_ref().is_some_and(|j| j.is_committed(&remote.raw, &remote.sha)) {
-                report.downloaded += 1;
-                snap.record(t, name.clone(), remote.sha.clone());
-                continue;
-            }
+            // Converged files never reach this list. A journal commit is historical:
+            // the local file may have changed again or disappeared since that attempt.
             let already_backed_up = pre_backed_up && local_sha.is_some();
             let dl_res = match transport {
                 CloudTransport::Live(conn) => {
@@ -2032,12 +2061,13 @@ async fn sync_reviewed_inner(
             };
             match dl_res {
                 Ok(sha) => {
-                    if let Some(j) = journal.as_mut() {
-                        j.mark_committed(remote.raw.clone(), sha.clone());
-                        let _ = j.save(&journal_path);
-                    }
+                    journal.mark_committed(remote.raw.clone(), sha.clone());
                     report.downloaded += 1;
                     snap.record(t, name.clone(), sha);
+                    if let Err(e) = journal.save(&journal_path) {
+                        report.errors.push((name.clone(), e));
+                        return report;
+                    }
                 }
                 Err(e) => {
                     report.errors.push((name.clone(), e));
@@ -2045,7 +2075,7 @@ async fn sync_reviewed_inner(
                 }
             }
         }
-        if journal.as_ref().is_some_and(|j| j.is_complete(&planned_downloads)) {
+        if report.errors.is_empty() && journal.is_complete(&planned_downloads) {
             let _ = std::fs::remove_file(&journal_path);
         }
     }
@@ -2058,28 +2088,23 @@ async fn sync_reviewed_inner(
                 target_sha: sha.clone(),
             })
             .collect();
-        let upload_journal_path = backups_dir(t.app_id).join("retry-upload-journal.json");
-        let mut upload_journal = review::RetryJournal::load_or_new(
-            &upload_journal_path,
-            t.steam_id,
-            t.app_id,
-            review::RetryDirection::LocalWins,
-            &planned_uploads,
-        )
-        .ok();
-        let pending_uploads: Vec<(String, PathBuf, String, u64)> = uploads
-            .into_iter()
-            .filter(|(name, _, sha, _)| {
-                if upload_journal.as_ref().is_some_and(|j| j.is_committed(name, sha)) {
-                    report.uploaded += 1;
-                    snap.record(t, clean_name(name), sha.clone());
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-        if !pending_uploads.is_empty() {
+        let upload_journal_path = backups_dir(t.app_id).join(format!("retry-upload-{}.json", t.steam_id));
+        let mut upload_journal = match review::RetryJournal::load_or_new(
+            &upload_journal_path, t.steam_id, t.app_id, review::RetryDirection::LocalWins,
+            &planned_uploads, &[],
+        ) {
+            Ok(j) => j,
+            Err(e) => { report.errors.push((String::new(), e)); return report; }
+        };
+        if let Err(e) = upload_journal.save(&upload_journal_path) {
+            report.errors.push((String::new(), e));
+            return report;
+        }
+        // An interrupted acknowledgement is reconciled against the fresh, complete
+        // remote listing above: matching SHA => Same, never enqueue/submit it twice.
+        // Conversely, a stale local journal must not claim a divergent remote is synced.
+        let pending_uploads = uploads;
+        {
             let lost = std::sync::atomic::AtomicBool::new(false);
             let allowed = || upload_allowed(&lost, valid, || storage.verify().is_ok());
             let result = match transport {
@@ -2093,18 +2118,19 @@ async fn sync_reviewed_inner(
             match result {
                 Ok(done) => {
                     for (name, sha) in done {
-                        if let Some(j) = upload_journal.as_mut() {
-                            j.mark_committed(name.clone(), sha.clone());
-                            let _ = j.save(&upload_journal_path);
-                        }
+                        upload_journal.mark_committed(name.clone(), sha.clone());
                         report.uploaded += 1;
                         snap.record(t, clean_name(&name), sha);
+                    }
+                    if let Err(e) = upload_journal.save(&upload_journal_path) {
+                        report.errors.push((String::new(), e));
+                        return report;
                     }
                 }
                 Err(e) => report.errors.push((String::new(), e)),
             }
         }
-        if upload_journal.as_ref().is_some_and(|j| j.is_complete(&planned_uploads)) {
+        if report.errors.is_empty() && upload_journal.is_complete(&planned_uploads) {
             let _ = std::fs::remove_file(&upload_journal_path);
         }
     }
@@ -2113,8 +2139,10 @@ async fn sync_reviewed_inner(
             report.errors.push((String::new(), e));
             return report;
         }
-        if !revoked(&mut report, valid) {
-            save_snapshot(t, &snap);
+        if !revoked(&mut report, valid) && let Err(e) = save_snapshot(t, &snap) {
+            // The session may retire an offline queue item only after the local
+            // reconciliation receipt has reached durable private storage.
+            report.errors.push((String::new(), format!("Could not save the cloud sync receipt: {e}")));
         }
     }
     report.finished = now();
@@ -3195,6 +3223,44 @@ mod tests {
             assert!(!needs_upload_review(mode, plan, false, false));
         }
         assert_eq!(decide(Some("local"), None, Some("old")), Plan::Skip);
+    }
+
+    #[test]
+    fn reconnect_reconciles_an_offline_edit_and_a_lost_batch_ack_from_fresh_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let slot = root.path().join("slot.sav");
+        std::fs::write(&slot, b"before").unwrap();
+        let (base, _) = hash_local(&slot).unwrap();
+        std::fs::write(&slot, b"offline progress").unwrap();
+        let (changed, _) = hash_local(&slot).unwrap();
+        let mut submissions = 0;
+        let mut remote = base.clone();
+        // A disconnect before submission leaves the old remote so replay sends once.
+        // A disconnect after submission but before the ACK leaves the new remote.
+        for _ in 0..2 {
+            let (local, _) = hash_local(&slot).unwrap();
+            match decide(Some(&local), Some(&remote), Some(&base)) {
+                Plan::Upload => { submissions += 1; remote = local; }
+                Plan::Same => {}
+                unexpected => panic!("unexpected replay plan {unexpected:?}"),
+            }
+        }
+        assert_eq!(submissions, 1);
+        assert_eq!(remote, changed);
+        assert_eq!(decide(Some(&changed), Some("another-version"), Some(&base)), Plan::Conflict);
+        assert_eq!(std::fs::read(&slot).unwrap(), b"offline progress");
+    }
+
+    #[test]
+    fn control_metadata_is_never_a_wildcard_save_or_restore_target() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("RemoteCache.VDF");
+        let slot = root.path().join("slot.sav");
+        std::fs::write(&control, b"synthetic control sentinel").unwrap();
+        std::fs::write(&slot, b"synthetic save").unwrap();
+        assert_eq!(walk(root.path(), true, false).unwrap(), vec![slot]);
+        assert!(safe_rel_segments("child/REMOTECACHE.VDF").is_none());
+        assert_eq!(std::fs::read(&control).unwrap(), b"synthetic control sentinel");
     }
 
     #[test]

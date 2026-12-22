@@ -315,7 +315,10 @@ struct Drawer {
     sheet: Box<BigPicture>,
     keyboard_focus: Option<bool>,
     switched_window_revision: Option<u64>,
-    keyboard_owner: Option<(model::SteamId, bool)>,
+    // Fence text drafts to the same account *and* game launch, even on a
+    // rapid restart with the same AppID and window title.
+    keyboard_owner: Option<(model::SteamId, bool, u64)>,
+    focus_returned_on_dismiss: bool,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     trace: bool,
@@ -430,7 +433,9 @@ impl Drawer {
         open_osk: impl FnOnce(Owner, bool) -> std::io::Result<Self>,
     ) -> std::io::Result<Option<Self>> {
         use super::focus_arbitrator::FocusEvent;
-        root.apply_focus_event(FocusEvent::CloseTopOverlay);
+        if !self.focus_returned_on_dismiss {
+            root.apply_focus_event(FocusEvent::CloseTopOverlay);
+        }
         let Some(handoff) = self.osk_after_close.take().filter(|handoff| can_open_overlay && handoff.is_live()) else {
             return Ok(None);
         };
@@ -458,12 +463,11 @@ impl Drawer {
         }
         self.revoke_input();
         reset_drawer_sheet_on_close(&mut self.sheet);
-        let reply = submission
-            .as_ref()
-            .and_then(|s| s.steamworks_reply.clone())
-            .or_else(|| self.editor.as_mut().and_then(game_keyboard::Editor::cancel_steamworks_reply));
-        let wayland_commit = submission.as_ref().and_then(|s| s.wayland_commit.clone());
-        let vkbd_commit = submission.as_ref().and_then(|s| s.virtual_keyboard_commit.clone());
+        let (wayland_commit, vkbd_commit, reply) = match submission {
+            Some(s) => (s.wayland_commit, s.virtual_keyboard_commit, s.steamworks_reply),
+            None => (None, None, None),
+        };
+        let reply = reply.or_else(|| self.editor.as_mut().and_then(game_keyboard::Editor::cancel_steamworks_reply));
         self.editor = None;
         self.closing = true;
         if let Some(rt) = &mut self.runtime {
@@ -507,6 +511,9 @@ impl Drawer {
         if owner.is_none() {
             super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
         }
+        // A callback-only modal can have no layer keyboard target but its
+        // original text and reply still belong to this exact account/launch.
+        drawer.keyboard_owner = Some(Self::keyboard_epoch(app));
         drawer.editor = Some(game_keyboard::Editor::for_steamworks(req));
         Ok(drawer)
     }
@@ -625,7 +632,8 @@ impl Drawer {
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,
-            keyboard_owner: keyboard.map(|_| (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn)),
+            keyboard_owner: keyboard.map(|_| Self::keyboard_epoch(app)),
+            focus_returned_on_dismiss: false,
             ime: Default::default(),
             trace,
             tcg,
@@ -633,6 +641,16 @@ impl Drawer {
             drawer_opened_at: None,
             last_label: None,
             damage: damage::Damage::default(),
+        })
+    }
+
+    fn keyboard_epoch(app: &SteamApp) -> (model::SteamId, bool, u64) {
+        (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn, app.state.playing_revision)
+    }
+
+    fn has_open_text_request(&self, key: &TextRequestKey) -> bool {
+        !self.closing && self.editor.as_ref().is_some_and(|ed| {
+            ed.matches_steamworks_request(key) && ed.label().is_some()
         })
     }
 
@@ -729,7 +747,7 @@ impl Drawer {
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
-        let owner = (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn);
+        let owner = Self::keyboard_epoch(app);
         if self.keyboard_owner.is_some_and(|previous| previous != owner) {
             self.keyboard_owner = None;
             if let Some(reply) = self.close(None) {
@@ -1596,9 +1614,14 @@ pub(crate) fn open_game_keyboard_for_request(
         "opening Steamworks game keyboard"
     );
     let bridge_owned = app.bigpicture.odin.controller.is_some();
+    let epoch = Drawer::keyboard_epoch(app);
     if let Some(prev) = &mut app.bigpicture.odin.drawer {
-        let sub = prev.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
-        if let Some(reply) = prev.close(sub) {
+        if prev.has_open_text_request(&req.key()) && prev.keyboard_owner == Some(epoch) {
+            return true; // Retransmission: retain the draft; do not reacquire.
+        }
+        // A new field supersedes the previous session. Never turn an old
+        // locally queued confirmation into input for the new destination.
+        if let Some(reply) = prev.close(None) {
             send_steamworks_text_reply(&app.client, reply);
         }
     }
@@ -1650,6 +1673,7 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
             ed.dismiss_from_game();
         }
         let reply = drawer.close(None);
+        drawer.focus_returned_on_dismiss = true;
         debug_assert!(reply.is_none(), "game-initiated dismiss must not emit a duplicate TextInputReply");
         if !was_closing
             && bridge_owned
@@ -2061,7 +2085,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             // A successful handoff keeps the existing game overlay activation
             // and InputPlumber capture until the new keyboard closes.
             if layer.drawer.is_none() {
-                if let Some(app_id) = bp
+                if !retired.focus_returned_on_dismiss && let Some(app_id) = bp
                     .focus_arbitrator
                     .active_game_for_focus_restore()
                     .or_else(|| playing.profile())
@@ -2673,6 +2697,7 @@ mod tests {
             sheet: Box::new(BigPicture::game_drawer()),
             keyboard_focus: None,
             keyboard_owner: None,
+            focus_returned_on_dismiss: false,
             ime: Default::default(),
             editor,
             trace: false,
@@ -2686,6 +2711,22 @@ mod tests {
 
     fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
         test_drawer(Some(game_keyboard::Editor::for_steamworks(req)))
+    }
+
+    #[test]
+    fn w9a_dismiss_does_not_pop_the_next_overlay_on_delayed_worker_exit() {
+        use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+        let mut root = BigPicture::default();
+        root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
+        root.apply_focus_event(FocusEvent::OpenOsk);
+        let mut drawer = test_drawer(Some(game_keyboard::Editor::new()));
+        let _ = drawer.close(None);
+        drawer.focus_returned_on_dismiss = true;
+        root.apply_focus_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
+        root.apply_focus_event(FocusEvent::OpenRightQam);
+        assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
+        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
     }
 
     #[test]

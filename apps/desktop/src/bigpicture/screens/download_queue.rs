@@ -233,7 +233,7 @@ fn transfer_state(target: Target, status: Option<&DownloadStatus>) -> QueueVisua
     }
 }
 
-fn transfer_metrics(status: &DownloadStatus) -> TransferMetrics {
+fn transfer_metrics(status: &DownloadStatus, online: bool) -> TransferMetrics {
     let (done, total) = status.shown();
     let fraction = status.fraction().clamp(0.0, 1.0);
     let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
@@ -244,19 +244,24 @@ fn transfer_metrics(status: &DownloadStatus) -> TransferMetrics {
     } else {
         String::new()
     };
+    let net = if online { status.speed } else { 0 };
     let rate_eta_line = if status.paused {
         t!("Paused").to_owned()
-    } else if status.speed > 0 {
-        let rate = format!("{}/s", ui::bytes(status.speed));
-        if status.download_total > status.downloaded {
-            let left_bytes = status.download_total.saturating_sub(status.downloaded);
-            let eta_mins = left_bytes.div_ceil(status.speed).div_ceil(60);
-            format!("{rate}  ·  {}", t!("{time} left", time = ui::playtime(eta_mins)))
-        } else {
-            rate
-        }
-    } else {
+    } else if net == 0 && status.disk_speed == 0 {
         String::new()
+    } else {
+        let mut fields = Vec::with_capacity(3);
+        if net > 0 {
+            fields.push(t!("network {rate}", rate = format!("{}/s", ui::bytes(net))).to_owned());
+        }
+        if status.disk_speed > 0 {
+            fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(status.disk_speed))).to_owned());
+        }
+        if net > 0 && status.download_total > status.downloaded {
+            let eta_mins = (status.download_total - status.downloaded).div_ceil(net).div_ceil(60);
+            fields.push(t!("{time} left", time = ui::playtime(eta_mins)).to_owned());
+        }
+        fields.join("  ·  ")
     };
     TransferMetrics { fraction, bytes_line, rate_eta_line }
 }
@@ -363,7 +368,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
     if let (Some(bar), Some(d)) = (layout.bar, status) {
-        let metrics = transfer_metrics(d);
+        let metrics = transfer_metrics(d, f.app.state.online());
         paint::bar(ui, steam_t.as_ref().unwrap_or(&f.t), bar, metrics.fraction, state == QueueVisualState::Active);
         if !metrics.bytes_line.is_empty() {
             paint::line(
@@ -691,15 +696,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Active);
-        let active_metrics = transfer_metrics(&d);
+        let active_metrics = transfer_metrics(&d, true);
         assert!((active_metrics.fraction - 0.5).abs() < 0.001);
         assert!(active_metrics.bytes_line.starts_with("50%"));
         assert!(!active_metrics.rate_eta_line.is_empty());
 
         // Fluctuating speed (including 0 B/s stalls) never alters layout geometry.
         d.speed = 0;
-        let stalled_metrics = transfer_metrics(&d);
+        let stalled_metrics = transfer_metrics(&d, true);
         assert!(stalled_metrics.rate_eta_line.is_empty());
+        d.disk_speed = 16384;
+        d.speed = 32000; // stale pre-disconnect sample
+        assert_eq!(transfer_metrics(&d, false).rate_eta_line,
+            t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
         let active_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Active);
         let paused_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Paused);
         assert_eq!(active_layout, paused_layout);
@@ -708,7 +717,7 @@ mod tests {
 
         d.paused = true;
         assert_eq!(transfer_state(paused_target, Some(&d)), QueueVisualState::Paused);
-        assert_eq!(transfer_metrics(&d).rate_eta_line, t!("Paused"));
+        assert_eq!(transfer_metrics(&d, true).rate_eta_line, t!("Paused"));
 
         d.phase = Phase::Failed;
         assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Error);

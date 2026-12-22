@@ -72,7 +72,9 @@ impl fmt::Display for WrapperComposeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Policy(msg) => f.write_str(msg),
-            Self::Conflict(WrapperConflict::ConflictingFrameGen) => f.write_str(CONFLICT),
+            Self::Conflict(WrapperConflict::ConflictingFrameGen) => {
+                f.write_str("LSFG-VK/SGSR and Vela both request frame generation. Choose one in Launch Options or plugin settings and retry. Your settings were kept.")
+            }
             Self::Conflict(WrapperConflict::ContradictsUserOverride(key)) => {
                 write!(f, "Plugin wrapper conflicts with explicit {key} setting. Your settings were kept.")
             }
@@ -106,6 +108,32 @@ impl ComposedLaunch {
             args: self.args.clone(),
         }
         .wrap(cmd)
+    }
+}
+
+impl From<ComposedLaunch> for UserOptions {
+    fn from(value: ComposedLaunch) -> Self {
+        Self { env: value.env, wrapper: value.wrapper, args: value.args }
+    }
+}
+
+impl From<UserOptions> for ComposedLaunch {
+    fn from(value: UserOptions) -> Self {
+        Self { env: value.env, wrapper: value.wrapper, args: value.args }
+    }
+}
+
+impl ComposedLaunch {
+    /// Only this child receives the projection. No process-global env or last-
+    /// game singleton is touched, so overlapping games and failed starts need
+    /// no asynchronous cleanup and cannot overwrite a later game's choices.
+    pub(super) fn wrap_child(&self, mut cmd: Command, game: &str, dedicated_wayland: bool) -> Command {
+        let mut scope = LaunchEnvState::new(BTreeMap::new());
+        scope.enter_game(game, self, dedicated_wayland);
+        scope.apply_to_command(&mut cmd);
+        // The target already has its typed arguments. Wrapping a second time
+        // with self.env would reintroduce entries intentionally scrubbed above.
+        UserOptions { env: vec![], wrapper: self.wrapper.clone(), args: vec![] }.wrap(cmd)
     }
 }
 
@@ -434,6 +462,9 @@ fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
     if sig.npu_on && sig.npu_off {
         return Err(WrapperConflict::ContradictsUserOverride("ENABLE_NPU"));
     }
+    if sig.mangohud_on && sig.mangohud_off {
+        return Err(WrapperConflict::ContradictsUserOverride("MANGOHUD"));
+    }
     Ok(())
 }
 
@@ -686,34 +717,21 @@ fn compose_launch_inner(
     }
     check_internal_signals(plugin_sig).map_err(WrapperComposeError::Conflict)?;
 
-    if (user_sig.lsfg_on || plugin_sig.lsfg_on) && (user_sig.vela_on || plugin_sig.vela_on) {
-        return Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen));
-    }
-    if plugin_sig.armada_on && user_sig.armada_off {
-        return Err(WrapperComposeError::Conflict(
-            WrapperConflict::ContradictsUserOverride("ENABLE_ARMADA_CONTROL"),
-        ));
-    }
-    if plugin_sig.npu_on && user_sig.npu_off {
-        return Err(WrapperComposeError::Conflict(
-            WrapperConflict::ContradictsUserOverride("ENABLE_NPU"),
-        ));
-    }
-    if plugin_sig.lsfg_on && user_sig.lsfg_off {
-        return Err(WrapperComposeError::Conflict(
-            WrapperConflict::ContradictsUserOverride("DISABLE_LSFG_SGSR"),
-        ));
-    }
-    if plugin_sig.vela_on && user_sig.vela_off {
-        return Err(WrapperComposeError::Conflict(
-            WrapperConflict::ContradictsUserOverride("ENABLE_VELA"),
-        ));
-    }
-    if plugin_sig.mangohud_on && user_sig.mangohud_off {
-        return Err(WrapperComposeError::Conflict(
-            WrapperConflict::ContradictsUserOverride("MANGOHUD"),
-        ));
-    }
+    // Check the union symmetrically: a user's enabled wrapper vs. a plugin
+    // request to disable it is just as much a conflict as the reverse.
+    let combined = FrameGenSignals {
+        armada_on: user_sig.armada_on || plugin_sig.armada_on,
+        armada_off: user_sig.armada_off || plugin_sig.armada_off,
+        npu_on: user_sig.npu_on || plugin_sig.npu_on,
+        npu_off: user_sig.npu_off || plugin_sig.npu_off,
+        lsfg_on: user_sig.lsfg_on || plugin_sig.lsfg_on,
+        lsfg_off: user_sig.lsfg_off || plugin_sig.lsfg_off,
+        vela_on: user_sig.vela_on || plugin_sig.vela_on,
+        vela_off: user_sig.vela_off || plugin_sig.vela_off,
+        mangohud_on: user_sig.mangohud_on || plugin_sig.mangohud_on,
+        mangohud_off: user_sig.mangohud_off || plugin_sig.mangohud_off,
+    };
+    check_internal_signals(combined).map_err(WrapperComposeError::Conflict)?;
 
     let user_keys: BTreeSet<&str> = parsed
         .env
@@ -780,25 +798,93 @@ fn compose_launch_inner(
     })
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) fn prepare(options: UserOptions) -> Result<UserOptions, String> {
-    use std::{os::unix::fs::MetadataExt, path::Path};
+/// Count only the leading, recognized wrapper grammar. An operand belonging
+/// to an opaque, player-saved shortcut wrapper is not a plugin setting.
+fn known_prefix(words: &[String]) -> usize {
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        if is_env_wrapper(word) {
+            i += 1;
+            if words.get(i).is_some_and(|s| s == "--") { i += 1; }
+            while let Some((k, _)) = words.get(i).and_then(|s| s.split_once('=')) {
+                if !is_env_name(k) { break; }
+                i += 1;
+            }
+        } else if let Some((kind, _)) = known_wrapper(word) {
+            i += 1;
+            if kind == WrapperKind::MangoHud && words.get(i).is_some_and(|s| s == "--dlsym") {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
 
-    check_for_session(
-        options,
+/// Production preflight and mock-backed regression tests share this path.
+/// The existing UI persists its approved plugin choices in per-game Launch
+/// Options. No installed plugin is enabled just because it is present.
+pub(super) fn checked_composition(
+    user: &str, plugins: &PluginLaunchSpec, player_shortcut: bool, dedicated: bool,
+    trusted: impl Fn(&str) -> bool, gamemode_delegates: impl Fn() -> bool,
+) -> Result<UserOptions, String> {
+    let parsed = UserOptions::parse(user);
+    let n = known_prefix(&parsed.wrapper);
+    detect_user_conflict(&parsed.env, &parsed.wrapper[..n])
+        .map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
+    if player_shortcut && n < parsed.wrapper.len() {
+        // Player-saved opaque targets are not plugin requests. Never append
+        // new requests to them, and never treat their arguments as wrappers.
+        if plugins != &PluginLaunchSpec::default() { return Err(UNKNOWN.into()); }
+        if n == 0 { return Ok(parsed); }
+        let mut prefix = check_for_session(UserOptions {
+            env: parsed.env, wrapper: parsed.wrapper[..n].to_vec(), args: parsed.args,
+        }, trusted, gamemode_delegates, dedicated)?;
+        check_target(&prefix, std::ffi::OsStr::new(&parsed.wrapper[n]))?;
+        prefix.wrapper.extend_from_slice(&parsed.wrapper[n..]);
+        return Ok(prefix);
+    }
+
+    // Do not hoist an explicit nested env across an earlier program: that
+    // program could read a different value. Existing wrappers keep their order;
+    // composing an additional selection across this boundary needs user input.
+    let mut seen_program = false;
+    for word in &parsed.wrapper {
+        if known_wrapper(word).is_some() { seen_program = true; }
+        if seen_program && is_env_wrapper(word) {
+            if plugins != &PluginLaunchSpec::default() {
+                return Err("Review the nested env wrapper before combining plugin choices. Your settings were kept.".into());
+            }
+            return check_for_session(parsed, trusted, gamemode_delegates, dedicated).map_err(String::from);
+        }
+    }
+
+    // Check the ORIGINAL prefix as well: canonical composition can discard
+    // a redundant env command. It must not mask a failed trust check.
+    check_for_session(parsed, &trusted, &gamemode_delegates, dedicated)?;
+    let composed = if player_shortcut {
+        compose_shortcut_launch(user, plugins, dedicated)
+    } else {
+        compose_steam_launch(user, plugins, dedicated)
+    }.map_err(|e| e.to_string())?;
+    check_for_session(composed.into(), trusted, gamemode_delegates, dedicated).map_err(String::from)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn prepare(user: &str, plugins: &PluginLaunchSpec, player_shortcut: bool) -> Result<UserOptions, String> {
+    use std::{os::unix::fs::MetadataExt, path::Path};
+    checked_composition(
+        user, plugins, player_shortcut, super::odin_display::is_dedicated_wayland_session(),
         |program| {
-            // Pin the distro-installed entry itself. A matching basename in
-            // PATH, a link to a different command or a writable copy won't do.
             let path = Path::new(program);
             path.canonicalize().is_ok_and(|p| p == path)
-                && path
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o001 != 0)
+                && path.metadata().is_ok_and(|m| {
+                    m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o001 != 0
+                })
         },
         || std::env::var_os("GAMEMODERUNEXEC").is_some_and(|v| !v.is_empty()),
-        super::odin_display::is_dedicated_wayland_session(),
     )
-    .map_err(String::from)
 }
 
 #[cfg(test)]

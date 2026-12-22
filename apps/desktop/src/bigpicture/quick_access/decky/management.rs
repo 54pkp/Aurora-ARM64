@@ -20,7 +20,8 @@ use controls::{Choice, Selection};
 use egui::Id;
 use i18n::t;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -75,6 +76,7 @@ pub(super) enum PendingChange {
     /// User-reordered plugin order persisted in Aurora's config without
     /// overwriting Decky Loader's `settings.json`.
     AuroraOrder(Vec<String>),
+    ClearQuarantine(String),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -105,6 +107,8 @@ enum Notice {
         grants: staging::GrantInvalidation,
     },
     StageFailed(StageFailure),
+    UpgradeRecovery { restored: bool },
+    QuarantineCleared,
 }
 
 struct Review {
@@ -227,6 +231,12 @@ fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String
 
 enum StageReply {
     Prepared(Result<staging::StagedPlan, staging::StageError>),
+    UpgradeRecovery {
+        restored: bool,
+        failure: Failure,
+        catalog: Option<Catalog>,
+        armada_tweaks_active: bool,
+    },
     Committed {
         operation: staging::Operation,
         result: Result<staging::CommitOutcome, staging::StageError>,
@@ -512,6 +522,8 @@ pub(super) struct Management {
     store: StoreBrowser,
     pending: Option<Pending>,
     stage_pending: Option<StagePending>,
+    stage_view: Option<Arc<AtomicBool>>,
+    retiring_stage: Option<JoinHandle<()>>,
     grants: Grants,
     notice: Notice,
     refresh_error: Option<Failure>,
@@ -1164,7 +1176,15 @@ impl Management {
             }
         }
         if let Some(pending) = self.stage_pending.take() {
-            pending.task.abort();
+            if let Some(view) = self.stage_view.take() {
+                // A started blocking file transaction cannot be cancelled. Revoke
+                // the view and let its disk-only compensation finish; never publish
+                // this view's result or send a fresh Loader mutation after blur.
+                view.store(false, Ordering::Release);
+                self.retiring_stage = Some(pending.task);
+            } else {
+                pending.task.abort();
+            }
             if pending.writing {
                 self.catalog = None;
                 self.notice = Notice::Unknown;
@@ -1174,6 +1194,7 @@ impl Management {
 
     fn has_in_flight(&self) -> bool {
         self.pending.is_some() || self.stage_pending.is_some()
+            || self.retiring_stage.as_ref().is_some_and(|task| !task.is_finished())
     }
 
     /// Called by the picker before processing input. On true still draw the
@@ -1197,6 +1218,18 @@ impl Management {
             };
         }
         true
+    }
+
+    fn review_quarantine(&mut self, name: String, frame: u64) -> Navigation {
+        self.review = Some(Review {
+            plan: PendingChange::ClearQuarantine(name),
+            choice: Choice::ClearQuarantine,
+            confirm_id: qa_id("decky-clear-quarantine-confirm").with(frame),
+            until: Instant::now() + REVIEW_LIMIT,
+            shown_at: None,
+        });
+        self.suppress = true;
+        Navigation::Focus(CANCEL)
     }
 
     fn accept_staged_plan(&mut self, plan: staging::StagedPlan, frame_nr: u64) -> &'static str {
@@ -1511,8 +1544,10 @@ impl Management {
         let active_app = active_app_for(f, &ctx);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
+        let stage_view = Arc::new(AtomicBool::new(true));
+        self.stage_view = Some(stage_view.clone());
         let task = f.app._rt.spawn(async move {
-            let reply = if !available() {
+            let reply = if !available() || !stage_view.load(Ordering::Acquire) {
                 StageReply::Committed {
                     operation,
                     result: Err(staging::StageError::PreconditionChanged),
@@ -1521,12 +1556,19 @@ impl Management {
                     armada_tweaks_active: false,
                 }
             } else {
+                let lifecycle = plan.lifecycle();
+                // Never detach a blocking rename on timeout: retain its receipt so
+                // failed activation can be compensated without replaying any RPC.
                 let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
-                match tokio::time::timeout(Duration::from_secs(20), commit).await {
-                    Ok(Ok(result)) => {
+                match commit.await {
+                    Ok(result) => {
                         let sync_error = if let Ok(outcome) = &result {
-                            if !available() {
+                            if !available() || !stage_view.load(Ordering::Acquire) {
                                 Some(Failure::Session)
+                            } else if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback)
+                                && plugin_is_quarantined(&outcome.plugin_name)
+                            {
+                                Some(Failure::Rejected)
                             } else if matches!(outcome.grants, staging::GrantInvalidation::Incomplete { .. }
                                 | staging::GrantInvalidation::DeferredNoOwner) {
                                 // Never start replacement code with unresolved old grants.
@@ -1547,24 +1589,33 @@ impl Management {
                                 sync.err()
                             }
                         } else { None };
-                        let (catalog, armada_tweaks_active) = match (scan_local().await, manage::inspect().await) {
-                            (Ok(local), Ok(state)) => (
-                                Some(Catalog::new(
-                                    local,
-                                    state,
-                                    scan_staging().await,
-                                    &saved_order,
-                                )),
-                                scan_armada_tweaks_active(active_app).await,
-                            ),
-                            _ => (None, false),
+                        let recovery = if let (staging::Operation::Upgrade, Ok(outcome), Some(failure)) =
+                            (operation, &result, sync_error)
+                        {
+                            let receipt = outcome.clone();
+                            let restored = tokio::task::spawn_blocking(move || {
+                                lifecycle.preview_failed_upgrade(&receipt)?.commit(owner)
+                            }).await.is_ok_and(|result| result.is_ok());
+                            Some((restored, failure))
+                        } else { None };
+                        let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !available() {
+                            (None, false)
+                        } else {
+                            match (scan_local().await, manage::inspect().await) {
+                                (Ok(local), Ok(state)) => (
+                                    Some(Catalog::new(local, state, scan_staging().await, &saved_order)),
+                                    scan_armada_tweaks_active(active_app).await,
+                                ),
+                                _ => (None, false),
+                            }
                         };
-                        StageReply::Committed {
-                            operation,
-                            result,
-                            sync_error,
-                            catalog,
-                            armada_tweaks_active,
+                        match recovery {
+                            Some((restored, failure)) => StageReply::UpgradeRecovery {
+                                restored, failure, catalog, armada_tweaks_active,
+                            },
+                            None => StageReply::Committed {
+                                operation, result, sync_error, catalog, armada_tweaks_active,
+                            },
                         }
                     }
                     _ => StageReply::Unknown,
@@ -1597,7 +1648,17 @@ impl Management {
             Ok(reply) => reply,
         };
         self.stage_pending = None;
+        self.stage_view = None;
         match reply {
+            StageReply::UpgradeRecovery { restored, failure, catalog, armada_tweaks_active } => {
+                self.catalog = catalog;
+                self.armada_tweaks_active = armada_tweaks_active;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = Some(failure);
+                self.notice = Notice::UpgradeRecovery { restored };
+                Some(BACK)
+            }
             StageReply::Prepared(Ok(plan)) => Some(self.accept_staged_plan(plan, frame_nr)),
             StageReply::Prepared(Err(err)) => {
                 self.notice = notice_for_stage_error(&err);
@@ -1889,6 +1950,13 @@ impl Management {
                         self.moved_row = self.selected?.id(self.catalog.as_ref()?);
                     }
                     match review.plan {
+                        PendingChange::ClearQuarantine(name) => {
+                            if !is_npu_protected(&name) && clear_plugin_quarantine(&name) {
+                                self.notice = Notice::QuarantineCleared;
+                            }
+                            self.suppress = true;
+                            ctx.request_repaint();
+                        }
                         PendingChange::Loader(plan) => {
                             self.launch(f, ctx, Some(plan));
                         }
@@ -2122,10 +2190,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        clear_plugin_quarantine(&plugin_name);
-                        self.suppress = true;
-                        ctx.request_repaint();
-                        return Some(Navigation::Focus(BACK));
+                        return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
                     }
                 } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
                     let info = if is_zh_cn() {
@@ -2174,10 +2239,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        clear_plugin_quarantine(&plugin_name);
-                        self.suppress = true;
-                        ctx.request_repaint();
-                        return Some(Navigation::Focus(BACK));
+                        return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
                     }
                 }
             }
@@ -3222,6 +3284,26 @@ mod hardening_tests {
 #[cfg(test)]
 mod health_and_rollback_tests {
     use super::*;
+
+    #[test]
+    fn quarantine_reset_review_starts_on_cancel_and_does_not_clear_other_plugins() {
+        let plugin = "Wave9B Quarantine Confirmation Fixture";
+        let sibling = "Wave9B Other Fixture";
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        for _ in 0..super::super::health_guard::MAX_CRASHES {
+            record_runtime_crash(plugin);
+            record_runtime_crash(sibling);
+        }
+        assert!(matches!(page.review_quarantine(plugin.into(), 8), Navigation::Focus(CANCEL)));
+        assert!(page.back(&mut section));
+        assert!(plugin_is_quarantined(plugin));
+        assert!(plugin_is_quarantined(sibling));
+        assert!(clear_plugin_quarantine(plugin));
+        assert!(plugin_is_quarantined(sibling));
+        assert!(clear_plugin_quarantine(sibling));
+    }
 
     #[test]
     fn health_guard_quarantine_isolates_crash_loop_and_resets_cleanly() {

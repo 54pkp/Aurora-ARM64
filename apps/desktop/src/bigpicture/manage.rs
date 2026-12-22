@@ -1026,6 +1026,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         heading(ui, f, &mut y, t!("Steam Cloud"));
         let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
         let pending = f.app.state.cloud_pending.contains(&id);
+        // The raw queue can include an unverified record. Only advertise a
+        // replay action for an item confirmed by the current account's engine.
+        let owned_pending = f.app.state.cloud_pending_owned.contains(&id);
         let global_on = f.app.prefs.cloud;
         let cloud_on = !snap.cloud_off;
         let mut checking = false;
@@ -1071,7 +1074,9 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
         let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
         let attention = notice.is_some();
-        let summary = if let Some(summary) = notice {
+        let summary = if owned_pending && !live {
+            t!("Offline saves are queued. Reconnect to reconcile before uploading.").to_string()
+        } else if let Some(summary) = notice {
             summary
         } else if !global_on {
             t!("Automatic Steam Cloud sync is off in Settings.").to_string()
@@ -1109,9 +1114,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     busy_message()
                 }
             };
+            let retry_check = report.as_ref().is_some_and(|r| !r.errors.is_empty() || r.review_changed);
+            let check_label = if retry_check { t!("Retry cloud verification") } else { t!("Refresh cloud files") };
             let (_, refresh) = button(
                 bp, ui, f, Id::unique(("bp-manage-cloud-check", id)), pos2(left, y), 0.0,
-                Some(icons::REFRESH), t!("Refresh cloud files"),
+                Some(icons::REFRESH), check_label,
                 if cloud_locked { Kind::Muted } else { Kind::Secondary }, None,
             );
             if refresh.activated {
@@ -1134,6 +1141,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 t!("Syncing…")
             } else if running {
                 t!("Close the game first.")
+            } else if owned_pending {
+                t!("Reconcile offline saves")
             } else {
                 t!("Sync now")
             };
@@ -1163,6 +1172,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     });
                 }
             }
+            let cloud_locked = cloud_locked || sync_hit.activated;
             let bx = r.right() + 16.0 * s;
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let (_, review_hit) = button(
@@ -1195,7 +1205,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 }
             }
             y += 88.0 * s;
-            if let Some(receipt) = client::cloud::latest_backup(id, f.app.state.steam_id) {
+            if let Some(app) = &owned && app.app_id == id
+                && f.app.state.phase == client::state::Phase::LoggedIn && !f.app.demo
+                && let Some(receipt) = client::cloud::latest_backup(id, f.app.state.steam_id) {
+                // Rollback is local; offline alone is not a reason to block it.
+                let rollback_locked = checking || syncing || launch_pending || op_busy || running
+                    || f.app.state.launching == Some(id) || f.app.state.restoring.is_some()
+                    || refresh.activated || sync_hit.activated;
                 let (_, restore_hit) = button(
                     bp,
                     ui,
@@ -1205,14 +1221,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     0.0,
                     Some(icons::REFRESH),
                     t!("Restore last rollback backup"),
-                    if cloud_locked { Kind::Muted } else { Kind::Secondary },
+                    if rollback_locked { Kind::Muted } else { Kind::Secondary },
                     None,
                 );
                 if restore_hit.activated {
-                    if cloud_locked {
-                        notify_locked(bp, f, cloud_locked_msg());
+                    if rollback_locked {
+                        notify_locked(bp, f, if running { t!("Close the game first.") } else { busy_message() });
                     } else {
-                        match client::cloud::restore_from_backup(&receipt) {
+                        match client::cloud::restore_backup_for_game(
+                            &receipt, f.app.state.steam_id, app, &g.install_dir, &f.app.local.steam_root,
+                        ) {
                             Ok(outcome) => {
                                 f.actions.push(extensions::Action::Toast(
                                     t!(

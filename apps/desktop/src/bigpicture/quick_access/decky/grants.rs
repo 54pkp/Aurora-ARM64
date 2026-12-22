@@ -199,10 +199,21 @@ fn clear_owner_taint(owner: u64) {
 }
 
 impl Scope {
+    /// Even a previously stored record must not silence a fresh high-impact
+    /// review. Keeping this check outside record_id lets owners still revoke
+    /// grants created by older versions of the host.
+    fn reusable(&self, method: &str, args: &[serde_json::Value]) -> bool {
+        use super::loader::standard::HostSafetyPolicy;
+        !HostSafetyPolicy::is_sensitive_method(method)
+            && !HostSafetyPolicy::is_non_readonly_getter(&self.name, method)
+            && ((!self.root && !matches!(self.name.as_str(), "Armada Control" | "Armada Store"))
+                || reviewed_session_read(self, method, args))
+    }
+
     /// True only for a record that binds exactly this owner, plugin identity
     /// and version, verified code fingerprint, method and canonical arguments.
     pub(super) fn allowed(&self, method: &str, args: &[serde_json::Value]) -> bool {
-        if self.preview_blocked() || is_owner_tainted(self.owner) {
+        if !self.reusable(method, args) || self.preview_blocked() || is_owner_tainted(self.owner) {
             return false;
         }
         let Some(id) = self.record_id(method, args) else {
@@ -227,7 +238,8 @@ impl Scope {
     /// Used to avoid offering "Always allow" for unbindable methods or
     /// arguments; the actual save revalidates everything under the lock.
     pub(super) fn bindable(&self, method: &str, args: &[serde_json::Value]) -> bool {
-        !self.preview_blocked() && !is_owner_tainted(self.owner) && self.record_id(method, args).is_some()
+        self.reusable(method, args) && !self.preview_blocked()
+            && !is_owner_tainted(self.owner) && self.record_id(method, args).is_some()
     }
 
     /// Re-verify live account, plugin identity, version, privilege level,
@@ -286,7 +298,7 @@ impl Scope {
         basis: u64,
         valid: impl Fn() -> bool,
     ) -> Result<Saved, RememberError> {
-        if self.preview_blocked() || is_owner_tainted(self.owner) {
+        if !self.reusable(method, args) || self.preview_blocked() || is_owner_tainted(self.owner) {
             return Err(RememberError::Failed);
         }
         let Some(id) = self.record_id(method, args) else {
@@ -697,22 +709,10 @@ pub(super) fn is_npu_plugin(name: &str) -> bool {
 }
 
 fn is_benign_npu_read_method(method: &str) -> bool {
-    if super::loader::standard::HostSafetyPolicy::is_forbidden_npu_write(method, &[]) {
-        return false;
-    }
-    let lower = method.to_ascii_lowercase();
-    if !lower.contains("update")
-        || lower.contains("power")
-        || lower.contains("clock")
-        || lower.contains("mode")
-        || lower.contains("profile")
-    {
-        return false;
-    }
-    const READ_PREFIXES: &[&str] = &[
-        "check_", "get_", "is_", "has_", "read_", "query_", "fetch_", "list_", "poll_", "load_",
-    ];
-    READ_PREFIXES.iter().any(|p| method.starts_with(p)) || lower.ends_with("_status")
+    // These are explicitly known Vela update/status names. This exception
+    // only permits ordinary review; it does not grant hardware access or
+    // session reuse. No general get_/check_ exception for NPU identifiers.
+    matches!(method, "check_npu_update" | "npu_update_status" | "get_npu_update_status")
 }
 
 #[allow(dead_code)]
@@ -726,42 +726,39 @@ pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
     has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
 }
 
-/// Explicit allowlist of read/polling methods eligible for in-view session
-/// reuse after explicit user approval ("Allow once"). Default-deny: every
-/// write, save, apply, patch, install, restart, sensitive, report, upgrade, or
-/// NPU method stays strictly one-shot on "Allow once".
+// Native inventory + the checked-in offline audit and arguments fixtures
+// identify these exact argument-free reads. get_initial_config and
+// get_panel_state have known side effects; check_updates may do network I/O.
+// Never infer read access from a name prefix, a page claim, or the word "get".
+const REVIEWED_SESSION_READS: &[(&str, &str, &[&str])] = &[
+    ("Armada Control", "0.1.0", &[
+        "get_installed_games", "get_compat_applied", "get_device_config",
+        "get_controller_config", "get_profiles_config", "get_experimental_config",
+        "get_about_config", "get_fans_state", "get_sleep_logs_status",
+    ]),
+    ("Armada Store", "0.2.0", &["get_catalog", "get_status"]),
+    ("Vela", "0.25.1", &["get_settings"]),
+];
+
+/// Coarse lookup for the runtime only. This predicate alone never grants.
 pub(super) fn is_read_poll_method(method: &str) -> bool {
-    if !valid_method(method) {
-        return false;
-    }
-    if super::loader::standard::HostSafetyPolicy::is_sensitive_method(method) {
-        return false;
-    }
-    const SNAKE_PREFIXES: &[&str] = &[
-        "get_", "list_", "read_", "query_", "poll_", "fetch_", "check_", "is_", "has_", "load_",
-    ];
-    if SNAKE_PREFIXES.iter().any(|prefix| method.starts_with(prefix)) {
-        return true;
-    }
-    const CAMEL_PREFIXES: &[&str] = &[
-        "get", "list", "read", "query", "poll", "fetch", "check", "is", "has", "load",
-    ];
-    if CAMEL_PREFIXES.iter().any(|prefix| {
-        method
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.as_bytes().first())
-            .is_some_and(u8::is_ascii_uppercase)
-    }) {
-        return true;
-    }
-    matches!(method, "game_state" | "update_state" | "dataset" | "status" | "state")
+    REVIEWED_SESSION_READS.iter().any(|(_, _, reads)| reads.contains(&method))
 }
 
-/// Ephemeral in-view approvals for read/poll methods. Never persisted to disk,
-/// cleared on panel close, context change, or explicit denial, and bound by
-/// the exact same cryptographic record id as persistent grants (account +
-/// plugin name + plugin version + api version + root + content digest + method
-/// + canonical JSON arguments).
+fn reviewed_session_read(scope: &Scope, method: &str, args: &[serde_json::Value]) -> bool {
+    // Legacy empty kwargs are normalized by the host before this layer.
+    // No variable poll argument is documented as irrelevant: do not discard
+    // timestamps, paths, account/app ids, object keys, or unknown arguments.
+    scope.api_version == 1 && args.is_empty()
+        && REVIEWED_SESSION_READS.iter().any(|&(name, version, reads)| {
+            name == scope.name && version == scope.version && reads.contains(&method)
+        })
+}
+
+/// Ephemeral, explicit "Trust for session" approvals for the exact reviewed
+/// method. Never seeded by "Allow once", never persisted, and invalidated by
+/// the owning view on context change/close/denial. The stable key binds owner,
+/// plugin identity/version/API/root, verified code, method and canonical args.
 #[derive(Default)]
 pub(super) struct SessionGrants {
     ids: BTreeSet<String>,
@@ -772,61 +769,42 @@ impl SessionGrants {
         Self { ids: BTreeSet::new() }
     }
 
-    pub(super) fn approve_read_poll(
-        &mut self,
-        scope: &Scope,
-        owner: u64,
-        plugin: &Plugin,
-        code: &str,
-        method: &str,
-        args: &[serde_json::Value],
-    ) -> bool {
-        if !is_read_poll_method(method)
-            || scope.preview_blocked()
-            || is_owner_tainted(owner)
+    fn verified_id(
+        scope: &Scope, owner: u64, plugin: &Plugin, code: &str,
+        method: &str, args: &[serde_json::Value],
+    ) -> Option<String> {
+        if !reviewed_session_read(scope, method, args)
+            || scope.preview_blocked() || is_owner_tainted(owner)
+            || plugin.status != Status::Loaded
+            || plugin.loaded_version.as_deref() != Some(scope.version.as_str())
             || !scope.matches_binding(owner, plugin, code)
         {
-            return false;
+            return None;
         }
-        let Some(id) = scope.record_id(method, args) else {
+        scope.record_id(method, args)
+    }
+
+    /// Invoke only for the native, explicitly selected session-trust action.
+    pub(super) fn approve_read_poll(
+        &mut self, scope: &Scope, owner: u64, plugin: &Plugin, code: &str,
+        method: &str, args: &[serde_json::Value],
+    ) -> bool {
+        let Some(id) = Self::verified_id(scope, owner, plugin, code, method, args) else {
             return false;
         };
-        if self.ids.contains(&id) {
-            return true;
-        }
-        if self.ids.len() >= MAX_SESSION_RECORDS {
-            return false;
-        }
-        self.ids.insert(id)
+        self.ids.contains(&id) || (self.ids.len() < MAX_SESSION_RECORDS && self.ids.insert(id))
     }
 
     pub(super) fn allowed_verified(
-        &self,
-        scope: &Scope,
-        owner: u64,
-        plugin: &Plugin,
-        code: &str,
-        method: &str,
-        args: &[serde_json::Value],
+        &self, scope: &Scope, owner: u64, plugin: &Plugin, code: &str,
+        method: &str, args: &[serde_json::Value],
     ) -> bool {
-        if !is_read_poll_method(method)
-            || scope.preview_blocked()
-            || is_owner_tainted(owner)
-            || !scope.matches_binding(owner, plugin, code)
-        {
-            return false;
-        }
-        let Some(id) = scope.record_id(method, args) else {
-            return false;
-        };
-        self.ids.contains(&id)
+        Self::verified_id(scope, owner, plugin, code, method, args)
+            .is_some_and(|id| self.ids.contains(&id))
     }
 
     pub(super) fn revoke_method(&mut self, scope: &Scope, method: &str, args: &[serde_json::Value]) -> bool {
-        let Some(id) = scope.record_id(method, args) else {
-            return false;
-        };
-        self.ids.remove(&id)
+        scope.record_id(method, args).is_some_and(|id| self.ids.remove(&id))
     }
 
     pub(super) fn clear(&mut self) {
@@ -1466,26 +1444,28 @@ mod tests {
         assert!(!s1.allowed("set_fan", &[json!(15)]));
         assert!(!s1.allowed("set_tdp", &[json!(16)]));
 
-        // Root permissions are recorded with the root flag for the UI warning.
-        let root_p = plugin("FanControl", Some("1.0"), true);
+        // Unreviewed root writes stay one-shot, even after an explicit request
+        // to remember. A separate audited read may be stored under its own key.
+        let root_p = plugin("Armada Control", Some("0.1.0"), true);
         let s_root = scope_at(&root, 7, &root_p, &code_a());
         let root_basis = s_root.epoch().unwrap();
-        assert_eq!(s_root.remember("set_fan", &[json!(50)], root_basis, || true), Ok(Saved::Added));
-        assert!(s_root.allowed("set_fan", &[json!(50)]));
+        assert_eq!(s_root.remember("set_fan", &[json!(50)], root_basis, || true), Err(RememberError::Failed));
+        assert!(!s_root.allowed("set_fan", &[json!(50)]));
+        assert_eq!(s_root.remember("get_fans_state", &[], root_basis, || true), Ok(Saved::Added));
         let entry = list_in(&root, 7)
             .unwrap()
             .into_iter()
-            .find(|e| e.method == "set_fan")
-            .expect("root record listed");
+            .find(|e| e.method == "get_fans_state")
+            .expect("root read record listed");
         assert!(entry.root);
-        assert_eq!(entry.version, "1.0");
+        assert_eq!(entry.version, "0.1.0");
     }
 
     #[test]
     fn cancelled_or_expired_remember_never_commits_or_wipes_existing_grants() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let s = scope_at(&root, 99, &p, &code_a());
         let basis = s.epoch().unwrap();
 
@@ -1519,7 +1499,7 @@ mod tests {
     fn stale_save_after_revoke_cannot_resurrect_permission() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let s = scope_at(&root, 99, &p, &code_a());
         let old_basis = s.epoch().unwrap();
 
@@ -1634,7 +1614,7 @@ mod tests {
     fn revoke_reload_and_fail_closed_on_tampering_or_untrusted_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let args = [json!(60)];
         let owner = 9901u64;
         let other_owner = 9902u64;
@@ -1650,7 +1630,7 @@ mod tests {
         assert_eq!(entries[0].name, "FanControl");
         assert_eq!(entries[0].version, "2.1");
         assert_eq!(entries[0].method, "set_fan");
-        assert!(entries[0].root);
+        assert!(!entries[0].root);
 
         assert!(revoke_in(&root, owner, &entries[0].id));
         assert!(!revoke_in(&root, owner, &entries[0].id));
@@ -1766,7 +1746,7 @@ mod tests {
     fn missing_record_revoke_is_a_barrier_and_deleted_store_cannot_restore_old_basis() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let s = scope_at(&root, 99, &p, &code_a());
         let old_basis = s.epoch().unwrap();
         assert_ne!(old_basis, 0);
@@ -1802,7 +1782,7 @@ mod tests {
     fn legacy_epoch_zero_store_is_compatible_but_an_old_basis_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let s = scope_at(&root, 99, &p, &code_a());
         let old_basis = s.epoch().unwrap();
 
@@ -1827,7 +1807,7 @@ mod tests {
     fn revoke_failure_is_distinguished_from_missing_record() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let owner = 9903u64;
         let s = scope_at(&root, owner, &p, &code_a());
         let basis = s.epoch().unwrap();
@@ -1853,7 +1833,7 @@ mod tests {
     fn failed_revoke_taints_owner_across_reopens_until_clean_revoke() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let owner_a = 9904u64;
         let owner_b = 9905u64;
         let sa = scope_at(&root, owner_a, &p, &code_a());
@@ -1962,7 +1942,7 @@ mod tests {
     fn remember_error_never_leaves_a_new_record() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
-        let p = plugin("FanControl", Some("2.1"), true);
+        let p = plugin("FanControl", Some("2.1"), false);
         let s = scope_at(&root, 99, &p, &code_a());
         let basis = s.epoch().unwrap();
         // A direct Remember caller (K09) that sees Err must not have a record.
@@ -2379,7 +2359,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
         let owner = 76561198000010004u64;
-        let p = plugin("Armada Control", Some("1.2.0"), true);
+        let p = plugin("Synthetic Fan Control", Some("1.2.0"), false);
         let s = scope_at(&root, owner, &p, &code_a());
 
         // Default deny for all mutating calls.
@@ -2405,105 +2385,81 @@ mod tests {
     }
 
     #[test]
-    fn session_read_poll_grants_bind_strictly_and_block_mutations_and_npu() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("config");
-        let owner_a = 76561198000010011u64;
-        let owner_b = 76561198000010012u64;
-
-        // Read/poll classification: default-deny for all mutating or NPU methods.
-        for allowed in [
-            "get_status",
-            "get_catalog",
-            "get_initial_config",
-            "get_fans_state",
-            "get_panel_state",
-            "get_settings",
-            "game_state",
-            "update_state",
-            "dataset",
-            "list_tasks",
-            "read_status",
-            "query_state",
-            "poll_telemetry",
+    fn wave9b_only_the_opted_in_verified_method_repeats_in_its_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let owner = 76561198000010011;
+        for (name, version, method, other) in [
+            ("Armada Control", "0.1.0", "get_fans_state", "get_profiles_config"),
+            ("Armada Store", "0.2.0", "get_status", "get_catalog"),
         ] {
-            assert!(is_read_poll_method(allowed), "{allowed}");
+            let plugin = plugin(name, Some(version), true);
+            let scope = scope_at(&root, owner, &plugin, &code_a());
+            let mut session = SessionGrants::new();
+            assert!(!session.allowed_verified(&scope, owner, &plugin, &code_a(), method, &[]));
+            assert!(session.approve_read_poll(&scope, owner, &plugin, &code_a(), method, &[]));
+            for _ in 0..100 {
+                assert!(session.allowed_verified(&scope, owner, &plugin, &code_a(), method, &[]));
+            }
+            assert_eq!(session.len(), 1);
+            assert!(!session.allowed_verified(&scope, owner + 1, &plugin, &code_a(), method, &[]));
+            assert!(!session.allowed_verified(&scope, owner, &plugin, &code_b(), method, &[]));
+            assert!(!session.allowed_verified(&scope, owner, &plugin, &code_a(), other, &[]));
+            for args in [vec![json!(1)], vec![json!({"app_id": 10})], vec![json!({"timestamp": 1})]] {
+                assert!(!session.allowed_verified(&scope, owner, &plugin, &code_a(), method, &args));
+                assert!(!session.approve_read_poll(&scope, owner, &plugin, &code_a(), method, &args));
+            }
+            let mut changed = plugin.clone();
+            changed.status = Status::Unknown;
+            assert!(!session.allowed_verified(&scope, owner, &changed, &code_a(), method, &[]));
+            changed = plugin.clone();
+            changed.loaded_version = None;
+            assert!(!session.allowed_verified(&scope, owner, &changed, &code_a(), method, &[]));
+            changed = plugin.clone();
+            changed.root = false;
+            assert!(!session.allowed_verified(&scope, owner, &changed, &code_a(), method, &[]));
+            changed = plugin.clone();
+            changed.api_version = Some(2);
+            assert!(!session.allowed_verified(&scope, owner, &changed, &code_a(), method, &[]));
+            changed = plugin.clone();
+            changed.version = Some("not-reviewed".into());
+            changed.loaded_version = changed.version.clone();
+            let later = scope_at(&root, owner, &changed, &code_a());
+            assert!(!session.approve_read_poll(&later, owner, &changed, &code_a(), method, &[]));
+            assert!(session.revoke_method(&scope, method, &[]));
+            assert!(!session.allowed_verified(&scope, owner, &plugin, &code_a(), method, &[]));
+            assert!(session.approve_read_poll(&scope, owner, &plugin, &code_a(), other, &[]));
+            session.clear();
+            assert!(!session.allowed_verified(&scope, owner, &plugin, &code_a(), other, &[]));
+            assert!(list_in(&root, owner).unwrap().is_empty());
         }
-        for blocked in [
-            "set_tdp",
-            "save_compat_applied",
-            "update_settings",
-            "apply_model",
-            "apply_npu_fg",
-            "patch_tweaks",
-            "check_updates",
-            "check_update",
-            "delete_profile",
-            "remove_shortcut",
-            "restart_decky",
-            "reset_config",
-            "kill_process",
-            "set_npu_power_mode",
-            "set_npu_profile",
-            "set_vela_service_enabled",
-            "get_npu_status",
-            "npu_update_status",
-        ] {
-            assert!(!is_read_poll_method(blocked), "{blocked}");
-        }
+    }
 
+    #[test]
+    fn wave9b_unknown_getters_and_privileged_calls_never_enter_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let owner = 76561198000010012;
+        let control = plugin("Armada Control", Some("0.1.0"), true);
+        let scope = scope_at(&root, owner, &control, &code_a());
+        let epoch = scope.epoch().unwrap();
         let mut session = SessionGrants::new();
-
-        // Armada Control, Armada Store, Vela, LSFG-VK + SGSR read/poll methods succeed in-session.
-        let lsfg = plugin("LSFG-VK + SGSR", Some("1.0.4"), true);
-        let lsfg_scope = scope_at(&root, owner_a, &lsfg, &code_a());
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
-        assert!(session.approve_read_poll(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
-        assert!(session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
-
-        // Strict binding checks: different owner, version, digest, plugin, method, or args -> DENY.
-        assert!(!session.allowed_verified(&lsfg_scope, owner_b, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
-        let lsfg_v2 = plugin("LSFG-VK + SGSR", Some("1.0.5"), true);
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg_v2, &code_a(), "get_panel_state", &[json!(0)]));
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_b(), "get_panel_state", &[json!(0)]));
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(70300)]));
-
-        // Mutating methods can NEVER be stored in SessionGrants.
-        assert!(!session.approve_read_poll(&lsfg_scope, owner_a, &lsfg, &code_a(), "update_settings", &[json!({})]));
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "update_settings", &[json!({})]));
-
-        // Vela game_state bound to exact game args.
-        let vela = plugin("Vela", Some("0.25.1"), true);
-        let vela_scope = scope_at(&root, owner_a, &vela, &code_a());
-        let args_70300 = vec![json!("70300"), json!("Default"), json!("")];
-        let args_400 = vec![json!("400"), json!("Default"), json!("")];
-        assert!(session.approve_read_poll(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
-        assert!(session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
-        assert!(!session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_400));
-
-        // Revoking one method removes only that entry; clear() wipes all session grants.
-        assert_eq!(session.len(), 2);
-        assert!(session.revoke_method(&lsfg_scope, "get_panel_state", &[json!(0)]));
-        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
-        assert!(session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
-        session.clear();
+        for method in [
+            "get_initial_config", "get_future_capability", "read_journal", "get_catalog",
+            "get_npu_status", "set_npu_profile", "set_vela_service_enabled", "set_tdp",
+            "run_as_root", "reboot", "switchToDesktop", "clearCache",
+            "stopSSHService", "set_ssh_enabled", "external_update", "check_updates",
+        ] {
+            assert!(!session.approve_read_poll(&scope, owner, &control, &code_a(), method, &[]), "{method}");
+            assert!(!session.allowed_verified(&scope, owner, &control, &code_a(), method, &[]));
+            assert!(!scope.bindable(method, &[]), "{method}");
+            assert_eq!(scope.remember(method, &[], epoch, || true), Err(RememberError::Failed));
+            assert!(!scope.allowed_verified(owner, &control, &code_a(), method, &[]));
+        }
         assert_eq!(session.len(), 0);
-        assert!(!session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
-
-        // Odin3 NPU Power 0.1.1 is always rejected even with a forged Scope.
         let npu = plugin("Odin3 NPU Power", Some("0.1.1"), true);
-        let forged_npu = Scope {
-            config_root: root.clone(),
-            check_preview: false,
-            owner: owner_a,
-            name: "Odin3 NPU Power".into(),
-            version: "0.1.1".into(),
-            api_version: 1,
-            root: true,
-            code: code_a(),
-        };
-        assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "get_status", &[]));
-        assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "set_npu_profile", &[json!("high")]));
+        assert!(scope_in(root.clone(), owner, &npu, &code_a(), false).is_none());
+        assert!(!session.approve_read_poll(&scope, owner, &npu, &code_a(), "get_fans_state", &[]));
     }
 
     #[test]
@@ -2540,29 +2496,35 @@ mod tests {
     }
 
     #[test]
-    fn universal_read_poll_prefixes_accept_v3_reads_and_block_mutations() {
-        for allowed in [
-            "fetch_profiles",
-            "check_ready",
-            "is_enabled",
-            "has_feature",
-            "load_config",
-            "getSettings",
-            "getState",
-            "getStatus",
-            "listApps",
-        ] {
-            assert!(is_read_poll_method(allowed), "expected {allowed} to be a read/poll method");
+    fn wave9b_legacy_high_impact_grant_cannot_replay_but_can_still_be_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let owner = 76561198000010013;
+        let p = plugin("Synthetic Plugin", Some("1.0"), false);
+        let scope = scope_at(&root, owner, &p, &code_a());
+        let epoch = scope.epoch().unwrap();
+        let id = scope.grant_id("stop_ssh", &[]).unwrap();
+        let legacy = json!({
+            "format": FORMAT_VERSION, "owner_tag": owner_hash(owner), "epoch": epoch,
+            "records": [{"id": id, "name": p.name, "version": "1.0",
+                         "api_version": 1, "root": false, "code": code_a(), "method": "stop_ssh"}]
+        });
+        fs::write(owner_path(&root, owner), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(list_in(&root, owner).unwrap().len(), 1);
+        assert!(!scope.bindable("stop_ssh", &[]));
+        assert!(!scope.allowed_verified(owner, &p, &code_a(), "stop_ssh", &[]));
+        assert_eq!(scope.revoke_method_outcome("stop_ssh", &[]), RevokeOutcome::Removed);
+        assert!(list_in(&root, owner).unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_method_hint_never_assumes_a_prefix_is_read_only() {
+        for method in ["get_fans_state", "get_catalog", "get_settings", "get_status"] {
+            assert!(is_read_poll_method(method), "{method}");
         }
-        for blocked in [
-            "get_delete_all",
-            "check_update",
-            "fetch_upload_report",
-            "setSettings",
-            "deleteApps",
-            "set_npu_power_mode",
-        ] {
-            assert!(!is_read_poll_method(blocked), "expected {blocked} to be blocked");
+        for method in ["load_config", "getPanelState", "fetch_profiles", "get_initial_config",
+                       "get_delete_all", "check_update", "set_npu_power_mode"] {
+            assert!(!is_read_poll_method(method), "{method}");
         }
     }
 }

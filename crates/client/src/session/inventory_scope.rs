@@ -5,6 +5,7 @@ use std::{future::Future, pin::Pin, sync::{Arc, Weak}};
 
 #[derive(Default)]
 pub(super) struct Scope {
+    owner: SteamId,
     ticket: Option<Arc<()>>,
     wallet: Arc<()>,
     work: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -12,6 +13,13 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn ready(&mut self, owner: SteamId, sink: &Sink) {
+        if self.owner != owner {
+            // Retire the previous identity, even during the online -> signed-out gap.
+            // Do not drop/replay a POST already in flight.
+            self.ticket = None;
+            self.wallet = Arc::new(());
+            self.owner = owner;
+        }
         if owner == 0 || self.work.is_some() {
             return;
         }
@@ -36,8 +44,14 @@ impl Scope {
                 }
                 ticket
             }
-            Command::SendTradeOffer { ticket, .. } | Command::CancelListing { ticket, .. }
-            | Command::CancelBuyOrder { ticket, .. } => ticket,
+            Command::SendTradeOffer { ticket, partner, give, take, .. } => {
+                if *partner == 0 || *partner == self.owner || (give.is_empty() && take.is_empty()) {
+                    return true;
+                }
+                ticket
+            }
+            Command::CancelListing { listing_id: 0, .. } | Command::CancelBuyOrder { order_id: 0, .. } => return true,
+            Command::CancelListing { ticket, .. } | Command::CancelBuyOrder { ticket, .. } => ticket,
             _ => return false,
         };
         link != Link::Online || !self.ticket.as_ref().is_some_and(|k| Arc::ptr_eq(k, key))
@@ -67,6 +81,44 @@ impl Scope {
 mod tests {
     use super::*;
     use std::task::{Context, Waker};
+
+    #[test]
+    fn wave9b_noop_offers_and_signed_out_tickets_cannot_start_work() {
+        let sink: Sink = Arc::new(|_| {});
+        let mut s = Scope::default();
+        s.ready(7, &sink);
+        let ticket = s.ticket.as_ref().unwrap().clone();
+        let previous_wallet = s.wallet();
+        let empty = Command::SendTradeOffer { ticket: ticket.clone(), partner: 8, token: None,
+            message: String::new(), give: vec![], take: vec![] };
+        assert!(s.rejects(&empty, Link::Online, Some(1)));
+        assert!(s.rejects(&Command::CancelListing { ticket: ticket.clone(), listing_id: 0 }, Link::Online, None));
+        let valid = Command::CancelBuyOrder { ticket, order_id: 8 };
+        s.ready(0, &sink);
+        assert!(previous_wallet.upgrade().is_none());
+        assert!(s.rejects(&valid, Link::Online, Some(1)));
+        s.ready(8, &sink);
+        assert!(s.rejects(&valid, Link::Online, Some(1)));
+        assert!(s.work.is_none());
+    }
+
+    #[test]
+    fn wave9b_fee_retry_reads_only_the_exact_current_quote() {
+        let mut state = crate::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Wallet { currency: 1, balance: 0, pending: 0 });
+        let quote = |fee_rules| Event::MarketPrice {
+            app_id: 51, hash_name: "fixture".into(), full: true,
+            result: Ok(model::MarketPrice { currency: 1, fee_rules, ..Default::default() }),
+        };
+        state.apply(&quote(None));
+        assert!(state.market_fee_rules(51, "fixture").is_none());
+        state.apply(&quote(Some(Default::default()))); // synthetic read result, no write command
+        assert!(state.market_fee_rules(51, "fixture").is_some());
+        assert!(state.market_fee_rules(52, "fixture").is_none());
+        state.apply(&Event::Wallet { currency: 23, balance: 0, pending: 0 });
+        assert!(state.market_fee_rules(51, "fixture").is_none());
+    }
 
     #[test]
     fn inventory_write_ticket_only_once_even_after_an_uncertain_reply() {

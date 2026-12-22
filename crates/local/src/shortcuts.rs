@@ -25,6 +25,44 @@ fn read_shortcut_vdf(path: &Path) -> Option<Vec<u8>> {
     ((bytes.len() as u64) <= MAX_SHORTCUT_VDF_BYTES).then_some(bytes)
 }
 
+/// Metadata attribution only. Neither ownership nor a matching row authorizes
+/// executing its target. A Steam/VDF row remains user-controlled even when
+/// a plugin publishes the same title, path or numeric id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutOrigin {
+    UserCreated,
+    Unattributed,
+    Plugin { source_plugin: String, desktop_entry: String },
+}
+
+impl ShortcutOrigin {
+    pub fn owned_by(&self, plugin: &str) -> bool {
+        !plugin.is_empty()
+            && matches!(self, Self::Plugin { source_plugin, .. } if source_plugin == plugin)
+    }
+}
+
+/// Update a library projection, never a VDF. In particular, a row which could
+/// not be attributed to its publisher is not eligible for cleanup.
+pub fn retain_after_plugin_removal<T>(
+    rows: &mut Vec<T>, plugin: &str, origin_of: impl Fn(&T) -> ShortcutOrigin,
+) -> usize {
+    let before = rows.len();
+    rows.retain(|row| !origin_of(row).owned_by(plugin));
+    before - rows.len()
+}
+
+/// Replace one publisher's *metadata* snapshot on reload. All other sources
+/// retain their rows and display order; an absent or mismatched tag grants
+/// neither ownership nor an executable launch capability.
+pub fn refresh_plugin_metadata<T>(
+    view: &mut Vec<(T, ShortcutOrigin)>, plugin: &str,
+    snapshot: impl IntoIterator<Item = (T, ShortcutOrigin)>,
+) {
+    retain_after_plugin_removal(view, plugin, |(_, origin)| origin.clone());
+    view.extend(snapshot.into_iter().filter(|(_, origin)| origin.owned_by(plugin)));
+}
+
 /// One non-Steam game from Steam's list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shortcut {
@@ -532,6 +570,22 @@ mod tests {
             data.extend([0, 8, 8, 8]);
             assert_eq!(super::parse(&data)[0].app_id, expected);
         }
+    }
+
+    #[test]
+    fn reload_keeps_same_named_user_other_plugin_and_unattributed_rows() {
+        use super::{refresh_plugin_metadata, retain_after_plugin_removal, ShortcutOrigin::*};
+        let plugin = |name: &str| Plugin { source_plugin: name.into(), desktop_entry: "same.desktop".into() };
+        let mut rows = vec![("same", UserCreated), ("same", Unattributed), ("same", plugin("Store"))];
+        let original = rows.clone();
+        for _ in 0..2 {
+            refresh_plugin_metadata(&mut rows, "Emulation", [
+                ("same", plugin("Emulation")), ("wrong owner", plugin("Store")), ("missing", Unattributed),
+            ]);
+            assert_eq!(rows.len(), 4);
+        }
+        assert_eq!(retain_after_plugin_removal(&mut rows, "Emulation", |(_, origin)| origin.clone()), 1);
+        assert_eq!(rows, original);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Keyboard and explicit game-window selection in the private compositor.
 //! Validate focus, ownership and compositor peer before acting. No titles
 //! or process environments leave the worker.
-use super::{Result, ipc};
+use super::{Result, focus, ipc};
 #[cfg(target_os = "linux")]
 pub(crate) use super::focus::restore_game_focus_via_sway;
 use serde_json::Value;
@@ -227,14 +227,7 @@ fn floating_placement_from_tree(
 }
 
 fn in_game_scope(cgroup: &str, app: u32, owner: u32) -> bool {
-    if app == 0 || owner <= 1 {
-        return false;
-    }
-    let scope = format!("app-aurora-game{app}-{owner}.scope");
-    cgroup
-        .lines()
-        .filter_map(|s| s.strip_prefix("0::/"))
-        .any(|s| s.split('/').any(|part| part == scope))
+    focus::in_game_scope(cgroup, app, owner)
 }
 
 fn private_session_owner_allowed(
@@ -361,6 +354,8 @@ pub(crate) struct GameWindowSwitch {
     compositor: i32,
     from: OwnedWindow,
     to: OwnedWindow,
+    release: Option<focus::View>,
+    promote: bool,
 }
 
 // An exclusive layer-shell drawer may retain keyboard focus while the seat's
@@ -406,45 +401,56 @@ fn switch_focus_id(tree: &Value) -> Option<u64> {
 fn owned_window_switch(
     tree: &Value, app_id: u32, compositor: i32, started: impl Fn(u32) -> Option<u64>,
 ) -> Option<GameWindowSwitch> {
-    fn collect(node: &Value, started: &impl Fn(u32) -> Option<u64>, out: &mut Vec<OwnedWindow>) {
-        let shell = match node["shell"].as_str() {
-            Some("xdg_shell") => Some(TargetShell::Wayland),
-            Some("xwayland") => Some(TargetShell::XWayland),
-            _ => None,
-        };
-        if let Some(shell) = shell
-            && matches!(node["type"].as_str(), Some("con" | "floating_con"))
-            && node["app_id"] != "SteamInRust"
-            && matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1 | 2))
-            && node["rect"]["width"].as_u64().is_some_and(|w| w >= 44)
-            && node["rect"]["height"].as_u64().is_some_and(|h| h >= 44)
-            && !node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
-            && !node["window_properties"]["transient_for"].as_u64().is_some_and(|n| n != 0)
-            && !matches!(node["window_properties"]["window_type"].as_str(), Some("dialog" | "splash" | "utility"))
-            && let Some(con) = node["id"].as_u64().filter(|&n| n > 0 && n <= i32::MAX as u64)
-            && let Some(pid) = node["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|&pid| pid > 1)
-            && let Some(stamp) = started(pid)
-        {
-            out.push(OwnedWindow { view: View { con, pid, shell }, started: stamp });
-        }
-        for list in ["nodes", "floating_nodes"] {
-            for child in node[list].as_array().into_iter().flatten() {
-                collect(child, started, out);
-            }
-        }
+    fn workspace_of<'a>(node: &'a Value, ws: &'a Value, id: u64) -> Option<&'a Value> {
+        let ws = if node["type"] == "workspace" { node } else { ws };
+        if node["id"].as_u64() == Some(id) { return Some(ws); }
+        ["nodes", "floating_nodes"].into_iter()
+            .flat_map(|key| node[key].as_array().into_iter().flatten())
+            .find_map(|child| workspace_of(child, ws, id))
     }
-
     let active = switch_focus_id(tree)?;
+    let workspace = workspace_of(tree, tree, active)?;
+    let mut stack = vec![workspace];
     let mut windows = Vec::new();
-    collect(tree, &started, &mut windows);
-    windows.sort_unstable_by_key(|w| w.view.con);
-    if windows.len() < 2 || windows.windows(2).any(|p| p[0].view.con == p[1].view.con) {
+    let mut home = None;
+    let mut release = None;
+    while let Some(node) = stack.pop() {
+        for key in ["nodes", "floating_nodes"] {
+            stack.extend(node[key].as_array().into_iter().flatten());
+        }
+        let Some(v) = focus::View::from(node) else { continue };
+        let shell = match node["shell"].as_str() {
+            Some("xdg_shell") => TargetShell::Wayland,
+            Some("xwayland") => TargetShell::XWayland,
+            _ => continue,
+        };
+        let view = View { con: v.id, pid: v.pid, shell };
+        if v.pid == std::process::id() && shell == TargetShell::Wayland
+            && node["type"] == "con" && node["app_id"] == "SteamInRust"
+        {
+            if home.replace(OwnedWindow { view, started: 0 }).is_some() { return None; }
+        } else {
+            let Some(role) = focus::surface_role(node) else { continue };
+            if focus::steam_app_id(node).is_some_and(|id| id != app_id) { continue; }
+            let Some(stamp) = started(v.pid) else { continue };
+            windows.push((OwnedWindow { view, started: stamp }, role));
+        }
+        if node["fullscreen_mode"] == 1 && release.replace(v).is_some() { return None; }
+    }
+    windows.sort_unstable_by_key(|(w, _)| w.view.con);
+    if windows.len() < 2 || windows.windows(2).any(|p| p[0].0.view.con == p[1].0.view.con) {
         return None;
     }
-    let index = windows.iter().position(|w| w.view.con == active)?;
-    Some(GameWindowSwitch {
-        app_id, compositor, from: windows[index], to: windows[(index + 1) % windows.len()],
-    })
+    let (from, index) = if let Some(home) = home.filter(|h| h.view.con == active) {
+        (home, 0)
+    } else {
+        let i = windows.iter().position(|(w, _)| w.view.con == active)?;
+        (windows[i].0, (i + 1) % windows.len())
+    };
+    let (to, role) = windows[index];
+    Some(GameWindowSwitch { app_id, compositor, from, to,
+        release: release.filter(|v| v.id != to.view.con), promote: role == focus::SurfaceRole::Main })
+
 }
 
 fn owned_window_start(pid: u32, app_id: u32) -> Option<u64> {
@@ -497,9 +503,21 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
             let fresh = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
                 owned_window_start(pid, plan.app_id)
             });
-            if fresh != Some(plan) || cancelled.load(Ordering::Acquire)
-                || !ipc::focus_owned_window(&mut socket, plan.to.view.con).await?
-            {
+            if fresh != Some(plan) || cancelled.load(Ordering::Acquire) { return Ok(false); }
+            if let Some(cover) = plan.release {
+                if !ipc::lower_fullscreen(&mut socket, cover).await? { return Ok(false); }
+                let tree = ipc::window_tree(&mut socket).await?;
+                let again = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
+                    owned_window_start(pid, plan.app_id)
+                });
+                // Disabling fullscreen can itself focus the desired surface.
+                // Never silently retarget if the focus or process generation changed.
+                if !again.is_some_and(|p| p.release.is_none() && (p.from == plan.to
+                    || (p.from == plan.from && p.to == plan.to && p.promote == plan.promote)))
+                { return Ok(false); }
+            }
+            let target = focus::View { id: plan.to.view.con, pid: plan.to.view.pid };
+            if cancelled.load(Ordering::Acquire) || !ipc::present_owned(&mut socket, target, plan.promote).await? {
                 return Ok::<_, Box<dyn std::error::Error>>(false);
             }
             let tree = ipc::window_tree(&mut socket).await?;
@@ -662,6 +680,7 @@ mod tests {
             "id": 70, "type": "workspace", "focus": [11, 12, 13],
             "nodes": [view(11, 101, false, 300), other.clone(), unrelated.clone()],
         }]});
+        layer_focus["nodes"][0]["nodes"][0]["fullscreen_mode"] = json!(1);
         assert_eq!(owned_window_switch(&layer_focus, 440, 7, candidate), Some(plan));
         layer_focus["nodes"][0]["focus"] = json!([13, 11, 12]);
         assert!(owned_window_switch(&layer_focus, 440, 7, candidate).is_none());
@@ -675,6 +694,48 @@ mod tests {
         ] {
             assert!(owned_window_switch(&tree, 440, 7, candidate).is_none());
         }
+    }
+
+    #[test]
+    fn w9a_menu_switches_from_fullscreen_home_then_between_only_this_launch() {
+        let home = json!({"id":5,"pid":std::process::id(),"type":"con","shell":"xdg_shell",
+            "app_id":"SteamInRust","focused":true,"fullscreen_mode":1});
+        let small = json!({"id":9,"pid":1479192,"type":"floating_con","shell":"xdg_shell",
+            "app_id":"steam_app_210970","focused":false,"fullscreen_mode":0,"visible":false,
+            "rect":{"width":344,"height":372}});
+        let mut main = small.clone();
+        main["id"] = json!(10);
+        main["shell"] = json!("xwayland");
+        main["app_id"] = Value::Null;
+        main["window_properties"] = json!({"class":"steam_app_210970","window_type":"normal"});
+        main["rect"] = json!({"width":1728,"height":972});
+        let mut other = small.clone();
+        other["id"] = json!(7);
+        other["pid"] = json!(400);
+        let mut wrong = main.clone();
+        wrong["id"] = json!(8);
+        wrong["window_properties"]["class"] = json!("steam_app_551730");
+        let check = |pid| (pid == 1479192).then_some(208);
+        let mut tree = json!({"type":"root","nodes":[{"type":"workspace","nodes":[home],
+            "floating_nodes":[main,wrong,other,small]}]});
+        let first = owned_window_switch(&tree, 210970, 77, check).unwrap();
+        assert_eq!((first.from.view.con, first.to.view.con, first.promote), (5,9,false));
+        assert_eq!(first.release, Some(focus::View {id:5,pid:std::process::id()}));
+        let ws = &mut tree["nodes"][0];
+        ws["nodes"][0]["fullscreen_mode"] = json!(0);
+        ws["nodes"][0]["focused"] = json!(false);
+        ws["floating_nodes"][3]["focused"] = json!(true);
+        let second = owned_window_switch(&tree,210970,77,check).unwrap();
+        assert_eq!((second.from.view.con, second.to.view.con, second.promote), (9,10,true));
+        assert!(second.release.is_none());
+        let ws = &mut tree["nodes"][0];
+        ws["floating_nodes"][3]["focused"] = json!(false);
+        ws["floating_nodes"][0]["focused"] = json!(true);
+        ws["floating_nodes"][0]["fullscreen_mode"] = json!(1);
+        let back = owned_window_switch(&tree,210970,77,check).unwrap();
+        assert_eq!(back.to.view.con,9);
+        assert_eq!(back.release,Some(focus::View {id:10,pid:1479192}));
+        assert!(owned_window_switch(&tree,551730,77,check).is_none());
     }
 
     #[test]

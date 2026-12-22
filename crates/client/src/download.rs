@@ -937,7 +937,9 @@ pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus 
         download_total: p.download_total.load(Ordering::Relaxed),
         disk_done: p.disk_done.load(Ordering::Relaxed),
         disk_total: p.disk_total.load(Ordering::Relaxed),
-        speed: if paused || matches!(phase, depot::Phase::Done) { 0 } else { speed },
+        // The moving-average window can outlive the transfer; checking
+        // locally reused blocks or publishing must never look like network I/O.
+        speed: if !paused && phase == depot::Phase::Downloading { speed } else { 0 },
         paused,
         error: None,
         reused: p.bytes_reused.load(Ordering::Relaxed),
@@ -1575,6 +1577,21 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave9_local_reuse_and_publication_never_inflate_network_rate() {
+        let p = depot::Progress::default();
+        p.bytes_reused.store(8192, Ordering::Relaxed);
+        for phase in [depot::Phase::Preparing, depot::Phase::Checking, depot::Phase::Finishing, depot::Phase::Done] {
+            p.set_phase(phase);
+            let d = status(7, &p, 99);
+            assert_eq!((d.reused, d.speed, d.downloaded), (8192, 0, 0));
+        }
+        p.set_phase(depot::Phase::Downloading);
+        assert_eq!(status(7, &p, 99).speed, 99);
+        p.paused.store(true, Ordering::Relaxed);
+        assert_eq!(status(7, &p, 99).speed, 0);
+    }
 
     #[test]
     fn manifest_code_preserves_successful_zero_and_nonzero_replies() {

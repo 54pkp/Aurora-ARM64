@@ -1,5 +1,5 @@
-//! Native Wayland only. Temporarily remove the unfocused launcher from a
-//! proven, equal split. Never target a game or infer ownership from a title.
+//! Verify owned Wayland/XWayland presentation plans and manage temporary
+//! native split parking. Never infer launch ownership from a title or app ID.
 //!
 //! The parked launcher stays on a private workspace until the game's launch
 //! scope is gone. Focus changes, dialogs and output layout changes may all
@@ -10,6 +10,79 @@
 use super::{STARTUP, View, Watch, eligible, eligible_known_launcher};
 use serde_json::Value;
 use std::time::Instant;
+
+/// Only the exact Home discovered alongside this owned target can be lowered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct Presentation {
+    pub(in super::super) home: View,
+    pub(in super::super) lower_home: bool,
+    pub(in super::super) target: View,
+}
+
+impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
+    pub(in super::super) fn presentation(&self, root: &Value, reason: super::Reason) -> Option<Presentation> {
+        let game = reason.game();
+        let role = reason.role()?;
+        let own = self.still_owned(game)?;
+        if own.applied == Some(role) { return None; }
+
+        let mut target_ws = None;
+        let mut duplicate = false;
+        let mut focused = None;
+        super::visit_scene(root, None, &mut |ws, node| {
+            if super::View::from(node) == Some(game) {
+                duplicate |= target_ws.is_some();
+                target_ws = ws;
+            }
+            if node["focused"] == true {
+                duplicate |= focused.is_some();
+                focused = Some((ws, node));
+            }
+        });
+        let ws = target_ws?;
+        if duplicate || !matches!(ws["output"].as_str(), Some("DSI-1" | "HEADLESS-1")) {
+            return None;
+        }
+        let mut home = None;
+        let mut target = false;
+        let mut valid = true;
+        super::visit_scene(ws, None, &mut |_, node| {
+            let Some(v) = View::from(node) else { valid = false; return };
+            if v == game {
+                target = super::owned_role(node, &own.process, self.launcher) == Some(role)
+                    && node["fullscreen_mode"] == 0;
+            } else if v.pid == self.launcher {
+                valid &= eligible_known_launcher(node) && node["shell"] == "xdg_shell"
+                    && node["app_id"] == self.launcher_app_id();
+                valid &= home.replace((v, node["fullscreen_mode"] == 1)).is_none();
+            } else {
+                // An inert, unfocused 1x1 window may predate the event socket.
+                // Ignoring it does not grant permission to target its process.
+                if node["focused"] != true && node["fullscreen_mode"] == 0 && super::is_placeholder_surface(node) {
+                    return;
+                }
+                let other = if self.mapped.contains_key(&v.id) {
+                    self.still_owned(v).map(|w| w.process.clone())
+                } else {
+                    (self.identify)(v.pid)
+                };
+                valid &= other.is_some_and(|p| p.scope == own.process.scope && (
+                    p.console || super::is_placeholder_surface(node) ||
+                    super::owned_role(node, &p, self.launcher).is_some_and(|r| {
+                        role != super::SurfaceRole::Launcher || r != super::SurfaceRole::Main
+                    })
+                ));
+            }
+        });
+        let (home, lower_home) = home?;
+        let foreground = focused.map_or(ws["focused"] == true, |(other_ws, node)| {
+            other_ws.is_some_and(|w| std::ptr::eq(w, ws)) && node["visible"] != false
+                && View::from(node).is_some_and(|v| v == home || self.still_owned(v)
+                    .is_some_and(|w| w.process.scope == own.process.scope))
+        });
+        (valid && target && foreground).then_some(Presentation { home, lower_home, target: game })
+    }
+}
 
 const PARK: &str = "9001";
 const MAX_DIALOGS: usize = 2;

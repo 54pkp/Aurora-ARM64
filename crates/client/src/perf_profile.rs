@@ -1107,22 +1107,22 @@ pub fn export_env(
     build_runtime_env(profile, existing_env)
 }
 
-const RUNTIME_OVERRIDE_KEYS: &[&str] = &[
-    "DXVK_FRAME_RATE",
-    "WINE_FULLSCREEN_FSR",
-    "WINE_FULLSCREEN_FSR_STRENGTH",
-    "WINE_FULLSCREEN_INTEGER_SCALING",
-    "MESA_VK_WSI_PRESENT_MODE",
-];
-
-/// Remove any stale performance-profile overrides (`AURORA_PERF_*` and profile-managed
-/// scaling/tearing variables) from an environment map when switching games or returning
-/// to Home, while leaving Auto-HDR, plugin, and NPU power keys untouched.
+/// Only Aurora's own markers can be identified by name. DXVK, Wine and
+/// MangoHud keys may be set by the launcher/user and must not be guessed at.
 pub fn clear_runtime_overrides(env: &mut BTreeMap<String, String>) {
-    env.retain(|key, _| {
-        is_protected_env_key(key)
-            || (!key.starts_with("AURORA_PERF_") && !RUNTIME_OVERRIDE_KEYS.contains(&key.as_str()))
-    });
+    env.retain(|key, _| !MANAGED_AURORA_PERF_KEYS.contains(&key.as_str()));
+}
+
+/// Immutable pre-launch environment. A merged child environment is never
+/// the starting point for the next game; no undo-by-key heuristic is needed.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeEnvBaseline(BTreeMap<String, String>);
+
+impl From<BTreeMap<String, String>> for RuntimeEnvBaseline {
+    fn from(mut inherited: BTreeMap<String, String>) -> Self {
+        clear_runtime_overrides(&mut inherited);
+        Self(inherited)
+    }
 }
 
 /// Produce a clean launch environment by cloning `baseline` and applying only the
@@ -1139,18 +1139,15 @@ pub fn merge_runtime_env(
     merged
 }
 
-/// Transition runtime overrides when switching to `next_app` (or returning to Home
-/// with `None`): strips any previous game's `AURORA_PERF_*` overrides from `baseline`
-/// and applies only `next_app`'s active profile (or Global when returning to Home).
+/// Rebuild the next game (or Home) from the original launcher environment.
+/// A previous game's generated MangoHud configuration, Wine scaling and frame
+/// cap cannot leak; explicit values in the inherited environment survive.
 pub fn transition_runtime_env(
     store: &ProfileStore,
     next_app: Option<AppId>,
-    baseline: &BTreeMap<String, String>,
+    baseline: &RuntimeEnvBaseline,
 ) -> BTreeMap<String, String> {
-    let mut clean_base = baseline.clone();
-    clear_runtime_overrides(&mut clean_base);
-    let active = store.active_profile(next_app);
-    merge_runtime_env(&active, &clean_base)
+    merge_runtime_env(&store.active_profile(next_app), &baseline.0)
 }
 
 // ---- Launch Command application & Linux MangoHud discovery ----
@@ -1287,9 +1284,13 @@ pub fn apply_profile_to_command_with(
     mangohud_libs: &[PathBuf],
     mangohud_layer_dir: Option<&Path>,
 ) {
-    let existing = effective_command_env(cmd, base_env);
-    let framegen_active = has_active_framegen(&existing) || command_has_framegen_wrapper(cmd);
-    let overrides = build_runtime_env_with_framegen(profile, &existing, framegen_active);
+    // Each launcher path builds a new Command. Capture its original, user-owned
+    // environment before overlaying this game's preferences; never modify the
+    // parent process or reuse an environment derived for a previous launch.
+    let baseline = RuntimeEnvBaseline::from(effective_command_env(cmd, base_env));
+    let existing = &baseline.0;
+    let framegen_active = has_active_framegen(existing) || command_has_framegen_wrapper(cmd);
+    let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active);
 
     // Always clear any managed AURORA_PERF_* marker that is not active for this
     // launch so resetting/disabling a setting never leaves stale vars behind.
@@ -1366,6 +1367,33 @@ mod tests {
         cmd.get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
             .collect()
+    }
+
+    #[test]
+    fn w9a_scope_change_restores_user_environment_and_discards_game_only_overrides() {
+        let original = BTreeMap::from([
+            ("DXVK_FRAME_RATE".to_owned(), "57".to_owned()),
+            ("MANGOHUD_CONFIG".to_owned(), "position=top-left".to_owned()),
+            ("MESA_VK_WSI_PRESENT_MODE".to_owned(), "fifo".to_owned()),
+            ("ENABLE_LSFG_VK".to_owned(), "0".to_owned()),
+            ("DXVK_HDR".to_owned(), "1".to_owned()),
+        ]);
+        let baseline = RuntimeEnvBaseline::from(original.clone());
+        let mut store = ProfileStore::default();
+        store.set_use_per_game_profile(77, true);
+        store.update_active(Some(77), |profile| {
+            profile.fps_limit = FpsLimit::Fps40;
+            profile.allow_tearing = true;
+            profile.scaling_filter = ScalingFilter::Fsr;
+            profile.sharpness = 5;
+        });
+        let game = transition_runtime_env(&store, Some(77), &baseline);
+        assert_eq!(game["DXVK_FRAME_RATE"], "57");
+        assert!(game.contains_key("MANGOHUD") && game.contains_key("WINE_FULLSCREEN_FSR"));
+        assert_ne!(game["MANGOHUD_CONFIG"], original["MANGOHUD_CONFIG"]);
+        for next in [Some(88), None] {
+            assert_eq!(transition_runtime_env(&store, next, &baseline), original);
+        }
     }
 
     #[test]

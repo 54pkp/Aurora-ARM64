@@ -621,6 +621,7 @@ pub struct Overlay {
     recording_status: Option<(String, bool)>,
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
     last_toast_sig: Vec<(String, String, u64)>,
+    last_achievement_visible: bool,
 }
 
 impl Drop for Overlay {
@@ -742,6 +743,7 @@ impl Overlay {
             recording_toolbar_open: false,
             recording_status: None,
             last_toast_sig: Vec::new(),
+            last_achievement_visible: false,
         }
     }
 
@@ -864,6 +866,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
+        self.last_achievement_visible = false;
         self.notes_app = None;
         self.notes_steam_id = 0;
         self.notes_doc = None;
@@ -989,6 +992,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
+        self.last_achievement_visible = false;
         self.retire_game_tools();
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -1164,7 +1168,11 @@ impl Overlay {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            if !suspended && crate::odin_sway::text_target::restore_game_focus_via_sway(self.game.map(|(id, _)| id)) {
+            if !suspended && let Some((id, _)) = self.game.filter(|(id, _)| *id != 0)
+                && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
+                // The Sway matcher checks both tiled and floating containers by ID
+                // and process. If ambiguous, do not fall back to a stale native handle.
+                let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(id));
                 return;
             }
         }
@@ -1413,6 +1421,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
+        self.last_achievement_visible = false;
         // Preserve the running game, hotkeys, and controller routing while isolating
         // per-account notes and overlay panel state.
         self.notes_app = None;
@@ -1951,6 +1960,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.open = false;
         s.set_open(false);
     }
+    let mut close_owned_renderer = false;
     if let Some(open) = res.opened {
         match session_isolation::evaluate_renderer_toggle(current, origin_app, enabled, open) {
             session_isolation::ToggleDecision::Allow => {
@@ -1961,12 +1971,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 app.overlay.game_window = 0;
             }
             session_isolation::ToggleDecision::Close => {
-                if app.overlay.open {
-                    release_overlay_focus(&s.ctx, true);
+                // A late close from an old renderer must not focus any other game.
+                close_owned_renderer = renderer_close_returns_focus(app.overlay.open, current, origin_app);
+                if close_owned_renderer {
+                    app.overlay.focused = true;
+                    app.overlay.game_window = 0;
                 }
-                app.overlay.open = false;
-                app.overlay.focused = true;
-                app.overlay.game_window = 0;
             }
             session_isolation::ToggleDecision::Ignore(reason) => {
                 tracing::debug!("renderer overlay toggle rejected: {}", reason.message());
@@ -1974,7 +1984,14 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }
         }
     }
+    if close_owned_renderer {
+        app.overlay.close();
+    }
     deliver_capture(app, ctx, origin_app, res);
+}
+
+fn renderer_close_returns_focus(open: bool, current: Option<AppId>, origin: AppId) -> bool {
+    open && origin != 0 && current == Some(origin)
 }
 
 // poll() returns immediately after each capture. Never wait for EOF, and
@@ -2336,7 +2353,13 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     }
     let has_toasts = !app.toasts.is_empty();
     let notifications_visible = enabled && popups.achievements && app.overlay.achievement_notifications.visible();
-    let draw = active || (enabled && session_ok && app.overlay.any_pinned()) || fps_visible || has_toasts || notifications_visible;
+    // An achievement arrives on the main context, not the game's repaint gate.
+    // Wake the renderer on appearance and dismissal even when a pinned HUD is idle.
+    if notifications_visible != app.overlay.last_achievement_visible {
+        app.overlay.last_achievement_visible = notifications_visible;
+        s.wake_now();
+    }
+    let draw = session_ok && (active || (enabled && app.overlay.any_pinned()) || fps_visible || has_toasts || notifications_visible);
     let mut close = false;
     // The session is taken out of Overlay while drawing. Window content has no capture endpoint.
     let capture = session_ok.then_some(s.conn.app_id);
@@ -2347,8 +2370,15 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    if close || !enabled || !session_ok {
+    if close && active {
+        // The renderer was temporarily taken for this frame, so release its input
+        // here as well as returning focus via the normal, app-scoped close path.
+        app.overlay.close();
+    } else if !enabled || !session_ok {
         app.overlay.open = false;
+    }
+    if active && !app.overlay.open {
+        release_overlay_focus(&s.ctx, true);
     }
     s.set_open_for(active_game, app.overlay.open && enabled);
     app.overlay.ingame = Some(s);
@@ -4569,7 +4599,7 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             if capture == Some(id) {
                 if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
                     app.overlay.take_shot_requested = true;
-                    app.overlay.open = false;
+                    app.overlay.close();
                 }
             } else {
                 ui.label(w::text(t!("Capture requires an in-game connection."), 13.0, t.text_dim));
@@ -5821,6 +5851,15 @@ mod overlay_page_tests {
         // Remaining duration uses main_now (500.0), not s.ctx clock (2.0).
         assert_eq!(toast_remaining_ms(504.5, 500.0), 4500);
         assert_eq!(toast_remaining_ms(499.0, 500.0), 0);
+    }
+
+    #[test]
+    fn renderer_refocus_is_an_owned_open_to_closed_edge() {
+        assert!(renderer_close_returns_focus(true, Some(7), 7));
+        assert!(!renderer_close_returns_focus(false, Some(7), 7));
+        assert!(!renderer_close_returns_focus(true, Some(8), 7));
+        assert!(!renderer_close_returns_focus(true, None, 7));
+        assert!(!renderer_close_returns_focus(true, Some(0), 0));
     }
 
     #[test]

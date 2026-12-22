@@ -855,6 +855,53 @@ pub(super) fn telemetry_diff(prev: &Value, next: &Value) -> Option<serde_json::M
     (!diff.is_empty()).then_some(diff)
 }
 
+pub(super) fn p08_local_surface() -> bool {
+    super::dedicated_session() && super::loader::standard::HostSafetyPolicy::local_surface()
+        && client::store::preview_root().is_none()
+}
+
+/// P08 uses only the signed-in owner's catalog, never shared manifests or
+/// shortcuts as authority. An unavailable catalog is not an empty catalog.
+pub(super) fn p08_catalog(
+    f: &mut Frame<'_>,
+    owner: u64,
+) -> Option<(BTreeMap<u32, String>, Vec<super::collection_preview::CandidateInput>)> {
+    if !p08_local_surface() || f.app.demo || owner == 0 || f.app.state.steam_id != owner
+        || f.app.state.phase != client::state::Phase::LoggedIn
+    {
+        return None;
+    }
+    screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
+        if ctx.state.steam_id != owner || ctx.state.phase != client::state::Phase::LoggedIn {
+            return None;
+        }
+        let mut visible = BTreeMap::new();
+        let mut tech: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
+        for (&id, app) in ctx.state.apps.as_ref()? {
+            if id == 0 || id != app.app_id || !matches!(app.kind.as_str(), "game" | "demo")
+                || !lib.visible_to_plugins(id)
+            { continue; }
+            let Some(name) = title(&app.name) else { continue };
+            visible.insert(id, name.to_owned());
+            let deck = match app.deck {
+                3 => Some("Deck Verified"),
+                2 => Some("Deck Playable"),
+                _ => None,
+            };
+            if let Some(name) = deck { tech.entry(("Steam Deck", name)).or_default().push(id); }
+            if windows_only(&app.launch) {
+                tech.entry(("Compatibility", "Windows launch targets")).or_default().push(id);
+            }
+        }
+        let inputs = tech.into_iter().map(|((category, name), appids)| {
+            super::collection_preview::CandidateInput {
+                name: name.to_owned(), category: Some(category.to_owned()), appids,
+            }
+        }).collect();
+        Some((visible, inputs))
+    }).flatten()
+}
+
 pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Value {
     let content = f.view.size();
     let scale = f.s;

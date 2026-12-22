@@ -32,6 +32,244 @@ use tokio::{
     sync::mpsc,
     time::{sleep_until, timeout},
 };
+const LSFG_PLUGIN: &str = "LSFG-VK + SGSR";
+const ARMADA_PLUGIN: &str = "Armada Control";
+const ODIN_LAYER_FILES: [&str; 5] = [
+    "VkLayer_LSFGVK_ARM64_frame_generation.json",
+    "VkLayer_LSFG_SGSR.json",
+    "VkLayer_MAKO_render.json",
+    "VkLayer_VELA_npu.json",
+    "VkLayer_VELA_npu_20_sr.json",
+];
+
+/// A layer being installed is not evidence that it is loaded or generating frames.
+/// Look only at the user's fixed manifest directory. Never read a manifest, invoke
+/// a plugin getter, migrate settings, or treat a reported path as an input path.
+fn installed_odin_layers(home: &std::path::Path) -> Option<Vec<&'static str>> {
+    let mut dir = home.to_path_buf();
+    if !dir.is_absolute() || !dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    for component in [".local", "share", "vulkan", "implicit_layer.d"] {
+        dir.push(component);
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    // Probe only the five known names, not unrelated files or symlink targets.
+    let mut installed = Vec::new();
+    for name in ODIN_LAYER_FILES {
+        match dir.join(name).symlink_metadata() {
+            Ok(m) if m.is_file() => installed.push(name),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(installed)
+}
+
+/// Presentation-only warning. This never grants or denies any Loader action;
+/// the Loader policy remains authoritative when lane 07 is applied.
+fn may_stop_ssh(method: &str) -> bool {
+    let m = method.to_ascii_lowercase();
+    let mut tokens = m.split('_');
+    tokens.clone().any(|t| matches!(t, "ssh" | "sshd"))
+        && tokens.any(|t| matches!(t, "stop" | "disable" | "toggle" | "set" | "restart"))
+}
+
+fn scoped_game(info: &Value) -> Option<u32> {
+    let game = GameTarget::from_snapshot(info);
+    if let (Some(a), Some(b)) = (game.running_appid, game.viewed_appid)
+        && a != b
+    {
+        return None;
+    }
+    let id = u32::try_from(game.running_appid.or(game.viewed_appid)?).ok()?;
+    (id != 0).then_some(id)
+}
+
+fn guarded_rpc(method: &str, args: &[Value], info: &Value) -> bool {
+    let pid = info["runtime"]["pid"].as_u64().and_then(|n| u32::try_from(n).ok());
+    process_guard::is_protected_termination_rpc(method, args, &process_guard::ProcessContext::current(pid)).is_some()
+}
+
+fn safe_fps(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite() && (0.0..=9999.0).contains(n))
+}
+
+fn lsfg_panel_args(args: &[Value], current: Option<u32>) -> Option<u32> {
+    let [id] = args else { return None };
+    let id = u32::try_from(id.as_u64()?).ok()?;
+    (id == 0 || Some(id) == current).then_some(id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnipIntent { Read, Auto, Sysmem, Gmem }
+
+/// Only the pinned host identity and *current* game may enter this adapter.
+/// The positional protocol is patch_tweaks([op]); all other knobs are rejected.
+fn turnip_intent(source: &str, target: &str, legacy: bool, game: Option<u32>, args: &[Value]) -> Option<TurnipIntent> {
+    if source != LSFG_PLUGIN || target != ARMADA_PLUGIN || legacy { return None; }
+    let appid = game.filter(|id| *id != 0)?;
+    let [Value::Array(ops)] = args else { return None };
+    if ops.is_empty() { return Some(TurnipIntent::Read); }
+    let [Value::Object(op)] = ops.as_slice() else { return None };
+    if op.len() != 2 || op.get("path")? != &json!(["games", appid.to_string(), "env", "TU_DEBUG"]) {
+        return None;
+    }
+    if op.get("remove") == Some(&Value::Bool(true)) { return Some(TurnipIntent::Auto); }
+    let raw = op.get("value")?.as_str()?;
+    if raw.len() > 96 || !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut chosen = None;
+    for flag in raw.split([',', ' ']).filter(|v| !v.is_empty()) {
+        if flag.eq_ignore_ascii_case("noubwc") { continue; }
+        let next = match flag {
+            "sysmem" => TurnipIntent::Sysmem,
+            "gmem" => TurnipIntent::Gmem,
+            "auto" => TurnipIntent::Auto,
+            _ => return None,
+        };
+        if chosen.replace(next).is_some() { return None; }
+    }
+    Some(chosen.unwrap_or(TurnipIntent::Auto))
+}
+
+fn bounded_lsfg_panel(appid: u32, fps: [Option<f64>; 2], installed: Option<Vec<&'static str>>) -> Value {
+    // Installed manifests alone imply neither active layers nor an output rate.
+    // No raw backend payload, file paths, old reports or multiplier estimates.
+    json!({"app_id": appid, "read_only": true, "partial": true,
+        "runtime":{"installed_layer_manifests":installed, "active_layers":null},
+        "telemetry":{"native_fps":fps[0], "output_fps":fps[1]}})
+}
+
+fn clock_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).unwrap_or(0)
+}
+
+/// Loader status events are asynchronous and do not carry the host's generation.
+/// Require a matching game and fresh capture; publish only known manifest names
+/// and independently measured fields, never old Vela control/state payloads.
+fn filter_lsfg_report(name: &str, args: &mut Vec<Value>, game: Option<u32>, since: u64, now_ms: u64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let label = ["layer", "framegen", "fps", "telemetry"].iter().any(|s| lower.contains(*s));
+    let fields = args.first().and_then(Value::as_object).is_some_and(|m|
+        ["layers","layer","native_fps","output_fps","reported_layers"].iter().any(|k| m.contains_key(*k)));
+    if !label && !fields { return true; }
+    let (Some(game), [sample]) = (game, args.as_slice()) else { return false };
+    let Some(ts) = sample["sampled_at_ms"].as_u64() else { return false };
+    if ts < since || sample["appid"].as_u64() != Some(u64::from(game))
+        || !now_ms.checked_sub(ts).is_some_and(|ms| ms <= 3_000)
+    { return false; }
+    let mut reported = BTreeSet::new();
+    for key in ["layers", "reported_layers", "layer"] {
+        let mut record = |value: &Value| {
+            if let Some(name) = value.as_str() && ODIN_LAYER_FILES.contains(&name) { reported.insert(name.to_owned()); }
+        };
+        match &sample[key] {
+            Value::Array(v) if v.len() <= 32 => { for item in v { record(item); } }
+            v @ Value::String(_) => record(v),
+            Value::Null => {}
+            _ => return false,
+        }
+    }
+    *args = vec![json!({"appid":game,"sampled_at_ms":ts,"reported_layers":reported,
+        "native_fps":safe_fps(&sample["native_fps"]), "output_fps":safe_fps(&sample["output_fps"])})];
+    true
+}
+
+fn recent_panel_rates(info: &Value, appid: u32, since: u64, now_ms: u64) -> [Option<f64>; 2] {
+    let t = &info["runtime"]["telemetry"];
+    if appid == 0 || t["appid"].as_u64() != Some(u64::from(appid))
+        || !t["sampled_at_ms"].as_u64().filter(|ts| *ts >= since).and_then(|ts| now_ms.checked_sub(ts)).is_some_and(|age| age <= 3_000)
+    {
+        return [None, None];
+    }
+    [safe_fps(&t["native_fps"]), safe_fps(&t["output_fps"])]
+}
+
+/// Read only known regular local Armada files. Preserve the overlay semantics:
+/// global.env is replaced if present and a later games object replaces the map.
+/// The JS side gets a *single selector*, never the complete Armada settings.
+fn read_armada_selector(appid: u32) -> Option<Value> {
+    use std::io::Read;
+    use std::path::Path;
+    const LIMIT: u64 = 512 * 1024;
+    let mut found = false;
+    let mut global: Option<Value> = None;
+    let mut game = Value::Null;
+    for file in ["/usr/share/armada/game-tweaks.json", "/etc/armada/game-tweaks.json"] {
+        let path = Path::new(file);
+        // Reject symlinked configuration directories as well as symlinked files.
+        if path.ancestors().skip(1).any(|dir| dir.symlink_metadata().is_ok_and(|m| !m.is_dir())) {
+            return None;
+        }
+        let meta = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() <= LIMIT => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return None,
+        };
+        let f = std::fs::File::open(path).ok()?;
+        let after = f.metadata().ok()?;
+        if !after.is_file() || meta.len() != after.len() { return None; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != after.dev() || meta.ino() != after.ino() { return None; }
+        }
+        let mut buf = Vec::new();
+        f.take(LIMIT + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > LIMIT { return None; }
+        let json: Value = serde_json::from_slice(&buf).ok()?;
+        let map = json.as_object()?;
+        found = true;
+        if let Some(g) = map.get("global") {
+            if let Some(env) = g.as_object()?.get("env") { global = env.as_object()?.get("TU_DEBUG").cloned(); }
+        }
+        if let Some(games) = map.get("games") {
+            game = games.as_object()?.get(&appid.to_string()).cloned().unwrap_or(Value::Null);
+        }
+    }
+    if !found { return None; }
+    let game = if game.is_null() { None } else { Some(game.as_object()?) };
+    let disabled = match game.and_then(|m| m.get("enabled")) {
+        Some(Value::Bool(enabled)) => !enabled, None => false, _ => return None,
+    };
+    let own = match game.and_then(|m| m.get("env")) {
+        Some(v) => v.as_object()?.get("TU_DEBUG"), None => None,
+    };
+    fn project(raw: Option<&Value>) -> Option<Value> {
+        let mut env = serde_json::Map::new();
+        let value = match raw {
+            None => return Some(Value::Object(env)),
+            Some(Value::Null) => Value::Null,
+            Some(Value::String(s)) if s.len() <= 8192 && !s.contains('\0') => {
+                let mut sysmem = false;
+                let mut gmem = false;
+                for flag in s.split(|c: char| c == ',' || c.is_whitespace()) {
+                    match flag { "sysmem" => sysmem = true, "gmem" => gmem = true, _ => {} }
+                }
+                let mode = match (sysmem, gmem) {
+                    (true, false) => "sysmem", (false, true) => "gmem",
+                    (false, false) => "", (true, true) => return None,
+                };
+                json!(mode)
+            }
+            _ => return None,
+        };
+        env.insert("TU_DEBUG".to_owned(), value);
+        Some(Value::Object(env))
+    }
+    let mut games = serde_json::Map::new();
+    if game.is_some() {
+        games.insert(appid.to_string(), json!({"enabled":!disabled, "env":project(own)?}));
+    }
+    Some(json!({"read_only":true, "selector_only":true, "tweaks":{"global":{"env":project(global.as_ref())?},"games":games}}))
+}
+
 const REVIEW: Duration = Duration::from_secs(17);
 const PENDING: usize = 16;
 const DENIED_LIMIT: usize = 64;
@@ -750,6 +988,11 @@ impl Queue {
             None => now + REVIEW,
             Some((_, prior)) => (now + REVIEW).max(prior.until + REVIEW_STEP).min(now + REVIEW_MAX),
         };
+        let pretty = if may_stop_ssh(&req.method) {
+            format!("{}\n{pretty}", t!("Stopping SSH may disconnect active sessions."))
+        } else {
+            pretty
+        };
         let review = Review {
             id: req.id,
             method: req.method.clone(),
@@ -840,28 +1083,6 @@ impl Queue {
             .collect();
         let mut out = Vec::with_capacity(matching_ids.len());
         for id in matching_ids {
-            if let Some(wait) = self.pending.remove(&id) {
-                let approval = (now < wait.until && wait.context_gen == self.context_gen)
-                    .then(|| self.next_approval().1);
-                out.push((wait.req, approval));
-            }
-        }
-        out
-    }
-    fn approve_session_trusted(&mut self, session: &Session, now: Instant) -> Vec<(Request, Option<Approval>)> {
-        let trusted_ids: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, w)| {
-                matches!(w.req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
-                    && !self.is_denied(&w.req.method, &w.req.args)
-                    && !redaction::is_outbound_report_method(&w.req.method)
-                    && session.access_with_trust(&w.req.method, &w.req.args, true) == Access::ReadOnly
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        let mut out = Vec::with_capacity(trusted_ids.len());
-        for id in trusted_ids {
             if let Some(wait) = self.pending.remove(&id) {
                 let approval = (now < wait.until && wait.context_gen == self.context_gen)
                     .then(|| self.next_approval().1);
@@ -1075,8 +1296,43 @@ async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -
     .await
 }
 
-fn rpc<'a>(session: &'a Session, req: Request, approval: Approval) -> CallFuture<'a> {
+fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, source: &str, info: &Value, report_since_ms: u64) -> CallFuture<'a> {
     let id = req.id;
+    let current = scoped_game(info);
+    if guarded_rpc(&req.method, &req.args, info) {
+        return Box::pin(async move { (id, Err(CallError::Service(t!("Permission denied")))) });
+    }
+    let own = matches!(&req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy);
+    if own && source == LSFG_PLUGIN && req.method == "get_panel_state" {
+        let appid = lsfg_panel_args(&req.args, current);
+        let now = clock_ms();
+        let fps = appid.map(|id| recent_panel_rates(info, id, report_since_ms, now)).unwrap_or([None, None]);
+        return Box::pin(async move {
+            let Some(appid) = appid else { return (id, Err(CallError::Service(t!("Permission denied")))); };
+            let result = tokio::task::spawn_blocking(move || {
+                let layers = std::env::var_os("HOME").and_then(|home| installed_odin_layers(std::path::Path::new(&home)));
+                bounded_lsfg_panel(appid, fps, layers)
+            }).await.map_err(|_| CallError::Service(t!("Aurora service unavailable")));
+            (id, result)
+        });
+    }
+    if let RequestTarget::CrossPlugin { target_plugin, legacy } = &req.target
+        && (source == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN || req.method == "patch_tweaks"
+            || (target_plugin == LSFG_PLUGIN && req.method == "get_panel_state"))
+    {
+        let intent = (req.method == "patch_tweaks" && matches!(approval, Approval::Confirmed(_)))
+            .then(|| turnip_intent(source, target_plugin, *legacy, current, &req.args)).flatten();
+        return Box::pin(async move {
+            let result = match (current, intent) {
+                (Some(appid), Some(TurnipIntent::Read)) => tokio::task::spawn_blocking(move || {
+                    read_armada_selector(appid)
+                }).await.ok().flatten().ok_or(CallError::Service(t!("Aurora service unavailable"))),
+                (_, Some(_)) => Err(CallError::Service(t!("Armada does not support atomic Turnip edits. Nothing was changed."))),
+                _ => Err(CallError::Service(t!("Permission denied"))),
+            };
+            (id, result)
+        });
+    }
     let method = req.method;
     let args = req.args;
     let target = req.target;
@@ -1952,6 +2208,7 @@ async fn serve<'a>(
     let mut bridge_status: Option<BridgeStatus> = None;
     let view_gen = ViewGen::new();
     let mut fence = ContextFence::with_owner(&info, owner);
+    let mut report_since_ms = clock_ms();
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
     let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
@@ -1969,7 +2226,6 @@ async fn serve<'a>(
     let mut healthy_since = None;
     let mut health_reported = false;
     let mut warnings = 0_u8;
-    let mut session_trusted = false;
     let mut storage_tx: Option<mpsc::Sender<Value>> = None;
     let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
     let mut http_streams = LoopbackHttpStreams::new();
@@ -2019,7 +2275,7 @@ async fn serve<'a>(
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
                         call_gens.insert(next_call, fence.generation());
-                        calls.insert(next_call, rpc(s, req, approval));
+                        calls.insert(next_call, rpc(s, req, approval, plugin_name, &info, report_since_ms));
                     } else {
                         reply(write, req.id, Err(t!("Not approved"))).await?;
                     }
@@ -2127,6 +2383,7 @@ async fn serve<'a>(
                     }
                     Some(Action::Page(mut value))=>{
                         if let Some(transition) = fence.apply_page_transition(&value) {
+                            report_since_ms = clock_ms();
                             // D03: running game, detail-page game, or signed-in
                             // account changed. Immediately drop stale
                             // subscriptions, pending reviews, queued approvals,
@@ -2135,7 +2392,6 @@ async fn serve<'a>(
                             view_gen.advance();
                             session_grants.clear();
                             if transition.account_changed {
-                                session_trusted = false;
                                 http_streams.close_all();
                                 if let Some(hub) = lookup_modal_hub(&client.ctx) {
                                     hub.cancel_for_view(view_token);
@@ -2245,45 +2501,9 @@ async fn serve<'a>(
                                         RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
                                     };
                                     if ready {
-                                        let read_poll = if matches!(
-                                            req.target,
-                                            RequestTarget::Loader | RequestTarget::LoaderLegacy
-                                        ) && grants::is_read_poll_method(&req.method)
-                                        {
-                                            Some((req.method.clone(), req.args.clone()))
-                                        } else {
-                                            None
-                                        };
+                                        // Allow once means exactly this request, never a
+                                        // session grant and never a batch of similar requests.
                                         approvals.start(req.id,seq,req,a);
-                                        if let (Some((method, args)), Some(grant)) = (read_poll, grants.as_ref())
-                                            && session_grants.approve_read_poll(
-                                                &grant.scope,
-                                                grant.owner,
-                                                &grant.plugin,
-                                                &grant.fingerprint,
-                                                &method,
-                                                &args,
-                                            )
-                                        {
-                                            for (dup_req, dup_approval) in
-                                                requests.approve_matching(&method, &args, Instant::now())
-                                            {
-                                                client.post(Notice::Expired(dup_req.id))?;
-                                                if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
-                                                    if session.is_some()
-                                                        && calls.len() + approvals.pending_len() < PENDING
-                                                    {
-                                                        approvals.start(dup_req.id, dseq, dup_req, da);
-                                                    } else {
-                                                        approvals.skip(dseq);
-                                                        reply(write, dup_req.id, Err(t!("Too many outstanding calls")))
-                                                            .await?;
-                                                    }
-                                                } else {
-                                                    reply(write, dup_req.id, Err(t!("Not approved"))).await?;
-                                                }
-                                            }
-                                        }
                                     }else{
                                         approvals.skip(seq);
                                         reply(write,id,Err(t!("Not approved"))).await?;
@@ -2439,11 +2659,26 @@ async fn serve<'a>(
                                 if matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
                                     && session.is_some()
                                 {
-                                    session_trusted = true;
+                                    // Only this explicit native action may seed an exact
+                                    // session grant. Never promote an entire plugin view.
+                                    let poll = grants.as_ref().and_then(|grant| {
+                                        let bound = grant.bundle.grant_fingerprint()
+                                            .is_some_and(|fp| fp == grant.fingerprint);
+                                        (bound && session_grants.approve_read_poll(
+                                            &grant.scope, grant.owner, &grant.plugin,
+                                            &grant.fingerprint, &req.method, &req.args,
+                                        )).then(|| (req.method.clone(), req.args.clone()))
+                                    });
+                                    let Some((method, args)) = poll else {
+                                        // Trusting a session is not confirmation for a sensitive write.
+                                        approvals.skip(seq);
+                                        reply(write,id,Err(t!("Not approved"))).await?;
+                                        continue;
+                                    };
                                     approvals.start(req.id,seq,req,a);
-                                    if let Some(s) = session {
+                                    {
                                         for (dup_req, dup_approval) in
-                                            requests.approve_session_trusted(s, Instant::now())
+                                            requests.approve_matching(&method, &args, Instant::now())
                                         {
                                             client.post(Notice::Expired(dup_req.id))?;
                                             if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
@@ -2559,21 +2794,34 @@ async fn serve<'a>(
                         }
                     }
                     Some("cancel")=>{
+                        let was_pending = msg["id"].as_u64().is_some_and(|id| requests.pending.contains_key(&id));
                         let id=requests.cancel(&msg)?;
-                        if let Some(seq)=call_ids.remove(&id){
+                        let issued = call_ids.remove(&id);
+                        if let Some(seq)=issued{
                             calls.remove(&seq);
                             call_gens.remove(&seq);
                         }
                         if let Some((_,_,cancelled))=grant_meta.remove(&id){
                             cancelled.store(true,Ordering::Release);
                         }
-                        grant_ops.remove(&id);
-                        approvals.cancel_id(id);
+                        let checking = grant_ops.remove(&id).is_some();
+                        let queued = approvals.cancel_id(id);
+                        if plugin_name == LSFG_PLUGIN {
+                            if issued.is_some() {
+                                reply(write,id,Err(t!("Request cancelled after dispatch. Check the result before retrying."))).await?;
+                            } else if was_pending || checking || queued {
+                                reply(write,id,Err(t!("Edit cancelled. No changes were sent."))).await?;
+                            }
+                        }
                         client.post(Notice::Expired(id))?;
                     }
                     Some("service")=>{
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
+                        if guarded_rpc(method, std::slice::from_ref(&msg["args"]), &info) {
+                            reply(write,id,Err(t!("Permission denied"))).await?;
+                            continue;
+                        }
                         if let Some(value)=services::answer(&info,method,&msg["args"]){
                             if client.events.is_closed(){return Ok(())}
                             reply(write,id,Ok(value)).await?;
@@ -3209,6 +3457,26 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
+                            // Treat this capability as closed, not as a generic Loader proxy.
+                            if plugin_name == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN
+                                || target_method == "patch_tweaks"
+                                || (target_plugin == LSFG_PLUGIN && target_method == "get_panel_state")
+                            {
+                                let strict_envelope = obj.keys().all(|k| matches!(k.as_str(), "plugin" | "method" | "args" | "legacy"))
+                                    && obj.get("legacy").is_none_or(|v| v == &Value::Bool(false));
+                                let intent = (target_method == "patch_tweaks" && strict_envelope && fence.owner.is_some())
+                                    .then(|| turnip_intent(plugin_name,target_plugin,legacy,scoped_game(&info),&call_args)).flatten();
+                                match intent {
+                                    Some(TurnipIntent::Read) => {} // Still gets a one-time native review below.
+                                    Some(_) => {
+                                        // The deployed plugin has no CAS / staged commit API. A second
+                                        // compensating RPC can overwrite another writer. Never send the first.
+                                        reply(write,id,Err(t!("Armada does not support atomic Turnip edits. Nothing was changed."))).await?;
+                                        continue;
+                                    }
+                                    None => { reply(write,id,Err(t!("Permission denied"))).await?; continue; }
+                                }
+                            }
                             let active_game_pid = info
                                 .get("runtime")
                                 .and_then(|r| r.get("pid"))
@@ -3235,7 +3503,10 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Cannot review this request"))).await?;
                                 continue;
                             }
-                            let pretty = format!("{target_plugin}\n{args_pretty}");
+                            let pretty = if plugin_name == LSFG_PLUGIN && target_plugin == ARMADA_PLUGIN && target_method == "patch_tweaks" {
+                                let Some(game) = scoped_game(&info) else { reply(write,id,Err(t!("Permission denied"))).await?; continue; };
+                                format!("{target_plugin}\ngames/{game}/env/TU_DEBUG\n{args_pretty}")
+                            } else { format!("{target_plugin}\n{args_pretty}") };
                             let req = Request {
                                 id,
                                 method: target_method.to_owned(),
@@ -3441,7 +3712,7 @@ async fn serve<'a>(
                         {
                             Access::Denied
                         } else {
-                            s.access_with_trust(&req.method, &req.args, session_trusted)
+                            s.access(&req.method, &req.args)
                         };
                         match access{
                             Access::Denied=>reply(write,id,Err(t!("Permission denied"))).await?,
@@ -3450,7 +3721,7 @@ async fn serve<'a>(
                                     next_call+=1;
                                     call_ids.insert(id,next_call);
                                     call_gens.insert(next_call,fence.generation());
-                                    calls.insert(next_call,rpc(s,req,Approval::Automatic));
+                                    calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin_name,&info,report_since_ms));
                                 } else if calls.len()+approvals.pending_len()>=PENDING {
                                     reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 } else {
@@ -3683,6 +3954,12 @@ async fn serve<'a>(
                 };
                 if client.events.is_closed() || fence.closed {
                     return Ok(());
+                }
+                let mut event = event;
+                if plugin_name == LSFG_PLUGIN
+                    && !filter_lsfg_report(&event.name, &mut event.args, scoped_game(&info), report_since_ms, clock_ms())
+                {
+                    continue;
                 }
                 send(write,json!({"action":"emit","data":event})).await?;
             }
@@ -4786,6 +5063,52 @@ mod tests {
         // Zero upgrade/update calls remain pending; unrelated call (id=4) is untouched.
         assert!(!q.pending.values().any(|w| redaction::is_update_or_upgrade_method(&w.req.method)));
         assert!(q.pending.contains_key(&4));
+    }
+
+    #[test]
+    fn wave9b_scoped_turnip_identity_path_flags_and_empty_transaction() {
+        let patch = |v: Value| vec![json!([{"path":["games","17","env","TU_DEBUG"],"value":v}])];
+        let test = |v: &[Value]| turnip_intent(LSFG_PLUGIN, ARMADA_PLUGIN, false, Some(17), v);
+        assert_eq!(test(&[json!([])]), Some(TurnipIntent::Read));
+        assert_eq!(test(&patch(json!("NOUBWC,sysmem"))), Some(TurnipIntent::Sysmem));
+        assert_eq!(test(&patch(json!("gmem"))), Some(TurnipIntent::Gmem));
+        assert_eq!(test(&patch(json!("auto"))), Some(TurnipIntent::Auto));
+        for bad in [json!("sysmem,gmem"), json!("unknown"), json!(1)] { assert_eq!(test(&patch(bad)), None); }
+        for bad in [json!([{"path":["games","18","env","TU_DEBUG"],"value":"gmem"}]),
+            json!([{"path":["global","env","TU_DEBUG"],"value":"sysmem"}]),
+            json!([{"path":["games","17","env","ANOTHER"],"value":"auto"}]),
+            json!([{"path":["games","17","env","TU_DEBUG"],"value":"gmem","extra":true}])] {
+            assert_eq!(test(&[bad]), None);
+        }
+        let args = patch(json!("sysmem"));
+        assert_eq!(turnip_intent("Unrelated", ARMADA_PLUGIN, false, Some(17), &args), None);
+        assert_eq!(turnip_intent(LSFG_PLUGIN, "Vela", false, Some(17), &args), None);
+        assert_eq!(turnip_intent(LSFG_PLUGIN, ARMADA_PLUGIN, true, Some(17), &args), None);
+        assert_eq!(test(&[json!([{"path":["games","17","env","TU_DEBUG"],"remove":true}])]), Some(TurnipIntent::Auto));
+    }
+
+    #[test]
+    fn wave9b_stale_layer_and_frame_reports_never_imply_output() {
+        let mut sample = json!({"runtime":{"telemetry":{
+            "appid":7,"sampled_at_ms":100,"native_fps":37,"output_fps":72}}});
+        assert_eq!(recent_panel_rates(&sample, 7, 0, 150), [Some(37.0), Some(72.0)]);
+        assert_eq!(recent_panel_rates(&sample, 8, 0, 150), [None, None]);
+        assert_eq!(recent_panel_rates(&sample, 7, 0, 4000), [None, None]);
+        sample["runtime"]["telemetry"]["output_fps"] = Value::Null;
+        assert_eq!(recent_panel_rates(&sample, 7, 0, 150), [Some(37.0), None]);
+        let panel = bounded_lsfg_panel(7, [None,None], Some(vec![ODIN_LAYER_FILES[0]]));
+        assert!(panel["runtime"]["active_layers"].is_null());
+        assert!(panel["telemetry"]["output_fps"].is_null());
+        let mut wire = vec![json!({"appid":7,"sampled_at_ms":500,"layers":[ODIN_LAYER_FILES[1],"obsolete.json"],"native_fps":38,"output_fps":72})];
+        assert!(!filter_lsfg_report("layer_status", &mut wire, Some(8), 0, 600));
+        assert!(!filter_lsfg_report("layer_status", &mut wire, Some(7), 0, 4000));
+        assert!(!filter_lsfg_report("layer_status", &mut wire, Some(7), 550, 600));
+        assert!(filter_lsfg_report("layer_status", &mut wire, Some(7), 0, 600));
+        assert_eq!(wire[0]["reported_layers"], json!([ODIN_LAYER_FILES[1]]));
+        assert_eq!(wire[0]["native_fps"], 38.0);
+        assert_eq!(wire[0]["output_fps"], 72.0);
+        assert_eq!(lsfg_panel_args(&[json!(15)], Some(16)), None);
+        assert_eq!(scoped_game(&json!({"runtime":{"running":true},"viewedAppId":2,"game":{"appid":1}})),None);
     }
 
     #[test]

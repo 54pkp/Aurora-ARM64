@@ -453,21 +453,26 @@ fn redact_auth_schemes(input: &str, count: &mut usize) -> String {
     out
 }
 
+fn same_field_name(left: &str, right: &str) -> bool {
+    let normalized = |b: u8| !matches!(b, b'-' | b'_' | b'.');
+    left.bytes().filter(|b| normalized(*b)).map(|b| b.to_ascii_lowercase())
+        .eq(right.bytes().filter(|b| normalized(*b)).map(|b| b.to_ascii_lowercase()))
+}
+
 fn redact_key_values(input: &str, keys: &[&str], placeholder: &str, count: &mut usize) -> String {
     let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        let matched = if is_token_boundary_before(bytes, i) {
-            keys.iter()
-                .find(|k| lower_bytes[i..].starts_with(k.as_bytes()))
-        } else {
-            None
-        };
-        if let Some(key) = matched {
-            let after_key = i + key.len();
+        let mut after_key = i;
+        if is_token_boundary_before(bytes, i) && bytes[i].is_ascii_alphabetic() {
+            while after_key < bytes.len() && (bytes[after_key].is_ascii_alphanumeric()
+                || matches!(bytes[after_key], b'_' | b'-' | b'.'))
+            {
+                after_key += 1;
+            }
+        }
+        if after_key != i && keys.iter().any(|k| same_field_name(&input[i..after_key], k)) {
             let mut j = after_key;
             // Allow optional closing quote around JSON key: "password": "secret"
             if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
@@ -489,9 +494,34 @@ fn redact_key_values(input: &str, keys: &[&str], placeholder: &str, count: &mut 
                     None
                 };
                 let val_start = j;
+                // An earlier redaction pass may already have replaced this
+                // whole value. Require a complete marker and a real boundary.
+                let marker = [REDACTED, REDACTED_URL, REDACTED_USER, REDACTED_IP, REDACTED_STEAMID, REDACTED_CRED]
+                    .into_iter().find(|tag| input[j..].starts_with(*tag));
+                if let Some(tag) = marker {
+                    let end = j + tag.len();
+                    let whole = match (bytes.get(end), quote) {
+                        (None, None) => true,
+                        (Some(&next), Some(q)) => next == q,
+                        (Some(&next), None) => is_value_delimiter(next),
+                        _ => false,
+                    };
+                    if whole {
+                        out.push_str(&input[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    // Not a complete marker: consume its closing bracket and
+                    // continue scrubbing the rest of the untrusted value.
+                    j = end;
+                }
                 while j < bytes.len() {
                     let b = bytes[j];
                     if let Some(q) = quote {
+                        if b == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
                         if b == q {
                             break;
                         }
@@ -501,7 +531,7 @@ fn redact_key_values(input: &str, keys: &[&str], placeholder: &str, count: &mut 
                     j += 1;
                 }
                 let val = &input[val_start..j];
-                if !val.is_empty() && !val.starts_with("[REDACTED") {
+                if !val.is_empty() && val != placeholder {
                     out.push_str(&input[i..val_start]);
                     out.push_str(placeholder);
                     *count = count.saturating_add(1);
@@ -773,7 +803,11 @@ fn redact_steam_ids(input: &str, count: &mut usize) -> String {
 
 fn is_sensitive_json_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    SENSITIVE_LOG_KEYS.iter().any(|k| lower == *k || lower.contains(k))
+    // A provider map can store its username, nodes, and opaque share links
+    // under arbitrary short keys. Redact the entire credential-bearing value.
+    const GROUPS: &[&str] = &["proxy", "proxies", "proxy-providers", "subscription", "subscriptions", "webdav"];
+    GROUPS.iter().any(|k| same_field_name(&lower, k))
+        || SENSITIVE_LOG_KEYS.iter().any(|k| lower.contains(k) || same_field_name(&lower, k))
 }
 
 fn is_report_user_json_key(key: &str) -> bool {
@@ -816,10 +850,12 @@ pub(super) fn redact_json_value(value: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                // Provider dictionaries may use the subscription URL as the key.
+                let safe_key = safe_log_field(k);
                 if is_sensitive_json_key(k) {
-                    out.insert(k.clone(), Value::String(REDACTED.to_owned()));
+                    out.insert(safe_key, Value::String(REDACTED.to_owned()));
                 } else {
-                    out.insert(k.clone(), redact_json_value(v));
+                    out.insert(safe_key, redact_json_value(v));
                 }
             }
             Value::Object(out)
@@ -910,12 +946,24 @@ fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Va
     }
 }
 
+/// A map key is part of the wire schema. Replacing it could merge entries or
+/// change what the receiver does; refuse the report instead of leaking that key.
+fn report_keys_safe(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().all(|(key, value)| {
+            redact_diagnostic_report(key).preview_text.as_str() == key.as_str() && report_keys_safe(value)
+        }),
+        Value::Array(items) => items.iter().all(report_keys_safe),
+        _ => true,
+    }
+}
+
 /// P09b.09: Build redacted outbound RPC arguments AND a bounded, bidi-safe
 /// native confirmation preview for an outbound diagnostic report/upload call.
 /// Returns `None` if the input contains bidi/zero-width spoofing characters.
 pub(super) fn redact_report_args(args: &[Value]) -> Option<(Vec<Value>, RedactedReportPreview)> {
     let raw = serde_json::to_string(args).ok()?;
-    if contains_bidi_or_zero_width(&raw) {
+    if contains_bidi_or_zero_width(&raw) || !args.iter().all(report_keys_safe) {
         return None;
     }
     let mut summary = RedactionSummary::default();
@@ -1135,6 +1183,29 @@ mod tests {
 #[cfg(test)]
 mod wave4_tests {
     use super::*;
+
+    #[test]
+    fn nested_provider_data_and_private_report_keys_stay_local() {
+        let args = [serde_json::json!({
+            "webdav": {"user": "fixture-a", "folder": "fixture-b"},
+            "proxyProviders": {"demo": {"server": "fixture-c"}},
+            "subscriptionURL": "fixture-d",
+            "message": "webdavUser=\"fixture-e\\\"fixture-f\" proxy-user=fixture-g",
+            "state": "offline"
+        })];
+        let log = format_rpc_diagnostic("Demo", "inspect", &args, None);
+        let (safe, preview) = redact_report_args(&args).unwrap();
+        let wire = serde_json::to_string(&safe).unwrap();
+        for output in [&log, &preview.preview_text, &wire] {
+            assert!(output.contains("offline"));
+            assert!(!output.contains("fixture-"));
+        }
+        assert_eq!(redact_log_text("subscriptionUrl=https://example.invalid/demo"), "subscriptionUrl=[REDACTED_URL]");
+        assert!(!redact_log_text("webdavUser=[REDACTED]fixture-tail").contains("fixture-tail"));
+        let private_key = [serde_json::json!({"https://example.invalid/fixture-key": "offline"})];
+        assert!(redact_report_args(&private_key).is_none());
+        assert!(!format_rpc_diagnostic("Demo", "inspect", &private_key, None).contains("fixture-key"));
+    }
 
     #[test]
     fn synthetic_proxy_fields_never_escape_the_runtime_logger() {

@@ -118,6 +118,13 @@ fn plan_wake_or_restart_reconcile(
     }
 }
 
+// A periodic check is allowed to repair only the original three *confirmed* object/type
+// bindings under the same daemon. Explicit switches or replacements remain untouched.
+fn dropped_owned_companion(confirmed: &Controller, current: &Controller) -> bool {
+    confirmed.owner == current.owner && confirmed.matches(&AUGMENTED) && current.matches(&ORIGINAL)
+        && current.paths.iter().zip(&current.targets).all(|p| confirmed.paths.iter().zip(&confirmed.targets).any(|c| c == p))
+}
+
 async fn reconcile_after_event(
     watch: &Watch,
     session: &mut Session<'_>,
@@ -132,6 +139,9 @@ async fn reconcile_after_event(
     else {
         return;
     };
+    if watch.stopped(0).unwrap_or(true) { return; }
+    if reason == "companion check" && !matches!(&session.activation,
+        Activation::Confirmed(active) if dropped_owned_companion(active, &current)) { return; }
     match plan_wake_or_restart_reconcile(&session.original.owner, &current) {
         ReconcilePlan::ReapplyXb360 => {
             if let Ok(Ok(())) = timeout(Duration::from_secs(5), current.add_xbox()).await {
@@ -141,11 +151,9 @@ async fn reconcile_after_event(
                     eprintln!("aurora-pad: re-applied xb360 target after {reason}");
                     session.original = current;
                     session.activation = Activation::Confirmed(confirmed);
-                    let _ = timeout(
-                        Duration::from_secs(2),
-                        session.original.ensure_intercept_clear(),
-                    )
-                    .await;
+                    if reason != "companion check" {
+                        let _ = timeout(Duration::from_secs(2), session.original.ensure_intercept_clear()).await;
+                    }
                 }
             }
         }
@@ -232,12 +240,18 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
             Err(_) => None,
         };
         backoff = Duration::from_secs(1);
+        let period = Duration::from_secs(30);
+        let mut health = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
                 biased;
                 _ = parent_fd.readable() => return Ok(()),
                 _ = signal_fd.readable() => return Ok(()),
+                _ = health.tick() => {
+                    reconcile_after_event(watch, session, "companion check", false).await;
+                }
                 change = owner_changes.next() => {
                     let Some(sig) = change else {
                         break;
@@ -945,6 +959,18 @@ mod tests {
             .block_on(original.confirm_with(&[0, 1], || Ok(true), || async { Ok(odin(&AUGMENTED)) }))
             .unwrap();
         assert!(matches!(act, Activation::Pending));
+    }
+
+    #[test]
+    fn periodic_repair_requires_the_original_bindings_and_missing_companion_only() {
+        let active = odin(&AUGMENTED);
+        let mut dropped = odin(&ORIGINAL);
+        assert!(dropped_owned_companion(&active, &dropped));
+        assert!(!dropped_owned_companion(&active, &active));
+        dropped.paths[0] = "/foreign/deck".into();
+        assert!(!dropped_owned_companion(&active, &dropped));
+        dropped = odin(&ORIGINAL); dropped.owner = ":1.77".into();
+        assert!(!dropped_owned_companion(&active, &dropped));
     }
 
     #[test]

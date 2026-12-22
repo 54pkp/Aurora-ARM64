@@ -19,7 +19,7 @@ use client::ingame::{TextInputRequest, TextInputSession};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use std::{fmt, path::PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use ui::{Theme, widgets as w};
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -146,8 +146,9 @@ fn floating_field(
 
 fn xwayland_fallback_allowed() -> bool {
     std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
+        // The fallback is a Wayland virtual keyboard, never an X11 injector.
+        // The worker still verifies the same game target at delivery time.
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 struct OskPrefsCache {
@@ -352,7 +353,7 @@ pub(super) struct Editor {
     draft: String,
     status: Status,
     fallback: bool,
-    since: Option<f64>,
+    wait_started: Instant,
     closed: bool,
     submit: bool,
     too_long: bool,
@@ -370,7 +371,7 @@ impl Editor {
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
-            since: None,
+            wait_started: Instant::now(),
             closed: false,
             submit: false,
             too_long: false,
@@ -406,7 +407,7 @@ impl Editor {
             draft,
             status: Status::Waiting,
             fallback: false,
-            since: None,
+            wait_started: Instant::now(),
             closed: false,
             submit: false,
             too_long: false,
@@ -511,9 +512,26 @@ impl Editor {
         };
         if ready {
             self.fallback = true;
-            self.since = None;
         }
         ready
+    }
+
+    // Inputs received while the field is not editable belong to the waiting
+    // screen. In particular B at exactly 180 ms is Cancel, not Backspace;
+    // a queued A/RT must not be replayed against the new keyboard either.
+    fn poll_wait(&mut self, elapsed: f64, allowed: bool, keys: &mut Vec<Press>) -> bool {
+        let dismiss = keys.iter().any(|k| matches!(
+            k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess
+        ));
+        keys.clear();
+        if dismiss {
+            self.cancel();
+        } else if self.try_enable_fallback(elapsed, allowed) {
+            return true;
+        } else if elapsed >= 2.3 {
+            self.cancel();
+        }
+        false
     }
 
     fn discard_draft(&mut self) {
@@ -550,7 +568,7 @@ impl Editor {
         if self.status == status {
             return;
         }
-        self.since = None;
+        self.wait_started = Instant::now();
         if !self.is_steamworks_modal() {
             if self.can_edit() && status != Status::Active {
                 // The new field must not see the previous field's draft, even
@@ -642,11 +660,12 @@ impl Editor {
             });
         }
         let (text, via_fallback) = self.take_confirmed_draft()?;
-        Some(Submission {
-            wayland_commit: (!via_fallback).then_some(text.clone()),
-            virtual_keyboard_commit: via_fallback.then_some(text),
-            steamworks_reply: None,
-        })
+        let (wayland_commit, virtual_keyboard_commit) = if via_fallback {
+            (None, Some(text))
+        } else {
+            (Some(text), None)
+        };
+        Some(Submission { wayland_commit, virtual_keyboard_commit, steamworks_reply: None })
     }
 
     fn apply_actions(&mut self, actions: &[osk::OverlayAction]) -> bool {
@@ -818,18 +837,12 @@ impl Editor {
         let skin = GameKeyboardSkin::resolve(steam_skin, self.osk.theme_preset, t);
         let p = ui.painter();
         if !self.can_edit() {
-            let elapsed = now - *self.since.get_or_insert(now);
-            if !self.try_enable_fallback(elapsed, xwayland_fallback_allowed()) {
-                if elapsed >= 2.3
-                    || keys
-                        .iter()
-                        .any(|k| matches!(k, Press::B | Press::ToggleOsk | Press::Guide | Press::QuickAccess))
-                {
-                    keys.clear();
-                    self.cancel();
-                    return;
-                }
-                keys.clear();
+            // Measure from opening/status transition, not the first painted
+            // frame: a delayed layer configure must not add a second 180 ms.
+            let elapsed = self.wait_started.elapsed().as_secs_f64();
+            let fallback_allowed = xwayland_fallback_allowed();
+            if !self.poll_wait(elapsed, fallback_allowed, keys) {
+                if self.closed { return; }
                 let msg = match self.status {
                     Status::Busy => t!("Another input method is already active."),
                     Status::Protected => t!("Use the game keyboard for this protected field."),
@@ -852,7 +865,7 @@ impl Editor {
                     skin.toast_text,
                     box_.width() - 30.0 * s,
                 );
-                let next_wait = if self.status == Status::Waiting && xwayland_fallback_allowed() {
+                let next_wait = if self.status == Status::Waiting && fallback_allowed {
                     (FALLBACK_WAIT_SECS - elapsed).max(0.01)
                 } else {
                     (2.3 - elapsed).max(0.01)
@@ -1667,6 +1680,45 @@ mod tests {
         let float_reply = float_sub.steamworks_reply.expect("floating dismiss reply");
         assert!(float_reply.floating);
         assert_eq!(float_reply.key.request_id, 44);
+    }
+
+    #[test]
+    fn w9a_timeout_discards_old_presses_then_submits_exact_text_once() {
+        use osk::OverlayAction::{Char, Submit};
+        let mut e = Editor::new();
+        let mut keys = vec![Press::A];
+        assert!(!e.poll_wait(0.179, true, &mut keys));
+        assert!(keys.is_empty() && !e.can_edit());
+        keys.push(Press::A);
+        assert!(e.poll_wait(FALLBACK_WAIT_SECS, true, &mut keys));
+        assert!(keys.is_empty() && e.draft.is_empty());
+        let text = "  Ni\u{597d} e\u{301}  ";
+        let mut actions: Vec<_> = text.chars().map(Char).collect();
+        actions.push(Submit);
+        assert!(e.apply_actions(&actions));
+        let result = e.take_submission().unwrap();
+        assert!(result.wayland_commit.is_none());
+        assert_eq!(result.virtual_keyboard_commit.as_deref(), Some(text));
+        assert!(e.take_submission().is_none());
+    }
+
+    #[test]
+    fn w9a_cancel_wins_on_fallback_boundary_without_touching_original() {
+        for dt in [0.179, FALLBACK_WAIT_SECS, 0.181] {
+            let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+                app_id: 7, pid: 13, request_id: 9, token: "fixture".into(),
+                floating: true, password: false, multiline: false, description: String::new(),
+                char_max: 0, existing_text: "field untouched".into(), rect: None,
+            });
+            let mut keys = vec![Press::A, Press::B];
+            assert!(!e.poll_wait(dt, true, &mut keys));
+            assert!(keys.is_empty() && e.closed);
+            let sub = e.take_submission().unwrap();
+            assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+            let reply = sub.steamworks_reply.unwrap();
+            assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+            assert!(e.take_submission().is_none());
+        }
     }
 
     #[test]

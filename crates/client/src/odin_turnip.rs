@@ -41,6 +41,8 @@ pub struct Settings {
 pub struct Change {
     id: u32,
     next: Option<String>,
+    mode: Mode,
+    before: Settings,
 }
 
 impl Change {
@@ -54,6 +56,33 @@ impl Change {
     }
     pub fn confirmed(&self, s: &Settings) -> bool {
         self.id == s.id && !s.disabled && s.own == self.next && !s.mask
+            && s.inherited == self.before.inherited && s.mode() == Some(self.mode)
+            && !flags(s.effective()).any(|f| f.eq_ignore_ascii_case("noubwc"))
+    }
+
+    /// Build and read back a candidate entirely in memory before publication.
+    /// The original document is untouched on any failure. This is not a claim
+    /// that a remote Armada backend provides an atomic compare-and-swap.
+    pub fn stage(&self, original: &Value) -> Result<Value> {
+        if Settings::from_tweaks(self.id, original)? != self.before { return Err(Error::Invalid); }
+        let mut staged = original.clone();
+        let games = staged.get_mut("games").and_then(Value::as_object_mut).ok_or(Error::Invalid)?;
+        match &self.next {
+            Some(next) => {
+                let game = games.entry(self.id.to_string()).or_insert_with(|| json!({}));
+                let env = game.as_object_mut().ok_or(Error::Invalid)?
+                    .entry("env".to_string()).or_insert_with(|| json!({}));
+                env.as_object_mut().ok_or(Error::Invalid)?.insert(TU.into(), json!(next));
+            }
+            None => {
+                if let Some(env) = games.get_mut(&self.id.to_string())
+                    .and_then(|g| g.get_mut("env")).and_then(Value::as_object_mut)
+                { env.remove(TU); }
+            }
+        }
+        let checked = Settings::from_tweaks(self.id, &staged)?;
+        if !self.confirmed(&checked) { return Err(Error::Invalid); }
+        Ok(staged)
     }
 }
 
@@ -163,7 +192,7 @@ impl Settings {
             return None;
         }
         let mut value = flags(self.effective())
-            .filter(|f| !matches!(*f, "sysmem" | "gmem"))
+            .filter(|f| !matches!(*f, "sysmem" | "gmem") && !f.eq_ignore_ascii_case("noubwc"))
             .collect::<Vec<_>>();
         let next = match mode {
             Mode::Auto if value.iter().copied().eq(flags(self.inherited.as_deref())) => None,
@@ -183,7 +212,7 @@ impl Settings {
         if next == self.own && !self.mask {
             return None;
         }
-        Some(Change { id: self.id, next })
+        Some(Change { id: self.id, next, mode, before: self.clone() })
     }
 
     fn apply(&self, cmd: &mut Command) {
@@ -345,6 +374,27 @@ mod tests {
         for unknown in ["", "/usr/share/vulkan/icd.d", "/tmp/turnip_icd.json", "/etc/vulkan/icd.d/unrelated.json"] {
             assert!(!missing_selected_turnip(unknown.as_ref(), |_| panic!("do not probe unknown paths")));
         }
+    }
+
+    #[test]
+    fn stage_strips_noubwc_preserves_other_fields_and_never_changes_a_stale_document() {
+        let original = json!({"global":{"env":{"TU_DEBUG":"noubwc,gmem"}},"games":{
+            "7":{"env":{"TU_DEBUG":"NOUBWC,gmem","KEEP":"unchanged"}},
+            "8":{"env":{"OTHER":true}}
+        }});
+        let base = Settings::from_tweaks(7, &original).unwrap();
+        let change = base.change(Mode::Sysmem).unwrap();
+        let next = change.stage(&original).unwrap();
+        assert_eq!(next["games"]["7"]["env"],json!({"TU_DEBUG":"sysmem","KEEP":"unchanged"}));
+        assert_eq!(original["games"]["7"]["env"]["TU_DEBUG"], "NOUBWC,gmem");
+        assert_eq!(next["games"]["8"], original["games"]["8"]);
+        let mut concurrent = original.clone();
+        concurrent["games"]["7"]["env"]["TU_DEBUG"] = json!("other");
+        let before_failure = concurrent.clone();
+        assert!(change.stage(&concurrent).is_err());
+        assert_eq!(concurrent, before_failure);
+        let auto = base.change(Mode::Auto).unwrap().stage(&original).unwrap();
+        assert_eq!(auto["games"]["7"]["env"]["TU_DEBUG"], "");
     }
 
     #[test]

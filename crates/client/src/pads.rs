@@ -837,9 +837,10 @@ pub fn reload_slot_order(order: Vec<reorder::PhysicalDeviceKey>) {
 /// Atomically persist the P1–P4 controller slot order to `controller_slots.json`
 /// and push it into the live controller runtime immediately.
 pub fn save_slot_order(order: &[reorder::PhysicalDeviceKey]) -> std::io::Result<()> {
-    reload_slot_order(order.to_vec());
     let path = crate::store::config_dir().join(CONTROLLER_SLOTS_FILENAME);
-    save_slot_order_to_path(&path, order)
+    save_slot_order_to_path(&path, order)?;
+    reload_slot_order(order.to_vec());
+    Ok(())
 }
 
 /// Compute the deterministic sort rank of a live controller against `preferred` P1–P4 keys.
@@ -865,11 +866,22 @@ pub fn slot_order_rank(
     }
     if vendor != 0 || product != 0 {
         let prefix = format!("{vendor:04x}:{product:04x}:");
-        if let Some(pos) = preferred.iter().position(|k| k.as_str().starts_with(&prefix)) {
-            return pos;
-        }
+        // Keep legacy bindings for a unique model, never guess between two identical pads.
+        let mut matches = preferred.iter().enumerate().filter(|(_, k)| k.as_str().starts_with(&prefix));
+        if let Some((pos, _)) = matches.next() && matches.next().is_none() { return pos; }
     }
     usize::MAX
+}
+
+// Encode the hardware token losslessly so separators or a malicious device label cannot
+// inject identity delimiters. Generation stays in the full ID used for commands.
+fn with_hardware_token(id: String, hardware: Option<&str>) -> String {
+    use std::fmt::Write;
+    let Some(hardware) = hardware.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256) else { return id; };
+    let mut key = id;
+    key.push_str("#hw=");
+    for byte in hardware.bytes() { let _ = write!(key, "{byte:02x}"); }
+    key
 }
 
 /// Shape a raw normalized stick vector `(raw_x, raw_y)` with radial deadzone and
@@ -1079,6 +1091,18 @@ mod sdl_dyn {
 
     pub type Gp = *mut c_void;
 
+    // Optional SDL3 properties are capability observations, never a test write.
+    pub fn has_rumble(sdl: &Sdl, gp: Gp) -> bool {
+        let (Some(props), Some(boolean)) = (sdl.gamepad_properties, sdl.boolean_property) else { return false; };
+        let id = unsafe { props(gp) };
+        id != 0 && unsafe { boolean(id, c"SDL.joystick.cap.rumble".as_ptr(), false) }
+    }
+
+    pub fn serial(sdl: &Sdl, gp: Gp) -> Option<String> {
+        let value = cstr_lossy(unsafe { sdl.get_serial?(gp) });
+        (!value.trim().is_empty()).then_some(value)
+    }
+
     pub struct Sdl {
         pub set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
         pub init: unsafe extern "C" fn(u32) -> bool,
@@ -1109,6 +1133,9 @@ mod sdl_dyn {
         pub connection_state: Option<unsafe extern "C" fn(Gp) -> i32>,
         pub power_info: Option<unsafe extern "C" fn(Gp, *mut i32) -> i32>,
         pub get_path: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
+        pub get_serial: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
+        pub gamepad_properties: Option<unsafe extern "C" fn(Gp) -> u32>,
+        pub boolean_property: Option<unsafe extern "C" fn(u32, *const c_char, bool) -> bool>,
         pub add_mappings_from_file: Option<unsafe extern "C" fn(*const c_char) -> i32>,
         pub add_mapping: Option<unsafe extern "C" fn(*const c_char) -> i32>,
         pub get_mapping_for_id: Option<unsafe extern "C" fn(u32) -> *mut c_char>,
@@ -1243,6 +1270,9 @@ mod sdl_dyn {
             connection_state: opt!("SDL_GetGamepadConnectionState"),
             power_info: opt!("SDL_GetGamepadPowerInfo"),
             get_path: opt!("SDL_GetGamepadPath"),
+            get_serial: opt!("SDL_GetGamepadSerial"),
+            gamepad_properties: opt!("SDL_GetGamepadProperties"),
+            boolean_property: opt!("SDL_GetBooleanProperty"),
             add_mappings_from_file: opt!("SDL_AddGamepadMappingsFromFile"),
             add_mapping: opt!("SDL_AddGamepadMapping"),
             get_mapping_for_id: opt!("SDL_GetGamepadMappingForID"),
@@ -2130,7 +2160,7 @@ mod platform {
                         has_hid_path
                     );
                     let cal_key = device_calibration_key(vendor, product, &name);
-                    let conn_id = format!("sdl-{id}");
+                    let conn_id = super::with_hardware_token(format!("sdl-{id}"), sdl_dyn::serial(sdl, gp).as_deref());
                     pads.push(OpenPad {
                         r5: Default::default(),
                         id,
@@ -2244,9 +2274,9 @@ mod platform {
 
                 if rumble_target.as_deref() == Some(o.conn_id.as_str()) {
                     let (low, high) =
-                        super::scale_rumble_motors(ergo.rumble, pad_cal.rumble_enabled, 0xFFFF, 0xFFFF);
+                        ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        unsafe { (sdl.rumble)(o.gp, low, high, 400) };
+                        unsafe { (sdl.rumble)(o.gp, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS) };
                     }
                 }
 
@@ -2353,7 +2383,7 @@ mod platform {
                         slot: assigned_slot,
                         battery_percent: batt,
                         backend: "SDL3",
-                        has_rumble: true,
+                        has_rumble: sdl_dyn::has_rumble(sdl, o.gp),
                         has_gyro: o.has_gyro,
                         live,
                     });
@@ -2438,6 +2468,7 @@ mod platform {
         ];
         const XINPUT_IDS: [&str; 4] = ["xinput-0", "xinput-1", "xinput-2", "xinput-3"];
         const XINPUT_CAL_KEY: &str = "045e:0000";
+        let mut test_until = [None::<Instant>; 4];
 
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut settings_cache = SettingsCache::new();
@@ -2447,6 +2478,11 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
+                    if let Some((_, Some(set))) = funcs {
+                        for (i, until) in test_until.iter().enumerate() {
+                            if until.is_some() { unsafe { set(i as u32, &mut [0, 0]) }; }
+                        }
+                    }
                     *running = false;
                     return;
                 }
@@ -2461,6 +2497,10 @@ mod platform {
             let mut launcher_pads = Vec::new();
             if let Some((get, set)) = funcs {
                 for i in 0..4usize {
+                    if test_until[i].is_some_and(|until| Instant::now() >= until) {
+                        if let Some(set) = set { unsafe { set(i as u32, &mut [0, 0]) }; }
+                        test_until[i] = None;
+                    }
                     let mut xp = XPad::default();
                     if unsafe { get(i as u32, &mut xp) } == 0 {
                         let pad_cal = cfg.calibration_for(XINPUT_CAL_KEY);
@@ -2486,15 +2526,12 @@ mod platform {
                         if rumble_target.as_deref() == Some(XINPUT_IDS[i])
                             && let Some(set_fn) = set
                         {
-                            let (low, high) = super::scale_rumble_motors(
-                                ergo.rumble,
-                                pad_cal.rumble_enabled,
-                                0x5000,
-                                0x9000,
-                            );
+                            let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                             if low != 0 || high != 0 {
                                 let mut v = [low, high];
-                                unsafe { set_fn(i as u32, &mut v) };
+                                if unsafe { set_fn(i as u32, &mut v) } == 0 {
+                                    test_until[i] = Some(Instant::now() + Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS)));
+                                }
                             }
                         }
                         if ui_on {
@@ -2624,6 +2661,152 @@ mod platform {
         assert_ne!(selected, sdl_connection_id(2, first));
     }
 
+    /// Kernel signatures alone cannot prove a common controller. Pair only the unique virtual
+    /// outputs of a confirmed AYN Odin composite; physical USB/BT twins are never candidates.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OdinFace { Deck, Xb360 }
+    fn odin_face(kernel: &Path, vendor: u16, product: u16) -> Option<OdinFace> {
+        let face = match (vendor, product) {
+            (0x28de, 0x1205 | 0x12f0) if kernel.starts_with("/sys/devices/virtual/misc/uhid") => OdinFace::Deck,
+            (0x045e, 0x028e) if kernel.starts_with("/sys/devices/virtual/input") => OdinFace::Xb360,
+            _ => return None,
+        };
+        if read_hex_u16(&kernel.join("id/bustype")) != 3 { return None; }
+        let name = std::fs::read_to_string(kernel.join("name")).ok()?;
+        let phys = std::fs::read_to_string(kernel.join("phys")).ok()?;
+        let valid = match face {
+            OdinFace::Deck => matches!(name.trim(), "Generic Steam Controller" | "Steam Controller" | "Steam Deck"),
+            OdinFace::Xb360 => name.trim() == "Microsoft X-Box 360 pad" && phys.trim().is_empty()
+                && read_hex_u16(&kernel.join("id/version")) == 1,
+        };
+        (valid && !is_aurora_virtual_phys(&phys)).then_some(face)
+    }
+
+    // InputPlumber v0.83 exposes types, not devnodes. Pin the read-only lookup to one
+    // daemon owner and one composite, with bounded calls off the controller sampling thread.
+    fn confirmed_odin_pair(has_xb: bool) -> Option<()> {
+        odin_pair_with(has_xb, |args| {
+            let output = std::process::Command::new("/usr/bin/busctl").args([
+                "--system", "--no-pager", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms",
+            ]).args(args).output().ok()?;
+            (output.status.success() && output.stdout.len() < 4096)
+                .then(|| String::from_utf8(output.stdout).ok())?
+        })
+    }
+    fn odin_pair_with(has_xb: bool, query: impl Fn(&[&str]) -> Option<String>) -> Option<()> {
+        const BUS: &str = "org.shadowblip.InputPlumber";
+        const DEV: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+        const IFACE: &str = "org.shadowblip.Input.CompositeDevice";
+        let scalar = |s: String| -> Option<String> {
+            Some(s.trim().strip_prefix("s \"")?.strip_suffix('"')?.to_owned())
+        };
+        let owner = scalar(query(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner", "s", BUS])?)?;
+        if !owner.starts_with(':') { return None; }
+        let prop = |p: &str, iface: &str, key: &str| query(&["get-property", &owner, p, iface, key]);
+        if scalar(prop(DEV, IFACE, "Name")?)? != "AYN Odin 3" { return None; }
+        let paths = prop(DEV, IFACE, "TargetDevices")?;
+        let mut fields = paths.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("ao" | "as")) || fields.next() != Some(if has_xb { "4" } else { "3" }) { return None; }
+        let mut seen = HashSet::new();
+        let mut types = Vec::new();
+        for field in fields {
+            let p = field.strip_prefix('"')?.strip_suffix('"')?;
+            if !p.starts_with("/org/shadowblip/InputPlumber/") || !seen.insert(p) || seen.len() > 4 { return None; }
+            types.push(scalar(prop(p, "org.shadowblip.Input.Target", "DeviceType")?)?);
+        }
+        types.sort_unstable();
+        let expected: &[&str] = if has_xb { &["deck-uhid", "keyboard", "mouse", "xb360"] } else { &["deck-uhid", "keyboard", "mouse"] };
+        types.iter().map(String::as_str).eq(expected.iter().copied()).then_some(())
+    }
+
+    #[test]
+    fn pair_proof_is_owner_pinned_never_merges_foreign_or_duplicate_targets() {
+        let run = |name: &str, types: [&str; 4], duplicate: bool| odin_pair_with(true, |a| {
+            if a[0] == "call" { return Some(r#"s ":1.9""#.into()); }
+            assert_eq!(a[1], ":1.9");
+            match a[4] {
+                "Name" => Some(format!("s \"{name}\"")),
+                "TargetDevices" => Some(format!("ao 4 {}", (0..4).map(|i| format!("\"/org/shadowblip/InputPlumber/TargetDevice{}\"", if duplicate {0} else {i})).collect::<Vec<_>>().join(" "))),
+                "DeviceType" => Some(format!("s \"{}\"", types[usize::from(*a[2].as_bytes().last().unwrap() - b'0')])),
+                _ => None,
+            }
+        });
+        let full = ["mouse", "xb360", "deck-uhid", "keyboard"];
+        assert!(run("AYN Odin 3", full, false).is_some());
+        assert!(run("AYN Odin 3", full, true).is_none());
+        assert!(run("Other", full, false).is_none());
+        assert!(run("AYN Odin 3", ["mouse", "deck-uhid", "ds5", "keyboard"], false).is_none());
+        let route = OdinPair { deck: Some("/deck".into()), xb: Some("/xb".into()), verified: true, ..Default::default() };
+        assert!(route.defer_input(Some(Path::new("/xb"))));
+        assert!(!route.defer_input(Some(Path::new("/physical-xbox"))));
+        assert!(!route.defer_input(None));
+        assert!(!OdinPair::default().is_companion(None));
+    }
+
+    #[derive(Default)]
+    struct OdinPair {
+        deck: Option<PathBuf>,
+        xb: Option<PathBuf>,
+        verified: bool,
+        source_bound: bool,
+        ambiguous_xb: bool,
+        settled: bool,
+        checked: Option<Instant>,
+        pending: Option<std::sync::mpsc::Receiver<bool>>,
+    }
+    impl OdinPair {
+        fn refresh<'a>(&mut self, entries: impl Iterator<Item = (Option<&'a Path>, u16, u16)>) {
+            if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                || std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
+            let mut deck = Vec::new(); let mut xb = Vec::new();
+            for (path, face) in entries.filter_map(|(p,v,d)| Some((p?, odin_face(p?, v, d)?))) {
+                match face { OdinFace::Deck => deck.push(path), OdinFace::Xb360 => xb.push(path) }
+            }
+            let one = |v: Vec<&Path>| (v.len() == 1).then(|| v[0].to_owned());
+            let ambiguous_xb = xb.len() > 1;
+            let next = (one(deck), one(xb));
+            if self.deck != next.0 || self.xb != next.1 || self.ambiguous_xb != ambiguous_xb {
+                *self = Self { deck: next.0, xb: next.1, ambiguous_xb, ..Default::default() };
+            }
+            if self.deck.is_none() || ambiguous_xb { return; }
+            if let Some(rx) = &self.pending {
+                match rx.try_recv() {
+                    Ok(ok) => { self.source_bound = ok; self.verified = ok && self.xb.is_some(); self.settled = true; self.pending = None; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.source_bound = false; self.verified = false; self.settled = true; self.pending = None; }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                }
+            }
+            if self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                self.checked = Some(Instant::now());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let has_xb = self.xb.is_some();
+                if std::thread::Builder::new().name("odin-pad-inventory".into()).spawn(move || {
+                    let _ = tx.send(confirmed_odin_pair(has_xb).is_some());
+                }).is_ok() { self.pending = Some(rx); }
+            }
+        }
+        fn is_deck(&self, p: Option<&Path>) -> bool { p.is_some() && self.deck.as_deref() == p }
+        fn is_companion(&self, p: Option<&Path>) -> bool {
+            self.verified && p.is_some() && self.xb.as_deref() == p
+        }
+        fn defer_input(&self, p: Option<&Path>) -> bool {
+            self.is_companion(p) || (!self.settled && self.pending.is_some()
+                && self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+                && p.is_some() && self.xb.as_deref() == p)
+        }
+        fn bound_id<'a>(&self, p: Option<&Path>, id: &'a str) -> std::borrow::Cow<'a,str> {
+            if self.source_bound && self.is_deck(p) { format!("{id}#ip=odin-0").into() } else { id.into() }
+        }
+        fn note(&self) -> Option<String> {
+            // Technical inventory, not an assertion that either motor physically actuated.
+            self.deck.as_ref()?;
+            Some(if self.verified { i18n::t!("InputPlumber: deck-uhid input; xb360 companion verified. Rumble requires advertised support.") }
+                 else if self.xb.is_some() || self.ambiguous_xb { i18n::t!("InputPlumber: xb360 companion not verified; no shared rumble route.") }
+                 else { i18n::t!("InputPlumber: no xb360 companion detected. Rumble depends on the selected device's advertised support.") }.to_owned())
+        }
+    }
+
     struct SdlPad {
         r5: super::action_layers::R5Runtime,
         id: u32,
@@ -2638,13 +2821,15 @@ mod platform {
         product: u16,
         mapping: Option<String>,
         has_gyro: bool,
+        has_rumble: bool,
         kernel_input: Option<PathBuf>,
         vpad: Option<crate::vpad::VirtualXboxPad>,
     }
 
-    fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles) -> ConnectedPadSummary {
+    fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles, pair: &OdinPair) -> ConnectedPadSummary {
         let mut summary = ConnectedPadSummary { sdl_active: true, ..Default::default() };
         for o in pads {
+            if pair.defer_input(o.kernel_input.as_deref()) { continue; }
             summary.total += 1;
             if let Some(m) = &o.mapping {
                 if let Some(i) = summary.sdl_mappings.iter().position(|known| known == m) {
@@ -2657,7 +2842,7 @@ mod platform {
                 }
             }
             if families.is_enabled(o.family) {
-                if o.family == ControllerFamily::Xbox {
+                if o.family == ControllerFamily::Xbox || (pair.verified && pair.is_deck(o.kernel_input.as_deref())) {
                     summary.xbox_enabled += 1;
                 } else {
                     summary.non_xbox_enabled += 1;
@@ -2694,6 +2879,17 @@ mod platform {
         run_native_linux();
     }
 
+    // Hardware serial/topology is for reorder and virtual-handle ownership only. The
+    // kernel input directory and full connection ID continue to gate rumble and input.
+    fn sysfs_hardware(kernel: Option<&Path>) -> Option<String> {
+        let kernel = kernel?;
+        ["uniq", "phys"].into_iter().find_map(|key| {
+            let value = std::fs::read_to_string(kernel.join(key)).ok()?;
+            let value = value.trim();
+            (!value.is_empty() && value.len() <= 192).then(|| format!("{key}:{value}"))
+        })
+    }
+
     // SDL instance IDs and Linux event numbers are both reusable. Keep the
     // kernel input directory seen when this particular connection opened.
     fn evdev_identity(path: &Path) -> Option<PathBuf> {
@@ -2703,6 +2899,20 @@ mod platform {
             return None;
         }
         std::fs::canonicalize(Path::new("/sys/class/input").join(name).join("device")).ok()
+    }
+
+    fn sdl_kernel_input(path: &Path) -> Option<PathBuf> {
+        if let Some(input) = evdev_identity(path) { return Some(input); }
+        // SDL HIDAPI may open hidraw rather than eventN. Resolve only one gamepad
+        // below that exact HID parent, never a sibling identified merely by VID/PID.
+        let name = path.file_name()?.to_str()?;
+        let n = name.strip_prefix("hidraw")?;
+        if path.parent()? != Path::new("/dev") || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let hid = std::fs::canonicalize(Path::new("/sys/class/hidraw").join(name).join("device")).ok()?;
+        let pads = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
+        let mut matches = pads.into_iter().filter_map(|p| p.kernel_path).filter(|p| p.starts_with(&hid));
+        let input = matches.next()?;
+        matches.next().is_none().then_some(input)
     }
 
     fn exact_target<'a>(pads: &'a [SysfsPad], kernel: &Path, vendor: u16, product: u16) -> Option<&'a Path> {
@@ -2734,6 +2944,11 @@ mod platform {
         assert!(exact_target(&pads, key, 1, 2).is_none());
     }
 
+    fn advertises_ff_rumble(kernel: Option<&Path>) -> bool {
+        kernel.and_then(|p| std::fs::read_to_string(p.join("capabilities/ff")).ok())
+            .is_some_and(|bits| has_cap_bit(&bits, 0x50))
+    }
+
     /// Trigger a short rumble pulse directly via Linux evdev `EVIOCSFF` + `EV_FF`
     /// as a fallback when SDL3 rumble returns false (common on Bluetooth Xbox pads).
     fn evdev_rumble_fallback(
@@ -2746,7 +2961,7 @@ mod platform {
         if strong_magnitude == 0 && weak_magnitude == 0 {
             return;
         }
-        let Some(kernel) = identity else { return };
+        let Some(kernel) = identity.filter(|p| advertises_ff_rumble(Some(p))) else { return };
         static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if RUMBLE_BUSY.swap(true, Ordering::AcqRel) {
             return;
@@ -2775,40 +2990,19 @@ mod platform {
             if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) {
                 return;
             }
-            // Linux `struct ff_effect` (x86_64: 48 bytes, FF_RUMBLE = 0x50).
-            #[repr(C)]
-            struct FfEffect {
-                kind: u16,
-                id: i16,
-                direction: u16,
-                trigger_button: u16,
-                trigger_interval: u16,
-                replay_length: u16,
-                replay_delay: u16,
-                strong_magnitude: u16,
-                weak_magnitude: u16,
-                _pad: [u8; 28],
-            }
-            let mut eff = FfEffect {
-                kind: 0x50, // FF_RUMBLE
-                id: -1,
-                direction: 0,
-                trigger_button: 0,
-                trigger_interval: 0,
-                replay_length: 400,
-                replay_delay: 0,
-                strong_magnitude,
-                weak_magnitude,
-                _pad: [0u8; 28],
-            };
-            // EVIOCSFF = _IOW('E', 0x80, struct ff_effect)
-            let eviocsff = ((1u32 << 30)
-                | ((std::mem::size_of::<FfEffect>() as u32) << 16)
-                | ((b'E' as u32) << 8)
-                | 0x80) as libc::Ioctl;
+            // Use libc's target ABI: the rumble union is aligned after replay, not
+            // immediately after replay_delay. A handwritten packed prefix misroutes motors.
+            let mut eff: libc::ff_effect = unsafe { std::mem::zeroed() };
+            eff.type_ = 0x50; // FF_RUMBLE
+            eff.id = -1;
+            eff.replay.length = super::haptics::RumbleConfig::TEST_PULSE_MS as u16;
+            unsafe { eff.u.as_mut_ptr().cast::<libc::ff_rumble_effect>().write(libc::ff_rumble_effect {
+                strong_magnitude, weak_magnitude,
+            }) };
+            let eviocsff = libc::_IOW::<libc::ff_effect>(u32::from(b'E'), 0x80);
             // EVIOCRMFF = _IOW('E', 0x81, int)
             let eviocrmff = ((1u32 << 30) | (4u32 << 16) | ((b'E' as u32) << 8) | 0x81) as libc::Ioctl;
-            if unsafe { libc::ioctl(f.as_raw_fd(), eviocsff, &mut eff as *mut FfEffect) } < 0 {
+            if unsafe { libc::ioctl(f.as_raw_fd(), eviocsff, &raw mut eff) } < 0 {
                 return;
             }
             let play = InputEvent {
@@ -2821,7 +3015,7 @@ mod platform {
                 std::slice::from_raw_parts((&play as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>())
             };
             let _ = f.write_all(bytes);
-            std::thread::sleep(Duration::from_millis(450));
+            std::thread::sleep(Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50));
             let _ = unsafe { libc::ioctl(f.as_raw_fd(), eviocrmff, eff.id as libc::c_int) };
         }).is_err() {
             RUMBLE_BUSY.store(false, Ordering::Release);
@@ -2833,8 +3027,10 @@ mod platform {
     const VPAD_DISCONNECT_GRACE: Duration = Duration::from_millis(1500);
 
     struct ParkedVpad {
-        cal_key: String,
-        name: String,
+        // Never lend a disconnected player's handle to another same-model controller.
+        hardware: String,
+        vendor: u16,
+        product: u16,
         vpad: crate::vpad::VirtualXboxPad,
         parked_at: Instant,
     }
@@ -2949,6 +3145,7 @@ mod platform {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
+        let mut pair = OdinPair::default();
         let mut parked_vpads: Vec<ParkedVpad> = Vec::new();
         let uevent = UeventMonitor::open();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
@@ -2969,7 +3166,7 @@ mod platform {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     parked_vpads.clear();
                     for o in pads.drain(..) {
-                        drop(o.vpad);
+                        if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                         unsafe { (sdl.close)(o.gp) };
                     }
                     unsafe { (sdl.quit_subsystem)(init_flags) };
@@ -2986,6 +3183,7 @@ mod platform {
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
                 for o in &mut pads {
+                    o.r5 = Default::default();
                     let mut needs_recreate = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         if let Err(e) = vp.flush_neutral() {
@@ -3009,7 +3207,7 @@ mod platform {
                 summary_dirty = true;
                 parked_vpads.clear();
                 for o in pads.drain(..) {
-                    drop(o.vpad);
+                    if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                     unsafe { (sdl.close)(o.gp) };
                 }
                 unsafe {
@@ -3079,7 +3277,9 @@ mod platform {
                     );
                     let launcher_id = next_sdl_connection();
                     let cal_key = device_calibration_key(vendor, product, &name);
-                    let conn_id = sdl_connection_id(id, launcher_id);
+                    let kernel_input = sdl_kernel_input(Path::new(&path_str));
+                    let hardware = sysfs_hardware(kernel_input.as_deref()).or_else(|| sdl_dyn::serial(sdl, gp));
+                    let conn_id = super::with_hardware_token(sdl_connection_id(id, launcher_id), hardware.as_deref());
                     pads.push(SdlPad {
                         r5: Default::default(),
                         id,
@@ -3093,11 +3293,16 @@ mod platform {
                         product,
                         mapping,
                         has_gyro,
-                        kernel_input: evdev_identity(Path::new(&path_str)),
+                        has_rumble: sdl_dyn::has_rumble(sdl, gp) || advertises_ff_rumble(kernel_input.as_deref()),
+                        kernel_input,
                         vpad: None,
                     });
                     summary_dirty = true;
                 }
+                let old = (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.deck.clone(), pair.xb.clone());
+                pair.refresh(pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
+                    .map(|p| (p.kernel_input.as_deref(), p.vendor, p.product)));
+                summary_dirty |= old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.deck.clone(), pair.xb.clone());
             }
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
@@ -3106,9 +3311,8 @@ mod platform {
             let game_cfg = crate::input_config::game_controller_config(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
-                pads.sort_by_key(|o| {
-                    super::slot_order_rank(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name)
-                });
+                pads.sort_by_key(|o| super::slot_order_rank(&preferred_slots, o.vendor, o.product,
+                    &pair.bound_id(o.kernel_input.as_deref(), &o.conn_id), &o.name));
             }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
@@ -3122,7 +3326,8 @@ mod platform {
             let mut launcher_pads = Vec::with_capacity(pads.len());
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
-            let mut rumble_dispatched = false;
+            let companion_rumble = pads.iter().any(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble);
+            let mut motor_requests = Vec::new();
             if !virtual_on {
                 parked_vpads.clear();
             } else {
@@ -3137,12 +3342,12 @@ mod platform {
                             o.name,
                             VPAD_DISCONNECT_GRACE.as_millis()
                         );
-                        parked_vpads.push(ParkedVpad {
-                            cal_key: o.cal_key.clone(),
-                            name: o.name.clone(),
-                            vpad: vp,
-                            parked_at: Instant::now(),
-                        });
+                        if let Some((_, identity)) = o.conn_id.split_once("#hw=") {
+                            parked_vpads.push(ParkedVpad {
+                                hardware: identity.to_owned(), vendor: o.vendor, product: o.product,
+                                vpad: vp, parked_at: Instant::now(),
+                            });
+                        }
                     } else {
                         tracing::info!("controllers: {} disconnected", o.name);
                         drop(o.vpad.take());
@@ -3151,16 +3356,16 @@ mod platform {
                     summary_dirty = true;
                     return false;
                 }
+                if pair.defer_input(o.kernel_input.as_deref()) {
+                    if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
+                    o.r5 = Default::default();
+                    return true; // Keep the verified output handle for rumble, not input.
+                }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                if rumble_target.as_deref() == Some(o.conn_id.as_str()) {
-                    let (low, high) =
-                        super::scale_rumble_motors(ergo.rumble, pad_cal.rumble_enabled, 0xFFFF, 0xFFFF);
+                if rumble_target.as_deref().is_some_and(|id| id == pair.bound_id(o.kernel_input.as_deref(), &o.conn_id)) {
+                    let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        rumble_dispatched = true;
-                        let ok = unsafe { (sdl.rumble)(o.gp, low, high, 400) };
-                        if !ok {
-                            evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product, low, high);
-                        }
+                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS));
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
@@ -3190,14 +3395,17 @@ mod platform {
                 let want_vpad = virtual_on
                     && vpad_idx < 4
                     && cfg.families.is_enabled(o.family)
+                    && !(pair.verified && pair.is_deck(o.kernel_input.as_deref()))
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 if want_vpad {
                     if o.vpad.is_none() {
-                        let reused = parked_vpads
-                            .iter()
-                            .position(|p| p.cal_key == o.cal_key || p.name == o.name)
-                            .or_else(|| (!parked_vpads.is_empty()).then_some(0))
-                            .map(|idx| parked_vpads.remove(idx).vpad);
+                        let reused = o.conn_id.split_once("#hw=").and_then(|(_, key)| {
+                            let mut matches = parked_vpads.iter().enumerate().filter(|(_, p)| {
+                                p.hardware == key && p.vendor == o.vendor && p.product == o.product
+                            });
+                            let (idx, _) = matches.next()?;
+                            matches.next().is_none().then_some(idx)
+                        }).map(|idx| parked_vpads.remove(idx).vpad);
                         if let Some(vp) = reused {
                             tracing::info!(
                                 "controllers: re-attached grace-window virtual Xbox pad for {}",
@@ -3249,20 +3457,8 @@ mod platform {
                                 raw_low,
                                 raw_high,
                             );
-                            if low == 0 && high == 0 {
-                                let _ = unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
-                            } else {
-                                let ok = unsafe { (sdl.rumble)(o.gp, low, high, 30_000) };
-                                if !ok {
-                                    evdev_rumble_fallback(
-                                        o.kernel_input.as_deref(),
-                                        o.vendor,
-                                        o.product,
-                                        low,
-                                        high,
-                                    );
-                                }
-                            }
+                            let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
+                            motor_requests.push((o.launcher_id, low, high, ms));
                         }
                     }
                     if recreate_failed {
@@ -3306,7 +3502,7 @@ mod platform {
                         s
                     });
                     ui_list.push(DetectedController {
-                        id: o.conn_id.clone(),
+                        id: pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(),
                         name: o.name.clone(),
                         family: o.family,
                         vendor_id: o.vendor,
@@ -3315,17 +3511,30 @@ mod platform {
                         slot,
                         battery_percent: batt,
                         backend: "SDL3",
-                        has_rumble: true,
+                        has_rumble: o.has_rumble || (pair.is_deck(o.kernel_input.as_deref()) && companion_rumble),
                         has_gyro: o.has_gyro,
                         live,
                     });
                 }
                 true
             });
-            let dispatched_haptic = super::dispatch_sdl_haptic(sdl, pads.iter().map(|pad| (pad.gp, pad.vendor)));
+            // Dispatch after retiring disconnected handles. Never send to a same-model
+            // replacement or a purported companion that wasn't verified with this composite.
+            let rumble_dispatched = !motor_requests.is_empty();
+            for (id, low, high, ms) in motor_requests {
+                let Some(origin) = pads.iter().find(|p| p.launcher_id == id) else { continue; };
+                let target = if pair.is_deck(origin.kernel_input.as_deref()) {
+                    pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
+                } else { None }.unwrap_or(origin);
+                if !unsafe { (sdl.rumble)(target.gp, low, high, ms) } {
+                    evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high);
+                }
+            }
+            let dispatched_haptic = super::dispatch_sdl_haptic(sdl, pads.iter()
+                .filter(|p| !pair.defer_input(p.kernel_input.as_deref())).map(|pad| (pad.gp, pad.vendor)));
             if summary_dirty {
                 summary_dirty = false;
-                let summary = build_sdl_linux_summary(&pads, &cfg.families);
+                let summary = build_sdl_linux_summary(&pads, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
             }
             let any_active_input = has_active_launcher_input(&launcher_pads);
@@ -3341,7 +3550,7 @@ mod platform {
                 super::inspection::publish(DetectionSnapshot {
                     backend: "SDL3",
                     controllers: ui_list,
-                    note: None,
+                    note: pair.note(),
                 });
             }
             let interval = adaptive_sdl_interval_ms(virtual_on, pads.is_empty(), last_activity, now);
@@ -3946,12 +4155,13 @@ mod platform {
     fn build_native_linux_summary(
         nodes: &[(SysfsPad, OpenNode)],
         families: &FamilyToggles,
+        pair: &OdinPair,
     ) -> ConnectedPadSummary {
         let mut summary = ConnectedPadSummary { sdl_active: false, ..Default::default() };
         for (pad, _) in nodes {
             summary.total += 1;
             if families.is_enabled(pad.family) {
-                if pad.family == ControllerFamily::Xbox {
+                if pad.family == ControllerFamily::Xbox || (pair.verified && pair.is_deck(pad.kernel_path.as_deref())) {
                     summary.xbox_enabled += 1;
                 } else {
                     summary.non_xbox_enabled += 1;
@@ -3976,7 +4186,8 @@ mod platform {
             pad_keys.entry(pad.launcher_id).or_insert_with(|| {
                 (
                     device_calibration_key(pad.vendor_id, pad.product_id, &pad.name),
-                    format!("{}-{}", pad.id, pad.launcher_id),
+                    super::with_hardware_token(format!("{}-{}", pad.id, pad.launcher_id),
+                        sysfs_hardware(pad.kernel_path.as_deref()).as_deref()),
                 )
             });
         }
@@ -3984,6 +4195,9 @@ mod platform {
 
     fn run_native_linux() {
         let mut launcher_serial = 0;
+        let mut pair = OdinPair::default();
+        let mut companion_ff: Option<(PathBuf, u16, u16)> = None;
+        let mut ff_capable: HashSet<PathBuf> = HashSet::new();
         let mut nodes: Vec<(SysfsPad, OpenNode)> = Vec::new();
         let mut pad_keys: HashMap<u32, (String, String)> = HashMap::new();
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
@@ -4018,7 +4232,14 @@ mod platform {
             }
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
                 scanned = Some(Instant::now());
-                let found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
+                let mut found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
+                pair.refresh(found.iter().map(|p| (p.kernel_path.as_deref(), p.vendor_id, p.product_id)));
+                ff_capable = found.iter().filter_map(|p| p.kernel_path.as_ref())
+                    .filter(|p| advertises_ff_rumble(Some(p))).cloned().collect();
+                companion_ff = found.iter().find(|p| pair.is_companion(p.kernel_path.as_deref())
+                    && p.kernel_path.as_ref().is_some_and(|k| ff_capable.contains(k)))
+                    .and_then(|p| Some((p.kernel_path.clone()?, p.vendor_id, p.product_id)));
+                found.retain(|p| !pair.defer_input(p.kernel_path.as_deref()));
                 reconcile_nodes(&mut nodes, found, &mut launcher_serial, force);
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 summary_dirty = true;
@@ -4030,8 +4251,14 @@ mod platform {
                 summary_dirty = true;
             }
             let ui_on = ui_active();
+            let preferred = super::slot_order();
+            if !preferred.is_empty() && nodes.len() > 1 {
+                nodes.sort_by_key(|(pad, _)| pad_keys.get(&pad.launcher_id).map_or(usize::MAX, |(_, id)|
+                    super::slot_order_rank(&preferred, pad.vendor_id, pad.product_id, &pair.bound_id(pad.kernel_path.as_deref(), id), &pad.name)));
+            }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
+            let rumble_target = take_test_rumble();
             let mut any_readonly = false;
             // Existing periodic discovery will assign a fresh launcher ID
             // on reopen. Never busy-loop on a permanently failed node.
@@ -4057,7 +4284,16 @@ mod platform {
                     Some((ck, cid)) => (ck.as_str(), Some(cid.as_str())),
                     None => ("", None),
                 };
+                let bound = conn_id.map(|id| pair.bound_id(pad.kernel_path.as_deref(), id));
                 let pad_cal = cfg.calibration_for(cal_key);
+                if rumble_target.is_some() && rumble_target.as_deref() == bound.as_deref() {
+                    let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
+                    if pair.is_deck(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
+                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high);
+                    } else {
+                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high);
+                    }
+                }
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                     launcher_pads.push(build_launcher_sample(
                         pad.launcher_id,
@@ -4097,8 +4333,8 @@ mod platform {
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
                     list.push(DetectedController {
-                        id: conn_id
-                            .map(str::to_owned)
+                        id: bound
+                            .map(|id| id.into_owned())
                             .unwrap_or_else(|| format!("{}-{}", pad.id, pad.launcher_id)),
                         name: pad.name.clone(),
                         family: pad.family,
@@ -4108,7 +4344,8 @@ mod platform {
                         slot: (idx < 4).then_some(idx),
                         battery_percent: None,
                         backend,
-                        has_rumble: false,
+                        has_rumble: pad.kernel_path.as_ref().is_some_and(|k| ff_capable.contains(k))
+                            || (pair.is_deck(pad.kernel_path.as_deref()) && companion_ff.is_some()),
                         has_gyro: false,
                         live,
                     });
@@ -4122,7 +4359,7 @@ mod platform {
             }
             if summary_dirty {
                 summary_dirty = false;
-                let summary = build_native_linux_summary(&nodes, &cfg.families);
+                let summary = build_native_linux_summary(&nodes, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
             }
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
@@ -4135,7 +4372,10 @@ mod platform {
                 super::inspection::publish(DetectionSnapshot {
                     backend: "Linux evdev/js",
                     controllers: list,
-                    note,
+                    note: match (note, pair.note()) {
+                        (Some(base), Some(route)) => Some(format!("{base} [{route}]")),
+                        (base, route) => base.or(route),
+                    },
                 });
             }
             if !FORCE_RESCAN.load(Ordering::Acquire)

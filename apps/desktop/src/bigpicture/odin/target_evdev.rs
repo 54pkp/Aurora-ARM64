@@ -17,7 +17,11 @@ const EV_KEY: u16 = 1;
 const EV_SYN: u16 = 0;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
-pub(super) const BTN_X: u16 = 0x133;
+// Linux UAPI names the same EV_KEY code BTN_X (Xbox) and BTN_NORTH
+// (position label used by Nintendo layouts). 0x134 is BTN_Y/BTN_WEST,
+// *not* a second X. Keep raw reads limited to the verified virtual target.
+const BTN_NORTH: u16 = 0x133;
+pub(super) const BTN_X: u16 = BTN_NORTH;
 const BTN_SOUTH: u16 = 0x130;
 const IOC_EVDEV: u32 = b'E' as u32;
 const WORD_BITS: usize = libc::c_ulong::BITS as usize;
@@ -162,7 +166,8 @@ impl Candidate {
             return None;
         }
         // Validate key support again on the actual descriptor, not just sysfs.
-        if !key_bit(&read_bitmap(&file, 0x20 + u32::from(EV_KEY)).ok()?, BTN_X) {
+        let keys = read_bitmap(&file, 0x20 + u32::from(EV_KEY)).ok()?;
+        if !key_bit(&keys, BTN_X) || !key_bit(&keys, BTN_SOUTH) {
             return None;
         }
         // SAFETY: the owned std::fs::File has a stable, live descriptor for
@@ -225,6 +230,12 @@ impl TargetEvdev {
 
     pub(super) fn is_btn_x_held(&self) -> io::Result<bool> {
         Ok(key_bit(&read_bitmap(self.fd.get_ref(), 0x18)?, BTN_X))
+    }
+
+    // Until the SYN_REPORT following a drop there is no trustworthy edge.
+    // A Guide event in this interval must not promote a held baseline to a tap.
+    pub(super) fn synced_x_snapshot(&self) -> io::Result<Option<bool>> {
+        if self.dropping { Ok(None) } else { self.is_btn_x_held().map(Some) }
     }
 
     pub(super) async fn next(&mut self) -> io::Result<Sample> {
@@ -321,4 +332,20 @@ fn read_batch(file: &File, dropping: &mut bool, pending: &mut VecDeque<Sample>) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn w9a_xbox_x_and_nintendo_north_share_one_non_repeating_edge() {
+        for label in [BTN_X, BTN_NORTH] {
+            assert_eq!(x_edge(EV_KEY, label, 1), Some(true));
+            assert_eq!(x_edge(EV_KEY, label, 0), Some(false));
+            assert_eq!(x_edge(EV_KEY, label, 2), None);
+            assert_eq!(x_edge(EV_SYN, label, 1), None);
+        }
+        assert_eq!(x_edge(EV_KEY, 0x134, 1), None);
+    }
 }

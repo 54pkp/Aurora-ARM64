@@ -124,6 +124,7 @@ pub(super) struct Panel {
     pending: Option<(Receiver<(Snapshot, PanelAux)>, JoinHandle<()>)>,
     detail: Option<(usize, Option<Id>, SectionState)>,
     collection_disclosure: Option<CollectionDisclosure>,
+    tech_review: Option<TechPanel>,
     host: Option<host::Host>,
     native_modals: native_modal::NativeModalHub,
     status_toast: Option<(&'static str, Instant)>,
@@ -252,6 +253,7 @@ impl Panel {
         self.status_toast = None;
         self.detail = None;
         self.collection_disclosure = None;
+        self.tech_review = None;
         self.host = None;
         self.bound = None;
         self.fixture = false;
@@ -541,6 +543,14 @@ impl Panel {
                         }
                         _ => None,
                     };
+                    self.tech_review = disclosure.and_then(|(approved, name, version)| {
+                        if live_lock_screen || !context::p08_local_surface()
+                            || !needs_collection_disclosure(plugin, owner, logged_in, isolated)
+                            || name != plugin.name || plugin.version.as_deref() != Some(version)
+                        { return None; }
+                        services::tech::Source::disclosed(owner, approved, name, version, &mut info)
+                            .map(TechPanel::new)
+                    });
                     self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
                 }
                 if let Some(h) = self.host.as_mut() {
@@ -551,6 +561,15 @@ impl Panel {
                     if self.native_modals.has_active() {
                         return self.native_modals.show(rows);
                     }
+                    if self.tech_review.as_ref().is_some_and(|t| {
+                        live_lock_screen || !context::p08_local_surface()
+                            || !needs_collection_disclosure(plugin, current.2, current.3, self.fixture || f.app.demo)
+                            || !services::tech::is_plugin(&plugin.name) || t.source.owner != current.2
+                            || plugin.version.as_deref() != Some(t.source.version.as_str())
+                    }) { self.tech_review = None; }
+                    if let Some(t) = self.tech_review.as_mut()
+                        && t.show(rows, f, plugin)
+                    { return None; }
                     if let Some((toast, _)) = self.status_toast {
                         rows.note(toast);
                     }
@@ -760,10 +779,14 @@ impl Panel {
             }
             return false;
         }
+        if let Some(t) = self.tech_review.as_mut().filter(|t| t.open) {
+            if p == super::Press::B { t.close(); return true; }
+            return false;
+        }
         self.host.as_mut().is_some_and(|h| h.input(p))
     }
     pub(super) fn editing(&self) -> bool {
-        self.host.as_ref().is_some_and(host::Host::editing)
+        !self.tech_review.as_ref().is_some_and(|t| t.open) && self.host.as_ref().is_some_and(host::Host::editing)
     }
     pub(super) fn keyboard(&mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64) {
         if let Some(h) = self.host.as_mut().filter(|h| h.editing()) {
@@ -808,6 +831,7 @@ impl Panel {
                     if let Some((_, _, list)) = self.detail.take() {
                         *section = list;
                         self.collection_disclosure = None;
+                        self.tech_review = None;
                         self.bound = None;
                     }
                     self.management.open(section);
@@ -845,6 +869,7 @@ impl Panel {
         if let Some((_, expected, list)) = self.detail.take() {
             self.native_modals.cancel_all();
             self.collection_disclosure = None;
+            self.tech_review = None;
             self.host = None;
             self.bound = None;
             self.fixture = false;
@@ -1027,6 +1052,206 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
         );
     }
     hit.activated
+}
+
+
+struct TechPanel {
+    source: std::sync::Arc<services::tech::Source>,
+    open: bool,
+    preview: Option<collection_preview::ManualPreview>,
+    receipts: services::tech::Receipts,
+    editing: Option<u64>,
+    rename: String,
+    member: String,
+    delete_confirm: Option<u64>,
+    notice: Option<&'static str>,
+}
+
+impl TechPanel {
+    fn new(source: std::sync::Arc<services::tech::Source>) -> Self {
+        Self { source, open: false, preview: None, receipts: Default::default(),
+            editing: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None }
+    }
+    fn close(&mut self) {
+        if let Some(mut preview) = self.preview.take() { preview.cancel(); }
+        self.open = false;
+        self.editing = None;
+        self.delete_confirm = None;
+        self.member.clear();
+        self.rename.clear();
+        self.notice = None;
+    }
+    fn refresh(&mut self, f: &mut Frame<'_>, plugin: &Plugin) {
+        self.preview = None;
+        let owner = self.source.owner;
+        let result = context::p08_catalog(f, owner).and_then(|(apps, mut inputs)| {
+            inputs.extend(self.source.proposals());
+            let visible: std::collections::BTreeSet<_> = apps.into_keys().collect();
+            let existing = services::tech::local(owner, |s| Ok(s.rows())).ok()?
+                .into_iter().map(|(_,row)|row)
+                .filter(|r| r.appids.is_subset(&visible) && context::title(&r.name) == Some(r.name.as_str()))
+                .collect::<Vec<_>>();
+            collection_preview::ManualPreview::new(owner, Some(owner), &plugin.name, &visible, &existing, &inputs)
+        });
+        self.notice = result.is_none().then(|| t!("Collection preview unavailable"));
+        self.preview = result;
+    }
+    fn apply(&mut self, f: &mut Frame<'_>, key: u64, edit: services::tech::Change<'_>) {
+        let owner = self.source.owner;
+        let ok = context::p08_catalog(f, owner).and_then(|(apps, _)| {
+            let visible = apps.into_keys().collect();
+            services::tech::local(owner, |store| self.receipts.change(owner, &visible, key, edit, store)).ok()
+        }).is_some();
+        self.delete_confirm = None;
+        self.notice = Some(if ok { t!("Updated Aurora local shelf") } else { t!("Collection changed or unavailable") });
+    }
+    fn field(rows: &mut DrawerRows<'_>, key: &str, label: &str, value: &mut String) {
+        rows.caption(label);
+        let rect = rows.next_rect(36.);
+        let mut ui = egui::Ui::new(
+            rows.ui.ctx().clone(),
+            rows.ui.id().with(key),
+            egui::UiBuilder::new().max_rect(rect).layer_id(rows.ui.layer_id()),
+        );
+        ui.set_clip_rect(rows.clip);
+        ui.add_enabled(rows.active, egui::TextEdit::singleline(value).char_limit(128));
+    }
+    fn editor(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, key: u64) {
+        let Some(old) = self.receipts.issued.get(&key) else { self.editing = None; return; };
+        rows.heading(&old.name);
+        rows.note(&old.appids.iter().take(32).map(u32::to_string).collect::<Vec<_>>().join(", "));
+        if rows.button(qa_id("p08-edit-back"), icons::BACK, t!("Back"), "", false) {
+            self.editing = None;
+            self.delete_confirm = None;
+            return;
+        }
+        Self::field(rows,"p08-edit-name",t!("Collection name"),&mut self.rename);
+        if rows.button(qa_id("p08-rename"), icons::CHECK, t!("Rename local shelf"), "", false) {
+            let name = self.rename.trim().to_owned();
+            self.apply(f,key,services::tech::Change::Rename(&name));
+        }
+        Self::field(rows,"p08-edit-app",t!("Visible game App ID"),&mut self.member);
+        if let Ok(id) = self.member.trim().parse::<u32>() {
+            for (key_s,label,add) in [
+                ("p08-add", t!("Add game to local shelf"), true),
+                ("p08-remove", t!("Remove from local shelf"), false),
+            ] {
+                if rows.button(qa_id(key_s), icons::CHECK, label, &id.to_string(), false) {
+                    self.apply(f,key,services::tech::Change::Member(id,add));
+                }
+            }
+        }
+        if self.delete_confirm == Some(key) {
+            if rows.button(qa_id("p08-stop-delete"), icons::BACK, t!("Cancel"), "", false) { self.delete_confirm = None; }
+            if rows.button(qa_id("p08-do-delete"), icons::CHECK, t!("Confirm deletion of this test shelf"), "", true) {
+                self.apply(f,key,services::tech::Change::Delete);
+                if !self.receipts.issued.contains_key(&key) { self.editing = None; }
+            }
+        } else if rows.button(qa_id("p08-delete"),icons::X,t!("Delete local test shelf"),"",true) {
+            self.delete_confirm = Some(key);
+        }
+    }
+    fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
+        if !self.open {
+            let count = self.source.count();
+            let count = if count == 0 { String::new() } else { count.to_string() };
+            if !rows.button(qa_id("p08-open"), icons::FOLDER, t!("Review local collections"), &count, false) {
+                return false;
+            }
+            self.open = true;
+            self.refresh(f,plugin);
+        }
+        if rows.button(qa_id("decky-back"), icons::BACK, t!("Close collection review"), "", false) {
+            self.close();
+            return true;
+        }
+        if let Some(msg) = self.notice { rows.note(msg); }
+        if let Some(key) = self.editing { self.editor(rows,f,key); return true; }
+        if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
+            self.refresh(f,plugin);
+        }
+        let mut saved = false;
+        if let Some(preview) = self.preview.as_mut() {
+            let mut filter = preview.filter().clone();
+            Self::field(rows,"p08-query",t!("Filter by keyword"), &mut filter.query);
+            let mut cat = filter.category.take().unwrap_or_default();
+            Self::field(rows,"p08-category",t!("Filter by category"), &mut cat);
+            filter.category = (!cat.trim().is_empty()).then_some(cat);
+            if rows.button(qa_id("p08-next-category"), icons::LIST, t!("Next category"),
+                filter.category.as_deref().unwrap_or(t!("All")), false)
+            {
+                let categories: std::collections::BTreeSet<_> = preview.candidates().iter()
+                    .filter_map(|row| row.category.as_deref()).collect();
+                let next = match filter.category.as_deref() {
+                    None => categories.first().copied(),
+                    Some(old) => categories.iter().copied().find(|c| *c > old),
+                };
+                filter.category = next.map(str::to_owned);
+            }
+            rows.caption(t!("Minimum games"));
+            let rect = rows.next_rect(36.);
+            let mut ui = egui::Ui::new(
+                rows.ui.ctx().clone(),
+                rows.ui.id().with("p08-min"),
+                egui::UiBuilder::new().max_rect(rect).layer_id(rows.ui.layer_id()),
+            );
+            ui.set_clip_rect(rows.clip);
+            ui.add_enabled(rows.active, egui::DragValue::new(&mut filter.min_games).range(0..=4096));
+            if rows.button(qa_id("p08-next-min"), icons::LIST, t!("Next minimum game count"),
+                &filter.min_games.to_string(), false)
+            {
+                filter.min_games = [0, 1, 2, 5, 10, 25, 50].into_iter()
+                    .find(|n| *n > filter.min_games).unwrap_or(0);
+            }
+            if rows.button(qa_id("p08-hide"),icons::LIST,t!("Hide existing collections"),
+                if filter.hide_duplicates { t!("On") } else { t!("Off") }, false)
+            { filter.hide_duplicates = !filter.hide_duplicates; }
+            preview.set_filter(filter);
+            let summary = preview.summary();
+            rows.note(&t!("Showing {visible}/{total}; selected {selected} ({games} games)",
+                visible=summary.visible_candidates, total=summary.total_candidates,
+                selected=summary.selected_candidates, games=summary.selected_unique_apps));
+            rows.note(&t!("Eligible {eligible}; existing {duplicates}; skipped {skipped}",
+                eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
+                skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates));
+            let mut toggle = None;
+            for c in preview.filtered_candidates() {
+                let caption = format!("{} / {}{}", c.category.as_deref().unwrap_or(""), c.appids.len(),
+                    if c.selected { " [x]" } else { "" });
+                if c.duplicate == collection_preview::DuplicateStatus::Unique {
+                    if rows.button(qa_id("p08-candidate").with(&c.id), icons::FOLDER, &c.name, &caption, false) {
+                        toggle = Some(c.id.clone());
+                    }
+                } else { rows.note(&format!("{} ({})",c.name,t!("Already exists"))); }
+                if let Some(same) = c.same_members_as.as_deref() { rows.note(&t!("Same games as {name}",name=same)); }
+            }
+            if let Some(id) = toggle { preview.toggle(&id); }
+            if !preview.candidates().is_empty() && preview.selected_count() > 0
+                && rows.button(qa_id("p08-import"),icons::CHECK,t!("Create selected local test shelves"),"",false)
+            {
+                let owner = self.source.owner;
+                let created = context::p08_catalog(f, owner).and_then(|(apps,_)| {
+                    let visible = apps.into_keys().collect();
+                    services::tech::local(owner, |store| self.receipts.import(owner,&visible,preview,store)).ok()
+                });
+                saved = created.is_some();
+                if !saved { self.notice = Some(t!("Could not finish the import; refresh to review local shelves")); }
+            }
+        }
+        if saved {
+            self.refresh(f,plugin);
+            if self.preview.is_some() { self.notice = Some(t!("Local collection selection saved")); }
+        }
+        for (&key,row) in &self.receipts.issued {
+            if rows.button(qa_id("p08-owned").with(key),icons::GEAR,&row.name,t!("Edit local test shelf"),false) {
+                self.editing = Some(key);
+                self.rename = row.name.clone();
+                self.member.clear();
+                self.delete_confirm = None;
+            }
+        }
+        true
+    }
 }
 
 fn collection_disclosure_sheet(
@@ -1460,6 +1685,16 @@ pub(super) mod native_modal {
                         *picker_page = 0;
                         rows.ui.ctx().request_repaint();
                     }
+                }
+                // These legacy requests do not carry a stable shelf ID or enough
+                // account/member evidence. Never confirm them on the basis of
+                // a display name/count, even if there is no active native view.
+                NativeModalKind::CollectionSync { plugin_name, .. }
+                    | NativeModalKind::CollectionRemove { plugin_name, .. }
+                    if super::services::tech::is_plugin(plugin_name) =>
+                {
+                    rows.note(t!("Use the native collection review for local test shelves"));
+                    resolved = Some(NativeModalOutcome::Cancelled);
                 }
                 NativeModalKind::CollectionSync {
                     plugin_name,

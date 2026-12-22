@@ -602,6 +602,13 @@ impl BackupReceipt {
         Ok(Some(receipt))
     }
 
+    /// A verified old backup is not permission to overwrite a newer local edit.
+    pub(super) fn covers(&self, originals: &[(String, PathBuf, String)]) -> bool {
+        let entries: BTreeMap<_, _> = self.entries.iter().map(|e| (e.cloud_name.as_str(), e)).collect();
+        originals.iter().all(|(name, path, sha)| entries.get(super::clean_name(name).as_str())
+            .is_some_and(|entry| entry.original_path == *path && entry.sha1 == *sha))
+    }
+
     /// Verify every backed-up file exists, is not a symlink, and matches its SHA-1 and byte size.
     pub fn verify(&self) -> Result<(), String> {
         if self.account == 0 || self.app_id == 0 || self.entries.is_empty() {
@@ -622,6 +629,26 @@ impl BackupReceipt {
         }
         Ok(())
     }
+}
+
+// Additional manifest metadata, without changing the public BackupReceipt shape.
+type DirectoryStamp = (u64, u64);
+fn source_directory_stamp(path: &Path) -> Result<DirectoryStamp, String> {
+    let parent = path.parent().ok_or(CHANGED)?;
+    let m = std::fs::symlink_metadata(parent).map_err(|_| CHANGED.to_owned())?;
+    if !m.is_dir() || super::is_symlink_or_reparse(&m) { return Err(CHANGED.into()); }
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; Ok((m.dev(), m.ino())) }
+    #[cfg(windows)]
+    { use std::os::windows::fs::MetadataExt; Ok((m.creation_time(), 0)) }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = m; Ok((0, 0)) }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct SourceDirectories {
+    #[serde(default)]
+    source_dirs_v1: Option<BTreeMap<String, DirectoryStamp>>,
 }
 
 /// Create an atomic, verifiable, timestamped pre-overwrite backup of every existing
@@ -675,6 +702,9 @@ pub(crate) fn create_atomic_backup<'a>(
         return Ok(None);
     }
 
+    let source_dirs: BTreeMap<_, _> = staged.iter().map(|(name, path, _, _, _)| {
+        Ok::<_, String>((name.clone(), source_directory_stamp(path)?))
+    }).collect::<Result<_, _>>()?;
     let backup_dir = super::create_rollback_dir(backup_root, stamp)?;
     let populate = (|| -> Result<BackupReceipt, String> {
         let files_root = backup_dir.join(BACKUP_FILES_DIR);
@@ -707,7 +737,14 @@ pub(crate) fn create_atomic_backup<'a>(
             backup_dir: backup_dir.clone(),
             entries,
         };
-        let manifest_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+        for entry in &receipt.entries {
+            if source_dirs.get(&entry.cloud_name) != Some(&source_directory_stamp(&entry.original_path)?) {
+                return Err(CHANGED.into());
+            }
+        }
+        let mut manifest = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
+        manifest["source_dirs_v1"] = serde_json::to_value(&source_dirs).map_err(|e| e.to_string())?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         crate::store::write_private(&backup_dir.join(BACKUP_MANIFEST), &manifest_bytes)
             .map_err(|e| e.to_string())?;
         receipt.verify()?;
@@ -750,7 +787,8 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 // writing anything, reject changed or ambiguous destinations, including a
 // link or Windows reparse point above the immediate parent.
 fn validate_restore_target(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || path.file_name().is_none()
+    if !path.is_absolute() || path.file_name().and_then(|n| n.to_str())
+        .is_none_or(|n| !super::is_valid_cloud_segment(n))
         || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err("invalid restore target path".into())
     }
@@ -770,13 +808,32 @@ fn validate_restore_target(path: &Path) -> Result<(), String> {
 /// Cleanly restore every local save file recorded in `receipt` from the verified
 /// pre-overwrite backup without removing the backup itself.
 pub fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, String> {
+    restore_checked(receipt, |_| Ok(()))
+}
+
+pub(super) fn restore_checked(
+    receipt: &BackupReceipt, allowed: impl Fn(&BackupEntry) -> Result<(), String>,
+) -> Result<RestoreOutcome, String> {
     // A stale selection or removed/changed manifest is not permission to
     // restore an earlier set of paths, even when the payloads are intact.
     let disk = BackupReceipt::load_scoped(&receipt.backup_dir, Some((receipt.account, receipt.app_id)))?;
     if disk.as_ref() != Some(receipt) { return Err("backup changed; review it again".into()) }
+    let raw = std::fs::read(receipt.backup_dir.join(BACKUP_MANIFEST)).map_err(|e| e.to_string())?;
+    let dirs: SourceDirectories = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let checked = |entry: &BackupEntry| -> Result<(), String> {
+        allowed(entry)?;
+        validate_restore_target(&entry.original_path)?;
+        // Newly written manifests also bind the physical save parent. On Unix an SD
+        // remount under an identical path must not receive another card's rollback.
+        if let Some(stamps) = &dirs.source_dirs_v1
+            && stamps.get(&entry.cloud_name) != Some(&source_directory_stamp(&entry.original_path)?) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    };
     let mut targets = BTreeSet::new();
     for entry in &receipt.entries {
-        validate_restore_target(&entry.original_path)?;
+        checked(entry)?;
         if !targets.insert(&entry.original_path) { return Err("duplicate restore target".into()) }
     }
     for entry in &receipt.entries {
@@ -789,7 +846,7 @@ pub fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutcome, St
                 entry.cloud_name
             ));
         }
-        validate_restore_target(&entry.original_path)?;
+        checked(entry)?;
         atomic_write_file(&entry.original_path, &bytes)?;
     }
     Ok(RestoreOutcome {
@@ -808,7 +865,7 @@ pub(crate) enum RetryDirection {
 }
 
 /// One planned transfer inside a conflict-resolution batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PlannedTransfer {
     pub(crate) cloud_name: String,
     pub(crate) local_path: PathBuf,
@@ -882,6 +939,8 @@ pub(crate) struct RetryJournal {
     app_id: u32,
     direction: RetryDirection,
     fingerprint: String,
+    #[serde(default)]
+    planned: Vec<PlannedTransfer>,
     backup: Option<BackupReceipt>,
     committed: BTreeMap<String, String>,
 }
@@ -899,28 +958,39 @@ impl RetryJournal {
             app_id,
             direction,
             fingerprint,
+            planned: items.to_vec(),
             backup: None,
             committed: BTreeMap::new(),
         })
     }
 
+    /// A fresh both-sides scan may shrink an interrupted batch. Reuse its original
+    /// rollback receipt only when every omitted target has demonstrably converged.
+    fn resumes(&self, fresh: &Self, converged: &[PlannedTransfer]) -> bool {
+        if (self.account, self.app_id, self.direction) != (fresh.account, fresh.app_id, fresh.direction) {
+            return false;
+        }
+        if self.fingerprint == fresh.fingerprint { return true; }
+        if self.planned.is_empty() || self.direction != RetryDirection::CloudWins { return false; }
+        let prior: BTreeSet<_> = self.planned.iter().collect();
+        let pending: BTreeSet<_> = fresh.planned.iter().collect();
+        let same: BTreeSet<_> = converged.iter().collect();
+        pending.is_subset(&prior) && prior.difference(&pending).all(|item| same.contains(*item))
+    }
+
     pub(crate) fn load_or_new(
-        path: &Path,
-        account: u64,
-        app_id: u32,
-        direction: RetryDirection,
-        items: &[PlannedTransfer],
+        path: &Path, account: u64, app_id: u32, direction: RetryDirection,
+        items: &[PlannedTransfer], converged: &[PlannedTransfer],
     ) -> Result<Self, String> {
         let fresh = Self::new(account, app_id, direction, items)?;
-        if let Ok(existing) = Self::load(path)
-            && existing.account == fresh.account
-            && existing.app_id == fresh.app_id
-            && existing.direction == fresh.direction
-            && existing.fingerprint == fresh.fingerprint
-        {
-            return Ok(existing);
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh),
+            Err(e) => return Err(e.to_string()),
+            Ok(_) => {}
         }
-        Ok(fresh)
+        // Never silently discard an unreadable journal or its only rollback receipt.
+        let existing = Self::load_scoped(path, Some((account, app_id)))?;
+        Ok(if existing.resumes(&fresh, converged) { existing } else { fresh })
     }
 
     pub(crate) fn backup_receipt(&self) -> Option<&BackupReceipt> {
@@ -933,10 +1003,6 @@ impl RetryJournal {
 
     pub(crate) fn mark_committed(&mut self, cloud_name: String, target_sha: String) {
         self.committed.insert(cloud_name, target_sha);
-    }
-
-    pub(crate) fn has_committed(&self) -> bool {
-        !self.committed.is_empty()
     }
 
     pub(crate) fn is_committed(&self, cloud_name: &str, target_sha: &str) -> bool {
@@ -961,7 +1027,12 @@ impl RetryJournal {
 
     /// Reload and verify a persisted retry journal (and its pre-overwrite backup,
     /// if one was created) before resuming a conflict resolution attempt.
+    #[cfg(test)]
     pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        Self::load_scoped(path, None)
+    }
+
+    fn load_scoped(path: &Path, scope: Option<(u64, u32)>) -> Result<Self, String> {
         let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if super::is_symlink_or_reparse(&meta) || !meta.is_file() {
             return Err("retry journal path is not a regular file".into());
@@ -971,8 +1042,22 @@ impl RetryJournal {
         if journal.account == 0 || journal.app_id == 0 || !is_valid_sha1(&journal.fingerprint) {
             return Err("retry journal failed integrity checks".into());
         }
+        if scope.is_some_and(|who| who != (journal.account, journal.app_id)) {
+            return Err("retry journal owner changed".into());
+        }
+        if !journal.planned.is_empty() && batch_fingerprint(
+            journal.account, journal.app_id, journal.direction, &journal.planned,
+        )? != journal.fingerprint {
+            return Err(CHANGED.into());
+        }
         if let Some(receipt) = &journal.backup {
-            receipt.verify()?;
+            if (receipt.account, receipt.app_id) != (journal.account, journal.app_id)
+                || scope.is_some() && receipt.backup_dir.parent() != path.parent()
+            {
+                return Err("retry backup belongs to another target".into());
+            }
+            let disk = BackupReceipt::load_scoped(&receipt.backup_dir, Some((journal.account, journal.app_id)))?;
+            if disk.as_ref() != Some(receipt) { return Err(CHANGED.into()); }
         }
         Ok(journal)
     }
@@ -1955,6 +2040,47 @@ mod cloud_policy {
         assert_eq!(uploaded_third, 0);
         assert_eq!(local_third.applied_this_attempt, 0);
         assert_eq!(local_third.skipped_already_committed, 2);
+    }
+
+    #[test]
+    fn fresh_scan_recovers_whole_rollback_after_an_interrupted_download() {
+        let root = tempfile::tempdir().unwrap();
+        let saves = root.path().join("saves");
+        let base = root.path().join("backups");
+        std::fs::create_dir(&saves).unwrap();
+        let a = saves.join("a.sav");
+        let b = saves.join("b.sav");
+        let only_here = saves.join("local.sav");
+        for path in [&a, &b, &only_here] { std::fs::write(path, b"local-original").unwrap(); }
+        let sha = super::super::hex(&super::super::sha1(b"remote"));
+        let items = [("a.sav", &a), ("b.sav", &b)].map(|(name, path)| PlannedTransfer {
+            cloud_name: name.into(), local_path: path.clone(), target_sha: sha.clone(),
+        });
+        let journal = base.join("retry-download-7.json");
+        let mut pending = RetryJournal::new(7, 19, RetryDirection::CloudWins, &items).unwrap();
+        assert!(pending.execute_cloud_wins(&base, 1_700_000_000, &items, |i|
+            if i == &items[0] { Ok(b"remote".to_vec()) } else { Err("network interrupted".into()) }).is_err());
+        pending.save(&journal).unwrap();
+
+        // A fresh complete listing and disk scan agree about A; only B is left.
+        let resume = |same: &[PlannedTransfer]| RetryJournal::load_or_new(
+            &journal, 7, 19, RetryDirection::CloudWins, &items[1..], same,
+        );
+        assert!(resume(&[]).unwrap().backup_receipt().is_none());
+        let resumed = resume(&items[..1]).unwrap();
+        let receipt = resumed.backup_receipt().unwrap();
+        let local_hash = super::super::hex(&super::super::sha1(b"local-original"));
+        assert!(receipt.covers(&[("b.sav".into(), b.clone(), local_hash)]));
+        assert!(!receipt.covers(&[("b.sav".into(), b.clone(), sha)]));
+        assert_eq!(std::fs::read(&a).unwrap(), b"remote");
+        std::fs::write(&b, b"remote").unwrap();
+
+        // Reject an ambiguous/changed mapping before the first overwrite.
+        assert!(restore_checked(receipt, |e| if e.original_path == a { Ok(()) } else { Err(CHANGED.into()) }).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"remote");
+        assert_eq!(restore_from_backup(receipt).unwrap().restored_files, 2);
+        for path in [&a, &b, &only_here] { assert_eq!(std::fs::read(path).unwrap(), b"local-original"); }
+        assert!(RetryJournal::load_or_new(&journal, 8, 19, RetryDirection::CloudWins, &items, &[]).is_err());
     }
 
     #[test]

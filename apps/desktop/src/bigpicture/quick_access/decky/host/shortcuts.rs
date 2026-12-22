@@ -11,6 +11,7 @@
 use super::super::context::title;
 use super::super::grants::is_npu_plugin;
 use super::super::inventory::{Plugin, Status, displayable};
+use local::shortcuts::{ShortcutOrigin, refresh_plugin_metadata, retain_after_plugin_removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -103,41 +104,22 @@ pub(super) struct PluginShortcut {
 
 impl PluginShortcut {
     pub(super) fn is_owned_by(&self, plugin: &str) -> bool {
-        self.plugin == plugin && self.source_plugin == plugin
+        self.has_explicit_provenance() && self.source_plugin == plugin
     }
 
-    #[allow(dead_code)]
     pub(super) fn has_explicit_provenance(&self) -> bool {
         displayable(&self.plugin) && !is_npu_plugin(&self.plugin) && self.source_plugin == self.plugin
     }
-}
 
-/// Provenance tag distinguishing user-created shortcuts from Decky
-/// plugin-created shortcuts in a combined library view.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(super) enum ShortcutOrigin {
-    UserCreated,
-    Plugin {
-        source_plugin: String,
-        desktop_entry: String,
-    },
-}
-
-/// Remove only entries explicitly owned by `plugin_name`, strictly preserving
-/// all user-created shortcuts and shortcuts owned by other plugins.
-#[allow(dead_code)]
-pub(super) fn retain_after_plugin_removal<T>(
-    items: &mut Vec<T>,
-    plugin_name: &str,
-    origin_of: impl Fn(&T) -> ShortcutOrigin,
-) -> usize {
-    let before = items.len();
-    items.retain(|item| match origin_of(item) {
-        ShortcutOrigin::UserCreated => true,
-        ShortcutOrigin::Plugin { source_plugin, .. } => source_plugin != plugin_name,
-    });
-    before - items.len()
+    fn origin(&self) -> ShortcutOrigin {
+        if self.has_explicit_provenance() {
+            ShortcutOrigin::Plugin {
+                source_plugin: self.source_plugin.clone(), desktop_entry: self.desktop_entry.clone(),
+            }
+        } else {
+            ShortcutOrigin::Unattributed
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -358,30 +340,13 @@ impl Context {
         if !operation_is_valid(&op) {
             return Err(Error::Invalid);
         }
+        // list_owned takes the same store lock. Never nest it under the writer lock.
+        if matches!(&op, Operation::List) {
+            return serde_json::to_value(self.list_owned()?).map_err(|_| Error::Storage);
+        }
         let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
         match op {
-            Operation::List => {
-                let Some(locked) = open_locked_dir(&self.config_root, false, false).map_err(|_| Error::Storage)?
-                else {
-                    return Ok(Value::Array(Vec::new()));
-                };
-                let Some(file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
-                    return Ok(Value::Array(Vec::new()));
-                };
-                let mut owned: Vec<PluginShortcut> = file
-                    .records
-                    .into_iter()
-                    .filter(|r| r.is_owned_by(&self.plugin_name))
-                    .collect();
-                owned.sort_by(|a, b| {
-                    a.name
-                        .to_lowercase()
-                        .cmp(&b.name.to_lowercase())
-                        .then_with(|| a.name.cmp(&b.name))
-                        .then_with(|| a.appid.cmp(&b.appid))
-                });
-                serde_json::to_value(owned).map_err(|_| Error::Storage)
-            }
+            Operation::List => unreachable!("read handled above"),
             Operation::Add {
                 name,
                 exe,
@@ -527,14 +492,12 @@ impl Context {
                 let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
                     return Err(Error::NotOwned);
                 };
-                let Some(index) = file
-                    .records
-                    .iter()
-                    .position(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
-                else {
+                let removed = retain_after_plugin_removal(&mut file.records, &self.plugin_name, |record| {
+                    if record.appid == appid { record.origin() } else { ShortcutOrigin::Unattributed }
+                });
+                if removed == 0 {
                     return Err(Error::NotOwned);
-                };
-                file.records.remove(index);
+                }
                 save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
                 Ok(Value::Bool(true))
             }
@@ -543,7 +506,6 @@ impl Context {
 
     /// List all shortcuts owned by this plugin as typed records with verified
     /// provenance.
-    #[allow(dead_code)]
     pub(super) fn list_owned(&self) -> Result<Vec<PluginShortcut>, Error> {
         if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || is_npu_plugin(&self.plugin_name) {
             return Err(Error::Unavailable);
@@ -555,11 +517,12 @@ impl Context {
         let Some(file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
             return Ok(Vec::new());
         };
-        let mut owned: Vec<PluginShortcut> = file
-            .records
-            .into_iter()
-            .filter(|r| r.is_owned_by(&self.plugin_name))
-            .collect();
+        let mut view = Vec::new();
+        refresh_plugin_metadata(&mut view, &self.plugin_name, file.records.into_iter().map(|rec| {
+            let origin = rec.origin();
+            (rec, origin)
+        }));
+        let mut owned: Vec<_> = view.into_iter().map(|(record, _)| record).collect();
         owned.sort_by(|a, b| {
             a.name
                 .to_lowercase()
@@ -585,9 +548,7 @@ impl Context {
         let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
             return Ok(0);
         };
-        let before = file.records.len();
-        file.records.retain(|r| !r.is_owned_by(&self.plugin_name));
-        let removed = before - file.records.len();
+        let removed = retain_after_plugin_removal(&mut file.records, &self.plugin_name, PluginShortcut::origin);
         if removed > 0 {
             save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
         }
@@ -1171,7 +1132,7 @@ fn allocate_appid(owner: u64, plugin: &str, name: &str, exe: &str, existing: &[P
     None
 }
 
-fn validate_file(file: &StoredFile, owner: u64, require_source_plugin: bool) -> Result<(), ()> {
+fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
     if file.format != FORMAT_VERSION
         || file.owner_tag != owner_hash(owner)
         || file.records.len() > MAX_SHORTCUTS_TOTAL
@@ -1182,11 +1143,9 @@ fn validate_file(file: &StoredFile, owner: u64, require_source_plugin: bool) -> 
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut desktop_entries: HashSet<(&str, &str)> = HashSet::new();
     for r in &file.records {
-        let source_ok = if require_source_plugin {
-            r.source_plugin == r.plugin
-        } else {
-            r.source_plugin.is_empty() || r.source_plugin == r.plugin
-        };
+        // Preserve legacy rows in the private file, but never turn a missing
+        // source tag into authority to list, overwrite or delete that row.
+        let source_ok = r.source_plugin.is_empty() || r.source_plugin == r.plugin;
         if !valid_shortcut_id(r.appid)
             || !ids.insert(r.appid)
             || !displayable(&r.plugin)
@@ -1414,13 +1373,8 @@ fn load_at(dir: &OwnedFd, owner: u64) -> Result<Option<StoredFile>, ()> {
     if data.len() as u64 > MAX_FILE_BYTES {
         return Err(());
     }
-    let mut parsed: StoredFile = serde_json::from_slice(&data).map_err(|_| ())?;
-    validate_file(&parsed, owner, false)?;
-    for r in &mut parsed.records {
-        if r.source_plugin.is_empty() {
-            r.source_plugin = r.plugin.clone();
-        }
-    }
+    let parsed: StoredFile = serde_json::from_slice(&data).map_err(|_| ())?;
+    validate_file(&parsed, owner)?;
     Ok(Some(parsed))
 }
 
@@ -1431,7 +1385,7 @@ fn unlink_at(dir: &OwnedFd, name: &CStr) {
 }
 
 fn save_at(dir: &OwnedFd, owner: u64, file: &StoredFile) -> Result<(), ()> {
-    validate_file(file, owner, true)?;
+    validate_file(file, owner)?;
     let bytes = serde_json::to_vec(file).map_err(|_| ())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(());
@@ -2394,13 +2348,15 @@ mod tests {
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(emu.execute(Operation::List), Err(Error::Storage));
 
-        // Legacy v1 record without source_plugin backfills cleanly from plugin.
+        // Missing source remains unattributed; a reload does not grant ownership.
         raw["records"][0].as_object_mut().unwrap().remove("source_plugin");
         fs::write(&store_file, serde_json::to_vec(&raw).unwrap()).unwrap();
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let migrated = emu.list_owned().unwrap();
-        assert_eq!(migrated.len(), 1);
-        assert_eq!(migrated[0].source_plugin, "Armada Emulation");
+        let before = fs::read(&store_file).unwrap();
+        assert!(emu.list_owned().unwrap().is_empty());
+        assert_eq!(emu.remove_all_owned(), Ok(0));
+        assert_eq!(fs::read(&store_file).unwrap(), before);
+        assert_eq!(store.list_owned().unwrap().len(), 1);
     }
 
     #[test]

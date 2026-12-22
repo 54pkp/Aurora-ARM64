@@ -110,8 +110,7 @@ fn fd(file: &File) -> PathBuf {
 }
 
 fn matches_install(text: &str, app_id: AppId, folder: &str) -> bool {
-    let Ok(doc) = vdf::parse(text) else { return false };
-    doc.obj("AppState").is_some_and(|s| s.u64("appid") == Some(u64::from(app_id)) && s.str("installdir") == Some(folder))
+    local::manage::matches_selected_install(text, app_id, folder)
 }
 
 fn regular(path: &Path) -> Result<bool, StorageError> {
@@ -194,6 +193,14 @@ pub(super) fn open_writer(req: &InstallRequest) -> Result<(Placement, std::sync:
     // Revalidate the install receipt and manifest under the lock. All paths
     // passed to blocking workers must use the descriptor shared with them.
     let mut placement = open(req)?;
+    // The mount may have changed between the first recheck and taking
+    // the directory lock. Never combine the new placement's game/receipt
+    // with a descriptor for the old library.
+    let pinned = writer.metadata().map_err(|_| StorageError::Unavailable)?;
+    let checked = placement.guard.steamapps().metadata().map_err(|_| StorageError::Unavailable)?;
+    if (pinned.dev(), pinned.ino()) != (checked.dev(), checked.ino()) {
+        return Err(StorageError::LibraryChanged);
+    }
     placement.apps = fd(&writer);
     Ok((placement, writer))
 }
@@ -355,6 +362,59 @@ mod tests {
         assert!(!matches_install(text, 43, "Sample A"));
         assert!(!matches_install(text, 42, "Sample B"));
         assert!(!matches_install("", 42, "Sample A"));
+    }
+
+    // All data and digests are synthetic, and there are deliberately no
+    // CDN endpoints. Exercise the actual ARM recorded-stage resume path.
+    #[tokio::test]
+    async fn wave9_interrupted_stage_credits_only_verified_chunks_across_retries() {
+        use depot::manifest::{Chunk, FileEntry};
+        use sha1::{Digest, Sha1};
+        use std::{os::unix::fs::FileExt, sync::Arc, sync::atomic::Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let payload = b"abcdwxyz";
+        let job = || depot::DepotJob {
+            depot: 5, key: vec![0; 32], old: None,
+            manifest: depot::Manifest {
+                depot: 5, gid: 9,
+                files: vec![FileEntry {
+                    name: "data.bin".into(), size: 8, sha: Sha1::digest(payload).to_vec(),
+                    chunks: payload.chunks_exact(4).enumerate().map(|(i, bytes)| Chunk {
+                        sha: Sha1::digest(bytes).to_vec(), offset: (i * 4) as u64,
+                        size: 4, compressed: 4,
+                    }).collect(),
+                    directory: false, executable: false, link: None,
+                }],
+                ..Default::default()
+            },
+        };
+        let parts = || {
+            let g = game.clone();
+            Arc::new(depot::install::owned_parts::Parts::resumable(
+                7, vec![(5, 9)], depot::install::manifest_hash_for_jobs(&[job()]),
+                move || Ok(File::open(&g)?),
+            ))
+        };
+        let writer = lock_directory(&File::open(root.path()).unwrap()).unwrap();
+        let attempt = |parts, progress| depot::install::install_recorded(
+            Arc::new(depot::Cdn::new(Vec::new())), &game, vec![job()], progress, writer.clone(), parts, |_| Ok(()));
+        let stage = game.join(parts().stage_name());
+        assert!(attempt(parts(), Arc::new(depot::Progress::default())).await.is_err());
+        assert!(stage.is_dir() && !game.join("data.bin").exists());
+        let part = stage.join("0");
+        fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"abcdBAD!", 0).unwrap();
+        let partial = Arc::new(depot::Progress::default());
+        assert!(attempt(parts(), partial.clone()).await.is_err());
+        assert_eq!(partial.bytes_reused.load(Ordering::Relaxed), 4);
+        assert_eq!(partial.downloaded.load(Ordering::Relaxed), 0);
+        assert!(!game.join("data.bin").exists());
+        fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"wxyz", 4).unwrap();
+        let report = attempt(parts(), Arc::new(depot::Progress::default())).await.unwrap();
+        assert_eq!((report.reused_bytes, report.downloaded_bytes), (8, 0));
+        assert_eq!(fs::read(game.join("data.bin")).unwrap(), payload);
     }
 
     #[test]

@@ -430,6 +430,25 @@ pub(super) fn scrub_non_gamescope_wsi(
     }
 }
 
+// A same-named but stale manifest is not evidence that this copy is
+// installed. Do not follow a link or read unbounded data from removed media.
+fn manifest_matches_launch(path: &Path, app_id: u32, folder: &OsStr) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    const MAX_ACF: u64 = 4 * 1024 * 1024;
+    let Some(folder) = folder.to_str() else { return false };
+    let Ok(file) = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else { return false };
+    if !file.metadata().is_ok_and(|m| m.is_file() && (1..=MAX_ACF).contains(&m.len())) {
+        return false;
+    }
+    let mut text = String::new();
+    if !file.take(MAX_ACF + 1).read_to_string(&mut text).is_ok_and(|n| n <= MAX_ACF as usize) {
+        return false;
+    }
+    local::manage::matches_selected_install(&text, app_id, folder)
+}
+
 /// Read-only `G02a` library and SD-card manifest preflight.
 /// Never creates directories, never falls back across drives, and never escalates to Steam.
 pub(super) fn check_library_preflight(
@@ -460,9 +479,8 @@ pub(super) fn check_library_preflight(
     if require_manifest {
         let manifest = library_root_of(install_dir)
             .map(|apps| apps.join(format!("appmanifest_{app_id}.acf")));
-        let valid = manifest
-            .as_deref()
-            .is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+        let valid = manifest.as_deref().zip(install_dir.file_name())
+            .is_some_and(|(path, folder)| manifest_matches_launch(path, app_id, folder));
         if !valid {
             return Err(LaunchFailureDiagnostic::ordinary(
                 OrdinaryLaunchFault::UnmountedLibraryOrManifest,
@@ -479,6 +497,17 @@ pub(super) fn check_library_preflight(
 /// and `mutates_steam_vdf == false`.
 pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::LaunchFailureDiagnostic {
     use super::runtime_config::{LaunchFailureDiagnostic, OrdinaryLaunchFault};
+    // Shortcut targets and working directories may contain a private path.
+    // Name the editable field, not that path. Preserve original quoting in the shortcut.
+    let kind = error.split_once(':').map_or(error, |(tag, _)| tag).trim();
+    if kind.eq_ignore_ascii_case("program file unavailable") || kind.eq_ignore_ascii_case("working directory not found") {
+        let recovery = if kind.eq_ignore_ascii_case("program file unavailable") {
+            i18n::t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.")
+        } else {
+            i18n::t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.")
+        };
+        return LaunchFailureDiagnostic::ordinary(OrdinaryLaunchFault::MissingExecutable, recovery, "");
+    }
     match error {
         LIBRARY | MISSING_MANIFEST => LaunchFailureDiagnostic::ordinary(
             OrdinaryLaunchFault::UnmountedLibraryOrManifest,
@@ -569,6 +598,16 @@ mod tests {
             assert_eq!(validate(&native(exe, ""), &dir).unwrap_err(), GAME_FILE);
         }
         assert!(!base.path().join("steamapps/compatdata").exists());
+    }
+
+    #[test]
+    fn wave9_shortcut_diagnostic_never_echoes_a_broken_private_target_or_starts_steam() {
+        for error in ["program file unavailable: /private/one two", "working directory not found: /private/three"] {
+            let d = diagnose_launch_error(error);
+            assert_eq!(d.fault, super::super::runtime_config::OrdinaryLaunchFault::MissingExecutable);
+            assert!(!d.message.is_empty() && !d.message.contains("/private/"));
+            assert!(!d.may_start_steam_or_host && !d.should_request_steam_handoff && !d.mutates_steam_vdf);
+        }
     }
 
     #[test]
@@ -1237,6 +1276,17 @@ mod tests {
         assert_eq!(prefix(&internal_game, 0).unwrap_err(), NO_OPTION);
         assert!(!tmp.path().join("internal/steamapps/compatdata").exists());
         assert!(check_library_preflight(42, &internal_game, true).is_ok());
+        // The right filename on the selected drive cannot authorize another app or folder.
+        let acf = stub_game.parent().unwrap().parent().unwrap().join("appmanifest_42.acf");
+        for wrong in [
+            r#""AppState" { "appid" "43" "installdir" "Arcade" }"#,
+            r#""AppState" { "appid" "42" "installdir" "Other" }"#,
+            "not a manifest",
+        ] {
+            fs::write(&acf, wrong).unwrap();
+            let diag = check_library_preflight(42, &stub_game, true).unwrap_err();
+            assert!(!diag.should_request_steam_handoff && !diag.may_start_steam_or_host);
+        }
     }
 
     #[test]

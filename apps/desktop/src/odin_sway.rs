@@ -226,6 +226,7 @@ impl Settings {
                  default_floating_border none\n\
                  focus_follows_mouse no\n\
                  focus_on_window_activation focus\n\
+                 popup_during_fullscreen leave_fullscreen\n\
                  for_window [tiling] fullscreen enable\n\
                  {xwayland_rules}\
                  seat * hide_cursor 150\n\
@@ -1042,6 +1043,14 @@ mod tests {
 
         let headless = Settings::parse(&["--virtual"]).unwrap().config();
         assert!(!headless.contains("for_window [shell=\"xwayland\"] border none"));
+    }
+
+    #[test]
+    fn real_popup_can_leave_fullscreen_instead_of_being_hidden_behind_aurora() {
+        for mode in ["--drm", "--virtual"] {
+            let cfg = Settings::parse(&[mode]).unwrap().config();
+            assert!(cfg.lines().any(|line| line == "popup_during_fullscreen leave_fullscreen"));
+        }
     }
 
     #[test]

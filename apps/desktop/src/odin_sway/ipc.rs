@@ -187,13 +187,21 @@ async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, cmd: &str) ->
     request(s, RUN_COMMAND, cmd).await
 }
 
-/// Numeric container selector from the menu's freshly verified game lease.
-pub(super) async fn focus_owned_window<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, con: u64) -> Result<bool> {
-    if con == 0 || con > i32::MAX as u64 {
-        return Ok(false);
-    }
-    let reply = run_command(s, &format!("[con_id={con}] focus")).await?;
-    Ok(reply.as_array().is_some_and(|rows| matches!(rows.as_slice(), [r] if r["success"] == true)))
+/// Every step is separately acknowledged and uses both numeric selectors.
+async fn view_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, v: View, op: &str) -> Result<bool> {
+    let reply = run_command(s, &format!("[con_id={} pid={}] {op}", v.id, v.pid)).await?;
+    Ok(reply.as_array().is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["success"] == true)))
+}
+
+pub(super) async fn lower_fullscreen<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, v: View) -> Result<bool> {
+    view_command(s, v, "fullscreen disable").await
+}
+
+pub(super) async fn present_owned<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S, v: View, main: bool,
+) -> Result<bool> {
+    let op = if main { "border none, focus, fullscreen enable" } else { "border none, focus" };
+    view_command(s, v, op).await
 }
 
 pub(super) async fn outputs<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
@@ -751,6 +759,7 @@ impl<S: CommandSocket> Events<S> {
                             &mut self.commands,
                             pid,
                             watch.launcher_app_id(),
+                            |node| watch.ignorable_companion(node),
                             &mut launcher_dedupe,
                             Instant::now(),
                             "aurora-sway: launcher no longer eligible after output wake",
@@ -863,7 +872,7 @@ impl<S: CommandSocket> Events<S> {
                     } else if event["container"]["fullscreen_mode"] == 1 {
                         launcher_restore_pending = false;
                     }
-                } else if event["change"] == "focus" && matches!(pending, Some((_, Action::Focus(_)))) {
+                } else if event["change"] == "focus" && matches!(pending, Some((_, Action::Focus(Reason::Console { .. } | Reason::Return { .. } | Reason::RefocusGame { .. })))) {
                     pending = None;
                 }
             }
@@ -881,8 +890,18 @@ impl<S: CommandSocket> Events<S> {
             // A pending park is a structural repair of the split. Closing an
             // in-process dialog must not replace it with a fullscreen replay.
             let keep_park = matches!(pending, Some((_, Action::Park(_))));
+            // Never let a same-window title burst postpone the deadline,
+            // or a launcher/console event displace a newly mapped main.
+            let preserve = match (pending, focus) {
+                (Some((_, Action::Focus(a))), Some(Action::Focus(b))) if a == b => true,
+                (Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. }))),
+                    Some(Action::Focus(Reason::RevealGameWindow { .. }))) => true,
+                (Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. } | Reason::RevealGameWindow { .. }))),
+                    Some(Action::Focus(Reason::Console { .. } | Reason::Return { .. }))) => true,
+                _ => false,
+            };
             let reason = match (focus, split) {
-                (Some(_), _) if keep_park => None,
+                (Some(_), _) if keep_park || preserve => None,
                 (Some(why), Some(_)) => Some(why),
                 (Some(why), None) => Some(why),
                 (None, split) => split.map(Action::Park),
@@ -898,6 +917,7 @@ impl<S: CommandSocket> Events<S> {
                         &mut self.commands,
                         pid,
                         watch.launcher_app_id(),
+                        |node| watch.ignorable_companion(node),
                         &mut launcher_dedupe,
                         now,
                         "aurora-sway: launcher no longer eligible",
@@ -913,7 +933,7 @@ impl<S: CommandSocket> Events<S> {
                         launcher_restore_pending = false;
                     }
                     BoundedAction::Ok(false) => {
-                        if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -926,7 +946,7 @@ impl<S: CommandSocket> Events<S> {
                             &mut self.reconnect_commands_override,
                         )
                         .await;
-                        if view.is_some_and(|v| v.pid != pid) && !watch.has_mapped_games() {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -941,6 +961,7 @@ impl<S: CommandSocket> Events<S> {
                         &mut self.commands,
                         pid,
                         watch.launcher_app_id(),
+                        |node| watch.ignorable_companion(node),
                         &mut launcher_dedupe,
                         now,
                         "aurora-sway: launcher no longer eligible after focus return",
@@ -986,7 +1007,7 @@ fn should_cancel_pending_on_new_or_close(
         // unrelated transient window::new / window::close bursts during
         // the 85 ms debounce window (G06.03); let select_refocus_game()
         // re-validate the fresh tree when the debounce timer fires.
-        Some(Action::Focus(Reason::RefocusGame { game })) => close && view == Some(*game),
+        Some(Action::Focus(Reason::RefocusGame { game } | Reason::RevealGameWindow { game } | Reason::PromoteGameFullscreen { game })) => close && view == Some(*game),
         _ => true,
     }
 }
@@ -1111,21 +1132,34 @@ async fn fullscreen_borderless<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut
     Ok(reply[0]["success"] == true)
 }
 
-async fn focus_fullscreen_borderless<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
-    let reply = run_command(
-        commands,
-        &format!("[con_id={} pid={}] border none, focus, fullscreen enable", v.id, v.pid),
-    )
-    .await?;
-    Ok(reply[0]["success"] == true)
-}
-
 async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S,
     watch: &mut Watch<F>,
     reason: Reason,
 ) -> Result<()> {
     let tree = window_tree(commands).await?;
+    if matches!(reason, Reason::RevealGameWindow { .. } | Reason::PromoteGameFullscreen { .. }) {
+        let Some(plan) = watch.presentation(&tree, reason) else { return Ok(()) };
+        if watch.presentation(&window_tree(commands).await?, reason) != Some(plan) { return Ok(()); }
+        if plan.lower_home {
+            if !lower_fullscreen(commands, plan.home).await? { return Ok(()); }
+            // Home may have been lowered while the target closed, switched
+            // sessions or changed size. Never apply a stale presentation.
+            if !watch.presentation(&window_tree(commands).await?, reason)
+                .is_some_and(|p| p.target == plan.target && p.home == plan.home && !p.lower_home)
+            {
+                return Ok(());
+            }
+        }
+        let main = matches!(reason, Reason::PromoteGameFullscreen { .. });
+        if present_owned(commands, plan.target, main).await? {
+            watch.consume(reason);
+            eprintln!("aurora-sway: {} con={} pid={}",
+                if main { "promote-game-fullscreen" } else { "reveal-game-window" },
+                plan.target.id, plan.target.pid);
+        }
+        return Ok(());
+    }
     let Some(target) = watch.select(&tree, reason, Instant::now()) else {
         return Ok(());
     };
@@ -1154,8 +1188,7 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
                 false
             }
         }
-        Reason::XwaylandGame { .. } => fullscreen_borderless(commands, target).await?,
-        Reason::SteamHandoffGame { .. } => focus_fullscreen_borderless(commands, target).await?,
+        Reason::PromoteGameFullscreen { .. } | Reason::RevealGameWindow { .. } => unreachable!(),
         Reason::Console { .. } | Reason::Return { .. } => fullscreen(commands, target).await?,
     };
     if !ok {
@@ -1168,12 +1201,13 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S,
     pid: u32,
     launcher: &str,
+    ignore: impl Fn(&Value) -> bool,
     dedupe: &mut RefocusDedupe,
     now: Instant,
     ineligible_msg: &str,
 ) -> Result<bool> {
     let tree = window_tree(commands).await?;
-    let Some(found) = restore_target(&tree, pid, launcher) else {
+    let Some(found) = restore_target_ignoring(&tree, pid, launcher, &ignore) else {
         return Ok(false);
     };
     let target = View { id: found.id, pid };
@@ -1187,6 +1221,7 @@ async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
     };
     if ok {
         dedupe.record(target, now);
+        eprintln!("aurora-sway: restore-home con={} pid={}", target.id, target.pid);
         Ok(true)
     } else {
         eprintln!("{ineligible_msg}");
@@ -1315,6 +1350,12 @@ struct RestoreTarget {
 }
 
 fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<RestoreTarget> {
+    restore_target_ignoring(tree, pid, launcher, &|_| false)
+}
+
+fn restore_target_ignoring(
+    tree: &Value, pid: u32, launcher: &str, ignore: &impl Fn(&Value) -> bool,
+) -> Option<RestoreTarget> {
     // A dialog or another game might still be present. Restrict restoration
     // to a sole native launcher on the active workspace.
     if tree["type"] == "workspace" {
@@ -1330,6 +1371,7 @@ fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<RestoreTarge
         }
         let mut views = vec![];
         windows(tree, &mut views);
+        views.retain(|node| !ignore(node));
         let [v] = views.as_slice() else {
             return None;
         };
@@ -1360,7 +1402,7 @@ fn restore_target(tree: &Value, pid: u32, launcher: &str) -> Option<RestoreTarge
     tree["nodes"]
         .as_array()?
         .iter()
-        .find_map(|child| restore_target(child, pid, launcher))
+        .find_map(|child| restore_target_ignoring(child, pid, launcher, ignore))
 }
 
 #[cfg(test)]
@@ -2723,6 +2765,65 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn w9a_witness_frontend_reveal_promote_return_and_restore_ipc() {
+        let home = json!({"id":5,"pid":1384591,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":1,"focused":true,"visible":true});
+        let small = json!({"id":9,"pid":1479192,"type":"floating_con","shell":"xdg_shell","name":"The Witness",
+            "app_id":"steam_app_210970","floating":"user_on","marks":["proton-game"],"fullscreen_mode":0,
+            "focused":false,"visible":false,"rect":{"x":788,"y":354,"width":344,"height":372}});
+        let mut main = small.clone();
+        main["id"] = json!(10);
+        main["rect"] = json!({"x":0,"y":0,"width":1920,"height":1080});
+        let mut tiny = small.clone();
+        tiny["id"] = json!(11);
+        tiny["rect"] = json!({"width":1,"height":1});
+        let mut lowered = home.clone();
+        lowered["fullscreen_mode"] = json!(0);
+        let ws = |h: &Value, windows: &[Value]| json!({"type":"workspace","output":"DSI-1",
+            "nodes":[h],"floating_nodes":windows});
+        let event = |change: &str, node: &Value| ipc_packet(WINDOW, &json!({"change":change,"container":node}));
+        let ok = json!([{"success":true}]);
+        let (mut compositor, stream) = tokio::io::duplex(16_384);
+        let (mut control, commands) = tokio::io::duplex(16_384);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(1384591, |pid| (pid == 1479192)
+            .then(|| Process::test_game("app.slice/app-aurora-game210970-1384591.scope", 17)));
+        let replay = async {
+            compositor.write_all(&event("new", &tiny)).await.unwrap();
+            compositor.write_all(&event("new", &small)).await.unwrap();
+            let covered = ws(&home, &[small.clone(),tiny.clone()]);
+            let uncovered = ws(&lowered, &[small.clone(),tiny.clone()]);
+            for _ in 0..2 { ipc_exchange(&mut control, GET_TREE, "", &covered).await; }
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=5 pid=1384591] fullscreen disable", &ok).await;
+            ipc_exchange(&mut control, GET_TREE, "", &uncovered).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=1479192] border none, focus", &ok).await;
+            let mut visible = small.clone();
+            visible["focused"] = json!(true);
+            visible["visible"] = json!(true);
+            let mut idle_home = lowered.clone();
+            idle_home["focused"] = json!(false);
+            let playing = ws(&idle_home, &[visible, tiny.clone(), main.clone()]);
+            compositor.write_all(&event("new", &main)).await.unwrap();
+            for _ in 0..2 { ipc_exchange(&mut control, GET_TREE, "", &playing).await; }
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=10 pid=1479192] border none, focus, fullscreen enable", &ok).await;
+            compositor.write_all(&event("close", &main)).await.unwrap();
+            // First tree guards generic Home restore; the remaining actual
+            // launcher makes it ineligible. The scheduled action rechecks twice.
+            for _ in 0..3 { ipc_exchange(&mut control, GET_TREE, "", &uncovered).await; }
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=1479192] border none, focus", &ok).await;
+            compositor.write_all(&event("close", &small)).await.unwrap();
+            let mut workspace_focused = ws(&idle_home, &[tiny.clone()]);
+            workspace_focused["focused"] = json!(true);
+            ipc_exchange(&mut control, GET_TREE, "", &workspace_focused).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=5 pid=1384591 tiling] focus, fullscreen enable", &ok).await;
+        };
+        tokio::select! {
+            state = events.run_with(1384591, watch, false) => panic!("observer ended early: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(4), replay) => done.unwrap(),
+        }
+    }
+
     #[test]
     fn g0603_debounce_does_not_cancel_refocus_game_on_unrelated_window_new_or_close() {
         let game = View { id: 8, pid: 100 };
@@ -2743,9 +2844,10 @@ mod tests {
         assert!(!should_cancel_pending_on_new_or_close(Some(&park), true, Some(transient)));
         assert!(should_cancel_pending_on_new_or_close(Some(&park), true, Some(game)));
 
-        // Other Focus actions still cancel on new/close.
-        let xw = Action::Focus(Reason::XwaylandGame { game });
-        assert!(should_cancel_pending_on_new_or_close(Some(&xw), false, Some(transient)));
-        assert!(should_cancel_pending_on_new_or_close(Some(&xw), true, Some(transient)));
+        // A delayed real mapping also survives an unrelated companion's burst.
+        let main = Action::Focus(Reason::PromoteGameFullscreen { game });
+        assert!(!should_cancel_pending_on_new_or_close(Some(&main), false, Some(transient)));
+        assert!(!should_cancel_pending_on_new_or_close(Some(&main), true, Some(transient)));
+        assert!(should_cancel_pending_on_new_or_close(Some(&main), true, Some(game)));
     }
 }

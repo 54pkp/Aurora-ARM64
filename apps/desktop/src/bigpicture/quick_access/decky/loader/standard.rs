@@ -155,7 +155,7 @@ pub(super) fn validate_allowlisted_backend_route(route: &str, args: &[Value]) ->
         && args
             .first()
             .and_then(Value::as_str)
-            .is_some_and(HostSafetyPolicy::is_npu_plugin)
+            .is_some_and(super::super::grants::is_npu_plugin)
     {
         return Err(Failure::Rejected);
     }
@@ -237,7 +237,8 @@ impl HostSafetyPolicy {
     pub(in super::super) fn has_forbidden_npu_path_arg(args: &[Value]) -> bool {
         fn walk(v: &Value, depth: usize) -> bool {
             if depth == 0 {
-                return false;
+                // A subtree outside the review budget cannot be proven safe.
+                return true;
             }
             match v {
                 Value::String(s) => {
@@ -267,23 +268,67 @@ impl HostSafetyPolicy {
     pub(in super::super) fn is_forbidden_npu_write(method: &str, args: &[Value]) -> bool {
         Self::NPU_FORBIDDEN_WRITE_METHODS
             .iter()
-            .any(|forbidden| forbidden.eq_ignore_ascii_case(method))
+            .any(|forbidden| forbidden.bytes().filter(|&b| b != b'_')
+                .eq(method.bytes().filter(|&b| b != b'_').map(|b| b.to_ascii_lowercase())))
             || Self::has_forbidden_npu_path_arg(args)
     }
 
-    /// Sensitive destructive, privileged lifecycle, update/upgrade, or outbound
-    /// report methods that must ALWAYS remain confirmation-gated even when a
-    /// plugin session is trusted.
+    // Split RPC identifiers, including stopSSHService and switchToDesktop.
+    // These tokens only narrow access; they never authorize a getter.
+    fn action_words(method: &str) -> Vec<String> {
+        let bytes = method.as_bytes();
+        let mut words = Vec::new();
+        let mut word = String::new();
+        for (i, &ch) in bytes.iter().enumerate() {
+            let upper_boundary = ch.is_ascii_uppercase() && i > 0
+                && (bytes[i - 1].is_ascii_lowercase()
+                    || bytes[i - 1].is_ascii_uppercase()
+                        && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase));
+            if (!ch.is_ascii_alphanumeric() || upper_boundary) && !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            if ch.is_ascii_alphanumeric() {
+                word.push(char::from(ch.to_ascii_lowercase()));
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+
+    /// Some toggle/set operations can stop SSH even though the method is not
+    /// literally called stop. Warn conservatively; do not probe peers or
+    /// assume there is or is not a live connection.
+    pub(in super::super) fn is_stop_ssh(method: &str) -> bool {
+        let words = Self::action_words(method);
+        Self::may_stop_ssh(&words)
+    }
+
+    fn may_stop_ssh(words: &[String]) -> bool {
+        words.iter().any(|w| matches!(w.as_str(), "ssh" | "sshd"))
+            && words.iter().any(|w| matches!(w.as_str(),
+                "stop" | "disable" | "off" | "set" | "toggle" | "restart" | "kill" | "shutdown"))
+    }
+
+    /// These operations cannot be replayed from a remembered approval,
+    /// trusted session or native read table. The individual review is fresh.
     pub(in super::super) fn is_sensitive_method(method: &str) -> bool {
-        if super::super::redaction::is_outbound_report_method(method)
+        if !Self::valid_method_name(method)
+            || super::super::redaction::is_outbound_report_method(method)
             || super::super::redaction::is_update_or_upgrade_method(method)
         {
             return true;
         }
-        let lower = method.to_ascii_lowercase();
-        lower
-            .split('_')
-            .any(|token| Self::SENSITIVE_METHOD_TOKENS.contains(&token))
+        let words = Self::action_words(method);
+        let has = |expected: &[&str]| words.iter().any(|w| expected.contains(&w.as_str()));
+        has(Self::SENSITIVE_METHOD_TOKENS)
+            || has(&["root", "sudo", "poweroff"])
+            || (has(&["desktop"]) && has(&["switch", "return", "enter", "launch", "start", "go"]))
+            || (has(&["cache", "caches"]) && has(&["clear", "purge", "clean", "flush"]))
+            || (has(&["external"]) && has(&["update", "updates", "upgrade", "upgrades"]))
+            || (has(&["service", "services"]) && has(&["set", "stop", "disable", "toggle"]))
+            || Self::may_stop_ssh(&words)
     }
 
     /// Base per-call access decision (before session trust or reviewed reads).
@@ -298,35 +343,31 @@ impl HostSafetyPolicy {
                 Access::Denied
             };
         }
-        if Self::is_forbidden_npu_write(method, args) {
+        // Reserved identities are never downgraded to ordinary plugins.
+        if super::super::grants::is_npu_plugin(plugin_name)
+            || Self::is_forbidden_npu_write(method, args)
+        {
             return Access::Denied;
         }
         Access::Confirm
     }
 
-    /// Access decision for a call when the user has explicitly trusted this
-    /// plugin for the current session (or version). Eliminates per-call consent
-    /// fatigue for normal reads/state calls while keeping NPU redlines and
-    /// sensitive destructive/outbound/upgrade methods gated.
+    /// A view-wide boolean carries neither an owner, a verified content
+    /// fingerprint, nor the exact reviewed method and arguments. It cannot
+    /// authorize a call. Native scoped replay goes through SessionGrants.
+    #[allow(dead_code)]
     pub(in super::super) fn session_access(
         plugin_name: &str,
         method: &str,
         args: &[Value],
-        session_trusted: bool,
+        _session_trusted: bool,
     ) -> Access {
-        let base = Self::base_access(plugin_name, method, args);
-        if base != Access::Confirm {
-            return base;
-        }
-        if session_trusted && !Self::is_sensitive_method(method) {
-            return Access::ReadOnly;
-        }
-        Access::Confirm
+        Self::base_access(plugin_name, method, args)
     }
 
-    /// Known side-effecting getters that must not be silently promoted through
-    /// the static reviewed-reads table without explicit session trust.
-    fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
+    /// These known side-effecting getters are not safe reads irrespective of
+    /// their names, a remembered record or a table entry.
+    pub(in super::super) fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
         matches!(
             (plugin_name, method),
             ("LSFG-VK + SGSR", "get_panel_state") | ("Armada Control", "get_initial_config")
@@ -610,8 +651,7 @@ impl Session {
         if access == Access::Confirm
             && !plugin.root
             && args.is_empty()
-            && !super::super::redaction::is_outbound_report_method(method)
-            && !super::super::redaction::is_update_or_upgrade_method(method)
+            && !HostSafetyPolicy::is_sensitive_method(method)
             && !HostSafetyPolicy::is_non_readonly_getter(&plugin.name, method)
             && self
                 .reads
@@ -623,9 +663,8 @@ impl Session {
         access
     }
 
-    /// Evaluate access for a session that the user has explicitly trusted
-    /// (eliminating per-call consent fatigue for non-sensitive reads/calls
-    /// while preserving NPU read-only and sensitive-method confirmation gates).
+    /// Compatibility entry point. A bare trust flag must not upgrade access.
+    /// Exact, explicitly opted-in grants are checked in the native host.
     pub(in super::super) fn access_with_trust(&self, method: &str, args: &[Value], session_trusted: bool) -> Access {
         let base = self.access(method, args);
         if base != Access::Confirm {
@@ -675,7 +714,7 @@ impl Session {
         route: &str,
         args: Vec<Value>,
     ) -> Result<Value, Failure> {
-        if HostSafetyPolicy::is_npu_plugin(&self.identity.name) {
+        if super::super::grants::is_npu_plugin(&self.identity.name) {
             return Err(Failure::Rejected);
         }
         validate_allowlisted_backend_route(route, &args)?;
@@ -757,8 +796,8 @@ impl Session {
         approval: Approval,
         limit: Duration,
     ) -> Result<Value, Failure> {
-        if HostSafetyPolicy::is_npu_plugin(&self.identity.name)
-            || HostSafetyPolicy::is_npu_plugin(target_plugin)
+        if super::super::grants::is_npu_plugin(&self.identity.name)
+            || super::super::grants::is_npu_plugin(target_plugin)
             || !displayable(target_plugin)
             || !HostSafetyPolicy::valid_method_name(method)
             || HostSafetyPolicy::is_forbidden_npu_write(method, &args)
@@ -1364,7 +1403,7 @@ mod resilience_tests {
         );
         assert_eq!(
             HostSafetyPolicy::session_access("Vela", "npu_update_status", &[], true),
-            Access::ReadOnly
+            Access::Confirm
         );
         // Wine Cellar is no longer blanket-banned from standard Decky RPCs.
         assert_eq!(
@@ -1373,7 +1412,7 @@ mod resilience_tests {
         );
         assert_eq!(
             HostSafetyPolicy::session_access("Wine Cellar", "get_installed_tools", &[], true),
-            Access::ReadOnly
+            Access::Confirm
         );
         // Sensitive destructive / outbound / upgrade methods stay confirmation-gated even when trusted.
         for sensitive in [
@@ -1547,7 +1586,7 @@ mod resilience_tests {
         );
         assert_eq!(
             HostSafetyPolicy::session_access("Vela", "npu_update_status", &[], true),
-            Access::ReadOnly
+            Access::Confirm
         );
         assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_power_mode", &[]));
         assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_profile", &[]));

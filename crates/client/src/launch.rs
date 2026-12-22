@@ -31,7 +31,7 @@ impl LaunchMode {
     /// the very options they use, even if a caller bypasses the session.
     pub(crate) fn validate_saved_options(&self, args: &LaunchArgs) -> Result<(), String> {
         if STANDALONE_ARM && matches!(self, Self::NoSteam { .. } | Self::Aurora) {
-            UserOptions::for_game(&args.user)?;
+            args.prepared_options()?;
         }
         Ok(())
     }
@@ -826,6 +826,38 @@ fn check_copy<V>(
     Ok(())
 }
 
+/// One host-approved graphics-wrapper selection. Closed switches only: no
+/// executable, arbitrary environment, raw launch text, or remote IPC input.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GamePluginWrappers {
+    pub armada_control: bool,
+    pub lsfg_vk: bool,
+    pub vela: bool,
+    pub mangohud: bool,
+    pub mangohud_dlsym: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl GamePluginWrappers {
+    fn spec(&self) -> Result<odin_wrapper::PluginLaunchSpec, String> {
+        use odin_wrapper::{FrameGenPlugin, PluginLaunchSpec, WrapperComposeError, WrapperConflict};
+        if self.mangohud_dlsym && !self.mangohud {
+            return Err(WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("MANGOHUD")).to_string());
+        }
+        let framegen = match (self.lsfg_vk, self.vela) {
+            (true, true) => return Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen).to_string()),
+            (true, false) => FrameGenPlugin::LsfgVk,
+            (false, true) => FrameGenPlugin::Vela,
+            _ => FrameGenPlugin::None,
+        };
+        Ok(PluginLaunchSpec {
+            armada_control: self.armada_control, framegen, mangohud: self.mangohud,
+            mangohud_dlsym: self.mangohud_dlsym, ..Default::default()
+        })
+    }
+}
+
 /// Arguments for starting an installed game: `user` comes from the player's
 /// local Launch Options (eligible for `VAR=val` and `%command%` wrappers),
 /// while `connect` comes from an untrusted remote invite, link, or Rich
@@ -841,6 +873,9 @@ pub struct LaunchArgs {
     /// from disk, links, or saved launch arguments.
     #[serde(skip)]
     pub(crate) skip_cloud_upload: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(skip)]
+    plugin_wrappers: GamePluginWrappers,
     // One UI choice, retained across asynchronous preparation, never persisted.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[serde(skip)]
@@ -848,6 +883,25 @@ pub struct LaunchArgs {
 }
 
 impl LaunchArgs {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn with_plugin_wrappers(mut self, approved: GamePluginWrappers) -> Self {
+        self.plugin_wrappers = approved;
+        self
+    }
+
+    fn prepared_options(&self) -> Result<UserOptions, String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let opts = odin_wrapper::prepare(&self.user, &self.plugin_wrappers.spec()?, false)?;
+            if crate::odin_uri::enabled() {
+                crate::odin_uri::check_wrapper(&opts.wrapper)?;
+            }
+            Ok(opts)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { Ok(UserOptions::parse(&self.user)) }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn with_selected_copy(mut self, game: &model::InstalledGame, volume: local::odin_storage::LibraryId) -> Self {
         self.selected_copy = Some(Box::new(SelectedCopy {
@@ -969,7 +1023,7 @@ pub fn spawn(
     _account_id: u32, _steam_root: Option<&Path>,
 ) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    let opts = UserOptions::for_game(&args.user)?;
+    let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
@@ -1149,7 +1203,7 @@ fn apply_sdl_ignore_translated_devices(
 /// `pads` names the shared memory with the controllers XInput can't see.
 pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str, pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    let opts = UserOptions::for_game(&args.user)?;
+    let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
@@ -1282,6 +1336,11 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         return Err(format!("program file unavailable: {}", exe.display()));
     }
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    // The existing player-approved launch options carry this shortcut's
+    // choices. Plugin metadata does not grant permission to start an exe.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let opts = odin_wrapper::prepare(args, &odin_wrapper::PluginLaunchSpec::default(), true)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
@@ -1307,7 +1366,11 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
                 .env("SteamOverlayGameId", &game_id);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let _ = warn_if_user_wrapper_conflict(steam_app_id, &opts, true);
+        let cmd = {
+            odin_wrapper::check_target(&opts, cmd.get_program())?;
+            opts.wrap_for_game(cmd, &format!("shortcut:{}", steam_app_id.unwrap_or(0)))
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let cmd = opts.wrap(cmd);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let cmd = odin_scope(cmd, steam_app_id);
@@ -1385,31 +1448,6 @@ pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
     let Some(root) = local::find_steam_root().filter(|p| p.is_absolute()) else { return false };
     let Some(dirs) = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust") else { return false };
     linux::previous_shortcut_prefix(Path::new(exe.trim().trim_matches('"')), &root, dirs.data_dir(), id)
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn warn_if_user_wrapper_conflict(
-    app_id: Option<AppId>,
-    opts: &UserOptions,
-    non_steam: bool,
-) -> Option<odin_wrapper::WrapperConflict> {
-    let Err(conflict) = odin_wrapper::detect_user_conflict(&opts.env, &opts.wrapper) else {
-        return None;
-    };
-    if non_steam {
-        tracing::warn!(
-            app_id = ?app_id,
-            conflict = ?conflict,
-            "non-Steam launch wrapper/env conflict detected; preserving user and plugin settings"
-        );
-    } else {
-        tracing::warn!(
-            app_id = app_id.unwrap_or(0),
-            conflict = ?conflict,
-            "launch wrapper/env conflict detected; preserving user and plugin settings"
-        );
-    }
-    Some(conflict)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1684,8 +1722,6 @@ mod game_resolution {
 /// the private mount that lets it start (see `colon`), which must come last:
 /// rebuilding the command for a wrapper would drop it.
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let _ = warn_if_user_wrapper_conflict(Some(app.app_id), opts, false);
     #[cfg(target_os = "linux")]
     let cmd = {
         let cfg = runtime_config::get(app.app_id);
@@ -1703,9 +1739,10 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
                 }
             })
     };
-    let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let cmd = odin_scope(cmd, Some(app.app_id));
+    let cmd = odin_scope(opts.wrap_for_game(cmd, &format!("steam:{}", app.app_id)), Some(app.app_id));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let cmd = opts.wrap(cmd);
     let mut cmd = cmd;
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
     apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
@@ -1928,17 +1965,17 @@ pub(crate) struct UserOptions {
 }
 
 impl UserOptions {
-    /// Only installed games launched by Aurora. Shortcuts, confirmed Steam
-    /// handoffs and Aurora's own systemd scope have separate command handling.
+    #[cfg(test)]
     fn for_game(user: &str) -> Result<Self, String> {
-        let opts = Self::parse(user);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let opts = odin_wrapper::prepare(opts)?;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if crate::odin_uri::enabled() {
-            crate::odin_uri::check_wrapper(&opts.wrapper)?;
-        }
-        Ok(opts)
+        LaunchArgs::user(user).prepared_options()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn wrap_for_game(&self, cmd: Command, game_key: &str) -> Command {
+        let plan = odin_wrapper::ComposedLaunch {
+            env: self.env.clone(), wrapper: self.wrapper.clone(), args: Vec::new(),
+        };
+        plan.wrap_child(cmd, game_key, odin_display::is_dedicated_wayland_session())
     }
 
     pub(crate) fn parse(s: &str) -> UserOptions {
@@ -8170,17 +8207,47 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
     }
 
     #[test]
-    fn non_steam_wrapper_conflict_logging_detects_conflicts_without_mutating_options() {
-        let conflicting = UserOptions::parse("lsfg-vk vela %command% --windowed");
-        let expected = UserOptions::parse("lsfg-vk vela %command% --windowed");
-        assert_eq!(
-            warn_if_user_wrapper_conflict(Some(0x8000_0001), &conflicting, true),
-            Some(odin_wrapper::WrapperConflict::ConflictingFrameGen)
-        );
-        assert_eq!(conflicting, expected);
+    fn verified_launch_projection_is_child_local_and_keeps_argument_boundaries() {
+        use odin_wrapper::{ComposedLaunch, checked_composition};
+        let selected = GamePluginWrappers {
+            armada_control: true, lsfg_vk: true, mangohud: true, ..Default::default()
+        };
+        let spec = selected.spec().unwrap();
+        let options = r#"DXVK_HDR=1 mangohud lsfg-vk armada-run mangohud %command% --save "one two""#;
+        let allowed = |p: &str| matches!(p, "/usr/bin/armada-run" | "/usr/bin/lsfg-vk" | "/usr/bin/mangohud");
+        for shortcut in [false, true] {
+            let plan = ComposedLaunch::from(checked_composition(options, &spec, shortcut, true, allowed, || false).unwrap());
+            assert_eq!(plan.wrapper, ["/usr/bin/armada-run", "/usr/bin/lsfg-vk", "/usr/bin/mangohud"]);
+            let again = checked_composition(&plan.to_launch_options(), &spec, shortcut, true, allowed, || false).unwrap();
+            assert_eq!(ComposedLaunch::from(again), plan);
+            let mut child = Command::new("/fixture/my game");
+            child.args(&plan.args);
+            let first = plan.wrap_child(child, "one", true);
+            assert_eq!(first.get_program(), "/usr/bin/armada-run");
+            assert_eq!(first.get_args().collect::<Vec<_>>(), ["/usr/bin/lsfg-vk", "/usr/bin/mangohud", "/fixture/my game", "--save", "one two"]);
+            assert!(first.get_envs().any(|(k, v)| k == "DXVK_HDR" && v == Some(std::ffi::OsStr::new("1"))));
+            drop(first);
+            let next = ComposedLaunch::default().wrap_child(Command::new("/fixture/other game"), "two", true);
+            assert_eq!(next.get_program(), "/fixture/other game");
+            assert_eq!(next.get_envs().count(), 0);
+            assert!(checked_composition(options, &spec, shortcut, true, |_| false, || false).is_err());
+            let conflict = checked_composition("ENABLE_VELA=1 %command%", &spec, shortcut, true, allowed, || false).unwrap_err();
+            assert!(conflict.contains("LSFG-VK/SGSR") && conflict.contains("Vela"));
+        }
+        assert!(GamePluginWrappers { lsfg_vk: true, vela: true, ..Default::default() }.spec().is_err());
+        assert!(GamePluginWrappers { mangohud_dlsym: true, ..Default::default() }.spec().is_err());
+    }
 
-        let clean = UserOptions::parse("gamemoderun %command% --fast");
-        assert_eq!(warn_if_user_wrapper_conflict(None, &clean, true), None);
+    #[test]
+    fn shortcut_opaque_operands_are_not_requests_and_explicit_conflicts_stop_launch() {
+        use odin_wrapper::{PluginLaunchSpec, checked_composition};
+        let spec = PluginLaunchSpec::default();
+        let original = r#""/fixture/My Wrapper" lsfg-vk vela %command% "save 1""#;
+        let parsed = checked_composition(original, &spec, true, false, |_| false, || false).unwrap();
+        assert_eq!(parsed, UserOptions::parse(original));
+        assert!(checked_composition(original, &spec, false, false, |_| true, || false).is_err());
+        let disabled = "MANGOHUD=0 mangohud %command%";
+        assert!(checked_composition(disabled, &spec, true, false, |_| true, || false).unwrap_err().contains("MANGOHUD"));
     }
 }
 

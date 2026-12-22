@@ -210,12 +210,10 @@ pub(super) enum GrantInvalidation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommitOutcome {
-    #[cfg(test)]
     pub operation: Operation,
     pub plugin_name: String,
     pub dir_name: String,
     pub active: PackageIdentity,
-    #[cfg(test)]
     pub backup: Option<BackupRecord>,
     pub grants: GrantInvalidation,
 }
@@ -258,6 +256,13 @@ impl Drop for StagedPlan {
 }
 
 impl StagedPlan {
+    pub(super) fn lifecycle(&self) -> PluginLifecycle {
+        PluginLifecycle {
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+        }
+    }
+
     pub(super) fn preview(&self) -> &StagePreview {
         &self.preview
     }
@@ -355,10 +360,9 @@ impl StagedPlan {
 
                 let new_backup_id = unique_token("bak");
                 let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&new_backup_id);
-                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("swap"));
                 let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
 
-                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp) {
+                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir) {
                     let _ = fs::remove_dir_all(&staged_owned);
                     return Err(err);
                 }
@@ -366,7 +370,7 @@ impl StagedPlan {
                 if let Err(err) = fs::rename(&staged_owned, &backup_dir) {
                     // Restore the previous live plugin in place. Only delete the
                     // staged copy once the displaced tree is safely moved back.
-                    if atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp).is_ok() {
+                    if atomic_swap_dirs(&staged_owned, &live_dir).is_ok() {
                         let _ = fs::remove_dir_all(&staged_owned);
                         sync_dir_best_effort(&self.plugins_root);
                     }
@@ -415,9 +419,8 @@ impl StagedPlan {
                     return Err(StageError::PluginIdentityMismatch);
                 }
 
-                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("swap"));
                 let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
-                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp) {
+                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir) {
                     let _ = fs::remove_dir_all(&staged_owned);
                     return Err(err);
                 }
@@ -515,15 +518,13 @@ impl StagedPlan {
                     }
                 }
                 Undo::SwapBackup(backup_dir) => {
-                    let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
-                    if atomic_swap_dirs(&backup_dir, &live_dir, &fallback_tmp).is_ok() {
+                    if atomic_swap_dirs(&backup_dir, &live_dir).is_ok() {
                         let _ = fs::remove_dir_all(&backup_dir);
                         sync_dir_best_effort(&self.plugins_root);
                     }
                 }
                 Undo::SwapDisplaced(displaced) => {
-                    let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
-                    if atomic_swap_dirs(&displaced, &live_dir, &fallback_tmp).is_ok() {
+                    if atomic_swap_dirs(&displaced, &live_dir).is_ok() {
                         let _ = fs::remove_dir_all(&displaced);
                         sync_dir_best_effort(&self.plugins_root);
                     }
@@ -546,12 +547,10 @@ impl StagedPlan {
         }
 
         Ok(CommitOutcome {
-            #[cfg(test)]
             operation: self.preview.operation,
             plugin_name: self.preview.plugin_name.clone(),
             dir_name: self.preview.dir_name.clone(),
             active: staged_identity,
-            #[cfg(test)]
             backup: created_backup,
             grants: grants_report,
         })
@@ -811,6 +810,25 @@ impl PluginLifecycle {
             staged_dir: Some(staged_dir),
             backup_id: None,
         })
+    }
+
+    /// Compensation is authorized by the original upgrade, never by a plugin name
+    /// alone. A concurrent upgrade (even to identical bytes) has a new backup ID.
+    pub(super) fn preview_failed_upgrade(&self, failed: &CommitOutcome) -> Result<StagedPlan, StageError> {
+        if failed.operation != Operation::Upgrade {
+            return Err(StageError::PreconditionChanged);
+        }
+        let backup = failed.backup.as_ref().ok_or(StageError::NoRollbackBackup)?;
+        let plan = self.preview_rollback(&failed.plugin_name)?;
+        if plan.backup_id.as_deref() != Some(backup.backup_id.as_str())
+            || plan.preview.dir_name != failed.dir_name
+            || plan.preview.current.as_ref() != Some(&failed.active)
+            || plan.preview.target != backup.identity
+        {
+            return Err(StageError::PreconditionChanged);
+        }
+        // commit_with_grants repeats identity and generation checks under the lock.
+        Ok(plan)
     }
 
     pub(super) fn preview_rollback(&self, plugin_name: &str) -> Result<StagedPlan, StageError> {
@@ -2296,33 +2314,11 @@ fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
-fn atomic_swap_dirs(
-    staged_dir: &Path,
-    live_dir: &Path,
-    fallback_tmp: &Path,
-) -> Result<(), StageError> {
-    match rename_exchange(staged_dir, live_dir) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-            ) =>
-        {
-            fs::rename(live_dir, fallback_tmp).map_err(io_err)?;
-            if let Err(err) = fs::rename(staged_dir, live_dir) {
-                let _ = fs::rename(fallback_tmp, live_dir);
-                return Err(io_err(err));
-            }
-            if let Err(err) = fs::rename(fallback_tmp, staged_dir) {
-                let _ = fs::rename(live_dir, staged_dir);
-                let _ = fs::rename(fallback_tmp, live_dir);
-                return Err(io_err(err));
-            }
-            Ok(())
-        }
-        Err(err) => Err(io_err(err)),
-    }
+fn atomic_swap_dirs(staged_dir: &Path, live_dir: &Path) -> Result<(), StageError> {
+    // Never move live out of the way as a fallback. Readers must see the old
+    // or the new verified directory, even on interruption. Unsupported filesystems
+    // reject the change with both originals still in place.
+    rename_exchange(staged_dir, live_dir).map_err(io_err)
 }
 
 fn sync_dir_best_effort(dir: &Path) {
@@ -3535,6 +3531,37 @@ mod tests {
         });
         state.plugins.insert("Alpha".to_owned(), record);
         assert_state_load_error(state, StageError::ReadOnlyLocked);
+    }
+
+    #[test]
+    fn failed_upgrade_restores_only_its_own_generation_and_plugin() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let stage = |version: &str, first: bool| {
+            let source = tmp.path().join(version);
+            write_plugin_fixture(&source, "Alpha", version, false, version);
+            let digest = compute_package_digest(&source).unwrap();
+            let plan = if first {
+                lifecycle.preview_install(&source, "alpha", &digest)
+            } else {
+                lifecycle.preview_upgrade(&source, "alpha", &digest)
+            };
+            plan.unwrap().commit_with_grants(Some(7), &store).unwrap()
+        };
+        let sibling = tmp.path().join("plugins/beta");
+        write_plugin_fixture(&sibling, "Beta", "1.0.0", false, "sibling");
+        let sibling_digest = compute_package_digest(&sibling).unwrap();
+        let original = stage("1.0.0", true);
+        let first = stage("2.0.0", false);
+        let newest = stage("3.0.0", false);
+        assert!(lifecycle.preview_failed_upgrade(&original).is_err());
+        assert!(lifecycle.preview_failed_upgrade(&first).is_err());
+        let restored = lifecycle.preview_failed_upgrade(&newest).unwrap()
+            .commit_with_grants(Some(7), &store).unwrap();
+        assert_eq!(restored.active, first.active);
+        assert_eq!(compute_package_digest(&tmp.path().join("plugins/alpha")).unwrap(), first.active.sha256);
+        assert_eq!(compute_package_digest(&sibling).unwrap(), sibling_digest);
+        assert!(lifecycle.preview_failed_upgrade(&newest).is_err());
     }
 
     #[test]

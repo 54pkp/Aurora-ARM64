@@ -956,7 +956,6 @@ pub(crate) struct PreSleepBacklightSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PreSleepEffectsSnapshot {
     backlight: Option<PreSleepBacklightSnapshot>,
-    armada_profile: Option<ArmadaPowerProfile>,
     panel_refresh: Option<OdinRefreshRate>,
 }
 
@@ -989,7 +988,6 @@ fn read_odin3_dsi_backlight() -> Option<PreSleepBacklightSnapshot> {
 fn capture_pre_sleep_effects_snapshot() {
     let snap = PreSleepEffectsSnapshot {
         backlight: read_odin3_dsi_backlight(),
-        armada_profile: armada_power::last_requested_profile(),
         panel_refresh: PanelRefreshStore::global()
             .lock()
             .ok()
@@ -1174,9 +1172,9 @@ fn reconcile_pipewire_audio_post_wake_linux() -> usize {
 /// 1. Restores DSI-1 backlight via `logind` `SetBrightness` if it dropped below
 ///    `BacklightCurve::safe_min_visible_floor(max)`.
 /// 2. Re-applies persisted `panel_refresh` target if `DSI-1` drifted across `s2idle`.
-/// 3. Re-asserts pre-sleep `ArmadaPowerProfile` if `org.armada.Power1.Profile` drifted.
-/// 4. Re-applies persisted `charge_limit.json` (zero `/run/vela-npu/power/` writes).
-/// 5. Unsuspends default PipeWire sink and re-routes orphaned `sink-inputs`.
+/// 3. Reads the current Armada profile and kernel charge threshold. A wake is
+///    not a user request to set power policy or reapply an older game's limits.
+/// 4. Unsuspends default PipeWire sink and re-routes orphaned `sink-inputs`.
 /// Never toggles DPMS (`ALLOW_USERLAND_DPMS_TOGGLE == false`) and never writes to
 /// `/run/vela-npu/power/`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1191,9 +1189,6 @@ async fn reconcile_post_wake_effects_linux() {
         .ok()
         .map(|s| s.current_target_rate())
         .or(snap.panel_refresh);
-    let expected_profile = snap
-        .armada_profile
-        .or_else(armada_power::last_requested_profile);
 
     let _ = tokio::time::timeout(Duration::from_millis(1600), tokio::task::spawn_blocking(move || {
         let mut backlight_restored = false;
@@ -1214,31 +1209,21 @@ async fn reconcile_post_wake_effects_linux() {
             }
         }
 
-        let mut armada_reasserted = false;
-        if let Some(expected) = expected_profile {
-            let live = cmd_get_armada_property(ArmadaProperty::Profile)
-                .to_std_command()
-                .ok()
-                .and_then(|mut c| c.output().ok())
-                .filter(|out| out.status.success())
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .and_then(|raw| parse_busctl_string(&raw).ok())
-                .and_then(|val| ArmadaPowerProfile::parse_dbus(&val).ok());
-            if let Ok(Some(cmd)) = armada_power::plan_post_wake_profile_reassert(Some(expected), live)
-                && let Ok(mut std_cmd) = cmd.to_std_command()
-            {
-                armada_reasserted = std_cmd.status().is_ok_and(|s| s.success());
-            }
-        }
-
-        let charge_limit_reapplied = armada_power::apply_persisted_charge_limit_blocking();
+        let observed_profile = cmd_get_armada_property(ArmadaProperty::Profile)
+            .to_std_command().ok()
+            .and_then(|mut c| c.output().ok())
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|raw| parse_busctl_string(&raw).ok())
+            .and_then(|s| ArmadaPowerProfile::parse_dbus(&s).ok());
+        let observed_charge_limit_pct = armada_power::probe_system_charge_limit().current_threshold_pct;
         let pipewire_inputs_recovered = reconcile_pipewire_audio_post_wake_linux();
 
         tracing::info!(
             backlight_restored,
             refresh_reapplied,
-            armada_reasserted,
-            charge_limit_reapplied,
+            ?observed_profile,
+            ?observed_charge_limit_pct,
             pipewire_inputs_recovered,
             dpms_toggles = 0usize,
             "Odin W06.07 post-wake effects reconciliation completed"

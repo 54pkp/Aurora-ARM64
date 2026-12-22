@@ -77,7 +77,8 @@ impl Session {
     }
 
     fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
-        !self.busy
+        self.owner != 0
+            && !self.busy
             && !matches!(self.result.as_ref(), Some(Ok(_)))
             && self.key.trim().len() >= MIN_KEY_LEN
             && online
@@ -197,6 +198,7 @@ impl ActivateProductModal {
 
     /// Open a fresh product-key activation session for `owner` on `frame`.
     pub(crate) fn open(&mut self, owner: SteamId, frame: u64) {
+        self.close(); // A replacement must wipe the old editor just like a Back action.
         self.session = Some(Session::new(owner, frame));
     }
 
@@ -204,6 +206,17 @@ impl ActivateProductModal {
     pub(crate) fn close(&mut self) {
         if let Some(mut s) = self.session.take() {
             crate::login::wipe_secret(&mut s.key);
+        }
+    }
+
+    /// Native input maps both physical Escape and gamepad B to Back. A cancel in the
+    /// same batch wins over Enter/A and over the deferred opening of the keyboard.
+    fn close_on_back(&mut self, presses: &[(Press, bool)]) -> bool {
+        if self.is_open() && presses.iter().any(|(press, _)| *press == Press::B) {
+            self.close();
+            true
+        } else {
+            false
         }
     }
 
@@ -293,7 +306,6 @@ impl ActivateProductModal {
     }
 
     /// Whether `Activate` is currently enabled and ready to submit.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
         self.session
             .as_ref()
@@ -374,6 +386,11 @@ pub(crate) fn show(
         && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
+    if window_focused && bp.activate_product.close_on_back(presses) {
+        nav_sound::play_with_policy(Cue::Back, nav_sounds);
+        ui.ctx().request_repaint();
+        return;
+    }
     if window_focused && bp.activate_product.open_deferred_osk(frame) { bp.osk.reset_focus(); }
     let reference = super::settings::gap7_unit(bp, ui.ctx(), f);
     let mut outcome = ModalOutcome::None;
@@ -394,6 +411,7 @@ pub(crate) fn show(
         }
     }
 
+    let controller_submit = outcome == ModalOutcome::Submit;
     match outcome {
         ModalOutcome::Close => {
             bp.activate_product.close();
@@ -406,13 +424,8 @@ pub(crate) fn show(
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
             ui.ctx().request_repaint();
         }
-        ModalOutcome::Submit => {
-            if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
-                nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
-                ui.ctx().request_repaint();
-            }
-        }
-        ModalOutcome::None => {}
+        // Resolve only after checking pointer Cancel below. Never race a simultaneous close.
+        ModalOutcome::Submit | ModalOutcome::None => {}
     }
 
     let Some(session) = bp.activate_product.session.as_ref() else {
@@ -422,7 +435,7 @@ pub(crate) fn show(
     if !session.armed(frame) {
         ui.ctx().request_repaint();
     }
-    let can_submit = session.can_submit(online, demo, frame);
+    let can_submit = bp.activate_product.can_submit(online, demo, frame);
     let retry = session.can_retry_entry();
     let busy = session.busy;
     let osk_is_open = session.osk_open && !busy;
@@ -772,7 +785,7 @@ pub(crate) fn show(
         }
     }
 
-    if pointer_submit && !pointer_close {
+    if (controller_submit || pointer_submit) && !pointer_close {
         if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
             ui.ctx().request_repaint();
@@ -869,6 +882,28 @@ mod tests {
     fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (client::Client::from_sender(tx), rx)
+    }
+
+    #[test]
+    fn wave9b_escape_and_back_beat_same_frame_confirm_and_deferred_osk() {
+        for keyboard in [true, false] {
+            for back_first in [true, false] {
+                let (client, mut commands) = fake_client();
+                let mut modal = ActivateProductModal::default();
+                modal.open(17, 1);
+                *modal.key_mut().unwrap() = "SYNTHETIC-ONLY".into();
+                modal.session.as_mut().unwrap().focused = ModalControl::Activate;
+                modal.defer_gap7_osk();
+                let back = (Press::B, keyboard);
+                let accept = (Press::A, keyboard);
+                let batch = if back_first { [back, accept] } else { [accept, back] };
+                assert!(modal.close_on_back(&batch));
+                assert!(modal.key_mut().is_none());
+                assert!(!modal.open_deferred_osk(2));
+                assert!(!modal.submit_with(&client, true, false, 2));
+                assert!(commands.try_recv().is_err());
+            }
+        }
     }
 
     #[test]

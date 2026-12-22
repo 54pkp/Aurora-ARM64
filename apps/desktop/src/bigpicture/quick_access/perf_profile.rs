@@ -26,7 +26,7 @@ use super::{
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
-    default_profiles_path, load_from_path, merge_runtime_env, save_to_path,
+    default_profiles_path, load_from_path, RuntimeEnvBaseline, transition_runtime_env, save_to_path,
 };
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
@@ -37,6 +37,7 @@ use egui::{Align2, pos2, vec2};
 use egui::Rect;
 use i18n::t;
 use model::AppId;
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -549,6 +550,7 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
     };
     let mut telemetry = validated_panel_telemetry(&raw);
     armada_power::read_tuning(&mut telemetry);
+    telemetry.charge_threshold_pct = armada_power::probe_system_charge_limit().current_threshold_pct;
     (telemetry != ArmadaPowerTelemetry::default()).then_some(telemetry)
 }
 
@@ -691,6 +693,14 @@ impl Panel {
         if self.last_app != normalized {
             self.saver.request_flush_async();
             self.last_app = normalized;
+            self.armada_pending = None;
+            self.armada_apply_pending = None;
+            self.armada_unconfirmed = None;
+            self.armada_telemetry = None;
+            self.armada_requested = false;
+            self.armada_checked = None;
+            #[cfg(target_os = "linux")]
+            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
             self.save_error = false;
             #[cfg(test)]
             self.sync_active_override(normalized);
@@ -1000,12 +1010,13 @@ impl Panel {
         step: Step,
     ) {
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
+        let active_app = playing.filter(|&id| id != 0);
+        // Drop in-flight receipts before polling, including when exiting to Home.
+        self.observe_app(active_app);
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
         self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
 
-        let active_app = playing.filter(|&id| id != 0);
-        self.observe_app(active_app);
         #[cfg(target_os = "linux")]
         {
             let _ = self.poll_conflict_probe(active_app, &f.app.state);
@@ -1081,6 +1092,9 @@ impl Panel {
             let mut parts = Vec::new();
             if let Some(temp) = tel.temperature_c {
                 parts.push(format!("{temp:.1}°C"));
+            }
+            if let Some(pct) = tel.charge_threshold_pct {
+                parts.push(t!("Observed charge limit: {pct}%", pct = pct));
             }
             if let Some(rpm) = tel.fan_rpm {
                 parts.push(telemetry_quantity(rpm, "RPM"));
@@ -1329,7 +1343,7 @@ impl Panel {
                 }
             }
         }
-        let env_overrides = merge_runtime_env(&final_profile, &BTreeMap::new());
+        let env_overrides = transition_runtime_env(&self.store, active_app, &RuntimeEnvBaseline::default());
         if self.save_error {
             rows.note(t!("Could not save performance profile. Changes remain active for this session."));
         } else if self.corrupt_fallback {
@@ -1578,7 +1592,7 @@ mod tests {
 
     use client::perf_profile::{
         GameProfileEntry, PROFILES_FILENAME, build_runtime_env, clear_runtime_overrides, is_protected_env_key,
-        transition_runtime_env,
+        merge_runtime_env,
     };
 
     #[test]
@@ -2021,10 +2035,14 @@ mod tests {
         assert!(panel.observe_app(Some(1001)));
         assert_eq!(panel.active_override_app, Some(1001));
 
+        let baseline = RuntimeEnvBaseline::from(BTreeMap::from([
+            ("DXVK_HDR".to_owned(), "1".to_owned()),
+            ("MANGOHUD_CONFIG".to_owned(), "position=top-left".to_owned()),
+        ]));
         let mut env_from_game_a = transition_runtime_env(
             &panel.store,
             Some(1001),
-            &BTreeMap::from([("DXVK_HDR".to_owned(), "1".to_owned())]),
+            &baseline,
         );
         assert_eq!(env_from_game_a.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("40"));
         assert_eq!(env_from_game_a.get("AURORA_PERF_SHARPNESS").map(String::as_str), Some("5"));
@@ -2033,7 +2051,7 @@ mod tests {
         // Transitioning to Game 2002 clears Game 1001's active override and applies Global cleanly.
         assert!(panel.observe_app(Some(2002)));
         assert_eq!(panel.active_override_app, None);
-        let env_game_b = transition_runtime_env(&panel.store, Some(2002), &env_from_game_a);
+        let env_game_b = transition_runtime_env(&panel.store, Some(2002), &baseline);
         assert_eq!(env_game_b.get("DXVK_HDR").map(String::as_str), Some("1"));
         assert_eq!(env_game_b.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("60"));
         assert_eq!(env_game_b.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("integer"));
@@ -2045,6 +2063,11 @@ mod tests {
         assert!(!env_game_b.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
 
         // Returning to Home (None) also clears any active override and preserves protected vars.
+        let home_no_overlays = transition_runtime_env(&ProfileStore::default(), None, &baseline);
+        assert_eq!(home_no_overlays.get("MANGOHUD_CONFIG").map(String::as_str), Some("position=top-left"));
+        assert!(!home_no_overlays.contains_key("MANGOHUD"));
+        assert!(!home_no_overlays.contains_key("DXVK_FRAME_RATE"));
+        assert!(!home_no_overlays.contains_key("WINE_FULLSCREEN_FSR"));
         clear_runtime_overrides(&mut env_from_game_a);
         assert_eq!(env_from_game_a.get("DXVK_HDR").map(String::as_str), Some("1"));
         assert!(!env_from_game_a.keys().any(|k| k.starts_with("AURORA_PERF_")));

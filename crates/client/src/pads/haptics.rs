@@ -138,6 +138,15 @@ impl RumbleConfig {
         scaled.clamp(0.0, f32::from(u16::MAX)) as u16
     }
 
+    /// User-requested diagnostics are short, amplitude-limited probes, not game rumble.
+    /// Accepting a probe is not evidence that a physical motor moved.
+    pub(crate) const TEST_PULSE_MS: u32 = 120;
+
+    pub(crate) fn test_motors(self, enabled_for_pad: bool) -> (u16, u16) {
+        if !enabled_for_pad { return (0, 0); }
+        (self.scale_motor(0x4000), self.scale_motor(0x4000))
+    }
+
     /// Effective UI haptic pulse gain in `0.0..=1.0`.
     pub const fn effective_ui_haptic_scale(self) -> f32 {
         self.ui_haptics.gain()
@@ -1361,6 +1370,16 @@ mod tests {
         assert!(ox > 0.0);
         assert_eq!(oy, 0.0);
         assert!(oy.is_sign_positive());
+    }
+
+    #[test]
+    fn diagnostic_pulse_is_bounded_and_uses_both_configured_motor_scales() {
+        let cfg = RumbleConfig { intensity_pct: 50, ..Default::default() };
+        assert_eq!(cfg.test_motors(true), (0x2000, 0x2000));
+        assert_eq!(cfg.test_motors(false), (0, 0));
+        assert_eq!(RumbleConfig { enabled: false, ..cfg }.test_motors(true), (0, 0));
+        assert_eq!(RumbleConfig { intensity_pct: 255, ..cfg }.test_motors(true), (0x4000, 0x4000));
+        assert!(RumbleConfig::TEST_PULSE_MS <= 150);
     }
 
     #[test]

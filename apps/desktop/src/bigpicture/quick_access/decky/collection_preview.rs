@@ -1,21 +1,22 @@
 //! One native, read-only projection per authorized view. Never serialize a
 //! Shelf, its owner, or a key used by Aurora's library UI.
-use super::context::{MAX_BYTES, title};
-use serde_json::{Value, json};
+use super::context::title;
+#[cfg(any(test, target_arch = "aarch64"))]
+use super::context::MAX_BYTES;
+use serde_json::Value;
+#[cfg(any(test, target_arch = "aarch64"))]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
-#[allow(dead_code)]
 const MAX_PREVIEW_CANDIDATES: usize = 64;
-#[allow(dead_code)]
+#[cfg(any(test, target_arch = "aarch64"))]
 const MAX_PROJECTED_COLLECTIONS: usize = 256;
 const MAX_COLLECTION_NAME_CHARS: usize = 128;
 const MAX_CANDIDATE_APPS: usize = 4096;
-#[allow(dead_code)]
 const MAX_CATEGORY_LEN: usize = 64;
-#[allow(dead_code)]
 const CANDIDATE_ID_DOMAIN: &[u8] = b"aurora.decky.collection.preview.v1\0";
 
 fn is_npu_plugin_name(name: &str) -> bool {
@@ -45,7 +46,7 @@ fn is_npu_plugin_name(name: &str) -> bool {
 }
 
 /// Canonical case-folded, whitespace-collapsed key for duplicate collection detection.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+
 pub(super) fn normalize_collection_name(name: &str) -> String {
     let mut out = String::new();
     for part in name.split_whitespace() {
@@ -57,7 +58,6 @@ pub(super) fn normalize_collection_name(name: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
 fn candidate_id(normalized_name: &str) -> String {
     let mut h = Sha256::new();
     h.update(CANDIDATE_ID_DOMAIN);
@@ -96,6 +96,10 @@ impl Preview {
         })
     }
 
+    pub(super) fn scope_for(&self, owner: u64) -> Option<&str> {
+        (owner != 0 && self.owner == owner).then_some(self.scope.as_str())
+    }
+
     /// Run only inside the existing blocking worker. No polling or writes.
     #[cfg(target_arch = "aarch64")]
     pub(super) fn extend(self, info: &mut Value) {
@@ -116,7 +120,7 @@ impl Preview {
     #[cfg(not(target_arch = "aarch64"))]
     pub(super) fn extend(self, _info: &mut Value) {}
 
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[cfg(any(test, target_arch = "aarch64"))]
     fn project<'a>(
         self,
         info: &mut Value,
@@ -182,7 +186,6 @@ impl Preview {
 /// Raw tech-collection suggestion provided to the P08 manual preview before
 /// validation, filtering, and duplicate checking.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // P08 native manual preview API ready for picker/host wiring and exercised by unit tests.
 pub(super) struct CandidateInput {
     pub name: String,
     pub category: Option<String>,
@@ -192,21 +195,18 @@ pub(super) struct CandidateInput {
 /// Read-only snapshot of an existing Aurora local collection used for
 /// duplicate-import protection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct ExistingCollection {
     pub name: String,
     pub appids: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum DuplicateStatus {
     Unique,
     ExistingCollection,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct PreviewCandidate {
     pub id: String,
     pub name: String,
@@ -219,7 +219,6 @@ pub(super) struct PreviewCandidate {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct PreviewFilter {
     pub query: String,
     pub category: Option<String>,
@@ -228,7 +227,6 @@ pub(super) struct PreviewFilter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct PreviewSummary {
     pub total_candidates: usize,
     pub visible_candidates: usize,
@@ -242,7 +240,6 @@ pub(super) struct PreviewSummary {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum PreviewState {
     Active,
     Cancelled,
@@ -250,13 +247,11 @@ pub(super) enum PreviewState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum ImportTarget {
     AuroraLocalOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct PlannedCollection {
     pub id: String,
     pub name: String,
@@ -266,7 +261,6 @@ pub(super) struct PlannedCollection {
 /// Verified, deterministic output of an explicit manual opt-in confirmation.
 /// Targets Aurora's local collections exclusively and never touches Steam files.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct ImportPlan {
     pub owner: u64,
     pub target: ImportTarget,
@@ -275,7 +269,6 @@ pub(super) struct ImportPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum PreviewError {
     Cancelled,
     AlreadyCommitted,
@@ -292,7 +285,6 @@ pub(super) enum PreviewError {
 /// - Pure in-memory preview and clean cancellation without mutating Aurora
 ///   collections or Steam files.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(super) struct ManualPreview {
     owner: u64,
     plugin: String,
@@ -305,7 +297,6 @@ pub(super) struct ManualPreview {
     skipped_duplicate_candidates: usize,
 }
 
-#[allow(dead_code)]
 impl ManualPreview {
     pub(super) fn new(
         owner: u64,

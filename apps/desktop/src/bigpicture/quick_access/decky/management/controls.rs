@@ -18,6 +18,7 @@ use ui::{icons, widgets as w};
 pub(super) enum Choice {
     Sort(bool),
     Plugin(Action),
+    ClearQuarantine,
 }
 
 pub(super) enum Intent {
@@ -174,6 +175,9 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
         Notice::Verified => t!("Decky Loader confirmed the change."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
+        Notice::QuarantineCleared => t!("Quarantine cleared for this plugin only. No plugin was started."),
+        Notice::UpgradeRecovery { restored: true } => t!("Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed."),
+        Notice::UpgradeRecovery { restored: false } => t!("Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change."),
         Notice::ReadOnlyLocked => {
             t!("Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled.")
         }
@@ -582,7 +586,9 @@ pub(super) fn plugin_controls(
         (Action::Reload, !entry.disabled),
     ] {
         let choice = Choice::Plugin(action);
-        if show && (!choice.lifecycle() || complete) {
+        if show && (!choice.lifecycle() || complete)
+            && !(matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
+        {
             actions.push(action);
         }
     }
@@ -615,7 +621,9 @@ pub(super) fn validate_plugin_action(
     action: Action,
 ) -> Result<(), Failure> {
     let entry = entries.get(index).ok_or(Failure::Unavailable)?;
-    if staging::is_npu_locked(&entry.name) {
+    if staging::is_npu_locked(&entry.name)
+        || (matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
+    {
         return Err(Failure::Rejected);
     }
     if !loader_version_supported(loader_version) {
@@ -855,6 +863,9 @@ impl Catalog {
             rows.note(t!("The plugin or its settings could not be verified. Refresh the list."));
             return None;
         };
+        if let Some(hint) = plugin.wine_cellar_retry_hint() {
+            rows.note(&hint);
+        }
         if plugin.root {
             rows.note(t!("This plugin requests root access."));
         }
@@ -942,6 +953,7 @@ impl Catalog {
 impl Choice {
     fn label(self) -> &'static str {
         match self {
+            Self::ClearQuarantine => t!("Clear quarantine"),
             Self::Sort(true) => t!("Sort alphabetically"),
             Self::Sort(false) => t!("Use manual order"),
             Self::Plugin(action) => match action {
@@ -957,7 +969,7 @@ impl Choice {
     }
 
     fn lifecycle(self) -> bool {
-        matches!(self, Self::Plugin(Action::Enable | Action::Disable | Action::Reload))
+        matches!(self, Self::ClearQuarantine | Self::Plugin(Action::Enable | Action::Disable | Action::Reload))
     }
 }
 
@@ -972,11 +984,22 @@ impl Review {
         let Some(catalog) = catalog else { return Decision::Cancel };
         rows.heading(t!("Confirm change"));
         match (self.choice, selected) {
+            (Choice::ClearQuarantine, _) => {
+                let PendingChange::ClearQuarantine(name) = &self.plan else { return Decision::Cancel };
+                let Some(index) = catalog.entries().iter().position(|entry| &entry.name == name) else { return Decision::Cancel };
+                if catalog.plugin(index).is_err() || staging::is_npu_locked(name) || !super::plugin_is_quarantined(name) {
+                    return Decision::Cancel;
+                }
+                detail_text(rows, name);
+                rows.note(t!("Clear fault history for this plugin and allow it to load again? No other plugin is affected."));
+            }
             (Choice::Plugin(action), Some(index)) => {
                 let Ok((entry, plugin)) = catalog.plugin(index) else {
                     return Decision::Cancel;
                 };
-                if staging::is_npu_locked(&entry.name) || staging::is_npu_locked(&plugin.name) {
+                if staging::is_npu_locked(&entry.name) || staging::is_npu_locked(&plugin.name)
+                    || (matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
+                {
                     return Decision::Cancel;
                 }
                 // Show the full approved identity even if the list tile was clipped.
@@ -1103,6 +1126,7 @@ impl StageReview {
         }
         if preview.will_create_backup {
             rows.note(t!("The current version will be backed up for rollback."));
+            rows.note(t!("If upgrade activation cannot be verified, the previous package will be restored on disk without restarting it."));
         }
         if preview.will_invalidate_grants {
             rows.note(t!("Saved permissions for this plugin will be cleared."));

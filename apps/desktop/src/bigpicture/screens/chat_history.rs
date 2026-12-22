@@ -6,9 +6,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
 /// Maximum elapsed seconds between consecutive messages from the same sender
 /// on the same local calendar day to collapse into a single visual bubble group.
-#[allow(dead_code)]
 pub(super) const BUBBLE_GROUP_WINDOW_SECS: u64 = 300;
-#[allow(dead_code)]
 pub(super) const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `steam_skin_views.rs`).
@@ -34,7 +32,6 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-#[allow(dead_code)]
 #[inline]
 fn is_zh_cn() -> bool {
     i18n::language() == i18n::Lang::SimplifiedChinese
@@ -69,7 +66,6 @@ pub(super) fn bubble_fill(outgoing: bool, theme: &ui::Theme, steam_skin: bool) -
 }
 
 /// Position of a chat message inside a consecutive same-sender bubble group.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BubblePosition {
     Solo,
@@ -79,7 +75,6 @@ pub(super) enum BubblePosition {
 }
 
 /// Grouping and separator metadata computed for each message in a transcript.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BubbleGroupMeta {
     pub position: BubblePosition,
@@ -91,7 +86,6 @@ pub(super) struct BubbleGroupMeta {
 /// Local calendar day number (days since 1970-01-01 in the caller's timezone
 /// offset). Returns `None` for missing/zero timestamps so epoch-0 never creates
 /// bogus 1970 day separators.
-#[allow(dead_code)]
 pub(super) fn unix_day_number(unix_secs: u64, tz_offset_secs: i64) -> Option<i64> {
     if unix_secs == 0 {
         return None;
@@ -104,7 +98,6 @@ pub(super) fn unix_day_number(unix_secs: u64, tz_offset_secs: i64) -> Option<i64
 
 /// Convert days since Unix epoch (1970-01-01) to Gregorian `(year, month, day)`.
 /// Uses Howard Hinnant's O(1) civil-from-days algorithm with exact leap-year handling.
-#[allow(dead_code)]
 pub(super) fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     let z = i128::from(days_since_epoch) + 719_468;
     let era = z.div_euclid(146_097);
@@ -119,7 +112,6 @@ pub(super) fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     (year as i64, m as u8, d as u8)
 }
 
-#[allow(dead_code)]
 fn month_abbr_en(month: u8) -> &'static str {
     match month {
         1 => "Jan",
@@ -197,7 +189,6 @@ pub(super) fn format_day_separator(
 /// Whether two consecutive messages belong in the same visual bubble group:
 /// same non-zero sender, monotonic timestamps within `BUBBLE_GROUP_WINDOW_SECS`,
 /// and strictly on the same local calendar day (midnight splits groups).
-#[allow(dead_code)]
 pub(super) fn should_group_messages(
     prev_sender: model::SteamId,
     prev_time: u64,
@@ -305,7 +296,6 @@ pub(super) fn pane_surfaces(steam_skin: bool) -> (egui::Color32, egui::Color32) 
 
 /// N05.08 privacy-redacted preview helper: redacts non-empty previews when
 /// `hide_chat_previews` is enabled, and sanitizes control/bidi chars otherwise.
-#[allow(dead_code)]
 pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
     let clean = sanitize_display_text(raw);
     if hide_chat_previews && !clean.trim().is_empty() {
@@ -346,34 +336,8 @@ pub(super) fn default_friend_focus_target(
     None
 }
 
-/// Scene 8 QoL: paint chat composer placeholder strictly clipped to `inner` so
-/// localized or long names never overflow narrow panes into the Send button.
-#[allow(dead_code)]
-pub(super) fn paint_clipped_placeholder(
-    painter: &egui::Painter,
-    inner: egui::Rect,
-    placeholder: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-) {
-    if inner.width() <= 1.0 || inner.height() <= 1.0 {
-        return;
-    }
-    let clipped = painter.with_clip_rect(inner);
-    super::paint::line(
-        &clipped,
-        egui::pos2(inner.left(), inner.center().y),
-        egui::Align2::LEFT_CENTER,
-        placeholder,
-        font,
-        color,
-        inner.width(),
-    );
-}
-
 /// Scene 8 QoL: guard against empty-draft or offline Send activations so
 /// pressing Send produces clear muted/feedback state instead of a dead click.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SendGuard {
     Ready,
@@ -381,11 +345,10 @@ pub(super) enum SendGuard {
     EmptyDraft,
 }
 
-#[allow(dead_code)]
 pub(super) fn evaluate_send_guard(connected: bool, draft: &str) -> SendGuard {
     if !connected {
         SendGuard::Offline
-    } else if !has_display_text(draft) || draft.trim().is_empty() {
+    } else if !draft.chars().any(|ch| !is_stripped_control(ch) && !ch.is_whitespace()) {
         SendGuard::EmptyDraft
     } else {
         SendGuard::Ready
@@ -586,6 +549,9 @@ fn request(target: super::ChatTarget) -> client::Command {
 pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super::Frame, top: f32) -> f32 {
     use super::{Id, compact_row, icons, pos2, vec2};
     use i18n::t;
+    if !f.app.demo {
+        bind_draft_view(bp, &f.app.state);
+    }
     bp.chat_for = None;
     bp.chat_keys = false;
     if !f.app.demo && bp.stack.last().is_some_and(|page| page.chat_target().is_some()) {
@@ -682,6 +648,12 @@ fn is_signed_in(state: &client::State) -> bool {
     state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
 }
 
+// A late render can coincide with logout, or a new login reusing the same peer/room.
+// Bind before restoring a suspended editor or its confirmation, never afterwards.
+fn bind_draft_view(bp: &mut super::BigPicture, state: &client::State) {
+    bp.bind_chat_account(if is_signed_in(state) && state.account != "demo" { state.steam_id } else { 0 });
+}
+
 fn has_visible_messages(state: &client::State, target: super::ChatTarget) -> bool {
     match target {
         super::ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
@@ -729,6 +701,8 @@ pub(super) fn header(
     use super::{ChatTarget, Id, Kind, button, compact_row, icons, paint, pos2};
     use i18n::t;
 
+    let state = &f.app.state;
+    bind_draft_view(bp, state);
     if opened {
         super::chat_invites::returned_to_history(bp, ui);
     }
@@ -736,9 +710,11 @@ pub(super) fn header(
         bp.osk.reset_focus();
         bp.osk.caret = caret;
     }
-    let state = &f.app.state;
     let signed_in = is_signed_in(state);
     let online = state.online() && signed_in;
+    if evaluate_send_guard(online, &bp.drafts.text) != SendGuard::Ready {
+        bp.drafts.cancel_confirmation();
+    }
     let (cached, cursor) = match target {
         ChatTarget::Friend(id) => (state.chats.contains_key(&id), None),
         ChatTarget::Group(group, room) => {
@@ -895,6 +871,45 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave9b_suspended_and_pending_drafts_do_not_cross_account_or_logout() {
+        use super::super::{BigPicture, ChatTarget};
+        let target = ChatTarget::Friend(9);
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        bind_draft_view(&mut bp, &state);
+        bp.drafts.select(Some(target));
+        bp.drafts.text = "owner seven draft".into();
+        bp.drafts.rendered(target);
+        bp.drafts.request(target);
+        bp.drafts.suspend(3);
+        state.steam_id = 8;
+        bind_draft_view(&mut bp, &state);
+        bp.drafts.select(Some(target));
+        assert!(bp.drafts.resume().is_none());
+        assert!(bp.drafts.text.is_empty());
+        assert!(bp.drafts.take_send(8, target, true, false).is_none());
+        bp.drafts.text = "owner eight draft".into();
+        bp.drafts.rendered(target);
+        bp.drafts.request(target);
+        state.steam_id = 0;
+        bind_draft_view(&mut bp, &state);
+        assert!(bp.drafts.text.is_empty());
+        assert!(bp.drafts.take_send(8, target, true, false).is_none());
+        assert_eq!(evaluate_send_guard(true, " \t\u{202E} "), SendGuard::EmptyDraft);
+    }
+
+    #[test]
+    fn wave9b_unset_skin_stays_aurora_default() {
+        let ctx = egui::Context::default();
+        assert!(!is_steam_skin(&ctx));
+        assert_eq!(pane_surfaces(false),
+            (egui::Color32::from_black_alpha(64), egui::Color32::from_black_alpha(90)));
+        assert_eq!(pane_surfaces(true), (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG));
+    }
 
     #[test]
     fn earlier_pages_use_the_oldest_room_ordinal_even_when_deleted() {

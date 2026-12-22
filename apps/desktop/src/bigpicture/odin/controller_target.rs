@@ -109,6 +109,15 @@ impl ArmadaControllerTarget {
         matches!(self, Self::DeckUhid | Self::Ds5)
     }
 
+    /// Independently addressable rear buttons advertised by the *target*. This is not a
+    /// claim that a physical paddle is present or mapped (the plain DS5 is not an Edge).
+    pub const fn native_paddle_count(self) -> u8 {
+        match self { Self::DeckUhid => 4, Self::Ds5 | Self::Xb360 | Self::XboxSeries => 0 }
+    }
+
+    /// Native target capability, independent of sensor permission and runtime calibration.
+    pub const fn supports_gyro(self) -> bool { self.is_motion_capable() }
+
     /// Localized display name in Simplified Chinese (`zh-CN`).
     pub const fn display_name_zh_cn(self) -> &'static str {
         match self {
@@ -664,6 +673,14 @@ mod tests {
         for target in ArmadaControllerTarget::ALL {
             assert!(!target.display_name(i18n::Lang::SimplifiedChinese).is_empty());
             assert!(!target.display_name(i18n::Lang::English).is_empty());
+        }
+    }
+
+    #[test]
+    fn deck_target_exposes_four_paddles_while_plain_ds5_only_adds_motion() {
+        use ArmadaControllerTarget::*;
+        for (target, paddles, gyro) in [(DeckUhid, 4, true), (Ds5, 0, true), (Xb360, 0, false), (XboxSeries, 0, false)] {
+            assert_eq!((target.native_paddle_count(), target.supports_gyro()), (paddles, gyro));
         }
     }
 

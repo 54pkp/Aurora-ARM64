@@ -42,6 +42,13 @@ const ON: u32 = 3; // GamepadOnly, never intercept the keyboard or mouse.
 const TARGET_PAD_PREFIX: &str = "/org/shadowblip/InputPlumber/devices/target/gamepad";
 const SHADOW_RETRY_DELAY: Duration = Duration::from_millis(100);
 const SHADOW_RETRY_COUNT: u8 = 3;
+
+// A D-Bus target may be announced before its virtual evdev node exists.
+// Retry a bounded number of times off the active capture path. A later
+// drawer close or RESYNC can retry after a longer unplug, without idle polling.
+fn shadow_retry_after(present: bool, remaining: u8, now: Instant) -> Option<(Instant, u8)> {
+    (!present && remaining > 0).then_some((now + SHADOW_RETRY_DELAY, remaining))
+}
 pub(super) const MAPPED: u8 = 201;
 pub(super) const ACK: u8 = 202;
 pub(super) const CLOSED: u8 = 203;
@@ -95,7 +102,7 @@ async fn proxy<'a>(bus: &Connection, unique: &'a str) -> Result<Proxy<'a>> {
 }
 
 /// Motion sensor capability inferred read-only from InputPlumber's active target devices.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TargetMotion {
     /// Active virtual gamepad target(s) support HID motion (gyro/accelerometer).
@@ -108,7 +115,7 @@ pub(super) enum TargetMotion {
     NoMotionTarget,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl TargetMotion {
     /// Returns `true` when at least one active virtual gamepad target exposes
     /// HID motion (gyro/accelerometer) reports.
@@ -119,7 +126,7 @@ impl TargetMotion {
 
 /// Read-only snapshot of InputPlumber's active composite target profile.
 /// Never auto-starts InputPlumber, subscribes to signals, or mutates profiles/targets.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TargetProfile {
     pub(super) device_name: String,
@@ -128,13 +135,13 @@ pub(super) struct TargetProfile {
     pub(super) motion: TargetMotion,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn is_xbox360_target(kind: &str) -> bool {
     let kind = kind.trim();
     kind.eq_ignore_ascii_case("xb360") || kind.eq_ignore_ascii_case("xbox-360")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn is_motion_capable_target(kind: &str) -> bool {
     matches!(
         kind.trim().to_ascii_lowercase().as_str(),
@@ -142,7 +149,7 @@ pub(super) fn is_motion_capable_target(kind: &str) -> bool {
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn is_auxiliary_target(kind: &str) -> bool {
     matches!(
         kind.trim().to_ascii_lowercase().as_str(),
@@ -150,7 +157,6 @@ fn is_auxiliary_target(kind: &str) -> bool {
     )
 }
 
-#[allow(dead_code)]
 async fn read_property(
     bus: &Connection,
     unique: &str,
@@ -174,7 +180,7 @@ async fn read_property(
     .ok_or("missing property reply")?)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl TargetProfile {
     pub(super) fn from_snapshot(device_name: String, profile_path: String, mut target_types: Vec<String>) -> Self {
         target_types.sort_unstable();
@@ -276,13 +282,6 @@ impl TargetProfile {
         Ok(Self::from_snapshot(device_name, profile_path, target_types))
     }
 
-    pub(super) async fn inspect_system() -> Result<Self> {
-        timeout(Duration::from_secs(1), async {
-            let bus = Connection::system().await?;
-            Self::inspect(&bus).await
-        })
-        .await?
-    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -1003,7 +1002,7 @@ impl Lease {
         timeout(Duration::from_secs(3), self.arm()).await??;
         let mut gate = Gate::default();
         let mut target_pad = self.reopen_target_evdev(&mut gate).await;
-        let mut shadow_retry = None::<(Instant, u8)>;
+        let mut shadow_retry = shadow_retry_after(target_pad.is_some(), SHADOW_RETRY_COUNT, Instant::now());
         let mut guide_logged_down = false;
         let mut paused = false;
         let mut retiring = false;
@@ -1051,6 +1050,7 @@ impl Lease {
                                 needs_rebind = false;
                                 if !paused {
                                     target_pad = self.reopen_target_evdev(&mut gate).await;
+                                    shadow_retry = shadow_retry_after(target_pad.is_some(), SHADOW_RETRY_COUNT, Instant::now());
                                 }
                                 eprintln!("aurora-menu-input: rebound to restarted InputPlumber ({new_owner})");
                             }
@@ -1123,6 +1123,7 @@ impl Lease {
                         }).await??;
                         if !paused {
                             target_pad = self.reopen_target_evdev(&mut gate).await;
+                            shadow_retry = shadow_retry_after(target_pad.is_some(), SHADOW_RETRY_COUNT, Instant::now());
                         }
                         continue;
                     }
@@ -1147,12 +1148,10 @@ impl Lease {
                         Some((at, _)) => tokio::time::sleep_until(at.into()).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => {
-                    let remaining = shadow_retry.take().map_or(0, |(_, n)| n - 1);
+                }, if !paused && !needs_rebind && !retiring && !gate.is_captured() => {
+                    let remaining = shadow_retry.take().map_or(0, |(_, n)| n.saturating_sub(1));
                     target_pad = self.reopen_target_evdev(&mut gate).await;
-                    if target_pad.is_none() && remaining > 0 {
-                        shadow_retry = Some((Instant::now() + SHADOW_RETRY_DELAY, remaining));
-                    }
+                    shadow_retry = shadow_retry_after(target_pad.is_some(), remaining, Instant::now());
                     continue;
                 }
                 sample = async {
@@ -1204,8 +1203,8 @@ impl Lease {
                             eprintln!("aurora-menu-input: ui_guide {}", if down { "down" } else { "up" });
                         }
                         if down && let Some(pad) = target_pad.as_ref() {
-                            match pad.is_btn_x_held() {
-                                Ok(held) => snapshot = Some(held),
+                            match pad.synced_x_snapshot() {
+                                Ok(held) => snapshot = held,
                                 Err(_) => {
                                     target_pad = None;
                                     gate.reset_target_x(false);
@@ -1229,9 +1228,11 @@ impl Lease {
                 Step::Release => {
                     timeout(Duration::from_secs(1), self.capture(false, None)).await??;
                     timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;
+                    if shadow_retry.is_none() {
+                        shadow_retry = shadow_retry_after(target_pad.is_some(), SHADOW_RETRY_COUNT, Instant::now());
+                    }
                 }
                 Step::Key(key) => send_key(&mut channel, key).await?,
-                Step::Abort => return Err("menu did not respond or emergency return requested".into()),
             }
         }
     }
@@ -1553,6 +1554,15 @@ fn apply_acquire_command_respects_pause_rebind_and_retire_release() {
     gate.invalidate();
     assert!(!gate.is_captured());
     assert_eq!(gate.deadline(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w9a_shadow_retry_handles_late_nodes_and_stops_at_budget() {
+    let now = Instant::now();
+    assert_eq!(shadow_retry_after(false, 3, now), Some((now + SHADOW_RETRY_DELAY, 3)));
+    assert_eq!(shadow_retry_after(false, 0, now), None);
+    assert_eq!(shadow_retry_after(true, 3, now), None);
 }
 
 #[cfg(test)]

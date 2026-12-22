@@ -56,7 +56,11 @@ impl PreConfirm {
         ticket: Arc<()>,
         currency: Option<i32>,
     ) -> Option<Self> {
-        if owner == 0 || link != Link::Online {
+        // Editing a cart can be currency-independent; a priced confirmation cannot.
+        // An unknown wallet is not evidence for a quote, even when None == None.
+        if owner == 0 || link != Link::Online
+            || (kind != TransactionKind::Cart && !currency.is_some_and(crate::market::known_currency))
+        {
             return None;
         }
         Some(Self {
@@ -303,6 +307,24 @@ mod tests {
         assert!(scope.begin(Link::Online, &fresh, false, &sink));
         scope.finish(Err(()), &sink);
         assert!(matches!(scope.status, Status::Failed(_)));
+    }
+
+    #[test]
+    fn wave9b_unknown_quote_does_not_arm_and_cancel_consumes_the_prompt() {
+        let ticket = Arc::new(());
+        let mut s = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+        for kind in [TransactionKind::Purchase, TransactionKind::Wallet, TransactionKind::Refund, TransactionKind::Gift] {
+            for invalid in [None, Some(0), Some(-1), Some(999)] {
+                assert!(!s.begin_preconfirm(kind, 7, Link::Online, &ticket, invalid));
+                assert!(s.resolve_preconfirm(7, Link::Online, invalid, true, false).is_none());
+            }
+        }
+        for kind in [TransactionKind::Cart, TransactionKind::Purchase] {
+            assert!(s.begin_preconfirm(kind, 7, Link::Online, &ticket, Some(1)));
+            assert!(s.resolve_preconfirm(7, Link::Online, Some(1), true, true).is_none());
+            assert!(s.resolve_preconfirm(7, Link::Online, Some(1), true, false).is_none());
+            assert!(s.pending.is_none());
+        }
     }
 
     #[test]

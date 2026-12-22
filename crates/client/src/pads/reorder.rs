@@ -102,7 +102,16 @@ impl PhysicalDeviceKey {
         serial_or_phys: Option<&str>,
         name: &str,
     ) -> Self {
+        if let Some(id) = serial_or_phys
+            && (id.starts_with("sdl-") || id.starts_with("linux-event"))
+            && id.ends_with("#ip=odin-0") {
+            // This tag is attached only after an owner-pinned CompositeDevice0 read.
+            return Self("inputplumber:odin-0".to_owned());
+        }
+        // Connection generation remains in the public selection ID (stale commands must fail),
+        // but only the appended hardware token belongs in persistent P1-P4 bindings.
         let stable_id = serial_or_phys
+            .map(|s| s.split_once("#hw=").map_or(s, |(_, hardware)| hardware))
             .map(str::trim)
             .filter(|s| !s.is_empty() && !is_transient_devnode(s))
             .map(normalize_token);
@@ -389,6 +398,7 @@ fn suppress_until_neutral(guard: &mut LauncherPadSample, current: &mut LauncherP
 #[derive(Debug, Clone)]
 pub struct ControllerSlotManager {
     max_slots: usize,
+    has_inventory: bool,
     preferred_order: Vec<PhysicalDeviceKey>,
     slots: Vec<SlotAssignment>,
     suppressed_stream_ids: BTreeSet<u32>,
@@ -411,6 +421,7 @@ impl ControllerSlotManager {
     pub fn new(max_slots: usize) -> Self {
         Self {
             max_slots: max_slots.max(1),
+            has_inventory: false,
             preferred_order: Vec::new(),
             slots: Vec::new(),
             suppressed_stream_ids: BTreeSet::new(),
@@ -451,7 +462,7 @@ impl ControllerSlotManager {
     /// - Any device that disappears produces a clean neutral release sample so no buttons
     ///   or axes can remain stuck, and arms the reconnect guard for its stream ID.
     pub fn reconcile(&mut self, discovered: &[DiscoveredDevice]) -> ReconcileResult {
-        // 1. Deduplicate by PhysicalDeviceKey: lowest (source, stream_id) wins.
+        // Prefer the same backend's current owner over a transient lower SDL instance ID.
         let mut by_key: BTreeMap<PhysicalDeviceKey, Vec<&DiscoveredDevice>> = BTreeMap::new();
         for dev in discovered {
             by_key.entry(dev.physical_key.clone()).or_default().push(dev);
@@ -459,12 +470,15 @@ impl ControllerSlotManager {
 
         let mut winners: Vec<&DiscoveredDevice> = Vec::with_capacity(by_key.len());
         let mut suppressed: BTreeSet<u32> = BTreeSet::new();
-        for (_key, mut group) in by_key {
-            group.sort_by_key(|d| (d.source, d.stream_id));
+        for (key, mut group) in by_key {
+            let previous = self.slots.iter().find(|s| s.physical_key == key).map(|s| s.stream_id);
+            group.sort_by_key(|d| (d.source, Some(d.stream_id) != previous, d.stream_id));
             if let Some((winner, dupes)) = group.split_first() {
                 winners.push(*winner);
                 for dup in dupes {
-                    suppressed.insert(dup.stream_id);
+                    if dup.stream_id != winner.stream_id {
+                        suppressed.insert(dup.stream_id);
+                    }
                 }
             }
         }
@@ -534,7 +548,6 @@ impl ControllerSlotManager {
         for s in &new_slots {
             if !prev_by_key.contains_key(&s.physical_key) {
                 connected_keys.push(s.physical_key.clone());
-                self.awaiting_clean_reconnect.insert(s.stream_id);
             }
         }
 
@@ -543,9 +556,11 @@ impl ControllerSlotManager {
         for old in &self.slots {
             if !next_keys.contains(&old.physical_key) {
                 disconnected_keys.push(old.physical_key.clone());
+            }
+            if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id) {
                 self.active_samples.remove(&old.stream_id);
                 self.reconnect_suppression.remove(&old.stream_id);
-                self.awaiting_clean_reconnect.insert(old.stream_id);
+                self.awaiting_clean_reconnect.remove(&old.stream_id);
                 disconnect_releases.push(neutral_sample(old.stream_id));
             }
         }
@@ -567,6 +582,13 @@ impl ControllerSlotManager {
             }
         }
 
+        self.awaiting_clean_reconnect.retain(|id| next_stream_ids.contains(id));
+        for s in &new_slots {
+            if prev_by_key.get(&s.physical_key) != Some(&s.stream_id) {
+                self.awaiting_clean_reconnect.insert(s.stream_id);
+            }
+        }
+        self.has_inventory = true;
         self.slots = new_slots.clone();
         self.suppressed_stream_ids = suppressed.clone();
 
@@ -635,7 +657,8 @@ impl ControllerSlotManager {
     pub fn filter_frame(&mut self, frame: &mut LauncherPadFrame) -> Vec<LauncherPadSample> {
         let mut unique: Vec<LauncherPadSample> = Vec::with_capacity(frame.pads.len());
         for mut sample in frame.pads.drain(..) {
-            if self.suppressed_stream_ids.contains(&sample.id) {
+            if self.suppressed_stream_ids.contains(&sample.id)
+                || (self.has_inventory && !self.slots.iter().any(|slot| slot.stream_id == sample.id)) {
                 continue;
             }
             sanitize_sample(&mut sample);
@@ -713,6 +736,7 @@ impl ControllerSlotManager {
         self.reconnect_suppression.clear();
         self.awaiting_clean_reconnect.clear();
         self.slots.clear();
+        self.has_inventory = false;
         self.suppressed_stream_ids.clear();
 
         let restored_ownerships = self.ownership.restore_all();
@@ -1223,6 +1247,44 @@ mod tests {
         let mut fresh_press = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0x1000)] };
         mgr.filter_frame(&mut fresh_press);
         assert_eq!(fresh_press.pads, vec![pad(7, 0x1000)]);
+    }
+
+    #[test]
+    fn duplicate_source_takeover_releases_and_arms_only_the_new_stream() {
+        let mut mgr = ControllerSlotManager::default();
+        let mut xb = dev(7, 0x045e, 0x028e, Some("composite-0"), "xb360", TransportKind::BuiltIn, InputSourceKind::Evdev);
+        xb.physical_key = PhysicalDeviceKey::from_raw("inputplumber:odin0");
+        let mut deck = xb.clone(); deck.stream_id = 9; deck.name = "deck-uhid".into(); deck.source = InputSourceKind::Sdl3;
+        mgr.reconcile(&[xb.clone()]);
+        let mut frame = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0)] }; mgr.filter_frame(&mut frame);
+        frame.pads[0].buttons = 0xffff; mgr.filter_frame(&mut frame);
+        let changed = mgr.reconcile(&[deck.clone(), xb, deck]);
+        assert_eq!(changed.slots.len(), 1);
+        assert_eq!(changed.suppressed_stream_ids, [7]);
+        assert_eq!(changed.disconnect_releases, [neutral_sample(7)]);
+        frame.pads = vec![LauncherPadSample { id: 9, buttons: 0xffff, lt: 1., rx: 1., ..Default::default() }];
+        mgr.filter_frame(&mut frame); assert_eq!(frame.pads, [neutral_sample(9)]);
+        mgr.reconcile(&[]);
+        frame.pads = vec![pad(9, 0xffff)]; mgr.filter_frame(&mut frame);
+        assert!(frame.pads.is_empty()); assert_eq!(frame.connected, 0);
+    }
+
+    #[test]
+    fn four_player_bindings_ignore_generation_but_distinguish_same_model_serials() {
+        let key = |id: u32, token: &str| PhysicalDeviceKey::from_hardware(42, 2,
+            Some(&format!("sdl-{id}-1#hw={token}")), "Twin");
+        let base: Vec<_> = ["61", "62", "63", "64"].into_iter().enumerate().map(|(i,t)| {
+            let mut d = dev(i as u32, 42, 2, None, "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+            d.physical_key = key(i as u32, t); d
+        }).collect();
+        let mut m = ControllerSlotManager::default(); m.reconcile(&base); assert!(m.reorder(3, 0));
+        m.reconcile(&[]);
+        let mut returned = base.clone(); returned.reverse();
+        for d in &mut returned { d.stream_id += 20; }
+        assert_eq!(m.reconcile(&returned).slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [23,20,21,22]);
+        assert_eq!(PhysicalDeviceKey::from_hardware(0x28de, 0x1205, Some("sdl-1-4#ip=odin-0"), "Deck"),
+                   PhysicalDeviceKey::from_hardware(0x045e, 0x028e, Some("linux-event2-9#ip=odin-0"), "XB"));
+        assert_eq!(key(1, "64"), key(11, "64")); assert_ne!(key(1, "61"), key(1, "64"));
     }
 
     #[test]

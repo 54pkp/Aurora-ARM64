@@ -34,8 +34,16 @@ use std::time::{Duration, Instant};
 pub(super) const WRITE_ENV: &str = "AURORA_DECKY_WINE_CELLAR_WRITE";
 
 /// Fixed loopback endpoint for the verified Wine Cellar FEX backend (`P05a`).
-#[allow(dead_code)]
 pub(super) const BACKEND_ADDR: &str = "127.0.0.1:8887";
+impl super::super::inventory::Plugin {
+    /// Navigation help only; seeing this hint never proves a live connection
+    /// or grants access to the endpoint.
+    pub(in super::super) fn wine_cellar_retry_hint(&self) -> Option<String> {
+        declaration::candidate(self)?;
+        Some(t!("If the verified backend at {endpoint} is offline, close this panel normally. Reopen Wine Cellar after it restarts to retry.", endpoint = BACKEND_ADDR))
+    }
+}
+
 /// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
 pub(super) const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// Upper bound on automatic reconnect backoff so retries stay responsive without spinning.
@@ -121,7 +129,6 @@ pub(super) struct BackendHealthTracker {
     last_transition: Option<Instant>,
 }
 
-#[allow(dead_code)]
 impl BackendHealthTracker {
     pub(super) fn new() -> Self {
         Self::default()
@@ -155,8 +162,11 @@ impl BackendHealthTracker {
         ) {
             return false;
         }
-        self.state = BackendConnectionState::Connected;
-        self.last_transition = Some(now);
+        if !self.is_connected() {
+            self.state = BackendConnectionState::Connected;
+            self.last_transition = Some(now);
+            tracing::debug!(state = ?self.state, "Verified local backend connection opened");
+        }
         true
     }
 
@@ -174,9 +184,18 @@ impl BackendHealthTracker {
         ) {
             return self.state;
         }
+        // The manager may receive several notifications for one outage. Don't
+        // charge each notification as a retry or slide an existing deadline.
+        // Security faults always take precedence, even during backoff.
+        if reason.is_recoverable() && ((self.is_retryable() && !self.can_auto_retry(now))
+            || matches!(self.state, BackendConnectionState::RetryExhausted { .. }))
+        {
+            return self.state;
+        }
         self.last_transition = Some(now);
         if !reason.is_recoverable() {
             self.state = BackendConnectionState::HaltedUnrecoverable { reason };
+            tracing::debug!(state = ?self.state, "Local backend verification or permission failed");
             return self.state;
         }
         let prev_attempts = match self.state {
@@ -203,6 +222,9 @@ impl BackendHealthTracker {
                 next_retry_after: backoff,
             };
         }
+        // Only the transition and a host-authored message are logged, never
+        // the page's URL, payload, grant, or a user-supplied error.
+        tracing::debug!(state = ?self.state, detail = self.status_message(), "Local backend retry state changed");
         self.state
     }
 
@@ -214,10 +236,9 @@ impl BackendHealthTracker {
         now: Instant,
     ) -> BackendConnectionState {
         match status {
-            BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved => {
-                let _ = self.on_connected(now);
-                self.state
-            }
+            // Authorization is permission to try, not evidence of a completed
+            // handshake. Only the manager's verified ConnEvent::Opened sets Connected.
+            BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved => self.state,
             other => match BackendDisconnectReason::from_bridge_status(other) {
                 Some(reason) => self.on_disconnect(reason, now),
                 None => self.state,
@@ -227,6 +248,9 @@ impl BackendHealthTracker {
 
     /// True only when an automatic retry is allowed and its backoff window has elapsed.
     pub(super) fn can_auto_retry(&self, now: Instant) -> bool {
+        if self.locks_qam_focus() {
+            return false;
+        }
         let BackendConnectionState::RecoverableOffline {
             next_retry_after, ..
         } = self.state
@@ -261,10 +285,10 @@ impl BackendHealthTracker {
                 t!("The local backend is not running or could not be verified. The local connection is unavailable.")
             }
             BackendConnectionState::RecoverableOffline { .. } => {
-                t!("Wine Cellar backend is offline or restarting. Retry shortly or reopen the plugin.")
+                t!("Local backend is offline or restarting. Retry shortly or reopen the plugin.")
             }
             BackendConnectionState::RetryExhausted { .. } => {
-                t!("Wine Cellar backend did not recover after retries. Reopen the plugin to try again.")
+                t!("Local backend did not recover after retries. Reopen the plugin to try again.")
             }
             BackendConnectionState::HaltedUnrecoverable {
                 reason: BackendDisconnectReason::BackendChanged,
@@ -347,7 +371,6 @@ pub(super) enum RemovalBlockReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CompatToolRemovalBlocked {
     pub tool: String,
-    #[allow(dead_code)]
     pub reason: RemovalBlockReason,
     pub message: String,
 }
@@ -362,7 +385,6 @@ pub(super) struct LocalizedToolError {
     pub message: String,
 }
 
-#[allow(dead_code)]
 impl LocalizedToolError {
     /// Explicit actionable warning guiding the user to switch to a detected
     /// fallback tool or reinstall in Wine Cellar, without mutating Steam VDF.
@@ -857,11 +879,12 @@ pub(super) fn active_session_from_snapshot(
         .and_then(Value::as_bool);
     let game = info.get("game").and_then(Value::as_object);
 
-    if runtime.is_none() && info.get("apps").is_some() {
-        return ActiveSession::ambiguous();
-    }
-    if running != Some(true) && game.is_none() {
+    if running == Some(false) && game.is_none() {
         return session;
+    }
+    if running != Some(true) {
+        // Missing, malformed or contradictory telemetry cannot establish idle.
+        return ActiveSession::ambiguous();
     }
 
     let running_app = game.and_then(|g| g.get("appid")).and_then(app_id);
@@ -881,26 +904,29 @@ pub(super) fn active_session_from_snapshot(
         .map(String::as_str)
         .filter(|s| !s.is_empty());
 
-    if pinned_tool == Some(client::NATIVE) {
+    // A saved preference may differ from the tool that actually launched.
+    // If we cannot observe the running tool, don't infer that another is idle.
+    let Some(observed) = snapshot_tool else {
+        return ActiveSession::ambiguous();
+    };
+    if observed == client::NATIVE {
         return session;
     }
-
-    let effective = snapshot_tool
-        .or_else(|| pinned_tool.filter(|name| *name != client::DEFAULT_PROTON))
-        .or(global_default.filter(|s| !s.is_empty()))
-        .or_else(|| pick_fallback_tool(installed, None).map(|t| t.name.as_str()));
-
-    if let Some(name) = effective {
-        session.add_active_tool_name(name);
-        if let Some(entry) = find_installed_tool(installed, name) {
-            session.add_active_tool_name(&entry.name);
-            session.add_active_tool_name(&entry.display);
-            if let Some(dir) = &entry.dir {
-                session.add_active_tool_dir(dir);
-            }
+    let Some(entry) = find_installed_tool(installed, observed) else {
+        return ActiveSession::ambiguous();
+    };
+    session.add_active_tool_name(observed);
+    session.add_active_tool_name(&entry.name);
+    session.add_active_tool_name(&entry.display);
+    if let Some(dir) = &entry.dir {
+        session.add_active_tool_dir(dir);
+    }
+    // Retain conservative protection for configured aliases as well as the
+    // runtime identity; preferences never override the observed tool.
+    for configured in [pinned_tool, global_default].into_iter().flatten() {
+        if !configured.is_empty() && configured != client::NATIVE && configured != client::DEFAULT_PROTON {
+            session.add_active_tool_name(configured);
         }
-    } else {
-        session.mark_ambiguous();
     }
     session
 }
@@ -1081,7 +1107,6 @@ pub(super) fn can_remove_compat_tool(
 /// Render a deterministic localized protection notice for a blocked tool
 /// removal (`P05b.05`) for the requested UI language without mutating global
 /// locale state.
-#[allow(dead_code)]
 pub(super) fn removal_protection_notice_for(
     blocked: &CompatToolRemovalBlocked,
     lang: i18n::Lang,
@@ -1245,16 +1270,18 @@ pub(super) fn validate_task(
             } = &action
                 && let Err(blocked) = can_remove_compat_tool(ctx, tool_name, dir_name)
             {
+                let reason = removal_protection_notice_for(&blocked, i18n::language());
                 return Err(TaskValidationError::Policy(
-                    CompatWriteError::ActiveToolInUse {
-                        tool: blocked.tool,
-                        reason: blocked.message,
-                    },
+                    CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
                 ));
             }
             return Err(TaskValidationError::Policy(
                 CompatWriteError::ActiveToolInUse { tool, reason },
             ));
+        }
+        Err(CompatWriteError::MissingTool(mut notice)) => {
+            notice.message = localized_fallback(&notice);
+            return Err(TaskValidationError::Policy(CompatWriteError::MissingTool(notice)));
         }
         Err(err) => return Err(TaskValidationError::Policy(err)),
     };
@@ -1264,11 +1291,9 @@ pub(super) fn validate_task(
     } = &plan.action
         && let Err(blocked) = can_remove_compat_tool(ctx, tool_name, dir_name)
     {
+        let reason = removal_protection_notice_for(&blocked, i18n::language());
         return Err(TaskValidationError::Policy(
-            CompatWriteError::ActiveToolInUse {
-                tool: blocked.tool,
-                reason: blocked.message,
-            },
+            CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
         ));
     }
     Ok(plan)
@@ -1335,6 +1360,14 @@ pub(super) fn notification_envelope(message: &str) -> Option<String> {
     Some(json!({"type": "Notification", "notification": sanitized}).to_string())
 }
 
+fn localized_fallback(notice: &client::compat::FallbackNotice) -> String {
+    LocalizedToolError {
+        requested: notice.missing_tool.clone(),
+        fallback_tool: notice.fallback_tool.clone(),
+        message: notice.message.clone(),
+    }.actionable_warning()
+}
+
 /// Surface clear fallback notifications for any configured global default or
 /// per-game tool that is currently missing or invalid.
 pub(super) fn startup_fallback_notices(
@@ -1344,7 +1377,7 @@ pub(super) fn startup_fallback_notices(
 ) -> Vec<String> {
     detect_missing_configured_tools(installed, global_default, per_app)
         .into_iter()
-        .filter_map(|notice| notification_envelope(&notice.message))
+        .filter_map(|notice| notification_envelope(&localized_fallback(&notice)))
         .collect()
 }
 
@@ -1561,6 +1594,24 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_session_and_stale_native_pin_do_not_allow_in_use_removal() {
+        let (_tmp, root, _) = setup_root();
+        let mut ctx = test_ctx(root, WritePolicy::PermissionGated, ActiveSession::idle());
+        let pins = BTreeMap::from([(7, client::NATIVE.to_owned())]);
+        for info in [json!({}), json!({"runtime": {}, "game": null}),
+            json!({"runtime": {"running": true}, "game": {"appid": 7}})]
+        {
+            ctx.active = active_session_from_snapshot(&info, &ctx.installed, None, &pins);
+            assert!(ctx.active.is_ambiguous());
+            assert!(can_remove_compat_tool(&ctx, "GE-Proton10-34", "GE-Proton10-34").is_err());
+        }
+        let info = json!({"runtime": {"running": true}, "game": {"appid": 7, "compat_tool": "GE-Proton10-34"}});
+        ctx.active = active_session_from_snapshot(&info, &ctx.installed, None, &pins);
+        let blocked = can_remove_compat_tool(&ctx, "GE-Proton10-34", "GE-Proton10-34").unwrap_err();
+        assert_eq!(blocked.reason, RemovalBlockReason::InUseByRunningGame);
+    }
+
+    #[test]
     fn validate_task_blocks_read_only_active_tool_missing_tool_and_traversal() {
         let (_tmp, root, _compat) = setup_root();
 
@@ -1653,8 +1704,27 @@ mod tests {
             let v: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(v["type"], "Notification");
             let msg = v["notification"].as_str().unwrap();
-            assert!(msg.contains("Falling back to"));
+            assert!(msg.contains("Wine Cellar"));
+            assert!(msg.contains("proton-experimental-arm64"));
+            assert!(!msg.contains("Falling back to"));
         }
+    }
+
+    #[test]
+    fn repeated_events_do_not_consume_backoff_or_fake_a_handshake() {
+        let now = Instant::now();
+        let mut tracker = BackendHealthTracker::new();
+        let first = tracker.on_bridge_status(BridgeStatus::BackendUnavailable, now);
+        for delta in [1, 40, 500, 1_999] {
+            let t = now + Duration::from_millis(delta);
+            assert_eq!(tracker.on_bridge_status(BridgeStatus::Disconnected, t), first);
+            assert_eq!(tracker.on_bridge_status(BridgeStatus::AuthorizedSaved, t), first);
+            assert!(!tracker.is_connected());
+        }
+        assert!(tracker.can_auto_retry(now + INITIAL_RETRY_BACKOFF));
+        tracker.on_bridge_status(BridgeStatus::Revoked, now + INITIAL_RETRY_BACKOFF);
+        assert!(!tracker.reset_for_manual_retry());
+        assert!(!tracker.on_connected(now + INITIAL_RETRY_BACKOFF));
     }
 
     #[test]
@@ -1687,7 +1757,7 @@ mod tests {
         assert!(tracker.can_auto_retry(t0 + Duration::from_secs(3)));
         assert_eq!(
             tracker.status_message(),
-            t!("Wine Cellar backend is offline or restarting. Retry shortly or reopen the plugin.")
+            t!("Local backend is offline or restarting. Retry shortly or reopen the plugin.")
         );
 
         // Non-disconnect operational statuses never disturb retry tracking.
@@ -1728,7 +1798,7 @@ mod tests {
         assert!(!tracker.locks_qam_focus());
         assert_eq!(
             tracker.status_message(),
-            t!("Wine Cellar backend did not recover after retries. Reopen the plugin to try again.")
+            t!("Local backend did not recover after retries. Reopen the plugin to try again.")
         );
 
         // Explicit manual reset allows recovery once backend restarts, resetting attempt counter.

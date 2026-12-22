@@ -90,7 +90,12 @@ fn read_manifest_for(data: &[u8], expected: Option<(u32, u64)>) -> Result<Option
         let body = data.get(pos..pos + len).ok_or("truncated manifest section")?;
         pos += len;
         match magic {
-            PAYLOAD_MAGIC => payload = Some(proto::ContentManifestPayload::decode(body).map_err(|e| e.to_string())?),
+            PAYLOAD_MAGIC => {
+                if payload.is_some() {
+                    return Err("Depot manifest contains more than one file list".into());
+                }
+                payload = Some(proto::ContentManifestPayload::decode(body).map_err(|e| e.to_string())?);
+            }
             METADATA_MAGIC => {
                 let meta = proto::ContentManifestMetadata::decode(body).map_err(|e| e.to_string())?;
                 if identity.replace((meta.depot_id(), meta.gid_manifest())).is_some() {
@@ -415,6 +420,17 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
     // any cancellation or filesystem error restores the original manifest.
     let mut manifest_guard = ManifestRollback::default();
     manifest_guard.stage(&manifest, "uninstall-acf", game.app_id)?;
+    if let Some((_, saved)) = manifest_guard.staged.last() {
+        // Check the manifest actually taken, not only the filename sampled
+        // before the rename. A competing replacement is not consent.
+        validate_uninstall_manifest(saved, game, folder_name)?;
+    } else {
+        return if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            Ok(()) // both the manifest and the game were already gone
+        } else {
+            Err(UNINSTALL_IDENTITY.into())
+        };
+    }
 
     match fs::symlink_metadata(&common) {
         Ok(cm) => {
@@ -1128,50 +1144,60 @@ impl Drop for ManifestRollback {
     }
 }
 
+// VDF permits duplicate keys. A transaction must not pick the first of
+// contradictory owners or folders, even when another consumer would.
+fn selected_app_state<'a>(doc: &'a vdf::Obj, app_id: AppId, folder: &str) -> Option<&'a vdf::Obj> {
+    fn unique<'a>(obj: &'a vdf::Obj, key: &str) -> Option<&'a vdf::Value> {
+        let mut found = obj.iter().filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let (_, value) = found.next()?;
+        found.next().is_none().then_some(value)
+    }
+    if app_id == 0 || !crate::is_valid_folder_name(folder) { return None; }
+    let app = unique(doc, "AppState")?.as_obj()?;
+    let id = unique(app, "appid")?.as_str()?.trim().parse::<AppId>().ok()?;
+    let declared = unique(app, "installdir")?.as_str()?;
+    let same = if cfg!(windows) { declared.eq_ignore_ascii_case(folder) } else { declared == folder };
+    (id == app_id && same).then_some(app)
+}
+
+/// True only for an unambiguous manifest belonging to this selected game copy.
+pub fn matches_selected_install(text: &str, app_id: AppId, folder: &str) -> bool {
+    vdf::parse(text).is_ok_and(|doc| selected_app_state(&doc, app_id, folder).is_some())
+}
+
+const UNINSTALL_IDENTITY: &str = "The installed game manifest has changed. Rescan the selected library before uninstalling.";
+
 fn validate_uninstall_manifest(path: &Path, game: &InstalledGame, folder_name: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if fs::symlink_metadata(&game.install_dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                Ok(())
+            } else {
+                Err(UNINSTALL_IDENTITY.into())
+            };
+        }
         Err(e) => return Err(format!("could not inspect {}: {e}", path.display())),
         Ok(m) if crate::is_symlink_or_reparse(&m) || !m.is_file() => {
             return Err(format!("refusing non-regular manifest {}", path.display()));
         }
         Ok(_) => {}
     }
-    let Ok(bytes) = fs::read(path) else {
-        return Err(format!("could not read {}", path.display()));
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(());
-    };
-    let Ok(doc) = vdf::parse(text) else {
-        return Ok(());
-    };
-    let Some(app) = doc.obj("AppState") else {
-        return Ok(());
-    };
-    if let Some(id) = app.u64("appid").and_then(|v| AppId::try_from(v).ok())
-        && id != game.app_id
-    {
-        return Err(format!("{} appid mismatch (expected {}, found {id})", path.display(), game.app_id));
+    const MAX_ACF: u64 = 4 * 1024 * 1024;
+    let reader = fs::File::open(path).map_err(|_| UNINSTALL_IDENTITY)?;
+    if !reader.metadata().is_ok_and(|m| m.is_file() && (1..=MAX_ACF).contains(&m.len())) {
+        return Err(UNINSTALL_IDENTITY.into());
     }
+    let mut text = String::new();
+    if !reader.take(MAX_ACF + 1).read_to_string(&mut text).is_ok_and(|n| n <= MAX_ACF as usize) {
+        return Err(UNINSTALL_IDENTITY.into());
+    }
+    let doc = vdf::parse(&text).map_err(|_| UNINSTALL_IDENTITY)?;
+    let app = selected_app_state(&doc, game.app_id, folder_name).ok_or(UNINSTALL_IDENTITY)?;
     if InstallState::from_flags(app.u64("StateFlags").unwrap_or(0)) == InstallState::Downloading {
         return Err("Wait for the download to finish before modifying this game.".into());
     }
     if manifest_has_music_config(app) {
         ensure_not_soundtrack(game, true, "uninstall")?;
-    }
-    if let Some(acf_dir) = app.str("installdir") {
-        if !crate::is_valid_folder_name(acf_dir) {
-            return Err(format!("{} has unsafe installdir {acf_dir:?}", path.display()));
-        }
-        let dir_matches = if cfg!(windows) {
-            acf_dir.eq_ignore_ascii_case(folder_name)
-        } else {
-            acf_dir == folder_name
-        };
-        if !dir_matches {
-            return Err(format!("manifest installdir {acf_dir:?} does not match {}", game.install_dir.display()));
-        }
     }
     Ok(())
 }
@@ -1949,6 +1975,18 @@ fn check_move_mounts(game: &InstalledGame, dst_library: &Path) -> Result<(), Str
     Ok(())
 }
 
+// The selected target must itself be measurable. Walking to an existing
+// parent of a vanished mount would authorize a different volume.
+fn check_move_capacity(required: u64, available: Option<u64>) -> Result<(), String> {
+    match available {
+        None => Err("Cannot check free space on the destination library. Reconnect its drive and retry the move.".into()),
+        Some(free) if free == 0 || free < required => Err(format!(
+            "Not enough free space in destination library (need {required} bytes, {free} available)."
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Move an installed game (plus its manifest and any workshop content) to `dst_library`.
 pub fn move_game(game: &InstalledGame, dst_library: &Path, progress: &Progress) -> Result<MoveReport, String> {
     move_game_impl(game, dst_library, progress, true)
@@ -2193,11 +2231,7 @@ fn move_between(
     check(MoveStep::Copy(total_bytes))?;
     check_source()?;
     // Cross-filesystem path: check free space, copy & SHA-256 verify in staging, swap, then remove source.
-    if let Some(avail) = available_space(&targets.canon_dst_common)
-        && avail < total_bytes
-    {
-        return Err(format!("Not enough free space in destination library (need {total_bytes} bytes, {avail} available)."));
-    }
+    check_move_capacity(total_bytes, fs4::available_space(&targets.canon_dst_common).ok())?;
 
     let mut staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
     let mut pins = MovePins::default();
@@ -3231,6 +3265,17 @@ mod tests {
     }
 
     #[test]
+    fn wave9_verify_does_not_override_an_earlier_file_list() {
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            bytes.extend(PAYLOAD_MAGIC.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+        }
+        bytes.extend(END_MAGIC.to_le_bytes());
+        assert!(read_manifest(&bytes).is_err());
+    }
+
+    #[test]
     fn parses_a_manifest() {
         let payload = proto::ContentManifestPayload {
             mappings: vec![
@@ -3304,7 +3349,8 @@ mod tests {
             fs::write(&victim, b"do not delete").unwrap();
             let sym_game = common.join("SymGame");
             std::os::unix::fs::symlink(&outside, &sym_game).unwrap();
-            fs::write(apps.join("appmanifest_77.acf"), "\"AppState\" {}").unwrap();
+            fs::write(apps.join("appmanifest_77.acf"),
+                r#""AppState" { "appid" "77" "installdir" "SymGame" }"#).unwrap();
 
             let g = InstalledGame {
                 app_id: 77,
@@ -3651,6 +3697,14 @@ mod tests {
             }
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn wave9_move_capacity_never_falls_back_to_an_ancestor_or_unknown_disk() {
+        assert!(check_move_capacity(1, None).is_err());
+        assert!(check_move_capacity(0, Some(0)).is_err());
+        assert!(check_move_capacity(2, Some(1)).is_err());
+        assert!(check_move_capacity(u64::MAX, Some(u64::MAX)).is_ok());
     }
 
     #[test]
@@ -4244,6 +4298,50 @@ mod tests {
         assert_eq!(fs::read(&compat_save).unwrap(), b"user-save-v1");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave9_manifest_identity_requires_one_owner_and_one_folder() {
+        let yes = r#""AppState" { "appid" "7" "installdir" "Game One" }"#;
+        assert!(matches_selected_install(yes, 7, "Game One"));
+        assert!(!matches_selected_install(yes, 8, "Game One"));
+        assert!(!matches_selected_install(yes, 7, "Other folder"));
+        assert!(!matches_selected_install(yes, 0, "Game One"));
+        for no in [
+            r#""AppState" { "appid" "7" "AppID" "8" "installdir" "Game One" }"#,
+            r#""AppState" { "appid" "7" "installdir" "Game One" "installdir" "Other" }"#,
+            r#""AppState" { "appid" "7" "installdir" "Game One" } "appstate" {}"#,
+            r#""AppState" { "appid" "7" }"#,
+            "",
+        ] { assert!(!matches_selected_install(no, 7, "Game One")); }
+    }
+
+    #[test]
+    fn wave9_uninstall_keeps_unowned_files_and_retires_only_a_matching_residual_manifest() {
+        let root = temp_root("wave9-uninstall-acf");
+        let lib = root.join("lib");
+        let game = make_test_game(&lib, 9, "Arcade", "Arcade", false);
+        let acf = manifest_file(&game);
+        let valid = fs::read(&acf).unwrap();
+        let save = lib.join("steamapps/compatdata/9/pfx/save");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"my save").unwrap();
+        for incomplete in ["", "broken", r#""AppState" { "appid" "9" }"#,
+                           r#""AppState" { "appid" "8" "installdir" "Arcade" }"#] {
+            fs::write(&acf, incomplete).unwrap();
+            assert!(uninstall(&game).is_err());
+            assert!(game.install_dir.join("readme.txt").is_file());
+            assert_eq!(fs::read(&acf).unwrap(), incomplete.as_bytes());
+        }
+        fs::remove_file(&acf).unwrap();
+        assert!(uninstall(&game).is_err());
+        let kept = lib.join("saved-copy");
+        fs::rename(&game.install_dir, &kept).unwrap();
+        fs::write(&acf, valid).unwrap();
+        uninstall(&game).unwrap();
+        assert!(!acf.exists() && kept.join("readme.txt").is_file());
+        assert_eq!(fs::read(&save).unwrap(), b"my save");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

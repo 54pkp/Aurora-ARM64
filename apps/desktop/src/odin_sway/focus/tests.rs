@@ -58,7 +58,7 @@ fn scope_is_exact_for_game_and_shortcut_ids() {
         "0::/app.slice/app-aurora-game4294967296-57.scope",
         "0::/app.slice/app-aurora-game42-570.scope",
         "0::/app.slice/app-aurora-game42-57.scope.old",
-        "0::/app.slice/app-aurora-game42-57.scope/other.scope",
+        "0::/app.slice/app-aurora-game42-57.scope/sub/app-aurora-game42-58.scope",
         "0::/app.slice/another.scope/app-aurora-game42-57.scope",
         "0::/app.slice/app-aurora-game42-57.scope\n0::/test",
         "0::/app.slice/../app-aurora-game42-57.scope",
@@ -789,8 +789,8 @@ fn xwayland_proton_game_window_promotes_once_while_preserving_d04_and_multiwindo
             "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
             "window_properties": {
                 "title": "Secret Legend",
-                "class": "steam_app_553420",
-                "instance": "steam_app_553420",
+                "class": "steam_app_42",
+                "instance": "steam_app_42",
                 "transient_for": null,
                 "window_role": "",
                 "window_type": "normal"
@@ -803,7 +803,7 @@ fn xwayland_proton_game_window_promotes_once_while_preserving_d04_and_multiwindo
     // 1. Fixed-size floating_con 1920x1080 Wine/Unity window promotes once.
     let mut watch = Watch::new(APP, process);
     let why = watch.event(&xw_event("new", MAIN, 0), now).unwrap();
-    assert_eq!(why, Reason::XwaylandGame { game: MAIN });
+    assert_eq!(why, Reason::PromoteGameFullscreen { game: MAIN });
     let floating_tree = json!({
         "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
         "nodes": [launcher_node.clone()],
@@ -898,8 +898,8 @@ async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
             "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
             "window_properties": {
                 "title": "Secret Legend",
-                "class": "steam_app_553420",
-                "instance": "steam_app_553420",
+                "class": "steam_app_42",
+                "instance": "steam_app_42",
                 "transient_for": null,
                 "window_type": "normal"
             },
@@ -920,7 +920,7 @@ async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
         exchange(
             &mut control,
             0,
-            "[con_id=216 pid=201] border none, fullscreen enable",
+            "[con_id=216 pid=201] border none, focus, fullscreen enable",
             json!([{"success":true}]),
         )
         .await;
@@ -1017,4 +1017,96 @@ fn refocusing_a_previously_fullscreen_game_from_aurora_restores_fullscreen() {
     windowed.event(&event("new", MAIN, 0), now);
     windowed.event(&event("focus", launcher, 0), now);
     assert_eq!(windowed.event(&event("focus", MAIN, 0), now), None);
+}
+
+#[test]
+fn w9a_owned_native_and_xwayland_launchers_grow_or_give_way_to_a_main() {
+    use SurfaceRole::{Launcher, Main};
+    const HOME: u32 = 1_384_591;
+    const GAME: u32 = 1_479_192;
+    for (app, shell, label) in [(210970, "xdg_shell", "The Witness"),
+                                (551730, "xwayland", "Toukiden 2"), (590380, "xdg_shell", "Into the Breach")] {
+        let unit = format!("app.slice/app-aurora-game{app}-{HOME}.scope");
+        let group = format!("0::/{unit}/pressure-vessel/bwrap/Proton");
+        assert_eq!(launch_scope(&group, HOME), Some(unit.as_str()));
+        assert!(launch_scope(&group, HOME + 1).is_none());
+        let generation = std::cell::Cell::new(10);
+        let mut watch = Watch::new(HOME, |pid| (pid == GAME || pid == GAME + 1).then(||
+            Process { scope: launch_scope(&group, HOME).unwrap().into(), started: generation.get(),
+                      console: pid == GAME + 1 }));
+        let home = json!({"id":5,"pid":HOME,"type":"con","app_id":"SteamInRust","shell":"xdg_shell",
+            "fullscreen_mode":1,"focused":true,"visible":true});
+        let mut small = json!({"id":9,"pid":GAME,"type":"floating_con","name":label,"shell":shell,
+            "app_id":null,"floating":"user_on","marks":["proton-game"],"fullscreen_mode":0,
+            "focused":false,"visible":false,"rect":{"x":788,"y":354,"width":344,"height":372}});
+        if shell == "xdg_shell" {
+            small["app_id"] = if app == 590380 { json!("FEX") } else { json!(format!("steam_app_{app}")) };
+        } else {
+            small["window_properties"] = json!({"class":format!("steam_app_{app}"),"window_type":"normal"});
+        }
+        let small_v = View::from(&small).unwrap();
+        let mut main = small.clone();
+        main["id"] = json!(10);
+        main["rect"] = json!({"x":0,"y":0,"width":1920,"height":1080});
+        main["floating"] = json!("auto_on");
+        let main_v = View::from(&main).unwrap();
+        let mut placeholder = small.clone();
+        placeholder["id"] = json!(20);
+        placeholder["rect"] = json!({"width":1,"height":1});
+        let mut console = small.clone();
+        console["id"] = json!(21);
+        console["pid"] = json!(GAME+1);
+        let event = |change: &str, node: &Value| json!({"change":change,"container":node});
+        let ws = |nodes: Vec<Value>| json!({"type":"workspace","output":"DSI-1",
+            "nodes":[home.clone()],"floating_nodes":nodes});
+        let now = Instant::now();
+        for ignored in [&placeholder, &console] {
+            assert_eq!(watch.event(&event("new", ignored), now), None);
+        }
+        let reveal = watch.event(&event("new", &small), now).unwrap();
+        assert_eq!(reveal, Launcher.reason(small_v));
+        let mut inert = placeholder.clone();
+        inert["pid"] = json!(401);
+        inert["id"] = json!(22);
+        let tree = ws(vec![placeholder.clone(), small.clone(), console.clone(), inert]);
+        let plan = watch.presentation(&tree, reveal).unwrap();
+        assert_eq!(plan.home, View { id: 5, pid: HOME });
+        assert!(plan.lower_home);
+        generation.set(11);
+        assert!(watch.presentation(&tree, reveal).is_none()); // same PID, recycled process
+        generation.set(10);
+        watch.consume(reveal);
+        assert_eq!(watch.event(&event("title", &small), now), None);
+        let promote = watch.event(&event("new", &main), now).unwrap();
+        let scene = ws(vec![small.clone(), placeholder.clone(), main.clone(), console.clone()]);
+        assert_eq!(promote, Main.reason(main_v));
+        assert_eq!(watch.select(&scene, promote, now), Some(main_v));
+        watch.consume(promote);
+        let back = watch.event(&event("close", &main), now).unwrap();
+        assert_eq!(back, Launcher.reason(small_v));
+        assert_eq!(watch.select(&tree, back, now), Some(small_v));
+        watch.consume(back);
+        let mut grown = main.clone();
+        grown["id"] = json!(9);
+        grown["geometry"] = small["rect"].clone(); // delayed client geometry
+        assert_eq!(watch.event(&event("floating", &grown), now), Some(Main.reason(small_v)));
+        assert_eq!(watch.event(&event("close", &grown), now), None);
+        assert!(watch.ignorable_companion(&console) && watch.ignorable_companion(&placeholder));
+        assert!(!watch.has_real_game_windows());
+    }
+}
+
+#[test]
+fn w9a_same_label_never_authorizes_a_foreign_or_mismatched_launch() {
+    let native = json!({"type":"floating_con","shell":"xdg_shell","app_id":"steam_app_210970",
+        "id":9,"pid":201,"fullscreen_mode":0,"rect":{"width":400,"height":400}});
+    let event = json!({"change":"new","container":native});
+    let now = Instant::now();
+    for scope in ["", "app.slice/app-aurora-game210970-58.scope", "app.slice/app-aurora-game551730-57.scope"] {
+        let mut watch = Watch::new(APP, |_| Some(Process::test_game(scope, 11)));
+        assert!(watch.event(&event, now).is_none());
+    }
+    assert_eq!(steam_app_id(&native), Some(210970));
+    assert_eq!(steam_app_id(&json!({"shell":"xwayland","window_properties":{"class":"steam_app_551730"}})), Some(551730));
+    assert_eq!(steam_app_id(&json!({"shell":"xdg_shell","app_id":"steam_app_4294967296"})), None);
 }

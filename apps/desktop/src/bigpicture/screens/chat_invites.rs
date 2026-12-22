@@ -58,8 +58,15 @@ fn bare_link(text: &str, app: AppId) -> Option<(&str, &str)> {
 }
 
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
+    redacted_preview(state, text, invite, false)
+}
+
+/// Sanitize both previews and transcript bodies on the same path. Privacy masking
+/// belongs to previews; conversation bodies still redact launch arguments.
+pub(super) fn redacted_preview(state: &client::State, text: &str, invite: Option<&GameInvite>, hide_chat_previews: bool) -> String {
+    let display = |value: &str| super::chat_history::preview_text(value, hide_chat_previews);
     let Some(invite) = invite else {
-        return super::chat_history::sanitize_display_text(text);
+        return display(text);
     };
     let normalized = normalize_run_links(text);
     let text = normalized.as_ref();
@@ -68,7 +75,7 @@ pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite
     if invite.app_id == 0 {
         let out = crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"))
             .unwrap_or_else(|| text.to_owned());
-        return super::chat_history::sanitize_display_text(&out);
+        return display(&out);
     }
     let label = caption(state, invite.app_id);
     // The model parses decimal AppID digits, then an optional "//" payload.
@@ -85,19 +92,11 @@ pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite
     } else {
         format!("{text}\n{label}")
     };
-    super::chat_history::sanitize_display_text(&out)
+    display(&out)
 }
 
 pub(super) fn visible(m: &model::GroupMessage) -> bool {
     !m.deleted && (super::chat_history::has_display_text(&m.text) || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
-}
-
-/// N05.08 privacy-redacted invite preview: applies both launch-argument redaction
-/// and privacy preview masking when `hide_chat_previews` is enabled.
-#[allow(dead_code)]
-pub(super) fn redacted_preview(state: &client::State, text: &str, invite: Option<&GameInvite>, hide_chat_previews: bool) -> String {
-    let sanitized = body(state, text, invite);
-    super::chat_history::preview_text(&sanitized, hide_chat_previews)
 }
 
 fn is_expired(invite_time: u64, now_unix: u64) -> bool {
@@ -262,6 +261,7 @@ struct InviteGuard {
     last_online: Option<Id>,
     decided: Option<(Id, InviteDecision)>,
     focus_keys: Option<(Id, Id)>,
+    presented: Option<(Id, u64)>,
     feedback: Option<(Id, std::time::Instant)>,
 }
 
@@ -292,6 +292,18 @@ impl InviteGuard {
         self.retired = None;
         self.last_online = Some(id);
         true
+    }
+
+    // A release from the previous card must not accept a different game/lobby
+    // or a new action after ownership, account or live presence changed.
+    fn already_presented(&mut self, action: Id, frame: u64) -> bool {
+        if let Some((previous, first_frame)) = self.presented
+            && previous == action && frame >= first_frame
+        {
+            return frame > first_frame;
+        }
+        self.presented = Some((action, frame));
+        false
     }
 
     fn decision(&self, id: Id) -> InviteDecision {
@@ -438,6 +450,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let allowed = guard.allow(scope, online, tail_id);
     let has_history = area.height() >= 40.0 * s;
     let hide = |bp: &mut BigPicture, guard: &mut InviteGuard| {
+        guard.presented = None;
         if guard.owns_focus(bp.focus.current) {
             guard.focus_keys = None;
             restore_focus_after_invite(bp, has_history);
@@ -546,6 +559,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     if !bp.chat_follow && bp.focus.current != Some(key) && bp.focus.current != Some(secondary_key) && area.height() >= 40.0 * s {
         bp.preferred = Some(super::chat_history_id());
     }
+    let stable = guard.already_presented(Id::unique((key, status as u8)), ui.ctx().cumulative_frame_nr());
     let can_act = !bp.focus.moved
         && !bp.osk.composing()
         && ui.ctx().current_pass_index() == 0
@@ -565,7 +579,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().request_repaint();
         return false;
     }
-    if can_act && hit.activated {
+    if can_act && stable && hit.activated {
         guard.record(id, InviteDecision::Accepted);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         bp.drafts.cancel_confirmation();
@@ -670,6 +684,33 @@ mod tests {
             fold_invite_loop(&mut stack, 2);
             assert_eq!(stack, before);
         }
+    }
+
+    #[test]
+    fn wave9b_replaced_invite_needs_its_own_presented_frame() {
+        let mut guard = InviteGuard::default();
+        let a = Id::unique(("friend", 7, 42, 5));
+        let b = Id::unique(("friend", 7, 42, 6));
+        assert!(!guard.already_presented(a, 1));
+        assert!(!guard.already_presented(a, 1)); // same-frame layout replay
+        assert!(guard.already_presented(a, 2));
+        assert!(!guard.already_presented(b, 2));
+        assert_eq!(guard.decision(b), InviteDecision::Pending);
+        assert!(guard.already_presented(b, 3));
+        let other = Id::unique(("account", 8));
+        guard.allow(other, true, Some(b));
+        assert!(!guard.already_presented(b, 4));
+        // The outbound chooser is read-only and must track the *currently* running title.
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.playing = Some(42);
+        let first = crate::shell::invite_options(&state).remove(0).0;
+        state.playing = Some(43);
+        assert!(!crate::shell::invite_options(&state).iter().any(|(live, _)| *live == first));
+        state.playing = None;
+        assert!(crate::shell::invite_options(&state).is_empty());
     }
 
     #[test]

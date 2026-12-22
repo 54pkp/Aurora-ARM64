@@ -142,6 +142,13 @@ impl LauncherOutput {
         if duplicates > 0 {
             frame.connected = frame.connected.saturating_sub(duplicates);
         }
+        if frame.connected == 0 {
+            // Treat disconnect as authoritative even when a producer delivers its last
+            // buffered sample alongside count=0. Never replay buttons/axes/touch on reuse.
+            frame.pads.clear();
+            self.held.clear();
+            return;
+        }
         if inspecting {
             self.held = std::mem::take(&mut frame.pads);
         } else {
@@ -271,6 +278,17 @@ mod tests {
         assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
         assert!(out.held.is_empty());
         assert_eq!(run(&mut out, &[down], false), [down]);
+    }
+
+    #[test]
+    fn disconnect_discards_stale_final_packet_and_all_held_guards() {
+        let mut out = LauncherOutput::default();
+        let hot = LauncherPadSample { buttons: 0xffff, misc: true, lx: 1., ry: -1., lt: 1., rt: 1., ..pad(4, 0) };
+        run(&mut out, &[hot], true);
+        let mut lost = LauncherPadFrame { connected: 0, pads: vec![hot] };
+        out.filter(&mut lost, false);
+        assert!(lost.pads.is_empty() && out.held.is_empty());
+        assert_eq!(run(&mut out, &[pad(4, 0)], false), [pad(4, 0)]);
     }
 
     #[test]

@@ -1,6 +1,5 @@
-//! Sway applies its tiling fullscreen rule to the console too. Correct only
-//! an unambiguous split inside one Aurora launch. Never rank a title, class,
-//! arbitrary foreground process, or raw window count as the main game.
+//! Window presentation inside one verified Aurora launch. Client labels and
+//! geometry classify a proven surface; they cannot establish process ownership.
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -50,39 +49,33 @@ fn launch_scope(cgroup: &str, launcher: u32) -> Option<&str> {
     if entries.next().is_some() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return None;
     }
-    let (slice, leaf) = path.rsplit_once('/')?;
-    if slice.split('/').any(|p| p.ends_with(".scope")) {
-        return None;
+    // Descendant cgroups (e.g. pressure-vessel/bwrap) retain the exact
+    // canonical Aurora launch scope. Reject ambiguous or foreign units.
+    let mut end = 0;
+    let mut root = None;
+    for part in path.split('/') {
+        end += part.len();
+        if part.starts_with("app-aurora-game") {
+            if root.is_some() || launch_unit_id(part, launcher).is_none() {
+                return None;
+            }
+            root = Some(&path[..end]);
+        } else if root.is_none() && part.ends_with(".scope") {
+            return None;
+        }
+        end += 1;
     }
-    // Match launch::odin_scoped_command exactly. A prefix, parent scope,
-    // arbitrary numeric suffix or another running Aurora isn't sufficient.
-    let (app, owner) = leaf
-        .strip_prefix("app-aurora-game")?
-        .strip_suffix(".scope")?
-        .split_once('-')?;
-    let id = app.parse::<u32>().ok()?;
-    (id != 0 && id.to_string() == app && owner == launcher.to_string()).then_some(path)
+    root
 }
 
-// The exact-label fallback is for truly external processes, not a launch
-// owned by another Aurora (including a nested or unrecognized Aurora scope).
-fn focus_restore_scope(cgroup: &str, launcher: u32) -> Option<&str> {
-    if let Some(path) = launch_scope(cgroup, launcher) {
-        return Some(path);
-    }
-    if launcher < 2 || cgroup.len() > 4096 {
-        return None;
-    }
-    let mut entries = cgroup.lines().filter_map(|s| s.strip_prefix("0::/"));
-    let path = entries.next()?;
-    if entries.next().is_some()
-        || (!path.is_empty() && path.split('/').any(|part| {
-            matches!(part, "" | "." | "..") || part.starts_with("app-aurora-game")
-        }))
-    {
-        return None;
-    }
-    Some("")
+fn launch_unit_id(unit: &str, launcher: u32) -> Option<u32> {
+    let (app, owner) = unit.strip_prefix("app-aurora-game")?.strip_suffix(".scope")?.split_once('-')?;
+    let id = app.parse::<u32>().ok()?;
+    (id != 0 && id.to_string() == app && owner == launcher.to_string()).then_some(id)
+}
+
+pub(super) fn in_game_scope(group: &str, app: u32, launcher: u32) -> bool {
+    launch_scope(group, launcher).and_then(|root| launch_unit_id(root.rsplit('/').next()?, launcher)) == Some(app)
 }
 
 #[cfg(target_os = "linux")]
@@ -136,7 +129,9 @@ struct Mapped {
     covered: Option<View>,
     corrected: bool,
     split_spent: bool,
-    xwayland_promoted: bool,
+    placeholder: bool,
+    role: Option<SurfaceRole>,
+    applied: Option<SurfaceRole>,
 }
 
 fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
@@ -149,18 +144,26 @@ pub(super) enum Reason {
     Console { game: View, console: View },
     Return { game: View },
     RefocusGame { game: View },
-    XwaylandGame { game: View },
-    SteamHandoffGame { game: View },
+    PromoteGameFullscreen { game: View },
+    RevealGameWindow { game: View },
 }
 
 impl Reason {
+    fn role(self) -> Option<SurfaceRole> {
+        match self {
+            Self::RevealGameWindow { .. } => Some(SurfaceRole::Launcher),
+            Self::PromoteGameFullscreen { .. } => Some(SurfaceRole::Main),
+            _ => None,
+        }
+    }
+
     fn game(self) -> View {
         match self {
             Self::Console { game, .. }
             | Self::Return { game }
             | Self::RefocusGame { game }
-            | Self::XwaylandGame { game }
-            | Self::SteamHandoffGame { game } => game,
+            | Self::PromoteGameFullscreen { game }
+            | Self::RevealGameWindow { game } => game,
         }
     }
 }
@@ -171,7 +174,6 @@ pub(super) struct Watch<F> {
     mapped: HashMap<u64, Mapped>,
     returning: Option<View>,
     launcher_focused: bool,
-    last_steam_handoff: Option<View>,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
     // tests inject a lease so the event loop and restore policy can run
     // without systemd or compositor access.
@@ -189,7 +191,6 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             mapped: HashMap::new(),
             returning: None,
             launcher_focused: false,
-            last_steam_handoff: None,
             #[cfg(test)]
             pin_override: None,
             #[cfg(test)]
@@ -205,7 +206,6 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         let old = std::mem::take(&mut self.mapped);
         self.returning = None;
         self.launcher_focused = false;
-        self.last_steam_handoff = None;
         visit_scene(tree, None, &mut |_, node| {
             let Some(view) = View::from(node) else { return };
             if view.pid == self.launcher {
@@ -219,16 +219,22 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             let Some(process) = (self.identify)(view.pid) else { return };
             let fullscreen = node["fullscreen_mode"] == 1;
             let known = old.get(&view.id).filter(|w| w.view == view && w.process == process);
+            let role = owned_role(node, &process, self.launcher);
             self.mapped.insert(view.id, Mapped {
                 view, process, mapped: known.map_or(now, |w| w.mapped),
                 fullscreen, ever_fullscreen: fullscreen || known.is_some_and(|w| w.ever_fullscreen),
-                covered: None, corrected: true, split_spent: true, xwayland_promoted: true,
+                covered: None, corrected: true, split_spent: true,
+                placeholder: is_placeholder_surface(node), role, applied: role,
             });
         });
     }
 
     pub(super) fn has_mapped_games(&self) -> bool {
         !self.mapped.is_empty()
+    }
+
+    pub(super) fn has_real_game_windows(&self) -> bool {
+        self.mapped.values().any(|w| !w.placeholder && !w.process.console)
     }
 
     /// Only a new mapping or a fullscreen transition during that mapping's
@@ -251,28 +257,23 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.covered = None;
                     w.split_spent = true;
                     w.corrected |= w.process.console;
-                    w.xwayland_promoted = true;
                 }
             }
             return None;
         }
-        match change {
+        // A process may not yet be inside its final launch scope at map time.
+        // A later real surface gets exactly the same ownership checks as a new one.
+        let late_map = !self.mapped.contains_key(&view.id)
+            && matches!(change, "floating" | "title" | "fullscreen_mode")
+            && surface_role(window).is_some();
+        match if late_map { "new" } else { change } {
             "new" => {
                 self.mapped.remove(&view.id);
                 if self.mapped.len() >= MAX_WINDOWS {
                     return None;
                 }
-                let Some(process) = (self.identify)(view.pid) else {
-                    if window["shell"] == "xwayland"
-                        && window["fullscreen_mode"] != 1
-                        && self.last_steam_handoff != Some(view)
-                        && is_steam_handoff_class(window)
-                        && !is_placeholder_surface(window)
-                    {
-                        return Some(Reason::SteamHandoffGame { game: view });
-                    }
-                    return None;
-                };
+                let process = (self.identify)(view.pid)?;
+                let role = owned_role(window, &process, self.launcher);
                 let is_fullscreen = window["fullscreen_mode"] == 1;
                 if is_fullscreen {
                     self.launcher_focused = false;
@@ -293,52 +294,24 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         covered,
                         corrected: false,
                         split_spent: false,
-                        xwayland_promoted: is_fullscreen,
+                        placeholder: is_placeholder_surface(window), role,
+                        applied: if is_fullscreen { role } else { None },
                     },
                 );
-                if !is_fullscreen
-                    && self.mapped.len() == 1
-                    && window["shell"] == "xwayland"
-                    && let Some(only) = self.mapped.get(&view.id)
-                    && !only.process.console
-                {
-                    return Some(Reason::XwaylandGame { game: view });
+                if !is_fullscreen {
+                    if let Some(role) = role {
+                        return Some(role.reason(view));
+                    }
+                    // A new X11 event may precede its first geometry. Only a
+                    // fully identified, correctly sized fresh tree can promote.
+                    if window["shell"] == "xwayland" && window["rect"].is_null()
+                        && self.mapped.get(&view.id).is_some_and(|w| !w.process.console)
+                    {
+                        return Some(Reason::PromoteGameFullscreen { game: view });
+                    }
                 }
             }
-            "floating" => {
-                if self.mapped.len() == 1
-                    && window["shell"] == "xwayland"
-                    && let Some(only) = self.mapped.get(&view.id).filter(|w| w.view == view)
-                    && !only.process.console
-                    && !only.fullscreen
-                    && !only.xwayland_promoted
-                    && now.saturating_duration_since(only.mapped) <= STARTUP
-                {
-                    return Some(Reason::XwaylandGame { game: view });
-                }
-                if self.mapped.is_empty()
-                    && self.last_steam_handoff != Some(view)
-                    && window["shell"] == "xwayland"
-                    && window["fullscreen_mode"] != 1
-                    && is_steam_handoff_class(window)
-                    && !is_placeholder_surface(window)
-                {
-                    return Some(Reason::SteamHandoffGame { game: view });
-                }
-                return None;
-            }
-            "title" => {
-                if self.mapped.is_empty()
-                    && self.last_steam_handoff != Some(view)
-                    && window["shell"] == "xwayland"
-                    && window["fullscreen_mode"] == 0
-                    && is_steam_handoff_class(window)
-                    && !is_placeholder_surface(window)
-                {
-                    return Some(Reason::SteamHandoffGame { game: view });
-                }
-                return None;
-            }
+            "floating" | "title" => return self.sized_event(view, window),
             "focus" => {
                 let is_console = self
                     .mapped
@@ -359,14 +332,6 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         w.fullscreen = false;
                         return Some(Reason::RefocusGame { game: view });
                     }
-                    if self.mapped.is_empty()
-                        && self.last_steam_handoff == Some(view)
-                        && window["shell"] == "xwayland"
-                        && is_steam_handoff_class(window)
-                        && !is_placeholder_surface(window)
-                    {
-                        return Some(Reason::SteamHandoffGame { game: view });
-                    }
                 }
                 return None;
             }
@@ -375,7 +340,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 if window["fullscreen_mode"] == 1 {
                     previous.fullscreen = true;
                     previous.ever_fullscreen = true;
-                    previous.xwayland_promoted = true;
+                    previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
+                    previous.applied = previous.role;
                     self.launcher_focused = false;
                     self.returning = None;
                     // Once the interrupted game has recovered, closing its
@@ -387,15 +353,22 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     return None;
                 }
                 previous.fullscreen = false;
-                if window["fullscreen_mode"] != 0 {
-                    return None;
-                }
+                if window["fullscreen_mode"] != 0 { return None; }
+                if let Some(reason) = self.sized_event(view, window) { return Some(reason); }
             }
             "close" => {
-                if self.last_steam_handoff == Some(view) {
-                    self.last_steam_handoff = None;
+                if self.mapped.get(&view.id)?.view != view { return None; }
+                let old = self.mapped.remove(&view.id)?;
+                if old.role.is_some() && !old.process.console {
+                    let remaining = self.mapped.values()
+                        .filter(|w| w.process.scope == old.process.scope && !w.process.console)
+                        .filter_map(|w| Some((w.role?, w.mapped, w.view.id, w.view)))
+                        .max_by_key(|&(role, mapped, id, _)| (role == SurfaceRole::Main, mapped, id));
+                    if let Some((role, _, _, next)) = remaining {
+                        self.mapped.get_mut(&next.id)?.applied = None;
+                        return Some(role.reason(next));
+                    }
                 }
-                let old = self.mapped.remove(&view.id).filter(|w| w.view == view)?;
                 let mut rest = self.mapped.values();
                 let game = rest.next()?;
                 if rest.next().is_some()
@@ -416,7 +389,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             return None;
         }
         let (game, console) = if a.process.console { (b, a) } else { (a, b) };
-        if game.process.console
+        if game.process.console || game.placeholder
             || !console.process.console
             || console.corrected
             || game.view.pid == console.view.pid
@@ -431,23 +404,36 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         })
     }
 
+    fn sized_event(&mut self, view: View, node: &Value) -> Option<Reason> {
+        let w = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
+        if node["rect"].is_object() {
+            w.placeholder = is_placeholder_surface(node);
+            w.role = owned_role(node, &w.process, self.launcher);
+        }
+        let role = w.role?;
+        (node["fullscreen_mode"] == 0 && w.applied != Some(role)
+            && w.applied != Some(SurfaceRole::Main)).then(|| role.reason(view))
+    }
+
+    pub(super) fn ignorable_companion(&self, node: &Value) -> bool {
+        (node["focused"] != true && node["fullscreen_mode"] == 0 && is_placeholder_surface(node))
+            || View::from(node).and_then(|view| self.still_owned(view))
+                .is_some_and(|w| w.process.console || is_placeholder_surface(node))
+    }
+
     fn still_owned(&self, view: View) -> Option<&Mapped> {
         let w = self.mapped.get(&view.id)?;
         (w.view == view && (self.identify)(view.pid)? == w.process).then_some(w)
     }
 
-    /// Validate the scene after the compositor has committed initial
-    /// window sizing. Never promote a floating surface, transient, secondary
-    /// workspace or unknown window. The stock policy remains in those cases.
+    /// Validate against the committed tree. Floating game presentation is
+    /// separate from restoring an interrupted, previously fullscreen tile.
     pub(super) fn select(&self, root: &Value, reason: Reason, now: Instant) -> Option<View> {
         if let Reason::RefocusGame { game } = reason {
             return self.select_refocus_game(root, game);
         }
-        if let Reason::XwaylandGame { game } = reason {
-            return self.select_xwayland_game(root, game);
-        }
-        if let Reason::SteamHandoffGame { game } = reason {
-            return self.select_steam_handoff_game(root, game);
+        if reason.role().is_some() {
+            return Some(self.presentation(root, reason)?.target);
         }
         let game = reason.game();
         let main = self.still_owned(game)?;
@@ -462,8 +448,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             Reason::Return { .. } if self.returning == Some(game) => None,
             Reason::Return { .. }
             | Reason::RefocusGame { .. }
-            | Reason::XwaylandGame { .. }
-            | Reason::SteamHandoffGame { .. } => return None,
+            | Reason::PromoteGameFullscreen { .. }
+            | Reason::RevealGameWindow { .. } => return None,
         };
         let mut views = Vec::new();
         scene(root, None, &mut views)?;
@@ -578,113 +564,6 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         confirmed
     }
 
-    /// Promote an unambiguous sole full-output XWayland Proton/Wine game window
-    /// (including fixed-size floating_con or post-D04 tiled windows) to
-    /// borderless fullscreen. Never promotes 1x1 placeholders (D04), dialogs,
-    /// console helpers, or multi-window launchers.
-    fn select_xwayland_game(&self, root: &Value, game: View) -> Option<View> {
-        let main = self.still_owned(game)?;
-        if main.process.console || main.xwayland_promoted || self.mapped.len() != 1 {
-            return None;
-        }
-        let mut views = Vec::new();
-        scene_all(root, None, &mut views)?;
-        if views.len() != 2 {
-            return None;
-        }
-        let (workspace, _) = *views.first()?;
-        let output = workspace["output"].as_str()?;
-        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
-            return None;
-        }
-        let mut launcher = false;
-        let mut target = None;
-        let mut focused = None;
-        for (ws, view) in views {
-            if !std::ptr::eq(ws, workspace) {
-                return None;
-            }
-            let key = View::from(view)?;
-            if view["focused"].as_bool()? && (view["visible"] != true || focused.replace(key).is_some()) {
-                return None;
-            }
-            if key.pid == self.launcher
-                && !launcher
-                && eligible(view)
-                && view["shell"] == "xdg_shell"
-                && view["app_id"] == self.launcher_app_id()
-            {
-                if view["fullscreen_mode"] != 0 {
-                    return None;
-                }
-                launcher = true;
-            } else if key == game && target.is_none() && eligible_xwayland_game(view) {
-                target = Some(view);
-            } else {
-                return None;
-            }
-        }
-        let target = target?;
-        if !launcher
-            || focused != Some(game)
-            || target["fullscreen_mode"] != 0
-            || is_placeholder_surface(target)
-            || !is_promotable_game_surface(target)
-        {
-            return None;
-        }
-        Some(game)
-    }
-
-    /// Promote a real (non-placeholder) XWayland game window launched via
-    /// approved official Steam handoff (`steam_app_<appid>`) to borderless
-    /// fullscreen even when Aurora itself is currently fullscreen.
-    fn select_steam_handoff_game(&self, root: &Value, game: View) -> Option<View> {
-        if !self.mapped.is_empty() {
-            return None;
-        }
-        let mut views = Vec::new();
-        scene_all(root, None, &mut views)?;
-        if views.len() != 2 {
-            return None;
-        }
-        let (workspace, _) = *views.first()?;
-        let output = workspace["output"].as_str()?;
-        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
-            return None;
-        }
-        let mut launcher = false;
-        let mut target = None;
-        for (ws, view) in views {
-            if !std::ptr::eq(ws, workspace) {
-                return None;
-            }
-            let key = View::from(view)?;
-            if key.pid == self.launcher
-                && !launcher
-                && eligible(view)
-                && view["shell"] == "xdg_shell"
-                && view["app_id"] == self.launcher_app_id()
-            {
-                launcher = true;
-            } else if key == game
-                && target.is_none()
-                && eligible_xwayland_game(view)
-                && is_steam_handoff_class(view)
-                && !is_placeholder_surface(view)
-            {
-                target = Some(view);
-            } else {
-                return None;
-            }
-        }
-        let target = target?;
-        if !launcher || target["fullscreen_mode"] != 0 {
-            return None;
-        }
-        Some(game)
-    }
-
     pub(super) fn launcher_app_id(&self) -> &'static str {
         #[cfg(test)]
         if self.fixture_launcher {
@@ -701,13 +580,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.corrected = true;
                 }
             }
-            Reason::XwaylandGame { game } => {
+            Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game } => {
                 if let Some(w) = self.mapped.get_mut(&game.id) {
-                    w.xwayland_promoted = true;
+                    w.role = reason.role();
+                    w.applied = w.role;
                 }
-            }
-            Reason::SteamHandoffGame { game } => {
-                self.last_steam_handoff = Some(game);
             }
             Reason::Return { .. } | Reason::RefocusGame { .. } => {}
         }
@@ -764,7 +641,7 @@ fn is_transient_or_placeholder_focus(v: &Value) -> bool {
     }
     let p = &v["window_properties"];
     p.is_object()
-        && (p["transient_for"].as_u64().is_some()
+        && (p["transient_for"].as_u64().is_some_and(|id| id != 0)
             || matches!(p["window_type"].as_str(), Some("dialog" | "splash" | "utility" | "notification")))
 }
 
@@ -804,30 +681,66 @@ fn is_placeholder_surface(v: &Value) -> bool {
     false
 }
 
-fn is_full_output_surface(v: &Value) -> bool {
-    ["geometry", "rect"]
-        .iter()
-        .any(|field| size(&v[field]).is_some_and(|(w, h)| w == 1920 && (1000..=1080).contains(&h)))
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SurfaceRole { Launcher, Main }
 
-fn is_promotable_game_surface(v: &Value) -> bool {
-    if is_full_output_surface(v) {
-        return true;
+impl SurfaceRole {
+    fn reason(self, game: View) -> Reason {
+        match self {
+            Self::Launcher => Reason::RevealGameWindow { game },
+            Self::Main => Reason::PromoteGameFullscreen { game },
+        }
     }
-    // Accept standard landscape game window sizes (e.g. 1280x720, 1280x800,
-    // 1600x900) while continuing to reject small launchers, dialogs, and splashes.
-    let candidate = size(&v["geometry"]).or_else(|| size(&v["rect"]));
-    candidate.is_some_and(|(w, h)| w >= 960 && h >= 540 && w >= h)
 }
 
-fn is_steam_handoff_class(v: &Value) -> bool {
-    let Some(class) = v["window_properties"]["class"].as_str() else {
-        return false;
+/// A client-advertised Steam ID is a cross-check, never proof of ownership.
+pub(super) fn steam_app_id(node: &Value) -> Option<u32> {
+    let label = match node["shell"].as_str()? {
+        "xdg_shell" => node["app_id"].as_str()?,
+        "xwayland" => node["window_properties"]["class"].as_str()?,
+        _ => return None,
     };
-    let Some(id) = class.strip_prefix("steam_app_") else {
-        return false;
-    };
-    !id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())
+    let digits = label.strip_prefix("steam_app_")?;
+    let id = digits.parse::<u32>().ok()?;
+    (id != 0 && id.to_string() == digits).then_some(id)
+}
+
+pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
+    if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+        || !matches!(node["shell"].as_str(), Some("xwayland" | "xdg_shell"))
+        || !matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1))
+        || node["sticky"] == true
+        || node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+        || is_transient_or_placeholder_focus(node)
+    {
+        return None;
+    }
+    let p = &node["window_properties"];
+    if p["window_type"].as_str().is_some_and(|t| t != "normal")
+        || p["window_role"].as_str().is_some_and(|r| matches!(r, "tooltip" | "menu" | "popup" | "splash"))
+        || [p["class"].as_str(), node["app_id"].as_str()].into_iter().flatten().any(is_console)
+    {
+        return None;
+    }
+    let (rw, rh) = size(&node["rect"])?;
+    let (w, h) = size(&node["geometry"]).unwrap_or((rw, rh));
+    if w.min(rw) < 44 || h.min(rh) < 44 { return None; }
+    // A floating client may grow its live rect before Sway updates geometry.
+    let large = |w, h| w >= 960 && h >= 540 && w >= h;
+    let floating = node["type"] == "floating_con" || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"));
+    if large(w, h) || (floating && large(rw, rh)) {
+        Some(SurfaceRole::Main)
+    } else {
+        Some(SurfaceRole::Launcher)
+    }
+}
+
+fn owned_role(node: &Value, process: &Process, launcher: u32) -> Option<SurfaceRole> {
+    let id = launch_unit_id(process.scope.rsplit('/').next()?, launcher)?;
+    if process.console || steam_app_id(node).is_some_and(|label| label != id) {
+        return None;
+    }
+    surface_role(node)
 }
 
 fn eligible_xwayland_game_inner(v: &Value, allow_urgent: bool) -> bool {
@@ -852,10 +765,6 @@ fn eligible_xwayland_game_inner(v: &Value, allow_urgent: bool) -> bool {
                     "dialog" | "popup" | "pop-up" | "splash" | "utility" | "notification" | "tooltip" | "menu")
             })))
         && (p["window_type"].is_null() || p["window_type"] == "normal")
-}
-
-fn eligible_xwayland_game(v: &Value) -> bool {
-    eligible_xwayland_game_inner(v, false)
 }
 
 fn eligible_known_xwayland_game(v: &Value) -> bool {
@@ -932,8 +841,6 @@ fn find_game_focus_view(
         return None;
     }
     let app_id = app_id.filter(|&id| id != 0);
-    let wanted_scope = app_id.map(|id| format!("app-aurora-game{id}-{launcher_pid}.scope"));
-    let wanted_label = app_id.map(|id| format!("steam_app_{id}"));
     let mut nodes = vec![tree];
     let mut processes = HashMap::new();
     let mut candidates = 0;
@@ -949,11 +856,7 @@ fn find_game_focus_view(
         {
             continue;
         }
-        let label = match node["shell"].as_str() {
-            Some("xdg_shell") => node["app_id"].as_str(),
-            Some("xwayland") => node["window_properties"]["class"].as_str(),
-            _ => continue,
-        };
+        if !matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland")) { continue; }
         let Some(view) = View::from(node).filter(|view| view.pid != launcher_pid) else {
             continue;
         };
@@ -967,13 +870,9 @@ fn find_game_focus_view(
         if process.console {
             continue;
         }
-        let matches_game = if process.scope.is_empty() {
-            // Official Steam handoff can be outside Aurora's launch scope.
-            wanted_label.as_deref().is_some_and(|wanted| label == Some(wanted))
-        } else {
-            // A different known launch is not a match even if it claims the same label.
-            wanted_scope.as_deref().is_none_or(|wanted| process.scope.rsplit('/').next() == Some(wanted))
-        };
+        let Some(owned_app) = process.scope.rsplit('/').next().and_then(|u| launch_unit_id(u, launcher_pid)) else { continue };
+        let matches_game = app_id.is_none_or(|id| id == owned_app)
+            && steam_app_id(node).is_none_or(|id| id == owned_app);
         if matches_game && found.replace(view).is_some() {
             return None;
         }
@@ -1047,11 +946,7 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
     };
 
     let launcher = std::process::id();
-    restore_game_focus(launcher, app_id, |pid| {
-        // Reuse the live same-UID PID/start-time checks. Empty scope means
-        // only an exact application label can prove the window identity.
-        identify(pid, launcher, |group, _| focus_restore_scope(group, launcher).map(str::to_owned))
-    }, request)
+    restore_game_focus(launcher, app_id, |pid| process(pid, launcher), request)
 }
 
 #[cfg(test)]
@@ -1113,45 +1008,15 @@ mod robustness_tests {
     }
 
     #[test]
-    fn steam_handoff_deduplicates_title_and_floating_bursts_and_recovers_on_refocus() {
+    fn unscoped_steam_labels_never_trigger_a_handoff() {
         let now = Instant::now();
         let mut watch = Watch::new(APP, |_| None);
-        let handoff_event = |change: &str, mode: u8| {
-            json!({
-                "change": change,
-                "container": {
-                    "id": GAME.id,
-                    "pid": GAME.pid,
-                    "shell": "xwayland",
-                    "fullscreen_mode": mode,
-                    "window_properties": {"class": "steam_app_553420"},
-                    "rect": {"width": 1920, "height": 1080},
-                    "geometry": {"width": 1920, "height": 1080}
-                }
-            })
-        };
-
-        // Initial promotion triggers once.
-        let reason = Reason::SteamHandoffGame { game: GAME };
-        assert_eq!(watch.event(&handoff_event("new", 0), now), Some(reason));
-        watch.consume(reason);
-
-        // Subsequent title/floating bursts must not flood IPC.
-        assert_eq!(watch.event(&handoff_event("title", 0), now), None);
-        assert_eq!(watch.event(&handoff_event("floating", 0), now), None);
-
-        // Switching to Aurora and back to the handoff game re-triggers promotion once.
-        let focus_launcher = json!({
-            "change": "focus",
-            "container": {"id": LAUNCHER.id, "pid": LAUNCHER.pid, "fullscreen_mode": 0}
-        });
-        assert_eq!(watch.event(&focus_launcher, now), None);
-        assert_eq!(watch.event(&handoff_event("focus", 0), now), Some(reason));
-        assert_eq!(watch.event(&handoff_event("focus", 0), now), None);
-
-        // Closing clears handoff state so a fresh launch can promote again.
-        assert_eq!(watch.event(&handoff_event("close", 0), now), None);
-        assert_eq!(watch.event(&handoff_event("new", 0), now), Some(reason));
+        for change in ["new", "floating", "title", "focus", "fullscreen_mode", "close"] {
+            let event = json!({"change":change,"container":{"id": GAME.id,"pid": GAME.pid,
+                "shell":"xwayland","type":"floating_con","fullscreen_mode":0,
+                "window_properties":{"class":"steam_app_553420"},"rect":{"width":1920,"height":1080}}});
+            assert_eq!(watch.event(&event, now), None);
+        }
     }
 
     #[test]
@@ -1169,8 +1034,8 @@ mod robustness_tests {
                     "pid": GAME.pid, "id": GAME.id, "type": "floating_con",
                     "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
                     "window_properties": {
-                        "class": "steam_app_553420",
-                        "instance": "steam_app_553420",
+                        "class": "steam_app_42",
+                        "instance": "steam_app_42",
                         "transient_for": null,
                         "window_role": "",
                         "window_type": window_type
@@ -1187,7 +1052,7 @@ mod robustness_tests {
             "container": {"id": GAME.id, "pid": GAME.pid, "shell": "xwayland", "fullscreen_mode": 0}
         });
         let why = watch.event(&new_xw, now).unwrap();
-        assert_eq!(why, Reason::XwaylandGame { game: GAME });
+        assert_eq!(why, Reason::PromoteGameFullscreen { game: GAME });
 
         // Standard landscape Proton game resolutions promote cleanly.
         for (w, h) in [(1280, 720), (1280, 800), (1600, 900), (1920, 1080)] {
@@ -1457,7 +1322,7 @@ mod robustness_tests {
     }
 
     #[test]
-    fn restore_focus_retains_exact_live_labels_and_rejects_duplicate_labels() {
+    fn restore_focus_rejects_unowned_labels_even_when_unique() {
         let mut game = json!({
             "id": 512, "pid": 201, "type": "con", "shell": "xwayland",
             "window_properties": {"class": "steam_app_553420"}, "fullscreen_mode": 0
@@ -1477,13 +1342,13 @@ mod robustness_tests {
         let tree = json!({"type":"root","nodes":[game]});
         assert_eq!(
             find_game_focus_view(&tree, APP, Some(553420), external_live),
-            Some(View { id: 512, pid: 201 })
+            None
         );
         assert_eq!(find_game_focus_view(&tree, APP, Some(553420), |_| None), None);
     }
 
     #[test]
-    fn restore_focus_refuses_same_app_from_another_aurora_but_keeps_exact_external_match() {
+    fn restore_focus_refuses_same_app_from_other_aurora_and_external_labels() {
         let own = json!({"type":"con","shell":"xdg_shell","id":31,"pid":301,"app_id":"native-fixture"});
         let foreign = json!({"type":"con","shell":"xwayland","id":32,"pid":302,
                              "window_properties":{"class":"steam_app_42"},"fullscreen_mode":1});
@@ -1500,13 +1365,13 @@ mod robustness_tests {
                     303 => "0::/user.slice/app.slice/app-steam-client.scope\n",
                     _ => return None,
                 };
-                focus_restore_scope(raw, APP).map(|scope| Process::test_game(scope, u64::from(pid)))
+                launch_scope(raw, APP).map(|scope| Process::test_game(scope, u64::from(pid)))
             };
             for (nodes, expected) in [
                 (vec![foreign.clone(), own.clone()], Some("[con_id=31 pid=301] focus")),
                 (vec![foreign.clone()], None),
-                (vec![external.clone(), foreign.clone()], Some("[con_id=33 pid=303] focus")),
-                (vec![own.clone(), external.clone()], None),
+                (vec![external.clone(), foreign.clone()], None),
+                (vec![own.clone(), external.clone()], Some("[con_id=31 pid=301] focus")),
             ] {
                 let tree = json!({"type":"root","nodes":nodes});
                 let (ok, trace) = restore_trace(&tree, Some(42), identify_fixture);
@@ -1585,7 +1450,7 @@ mod robustness_tests {
         assert_eq!(find_game_focus_view(&tree, APP, Some(553420), scoped), game);
         assert_eq!(find_game_focus_view(&tree, APP, None, scoped), game);
         let external = |_| Some(Process::test_game("", 2));
-        assert_eq!(find_game_focus_view(&tree, APP, Some(553420), external), game);
+        assert_eq!(find_game_focus_view(&tree, APP, Some(553420), external), None);
         assert_eq!(find_game_focus_view(&tree, APP, None, external), None);
     }
 }
