@@ -2531,13 +2531,13 @@ test("style.css binds theme tokens on zero-specificity :where(:root) and styles 
 test("sticky tabs pin to the host scrollport while the plugin body supplies the inset", async t => {
   const {document} = await routePanel(t, h => ({
     title: "Fixture title",
-    content: h("button", {id: "sticky-fixture-control"}, "control"),
+    content: h("button", {className: "sticky-fixture-control"}, "control"),
   }));
   const body = document.querySelector(".plugin-content-body");
   assert.ok(body);
   assert.equal(body.parentElement, document.querySelector(".plugin-content"));
   assert.equal(document.querySelector(".plugin-title-view").parentElement, body);
-  assert.equal(document.querySelector("#sticky-fixture-control").parentElement, body);
+  assert.equal(document.querySelector(".sticky-fixture-control").parentElement, body);
 
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const rules = new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, head, props]) =>
