@@ -310,21 +310,7 @@ mod extension_availability_tests {
     }
 }
 
-/// Option keys are the existing preference values; only the caption is shortened.
-fn drive_option(path: &std::path::Path, mount: Option<&std::path::Path>, kind: hardware_info::StorageKind,
-    locale: hardware_info::DisplayLocale) -> (String, String) {
-    let kind_label = kind.label(locale);
-    let volume = if matches!(kind, hardware_info::StorageKind::InternalStorage) {
-        None
-    } else {
-        mount.and_then(std::path::Path::file_name)
-            .or_else(|| path.strip_prefix("/run/media").ok().and_then(|rest| rest.iter().nth(1)))
-            .or_else(|| path.file_name())
-            .and_then(|part| part.to_str())
-            .filter(|part| !part.trim().is_empty())
-    };
-    (path.display().to_string(), volume.map_or_else(|| kind_label.to_owned(), |v| format!("{v} · {kind_label}")))
-}
+use crate::bigpicture::manage::{drive_option, disambiguate_drive_labels};
 
 #[test]
 fn volume_caption_does_not_replace_the_persisted_library_key() {
@@ -391,13 +377,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let mut options: Vec<_> = entries.iter().map(|e| drive_option(
                 &e.path, e.verified_removable_mount.as_deref(), e.mount_summary.kind, locale,
             )).collect();
-            let captions: Vec<_> = options.iter().map(|(_, caption)| caption.clone()).collect();
-            for (i, (_, caption)) in options.iter_mut().enumerate() {
-                if captions.iter().filter(|other| other.as_str() == caption.as_str()).count() > 1 {
-                    // Same volume/type can host multiple libraries. Keep the discriminator visible.
-                    *caption = format!("{} · {caption}", i + 1);
-                }
-            }
+            disambiguate_drive_labels(&mut options);
             let lib_paths: Vec<_> = options.iter().map(|(path, _)| path.clone()).collect();
             let cur_def = bp
                 .settings

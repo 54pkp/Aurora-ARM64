@@ -3404,10 +3404,6 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                 return (y - top).max(orig_view.height());
             }
 
-            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), hdr, t!("Installed Files"), s);
-            y = hdr.bottom() + 4.0 * s;
-
             if let Some(g) = installed.as_ref() {
                 primitives::sp_row_info(
                     ui.painter(),
@@ -3490,11 +3486,13 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 if !secondary && !bp.manage.move_targets.is_empty() {
                     let targets = bp.manage.move_targets.clone();
-                    for (dest, free) in targets {
+                    let labels = manage::move_drive_labels(targets.iter().map(|(path, _)| path.as_path()));
+                    let (move_h, move_gap) = manage::move_row_metrics(true, s);
+                    for ((dest, free), caption) in targets.into_iter().zip(labels) {
                         let free_str = free
                             .map(|b| t!("{free} free", free = ui::bytes(b)))
                             .unwrap_or_else(|| "—".into());
-                        let label = t!("Move to {path}", path = dest.display());
+                        let label = t!("Move to {path}", path = caption);
                         let status = if op_busy {
                             t!("Busy").to_string()
                         } else {
@@ -3504,7 +3502,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                             ui,
                             &mut bp.focus,
                             Id::unique(("bp-manage-move", id, &dest)),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            Rect::from_min_size(pos2(left, y), vec2(width, move_h)),
                             clip,
                             &label,
                             None,
@@ -3548,7 +3546,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                                 }
                             }
                         }
-                        y += row_h;
+                        y += move_h + move_gap;
                     }
                 }
 
@@ -4797,6 +4795,18 @@ mod tests {
     // Only Cancel / Back is ever sent to a review, never Accept on the destructive row.
     fn wave21b_review_and_shortcut_cancel(app: &mut crate::app::SteamApp, id: AppId) {
         use crate::bigpicture::{shortcuts, steam_skin_switch::ActiveSkin, Tab};
+        // Exercise the InstalledFiles receipt row on the isolated demo client. ARM64
+        // only accepts copy-bound receipts, so never synthesize one on that target.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let mut report = local::manage::VerifyReport::default();
+            report.files = 283;
+            report.ok = 283;
+            with_library(app, &mut Vec::new(), |lib, cx| {
+                extensions::Extension::on_event(lib, &client::Event::VerifyFinished { app_id: id, result: Ok(report) }, cx);
+                assert_eq!(lib.game_manage_snapshot(id).verify_report, Some((283, 283, true)));
+            }).expect("demo library extension");
+        }
         let owner = app.state.steam_id;
         let fixture_dlc: Vec<_> = (1..=15).map(|n| id + n).collect();
         let apps = app.state.apps.as_mut().unwrap();
@@ -4841,6 +4851,8 @@ mod tests {
                     result
                 };
                 tick(&mut bp, false);
+                let move_dest = std::path::PathBuf::from("/run/media/armada/EG8Y7/SteamLibrary");
+                bp.manage.move_targets = vec![(move_dest.clone(), Some(1 << 30))];
                 bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
                 let opener = Id::unique(("bp-manage-uninst", id));
                 let cancel = Id::unique(("bp-manage-uninst-cancel", id));
@@ -4850,6 +4862,9 @@ mod tests {
                     .clamp(0.0, (height - view.height()).max(0.0));
                 bp.scroller("page").pos = offset;
                 bp.scroller("page").target = offset;
+                let (_, revealed) = tick(&mut bp, false);
+                assert!(bp.focus.exists(Id::unique(("bp-manage-move", id, &move_dest))));
+                assert!(view.contains_rect(revealed.expect("entire uninstall row after reveal")));
                 tick(&mut bp, true);
                 assert!(bp.manage.confirm_uninstall);
                 let (_, active) = tick(&mut bp, false);

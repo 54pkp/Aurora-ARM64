@@ -7,6 +7,102 @@ mod progress;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod family_copy;
 
+use super::system::hardware_info;
+
+/// Option keys are the existing preference values; only the caption is shortened.
+pub(crate) fn drive_option(path: &std::path::Path, mount: Option<&std::path::Path>, kind: hardware_info::StorageKind,
+    locale: hardware_info::DisplayLocale) -> (String, String) {
+    let kind_label = kind.label(locale);
+    let volume = if matches!(kind, hardware_info::StorageKind::InternalStorage) {
+        None
+    } else {
+        mount.and_then(std::path::Path::file_name)
+            .or_else(|| path.strip_prefix("/run/media").ok().and_then(|rest| rest.iter().nth(1)))
+            .or_else(|| path.file_name())
+            .and_then(|part| part.to_str())
+            .filter(|part| !part.trim().is_empty())
+    };
+    (path.display().to_string(), volume.map_or_else(|| kind_label.to_owned(), |v| format!("{v} · {kind_label}")))
+}
+
+/// Add visible ordinals only for colliding captions; keep the preference/command identity intact.
+pub(crate) fn disambiguate_drive_labels(options: &mut [(String, String)]) {
+    let captions: Vec<_> = options.iter().map(|(_, caption)| caption.clone()).collect();
+    for (i, (_, caption)) in options.iter_mut().enumerate() {
+        if captions.iter().filter(|other| other.as_str() == caption.as_str()).count() > 1 {
+            // Same volume/type can host multiple libraries. Keep the discriminator visible.
+            *caption = format!("{} · {caption}", i + 1);
+        }
+    }
+}
+
+pub(crate) fn move_drive_labels<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> Vec<String> {
+    let locale = hardware_info::DisplayLocale::current();
+    let mut options: Vec<_> = paths.map(|p| drive_option(p, None, hardware_info::classify_storage_kind(p), locale)).collect();
+    disambiguate_drive_labels(&mut options);
+    options.into_iter().map(|(_, caption)| caption).collect()
+}
+
+pub(crate) fn move_row_metrics(steam: bool, s: f32) -> (f32, f32) {
+    if steam {
+        ((50.0 * s).max(paint::MIN_HIT_TARGET_PX), (4.0 * s).max(4.0))
+    } else {
+        ((58.0 * s).max(paint::MIN_HIT_TARGET_PX), (8.0 * s).max(6.0))
+    }
+}
+
+
+#[cfg(test)]
+mod w39a_installed_files {
+    use super::*;
+    #[test]
+    fn move_captions_use_volume_not_path_and_disambiguate_without_changing_identity() {
+        let dirs = ["/var/home/armada/.local/share/Steam", "/run/media/armada/EG8Y7/SteamLibrary",
+            "/run/media/armada/EG8Y7/SecondLibrary"];
+        for locale in [hardware_info::DisplayLocale::En, hardware_info::DisplayLocale::ZhCn] {
+            let mut options = dirs.map(|dir| {
+                let p = std::path::Path::new(dir);
+                drive_option(p, None, hardware_info::classify_storage_kind(p), locale)
+            });
+            disambiguate_drive_labels(&mut options);
+            assert_eq!(options[0].1, hardware_info::StorageKind::InternalStorage.label(locale));
+            let media = hardware_info::StorageKind::MicroSd.label(locale);
+            assert_eq!(options[1].1, format!("2 \u{b7} EG8Y7 \u{b7} {media}"));
+            assert_eq!(options[2].1, format!("3 \u{b7} EG8Y7 \u{b7} {media}"));
+            for ((key, caption), dir) in options.iter().zip(dirs) {
+                assert_eq!(key, dir);
+                assert!(!caption.contains('/') && !caption.contains("SteamLibrary"));
+            }
+        }
+        let captions = move_drive_labels(dirs.iter().map(std::path::Path::new));
+        assert_eq!(captions.len(), dirs.len());
+        assert_ne!(captions[1], captions[2]);
+    }
+
+    #[test]
+    fn healthy_report_and_move_row_leave_uninstall_fully_revealable() {
+        let verify_report = Some((283usize, 283usize, true));
+        for s in [0.8_f32, 1.0, 1.5] {
+            let h = paint::row_height(super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, s);
+            let (move_h, gap) = move_row_metrics(true, s);
+            assert!(move_h >= paint::MIN_HIT_TARGET_PX);
+            let top = 76.0 * s;
+            // Size, location, optional receipt, browse, verify; move; two cleanup rows.
+            let before_move = 4 + usize::from(verify_report.is_some());
+            let y = top + before_move as f32 * h + move_h + gap + 2.0 * h + 10.0 * s;
+            let bottom = y + h;
+            let tail = action_tail(s);
+            let mut scroll = Scroller::default();
+            for viewport in [624.0_f32, 384.0] {
+                scroll.reveal(y, bottom, viewport, tail);
+                scroll.clamp(bottom + tail, viewport);
+                assert!(y - scroll.target >= 0.0);
+                assert!(bottom - scroll.target <= viewport + 0.001);
+            }
+        }
+    }
+}
+
 use super::focus::{Focus, Place, Scroller};
 use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
@@ -2136,9 +2232,10 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         // show free space as advisory and let `MoveGame` make the authoritative check.
         if !bp.manage.move_targets.is_empty() {
             let targets = bp.manage.move_targets.clone();
-            for (dest, free) in targets {
+            let labels = move_drive_labels(targets.iter().map(|(path, _)| path.as_path()));
+            for ((dest, free), caption) in targets.into_iter().zip(labels) {
                 let free_str = free.map(|b| t!("{free} free", free = ui::bytes(b))).unwrap_or_else(|| "—".into());
-                let label = t!("Move to {path}", path = dest.display());
+                let label = t!("Move to {path}", path = caption);
                 let status = if op_busy { t!("Busy").to_string() } else { free_str };
                 if compact_row(
                     bp,
@@ -2472,7 +2569,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let _ = bp.focus.item(ui, Id::unique(("bp-manage-spacer", id)), Rect::NOTHING, Rect::NOTHING, Place::Page);
     }
 
-    y - top + 40.0 * s
+    y - top + action_tail(s)
 }
 
 /// Apply a deferred uninstall focus handoff on the frame where `target` is

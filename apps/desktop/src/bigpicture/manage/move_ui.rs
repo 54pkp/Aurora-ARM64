@@ -946,7 +946,9 @@ pub(super) fn show(
     if let Some(path) = &picked && !targets.iter().any(|(dest, _)| dest == path) {
         targets.push((path.clone(), None));
     }
-    for (dest, _) in targets {
+    let labels = move_drive_labels(targets.iter().map(|(path, _)| path.as_path()));
+    let (move_h, move_gap) = move_row_metrics(f.is_steam_skin(), s);
+    for ((dest, _), caption) in targets.into_iter().zip(labels) {
         let dest_present = f.app.local.libraries.contains(&dest);
         let dest_lib = dest_present
             .then(|| local::odin_storage::scanned_library(&dest).ok())
@@ -993,12 +995,12 @@ pub(super) fn show(
             ui,
             f,
             Id::unique(("bp-manage-move", id, &dest)),
-            Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0))),
+            Rect::from_min_size(pos2(left, *y), vec2(width, move_h)),
             icons::DRIVES,
-            &t!("Move to {path}", path = dest.display()),
+            &t!("Move to {path}", path = caption),
             &status,
         );
-        *y += (58.0 * s).max(44.0) + (8.0 * s).max(6.0);
+        *y += move_h + move_gap;
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
