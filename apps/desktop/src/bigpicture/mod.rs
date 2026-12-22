@@ -1371,7 +1371,12 @@ impl BigPicture {
     /// scale legibly with DPI and clear the bottom hint bar.
     pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
         let s = self.launcher_page_scale(self.compute_scale(ctx, screen, user_scale));
-        let hint_bar_h = if self.is_steam_skin() {
+        let steam = self.is_steam_skin();
+        // Publish a viewport-local hint rather than changing the saved corner.
+        let top_inset = (steam && matches!(self.page(), Page::Settings | Page::GameManage(_)))
+            .then(|| steam_ui::chrome::header_height(screen, s) + 8.0 * s);
+        crate::shell::set_toast_top_inset(ctx, top_inset);
+        let hint_bar_h = if steam {
             steam_ui::chrome::footer_height(screen, s)
         } else {
             hint_bar_height(screen, s)
@@ -5581,6 +5586,28 @@ mod layout_tests {
         assert!((1.0..=2.2).contains(&ts_steam));
         let steam_footer_h = steam_ui::chrome::footer_height(screen, bp.launcher_page_scale(s));
         assert!(inset_steam > steam_footer_h);
+    }
+
+    #[test]
+    fn toast_avoidance_tracks_steam_settings_and_properties_without_leaking_to_home() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        for page in [Page::Settings, Page::GameManage(570)] {
+            bp.stack = vec![page];
+            let s = bp.launcher_page_scale(bp.compute_scale(&ctx, screen, 1.0));
+            bp.toast_metrics(&ctx, screen, 1.0);
+            assert_eq!(crate::shell::toast_top_inset(&ctx), Some(steam_ui::chrome::header_height(screen, s) + 8.0 * s));
+        }
+        bp.stack = vec![Page::Tab(Tab::Home)];
+        bp.toast_metrics(&ctx, screen, 1.0);
+        assert_eq!(crate::shell::toast_top_inset(&ctx), None);
+        bp.stack = vec![Page::Settings];
+        bp.toast_metrics(&ctx, screen, 1.0);
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        bp.toast_metrics(&ctx, screen, 1.0);
+        assert_eq!(crate::shell::toast_top_inset(&ctx), None);
     }
 
     #[test]

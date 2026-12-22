@@ -125,10 +125,6 @@ fn select_gyro_pad<'a>(
     pads.first().copied()
 }
 
-fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { zh_cn } else { en }
-}
-
 const GYRO_BEHAVIORS: [GyroBehavior; 5] = [
     GyroBehavior::Off,
     GyroBehavior::AsRightStick,
@@ -139,11 +135,11 @@ const GYRO_BEHAVIORS: [GyroBehavior; 5] = [
 
 fn gyro_behavior_label(behavior: GyroBehavior) -> &'static str {
     match behavior {
-        GyroBehavior::Off => zh("Off", "关闭"),
-        GyroBehavior::AsRightStick => zh("As Right Stick", "映射为右摇杆"),
-        GyroBehavior::AsLeftStick => zh("As Left Stick", "映射为左摇杆"),
-        GyroBehavior::AsMouse => zh("As Mouse", "映射为鼠标"),
-        GyroBehavior::AsDpad => zh("As D-Pad", "映射为方向键"),
+        GyroBehavior::Off => t!("Off"),
+        GyroBehavior::AsRightStick => t!("As Right Stick"),
+        GyroBehavior::AsLeftStick => t!("As Left Stick"),
+        GyroBehavior::AsMouse => t!("As Mouse"),
+        GyroBehavior::AsDpad => t!("As D-Pad"),
     }
 }
 
@@ -222,38 +218,26 @@ pub(super) fn gyro_calibration_gate(
 pub(super) fn gyro_gate_warning(gate: GyroCalibrationGate) -> Option<String> {
     match gate {
         GyroCalibrationGate::Ready => None,
-        GyroCalibrationGate::NoTargetMotion { target } => Some(if i18n::language() == i18n::Lang::SimplifiedChinese {
-            format!(
-                "警告：当前虚拟控制器目标 {} ({}) 不支持原生陀螺仪。请切换为 Steam Deck (deck-uhid) 或 DualSense (ds5) 后再校准。",
-                target.label(),
-                target.inputplumber_target_id()
-            )
-        } else {
-            format!(
-                "Warning: {} ({}) virtual target lacks native gyro. Switch to Steam Deck (deck-uhid) or DualSense (ds5) to calibrate.",
-                target.label(),
-                target.inputplumber_target_id()
-            )
-        }),
+        GyroCalibrationGate::NoTargetMotion { target } => Some(t!(
+            "Warning: {target} ({id}) virtual target lacks native gyro. Switch to Steam Deck (deck-uhid) or DualSense (ds5) to calibrate.",
+            target = target.label(), id = target.inputplumber_target_id()
+        )),
         GyroCalibrationGate::NoHardwareImu => Some(
-            zh(
-                "No IMU sensor detected on this controller; gyro calibration unavailable.",
-                "当前控制器未检测到陀螺仪传感器，无法进行陀螺仪校准。",
-            )
+            t!("No IMU sensor detected on this controller; gyro calibration unavailable.")
             .to_owned(),
         ),
     }
 }
 
 struct GyroUiState {
-    behavior: GyroBehavior,
+    save_failed: bool,
     calibrator: GyroCalibrator,
 }
 
 impl Default for GyroUiState {
     fn default() -> Self {
         Self {
-            behavior: GyroBehavior::Off,
+            save_failed: false,
             calibrator: GyroCalibrator::with_prior_bias(false, load_gyro_bias()),
         }
     }
@@ -266,7 +250,7 @@ fn gyro_ui_state() -> &'static Mutex<GyroUiState> {
 
 fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[String]>) -> Row {
     let gate = gyro_calibration_gate(pad, active_targets);
-    let label = zh("Gyro calibration", "陀螺仪校准");
+    let label = t!("Gyro calibration");
     if let Some(warning) = gyro_gate_warning(gate) {
         if let Ok(mut st) = gyro_ui_state().lock() {
             st.calibrator.set_has_imu(false);
@@ -275,7 +259,7 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
             "ctrl-gyro-calibration",
             label,
             &warning,
-            zh("Unavailable (No Gyro)", "不可用（无陀螺仪）").to_owned(),
+            t!("Unavailable (No Gyro)").to_owned(),
             true,
             true,
             step_act(|_, _, _, _| {}),
@@ -285,39 +269,29 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
     let (idx, value, note) = {
         let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
         st.calibrator.set_has_imu(true);
+        let behavior = client::pads::gyro_config().behavior;
         let idx = GYRO_BEHAVIORS
             .iter()
-            .position(|b| *b == st.behavior)
+            .position(|b| *b == behavior)
             .unwrap_or(0);
         let bias = st.calibrator.bias();
-        let cal_status = match st.calibrator.state() {
-            CalibrationState::Sampling { collected, target, .. } => {
-                if i18n::language() == i18n::Lang::SimplifiedChinese {
-                    format!("静止校准中 {collected}/{target}")
-                } else {
-                    format!("Calibrating {collected}/{target}")
-                }
+        let cal_status = if st.save_failed {
+            t!("Gyro mapping could not be saved.").to_owned()
+        } else {
+            match st.calibrator.state() {
+                CalibrationState::Sampling { collected, target, .. } =>
+                    t!("Calibrating {collected}/{target}", collected = collected, target = target),
+                CalibrationState::Completed if bias.calibrated =>
+                    t!("Zero-drift calibrated ({x}, {y}, {z} deg/s)",
+                        x = format!("{:+.2}", bias.offset_deg_s[0]),
+                        y = format!("{:+.2}", bias.offset_deg_s[1]),
+                        z = format!("{:+.2}", bias.offset_deg_s[2])),
+                _ if behavior == GyroBehavior::AsMouse =>
+                    t!("Mouse output is not available through the virtual gamepad.").to_owned(),
+                _ => t!("Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.").to_owned(),
             }
-            CalibrationState::Completed if bias.calibrated => {
-                if i18n::language() == i18n::Lang::SimplifiedChinese {
-                    format!(
-                        "零偏已校准 ({:+.2}, {:+.2}, {:+.2}°/s)",
-                        bias.offset_deg_s[0], bias.offset_deg_s[1], bias.offset_deg_s[2]
-                    )
-                } else {
-                    format!(
-                        "Zero-drift calibrated ({:+.2}, {:+.2}, {:+.2} deg/s)",
-                        bias.offset_deg_s[0], bias.offset_deg_s[1], bias.offset_deg_s[2]
-                    )
-                }
-            }
-            _ => zh(
-                "Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.",
-                "左右键切换陀螺仪模式；进入输入测试可执行静止零偏校准。",
-            )
-            .to_owned(),
         };
-        (idx, gyro_behavior_label(st.behavior).to_owned(), cal_status)
+        (idx, gyro_behavior_label(behavior).to_owned(), cal_status)
     };
 
     choice(
@@ -328,16 +302,16 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
         idx == 0,
         idx + 1 >= GYRO_BEHAVIORS.len(),
         menu_step(GYRO_BEHAVIORS.iter().copied().map(gyro_behavior_label), Some(idx), |_, _, _, change| {
+            let mut config = client::pads::gyro_config();
+            let cur = GYRO_BEHAVIORS.iter().position(|b| *b == config.behavior).unwrap_or(0);
+            config.behavior = GYRO_BEHAVIORS[change.index(GYRO_BEHAVIORS.len(), cur)];
+            let saved = client::pads::reload_gyro_config(config);
             let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
-            let cur = GYRO_BEHAVIORS
-                .iter()
-                .position(|b| *b == st.behavior)
-                .unwrap_or(0);
-            let next = change.index(GYRO_BEHAVIORS.len(), cur);
-            st.behavior = GYRO_BEHAVIORS[next];
-            let mut cfg = client::controller_settings();
-            cfg.calibration.gyro_enabled = st.behavior.is_enabled();
-            client::set_controller_settings(cfg);
+            st.save_failed = saved.is_err();
+            if let Err(err) = saved {
+                tracing::warn!(kind = ?err.kind(), "gyro mapping was not saved");
+            }
+            // Mapping choice does not override the independent motion-enable setting.
         }),
     )
 }
@@ -943,7 +917,7 @@ pub(super) fn device_rows(
 fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice>) -> Result<&DetectedController, String> {
     let usable: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
     let primary = select_gyro_pad(&usable, global)
-        .ok_or_else(|| zh("No accessible motion controller", "未找到可读取的运动手柄").to_owned())?;
+        .ok_or_else(|| t!("No accessible motion controller").to_owned())?;
     let targets = active_target_metadata(&usable, global);
     if let Some(reason) = gyro_gate_warning(gyro_calibration_gate(primary, targets.as_deref())) {
         return Err(reason);
@@ -956,7 +930,7 @@ fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice
 pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     let primary = match wizard_gyro_device(devices, configured_global_target()) {
         Ok(primary) => primary,
-        Err(reason) => return vec![Row::Info { label: zh("Gyro calibration", "陀螺仪校准").into(), value: reason }],
+        Err(reason) => return vec![Row::Info { label: t!("Gyro calibration").into(), value: reason }],
     };
     device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|r| {
         matches!(r, Row::Button { act: Act::TestController(req), .. } if req.pad.matches(primary))

@@ -611,6 +611,27 @@ fn paint_example(p: &Painter, zone: Rect, u: f32, page: GuidePage) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inventory_burst_has_three_absolute_deadlines_and_stops() {
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let mut state = SettingsState::default();
+        let mut reads = 0;
+        for (ms, expected_reads, settled) in [
+            (0,1,false), (159,1,false), (160,2,false), (599,2,false),
+            (600,3,false), (1299,3,false), (1300,4,true), (2200,4,true),
+        ] {
+            let result = state.observe_controllers_with(2, &ctx, start + Duration::from_millis(ms), || {
+                reads += 1;
+                Default::default()
+            });
+            assert_eq!((reads, result.1), (expected_reads, settled));
+        }
+        // A changed count starts a new burst. A late frame samples once.
+        assert!(!state.observe_controllers_with(1, &ctx, start + Duration::from_millis(2300), Default::default).1);
+        assert!(state.observe_controllers_with(1, &ctx, start + Duration::from_millis(4000), Default::default).1);
+    }
+
     fn fixture() -> BigPicture {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
@@ -926,23 +947,47 @@ impl SettingsState {
     pub(in crate::bigpicture) fn observe_controllers(
         &mut self, count: usize, ctx: &egui::Context,
     ) -> (&client::DetectionSnapshot, bool) {
-        self.observe_controllers_with(count, ctx, Instant::now(), client::poll_controllers)
+        let now = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let due = self.next_controller_sample().is_some_and(|at| now >= at);
+            super::controller::sync_controller_targets(self, count, ctx, due);
+        }
+        self.observe_controllers_with(count, ctx, now, client::poll_controllers)
+    }
+
+    // controller_follow_up holds the burst origin. Use absolute offsets so
+    // missing a frame does not delay the remaining stages or replay a backlog.
+    fn next_controller_sample(&self) -> Option<Instant> {
+        let start = self.controller_follow_up?;
+        let last = self.controller_cache.as_ref()?.0;
+        [160, 600, 1300].into_iter()
+            .map(|ms| start + Duration::from_millis(ms))
+            .find(|at| *at > last)
     }
 
     pub(super) fn observe_controllers_with(
         &mut self, count: usize, ctx: &egui::Context, now: Instant,
         read: impl FnOnce() -> client::DetectionSnapshot,
     ) -> (&client::DetectionSnapshot, bool) {
-        let due = self.controller_follow_up.is_some_and(|when| now >= when);
+        let due = self.next_controller_sample().is_some_and(|when| now >= when);
         let cold = self.controller_cache.is_none() || self.controller_count != Some(count);
         self.controller_count = Some(count);
         let stale = self.controller_cache.as_ref().is_some_and(|(at, _)|
             now.saturating_duration_since(*at) > Duration::from_secs(3));
         if cold || due || stale {
-            self.controller_cache = Some((now, read()));
-            self.controller_follow_up = cold.then_some(now + Duration::from_millis(160));
+            let snapshot = read();
+            // Once both the count and first follow-up confirm no hardware,
+            // there are no stale cards to reconcile on this visit.
+            let empty_confirmed = due && count == 0 && snapshot.controllers.is_empty();
+            self.controller_cache = Some((now, snapshot));
+            if cold {
+                self.controller_follow_up = Some(now);
+            } else if empty_confirmed || self.next_controller_sample().is_none() {
+                self.controller_follow_up = None;
+            }
         }
-        if let Some(at) = self.controller_follow_up {
+        if let Some(at) = self.next_controller_sample() {
             ctx.request_repaint_after(at.saturating_duration_since(now));
         }
         (&self.controller_cache.as_ref().expect("inspection cache populated").1,

@@ -2028,6 +2028,23 @@ fn sanitize_page_action(action: &mut Value) {
     }
 }
 
+// This name selects a snapshot projection, never grants a bridge. The manager
+// still requires its compiled declaration, version, content hashes and procfs proof.
+const DECLARED_BRIDGE_PLUGIN: &str = "Wine Cellar";
+
+// Only the declared bridge gets this temporary view; grants, shortcut ownership and
+// general loopback eligibility continue to consume the unmodified inventory snapshot.
+fn refreshed_declared_snapshot(plugin: &Plugin, opened_same_plugin: bool) -> Option<Plugin> {
+    use super::super::inventory::Status;
+    if !opened_same_plugin || plugin.name != DECLARED_BRIDGE_PLUGIN || plugin.version.is_none()
+        || !matches!(plugin.status, Status::Unknown | Status::Loaded)
+        || plugin.loaded_version.as_ref().is_some_and(|loaded| Some(loaded) != plugin.version.as_ref())
+    {
+        return None;
+    }
+    Some(Plugin { status: Status::Loaded, loaded_version: plugin.version.clone(), ..plugin.clone() })
+}
+
 fn runtime_bridge_ok(
     caller_bridge_ok: bool,
     fixture: bool,
@@ -2158,8 +2175,11 @@ async fn run_inner(
         session.is_some(),
         info["syntheticOnly"] == true,
     );
+    // standard::open(&plugin) returns only after live name, version, loader type and
+    // enabled state have been checked on this view's own session.
+    let live_plugin = refreshed_declared_snapshot(&plugin, session.is_some());
     let bridge = local_bridge::prepare(
-        &plugin,
+        live_plugin.as_ref().unwrap_or(&plugin),
         &bundle,
         &info,
         owner,
@@ -2167,6 +2187,11 @@ async fn run_inner(
         fixture,
         bridge_eligible,
     );
+    if matches!(&bridge, Prepared::Off) && plugin.name == DECLARED_BRIDGE_PLUGIN && !fixture
+        && !has_preview && info["syntheticOnly"] != true
+    {
+        client.post(Notice::DeclaredBridgeOff)?;
+    }
     // The page's services become read-only when a declared read-only bridge
     // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
     // normal plugins read-only. Publish exactly this resolved state to the native badge.
@@ -4730,6 +4755,26 @@ mod tests {
         let mut empty: Option<()> = None;
         assert!(!invalidate_grants(&mut empty, &view_gen));
         assert_eq!(view_gen.active(), after);
+    }
+
+    #[test]
+    fn only_live_declared_identity_refreshes_a_stale_snapshot() {
+        use super::super::super::inventory::Status;
+        let mut p = Plugin { name: "Wine Cellar".into(), version: Some("0.1.7".into()),
+            api_version: Some(1), root: false, status: Status::Unknown, loaded_version: None };
+        assert!(refreshed_declared_snapshot(&p, false).is_none());
+        let live = refreshed_declared_snapshot(&p, true).unwrap();
+        assert_eq!(live.status, Status::Loaded);
+        assert_eq!(live.loaded_version, p.version);
+        assert_eq!(p.status, Status::Unknown);
+        p.status = Status::Disabled;
+        assert!(refreshed_declared_snapshot(&p, true).is_none());
+        p.status = Status::Unknown;
+        p.loaded_version = Some("0.0.0".into());
+        assert!(refreshed_declared_snapshot(&p, true).is_none());
+        p.loaded_version = None;
+        p.name = "Other".into();
+        assert!(refreshed_declared_snapshot(&p, true).is_none());
     }
 
     #[test]

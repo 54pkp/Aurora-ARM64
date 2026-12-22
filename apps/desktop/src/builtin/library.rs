@@ -1503,6 +1503,7 @@ impl Extension for Library {
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
         self.sync_overlay_overrides();
+        self.sync_background_download_overrides();
         self.shortcut_after_install = saved.pending_shortcuts;
     }
 }
@@ -9188,8 +9189,19 @@ impl Library {
         self.games.entry(id).or_default().auto_update = mode.min(2);
     }
 
+    fn sync_background_download_overrides(&self) {
+        use client::download::{GameplayThrottleOverride, gameplay_throttle_override_from_mode};
+        let map = self.games.iter().filter_map(|(&id, settings)| {
+            let ov = gameplay_throttle_override_from_mode(settings.background);
+            (ov != GameplayThrottleOverride::UseGlobal).then_some((id, ov))
+        }).collect();
+        client::download::sync_per_game_gameplay_throttles(map);
+    }
+
     pub(crate) fn set_game_background_downloads(&mut self, id: AppId, mode: u8) {
-        self.games.entry(id).or_default().background = mode.min(2);
+        let mode = if mode <= 2 { mode } else { 0 };
+        self.games.entry(id).or_default().background = mode;
+        client::download::set_per_game_gameplay_throttle(id, client::download::gameplay_throttle_override_from_mode(mode));
     }
 
     /// Only change Aurora's saved preference. Installing content is a separate action.

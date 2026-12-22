@@ -886,7 +886,7 @@ impl<S: CommandSocket> Events<S> {
                 }
             }
             let split = if park_split { watch.split_trigger(&event, now) } else { None };
-            let focus = watch.event(&event, now).map(Action::Focus);
+            let focus = watch.event_inner(&event, now, split.is_none()).map(Action::Focus);
             // A pending park is a structural repair of the split. Closing an
             // in-process dialog must not replace it with a fullscreen replay.
             let keep_park = matches!(pending, Some((_, Action::Park(_))));

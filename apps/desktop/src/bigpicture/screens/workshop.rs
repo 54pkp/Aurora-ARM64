@@ -12,6 +12,7 @@ use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, SteamId, WorkshopEntry};
 use ui::{icons, widgets as w};
+use std::{collections::BTreeSet, path::{Path, PathBuf}, sync::mpsc};
 
 const CATALOG_PAGE_SIZE: u64 = 30;
 const WORKSHOP_REQ_BASE: u64 = 1_000_000;
@@ -164,8 +165,132 @@ struct DependencyLink {
     child: u64,
 }
 
+// A local inventory is evidence of files, never of a user's subscription.
+#[derive(Default)]
+struct LocalInventory {
+    installed: BTreeSet<u64>,
+    entries: BTreeSet<u64>,
+}
+
+impl LocalInventory {
+    fn state(&self, id: u64) -> Option<bool> {
+        if self.installed.contains(&id) { Some(true) }
+        else if !self.entries.contains(&id) { Some(false) }
+        else { None } // Present by name but not verified by the Workshop record.
+    }
+
+    fn plain(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return false; } // Reparse point.
+        }
+        !meta.file_type().is_symlink()
+    }
+
+    fn scan(library: &Path, app: AppId) -> Option<Self> {
+        use std::{fs, io::ErrorKind};
+        const MAX_ENTRIES: usize = 32_768;
+        const MAX_RECORD: u64 = 8 * 1024 * 1024;
+        if app == 0 || !library.is_absolute() { return None; }
+        let mut dir = library.join("steamapps");
+        for path in [library, dir.as_path()] {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if !Self::plain(&meta) || !meta.is_dir() { return None; }
+        }
+        // Distinguish a missing content tree in a known library from an
+        // unreadable/offline library. Never search other games or libraries.
+        for leaf in ["workshop", "content", &app.to_string()] {
+            dir.push(leaf);
+            match fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() && Self::plain(&m) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::default()),
+                _ => return None,
+            }
+        }
+        let mut observed = Self::default();
+        let mut directories = BTreeSet::new();
+        for (i, entry) in fs::read_dir(&dir).ok()?.enumerate() {
+            if i >= MAX_ENTRIES { return None; }
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if id == 0 || name.to_str() != Some(id.to_string().as_str()) { continue; }
+            observed.entries.insert(id);
+            if entry.file_type().ok()?.is_dir() { directories.insert(id); }
+        }
+        let record = library.join("steamapps/workshop").join(format!("appworkshop_{app}.acf"));
+        if fs::symlink_metadata(record).is_ok_and(|m| m.is_file() && Self::plain(&m) && m.len() <= MAX_RECORD) {
+            let verified = client::workshop::installed_ids(library, app);
+            observed.installed = directories.intersection(&verified).copied().collect();
+        }
+        Some(observed)
+    }
+}
+
+// One cached (app, library) and at most one worker for this account's History.
+// A retired key/epoch cannot deliver its result into a different view.
+#[derive(Default)]
+struct LocalInventoryCache {
+    key: Option<(AppId, PathBuf)>,
+    epoch: u64,
+    waiting: Option<(u64, mpsc::Receiver<Option<LocalInventory>>)>,
+    ready: bool,
+    result: Option<LocalInventory>,
+}
+
+impl LocalInventoryCache {
+    fn snapshot(&self, app: AppId) -> Option<&LocalInventory> {
+        self.key.as_ref().filter(|(a, _)| *a == app)?;
+        self.result.as_ref()
+    }
+
+    fn invalidate(&mut self, app: AppId) {
+        if self.key.as_ref().is_some_and(|(a, _)| *a == app) {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.ready = false;
+        self.result = None;
+    }
+
+    fn observe(&mut self, ctx: &egui::Context, app: AppId, library: Option<&Path>) {
+        if self.key.as_ref().map(|(a, p)| (*a, p.as_path())) != library.map(|p| (app, p)) {
+            self.key = library.map(|p| (app, p.to_owned()));
+            self.reset();
+        }
+        if let Some((epoch, rx)) = &self.waiting {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            if *epoch == self.epoch {
+                self.result = result;
+                self.ready = true;
+            }
+            self.waiting = None;
+        }
+        if self.ready { return; }
+        let Some((app, library)) = self.key.clone() else { return };
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("workshop-local-inventory".into()).spawn(move || {
+            let _ = tx.send(LocalInventory::scan(&library, app));
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.waiting = Some((self.epoch, rx)),
+            Err(_) => self.ready = true, // Unknown, retry on explicit refresh.
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History {
+    local_inventory: LocalInventoryCache,
     owner: SteamId,
     language: &'static str,
     disconnected: bool,
@@ -763,6 +888,7 @@ impl History {
                 }
             }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
+                self.local_inventory.invalidate(*app_id);
                 if self.sync_in_flight == Some(*app_id) {
                     self.sync_in_flight = None;
                 }
@@ -838,19 +964,35 @@ impl History {
             .map(|(child, name)| {
                 let cached = self.detail(app, child);
                 let label = cached.map_or(name, |r| r.display_title(name)).to_owned();
-                let state = cached.map_or(t!("Details not cached"), Record::summary);
+                let local = self.local_inventory.snapshot(app).and_then(|disk| disk.state(child));
+                let state = match (self.is_subscribed_in_view(app, child), local) {
+                    (Some(false), _) => t!("Unsubscribed"),
+                    (Some(true), Some(false)) => t!("Subscribed; awaiting download or sync"),
+                    (Some(true), Some(true)) => t!("Subscribed and installed locally"),
+                    (Some(true), None) => t!("Subscribed; local installation unconfirmed"),
+                    (None, Some(false)) => t!("Not installed locally; subscription unknown"),
+                    (None, _) => cached.map_or(t!("Details not cached"), Record::summary),
+                };
                 (child, label, state)
             })
             .collect()
     }
 
-    fn missing_dependency_count(&self, app: AppId, id: u64) -> usize {
-        self.visible_dependencies(app, id)
-            .filter(|&(child, _)| {
-                self.detail(app, child)
-                    .is_none_or(|r| r.detail_failed || r.subscription() != Some(true))
-            })
-            .count()
+    // Return (known missing, unconfirmed). A gap in a paginated subscription
+    // listing or an unreadable disk is not evidence that an item is missing.
+    fn missing_dependency_count(&self, app: AppId, id: u64) -> (usize, usize) {
+        let required: Vec<_> = self.visible_dependencies(app, id).map(|(child, _)| child).collect();
+        let subscribed = required.iter().copied()
+            .filter(|&child| self.is_subscribed_in_view(app, child) == Some(true)).collect();
+        let empty = BTreeSet::new();
+        let disk = self.local_inventory.snapshot(app);
+        let installed = disk.map_or(&empty, |local| &local.installed);
+        let outstanding = client::workshop::missing_dependencies(&required, &subscribed, installed);
+        let missing = outstanding.iter().filter(|&&child|
+            self.is_subscribed_in_view(app, child) == Some(false)
+                || disk.and_then(|local| local.state(child)) == Some(false)
+        ).count();
+        (missing, outstanding.len() - missing)
     }
 }
 
@@ -1209,7 +1351,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         return y - top + 24.0 * s;
     }
 
-    // Top action bar: Back + Sync now (+ Refresh on catalog tabs).
+    // Refresh on item detail also retries the local probe when offline.
     let syncing = bp.workshop.sync_in_flight == Some(app);
     let sync_id = Id::unique(("ws-sync", owner, app, selected));
     let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
@@ -1219,12 +1361,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary),
         (sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind),
     ];
-    if selected.is_none() && bp.workshop.active_tab != WorkshopTab::History {
+    if selected.is_some() || bp.workshop.active_tab != WorkshopTab::History {
         toolbar.push((
             refresh_id,
             Some(icons::REFRESH),
             t!("Refresh"),
-            if online { paint::Kind::Secondary } else { paint::Kind::Muted },
+            if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
         ));
     }
     if let Some(idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &toolbar) && active {
@@ -1246,9 +1388,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(Command::SyncWorkshop { app_id: app });
                 ui.ctx().request_repaint();
             }
-            2 if online => {
-                let tab = bp.workshop.active_tab;
-                trigger_catalog_query(bp, f, app, tab);
+            2 if online || selected.is_some() => {
+                bp.workshop.local_inventory.invalidate(app);
+                if let Some(item) = selected {
+                    bp.workshop.detail_requested.remove(&(app, item));
+                } else {
+                    let tab = bp.workshop.active_tab;
+                    trigger_catalog_query(bp, f, app, tab);
+                }
                 ui.ctx().request_repaint();
             }
             _ => {}
@@ -1380,11 +1527,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
         }
 
+        if bp.workshop.visible_dependencies(app, id).next().is_some() {
+            // Same selected library as sync_installed; never use an unrelated
+            // default library for an uninstalled app or an incomplete scan.
+            let library = f.app.local.games.iter().find(|game| game.app_id == app)
+                .filter(|game| game.library.is_absolute()
+                    && f.app.local.libraries.contains(&game.library)
+                    && !f.app.local.incomplete_scans.contains(&game.library))
+                .map(|game| game.library.as_path());
+            bp.workshop.local_inventory.observe(ui.ctx(), app, library);
+        }
         if let Some(item) = bp.workshop.detail(app, id) {
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
-            let missing_deps = bp.workshop.missing_dependency_count(app, id);
+            let (missing_deps, unconfirmed) = bp.workshop.missing_dependency_count(app, id);
             if let Some(err_notice) = change_err {
                 caption(ui, f, &mut y, err_notice);
             }
@@ -1392,19 +1549,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
             if !related.is_empty() {
-                if missing_deps > 0 {
+                if missing_deps > 0 || unconfirmed > 0 {
                     caption(
                         ui,
                         f,
                         &mut y,
-                        &t!("Required items: {total} ({missing} missing or unconfirmed).", total = related.len(), missing = missing_deps),
+                        &t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed),
                     );
                 } else {
                     caption(
                         ui,
                         f,
                         &mut y,
-                        &t!("Required items: {total} (all confirmed subscribed).", total = related.len()),
+                        &t!("Required items: {total} (all subscribed and installed locally).", total = related.len()),
                     );
                 }
                 for (child, name, state) in related {
@@ -2383,20 +2540,81 @@ mod tests {
         let mut h = History::default();
         h.bind(41);
         h.event(&detail());
-        // Child 8 is listed as required by item 7, but not cached yet -> missing.
-        assert_eq!(h.missing_dependency_count(11, 7), 1);
+        // An uncached child and no local snapshot means unconfirmed, not missing.
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 1));
 
-        // Caching child 8 as subscribed satisfies the dependency.
+        // A subscription alone does not confirm installation.
         h.event(&Event::Hub(Response::Item {
             language: "english".into(),
             file_id: 8,
             result: Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() }),
         }));
-        assert_eq!(h.missing_dependency_count(11, 7), 0);
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 1));
+        h.local_inventory.key = Some((11, PathBuf::from("fixture")));
+        h.local_inventory.result = Some(LocalInventory::default());
+        assert_eq!(h.missing_dependency_count(11, 7), (1, 0));
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Subscribed; awaiting download or sync"));
+        h.local_inventory.result.as_mut().unwrap().installed.insert(8);
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 0));
 
         // Unsubscribing child 8 marks it missing again.
         h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
-        assert_eq!(h.missing_dependency_count(11, 7), 1);
+        assert_eq!(h.missing_dependency_count(11, 7), (1, 0));
+    }
+
+    #[test]
+    fn local_inventory_sync_invalidates_missing_folder_and_rescans_verified_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("steamapps/workshop");
+        let app_dir = ws.join("content/11");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(ws.join("appworkshop_11.acf"),
+            r#""AppWorkshop" { "WorkshopItemsInstalled" { "8" { "size" "1" } } }"#).unwrap();
+        let mut h = History::default();
+        h.bind(41);
+        let cache = &mut h.local_inventory;
+        cache.key = Some((11, tmp.path().to_owned()));
+        cache.result = LocalInventory::scan(tmp.path(), 11);
+        cache.ready = true;
+        assert_eq!(cache.result.as_ref().unwrap().state(8), Some(false));
+        std::fs::create_dir(app_dir.join("8")).unwrap();
+        h.event(&Event::WorkshopSync { app_id: 12, result: Ok(Default::default()) });
+        assert!(h.local_inventory.ready);
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(Default::default()) });
+        assert!(!h.local_inventory.ready && h.local_inventory.result.is_none());
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !h.local_inventory.ready {
+            h.local_inventory.observe(&ctx, 11, Some(tmp.path()));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(h.local_inventory.result.as_ref().unwrap().state(8), Some(true));
+        h.local_inventory.observe(&ctx, 11, None);
+        assert!(h.local_inventory.result.is_none());
+        h.bind(42);
+        assert!(h.local_inventory.key.is_none());
+    }
+
+    #[test]
+    fn old_worker_cannot_publish_after_sync_or_library_change() {
+        let mut cache = LocalInventoryCache::default();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        cache.key = Some((11, a.path().to_owned()));
+        cache.waiting = Some((cache.epoch, rx));
+        cache.invalidate(11);
+        cache.observe(&ctx, 11, Some(b.path()));
+        let mut stale = LocalInventory::default();
+        stale.installed.insert(8);
+        tx.send(Some(stale)).unwrap();
+        cache.observe(&ctx, 11, Some(b.path()));
+        assert!(cache.snapshot(11).is_none());
+        assert!(cache.snapshot(12).is_none());
+        assert!(!cache.ready);
+        assert!(cache.waiting.is_some()); // Fresh scan scheduled for B.
     }
 
     #[test]

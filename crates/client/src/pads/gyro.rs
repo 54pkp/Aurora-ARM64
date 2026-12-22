@@ -247,6 +247,39 @@ impl GyroConfig {
     }
 }
 
+const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+
+pub(super) fn load_config(path: &std::path::Path) -> GyroConfig {
+    use std::io::Read;
+    let read = || -> Option<GyroConfig> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES { return None; }
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() { return None; }
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES { return None; }
+        serde_json::from_slice::<GyroConfig>(&bytes).ok().map(GyroConfig::clamped)
+    };
+    read().unwrap_or_default()
+}
+
+pub(super) fn save_config(path: &std::path::Path, config: GyroConfig) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let parent = path.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    std::fs::create_dir_all(parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let bytes = serde_json::to_vec_pretty(&config.clamped()).map_err(Error::other)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
+}
+
 /// Current activation-input state sampled alongside an IMU frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GyroTriggerState {
@@ -838,6 +871,24 @@ fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_roundtrip_clamps_and_invalid_or_oversized_files_disable_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gyro_config.json");
+        let cfg = GyroConfig { behavior: GyroBehavior::AsDpad, sensitivity: 7.0,
+            activation: GyroActivation::LeftTriggerPull, ..GyroConfig::default() };
+        save_config(&path, cfg).unwrap();
+        assert_eq!(load_config(&path), cfg.clamped());
+        save_config(&path, GyroConfig::default()).unwrap();
+        assert_eq!(load_config(&path), GyroConfig::default());
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(load_config(&path), GyroConfig::default());
+        let mut oversized = serde_json::to_vec(&cfg).unwrap();
+        oversized.resize(MAX_CONFIG_BYTES as usize + 1, b' ');
+        std::fs::write(&path, oversized).unwrap();
+        assert_eq!(load_config(&path), GyroConfig::default());
+    }
 
     #[cfg(not(windows))]
     #[test]

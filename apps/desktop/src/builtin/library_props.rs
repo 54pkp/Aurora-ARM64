@@ -962,12 +962,16 @@ impl Library {
                 w::radio_value(ui, t, &mut s.auto_update, v, l);
             }
         });
+        let mut background = s.background;
         section(ui, t, t!("Background downloads"), t!("Whether updates for this game may download while you play something else."), |ui| {
             let opts = [(0u8, t!("Use the global setting")), (1, t!("Always allow")), (2, t!("Never allow"))];
             for (v, l) in opts {
-                w::radio_value(ui, t, &mut s.background, v, l);
+                w::radio_value(ui, t, &mut background, v, l);
             }
         });
+        if background != s.background {
+            self.set_game_background_downloads(app, background);
+        }
     }
 
     fn tab_files(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>) {

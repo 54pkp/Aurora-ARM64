@@ -2335,36 +2335,13 @@ impl SteamApp {
             client::pads::set_active_game_app_id(active);
             self.last_synced_active_game_app_id = Some(active);
             #[cfg(target_os = "linux")]
-            if !self.demo {
+            if !self.demo && client::store::preview_root().is_none()
+                && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+            {
                 let target_app = (active != 0).then_some(active);
-                self._rt.spawn(async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let path = client::perf_profile::default_profiles_path();
-                        let (store, _) = client::perf_profile::load_from_path(&path);
-                        let preset = store
-                            .active_profile(target_app)
-                            .armada_power_profile
-                            .or(store.global.armada_power_profile);
-                        if let Some(preset) = preset {
-                            let armada = match preset {
-                                client::perf_profile::PowerProfilePreset::Eco => {
-                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Eco
-                                }
-                                client::perf_profile::PowerProfilePreset::Balanced => {
-                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Balanced
-                                }
-                                client::perf_profile::PowerProfilePreset::Performance => {
-                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Performance
-                                }
-                            };
-                            let cmd = crate::bigpicture::system::armada_power::cmd_set_profile(armada);
-                            if let Ok(mut std_cmd) = cmd.to_std_command() {
-                                let _ = std_cmd.status();
-                            }
-                        }
-                    })
-                    .await;
-                });
+                use crate::bigpicture::system::{armada_power, panel_refresh};
+                panel_refresh::reconcile_active_game_refresh_background(target_app);
+                armada_power::queue_game_power_transition(target_app);
             }
         }
     }

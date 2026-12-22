@@ -176,17 +176,13 @@ struct Gate {
 // value or non-UTF-8 override fails closed). Never enabled outside a real
 // Odin 3 session or for fixtures, demos, preview profiles, collection
 // previews, isolated probes, or synthetic-only snapshots.
+fn env_allows(env: Option<&OsStr>) -> bool {
+    env.is_none_or(|value| value == OsStr::new("1"))
+}
+
 fn enabled(gate: Gate, env: Option<&OsStr>) -> bool {
-    gate.dedicated_session
-        && !gate.fixture
-        && gate.bridge_ok
-        && !gate.preview_profile
-        && !gate.isolated_probe
-        && !gate.synthetic_only
-        && match env {
-            None => true,
-            Some(value) => value == OsStr::new("1"),
-        }
+    gate.dedicated_session && !gate.fixture && gate.bridge_ok && !gate.preview_profile
+        && !gate.isolated_probe && !gate.synthetic_only && env_allows(env)
 }
 
 impl ManagerConfig {
@@ -233,6 +229,13 @@ fn prepare_for(
     grant: Option<(u64, &grants::Scope)>,
 ) -> Prepared {
     if !enabled(gate, env) || grants::is_npu_plugin(&plugin.name) {
+        if let Some(d) = declaration {
+            tracing::info!(target: "aurora-decky-bridge", stage = "prepare", outcome = "off",
+                declaration = d.id, dedicated_session = gate.dedicated_session,
+                fixture = gate.fixture, bridge_ok = gate.bridge_ok, preview_profile = gate.preview_profile,
+                isolated_probe = gate.isolated_probe, synthetic_only = gate.synthetic_only,
+                env_allowed = env_allows(env), "declared bridge not enabled");
+        }
         return Prepared::Off;
     }
     let Some(declaration) = declaration else {
@@ -260,7 +263,8 @@ fn prepare_for(
     let backend = bundle.file_sha256(declaration.backend_path);
     if let Err(kind) = declaration::match_static(declaration, plugin, &bundle.sha256, launcher.as_deref(), backend.as_deref()) {
         // Mismatch is a closed enum of unit variants. No digests or identity fields.
-        tracing::warn!(mismatch = ?kind, "declared local bridge identity did not match");
+        tracing::warn!(target: "aurora-decky-bridge", stage = "prepare", outcome = "unavailable",
+            declaration = declaration.id, mismatch = ?kind, "declared local bridge identity did not match");
         return Prepared::Unavailable;
     }
     let plugin_dir = bundle.plugin_dir();
@@ -306,6 +310,8 @@ fn prepare_for(
             active,
         }
     });
+    tracing::info!(target: "aurora-decky-bridge", stage = "prepare", outcome = "ready",
+        declaration = declaration.id, "declared local bridge prepared");
     Prepared::Ready(ManagerConfig {
         mode: BridgeMode::Declared(declaration),
         plugin_dir,
@@ -632,6 +638,10 @@ impl Manager {
             return;
         }
         self.opens += 1;
+        if let BridgeMode::Declared(d) = &self.config.mode {
+            tracing::info!(target: "aurora-decky-bridge", stage = "open", declaration = d.id,
+                "declared local connection requested");
+        }
         if let Some(plugin_name) = general_plugin {
             let url_check = url.clone();
             let verified = tokio::task::spawn_blocking(move || {
@@ -1398,10 +1408,17 @@ fn page_message(id: u64, data: &str) -> Value {
 // process tree and process image. Used before every connect and every
 // RequestState; a changed content hash, pid or inode fails closed.
 async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
-    verify_backend_inner(config, expected).await.inspect_err(|kind| {
-        // VerifyError carries only unit variants, never procfs data or hashes.
-        tracing::warn!(reason = ?kind, "declared local backend verification failed");
-    })
+    let result = verify_backend_inner(config, expected).await;
+    if let BridgeMode::Declared(d) = &config.mode {
+        match &result {
+            Err(kind) => tracing::warn!(target: "aurora-decky-bridge", stage = "verify_backend",
+                declaration = d.id, reason = ?kind, "declared local backend verification failed"),
+            Ok(_) if expected.is_none() => tracing::info!(target: "aurora-decky-bridge", stage = "verify_backend",
+                declaration = d.id, outcome = "verified", "declared local backend verified"),
+            Ok(_) => {}, // Do not print a success record on every state poll.
+        }
+    }
+    result
 }
 
 async fn verify_backend_inner(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
@@ -1743,11 +1760,34 @@ mod tests {
             Prepared::Ready(_)
         ));
 
-        // Explicit kill-switch "=0" returns Off.
-        assert!(matches!(
-            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None),
-            Prepared::Off
-        ));
+        // Capture the real structured event. Only the seven gate booleans are recorded;
+        // the raw environment value is never logged.
+        use tracing_subscriber::prelude::*;
+        type Bits = Arc<std::sync::Mutex<BTreeMap<&'static str, bool>>>;
+        struct Capture(Bits);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                if event.metadata().target() != "aurora-decky-bridge" { return; }
+                struct GateFields<'a>(&'a mut BTreeMap<&'static str, bool>);
+                impl tracing::field::Visit for GateFields<'_> {
+                    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                        self.0.insert(field.name(), value);
+                    }
+                    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+                }
+                event.record(&mut GateFields(&mut self.0.lock().unwrap()));
+            }
+        }
+        let bits = Bits::default();
+        let off = tracing::subscriber::with_default(tracing_subscriber::registry().with(Capture(bits.clone())), || {
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None)
+        });
+        assert!(matches!(off, Prepared::Off));
+        assert_eq!(*bits.lock().unwrap(), BTreeMap::from([
+            ("dedicated_session", true), ("fixture", false), ("bridge_ok", true),
+            ("preview_profile", false), ("isolated_probe", false), ("synthetic_only", false),
+            ("env_allowed", false),
+        ]));
 
         // Fixtures, demos/previews, non-Odin sessions and isolated probes return Off.
         for gate in [

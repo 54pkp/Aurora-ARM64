@@ -599,12 +599,46 @@ fn xbox_trial_source(types: &[String]) -> bool {
         "xb360" | "mouse" | "keyboard" | "touchpad")) && seen.contains("xb360")
 }
 
+// TargetDevices is an inventory, not a stable enumeration order. Retain the
+// original order in Status (trial restore needs it) but ignore permutations
+// when deciding whether the UI needs another hardware sample.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn note_target_change(
+    old: Option<&[String]>, new: Option<&[String]>, generation: &std::sync::atomic::AtomicU64,
+) {
+    if old == new { return; }
+    let same = match (old, new) {
+        (Some(a), Some(b)) if a.len() == b.len() => {
+            let mut a: Vec<_> = a.iter().collect();
+            let mut b: Vec<_> = b.iter().collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            a == b
+        }
+        _ => false,
+    };
+    if !same {
+        generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod diagnostics {
     use super::*;
     use crate::bigpicture::{BigPicture, Playback};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TARGET_GENERATION: AtomicU64 = AtomicU64::new(0);
+    // Visible, managed Odin controller UI only. Slow/failing D-Bus calls are
+    // still single-flight; the independent device-card burst has a hard end.
+    const INVENTORY_TTL: Duration = Duration::from_millis(750);
+
+    pub(crate) fn target_generation() -> u64 {
+        TARGET_GENERATION.load(Ordering::Acquire)
+    }
 
     #[derive(Clone, Default)]
     pub(crate) struct Status {
@@ -617,6 +651,7 @@ pub(crate) mod diagnostics {
     struct Cache {
         sampled: Option<Instant>,
         pending: bool,
+        superseded: bool,
         status: Status,
     }
     fn cache() -> &'static Mutex<Cache> {
@@ -658,7 +693,7 @@ pub(crate) mod diagnostics {
     pub(crate) fn status(ctx: &egui::Context) -> Status {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         // No bus, sysfs or service check on the frame thread.
-        if !c.pending && c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+        if !c.pending && c.sampled.is_none_or(|t| t.elapsed() >= INVENTORY_TTL) {
             c.pending = true;
             let ctx = ctx.clone();
             if std::thread::Builder::new().name("odin-diag-inventory".into()).spawn(move || {
@@ -667,14 +702,44 @@ pub(crate) mod diagnostics {
                         "/org/freedesktop/systemd1/unit/armada_2dssc_2eservice", "org.freedesktop.systemd1.Unit", "ActiveState"])
                         .as_deref().and_then(scalar).map(|s| s == "active") };
                 let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-                c.status = status; c.sampled = Some(Instant::now()); c.pending = false;
+                c.pending = false;
+                if std::mem::take(&mut c.superseded) {
+                    // A hotplug or explicit action arrived while this sample
+                    // was in flight. Its completion must not renew the TTL.
+                    c.sampled = None;
+                } else {
+                    note_target_change(c.status.targets.as_deref(), status.targets.as_deref(), &TARGET_GENERATION);
+                    c.status = status;
+                    c.sampled = Some(Instant::now());
+                }
+                drop(c);
                 ctx.request_repaint();
-            }).is_err() { c.pending = false; c.sampled = Some(Instant::now()); c.status = Status::default(); }
+            }).is_err() {
+                c.pending = false;
+                c.sampled = Some(Instant::now());
+                note_target_change(c.status.targets.as_deref(), None, &TARGET_GENERATION);
+                c.status = Status::default();
+            }
         }
-        ctx.request_repaint_after(Duration::from_secs(3));
+        // Completion wakes the UI while in flight; never request an immediate
+        // timer repeatedly for an already-expired, still-running probe.
+        if !c.pending && let Some(at) = c.sampled {
+            ctx.request_repaint_after(INVENTORY_TTL.saturating_sub(at.elapsed()));
+        }
         c.status.clone()
     }
-    fn invalidate() { cache().lock().unwrap_or_else(|e| e.into_inner()).sampled = None; }
+    pub(crate) fn invalidate() {
+        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+        c.sampled = None;
+        c.superseded = c.pending;
+    }
+
+    // A scheduled convergence tick may request a fresh sample, but must not
+    // cancel an already-running probe simply because it is slow.
+    pub(crate) fn refresh_if_idle() {
+        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !c.pending { c.sampled = None; }
+    }
 
     pub(crate) fn can_try(status: &Status) -> bool {
         status.targets.as_deref().is_some_and(xbox_trial_source)
@@ -727,6 +792,22 @@ pub(crate) mod diagnostics {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn observed_target_generation_counts_real_changes_only() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let generation = AtomicU64::new(0);
+        let xbox = ["xb360".to_owned(), "mouse".to_owned()];
+        let reversed = ["mouse".to_owned(), "xb360".to_owned()];
+        let ds5 = ["ds5".to_owned(), "mouse".to_owned()];
+        note_target_change(None, Some(&xbox), &generation);
+        note_target_change(Some(&xbox), Some(&reversed), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        note_target_change(Some(&reversed), Some(&ds5), &generation);
+        note_target_change(Some(&ds5), None, &generation);
+        note_target_change(None, None, &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 3);
+    }
 
     #[test]
     fn xbox_diagnostic_only_offers_motion_trials_for_unambiguous_live_targets() {

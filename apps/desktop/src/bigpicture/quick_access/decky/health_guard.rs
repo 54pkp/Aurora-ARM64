@@ -3,7 +3,7 @@
 //!
 //! Tracks crash and RPC timeout timestamps per plugin inside a sliding window
 //! (`WINDOW_SECS = 120`). Once a plugin reaches `MAX_CRASHES = 3` crashes
-//! within the window, it is quarantined with an actionable zh-CN notice while
+//! within the window, it is quarantined with an actionable notice key while
 //! all other Decky plugins remain unaffected. Quarantine persists until
 //! explicitly cleared via manual user retry or plugin reload.
 
@@ -185,9 +185,9 @@ pub(crate) const WINDOW_SECS: u64 = 120;
 /// Sliding window duration corresponding to [`WINDOW_SECS`].
 pub(crate) const WINDOW: Duration = Duration::from_secs(WINDOW_SECS);
 
-/// Actionable zh-CN notice displayed when a crash-looping plugin is quarantined.
-pub(crate) const QUARANTINE_NOTICE_ZH: &str =
-    "该插件连续异常退出，已暂时暂停加载以保护掌机界面，可手动重试";
+/// English translation key for the actionable notice shown when a crash-looping plugin is quarantined.
+pub(crate) const QUARANTINE_NOTICE_KEY: &str =
+    "This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually.";
 
 /// Kind of fault recorded against a Decky plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,7 +207,7 @@ pub(crate) struct PluginHealth {
     pub rpc_timeouts_in_window: usize,
     /// Whether the plugin is currently quarantined from loading.
     pub quarantined: bool,
-    /// Actionable zh-CN notice when quarantined.
+    /// English translation key for the actionable notice when quarantined.
     pub notice: Option<&'static str>,
 }
 
@@ -248,7 +248,7 @@ impl PluginRecord {
             crashes_in_window: self.crashes.len(),
             rpc_timeouts_in_window: self.rpc_timeouts.len(),
             quarantined,
-            notice: quarantined.then_some(QUARANTINE_NOTICE_ZH),
+            notice: quarantined.then_some(QUARANTINE_NOTICE_KEY),
         }
     }
 }
@@ -367,9 +367,9 @@ impl HealthGuard {
         !self.is_quarantined(plugin)
     }
 
-    /// Returns the actionable zh-CN notice if `plugin` is quarantined.
+    /// Returns the actionable notice key if `plugin` is quarantined.
     pub(crate) fn quarantine_notice(&self, plugin: &str) -> Option<&'static str> {
-        self.is_quarantined(plugin).then_some(QUARANTINE_NOTICE_ZH)
+        self.is_quarantined(plugin).then_some(QUARANTINE_NOTICE_KEY)
     }
 
     /// Returns a sorted list of currently quarantined plugin names.
@@ -451,10 +451,10 @@ mod tests {
         assert_eq!(h3.crashes_in_window, MAX_CRASHES);
         assert!(h3.quarantined);
         assert!(!h3.can_load());
-        assert_eq!(h3.notice, Some(QUARANTINE_NOTICE_ZH));
+        assert_eq!(h3.notice, Some(QUARANTINE_NOTICE_KEY));
         assert_eq!(
             guard.quarantine_notice("Crashy"),
-            Some("该插件连续异常退出，已暂时暂停加载以保护掌机界面，可手动重试")
+            Some("This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually.")
         );
         assert!(guard.is_quarantined("Crashy"));
         assert!(!guard.can_load("Crashy"));
@@ -478,7 +478,7 @@ mod tests {
         let h4 = guard.record_crash_at("Flaky", t0 + Duration::from_secs(140));
         assert_eq!(h4.crashes_in_window, 3);
         assert!(h4.quarantined);
-        assert_eq!(h4.notice, Some(QUARANTINE_NOTICE_ZH));
+        assert_eq!(h4.notice, Some(QUARANTINE_NOTICE_KEY));
     }
 
     #[test]
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(later.crashes_in_window, 0);
         assert!(later.quarantined);
         assert!(!later.can_load());
-        assert_eq!(later.notice, Some(QUARANTINE_NOTICE_ZH));
+        assert_eq!(later.notice, Some(QUARANTINE_NOTICE_KEY));
     }
 
     #[test]

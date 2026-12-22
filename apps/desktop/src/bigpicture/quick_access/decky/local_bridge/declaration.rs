@@ -106,12 +106,13 @@ pub(super) fn candidate(plugin: &Plugin) -> Option<&'static Declaration> {
     (declaration.plugin_name == plugin.name).then_some(declaration)
 }
 
-/// The only accepted URL spelling. The frontend's `new URL("ws://localhost:8887")`
-/// normalizes to the trailing-slash form. Case, percent-encoding, userinfo,
+/// Only the two exact loopback host spellings, with an optional single slash.
+/// Both map to the existing fixed endpoint and grant identity. Case, percent-encoding, userinfo,
 /// paths, queries, fragments, `wss:`, other hosts and other ports are rejected.
 pub(super) fn canonical_url(raw: &str) -> Option<&'static str> {
     match raw {
-        "ws://localhost:8887" | "ws://localhost:8887/" => Some("ws://localhost:8887/"),
+        "ws://localhost:8887" | "ws://localhost:8887/"
+        | "ws://127.0.0.1:8887" | "ws://127.0.0.1:8887/" => Some("ws://localhost:8887/"),
         _ => None,
     }
 }
@@ -249,12 +250,13 @@ mod tests {
     #[test]
     fn only_the_canonical_loopback_url_is_accepted() {
         let d = wine_cellar();
-        for good in ["ws://localhost:8887", "ws://localhost:8887/"] {
+        for good in ["ws://localhost:8887", "ws://localhost:8887/", "ws://127.0.0.1:8887", "ws://127.0.0.1:8887/"] {
             assert_eq!(canonical_url(good), Some("ws://localhost:8887/"));
             assert!(matches_url(d, good), "{good}");
         }
         for bad in [
-            "ws://127.0.0.1:8887/",
+            "ws://127.0.0.1:08887/", "ws://127.0.0.1:8887/path",
+            "ws://127.0.0.1:8887/?", "ws://127.0.0.1:8887/#", "ws://127.1:8887/",
             "ws://localhost:8888/",
             "ws://localhost:8887/path",
             "ws://localhost:8887/?x=1",

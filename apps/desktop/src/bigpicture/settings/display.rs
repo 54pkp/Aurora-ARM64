@@ -1,6 +1,26 @@
 //! Display, resolution, and color settings.
 use super::*;
 
+fn color_preset_label(preset: color_pass::ColorPreset) -> &'static str {
+    use color_pass::ColorPreset;
+    match preset {
+        ColorPreset::Native => t!("Native|color preset"),
+        ColorPreset::Srgb => t!("sRGB|color preset"),
+        ColorPreset::Boosted => t!("Boosted|color preset"),
+        ColorPreset::Custom => t!("Custom"),
+    }
+}
+
+fn hdr_guard_notice(guard: color_pass::HdrColorGuard) -> Option<&'static str> {
+    if guard.hdr_active {
+        Some(t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."))
+    } else if guard.auto_hdr_active {
+        Some(t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."))
+    } else {
+        None
+    }
+}
+
 // Calibration register counts are diagnostic values, not refresh-rate choices.
 fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationStatus>) -> &'static str {
     match status {
@@ -58,18 +78,13 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     {
         bp.settings.panel_cal_rx = Some(start_panel_cal_probe(f, ctx.clone()));
     }
-    let zh = is_zh_cn();
     let color_settings = bp.settings.color_engine.settings.sanitized();
-    let hdr_notice = bp.settings.color_engine.hdr_guard.localized_notice();
+    let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard);
     let preset_idx = color_pass::ColorPreset::ALL
         .iter()
         .position(|p| *p == color_settings.preset)
         .unwrap_or(0);
-    let preset_label = if zh {
-        color_settings.preset.label_zh()
-    } else {
-        color_settings.preset.label_en()
-    };
+    let preset_label = color_preset_label(color_settings.preset);
     let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
     let temp_k = color_settings.temperature_k;
     let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
@@ -100,12 +115,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             bp.settings.accessibility_cfg.colorblind_mode,
             bp.settings.accessibility_cfg.colorblind_strength,
         );
-    let hdr_guard_notice = if let Some((notice_zh, notice_en)) = hdr_notice {
-        if zh { notice_zh } else { notice_en }.to_string()
-    } else {
+    let guard_message = hdr_notice.unwrap_or_else(|| {
         t!("SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.")
-        .to_string()
-    };
+    });
     if let Some(rx) = &bp.settings.dock_rx {
         match rx.try_recv() {
             Ok((revision, persisted, _probes)) => {
@@ -219,7 +231,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             preset_label.to_string(),
             preset_idx == 0,
             preset_idx + 1 >= color_pass::ColorPreset::ALL.len(),
-            menu_step(color_pass::ColorPreset::ALL.map(|preset| if zh { preset.label_zh() } else { preset.label_en() }), Some(preset_idx), |bp, _, ctx, change| {
+            menu_step(color_pass::ColorPreset::ALL.map(color_preset_label), Some(preset_idx), |bp, _, ctx, change| {
                 let cur = bp.settings.color_engine.settings.preset;
                 let idx = color_pass::ColorPreset::ALL
                     .iter()
@@ -373,7 +385,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     out.extend([
         Row::Info {
             label: t!("HDR Color Guard").into(),
-            value: hdr_guard_notice,
+            value: guard_message.to_owned(),
         },
         Row::Info {
             label: t!("Dock & External Display Profile").into(),
@@ -940,6 +952,20 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
 #[cfg(test)]
 mod refresh_subtitle_tests {
     use super::*;
+
+    #[test]
+    fn translated_color_presets_and_hdr_notice_follow_engine_state() {
+        use color_pass::{ColorPreset, HdrColorGuard};
+        assert_eq!(ColorPreset::ALL.map(color_preset_label), [
+            t!("Native|color preset"), t!("sRGB|color preset"), t!("Boosted|color preset"), t!("Custom"),
+        ]);
+        assert_eq!(hdr_guard_notice(HdrColorGuard::SDR), None);
+        let hdr = t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).");
+        let auto = t!("Auto-HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix).");
+        assert_eq!(hdr_guard_notice(HdrColorGuard::HDR_ACTIVE), Some(hdr));
+        assert_eq!(hdr_guard_notice(HdrColorGuard::AUTO_HDR_ACTIVE), Some(auto));
+        assert_eq!(hdr_guard_notice(HdrColorGuard { hdr_active: true, auto_hdr_active: true }), Some(hdr));
+    }
 
     #[test]
     fn live_register_counts_are_not_refresh_rate_choices() {

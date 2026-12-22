@@ -947,6 +947,18 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     out
 }
 
+fn recording_mode_feedback(
+    mode: recording::RecordingMode,
+    result: std::io::Result<()>,
+    display_status: impl FnOnce() -> String,
+) -> Option<String> {
+    match result {
+        Err(e) => Some(e.to_string()),
+        Ok(()) if mode == recording::RecordingMode::Off => None,
+        Ok(()) => Some(display_status()),
+    }
+}
+
 pub(super) fn game_recording_rows() -> Vec<Row> {
     let (cfg, recording_status) = {
         let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -984,9 +996,10 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                      ChoiceChange::Step(delta) => step_recording_mode(next_cfg.mode, delta),
                      ChoiceChange::Pick(i) => RECORDING_MODES[i],
                  };
-                match mgr.update_config(next_cfg) {
-                    Ok(()) => f.actions.push(Action::Toast(mgr.display_status())),
-                    Err(e) => f.actions.push(Action::Toast(e.to_string())),
+                let mode = next_cfg.mode;
+                let result = mgr.update_config(next_cfg);
+                if let Some(message) = recording_mode_feedback(mode, result, || mgr.display_status()) {
+                    f.actions.push(Action::Toast(message));
                 }
             }),
         ),
@@ -2370,6 +2383,17 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
 #[cfg(test)]
 mod wave8_settings_tests {
     use super::*;
+
+    #[test]
+    fn switching_recording_off_is_quiet_but_configuration_errors_are_never_hidden() {
+        use recording::RecordingMode::{Background, Manual, Off};
+        assert_eq!(recording_mode_feedback(Off, Ok(()), || unreachable!()), None);
+        for mode in [Manual, Background] {
+            assert_eq!(recording_mode_feedback(mode, Ok(()), || "active".into()).as_deref(), Some("active"));
+        }
+        let err = std::io::Error::other("write failed");
+        assert_eq!(recording_mode_feedback(Off, Err(err), || unreachable!()).as_deref(), Some("write failed"));
+    }
 
     #[test]
     fn keyboard_y_space_then_reveal_then_return_to_network() {

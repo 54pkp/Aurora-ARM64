@@ -4,7 +4,7 @@
 use model::{AppId, DownloadPhase, DownloadStatus, OwnedApp};
 use net::{Connection, emsg, eresult};
 use proto::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -329,6 +329,41 @@ pub fn apply_throttle_to_progress(
 
 static ACTIVE_THROTTLE_POLICY: std::sync::LazyLock<std::sync::RwLock<ThrottlePolicy>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(ThrottlePolicy::default()));
+
+// A complete snapshot of explicit overrides for the current library. Read once per
+// refresh, before entering the global policy lock. Missing entries follow global.
+static PER_GAME_GAMEPLAY_THROTTLE: std::sync::LazyLock<
+    std::sync::RwLock<BTreeMap<AppId, GameplayThrottleOverride>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(BTreeMap::new()));
+
+/// Decode the persisted per-app radio value; unknown/old values follow global.
+pub const fn gameplay_throttle_override_from_mode(mode: u8) -> GameplayThrottleOverride {
+    match mode {
+        1 => GameplayThrottleOverride::AlwaysAllow,
+        2 => GameplayThrottleOverride::NeverAllow,
+        _ => GameplayThrottleOverride::UseGlobal,
+    }
+}
+
+pub fn set_per_game_gameplay_throttle(id: AppId, ov: GameplayThrottleOverride) {
+    let mut map = PER_GAME_GAMEPLAY_THROTTLE.write().unwrap_or_else(|e| e.into_inner());
+    if ov == GameplayThrottleOverride::UseGlobal {
+        map.remove(&id);
+    } else {
+        map.insert(id, ov);
+    }
+}
+
+/// Replace rather than merge, so a different/empty library cannot inherit stale entries.
+pub fn sync_per_game_gameplay_throttles(mut map: BTreeMap<AppId, GameplayThrottleOverride>) {
+    map.retain(|_, ov| *ov != GameplayThrottleOverride::UseGlobal);
+    *PER_GAME_GAMEPLAY_THROTTLE.write().unwrap_or_else(|e| e.into_inner()) = map;
+}
+
+pub fn per_game_gameplay_throttle(id: AppId) -> GameplayThrottleOverride {
+    PER_GAME_GAMEPLAY_THROTTLE.read().unwrap_or_else(|e| e.into_inner())
+        .get(&id).copied().unwrap_or_default()
+}
 
 /// Store the active bandwidth/schedule throttle policy used by new downloads.
 pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
@@ -2398,6 +2433,57 @@ mod throttle_tests {
         p.set_phase(depot::Phase::Done);
         let done = sampled_status(42, &p, 50_000, 8_192);
         assert_eq!((done.speed, done.disk_speed), (0, 0));
+    }
+
+    #[test]
+    fn per_game_mode_decodes_known_values_and_defaults_unknown() {
+        use GameplayThrottleOverride::*;
+        for (mode, expected) in [(0, UseGlobal), (1, AlwaysAllow), (2, NeverAllow), (3, UseGlobal), (255, UseGlobal)] {
+            assert_eq!(gameplay_throttle_override_from_mode(mode), expected);
+        }
+    }
+
+    #[test]
+    fn per_game_snapshot_replaces_stale_games_and_live_edits_apply() {
+        use GameplayThrottleOverride::*;
+        let (a, b) = (4_000_000_071, 4_000_000_072);
+        set_per_game_gameplay_throttle(a, NeverAllow);
+        sync_per_game_gameplay_throttles(BTreeMap::from([(b, AlwaysAllow)]));
+        assert_eq!(per_game_gameplay_throttle(a), UseGlobal);
+        assert_eq!(per_game_gameplay_throttle(b), AlwaysAllow);
+        set_per_game_gameplay_throttle(b, NeverAllow);
+        assert_eq!(per_game_gameplay_throttle(b), NeverAllow);
+        set_per_game_gameplay_throttle(b, UseGlobal);
+        assert_eq!(per_game_gameplay_throttle(b), UseGlobal);
+    }
+
+    #[test]
+    fn per_game_gameplay_policy_wins_both_ways_for_admitted_transfer() {
+        use GameplayThrottleOverride::*;
+        let mut worker = WorkerThrottle::default();
+        for (global, ov, allowed) in [
+            (false, AlwaysAllow, true), (true, NeverAllow, false),
+            (false, UseGlobal, false), (true, UseGlobal, true),
+        ] {
+            let policy = ThrottlePolicy { allow_while_playing: global, ..Default::default() };
+            assert_eq!(evaluate_throttle(&policy, &worker.context(true, ov)).is_allowed(), allowed);
+        }
+    }
+
+    #[test]
+    fn switching_to_always_allow_does_not_resume_user_paused_download() {
+        use GameplayThrottleOverride::*;
+        let policy = ThrottlePolicy { allow_while_playing: false, ..Default::default() };
+        let mut worker = WorkerThrottle::default();
+        let p = depot::Progress::default();
+        let blocked = apply_throttle_to_progress(&p, &policy, &worker.context(true, NeverAllow));
+        assert!(!worker.transition(blocked, false, false, true));
+        assert!(worker.owns_pause);
+        worker.manual(false, true);
+        let allowed = apply_throttle_to_progress(&p, &policy, &worker.context(true, AlwaysAllow));
+        assert!(allowed.is_allowed());
+        assert!(!worker.transition(allowed, true, false, true));
+        assert!(p.paused.load(Ordering::Acquire));
     }
 
     #[test]

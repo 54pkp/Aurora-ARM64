@@ -32,11 +32,6 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-#[inline]
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
 /// Resolve friend status accent color: exact Steam Game Mode hex values
 /// (`#90ba3c` In-Game / `#57cbde` Online / `#898989` Offline) when `steam_skin`
 /// is active, or the untouched Aurora default theme color otherwise.
@@ -299,11 +294,7 @@ pub(super) fn pane_surfaces(steam_skin: bool) -> (egui::Color32, egui::Color32) 
 pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
     let clean = sanitize_display_text(raw);
     if hide_chat_previews && !clean.trim().is_empty() {
-        if is_zh_cn() {
-            "已隐藏消息内容".to_owned()
-        } else {
-            "Message preview hidden".to_owned()
-        }
+        i18n::t!("Message preview hidden").to_owned()
     } else {
         clean
     }
@@ -360,11 +351,7 @@ pub(super) fn send_guard_feedback(guard: SendGuard) -> Option<&'static str> {
     match guard {
         SendGuard::Ready => None,
         SendGuard::Offline => Some(i18n::t!("You're offline")),
-        SendGuard::EmptyDraft => Some(if is_zh_cn() {
-            "请输入消息后再发送"
-        } else {
-            "Type a message before sending"
-        }),
+        SendGuard::EmptyDraft => Some(i18n::t!("Type a message before sending")),
     }
 }
 
@@ -1218,7 +1205,7 @@ mod tests {
         assert_eq!(evaluate_send_guard(true, ""), SendGuard::EmptyDraft);
         assert_eq!(evaluate_send_guard(true, "   \n\t "), SendGuard::EmptyDraft);
         assert_eq!(evaluate_send_guard(true, "\0\x07\u{202E}"), SendGuard::EmptyDraft);
-        assert!(send_guard_feedback(SendGuard::EmptyDraft).is_some_and(|msg| !msg.is_empty()));
+        assert_eq!(send_guard_feedback(SendGuard::EmptyDraft), Some(i18n::t!("Type a message before sending")));
         assert_eq!(evaluate_send_guard(true, "hi"), SendGuard::Ready);
         assert_eq!(send_guard_feedback(SendGuard::Ready), None);
 
@@ -1226,7 +1213,7 @@ mod tests {
         let redacted = preview_text("Secret invite code 1234", true);
         assert!(!redacted.contains("Secret"));
         assert!(!redacted.contains("1234"));
-        assert!(!redacted.is_empty());
+        assert_eq!(redacted, i18n::t!("Message preview hidden"));
         assert_eq!(preview_text("   ", true), "   ");
         assert_eq!(preview_text("hello\0world", false), "helloworld");
 

@@ -126,10 +126,6 @@ struct StageReview {
     shown_at: Option<u64>,
 }
 
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
 pub(super) fn is_npu_protected(name: &str) -> bool {
     staging::is_npu_locked(name)
 }
@@ -158,9 +154,10 @@ pub(super) fn plugin_can_load(plugin: &str) -> bool {
     lock_health_guard().can_load(plugin)
 }
 
-/// Returns the actionable quarantine notice for `plugin`, if quarantined.
+/// Returns the localized actionable quarantine notice for `plugin`, if quarantined.
 pub(super) fn plugin_quarantine_notice(plugin: &str) -> Option<&'static str> {
-    lock_health_guard().quarantine_notice(plugin)
+    let key = lock_health_guard().quarantine_notice(plugin)?;
+    Some(i18n::tr(key))
 }
 
 /// Clear quarantine and fault history for `plugin` after an explicit manual
@@ -2157,24 +2154,15 @@ impl Management {
                 }
                 let health = lock_health_guard().health(&plugin_name);
                 if health.quarantined && !is_npu_protected(&plugin_name) {
-                    let badge = if is_zh_cn() {
-                        format!(
-                            "健康隔离中（{}次异常退出）：{}",
-                            health.crashes_in_window,
-                            health.notice.unwrap_or(super::health_guard::QUARANTINE_NOTICE_ZH)
-                        )
-                    } else {
-                        format!(
-                            "Quarantined ({} crashes in window): plugin loading paused to protect UI.",
-                            health.crashes_in_window
-                        )
-                    };
-                    rows.note(&badge);
-                    let reset_label = if is_zh_cn() {
-                        "解除隔离并重置健康状态"
-                    } else {
-                        "Reset quarantine & retry"
-                    };
+                    let notice = health.notice.map(i18n::tr).unwrap_or_else(|| {
+                        t!("This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually.")
+                    });
+                    rows.note(&t!(
+                        "Quarantined ({count} crashes in window): {notice}",
+                        count = health.crashes_in_window,
+                        notice = notice,
+                    ));
+                    let reset_label = t!("Reset quarantine & retry");
                     if rows.button(
                         qa_id("decky-health-reset-detail").with(&plugin_name),
                         icons::REFRESH,
@@ -2186,18 +2174,11 @@ impl Management {
                         return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
                     }
                 } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
-                    let info = if is_zh_cn() {
-                        format!(
-                            "近期健康计数：异常退出 {} 次 · RPC 超时 {} 次",
-                            health.crashes_in_window, health.rpc_timeouts_in_window
-                        )
-                    } else {
-                        format!(
-                            "Recent health faults: {} crashes · {} RPC timeouts",
-                            health.crashes_in_window, health.rpc_timeouts_in_window
-                        )
-                    };
-                    rows.note(&info);
+                    rows.note(&t!(
+                        "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
+                        crashes = health.crashes_in_window,
+                        timeouts = health.rpc_timeouts_in_window,
+                    ));
                 }
             }
             catalog.details(rows, index)
@@ -2212,18 +2193,12 @@ impl Management {
                     .collect()
             };
             if !quarantined.is_empty() {
-                let summary = if is_zh_cn() {
-                    format!("已隔离崩溃循环插件：{}", quarantined.join("、"))
-                } else {
-                    format!("Quarantined crash-loop plugins: {}", quarantined.join(", "))
-                };
-                rows.note(&summary);
+                rows.note(&t!(
+                    "Quarantined crash-loop plugins: {names}",
+                    names = quarantined.join(", "),
+                ));
                 for plugin_name in quarantined {
-                    let reset_label = if is_zh_cn() {
-                        format!("解除隔离：{plugin_name}")
-                    } else {
-                        format!("Reset quarantine: {plugin_name}")
-                    };
+                    let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
                     if rows.button(
                         qa_id("decky-health-reset-list").with(&plugin_name),
                         icons::REFRESH,
@@ -3313,7 +3288,11 @@ mod health_and_rollback_tests {
         assert!(quarantined.quarantined);
         assert_eq!(
             quarantined.notice,
-            Some(super::super::health_guard::QUARANTINE_NOTICE_ZH)
+            Some(super::super::health_guard::QUARANTINE_NOTICE_KEY)
+        );
+        assert_eq!(
+            plugin_quarantine_notice("Crashy"),
+            Some(t!("This plugin exited abnormally multiple times and loading is paused to protect the UI. You can reset and retry manually."))
         );
         assert!(page.is_plugin_quarantined("Crashy"));
         // Runtime crashes recorded directly via `record_runtime_crash` are visible

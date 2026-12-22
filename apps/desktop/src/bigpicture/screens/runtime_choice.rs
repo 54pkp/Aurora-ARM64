@@ -10,20 +10,19 @@ use local::compat::{self, CompatTool};
 use local::odin_storage::{self, LibraryId, StorageError};
 use std::path::{Path, PathBuf};
 
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
-fn tr_bilingual(zh: &'static str, en: &'static str) -> &'static str {
-    if is_zh_cn() { zh } else { en }
-}
-
 const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
     DeviceEmulationPreset::NativeOdin3,
     DeviceEmulationPreset::SteamDeckOled,
     DeviceEmulationPreset::SteamDeckLcd,
     DeviceEmulationPreset::GenericLinuxHandheld,
 ];
+
+fn device_emulation_notes(preset: DeviceEmulationPreset) -> [Option<&'static str>; 2] {
+    [
+        Some(t!("Per-game handheld identity override (saved in Aurora JSON only; never modifies Steam VDF and preserves Auto-HDR/LSFG/Vela settings).")),
+        (preset == DeviceEmulationPreset::Custom).then(|| t!("This game currently uses a custom device emulation policy; choosing a preset below replaces it.")),
+    ]
+}
 
 pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str {
     match preset {
@@ -597,25 +596,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             picker.emulation = device_emulation::effective_policy(id).preset;
             *y += 12.0 * f.s;
             heading(ui, f, y, t!("Device emulation preset"));
-            note(
-                ui,
-                f,
-                y,
-                tr_bilingual(
-                    "按游戏独立模拟掌机身份（仅保存在 Aurora 本地 JSON，不修改 Steam VDF，保留 Auto-HDR/LSFG/Vela 图形设置）。",
-                    "Per-game handheld identity override (saved in Aurora JSON only; never modifies Steam VDF and preserves Auto-HDR/LSFG/Vela settings).",
-                ),
-            );
-            if picker.emulation == DeviceEmulationPreset::Custom {
-                note(
-                    ui,
-                    f,
-                    y,
-                    tr_bilingual(
-                        "当前游戏正在使用自定义设备模拟预设；选择下方任一预设将切换为对应配置。",
-                        "This game currently uses a custom device emulation policy; choosing a preset below replaces it.",
-                    ),
-                );
+            for text in device_emulation_notes(picker.emulation).into_iter().flatten() {
+                note(ui, f, y, text);
             }
             for preset in SELECTABLE_DEVICE_PRESETS {
                 let selected = picker.emulation == preset;
@@ -816,6 +798,12 @@ mod tests {
             t!("Generic Linux handheld")
         );
         assert_eq!(device_preset_label(DeviceEmulationPreset::Custom), t!("Custom"));
+        let [base, custom] = device_emulation_notes(DeviceEmulationPreset::Custom);
+        assert_eq!(base, Some(t!("Per-game handheld identity override (saved in Aurora JSON only; never modifies Steam VDF and preserves Auto-HDR/LSFG/Vela settings).")));
+        assert_eq!(custom, Some(t!("This game currently uses a custom device emulation policy; choosing a preset below replaces it.")));
+        for preset in SELECTABLE_DEVICE_PRESETS {
+            assert_eq!(device_emulation_notes(preset), [base, None]);
+        }
     }
 
     #[test]

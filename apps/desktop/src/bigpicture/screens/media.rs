@@ -674,6 +674,7 @@ fn extract_or_load_clip_thumbnail(
 enum ClipPlayer {
     Mpv(PathBuf),
     GstPlay(PathBuf),
+    Ffplay(PathBuf),
 }
 
 fn find_executable(binary: &str) -> Option<PathBuf> {
@@ -701,9 +702,14 @@ fn find_executable(binary: &str) -> Option<PathBuf> {
 }
 
 fn find_clip_player() -> Option<ClipPlayer> {
-    find_executable("mpv")
+    find_clip_player_with(find_executable)
+}
+
+fn find_clip_player_with(mut find: impl FnMut(&str) -> Option<PathBuf>) -> Option<ClipPlayer> {
+    find("mpv")
         .map(ClipPlayer::Mpv)
-        .or_else(|| find_executable("gst-play-1.0").map(ClipPlayer::GstPlay))
+        .or_else(|| find("gst-play-1.0").map(ClipPlayer::GstPlay))
+        .or_else(|| find("ffplay").map(ClipPlayer::Ffplay))
 }
 
 fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::process::Command {
@@ -719,22 +725,49 @@ fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::proc
             cmd.arg("--interactive").arg(clip_path);
             cmd
         }
+        ClipPlayer::Ffplay(bin) => {
+            let mut cmd = recording::media_command(bin);
+            cmd.args(["-fs", "-autoexit", "-loglevel", "error", "--"]).arg(clip_path);
+            cmd
+        }
+    }
+}
+
+fn missing_clip_player_message() -> &'static str {
+    t!("No local video player found (install mpv, gst-play-1.0, or ffplay)")
+}
+
+fn ffplay_reported_error(mut stderr: impl std::io::Read) -> std::io::Result<bool> {
+    let mut buf = [0; 1024];
+    let mut error = false;
+    loop {
+        let n = match stderr.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 { return Ok(error); }
+        error |= buf[..n].iter().any(|b| !b.is_ascii_whitespace());
     }
 }
 
 fn launch_clip_playback_blocking(clip_path: &Path) -> Result<(), &'static str> {
     let validated = recording::validate_clip_source_no_symlinks(clip_path)
         .map_err(|_| t!("This video can't be played"))?;
-    let Some(player) = find_clip_player() else {
-        return Err(t!("This video can't be played"));
+    let player = find_clip_player().ok_or_else(missing_clip_player_message)?;
+    let mut cmd = build_clip_player_command(&player, &validated);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    let ok = match player {
+        ClipPlayer::Ffplay(_) => {
+            // ffplay can exit 0 even for a demux/decode failure. Drain its
+            // error-only stream on this blocking worker; do not retain or display paths.
+            let mut child = cmd.stderr(std::process::Stdio::piped()).spawn()
+                .map_err(|_| t!("This video can't be played"))?;
+            let clean = child.stderr.take().is_some_and(|stderr| matches!(ffplay_reported_error(stderr), Ok(false)));
+            child.wait().is_ok_and(|s| s.success()) && clean
+        }
+        _ => cmd.stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()),
     };
-    let status = build_clip_player_command(&player, &validated)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|_| t!("This video can't be played"))?;
-    if status.success() {
+    if ok {
         Ok(())
     } else {
         Err(t!("This video can't be played"))
@@ -1240,7 +1273,17 @@ impl TrimModalState {
     }
 }
 
-type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>)>>;
+type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>, bool)>>;
+
+// Match the full path in the filtered, rebuilt album. Basenames can collide
+// between the screenshot and recordings directories. A miss is one-shot too.
+fn take_clip_focus_index(
+    target: &mut Option<PathBuf>,
+    mut paths: impl Iterator<Item = Option<PathBuf>>,
+) -> Option<usize> {
+    let want = target.take()?;
+    paths.position(|path| path.as_deref() == Some(want.as_path()))
+}
 
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
@@ -1262,6 +1305,7 @@ pub(in crate::bigpicture) struct Gallery {
     confirm: Option<ConfirmState>,
     trim: Option<TrimModalState>,
     filter_dropdown_open: bool,
+    pending_focus_clip: Option<PathBuf>,
     pending_clip_op: Option<oneshot::Receiver<Result<Option<PathBuf>, &'static str>>>,
     pending_playback: Option<(Id, oneshot::Receiver<Result<(), &'static str>>)>,
     pub(in crate::bigpicture) step: i8,
@@ -1545,6 +1589,25 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
+    fn clip_saved(&mut self, path: PathBuf, game: AppId) {
+        self.refresh = true;
+        if self.shared || self.scope.as_ref().is_none_or(|(_, app, _)| *app != game) {
+            return;
+        }
+        if path.file_name().and_then(|n| n.to_str())
+            .and_then(local::media_manager::parse_aurora_recording_filename)
+            .is_none_or(|(app, _)| app != Some(game))
+        {
+            return;
+        }
+        if self.tab == MediaTab::Screenshots {
+            self.tab = MediaTab::Clips;
+        }
+        // Ignore a scan started before the save and scan the new file's scope.
+        self.pending = None;
+        self.pending_focus_clip = Some(path);
+    }
+
     fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
         if let Some(target) = self.pending_focus.take() {
             restore_focus(focus, target);
@@ -1559,6 +1622,7 @@ impl Gallery {
         self.pending_focus = None;
         self.confirm = None;
         self.trim = None;
+        self.pending_focus_clip = None;
         self.pending_clip_op = None;
         self.pending_playback = None;
         self.select_index = None;
@@ -1632,13 +1696,30 @@ impl Gallery {
             self.trim = None;
             sort_changed = true;
         }
+        if tab_changed || sort_changed {
+            // A prior scan must not override a more recent controller choice.
+            self.pending = None;
+            self.pending_focus_clip = None;
+        }
         let shared = self.shared;
         let tab = self.tab;
         let order = self.sort;
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return,
-                Ok(Ok(Some((album, image)))) => {
+                Ok(Ok(Some((album, image, focus_new_clip)))) => {
+                    if focus_new_clip && !tab_changed && !sort_changed && self.step == 0
+                        && self.page_step == 0 && self.select_index.is_none()
+                        && !self.fullscreen && !self.filter_dropdown_open
+                        && self.confirm.is_none() && self.trim.is_none()
+                    {
+                        self.pending_focus = Some(if is_steam_skin(ctx) {
+                            steam_tile_id(album.at)
+                        } else {
+                            shot_focus_id()
+                        });
+                        ctx.request_repaint();
+                    }
                     self.failed = false;
                     self.album = Some(album);
                     match image {
@@ -1710,6 +1791,9 @@ impl Gallery {
                 (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
             })
         };
+        let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
+            !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
+        });
         let root = root.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
@@ -1726,15 +1810,22 @@ impl Gallery {
             let result = album.map(|a| {
                 a.map(|mut a| {
                     let base = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
-                    a.at = if let Some(target_idx) = select_index {
+                    let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)));
+                    a.at = if let Some(i) = wanted {
+                        i
+                    } else if let Some(target_idx) = select_index {
                         target_idx.min(a.names.len().saturating_sub(1))
                     } else if page_step != 0 {
                         step_page(base, a.names.len(), PAGE_SIZE, page_step)
                     } else {
                         base
                     };
+                    let target_path = wanted.and_then(|i| a.entry_path(i));
                     let image = a.load_current();
-                    (a, image)
+                    // load_current can remove a disappearing file and pick its neighbour.
+                    let focus_new_clip = target_path.is_some() && a.inspected.is_some()
+                        && a.entry_path(a.at) == target_path;
+                    (a, image, focus_new_clip)
                 })
             });
             if tx.send(result).is_ok() {
@@ -1758,9 +1849,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if let Some(rx) = &mut bp.media.pending_clip_op {
         match rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
-            Ok(Ok(Some(_path))) => {
+            Ok(Ok(Some(path))) => {
                 bp.media.pending_clip_op = None;
-                bp.media.refresh = true;
+                bp.media.clip_saved(path, id);
                 f.app.toast(f.now, t!("Clip saved locally"), "");
                 ui.ctx().request_repaint();
             }
@@ -1791,8 +1882,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     };
     if let Some(outcome) = completed_save {
         match outcome {
-            Ok(_path) => {
-                bp.media.refresh = true;
+            Ok(path) => {
+                bp.media.clip_saved(path, id);
                 f.app.toast(f.now, t!("Clip saved locally"), "");
             }
             Err(err_msg) => {
@@ -3956,6 +4047,71 @@ mod tests {
         std::fs::write(&outside, b"outside").unwrap();
         std::os::unix::fs::symlink(&outside, &p).unwrap();
         assert!(clip_thumbnail_cache_path(&cache_dir, s1).is_none());
+    }
+
+    #[test]
+    fn clip_player_priority_includes_ffplay_last() {
+        let available = |names: &[&str]| find_clip_player_with(|name| {
+            names.contains(&name).then(|| PathBuf::from(name))
+        });
+        assert_eq!(available(&["ffplay", "gst-play-1.0", "mpv"]), Some(ClipPlayer::Mpv("mpv".into())));
+        assert_eq!(available(&["ffplay", "gst-play-1.0"]), Some(ClipPlayer::GstPlay("gst-play-1.0".into())));
+        assert_eq!(available(&["ffplay"]), Some(ClipPlayer::Ffplay("ffplay".into())));
+        assert_eq!(available(&[]), None);
+    }
+
+    #[test]
+    fn ffplay_argv_keeps_one_literal_clip_after_option_terminator() {
+        let clip = Path::new("-clip with spaces.mp4");
+        let cmd = build_clip_player_command(&ClipPlayer::Ffplay("ffplay".into()), clip);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-fs", "-autoexit", "-loglevel", "error", "--", "-clip with spaces.mp4"]);
+    }
+
+    #[test]
+    fn ffplay_error_stream_catches_zero_exit_decode_failure() {
+        assert!(!ffplay_reported_error(&b"\r\n"[..]).unwrap());
+        let mut stderr = vec![b' '; 3000];
+        stderr.extend_from_slice(b"Invalid data found when processing input\n");
+        assert!(ffplay_reported_error(&stderr[..]).unwrap());
+    }
+
+    #[test]
+    fn no_player_reports_install_hint_not_corrupt_file_error() {
+        assert_eq!(missing_clip_player_message(), t!("No local video player found (install mpv, gst-play-1.0, or ffplay)"));
+        assert_ne!(missing_clip_player_message(), t!("This video can't be played"));
+    }
+
+    #[test]
+    fn current_game_save_and_trim_queue_focus_but_other_scopes_do_not() {
+        let mut gallery = Gallery {
+            scope: Some((1, 42, PathBuf::from("/synthetic"))),
+            tab: MediaTab::Screenshots,
+            ..Gallery::default()
+        };
+        for name in ["aurora_clip_42_100.mp4", "aurora_clip_42_100_trim_1_2.mp4"] {
+            let path = PathBuf::from("/recordings").join(name);
+            gallery.clip_saved(path.clone(), 42);
+            assert_eq!(gallery.tab, MediaTab::Clips);
+            assert_eq!(gallery.pending_focus_clip.take(), Some(path));
+        }
+        gallery.clip_saved("/recordings/aurora_clip_77_200.mp4".into(), 42);
+        assert!(gallery.pending_focus_clip.is_none());
+        gallery.shared = true;
+        gallery.clip_saved("/recordings/aurora_clip_42_100.mp4".into(), 42);
+        assert!(gallery.pending_focus_clip.is_none());
+    }
+
+    #[test]
+    fn new_clip_focus_matches_full_path_only_once_after_reordering() {
+        let mut pending = Some(PathBuf::from("/recordings/new.mp4"));
+        let paths = || ["/other/new.mp4", "/recordings/old.mp4", "/recordings/new.mp4"]
+            .into_iter().map(|p| Some(PathBuf::from(p)));
+        assert_eq!(take_clip_focus_index(&mut pending, paths()), Some(2));
+        assert_eq!(take_clip_focus_index(&mut pending, paths()), None);
+        pending = Some(PathBuf::from("/foreign/new.mp4"));
+        assert_eq!(take_clip_focus_index(&mut pending, paths()), None);
+        assert!(pending.is_none());
     }
 
     #[test]

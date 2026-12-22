@@ -91,11 +91,23 @@ test("the declared loopback URL uses the host bridge lifecycle", () => {
   assert.throws(() => socket.send("after close"), {name: "InvalidStateError"});
 });
 
+test("literal Wine Cellar aliases choose the unchanged declared endpoint only", () => {
+  for (const alias of ["ws://127.0.0.1:8887", "ws://127.0.0.1:8887/"]) {
+    const {scope, calls} = fixture();
+    new scope.WebSocket(alias);
+    assert.deepEqual(calls.open, [[1, "ws://localhost:8887/"]]);
+    const other = fixture({url: "ws://localhost:9999/", readOnly: true});
+    new other.scope.WebSocket(alias);
+    assert.deepEqual(other.calls.open, []);
+  }
+});
+
 test("only the exact declared URL reaches the host; everything else stays isolated", () => {
   const {scope, calls, controller, drain, advance} = fixture();
   for (const url of [
     "ws://localhost:8888/",
-    "ws://127.0.0.1:8887/",
+    "ws://127.0.0.1:8887/path", "ws://127.0.0.1:08887/", "ws://127.1:8887/",
+    "ws://127.0.0.1:8887/?", "ws://127.0.0.1:8887/#", "wss://127.0.0.1:8887/",
     "ws://localhost:8887/path",
     "ws://localhost:8887/?x=1",
     "ws://localhost:8887/#frag",

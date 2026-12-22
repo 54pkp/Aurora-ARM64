@@ -58,7 +58,10 @@ export function installTransport(global, warn, bridge = null) {
       // only a lookup key for that declaration; it can never choose a target.
       // Match the raw spelling too: URL normalization would otherwise accept
       // case/leading-zero variants that the host declaration rejects.
-      const exactLocalMatch = Boolean(localUrl && (raw === localUrl || raw === localUrl.replace(/\/$/, "")));
+      const wineAlias = localUrl === "ws://localhost:8887/" &&
+        (raw === "ws://127.0.0.1:8887" || raw === "ws://127.0.0.1:8887/");
+      const exactLocalMatch = Boolean(localUrl &&
+        (wineAlias || raw === localUrl || raw === localUrl.replace(/\/$/, "")));
       const loopbackProxyMatch = Boolean(allowLoopbackProxy && isAllowedLoopbackWsUrl(raw, parsed));
       if (bridge && (exactLocalMatch || loopbackProxyMatch)) {
         this.#mode = "bridge";
@@ -72,7 +75,7 @@ export function installTransport(global, warn, bridge = null) {
           dispose: () => this.#dispose(),
         });
         try {
-          bridge.open(this.#id, parsed.href);
+          bridge.open(this.#id, exactLocalMatch ? localUrl : parsed.href);
         } catch {
           this.#timer = global.setTimeout(() => this.#fail(1006), 0);
         }

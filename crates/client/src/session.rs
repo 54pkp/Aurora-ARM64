@@ -5736,7 +5736,8 @@ impl Online {
         }
         let was_owned = self.throttle.owns_pause;
         let online = self.link == Link::Online;
-        if self.throttle.apply(p, playing, crate::download::GameplayThrottleOverride::UseGlobal,
+        let per_game = crate::download::per_game_gameplay_throttle(id);
+        if self.throttle.apply(p, playing, per_game,
             self.auto_paused, online)
         {
             self.auto_paused = false;

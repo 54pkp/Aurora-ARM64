@@ -731,6 +731,31 @@ fn load_gyro_bias_from_path(path: &std::path::Path) -> gyro::GyroBias {
         .unwrap_or_default()
 }
 
+fn gyro_config_lock() -> &'static Mutex<gyro::GyroConfig> {
+    static CONFIG: OnceLock<Mutex<gyro::GyroConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| Mutex::new(gyro::load_config(&crate::store::config_dir().join("gyro_config.json"))))
+}
+
+/// The shared, bounded gyro mapping; independent of the controller's motion-enable switch.
+pub fn gyro_config() -> gyro::GyroConfig {
+    *gyro_config_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Atomically replace the Aurora-private configuration, then publish it to the pollers.
+pub fn reload_gyro_config(cfg: gyro::GyroConfig) -> std::io::Result<()> {
+    // Serialize writers without holding the pollers' snapshot lock across disk I/O.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _writing = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = cfg.clamped();
+    let active = gyro_config_lock();
+    if !cfg.behavior.is_enabled() {
+        *active.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+    gyro::save_config(&crate::store::config_dir().join("gyro_config.json"), cfg)?;
+    *active.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+    Ok(())
+}
+
 fn gyro_bias_lock() -> &'static Mutex<gyro::GyroBias> {
     static STORE: OnceLock<Mutex<gyro::GyroBias>> = OnceLock::new();
     STORE.get_or_init(|| {
@@ -1039,8 +1064,63 @@ fn build_live_input_runtime(
     }
 }
 
+/// A real angular velocity frame, not a synthesized zero from an absent IMU.
+#[derive(Clone, Copy)]
+struct GyroPadFrame {
+    config: gyro::GyroConfig,
+    corrected_deg_s: [f32; 3],
+    touch: bool,
+}
+
+impl GyroPadFrame {
+    fn capture(
+        enabled: bool, raw_deg_s: Option<[f32; 3]>, bias: gyro::GyroBias, touch: bool,
+        game: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    ) -> Option<Self> {
+        if !enabled { return None; }
+        let rate = raw_deg_s.filter(|r| r.iter().all(|x| x.is_finite()))?;
+        let mut config = gyro_config();
+        if !config.behavior.is_enabled() { return None; }
+        if let Some(g) = game {
+            use crate::input_config::GyroBehaviorMode;
+            config.behavior = match g.gyro_behavior {
+                GyroBehaviorMode::Off => return None,
+                GyroBehaviorMode::AsRightStick => gyro::GyroBehavior::AsRightStick,
+                GyroBehaviorMode::AsMouse => gyro::GyroBehavior::AsMouse,
+            };
+        }
+        Some(Self { config, corrected_deg_s: apply_gyro_bias(rate, bias), touch })
+    }
+
+    fn apply(self, live: &mut LiveInput) {
+        // No configured physical binding exists for ButtonHold; never invent one.
+        let trigger = gyro::GyroTriggerState::from_live_input(live, self.touch, 0);
+        let processor = gyro::GyroProcessor::new(self.config, true);
+        match processor.step(self.corrected_deg_s, trigger, 0.0) {
+            gyro::GyroOutput::RightStick { x, y } => {
+                live.rx = (live.rx + x).clamp(-1.0, 1.0);
+                live.ry = (live.ry + y).clamp(-1.0, 1.0);
+            }
+            gyro::GyroOutput::LeftStick { x, y } => {
+                live.lx = (live.lx + x).clamp(-1.0, 1.0);
+                live.ly = (live.ly + y).clamp(-1.0, 1.0);
+            }
+            gyro::GyroOutput::Dpad(dpad) => {
+                // Physical directions win on their own axis.
+                let bits = dpad.to_xinput_bits();
+                if live.buttons & 0x03 == 0 { live.buttons |= bits & 0x03; }
+                if live.buttons & 0x0c == 0 { live.buttons |= bits & 0x0c; }
+            }
+            // A gamepad report has no mouse channel. Do not inject system input.
+            gyro::GyroOutput::Inactive | gyro::GyroOutput::NoImuSensor
+                | gyro::GyroOutput::MouseDelta { .. } => {}
+        }
+    }
+}
+
 /// Build a [`crate::vpad::VirtualPadState`] applying calibration, ergonomics stick curves,
 /// dual-stage triggers, and per-game back-paddle remapping.
+#[allow(clippy::too_many_arguments)]
 fn build_virtual_pad_state(
     buttons: u16,
     paddles: [bool; 4],
@@ -1049,6 +1129,7 @@ fn build_virtual_pad_state(
     cal: &PadCalibration,
     ergo: &haptics::ControllerErgonomicsProfile,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    gyro_frame: Option<GyroPadFrame>,
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
     let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
@@ -1068,8 +1149,15 @@ fn build_virtual_pad_state(
     let rt = apply_trigger_ergonomics(raw_rt, c.trigger_threshold, ergo.right_trigger, game_trig);
     let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let (buttons, lx, ly, rx, ry) = if let Some(frame) = gyro_frame.filter(|_| c.gyro_enabled) {
+        let mut live = LiveInput { buttons: mapped_buttons, paddles, lt, rt, lx, ly, rx, ry, ..Default::default() };
+        frame.apply(&mut live);
+        (live.buttons, live.lx, live.ly, live.rx, live.ry)
+    } else {
+        (mapped_buttons, lx, ly, rx, ry)
+    };
     crate::vpad::VirtualPadState {
-        buttons: mapped_buttons,
+        buttons,
         lx: to_i16(lx),
         ly: to_i16(ly),
         rx: to_i16(rx),
@@ -2278,6 +2366,9 @@ mod platform {
                     &pad_cal,
                     &ergo,
                     game_cfg.as_ref(),
+                    super::GyroPadFrame::capture(pad_cal.gyro_enabled,
+                        motion.map(|(_, rate)| rate.map(f32::to_degrees)),
+                        gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()),
                 );
                 vstate.buttons |= r5_mask;
                 let raw_state = {
@@ -2295,8 +2386,9 @@ mod platform {
                         device_id: o.id,
                         ..Default::default()
                     };
-                    if let Some((accel, gyro)) = motion {
-                        st.set_motion(accel, super::apply_gyro_bias(gyro, gyro_bias));
+                    if pad_cal.gyro_enabled && let Some((accel, gyro)) = motion {
+                        let corrected = super::apply_gyro_bias(gyro.map(f32::to_degrees), gyro_bias);
+                        st.set_motion(accel, corrected.map(f32::to_radians));
                     }
                     st
                 };
@@ -2401,6 +2493,10 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
+                        Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
+                        frame.apply(&mut live);
+                    }
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
@@ -3626,6 +3722,12 @@ mod platform {
                             &pad_cal,
                             &ergo,
                             game_cfg.as_ref(),
+                            super::GyroPadFrame::capture(pad_cal.gyro_enabled,
+                                motion.map(|(_, rate)| rate.map(f32::to_degrees)).or_else(|| {
+                                    imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
+                                        .map(|(_, rate)| rate)
+                                }),
+                                gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()),
                         );
                         vstate.buttons |= r5_mask;
                         if let Err(e) = vp.update(vstate) {
@@ -3691,6 +3793,10 @@ mod platform {
                         gyro_bias,
                         game_cfg.as_ref(),
                     );
+                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
+                        Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
+                        frame.apply(&mut live);
+                    }
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     let slot = (slot_idx < 4).then(|| {
@@ -4554,6 +4660,10 @@ mod platform {
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
+                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
+                        Some(live.raw_gyro), gyro_bias, false, game_cfg.as_ref()) {
+                        frame.apply(&mut live);
+                    }
                     live.gyro = live.gyro.map(f32::to_radians);
                     list.push(DetectedController {
                         id: bound
@@ -5334,6 +5444,7 @@ mod tests {
             &cal,
             &ergo,
             Some(&game_cfg),
+            None,
         );
         assert_eq!(vstate.buttons, 0x1000 | 0x4000);
         assert!(vstate.lx > vstate.rx && vstate.rx > 0);
@@ -5377,6 +5488,31 @@ mod tests {
         assert_eq!(rank_unknown, usize::MAX);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gamepad_gyro_sticks_dpad_and_neutral_gates() {
+        use gyro::{GyroActivation, GyroBehavior, GyroConfig};
+        let sample = |behavior, activation| GyroPadFrame {
+            config: GyroConfig { behavior, activation, deadzone_deg_s: 0.0, ..Default::default() },
+            corrected_deg_s: [0.0, -90.0, 0.0], touch: false,
+        };
+        let pad = |enabled, frame, buttons| build_virtual_pad_state(
+            buttons, [false; 4], [0, 0, 20_000, 0], [0; 2],
+            &PadCalibration { gyro_enabled: enabled, ..Default::default() },
+            &haptics::ControllerErgonomicsProfile::default(), None, frame,
+        );
+        let base = pad(true, None, 0);
+        let right = sample(GyroBehavior::AsRightStick, GyroActivation::AlwaysOn);
+        assert_eq!(pad(true, Some(right), 0).rx, i16::MAX);
+        assert_eq!(pad(false, Some(right), 0).rx, base.rx);
+        assert_eq!(pad(true, Some(sample(GyroBehavior::Off, GyroActivation::AlwaysOn)), 0).rx, base.rx);
+        assert_eq!(pad(true, Some(sample(GyroBehavior::AsRightStick, GyroActivation::LeftTriggerPull)), 0).rx, base.rx);
+        assert_eq!(pad(true, Some(sample(GyroBehavior::AsLeftStick, GyroActivation::AlwaysOn)), 0).lx, i16::MAX);
+        let dpad = sample(GyroBehavior::AsDpad, GyroActivation::AlwaysOn);
+        assert_eq!(pad(true, Some(dpad), 0x1000).buttons, 0x1008);
+        assert_eq!(pad(true, Some(dpad), 0x1004).buttons, 0x1004);
+        assert!(GyroPadFrame::capture(true, None, gyro::GyroBias::default(), false, None).is_none());
     }
 
     #[test]

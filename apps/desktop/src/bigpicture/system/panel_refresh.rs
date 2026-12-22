@@ -698,26 +698,46 @@ fn spawn_background_refresh_probe(store: &'static Mutex<PanelRefreshStore>) {
 /// `120 Hz` immediately after a `60 Hz`-overridden game exits).
 #[cfg(target_os = "linux")]
 pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) {
-    let target = PanelRefreshStore::global()
-        .lock()
-        .ok()
-        .and_then(|mut store| store.observe_active_game(active_app));
-    if target.is_some() {
+    if client::store::preview_root().is_some()
+        || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1")
+    { return; }
+    let transition = PanelRefreshStore::global().lock().ok().and_then(|mut store| {
+        let from = store.last_active_app;
+        store.observe_active_game(active_app).map(|rate| (from, rate))
+    });
+    if let Some((from, expected)) = transition {
+        tracing::info!(from_app = ?from, to_app = ?active_app, target_hz = expected.as_hz(),
+            "panel refresh transition queued");
         let _ = std::thread::Builder::new()
             .name("aurora-panel-refresh".to_owned())
-            .spawn(|| {
-                // Serialize actual output commands without ever blocking the UI. A
-                // worker queued by an exited game must not restore its old mode.
+            .spawn(move || {
+                // Serialize mode changes. Drop a superseded event rather than
+                // writing it after another game has already been selected.
                 static APPLY: Mutex<()> = Mutex::new(());
                 let _writer = APPLY.lock().unwrap_or_else(|e| e.into_inner());
                 let rate = {
                     let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+                    // A -> B -> C can leave B and C with equal rates and only
+                    // one queued worker. Always converge on C in that case.
                     store.effective_rate(store.last_active_app)
                 };
-                if let Err(err) = apply_odin3_refresh_rate(rate) {
-                    tracing::warn!("panel refresh {rate} not confirmed: {err}");
+                match probe_live_odin3_refresh_rate() {
+                    Some(live) if live == rate => {
+                        tracing::info!(target_hz = rate.as_hz(), "panel already at requested mode");
+                        return;
+                    }
+                    Some(_) => {}
+                    None => {
+                        tracing::warn!("panel refresh skipped: DSI-1 mode unavailable");
+                        return;
+                    }
                 }
-            });
+                match apply_odin3_refresh_rate(rate) {
+                    Ok(()) if probe_live_odin3_refresh_rate() == Some(rate) =>
+                        tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
+                    _ => tracing::warn!(target_hz = rate.as_hz(), "panel refresh not confirmed"),
+                }
+            }).map_err(|err| tracing::warn!(%err, "could not start panel refresh worker"));
     }
 }
 
@@ -971,6 +991,21 @@ mod tests {
 #[cfg(test)]
 mod w21_refresh_tests {
     use super::*;
+    #[test]
+    fn switching_to_an_unconfigured_game_restores_baseline_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PanelRefreshStore::load_or_init_from_path(
+            dir.path().join("panel_refresh.json"), || Some(OdinRefreshRate::Hz120),
+        );
+        store.set_game_override(24, OdinRefreshRate::Hz60).unwrap();
+        assert_eq!(store.observe_active_game(Some(24)), Some(OdinRefreshRate::Hz60));
+        assert_eq!(store.observe_active_game(Some(25)), Some(OdinRefreshRate::Hz120));
+        assert_eq!(store.observe_active_game(None), None);
+        assert_eq!(store.current_target_rate(), OdinRefreshRate::Hz120);
+        // Do not synthesize custom modes missing from the calibrated panel contract.
+        assert_eq!(OdinRefreshRate::from_hz(90), None);
+    }
+
     #[test]
     fn require_one_positive_sway_receipt() {
         assert!(sway_mode_accepted(br#"[{"success":true}]"#));

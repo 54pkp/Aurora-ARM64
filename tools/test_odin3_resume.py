@@ -89,10 +89,18 @@ pub mod perf_profile {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PowerProfilePreset {
+        Eco,
+        Balanced,
+        Performance,
+    }
+
     #[derive(Clone, Default)]
     pub struct PerformanceProfile {
         pub manual_gpu_clock_mhz: Option<u16>,
         pub cpu_lavd: Option<bool>,
+        pub armada_power_profile: Option<PowerProfilePreset>,
     }
 
     #[derive(Clone, Default)]

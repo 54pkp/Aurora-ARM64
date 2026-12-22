@@ -82,6 +82,7 @@ pub(super) enum Notice {
     Ask(Review),
     Expired(u64),
     Warning(bool),
+    DeclaredBridgeOff,
     SaveFailed(u64),
     Bridge(BridgeStatus),
     Keyboard(Value),
@@ -729,6 +730,9 @@ impl Host {
                     self.reviews.push_back(r);
                 }
                 Notice::Expired(id) => self.reviews.retain(|r| r.id != id),
+                // Show the existing separate-connection boundary without suggesting
+                // that the backend's identity failed verification or that access was granted.
+                Notice::DeclaredBridgeOff => self.socket_warning = true,
                 Notice::Warning(socket) => {
                     self.socket_warning |= socket;
                     self.warning = true;
@@ -1521,6 +1525,16 @@ mod tests {
             assert!(host.warning); // A bridge status cannot clear unrelated warnings.
             assert_eq!(host.bridge, Some(status));
         }
+    }
+
+    #[test]
+    fn declared_bridge_off_shows_a_boundary_not_a_grant_or_verification_failure() {
+        let (mut host, events, _actions) = harness();
+        assert!(events.try_send(Notice::DeclaredBridgeOff).is_ok());
+        let _ = host.update(&egui::Context::default());
+        assert!(host.socket_warning);
+        assert_eq!(host.bridge, None);
+        assert!(host.reviews.is_empty());
     }
 
     #[test]

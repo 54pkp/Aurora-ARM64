@@ -10,6 +10,48 @@ fn controller_save_notice(result: std::io::Result<()>) -> Option<Action> {
     ))
 }
 
+/// One observation per egui context, shared by both skins and the per-game
+/// overview. Never infer an actual target from the user's launch preference.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn consume_target_generation(state: &mut SettingsState, ctx: &egui::Context, generation: u64) -> bool {
+    let key = egui::Id::unique("bp_inputplumber_observed_generation");
+    let previous = ctx.data_mut(|d| {
+        let old = d.get_temp::<u64>(key);
+        if old != Some(generation) { d.insert_temp(key, generation); }
+        old
+    });
+    let changed = previous.map_or(state.controller_cache.is_some(), |old| old != generation);
+    if changed { state.controller_cache = None; }
+    changed
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn sync_controller_targets(state: &mut SettingsState, count: usize, ctx: &egui::Context, due: bool) {
+    use crate::bigpicture::odin::controller_target::diagnostics;
+    if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    if state.controller_count != Some(count) {
+        diagnostics::invalidate();
+    } else if due || state.controller_cache.is_none() {
+        diagnostics::refresh_if_idle();
+    }
+    // The bus work is asynchronous. If the worker publishes after this
+    // frame, its repaint will consume the advanced generation next frame.
+    let _ = diagnostics::status(ctx);
+    if consume_target_generation(state, ctx, diagnostics::target_generation()) {
+        client::pads::soft_reprobe_controllers();
+    }
+}
+
+fn refresh_controller_inventory(bp: &mut BigPicture, ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    crate::bigpicture::odin::controller_target::diagnostics::invalidate();
+    bp.settings.controller_cache = None;
+    client::refresh_controllers();
+    ctx.request_repaint();
+}
+
 fn take_qam_reorder_focus(ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("bp_qam_reorder_focus"))).unwrap_or(false)
 }
@@ -221,12 +263,14 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
             global_target.label_localized(is_zh_cn()).to_string(),
             target_idx == 0,
             target_idx + 1 >= targets.len(),
-            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |_, f, _, change| {
+            menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(target_idx), |bp, f, ctx, change| {
                 let cur = game_input::effective_global_target();
                 let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
                 let idx = targets.iter().position(|d| *d == cur).unwrap_or(0);
                 let next = targets[change.index(targets.len(), idx)];
-                f.actions.extend(controller_save_notice(game_input::set_global_target(next)));
+                let result = game_input::set_global_target(next);
+                if next != cur && result.is_ok() { refresh_controller_inventory(bp, ctx); }
+                f.actions.extend(controller_save_notice(result));
             }),
         ));
         let face_layout = game_input::global_face_layout();
@@ -742,9 +786,12 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
                 rows.push(choice("ctrl-hub-launch-target", t!("Default virtual controller"),
                     t!("Used by games without an override."),
                     current.label_localized(is_zh_cn()).into(), i == 0, i + 1 == targets.len(),
-                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |_, f, _, change| {
-                        let next = change.item(&targets, game_input::effective_global_target());
-                        f.actions.extend(controller_save_notice(game_input::set_global_target(next)));
+                    menu_step(targets.map(|target| target.label_localized(is_zh_cn())), Some(i), move |bp, f, ctx, change| {
+                        let current = game_input::effective_global_target();
+                        let next = change.item(&targets, current);
+                        let result = game_input::set_global_target(next);
+                        if next != current && result.is_ok() { refresh_controller_inventory(bp, ctx); }
+                        f.actions.extend(controller_save_notice(result));
                     })));
             }
         }
@@ -759,10 +806,7 @@ pub(super) fn controller_refresh_row() -> Row {
         label: t!("Refresh controllers").into(),
         danger: false,
         checked: false,
-        act: act(|bp, _, _| {
-            client::refresh_controllers();
-            bp.settings.controller_cache = None;
-        }),
+        act: act(|bp, _, ctx| refresh_controller_inventory(bp, ctx)),
     }
 }
 
@@ -792,6 +836,21 @@ pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::De
 #[cfg(test)]
 mod persist_feedback_tests {
     use super::*;
+
+    #[test]
+    fn new_target_generation_invalidates_even_at_fixed_controller_count() {
+        let ctx = egui::Context::default();
+        let mut state = SettingsState::default();
+        assert!(!consume_target_generation(&mut state, &ctx, 3));
+        state.controller_cache = Some((Instant::now(), Default::default()));
+        state.controller_count = Some(2);
+        assert!(!consume_target_generation(&mut state, &ctx, 3));
+        assert!(state.controller_cache.is_some());
+        assert!(consume_target_generation(&mut state, &ctx, 4));
+        assert!(state.controller_cache.is_none());
+        assert_eq!(state.controller_count, Some(2));
+        assert!(!consume_target_generation(&mut state, &ctx, 4));
+    }
 
     #[test]
     fn controller_write_failure_emits_a_toast_and_success_is_quiet() {

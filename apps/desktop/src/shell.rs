@@ -1621,6 +1621,23 @@ pub fn toasts(
     );
 }
 
+fn toast_top_inset_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("toast-avoid-bottom-controls", ctx.viewport_id()))
+}
+
+pub(crate) fn set_toast_top_inset(ctx: &egui::Context, inset: Option<f32>) {
+    let key = toast_top_inset_key(ctx);
+    ctx.data_mut(|d| match inset {
+        Some(value) => { d.insert_temp(key, value); }
+        None => d.remove::<f32>(key),
+    });
+}
+
+pub(crate) fn toast_top_inset(ctx: &egui::Context) -> Option<f32> {
+    let key = toast_top_inset_key(ctx);
+    ctx.data(|d| d.get_temp::<f32>(key))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ToastVisuals {
     scale: f32,
@@ -1651,15 +1668,17 @@ impl ToastVisuals {
         toast_scale: f32,
         steam_skin: bool,
         corner: crate::bigpicture::system::notif_rules::ToastCorner,
+        top_inset: Option<f32>,
     ) -> Self {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let ts = toast_scale.clamp(1.0, 2.2);
         let max_w = (viewport_width - 40.0 * ts).max(200.0);
         let width = (320.0 * ts).min(max_w);
-        let (anchor, x_off, y_off) = match corner {
-            ToastCorner::BottomRight => (Align2::RIGHT_BOTTOM, -20.0 * ts, -(48.0 * ts).max(bottom_inset)),
-            ToastCorner::TopRight => (Align2::RIGHT_TOP, -20.0 * ts, (48.0 * ts).max(20.0 * ts)),
-            ToastCorner::BottomLeft => (Align2::LEFT_BOTTOM, 20.0 * ts, -(48.0 * ts).max(bottom_inset)),
+        let (anchor, x_off, y_off) = match (corner, top_inset.filter(|_| steam_skin)) {
+            (ToastCorner::BottomRight, Some(inset)) => (Align2::RIGHT_TOP, -20.0 * ts, inset),
+            (ToastCorner::BottomRight, None) => (Align2::RIGHT_BOTTOM, -20.0 * ts, -(48.0 * ts).max(bottom_inset)),
+            (ToastCorner::TopRight, _) => (Align2::RIGHT_TOP, -20.0 * ts, (48.0 * ts).max(20.0 * ts)),
+            (ToastCorner::BottomLeft, _) => (Align2::LEFT_BOTTOM, 20.0 * ts, -(48.0 * ts).max(bottom_inset)),
         };
         let margin = Margin {
             left: (22.0 * ts).round().clamp(1.0, 120.0) as i8,
@@ -1726,6 +1745,7 @@ fn render_toasts(
         toast_scale,
         steam_skin,
         corner,
+        toast_top_inset(ctx),
     );
     // Non-interactable foreground overlay so showing or dismissing a toast
     // never steals or traps keyboard or gamepad focus.
@@ -2275,12 +2295,40 @@ mod tests {
     }
 
     #[test]
+    fn default_settings_toast_clears_bottom_controls_and_respects_custom_corners() {
+        use crate::bigpicture::system::notif_rules::ToastCorner::{BottomLeft, BottomRight, TopRight};
+        let theme = Theme::default();
+        for (width, height, scale) in [(800.0, 600.0, 1.0), (1920.0, 1080.0, 2.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+            let inset = crate::bigpicture::steam_ui::chrome::header_height(screen, scale) + 8.0 * scale;
+            let layout = |steam, corner, hint| {
+                ToastVisuals::compute(&theme, width, 48.0 * scale, scale, steam, corner, hint)
+            };
+            let auto = layout(true, BottomRight, Some(inset));
+            assert_eq!(auto.anchor, Align2::RIGHT_TOP);
+            let toast = auto.anchor.anchor_size(screen.right_top() + auto.anchor_offset, vec2(auto.width, 64.0 * scale));
+            assert_eq!(toast.top(), inset);
+            let slider = Rect::from_min_max(
+                egui::pos2(screen.center().x, height - 100.0 * scale), screen.right_bottom()
+            );
+            assert!(!toast.intersects(slider));
+            assert_eq!(layout(true, BottomRight, None).anchor, Align2::RIGHT_BOTTOM);
+            assert_eq!(layout(false, BottomRight, Some(inset)).anchor, Align2::RIGHT_BOTTOM);
+            for corner in [TopRight, BottomLeft] {
+                let custom = layout(true, corner, Some(inset));
+                let original = layout(true, corner, None);
+                assert_eq!((custom.anchor, custom.anchor_offset), (original.anchor, original.anchor_offset));
+            }
+        }
+    }
+
+    #[test]
     fn toast_visuals_scale_with_dpi_clear_hint_bar_and_apply_steam_palette() {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let theme = Theme::default();
 
         // Desktop baseline (scale 1.0, Aurora theme).
-        let desktop = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomRight);
+        let desktop = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomRight, None);
         assert!((desktop.scale - 1.0).abs() < 1e-4);
         assert!((desktop.width - 320.0).abs() < 1e-4);
         assert_eq!(desktop.anchor, Align2::RIGHT_BOTTOM);
@@ -2292,7 +2340,7 @@ mod tests {
 
         // Odin 3 Big Picture Steam skin (1920x1080, s ≈ 2.07, hint bar + 14*s inset).
         let steam_inset = 48.0 * 2.07 + 14.0 * 2.07;
-        let steam = ToastVisuals::compute(&theme, 1920.0, steam_inset, 2.07, true, ToastCorner::BottomRight);
+        let steam = ToastVisuals::compute(&theme, 1920.0, steam_inset, 2.07, true, ToastCorner::BottomRight, None);
         assert!((steam.scale - 2.07).abs() < 1e-4);
         assert!((steam.width - 320.0 * 2.07).abs() < 1e-2);
         assert!((steam.anchor_offset.y + steam_inset).abs() < 1e-3);
@@ -2308,21 +2356,21 @@ mod tests {
         assert_eq!(steam.accent, crate::bigpicture::steam_skin::SpPalette::BLUE_8);
 
         // Clamping checks: scale clamped to [1.0, 2.2] and width fits narrow viewports.
-        let clamped_low = ToastVisuals::compute(&theme, 1280.0, 20.0, 0.5, false, ToastCorner::BottomRight);
+        let clamped_low = ToastVisuals::compute(&theme, 1280.0, 20.0, 0.5, false, ToastCorner::BottomRight, None);
         assert!((clamped_low.scale - 1.0).abs() < 1e-4);
         assert_eq!(clamped_low.anchor_offset.y, -48.0);
 
-        let clamped_high = ToastVisuals::compute(&theme, 400.0, 200.0, 3.5, true, ToastCorner::BottomRight);
+        let clamped_high = ToastVisuals::compute(&theme, 400.0, 200.0, 3.5, true, ToastCorner::BottomRight, None);
         assert!((clamped_high.scale - 2.2).abs() < 1e-4);
         assert!(clamped_high.width <= 400.0 - 40.0 * 2.2 + 1e-3);
 
         // Corner mapping checks for TopRight and BottomLeft.
-        let top_right = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::TopRight);
+        let top_right = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::TopRight, None);
         assert_eq!(top_right.anchor, Align2::RIGHT_TOP);
         assert!(top_right.anchor_offset.x < 0.0);
         assert!(top_right.anchor_offset.y > 0.0);
 
-        let bottom_left = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomLeft);
+        let bottom_left = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomLeft, None);
         assert_eq!(bottom_left.anchor, Align2::LEFT_BOTTOM);
         assert!(bottom_left.anchor_offset.x > 0.0);
         assert!(bottom_left.anchor_offset.y < 0.0);

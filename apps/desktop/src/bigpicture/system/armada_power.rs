@@ -1108,6 +1108,12 @@ pub(crate) fn plan_post_wake_profile_reassert(
 /// Build `busctl --system set-property` for `org.armada.Power1.Profile`.
 pub fn cmd_set_profile(profile: ArmadaPowerProfile) -> ArgvCommand {
     record_last_requested_profile(profile);
+    profile_command(profile)
+}
+
+// Construction alone is not evidence the property changed. The lifecycle
+// worker records its request for post-wake handling only after live readback.
+fn profile_command(profile: ArmadaPowerProfile) -> ArgvCommand {
     ArgvCommand::new(
         BUSCTL_PROGRAM,
         vec![
@@ -1121,6 +1127,203 @@ pub fn cmd_set_profile(profile: ArmadaPowerProfile) -> ArgvCommand {
             profile.as_dbus_str().to_string(),
         ],
     )
+}
+
+/// Baseline belongs to the *whole* run of per-game presets, not to the
+/// most recently entered game. Keep it across an unavailable or ambiguous
+/// write. The two ownership hints distinguish a failed transition from an
+/// unrelated user change; they are never substituted for a live sample.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct GamePowerState {
+    pre_game_baseline: Option<ArmadaPowerProfile>,
+    last_owned: Option<ArmadaPowerProfile>,
+    pending: Option<ArmadaPowerProfile>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl GamePowerState {
+    fn reconcile(
+        &mut self,
+        per_game: Option<ArmadaPowerProfile>,
+        global: Option<ArmadaPowerProfile>,
+        mut read: impl FnMut() -> Option<ArmadaPowerProfile>,
+        mut write: impl FnMut(ArmadaPowerProfile) -> bool,
+    ) -> Result<(&'static str, Option<ArmadaPowerProfile>), &'static str> {
+        let Some(target) = per_game.or(global).or(self.pre_game_baseline) else {
+            return Ok(("idle", None));
+        };
+        let live = read().ok_or("live Profile unavailable; no write")?;
+        let reason = if per_game.is_some() {
+            self.pre_game_baseline.get_or_insert(live);
+            "game_override"
+        } else if global.is_some() {
+            "global"
+        } else {
+            // A system/user change outside the last owned/requested profile
+            // takes precedence over our fallback. Never undo someone else's work.
+            if Some(live) != self.last_owned && Some(live) != self.pending && live != target {
+                *self = Self::default();
+                return Ok(("external_change", Some(live)));
+            }
+            "pre_game_restore"
+        };
+        if live != target {
+            // A prior call may have taken effect despite a negative receipt.
+            // Keep the now-observed old target until the new one is confirmed.
+            if self.pending == Some(live) { self.last_owned = Some(live); }
+            self.pending = Some(target);
+            if !write(target) || read() != Some(target) {
+                return Err("Profile change not confirmed; retaining baseline");
+            }
+        }
+        if per_game.is_some() {
+            self.last_owned = Some(target);
+            self.pending = None;
+        } else {
+            *self = Self::default();
+        }
+        Ok((reason, Some(target)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn live_game_power_profile() -> Option<ArmadaPowerProfile> {
+    let raw = output(Ok(cmd_get_armada_property(ArmadaProperty::Profile)))?;
+    ArmadaPowerProfile::parse_dbus(&parse_busctl_string(&raw).ok()?).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn game_power_preset(value: client::perf_profile::PowerProfilePreset) -> ArmadaPowerProfile {
+    use client::perf_profile::PowerProfilePreset as Preset;
+    match value {
+        Preset::Eco => ArmadaPowerProfile::Eco,
+        Preset::Balanced => ArmadaPowerProfile::Balanced,
+        Preset::Performance => ArmadaPowerProfile::Performance,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn queue_game_power_transition(active: Option<u32>) {
+    use std::sync::{OnceLock, mpsc};
+    static QUEUE: OnceLock<Option<mpsc::Sender<Option<u32>>>> = OnceLock::new();
+    // This is the application's latest transition, independent of whether
+    // the controller subsystem is initialized, disabled, or reconnecting.
+    static LATEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    LATEST.store(active.unwrap_or(0), Ordering::Release);
+    let sender = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Option<u32>>();
+        std::thread::Builder::new().name("aurora-game-profile".into()).spawn(move || {
+            let mut state = GamePowerState::default();
+            let mut previous = None;
+            while let Ok(first) = rx.recv() {
+                let game = rx.try_iter().last().unwrap_or(first);
+                let current = || LATEST.load(Ordering::Acquire) == game.unwrap_or(0);
+                if !current() { continue; }
+                let (store, _) = client::perf_profile::load_from_path(
+                    &client::perf_profile::default_profiles_path()
+                );
+                let per_game = game.and_then(|id| store.per_game.get(&id))
+                    .filter(|entry| entry.enabled)
+                    .and_then(|entry| entry.profile.armada_power_profile)
+                    .map(game_power_preset);
+                let global = store.global.armada_power_profile.map(game_power_preset);
+                for attempt in 0..2 {
+                    if !current() { break; }
+                    let result = state.reconcile(per_game, global, live_game_power_profile, |target| {
+                        current() && profile_command(target).to_std_command().ok()
+                            .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success())
+                    });
+                    match result {
+                        Ok((reason, observed)) => {
+                            if let Some(live) = observed { record_last_requested_profile(live); }
+                            tracing::info!(from_app = ?previous, to_app = ?game, reason = reason,
+                                profile = ?observed, baseline = ?state.pre_game_baseline, "game power transition");
+                            break;
+                        }
+                        Err(reason) => {
+                            tracing::warn!(from_app = ?previous, to_app = ?game, reason = reason,
+                                attempt = attempt + 1, baseline = ?state.pre_game_baseline,
+                                "game power transition unconfirmed");
+                            if attempt == 0 {
+                                // One bounded retry, always with a fresh observation.
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            }
+                        }
+                    }
+                }
+                previous = game;
+            }
+        }).map_err(|err| tracing::warn!(%err, "could not start game profile worker")).ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = sender {
+        if tx.send(active).is_err() { tracing::warn!("game profile worker stopped"); }
+    }
+}
+
+#[cfg(test)]
+mod game_transition_tests {
+    use super::{ArmadaPowerProfile as P, GamePowerState};
+    use std::cell::Cell;
+
+    #[test]
+    fn override_switch_and_exit_use_one_baseline() {
+        let mut state = GamePowerState::default();
+        let live = Cell::new(P::Balanced);
+        let writes = Cell::new(0);
+        for (game, global, result, baseline) in [
+            (Some(P::Performance), None, P::Performance, Some(P::Balanced)),
+            (Some(P::Eco), None, P::Eco, Some(P::Balanced)),
+            (None, None, P::Balanced, None),
+            (None, None, P::Balanced, None),
+        ] {
+            state.reconcile(game, global, || Some(live.get()), |p| {
+                live.set(p); writes.set(writes.get() + 1); true
+            }).unwrap();
+            assert_eq!((live.get(), state.pre_game_baseline), (result, baseline));
+        }
+        assert_eq!(writes.get(), 3, "exit after a no-override game is idle");
+    }
+
+    #[test]
+    fn per_game_then_no_override_prefers_global_when_set() {
+        let mut state = GamePowerState::default();
+        let live = Cell::new(P::Balanced);
+        for (game, expected) in [(Some(P::Performance), P::Performance), (None, P::Eco)] {
+            state.reconcile(game, Some(P::Eco), || Some(live.get()),
+                |p| { live.set(p); true }).unwrap();
+            assert_eq!(live.get(), expected);
+        }
+        assert_eq!(state.pre_game_baseline, None);
+    }
+
+    #[test]
+    fn unknown_profile_blocks_first_write_and_failed_restore_keeps_snapshot() {
+        let mut state = GamePowerState::default();
+        assert!(state.reconcile(Some(P::Performance), None, || None, |_| panic!()).is_err());
+        assert_eq!(state.pre_game_baseline, None);
+        let live = Cell::new(P::Balanced);
+        state.reconcile(Some(P::Performance), None, || Some(live.get()),
+            |p| { live.set(p); true }).unwrap();
+        assert!(state.reconcile(None, None, || Some(live.get()), |_| true).is_err());
+        assert_eq!(state.pre_game_baseline, Some(P::Balanced));
+        state.reconcile(None, None, || Some(live.get()), |p| { live.set(p); true }).unwrap();
+        assert_eq!(live.get(), P::Balanced);
+        assert_eq!(state.pre_game_baseline, None);
+    }
+
+    #[test]
+    fn leave_external_manual_change_in_place_if_no_global() {
+        let mut state = GamePowerState::default();
+        let live = Cell::new(P::Balanced);
+        state.reconcile(Some(P::Performance), None, || Some(live.get()),
+            |p| { live.set(p); true }).unwrap();
+        live.set(P::Eco);
+        assert_eq!(state.reconcile(None, None, || Some(live.get()), |_| panic!()),
+            Ok(("external_change", Some(P::Eco))));
+        assert_eq!(state.pre_game_baseline, None);
+    }
 }
 
 /// Typed runtime contracts. SteamOS Manager's public API is on the user bus;

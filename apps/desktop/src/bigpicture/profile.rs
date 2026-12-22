@@ -37,11 +37,6 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-#[inline]
-fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
 fn profile_presence_color(persona: &model::Persona, t: &Theme, steam_skin: bool) -> Color32 {
     if !steam_skin {
         return crate::shell::status_color(t, persona);
@@ -121,16 +116,8 @@ fn comment_guard_feedback(guard: CommentPostGuard, state: &client::State) -> Opt
     match guard {
         CommentPostGuard::Ready => None,
         CommentPostGuard::Offline => Some(offline_status_label(state)),
-        CommentPostGuard::EmptyDraft => Some(if is_zh_cn() {
-            "请输入评论内容后再发布"
-        } else {
-            "Write a comment before posting"
-        }),
-        CommentPostGuard::TooLong => Some(if is_zh_cn() {
-            "评论内容不能超过 1000 个字符"
-        } else {
-            "Comment must be 1000 characters or fewer"
-        }),
+        CommentPostGuard::EmptyDraft => Some(t!("Write a comment before posting")),
+        CommentPostGuard::TooLong => Some(t!("Comment must be 1000 characters or fewer")),
     }
 }
 
@@ -751,10 +738,8 @@ fn open_badge(bp: &mut BigPicture, id: SteamId, badge: &model::Badge, now: f64, 
                 format!("{title} · {detail}")
             } else if !title.is_empty() {
                 title.to_owned()
-            } else if is_zh_cn() {
-                "该徽章没有更多详情".to_owned()
             } else {
-                "No additional badge details available".to_owned()
+                t!("No additional badge details available").to_owned()
             };
             actions.push(Action::Toast(msg));
         }
@@ -3917,10 +3902,10 @@ mod tests {
         assert_eq!(comment_guard_feedback(CommentPostGuard::Offline, &state), Some(offline_status_label(&state)));
         assert_eq!(evaluate_comment_post(true, ""), CommentPostGuard::EmptyDraft);
         assert_eq!(evaluate_comment_post(true, "   \t\n "), CommentPostGuard::EmptyDraft);
-        assert!(comment_guard_feedback(CommentPostGuard::EmptyDraft, &state).is_some_and(|s| !s.is_empty()));
+        assert_eq!(comment_guard_feedback(CommentPostGuard::EmptyDraft, &state), Some(t!("Write a comment before posting")));
         let too_long = "a".repeat(1001);
         assert_eq!(evaluate_comment_post(true, &too_long), CommentPostGuard::TooLong);
-        assert!(comment_guard_feedback(CommentPostGuard::TooLong, &state).is_some_and(|s| !s.is_empty()));
+        assert_eq!(comment_guard_feedback(CommentPostGuard::TooLong, &state), Some(t!("Comment must be 1000 characters or fewer")));
         assert_eq!(evaluate_comment_post(true, "Nice profile!"), CommentPostGuard::Ready);
         assert_eq!(comment_guard_feedback(CommentPostGuard::Ready, &state), None);
 
@@ -3937,5 +3922,10 @@ mod tests {
         open_badge(&mut bp, 1, &badge, 1.0, &mut actions);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], Action::Toast(msg) if msg.contains("Years of Service")));
+
+        actions.clear();
+        let empty = model::Badge { title: String::new(), detail: String::new(), ..badge };
+        open_badge(&mut bp, 1, &empty, 1.0, &mut actions);
+        assert!(matches!(actions.as_slice(), [Action::Toast(msg)] if msg == t!("No additional badge details available")));
     }
 }

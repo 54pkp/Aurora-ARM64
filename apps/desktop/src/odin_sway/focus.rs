@@ -246,6 +246,15 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     /// bounded startup may initiate a console correction. Focus changes can
     /// revoke a pending repair but must never trigger one.
     pub(super) fn event(&mut self, event: &Value, now: Instant) -> Option<Reason> {
+        self.event_inner(event, now, true)
+    }
+
+    pub(super) fn event_inner(
+        &mut self,
+        event: &Value,
+        now: Instant,
+        allow_self_unset: bool,
+    ) -> Option<Reason> {
         let window = &event["container"];
         let view = View::from(window)?;
         let change = event["change"].as_str()?;
@@ -369,7 +378,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 if window["fullscreen_mode"] != 0 { return None; }
                 // A focused tiled client may drop its own fullscreen request well
                 // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
-                if was_fullscreen && previous.ever_fullscreen && !previous.process.console
+                if allow_self_unset && was_fullscreen && previous.ever_fullscreen && !previous.process.console
                     && !previous.placeholder && !self.launcher_focused && focused_tile(window)
                     && owned_role(window, &previous.process, self.launcher) == Some(SurfaceRole::Main)
                     && previous.repromote_count < MAX_SELF_UNSET_REPROMOTES
