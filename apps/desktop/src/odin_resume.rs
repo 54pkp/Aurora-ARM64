@@ -81,13 +81,16 @@ impl WakeDebouncer {
 
     /// A clock-only wake uses the same settle deadline as a logind resume.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn observe_clock_offset(&mut self, previous: &mut Option<i64>, current: Option<i64>, now: Instant) {
-        if let Some(offset) = current {
-            if !self.sleeping_emitted && detect_suspend_clock_jump(*previous, Some(offset)) {
-                let _ = self.on_action(Action::Resume, now);
-            }
-            *previous = Some(offset);
+    fn observe_clock_offset(&mut self, previous: &mut Option<i64>, current: Option<i64>, now: Instant) -> bool {
+        let Some(offset) = current else { return false };
+        let resumed = detect_suspend_clock_jump(*previous, Some(offset));
+        *previous = Some(offset);
+        if resumed {
+            // A missed false signal after an explicit prepare must also settle.
+            // Only poll_settled clears sleeping_emitted and permits acquisition.
+            let _ = self.on_action(Action::Resume, now);
         }
+        resumed
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -205,7 +208,7 @@ impl KeepAliveReceipt {
 
 /// Dynamic keep-alive inhibitor request sent from the GUI policy engine to
 /// [`Monitor::set_keepalive`].
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeepAliveRequest {
     /// Actual download work only. A queued entry, paused transfer, or explicit sleep is false.
@@ -213,6 +216,21 @@ pub(crate) struct KeepAliveRequest {
     pub active: bool,
     pub what: crate::bigpicture::system::display_ergonomics::KeepAliveWhat,
     pub reason: String,
+}
+
+/// Reconcile current policy even when a previous tick already marked it seen.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+async fn reconcile_keepalive<F: std::future::Future<Output = KeepAliveReceipt>>(
+    debouncer: &WakeDebouncer,
+    request: &mut tokio::sync::watch::Receiver<KeepAliveRequest>,
+    receipt: &tokio::sync::watch::Sender<KeepAliveReceipt>,
+    apply: impl FnOnce(KeepAliveRequest) -> F,
+) {
+    let req = request.borrow_and_update().clone(); // no watch guard across await
+    if req.active && debouncer.sleeping_emitted {
+        return; // remember demand, but never acquire or report success during sleep
+    }
+    receipt.send_replace(apply(req).await);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -520,10 +538,10 @@ mod live {
                     }
                     if !session.preparing {
                         session.reacquire_inhibitor().await;
-                        let req = keepalive_rx.borrow_and_update().clone();
-                        session.sync_keepalive(&req).await;
-                        receipt_tx.send_replace(KeepAliveReceipt::from_logind(req.active, req.what,
-                            session.keepalive_inhibitor.as_ref().map(|(_, scope)| *scope)));
+                        super::reconcile_keepalive(&debouncer, &mut keepalive_rx, &receipt_tx,
+                            |req| session.apply_keepalive_request(req)).await;
+                    } else if check_clock_jump {
+                        last_clock_offset = clock_suspend_offset_ms();
                     }
                     enum LoopTick {
                         Signal(Result<bool>),
@@ -553,19 +571,17 @@ mod live {
                         };
                         match tick {
                             LoopTick::KeepAliveChanged => {
-                                let req = keepalive_rx.borrow_and_update().clone();
-                                if !debouncer.sleeping_emitted {
-                                    session.sync_keepalive(&req).await;
-                                    receipt_tx.send_replace(KeepAliveReceipt::from_logind(req.active, req.what,
-                                        session.keepalive_inhibitor.as_ref().map(|(_, scope)| *scope)));
-                                } else if !req.active {
-                                    session.release_keepalive().await;
-                                    receipt_tx.send_replace(KeepAliveReceipt::Inactive);
-                                }
+                                super::reconcile_keepalive(&debouncer, &mut keepalive_rx, &receipt_tx,
+                                    |req| session.apply_keepalive_request(req)).await;
                             }
                             LoopTick::Signal(Ok(preparing)) => {
+                                let edge = state.signal(preparing);
+                                if edge == Some(Action::PrepareForSleep) && check_clock_jump {
+                                    // Do not attribute an older clock-only sleep to this prepare.
+                                    last_clock_offset = clock_suspend_offset_ms();
+                                }
                                 let (immediate, delay) = debouncer.logind_signal(
-                                    preparing, state.signal(preparing), std::time::Instant::now(),
+                                    preparing, edge, std::time::Instant::now(),
                                 );
                                 match delay {
                                     DelayEdge::Rearm => {
@@ -592,12 +608,19 @@ mod live {
                                     // The next cycle's delay fd is independent of restoring this one.
                                     emit(settled);
                                     session.reacquire_inhibitor().await;
+                                    // Both logind false and clock-only wakes reach this edge.
+                                    // The GUI need not change policy a second time.
+                                    super::reconcile_keepalive(&debouncer, &mut keepalive_rx, &receipt_tx,
+                                        |req| session.apply_keepalive_request(req)).await;
                                 }
                             }
                             LoopTick::ClockCheck => {
-                                debouncer.observe_clock_offset(
+                                if debouncer.observe_clock_offset(
                                     &mut last_clock_offset, clock_suspend_offset_ms(), std::time::Instant::now(),
-                                );
+                                ) {
+                                    // Close a missing false edge so the next true edge is not lost.
+                                    let _ = state.signal(false);
+                                }
                             }
                         }
                     }
@@ -1006,6 +1029,12 @@ mod live {
             }
         }
 
+        async fn apply_keepalive_request(&mut self, req: KeepAliveRequest) -> KeepAliveReceipt {
+            self.sync_keepalive(&req).await;
+            KeepAliveReceipt::from_logind(req.active, req.what,
+                self.keepalive_inhibitor.as_ref().map(|(_, scope)| *scope))
+        }
+
         async fn sync_keepalive(&mut self, req: &KeepAliveRequest) {
             if !self.use_inhibitor {
                 return;
@@ -1389,4 +1418,65 @@ mod keepalive_receipt_tests {
         assert_eq!(R::from_logind(true, IdleAndSleep, None), R::Unavailable);
         assert_eq!(R::from_logind(false, Idle, None), R::Inactive);
     }
+}
+
+#[cfg(test)]
+mod settled_keepalive_tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    fn run_cycle(clock_only: bool) {
+        use crate::bigpicture::system::display_ergonomics::KeepAliveWhat;
+        // Real watch semantics; only the logind FD acquisition is a fixture.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (policy, mut req) = watch::channel(KeepAliveRequest { active: true, ..Default::default() });
+        let (receipt, obs) = watch::channel(KeepAliveReceipt::RequestedScope);
+        let mut live_fd = true;
+        let mut acquisitions = 0;
+        let mut apply = |request: KeepAliveRequest| {
+            if request.active && !live_fd { acquisitions += 1; }
+            live_fd = request.active;
+            std::future::ready(KeepAliveReceipt::from_logind(request.active, request.what,
+                live_fd.then_some(KeepAliveWhat::Idle)))
+        };
+        let t = Instant::now();
+        let mut d = WakeDebouncer::default();
+        let mut st = state::State::default();
+        st.snapshot(false);
+        policy.send_modify(|r| r.active = false); // explicit Sleep release
+        rt.block_on(reconcile_keepalive(&d, &mut req, &receipt, &mut apply));
+        assert_eq!(*obs.borrow(), KeepAliveReceipt::Inactive);
+        assert_eq!(d.logind_signal(true, st.signal(true), t).0, Some(Action::PrepareForSleep));
+        let wake = t + Duration::from_millis(20);
+        if clock_only {
+            let mut sample = Some(10);
+            assert!(d.observe_clock_offset(&mut sample, Some(2010), wake));
+            assert_eq!(st.signal(false), Some(Action::Resume));
+        } else {
+            assert_eq!(d.logind_signal(false, st.signal(false), wake), (None, DelayEdge::Rearm));
+        }
+        assert!(d.sleeping_emitted);
+        let mut late = policy.borrow().clone();
+        late.active = true;
+        assert!(policy.send_if_modified(|r| { if *r == late { false } else { *r = late.clone(); true } }));
+        rt.block_on(reconcile_keepalive(&d, &mut req, &receipt, |_| panic_apply()));
+        assert!(!req.has_changed().unwrap()); // consumed; no new GUI event will arrive
+        assert_eq!(*obs.borrow(), KeepAliveReceipt::Inactive);
+        assert_eq!(d.poll_settled(wake + WAKE_DEBOUNCE - Duration::from_millis(1)), None);
+        assert_eq!(d.poll_settled(wake + WAKE_DEBOUNCE), Some(Action::Resume));
+        rt.block_on(reconcile_keepalive(&d, &mut req, &receipt, &mut apply));
+        assert!(live_fd);
+        assert_eq!(acquisitions, 1);
+        assert_eq!(*obs.borrow(), KeepAliveReceipt::IdleOnlyFallback); // acquired, not requested scope
+        assert_eq!(d.poll_settled(wake + WAKE_DEBOUNCE), None);
+        assert_eq!(st.signal(true), Some(Action::PrepareForSleep));
+    }
+
+    async fn panic_apply() -> KeepAliveReceipt { panic!("acquired an inhibitor during sleep") }
+
+    #[test]
+    fn signalled_resume_replays_consumed_policy_without_second_set() { run_cycle(false); }
+
+    #[test]
+    fn clock_resume_after_explicit_prepare_replays_policy_without_false_signal() { run_cycle(true); }
 }
