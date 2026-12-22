@@ -124,11 +124,21 @@ pub(super) fn sanitize_armada_initial_config(value: &Value) -> Value {
         let input = value.as_str()?;
         options.iter().find(|&&s| s == input).map(|&s| Value::from(s))
     }
-    const COMPAT: &[&str] = &[
-        "", "__steam_default__", "__armada_default__", "proton-cachyos-11.0-arm64",
-        "proton_11", "proton_11-arm64", "proton_experimental_arm64", "proton-experimental-arm64",
-        "GE-Proton10-34", "GE-Proton11-7-aarch64", "WC-Proton-GE-10",
-    ];
+    fn compat_tool_token(value: &Value) -> Option<Value> {
+        let input = value.as_str()?;
+        if input.is_empty() {
+            return Some(Value::from(""));
+        }
+        if input.len() > 96
+            || input.starts_with(' ')
+            || input.ends_with(' ')
+            || input.contains("..")
+            || !input.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b' '))
+        {
+            return None;
+        }
+        Some(Value::from(input))
+    }
     fn settings(value: &Value) -> Option<Value> {
         let raw = value.as_object()?;
         let mut out = Map::new();
@@ -139,7 +149,7 @@ pub(super) fn sanitize_armada_initial_config(value: &Value) -> Value {
         }
         for k in ["steamCompatTool", "windowsCompatTool"] {
             if let Some(v) = raw.get(k) {
-                out.insert(k.into(), token(v, COMPAT)?);
+                out.insert(k.into(), compat_tool_token(v)?);
             }
         }
         Some(Value::Object(out))
@@ -161,7 +171,7 @@ pub(super) fn sanitize_armada_initial_config(value: &Value) -> Value {
     fn project(v: &Value) -> Option<Value> {
         let defaults = v.get("protonDefaults")?.as_array()?;
         if defaults.len() > 16 { return None; }
-        let defaults = defaults.iter().map(|x| token(x, COMPAT)).collect::<Option<Vec<_>>>()?;
+        let defaults = defaults.iter().map(compat_tool_token).collect::<Option<Vec<_>>>()?;
         let mut out = json!({
             "tweaks": tweaks(v.get("tweaks")?)?,
             "tweaksDefaults": tweaks(v.get("tweaksDefaults")?)?,
@@ -170,8 +180,11 @@ pub(super) fn sanitize_armada_initial_config(value: &Value) -> Value {
         for k in ["rgbSupported", "hdrSupported", "autoHdrSupported"] {
             if let Some(b) = v[k].as_bool() { out[k] = b.into(); }
         }
-        if let Some(soc) = token(&v["cpuDeviceClass"], &["", "sm8750", "sm8650", "sm8550", "synthetic"]) {
-            out["cpuDeviceClass"] = soc;
+        if let Some(raw_soc) = v["cpuDeviceClass"].as_str() {
+            let lower = raw_soc.to_ascii_lowercase();
+            if matches!(lower.as_str(), "" | "sm8750" | "sm8650" | "sm8550" | "synthetic") {
+                out["cpuDeviceClass"] = Value::from(lower);
+            }
         }
         if v["perf"].is_object() {
             let mut perf = json!({});
@@ -1436,6 +1449,22 @@ mod tests {
         oversized["tweaks"]["games"] = Value::Object((1..=513).map(|id| (id.to_string(),json!({}))).collect());
         assert!(super::sanitize_armada_initial_config(&oversized).is_null());
         assert!(super::sanitize_armada_initial_config(&json!({"error":"private backend error"})).is_null());
+
+        // Real Odin 3 installed compat tools (armada-proton, peanuts-direct) and uppercase SM8750
+        // must pass cleanly while paths, dotdot traversal, and URLs remain rejected.
+        let mut odin = src.clone();
+        odin["tweaks"]["games"]["2536520"] = json!({"enabled": true, "steamCompatTool": "armada-proton"});
+        odin["tweaks"]["games"]["3012492772"] = json!({"steamCompatTool": "peanuts-direct"});
+        odin["cpuDeviceClass"] = json!("SM8750");
+        let sanitized = super::sanitize_armada_initial_config(&odin);
+        assert_eq!(sanitized["tweaks"]["games"]["2536520"]["steamCompatTool"], json!("armada-proton"));
+        assert_eq!(sanitized["tweaks"]["games"]["3012492772"]["steamCompatTool"], json!("peanuts-direct"));
+        assert_eq!(sanitized["cpuDeviceClass"], json!("sm8750"));
+        for bad_tool in ["../etc/passwd", "https://example.com/tool", "bad\ntool", " leading"] {
+            let mut bad = src.clone();
+            bad["tweaks"]["games"]["42"]["steamCompatTool"] = json!(bad_tool);
+            assert!(super::sanitize_armada_initial_config(&bad).is_null(), "{bad_tool}");
+        }
     }
 
     #[test]

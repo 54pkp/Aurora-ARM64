@@ -297,7 +297,8 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
     let override_target = guard.per_game_target_override(app_id);
     let global_target = guard.effective_global_target(system_default);
     drop(guard);
-    let value = format_target_row_value(override_target, global_target);
+    let value = format!("{} · {}", format_target_row_value(override_target, global_target),
+        target_capability_summary(override_target.unwrap_or(global_target)));
     if game_save_failed(app_id) {
         format!("{} · {value}", t!("Could not save controller settings."))
     } else {
@@ -365,7 +366,7 @@ pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &
     let Some(profile) = ArmadaControllerTarget::from_armada_id(target.inputplumber_target_id()) else {
         return t!("Unknown");
     };
-    if !profile.is_motion_capable() {
+    if !profile.supports_gyro() {
         return profile.gyro_warning(i18n::language()).unwrap_or(t!("No native gyro on this target"));
     }
     if profile == ArmadaControllerTarget::DeckUhid {
@@ -375,11 +376,29 @@ pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &
     }
 }
 
+/// Shared by global and per-game selectors; protocol capability is never a hardware diagnosis.
+pub(in crate::bigpicture) fn target_capability_summary(target: EmulatedDevice) -> String {
+    use crate::bigpicture::odin::controller_target::ArmadaControllerTarget;
+    let Some(profile) = ArmadaControllerTarget::from_armada_id(target.inputplumber_target_id()) else {
+        return t!("Unknown").into();
+    };
+    let motion = if profile == ArmadaControllerTarget::Xb360 {
+        t!("The xb360 target has no native gyro. This does not mean the handheld has no sensor.")
+    } else if profile.supports_gyro() {
+        t!("Native gyro supported")
+    } else {
+        t!("No native gyro on this target")
+    };
+    let rumble = if profile.supports_rumble_probe() {
+        t!("Vibration probe requires a detected endpoint")
+    } else {
+        t!("Unsupported")
+    };
+    format!("{}: {} · {motion} · {rumble}", t!("Rear buttons"), profile.native_paddle_count())
+}
+
 pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
-    let target = per_game_virtual_target_override(app_id).unwrap_or_else(effective_global_target);
-    let motion = target_capability_hint(target);
-    let value = virtual_target_row_value(app_id);
-    format!("{} · {value} · {motion}", t!("Virtual controller target"))
+    format!("{} · {}", t!("Virtual controller target"), virtual_target_row_value(app_id))
 }
 
 fn source(binding: &BindingChoice) -> &'static str {
@@ -656,6 +675,20 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_target_summary_distinguishes_native_controls_from_conditional_rumble() {
+        use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+        for (target, paddles, motion) in [
+            (DeckUhid, 4, t!("Native gyro supported")), (DualSense, 0, t!("Native gyro supported")),
+            (Xbox360, 0, t!("The xb360 target has no native gyro. This does not mean the handheld has no sensor.")),
+            (XboxSeries, 0, t!("No native gyro on this target")),
+        ] {
+            let value = target_capability_summary(target);
+            assert!(value.contains(&format!("{}: {paddles}", t!("Rear buttons"))));
+            assert!(value.contains(motion) && value.contains(t!("Vibration probe requires a detected endpoint")));
+        }
+    }
 
     #[test]
     fn deck_target_hint_distinguishes_its_motion_path_from_xb360() {

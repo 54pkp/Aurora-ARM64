@@ -18,7 +18,7 @@ use super::super::perf_hud_layout::{HudLocale, PackReadout, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_summary, format_layer_rates,
-    format_inventory, format_scanout_hint, framegen_row_label, fresh_layer_report,
+    format_inventory, format_scanout_hint, framegen_row_label,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
 use egui::{Align2, pos2, vec2};
@@ -217,6 +217,91 @@ pub(super) enum DeckyPluginsStatus {
     InstalledLocal { installed: usize },
 }
 
+// The source is Armada's service readback, never the selected settings row or
+// an inference from the game's mere presence. Keep an actual before/override/
+// after sequence to distinguish a return to baseline from first observing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackTier { Eco, Balanced, Performance }
+
+impl ReadbackTier {
+    fn parse(s: Option<&str>) -> Option<Self> {
+        match s?.trim().to_ascii_lowercase().as_str() {
+            "eco" => Some(Self::Eco), "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance), _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self { Self::Eco => t!("Eco"), Self::Balanced => t!("Balanced"), Self::Performance => t!("Performance") }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileSource { Global, Override, Restored }
+
+#[derive(Default)]
+struct ProfileReadback {
+    baseline: Option<client::armada_session::ArmadaPerfState>,
+    distinct_override: bool,
+    restored: bool,
+    last_idle_sample: Option<std::time::SystemTime>,
+}
+
+impl ProfileReadback {
+    fn observe(&mut self, game: Option<model::AppId>, state: &client::armada_session::ArmadaPerfState)
+        -> Option<(ProfileSource, ReadbackTier)> {
+        let global = state.global.as_deref().filter(|g| g.appid.is_none() && g.pid.is_none()
+            && g.active != Some(true) && g.override_state.is_none() && g.global.is_none());
+        if let Some(active) = state.effective_override() {
+            let id = active.appid.as_deref()?.parse::<model::AppId>().ok().filter(|v| *v != 0)?;
+            if game != Some(id) || active.active == Some(false) || state.active == Some(false)
+                || state.appid.as_deref().is_some_and(|v| v.parse().ok() != Some(id))
+                || (active.active != Some(true) && active.pid.is_none())
+                || active.pid.is_some_and(|v| v <= 1) { return None; }
+            let tier = ReadbackTier::parse(active.power_profile.as_deref())?;
+            self.restored = false;
+            // Do not invent the prior baseline from the override's nested global.
+            self.distinct_override = self.baseline.as_ref().is_some_and(|before|
+                global == Some(before) && ReadbackTier::parse(before.power_profile.as_deref()).is_some_and(|v| v != tier));
+            return Some((ProfileSource::Override, tier));
+        }
+        if state.active == Some(true) { return None; }
+        let global = global?;
+        let tier = ReadbackTier::parse(global.power_profile.as_deref())?;
+        if game.is_none() {
+            self.restored = (self.restored || self.distinct_override) && self.baseline.as_ref() == Some(global);
+            self.distinct_override = false;
+            self.baseline = Some(global.clone());
+        } else {
+            self.restored = false;
+            self.distinct_override = false;
+        }
+        Some((if self.restored { ProfileSource::Restored } else { ProfileSource::Global }, tier))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_armada_sample() -> Option<(std::time::SystemTime, client::armada_session::ArmadaPerfState)> {
+    use std::{fs::OpenOptions, io::Read, os::fd::AsRawFd, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+    // Read only the known daemon directory and one bounded regular file, on the
+    // existing background refresh. A missing/untrusted service yields no sample.
+    let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/run/armada").ok()?;
+    let dm = dir.metadata().ok()?;
+    if dm.uid() != 0 || dm.mode() & 0o022 != 0 { return None; }
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}/perf-state.json", dir.as_raw_fd())).ok()?;
+    let before = file.metadata().ok()?;
+    if !before.is_file() || before.uid() != 0 || before.mode() & 0o022 != 0 || before.len() > 131072 { return None; }
+    let when = before.modified().ok()?;
+    let mut raw = String::new();
+    (&file).take(131073).read_to_string(&mut raw).ok()?;
+    let after = file.metadata().ok()?;
+    if raw.len() as u64 != before.len() || after.len() != before.len() || after.modified().ok()? != when
+        || when > std::time::SystemTime::now() { return None; }
+    Some((when, client::armada_session::parse_perf_state_str(&raw).ok()?))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TelemetrySnapshot {
     pub battery: BatteryTelemetry,
@@ -225,6 +310,7 @@ pub(super) struct TelemetrySnapshot {
     pub compositor: CompositorKind,
     pub scanout: DirectScanoutStatus,
     pub framegen: FrameGenSnapshot,
+    armada: Option<(std::time::SystemTime, client::armada_session::ArmadaPerfState)>,
     pub decky: DeckyPluginsStatus,
 }
 
@@ -1708,7 +1794,7 @@ fn collect_linux_drm_topology() -> DisplayTopology {
 }
 
 fn collect_snapshot_blocking(
-    isolated: bool, scope: Option<(model::AppId, std::time::SystemTime)>,
+    isolated: bool, scope: Option<((model::AppId, u64), std::time::SystemTime)>,
 ) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
@@ -1719,6 +1805,7 @@ fn collect_snapshot_blocking(
     }
     let framegen = {
         let mut snapshot = detect_framegen_live();
+        snapshot.launch = scope.map(|(launch, _)| launch);
         #[cfg(target_os = "linux")]
         { snapshot.report = scope.and_then(|(app, since)| super::framegen_status::read_layer_report(app, since)); }
         #[cfg(not(target_os = "linux"))]
@@ -1739,6 +1826,7 @@ fn collect_snapshot_blocking(
             DirectScanoutStatus::Unavailable
         };
         TelemetrySnapshot {
+            armada: read_armada_sample(),
             battery: collect_linux_battery(),
             thermals: collect_linux_thermals(),
             display: DisplayTelemetry {
@@ -1801,6 +1889,8 @@ fn should_probe_planes(
 #[derive(Default)]
 pub(super) struct Panel {
     lifecycle: Lifecycle,
+    profile_history: ProfileReadback,
+    profile_readout: Option<(ProfileSource, ReadbackTier)>,
     playing_scope: Option<(Option<model::AppId>, u64)>,
     scope_started: Option<std::time::SystemTime>,
     wake_epoch: u64,
@@ -1839,6 +1929,8 @@ impl Panel {
     pub(super) fn invalidate(&mut self) {
         self.abort_pending();
         self.snapshot = None;
+        self.profile_history = ProfileReadback::default();
+        self.profile_readout = None;
         self.playing_scope = None;
         self.scope_started = None;
         self.last_updated = None;
@@ -1875,7 +1967,17 @@ impl Panel {
     fn observe_playing(&mut self, playing: Option<model::AppId>, revision: u64) {
         let scope = (playing.filter(|id| *id != 0), revision);
         if self.playing_scope != Some(scope) {
+            // Keep a baseline only across consecutive enter/exit events; a missed
+            // generation, account reset or wake cannot establish restoration.
+            let previous = self.playing_scope;
+            let mut history = std::mem::take(&mut self.profile_history);
+            if scope.0.is_some() {
+                history.restored = false;
+                history.distinct_override = false;
+            }
             self.invalidate();
+            if previous.is_some_and(|(prev, rev)| prev.is_none() != scope.0.is_none()
+                && rev.checked_add(1) == Some(revision)) { self.profile_history = history; }
             self.playing_scope = Some(scope);
             self.scope_started = Some(std::time::SystemTime::now());
         }
@@ -1891,6 +1993,21 @@ impl Panel {
                 {
                     self.last_planes_topology = Some(snapshot.display.topology.clone());
                 }
+                self.profile_readout = snapshot.armada.as_ref().and_then(|(when, state)| {
+                    let (game, _) = self.playing_scope?;
+                    // A file written by a previous run of this app must not
+                    // serve as a new override. Do not refresh its timestamp on read.
+                    if state.effective_override().is_some() {
+                        // QAM may have been closed at launch. When we observed
+                        // the preceding idle baseline, use that known lower bound.
+                        // A gap in playing_revision clears this history.
+                        let floor = self.profile_history.last_idle_sample.or(self.scope_started)?;
+                        if *when <= floor { return None; }
+                    }
+                    let projection = self.profile_history.observe(game, state)?;
+                    if game.is_none() { self.profile_history.last_idle_sample = Some(std::time::SystemTime::now()); }
+                    Some(projection)
+                });
                 self.snapshot = Some(snapshot);
                 self.last_updated = Some(now);
                 self.pending = None;
@@ -1914,7 +2031,7 @@ impl Panel {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
-        let scope = self.playing_scope.and_then(|(id, _)| id).zip(self.scope_started);
+        let scope = self.playing_scope.and_then(|(id, rev)| id.map(|app| (app, rev))).zip(self.scope_started);
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
             let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, scope))
@@ -2047,6 +2164,21 @@ impl Panel {
                 direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
             },
         ));
+        let current = f.app.state.playing.filter(|id| *id != 0).map(|id| (id, f.app.state.playing_revision));
+        let report = view.framegen.measured_for(current, std::time::SystemTime::now());
+        if rows.active {
+            use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
+            let direct = match view.scanout {
+                DirectScanoutStatus::HardwareDirect { .. } | DirectScanoutStatus::Active { .. } => Some(true),
+                DirectScanoutStatus::GpuComposite { .. } | DirectScanoutStatus::Composited { .. } => Some(false),
+                _ => None,
+            };
+            let sample = current.filter(|_| !demo && !isolated && self.snapshot.is_some())
+                .map(|launch| HudObservation { launch, native_mfps: report.and_then(|r| r.native_mfps),
+                    output_mfps: report.and_then(|r| r.output_mfps),
+                    generated: report.and_then(|r| r.generated_count), direct });
+            publish_hud_observation(rows.ui.ctx(), sample);
+        }
         let decky_text = format_decky_summary(view.decky);
         render_performance_heading(rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery);
         let hud_level = rows
@@ -2056,6 +2188,20 @@ impl Panel {
             .unwrap_or(PerfOverlayLevel::Off);
         let pacing_text = format_frame_pacing_summary(hud_level, &view);
 
+        let projected = self.profile_readout.filter(|_| !demo && !isolated && self.last_updated
+            .is_some_and(|at| now.saturating_duration_since(at) <= REFRESH_INTERVAL + Duration::from_secs(2)));
+        let source = projected.map(|(source, tier)| {
+            let source = match source { ProfileSource::Global => t!("Global default"),
+                ProfileSource::Override => t!("Per-game override"), ProfileSource::Restored => t!("Baseline restored") };
+            format!("{source} · {}", tier.label())
+        }).unwrap_or_else(|| t!("Not confirmed").to_owned());
+        status_row(rows, "perf-applied-source", icons::SLIDERS, t!("Armada profile readback"), &source, false);
+        // Battery-terminal flow or charge input alone cannot be promoted to a
+        // whole-device wattage; the existing pack rules allow only a labeled estimate.
+        let estimated = view.battery.pack_readout().system_power_watts
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| format!("{v:.1} W"))
+            .unwrap_or_else(|| t!("Not measured").to_owned());
+        status_row(rows, "perf-system-draw", icons::LIGHTNING, t!("System draw (estimate)"), &estimated, false);
         render_thermals(rows, &view.thermals);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
@@ -2064,7 +2210,7 @@ impl Panel {
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
         if self.snapshot.is_some() && !demo && f.app.state.playing.is_some() {
-            rows.note(&format_layer_rates(fresh_layer_report(view.framegen.report, std::time::SystemTime::now())));
+            rows.note(&format_layer_rates(report));
             if let Some(inventory) = format_inventory(&view.framegen) {
                 rows.note(&inventory);
             }
@@ -2331,6 +2477,8 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
 /// into view on the in-game layer with zero focus traps and zero write actions.
 fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, value: &str, alert: bool) {
     let new_kind = match key {
+        "perf-applied-source" => Some(super::ReadoutKind::AppliedProfile),
+        "perf-system-draw" => Some(super::ReadoutKind::SystemDraw),
         "perf-battery" => Some(super::ReadoutKind::Battery),
         "perf-compositor" => Some(super::ReadoutKind::Compositor),
         "perf-scanout" => Some(super::ReadoutKind::DirectScanout),
@@ -3741,5 +3889,50 @@ mod w21_scope_tests {
         panel.snapshot = Some(TelemetrySnapshot::default());
         panel.observe_playing(None, 6);
         assert!(panel.snapshot.is_none());
+    }
+}
+
+#[cfg(test)]
+mod w22_profile_projection {
+    use super::{ProfileReadback, ProfileSource as S, ReadbackTier as T};
+    use client::armada_session::ArmadaPerfState as A;
+
+    fn global(tier: &str) -> A {
+        A { global: Some(Box::new(A { power_profile: Some(tier.into()), ..A::default() })), ..A::default() }
+    }
+    fn active(id: &str, tier: &str) -> A {
+        A { override_state: Some(Box::new(A { appid: Some(id.into()), pid: Some(101),
+            power_profile: Some(tier.into()), ..A::default() })), ..global("balanced") }
+    }
+    #[test]
+    fn exact_before_override_after_is_the_only_restored_sequence() {
+        let mut history = ProfileReadback::default();
+        assert_eq!(history.observe(None, &global("balanced")), Some((S::Global, T::Balanced)));
+        assert_eq!(history.observe(Some(7), &active("7","performance")), Some((S::Override,T::Performance)));
+        assert_eq!(history.observe(None, &global("balanced")), Some((S::Restored,T::Balanced)));
+        assert_eq!(history.observe(None, &global("balanced")), Some((S::Restored,T::Balanced)));
+        assert_eq!(history.observe(None, &global("eco")), Some((S::Global,T::Eco)));
+    }
+    #[test]
+    fn changed_baseline_same_tier_or_missing_before_never_prove_restore() {
+        for (before, setting, after) in [(true,"performance","eco"), (true,"balanced","balanced"), (false,"eco","balanced")] {
+            let mut h = ProfileReadback::default();
+            if before { h.observe(None, &global("balanced")); }
+            h.observe(Some(7), &active("7",setting));
+            assert_eq!(h.observe(None, &global(after)).unwrap().0, S::Global);
+        }
+    }
+    #[test]
+    fn other_app_inactive_missing_pid_and_bad_tier_are_unknown() {
+        let mut h = ProfileReadback::default();
+        let mut a = active("7","eco");
+        assert_eq!(h.observe(Some(8), &a), None);
+        a.override_state.as_mut().unwrap().active = Some(false);
+        assert_eq!(h.observe(Some(7), &a), None);
+        a.override_state.as_mut().unwrap().active = None;
+        a.override_state.as_mut().unwrap().pid = None;
+        assert_eq!(h.observe(Some(7), &a), None);
+        assert_eq!(h.observe(None, &global("non-preset text")), None);
+        assert_eq!(h.observe(None, &A::default()), None);
     }
 }

@@ -993,6 +993,17 @@ fn draw_confirm_modal_with_style(
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
+    // An invalidated menu prompt is repainted, but even a queued pointer
+    // release must not reselect Confirm or paint a second focus outline.
+    let mut disabled;
+    let ui = if !active && presentation == ConfirmPresentation::Standard {
+        focus.current = Some(spec.cancel_id);
+        focus.by_pointer = false;
+        focus.take_press();
+        disabled = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+        disabled.disable();
+        &mut disabled
+    } else { ui };
     let uninstall = presentation == ConfirmPresentation::Uninstall;
     let card_w = confirm_card_width(screen, s);
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
@@ -2269,6 +2280,26 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn inactive_review_repaints_only_cancel_and_discards_the_old_press() {
+        let ctx = egui::Context::default();
+        let spec = restart_confirm_spec();
+        let mut focus = Focus::default();
+        focus.current = Some(spec.confirm_id);
+        let mut scroll = Scroller::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
+            |ui| {
+                focus.begin(ui, None, true);
+                let result = draw_confirm_modal(ui, &mut focus, &mut scroll, screen(), 1.0, 1.0, 0.0, false, &spec);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!result.confirm_focused && !result.confirm_activated && !result.cancel_activated);
+                assert!(!focus.take_press());
+            },
+        );
+        out.textures_delta.clear();
     }
 
     #[test]

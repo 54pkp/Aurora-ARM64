@@ -7,7 +7,7 @@ use super::steam_skin_switch::ActiveSkin;
 use super::steam_ui;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
-    effective_availability, ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction,
+    effective_availability, ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, DownloadConsent,
     managed_desktop_switch_target, request_managed_desktop_switch,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
@@ -113,12 +113,11 @@ impl View {
 /// A changed download warning must also be seen before it can be accepted.
 /// A system action is additionally bound to the current availability, so a
 /// capability/authorization change revokes an old prompt.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Review {
     account: SteamId,
     playing: Option<AppId>,
-    quit_download: Option<AppId>,
-    active_download_count: usize,
+    download_consent: Option<DownloadConsent>,
     power: Option<PowerReview>,
 }
 
@@ -128,9 +127,7 @@ struct PowerReview {
     availability: Option<Availability>,
 }
 
-// Review the warned download item and the active/queued download count so a
-// newly started download always invalidates a stale confirmation even when the
-// minimum active AppId stays the same.
+// Display only: the consent decision uses transfer identity, not this label.
 fn quit_download(state: &client::State) -> Option<AppId> {
     active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied())
 }
@@ -144,20 +141,18 @@ fn active_download_count(state: &client::State) -> usize {
             .count()
 }
 
-fn confirmation_download(view: View, state: &client::State) -> (Option<AppId>, usize) {
+fn binds_downloads(view: View) -> bool {
     match view {
-        View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => (quit_download(state), active_download_count(state)),
-        // Locking the session does not interrupt a download, so it neither
-        // warns nor binds the confirmation to download state.
-        View::ConfirmSystem(action) if action != PowerAction::Lock => {
-            (quit_download(state), active_download_count(state))
-        }
-        _ => (None, 0),
+        View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => true,
+        // Lock does not interrupt downloads.
+        View::ConfirmSystem(action) => action != PowerAction::Lock,
+        _ => false,
     }
 }
 
 fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (Review, Option<AppId>) {
-    let (download, download_count) = confirmation_download(view, state);
+    let bound = binds_downloads(view);
+    let download = if bound { quit_download(state) } else { None };
     let power_review = match view {
         View::ConfirmSystem(action) => {
             Some(PowerReview { action, availability: power.confirm_availability(action) })
@@ -167,8 +162,7 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
     let review = Review {
         account: state.steam_id,
         playing: state.playing,
-        quit_download: download,
-        active_download_count: download_count,
+        download_consent: bound.then(|| DownloadConsent::capture(state)),
         power: power_review,
     };
     (review, download)
@@ -273,30 +267,20 @@ type DesktopTarget = (std::path::PathBuf, std::path::PathBuf);
 
 struct DesktopSwitchReview {
     target: DesktopTarget,
-    downloads: Vec<(AppId, bool)>,
+    download_consent: DownloadConsent,
     game_revision: u64,
     modal: ConfirmModal,
 }
 
 impl DesktopSwitchReview {
-    fn downloads(state: &client::State) -> Vec<(AppId, bool)> {
-        // A swap can leave both the minimum ID and total unchanged. Keep exact
-        // active and queued membership; byte progress alone does not revoke.
-        let mut ids: Vec<_> = active_downloads(state).map(|d| (d.app_id, true))
-            .chain(state.download_queue.iter().map(|id| (*id, false))).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
     fn new(target: DesktopTarget, state: &client::State) -> Self {
-        Self { target, downloads: Self::downloads(state), game_revision: state.playing_revision,
+        Self { target, download_consent: DownloadConsent::capture(state), game_revision: state.playing_revision,
             modal: ConfirmModal::open(DestructiveAction::SwitchDesktop) }
     }
 
-    fn permits(&self, target: Option<&DesktopTarget>, state: &client::State) -> bool {
+    fn permits(&mut self, target: Option<&DesktopTarget>, state: &client::State) -> bool {
         target == Some(&self.target) && state.playing.is_none() && self.game_revision == state.playing_revision
-            && self.downloads == Self::downloads(state)
+            && self.download_consent.recheck(state, &mut self.modal)
     }
 
     fn context(state: &client::State) -> ConfirmContext {
@@ -320,6 +304,7 @@ pub struct Menu {
     key_down: Option<(egui::Key, f64)>,
     key_requested: bool,
     reviewed: Option<Review>,
+    wait_pointer_up: bool,
     steam_power_origin: SteamPowerOrigin,
     // Do not steal a user-selected row when the capability probe completes.
     power_focus_touched: bool,
@@ -363,6 +348,7 @@ impl Menu {
             key_down: None,
             key_requested: false,
             reviewed: None,
+            wait_pointer_up: false,
             desktop_switch: None,
             steam_power_origin: SteamPowerOrigin::None,
             power_focus_touched: false,
@@ -404,6 +390,7 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.wait_pointer_up = false;
         self.pad_target = None;
         self.key_down = None;
         self.key_requested = false;
@@ -582,7 +569,7 @@ impl Menu {
     }
 
     // One draw separates a new prompt from confirmation. No idle timer.
-    fn review(&mut self, state: Review, in_game: bool) -> bool {
+    fn review(&mut self, state: &Review, in_game: bool) -> bool {
         if self.view.confirm_id().is_none() {
             return false;
         }
@@ -597,11 +584,48 @@ impl Menu {
             }
             _ => in_game,
         };
-        if invalid || self.reviewed.is_some_and(|old| old != state) {
+        if invalid || self.reviewed.as_ref().is_some_and(|old|
+            old.account != state.account || old.playing != state.playing || old.power != state.power)
+        {
             self.blur();
             return false;
         }
-        self.reviewed.replace(state).is_some()
+        if let Some(old) = &self.reviewed {
+            if old.download_consent == state.download_consent { return true; }
+            // The account, game and power capability still match. Reopen just this
+            // question on Cancel; clear all old controller/keyboard activation.
+            let view = self.view;
+            let origin = self.steam_power_origin;
+            let guard = self.desktop_switch.take();
+            self.blur();
+            self.set_view(view);
+            self.steam_power_origin = origin;
+            self.wait_pointer_up = true;
+            self.desktop_switch = guard.zip(state.download_consent.as_ref()).map(|(mut g, live)| {
+                // Preserve the originally reviewed target and game generation.
+                g.download_consent = live.clone();
+                g.modal = ConfirmModal::open(DestructiveAction::SwitchDesktop);
+                g
+            });
+            return false;
+        }
+        self.reviewed = Some(state.clone());
+        false
+    }
+
+    fn pointer_quarantined(&mut self, primary_down: bool, released: bool) -> bool {
+        self.wait_pointer_up &= primary_down || released;
+        self.wait_pointer_up
+    }
+
+    // Both skins converge here after rendering, immediately before dispatch.
+    fn permits_dispatch(&mut self, expected: View, state: &client::State, power: &PowerStatus, in_game: bool) -> bool {
+        if self.view != expected || self.reviewed.is_none() || self.cancelled || self.wait_pointer_up {
+            self.blur();
+            return false;
+        }
+        let (live, _) = review_snapshot(expected, state, power);
+        self.review(&live, in_game)
     }
 
     fn take_navigation(&mut self, active: bool) -> (Option<Dir>, bool) {
@@ -823,7 +847,7 @@ pub(super) fn show_with_picture_scale(
     let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
         && !bp.in_game() && f.app.state.playing.is_none())
         .then(managed_desktop_switch_target).flatten();
-    let mut ready = menu.review(review_state, bp.in_game());
+    let mut ready = menu.review(&review_state, bp.in_game());
     if menu.view == View::ConfirmDesktop {
         if let Some(guard) = menu.desktop_switch.as_mut()
             && guard.permits(desktop_target.as_ref(), &f.app.state)
@@ -836,7 +860,11 @@ pub(super) fn show_with_picture_scale(
         }
     }
     let cancelled = std::mem::take(&mut menu.cancelled);
-    let active = !cancelled && focused && menu.closing.is_none();
+    let (down, released) = ui.input(|i|
+        (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary)));
+    let pointer_blocked = menu.pointer_quarantined(down, released);
+    if cancelled || (pointer_blocked && released) { ui.ctx().request_repaint(); }
+    let active = !cancelled && !pointer_blocked && focused && menu.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = active && !switched_window && menu.game_windows.switching.is_none();
 
@@ -948,7 +976,19 @@ pub(super) fn show_with_picture_scale(
         ui.ctx().request_repaint();
         return;
     }
-    match action.filter(|_| active) {
+    let action = action.filter(|_| active).filter(|action| {
+        let expected = match action {
+            MenuAction::System(kind) => View::ConfirmSystem(*kind),
+            MenuAction::ManagedDesktop => View::ConfirmDesktop,
+            MenuAction::SignOut => View::ConfirmSignOut,
+            MenuAction::Quit => View::ConfirmQuit,
+            _ => return true,
+        };
+        let valid = ready && menu.permits_dispatch(expected, &f.app.state, &bp.power.snapshot(), bp.in_game());
+        if !valid { ui.ctx().request_repaint(); }
+        valid
+    });
+    match action {
         Some(MenuAction::View(view)) => {
             if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop)
                 && gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs())
@@ -2473,13 +2513,12 @@ mod tests {
         let first_review = Review {
             account: 7,
             playing: None,
-            quit_download: quit_download(&state),
-            active_download_count: active_download_count(&state),
+            download_consent: Some(DownloadConsent::capture(&state)),
             power: None,
         };
         // First frame must be reviewed before confirmation can succeed.
-        assert!(!menu.review(first_review, false));
-        assert!(menu.review(first_review, false));
+        assert!(!menu.review(&first_review, false));
+        assert!(menu.review(&first_review, false));
         // Canceling via B returns to Power without exiting.
         menu.input(&[(Press::B, false)], 1.0);
         assert_eq!(menu.view, View::Power);
@@ -2766,10 +2805,15 @@ mod power_tests {
     const STATE: Review = Review {
         account: 7,
         playing: Some(42),
-        quit_download: None,
-        active_download_count: 0,
+        download_consent: None,
         power: None,
     };
+
+    fn fixture_consent(id: Option<AppId>) -> Option<DownloadConsent> {
+        let mut state = client::State::default();
+        state.download_queue.extend(id);
+        Some(DownloadConsent::capture(&state))
+    }
 
     fn review_for(view: View) -> Review {
         let power = match view {
@@ -2786,8 +2830,8 @@ mod power_tests {
         let mut m = Menu::new(0.0);
         m.set_view(view);
         assert_eq!(m.focus.current, Some(menu_id("cancel")));
-        assert!(!m.review(state, false));
-        assert!(m.review(state, false));
+        assert!(!m.review(&state, false));
+        assert!(m.review(&state, false));
         m.focus.current = view.confirm_id();
         m
     }
@@ -2833,7 +2877,7 @@ mod power_tests {
             for next in [Review { account: 9, ..STATE }, Review { playing: Some(55), ..STATE }] {
                 let mut m = shown(view);
                 m.capture_pad(Press::A);
-                assert!(!m.review(next, false));
+                assert!(!m.review(&next, false));
                 assert!(m.cancelled);
                 assert!(!m.release_pad(Some(Duration::from_millis(10))));
             }
@@ -2997,7 +3041,7 @@ mod power_tests {
         menu.ask_leave();
         assert_eq!(menu.view, View::ConfirmLeave { from_power: false });
         assert_eq!(menu.focus.current, Some(menu_id("cancel")));
-        assert!(!menu.review(STATE, false));
+        assert!(!menu.review(&STATE, false));
         assert!(menu.input(&[(Press::Guide, false)], 1.1) == Outcome::None);
         assert_eq!(menu.view, View::Main);
     }
@@ -3007,18 +3051,18 @@ mod power_tests {
         for released in [false, true] {
             let mut m = Menu::new(0.0);
             m.set_view(View::ConfirmQuit);
-            let first = Review { quit_download: Some(7), ..STATE };
-            assert!(!m.review(first, false));
-            assert!(m.review(first, false));
+            let first = Review { download_consent: fixture_consent(Some(7)), ..STATE };
+            assert!(!m.review(&first, false));
+            assert!(m.review(&first, false));
             m.focus.current = m.view.confirm_id();
             assert!(m.capture_pad(Press::A));
             if released {
                 assert!(m.release_pad(Some(Duration::from_millis(40))));
                 m.input(&[(Press::A, false)], 1.0);
             }
-            assert!(!m.review(Review { quit_download: Some(8), ..STATE }, false));
-            assert!(m.cancelled && m.view == View::Power);
-            assert_eq!(m.focus.current, Some(menu_id("power-cancel")));
+            assert!(!m.review(&Review { download_consent: fixture_consent(Some(8)), ..STATE }, false));
+            assert!(m.cancelled && m.view == View::ConfirmQuit);
+            assert_eq!(m.focus.current, Some(menu_id("cancel")));
             assert!(!m.release_pad(Some(Duration::from_millis(50))));
             assert_eq!(m.take_navigation(true), (None, false));
         }
@@ -3045,13 +3089,13 @@ mod power_tests {
     #[test]
     fn newly_started_download_and_layer_reject_old_quit() {
         let mut m = shown(View::ConfirmQuit);
-        assert!(!m.review(Review { quit_download: Some(9), ..STATE }, false));
+        assert!(!m.review(&Review { download_consent: fixture_consent(Some(9)), ..STATE }, false));
         assert!(m.cancelled);
         let mut m = shown(View::ConfirmQuit);
-        assert!(!m.review(STATE, true));
+        assert!(!m.review(&STATE, true));
         assert!(m.cancelled);
         let mut m = shown(View::ConfirmStop(42));
-        assert!(m.review(STATE, true));
+        assert!(m.review(&STATE, true));
     }
 
     #[test]
@@ -3108,8 +3152,8 @@ mod power_tests {
                     let view = View::ConfirmSystem(action);
                     menu.open_action_view(view, steam);
                     assert_eq!(menu.focus.current, Some(menu_id("cancel")));
-                    assert!(!menu.review(review_for(view), false));
-                    assert!(menu.review(review_for(view), false));
+                    assert!(!menu.review(&review_for(view), false));
+                    assert!(menu.review(&review_for(view), false));
                     menu.focus.current = view.confirm_id();
                     assert!(menu.capture_pad(Press::A));
 
@@ -3153,8 +3197,8 @@ mod power_tests {
         assert_eq!(menu.focus.current, Some(menu_id("back")));
 
         menu.open_action_view(View::ConfirmSystem(another), true);
-        assert!(!menu.review(review_for(View::ConfirmSystem(another)), false));
-        assert!(menu.review(review_for(View::ConfirmSystem(another)), false));
+        assert!(!menu.review(&review_for(View::ConfirmSystem(another)), false));
+        assert!(menu.review(&review_for(View::ConfirmSystem(another)), false));
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(menu.view, View::SystemPower);
         assert_eq!(menu.focus.current, Some(power_row_id(another)));
@@ -3254,24 +3298,24 @@ mod power_tests {
             let mut m = Menu::new(0.0);
             m.set_view(view);
             // One draw separates the question from confirmation.
-            assert!(!m.review(ready, false));
-            assert!(m.review(ready, false));
+            assert!(!m.review(&ready, false));
+            assert!(m.review(&ready, false));
             // A changed capability revokes the prompt and restores the row.
-            assert!(!m.review(challenge, false));
+            assert!(!m.review(&challenge, false));
             assert!(m.cancelled);
             assert_eq!(m.view, View::SystemPower);
             assert_eq!(m.focus.current, Some(power_row_id(action)));
             for invalid in [blocked, loading] {
                 let mut m = Menu::new(0.0);
                 m.set_view(view);
-                assert!(!m.review(invalid, false));
+                assert!(!m.review(&invalid, false));
                 assert!(m.cancelled && m.view == View::SystemPower);
                 assert_eq!(m.focus.current, Some(power_row_id(action)));
             }
             // The in-game layer never owns host power.
             let mut m = Menu::new(0.0);
             m.set_view(view);
-            assert!(!m.review(ready, true));
+            assert!(!m.review(&ready, true));
             assert!(m.cancelled && m.view == View::SystemPower);
             // Another action's capability cannot satisfy this prompt.
             let other = if action == PowerAction::Lock { PowerAction::Sleep } else { PowerAction::Lock };
@@ -3281,7 +3325,7 @@ mod power_tests {
             };
             let mut m = Menu::new(0.0);
             m.set_view(view);
-            assert!(!m.review(mismatch, false));
+            assert!(!m.review(&mismatch, false));
             assert!(m.cancelled && m.view == View::SystemPower);
         }
     }
@@ -3297,8 +3341,8 @@ mod power_tests {
                 m.set_view(View::Power);
                 m.set_view(View::SystemPower);
                 m.set_view(View::ConfirmSystem(action));
-                assert!(!m.review(state, false));
-                assert!(m.review(state, false));
+                assert!(!m.review(&state, false));
+                assert!(m.review(&state, false));
                 m.focus.current = m.view.confirm_id();
             };
             // B returns to the action row; a second back restores the System
@@ -3346,8 +3390,8 @@ mod power_tests {
                 };
                 let mut m = Menu::new(0.0);
                 m.set_view(View::ConfirmSystem(action));
-                assert!(!m.review(state, false));
-                assert!(m.review(state, false));
+                assert!(!m.review(&state, false));
+                assert!(m.review(&state, false));
                 m.focus.current = m.view.confirm_id();
                 assert!(m.capture_pad(Press::A));
                 m.input(&[(key, false)], 1.0);
@@ -3366,24 +3410,24 @@ mod power_tests {
         for action in [PowerAction::Sleep, PowerAction::Restart, PowerAction::ShutDown] {
             let base = |download, playing| Review {
                 playing,
-                quit_download: download,
+                download_consent: fixture_consent(download),
                 power: Some(PowerReview { action, availability: Some(Availability::Ready) }),
                 ..STATE
             };
             let mut m = Menu::new(0.0);
             m.set_view(View::ConfirmSystem(action));
-            assert!(!m.review(base(Some(7), Some(42)), false));
-            assert!(m.review(base(Some(7), Some(42)), false));
+            assert!(!m.review(&base(Some(7), Some(42)), false));
+            assert!(m.review(&base(Some(7), Some(42)), false));
             // A different download item revokes the old prompt.
-            assert!(!m.review(base(Some(8), Some(42)), false));
-            assert!(m.cancelled && m.view == View::SystemPower);
-            assert_eq!(m.focus.current, Some(power_row_id(action)));
+            assert!(!m.review(&base(Some(8), Some(42)), false));
+            assert!(m.cancelled && m.view == View::ConfirmSystem(action));
+            assert_eq!(m.focus.current, Some(menu_id("cancel")));
             // A game starting or ending revokes it too.
             let mut m = Menu::new(0.0);
             m.set_view(View::ConfirmSystem(action));
-            assert!(!m.review(base(None, Some(42)), false));
-            assert!(m.review(base(None, Some(42)), false));
-            assert!(!m.review(base(None, None), false));
+            assert!(!m.review(&base(None, Some(42)), false));
+            assert!(m.review(&base(None, Some(42)), false));
+            assert!(!m.review(&base(None, None), false));
             assert!(m.cancelled && m.view == View::SystemPower);
         }
     }
@@ -3396,8 +3440,8 @@ mod power_tests {
         };
         let mut m = Menu::new(0.0);
         m.set_view(View::ConfirmSystem(PowerAction::Restart));
-        assert!(!m.review(ready, false));
-        assert!(m.review(ready, false));
+        assert!(!m.review(&ready, false));
+        assert!(m.review(&ready, false));
         m.focus.current = m.view.confirm_id();
         assert!(m.capture_pad(Press::A));
         assert!(!m.release_pad(Some(Duration::from_millis(651))));
@@ -3409,7 +3453,7 @@ mod power_tests {
             power: Some(PowerReview { action: PowerAction::Restart, availability: Some(Availability::Challenge) }),
             ..STATE
         };
-        assert!(!m.review(changed, false));
+        assert!(!m.review(&changed, false));
         assert!(m.cancelled);
         assert!(!m.release_pad(Some(Duration::from_millis(20))));
         assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Restart)));
@@ -3423,13 +3467,13 @@ mod power_tests {
             actions: [Availability::Ready; 4],
         });
 
-        for (view, expected_parent) in [
-            (View::ConfirmQuit, View::Power),
-            (View::ConfirmDesktop, View::Power),
-            (View::ConfirmSignOut, View::Power),
-            (View::ConfirmSystem(PowerAction::Sleep), View::SystemPower),
-            (View::ConfirmSystem(PowerAction::Restart), View::SystemPower),
-            (View::ConfirmSystem(PowerAction::ShutDown), View::SystemPower),
+        for view in [
+            View::ConfirmQuit,
+            View::ConfirmDesktop,
+            View::ConfirmSignOut,
+            View::ConfirmSystem(PowerAction::Sleep),
+            View::ConfirmSystem(PowerAction::Restart),
+            View::ConfirmSystem(PowerAction::ShutDown),
         ] {
             // 1. Start with one active download (App 4). Review and move focus to Confirm.
             let mut state = client::State::default();
@@ -3448,14 +3492,14 @@ mod power_tests {
             assert_eq!(m.focus.current, Some(menu_id("cancel")));
             let (first, dl) = review_snapshot(view, &state, &power);
             assert_eq!(dl, Some(4));
-            assert_eq!(first.active_download_count, 1);
-            assert!(!m.review(first, false));
-            assert!(m.review(first, false));
+            assert_eq!(first.download_consent, Some(DownloadConsent::capture(&state)));
+            assert!(!m.review(&first, false));
+            assert!(m.review(&first, false));
 
             // Normal byte-progress ticks on App 4 must NOT invalidate the open confirmation.
             state.downloads.get_mut(&4).unwrap().downloaded += 500;
             let (progressed, _) = review_snapshot(view, &state, &power);
-            assert!(m.review(progressed, false));
+            assert!(m.review(&progressed, false));
 
             m.focus.current = view.confirm_id();
             assert!(m.capture_pad(Press::A));
@@ -3473,10 +3517,11 @@ mod power_tests {
             );
             let (second, dl2) = review_snapshot(view, &state, &power);
             assert_eq!(dl2, Some(4));
-            assert_eq!(second.active_download_count, 2);
-            assert!(!m.review(second, false));
+            assert_eq!(second.download_consent, Some(DownloadConsent::capture(&state)));
+            assert!(!m.review(&second, false));
             assert!(m.cancelled);
-            assert_eq!(m.view, expected_parent);
+            assert_eq!(m.view, view);
+            assert_eq!(m.focus.current, Some(menu_id("cancel")));
             assert!(!m.release_pad(Some(Duration::from_millis(20))));
 
             // 3. Reopening the confirmation resets focus safely to Cancel with the updated download state.
@@ -3491,16 +3536,17 @@ mod power_tests {
         m.set_view(View::ConfirmQuit);
         let (idle, dl0) = review_snapshot(View::ConfirmQuit, &state, &power);
         assert_eq!(dl0, None);
-        assert!(!m.review(idle, false));
-        assert!(m.review(idle, false));
+        assert!(!m.review(&idle, false));
+        assert!(m.review(&idle, false));
         m.focus.current = View::ConfirmQuit.confirm_id();
         assert!(m.capture_pad(Press::A));
         state.download_queue.push(99);
         let (queued, dl1) = review_snapshot(View::ConfirmQuit, &state, &power);
         assert_eq!(dl1, Some(99));
-        assert_eq!(queued.active_download_count, 1);
-        assert!(!m.review(queued, false));
-        assert!(m.cancelled && m.view == View::Power);
+        assert_eq!(queued.download_consent, Some(DownloadConsent::capture(&state)));
+        assert!(!m.review(&queued, false));
+        assert!(m.cancelled && m.view == View::ConfirmQuit);
+        assert_eq!(m.focus.current, Some(menu_id("cancel")));
         assert!(!m.release_pad(Some(Duration::from_millis(20))));
 
         // 5. Locking the session does not interrupt downloads, so its review snapshot
@@ -3512,7 +3558,7 @@ mod power_tests {
         lock_state.steam_id = 7;
         let (mut before_lock, dl_lock0) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
         assert_eq!(dl_lock0, None);
-        assert_eq!(before_lock.active_download_count, 0);
+        assert!(before_lock.download_consent.is_none());
         assert_eq!(
             before_lock.power.and_then(|p| p.availability),
             Some(Availability::Blocked(Blocked::LockHandlerMissing))
@@ -3521,17 +3567,17 @@ mod power_tests {
             action: PowerAction::Lock,
             availability: Some(Availability::Ready),
         });
-        assert!(!lock_menu.review(before_lock, false));
-        assert!(lock_menu.review(before_lock, false));
+        assert!(!lock_menu.review(&before_lock, false));
+        assert!(lock_menu.review(&before_lock, false));
         lock_state.download_queue.push(55);
         let (mut after_lock, dl_lock1) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
         assert_eq!(dl_lock1, None);
-        assert_eq!(after_lock.active_download_count, 0);
+        assert!(after_lock.download_consent.is_none());
         after_lock.power = Some(PowerReview {
             action: PowerAction::Lock,
             availability: Some(Availability::Ready),
         });
-        assert!(lock_menu.review(after_lock, false));
+        assert!(lock_menu.review(&after_lock, false));
     }
 
     #[test]
@@ -3598,6 +3644,63 @@ mod power_tests {
     }
 
     #[test]
+    fn dispatch_rechecks_live_transfers_after_the_last_draw() {
+        let mut power = PowerStatus::default();
+        power.supported = true;
+        power.capabilities = Some(super::super::system::power::Capabilities {
+            actions: [Availability::Ready; 4],
+        });
+        for view in [View::ConfirmQuit, View::ConfirmDesktop, View::ConfirmSignOut,
+            View::ConfirmSystem(PowerAction::Sleep), View::ConfirmSystem(PowerAction::Restart),
+            View::ConfirmSystem(PowerAction::ShutDown)]
+        {
+            for resume in [false, true] {
+                let mut state = client::State::default();
+                state.downloads.insert(4, DownloadStatus {
+                    app_id: 4, phase: DownloadPhase::Downloading, paused: true, ..Default::default()
+                });
+                let mut menu = Menu::new(0.0);
+                menu.set_view(view);
+                let (reviewed, _) = review_snapshot(view, &state, &power);
+                assert!(!menu.review(&reviewed, false));
+                assert!(menu.review(&reviewed, false));
+                state.downloads.get_mut(&4).unwrap().downloaded += 100;
+                assert!(menu.permits_dispatch(view, &state, &power, false));
+                menu.focus.current = view.confirm_id();
+                assert!(menu.capture_pad(Press::A));
+                if resume {
+                    state.downloads.get_mut(&4).unwrap().paused = false;
+                } else {
+                    state.download_queue.push(64);
+                }
+                // No new frame review: this is the activation-time check.
+                assert!(!menu.permits_dispatch(view, &state, &power, false));
+                assert_eq!(menu.view, view);
+                assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+                assert!(menu.cancelled && menu.reviewed.is_none());
+                assert!(!menu.release_pad(Some(Duration::from_millis(15))));
+                assert!(menu.pointer_quarantined(true, false));
+                assert!(menu.pointer_quarantined(false, true));
+                assert!(!menu.pointer_quarantined(false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_approval_rejects_same_app_resume_without_another_frame() {
+        let target: DesktopTarget = ("bundle/launcher".into(), "session/A".into());
+        let mut state = client::State::default();
+        state.downloads.insert(7, DownloadStatus {
+            app_id: 7, phase: DownloadPhase::Downloading, paused: true, ..Default::default()
+        });
+        let mut guard = DesktopSwitchReview::new(target.clone(), &state);
+        assert!(!guard.modal.review(DesktopSwitchReview::context(&state)));
+        assert!(guard.permits(Some(&target), &state));
+        state.downloads.get_mut(&7).unwrap().paused = false;
+        assert!(guard.confirm(Some(&target), &state).is_none());
+    }
+
+    #[test]
     fn managed_desktop_requires_fresh_target_and_exact_reviewed_downloads() {
         let target: DesktopTarget = ("bundle/launch-aurora".into(), "session/A".into());
         let other: DesktopTarget = ("bundle/launch-aurora".into(), "session/B".into());
@@ -3612,7 +3715,7 @@ mod power_tests {
         assert!(!guard.modal.review(DesktopSwitchReview::context(&state)));
         assert!(!guard.permits(Some(&other), &state));
         assert!(guard.confirm(Some(&target), &state).is_some());
-        let guard = make(&state);
+        let mut guard = make(&state);
         state.download_queue[1] = 19; // Same minimum and count, different reviewed queue.
         assert!(!guard.permits(Some(&target), &state));
         state.download_queue[1] = 12;

@@ -18,6 +18,8 @@ pub(crate) enum FailureKind {
     CdnAuth,
     /// Transient network / CDN server error (retryable without discarding verified files on disk).
     Network,
+    /// I/O was interrupted; keep verified staging, without assuming network authority.
+    InterruptedTransfer,
     /// Clean pause suspension (never treated as a failure).
     Paused,
     /// User-initiated cancellation.
@@ -77,7 +79,8 @@ impl Failure {
     pub(crate) fn is_resumable_hold(&self) -> bool {
         matches!(
             self.kind,
-            FailureKind::CdnAuth
+            FailureKind::InterruptedTransfer
+                | FailureKind::CdnAuth
                 | FailureKind::Network
                 | FailureKind::NoEligibleServers
                 | FailureKind::ManifestRequestCodeDenied
@@ -170,8 +173,12 @@ fn io_failure_kind(storage: bool, kind: io::ErrorKind) -> FailureKind {
         | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
         | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) {
         FailureKind::Network
+    } else if matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) {
+        // EINTR/timeouts around suspend are resumable, but can also originate
+        // in local I/O. Hold for review; never infer network retry authority.
+        FailureKind::InterruptedTransfer
     } else {
-        // TimedOut or UnexpectedEof alone can also be a local file error.
+        // A bare EOF may be an invalid/truncated local file.
         FailureKind::Other
     }
 }
@@ -189,6 +196,8 @@ impl From<io::Error> for Failure {
             // A retryable held record must not persist a raw endpoint or token.
             message: if kind == FailureKind::Network {
                 "Download failed due to a network or server error.".into()
+            } else if kind == FailureKind::InterruptedTransfer {
+                super::PAUSED_FAILURE_NOTICE.into()
             } else { error.to_string() },
             kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -264,8 +273,10 @@ impl From<depot::Error> for Failure {
         };
         Self {
             message: custom_message.unwrap_or_else(|| {
-                if kind == FailureKind::Network && matches!(&error, depot::Error::Io(_)) {
+                if kind == FailureKind::Network && matches!(&error, depot::Error::Io(_) | depot::Error::Http(_)) {
                     "Download failed due to a network or server error.".into()
+                } else if kind == FailureKind::InterruptedTransfer {
+                    super::PAUSED_FAILURE_NOTICE.into()
                 } else { error.to_string() }
             }),
             kind,
@@ -333,8 +344,12 @@ mod classification_tests {
     fn w3_network_io_is_resumable_but_file_eof_is_not_and_holds_drop_endpoints() {
         assert_eq!(io_failure_kind(true, io::ErrorKind::ConnectionReset), FailureKind::Storage);
         assert_eq!(io_failure_kind(false, io::ErrorKind::UnexpectedEof), FailureKind::Other);
-        assert_eq!(io_failure_kind(false, io::ErrorKind::TimedOut), FailureKind::Other);
-        for k in [io::ErrorKind::ConnectionRefused, io::ErrorKind::ConnectionReset, io::ErrorKind::NotConnected] {
+        assert_eq!(io_failure_kind(true, io::ErrorKind::TimedOut), FailureKind::Storage);
+        let interrupt = Failure::from(depot::Error::Io(io::Error::new(io::ErrorKind::Interrupted, "private-path")));
+        assert!(interrupt.is_resumable_hold() && interrupt.preserves_verified_files());
+        assert!(!interrupt.is_transient_network() && !interrupt.message.contains("private-path"));
+        for k in [io::ErrorKind::ConnectionRefused, io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NetworkUnreachable, io::ErrorKind::TimedOut, io::ErrorKind::NotConnected] {
             for f in [Failure::from(io::Error::new(k, "private-endpoint")),
                 Failure::from(depot::Error::Io(io::Error::new(k, "private-endpoint")))] {
                 assert!(f.is_resumable_hold());

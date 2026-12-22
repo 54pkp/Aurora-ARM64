@@ -1,7 +1,7 @@
 //! User-visible, account-local downloads awaiting an explicit decision.
 //! Worker failures enter here only via Failure.storage. Persisted text is
 //! display-only and never authorizes a retry.
-use super::{AppId, InstallRequest, odin::Target};
+use super::{AppId, InstallRequest, PauseOrigin, odin::Target};
 use super::auto_guard::{Release, blocked};
 use local::odin_storage::StorageError;
 use serde_json::Value;
@@ -171,7 +171,7 @@ struct Worker {
     app_id: AppId,
     job: u64,
     games: std::collections::BTreeSet<AppId>,
-    manual_pause: bool,
+    pause_origin: Option<PauseOrigin>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -323,7 +323,7 @@ impl Queue {
             return false;
         }
         if let Some(target) = &mut req.target { target.release = now; }
-        self.worker = Some(Worker { app_id: req.app_id, job: ticket(), games: Default::default(), manual_pause: false });
+        self.worker = Some(Worker { app_id: req.app_id, job: ticket(), games: Default::default(), pause_origin: None });
         true
     }
 
@@ -408,17 +408,17 @@ impl Queue {
     }
 
     pub fn paused_for_game(&self, id: AppId) -> bool {
-        self.worker.as_ref().is_some_and(|w| w.app_id == id && !w.games.is_empty())
+        self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::GameplayPolicy) && !w.games.is_empty())
     }
 
     pub(crate) fn manually_paused(&self, id: AppId) -> bool {
-        self.worker.as_ref().is_some_and(|w| w.app_id == id && w.manual_pause)
+        self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::Manual))
     }
 
     pub(crate) fn manual_control(&mut self, id: AppId, paused: bool) {
         if let Some(w) = self.worker.as_mut().filter(|w| w.app_id == id) {
             w.games.clear();
-            w.manual_pause = paused;
+            w.pause_origin = paused.then_some(PauseOrigin::Manual);
         }
     }
 
@@ -427,11 +427,17 @@ impl Queue {
     pub(crate) fn game_pause(&mut self, job: u64, game: AppId, playing: bool, paused: bool) -> bool {
         let Some(w) = self.worker.as_mut().filter(|w| w.job == job) else { return false };
         if playing {
-            if w.manual_pause || (paused && w.games.is_empty()) { return false; }
+            if w.pause_origin.is_some_and(|origin| origin != PauseOrigin::GameplayPolicy)
+                || (paused && w.games.is_empty()) { return false; }
+            w.pause_origin = Some(PauseOrigin::GameplayPolicy);
             w.games.insert(game);
             !paused
+        } else if w.pause_origin == Some(PauseOrigin::GameplayPolicy)
+            && w.games.remove(&game) && w.games.is_empty() {
+            w.pause_origin = None;
+            paused
         } else {
-            w.games.remove(&game) && w.games.is_empty() && paused
+            false
         }
     }
 
@@ -1408,6 +1414,34 @@ mod tests {
             sd_persisted.request.library,
             std::path::Path::new("/run/media/odin/SDCARD/SteamLibrary")
         );
+    }
+
+    #[test]
+    fn wave22_offline_timeout_and_interrupt_preserve_transfer_row_and_manual_hold() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::NetworkUnreachable, ErrorKind::TimedOut, ErrorKind::Interrupted] {
+            for manual in [false, true] {
+                let mut q = live();
+                let mut req = request("public");
+                let current = app("public", 55);
+                q.pin(&mut req, Some(&current));
+                assert!(q.dispatch(&mut req, &current));
+                if manual { q.manual_control(17, true); }
+                let failure = super::super::Failure::from(depot::Error::Io(Error::new(kind, "private-path")));
+                assert!(failure.preserves_verified_files());
+                q.complete(17, Some(&req), Err(&failure));
+                let mut restored = restart(&q, &VecDeque::new());
+                let reason = &restored.rows[0].reason;
+                if manual {
+                    assert!(reason.is_paused_failure());
+                } else {
+                    assert!(matches!(reason, Reason::Transfer(text) if !text.contains("private-path")));
+                }
+                let mut pending = VecDeque::new();
+                restored.restore(&mut pending, |_| true);
+                assert!(pending.is_empty(), "restarting alone must not authorize a retry");
+            }
+        }
     }
 
     #[test]

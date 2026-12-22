@@ -213,7 +213,8 @@ fn region_online(state: &client::State) -> bool {
 
 fn throughput_now<'a>(rows: impl Iterator<Item = &'a model::DownloadStatus>, online: bool) -> (u64, u64) {
     rows.filter(|d| is_running(d) && !d.paused).fold((0u64, 0u64), |(net, disk), d|
-        (net.saturating_add(if online { d.speed } else { 0 }), disk.saturating_add(d.disk_speed)))
+        (net.saturating_add(if online && d.phase == model::DownloadPhase::Downloading { d.speed } else { 0 }),
+         disk.saturating_add(d.disk_speed)))
 }
 
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
@@ -2001,7 +2002,8 @@ mod download_policy_tests {
     fn w3_throughput_ignores_stale_offline_network_and_terminal_or_paused_rows() {
         use model::{DownloadPhase as P, DownloadStatus as D};
         let row = |phase, paused, speed, disk_speed| D { phase, paused, speed, disk_speed, ..Default::default() };
-        let rows = [row(P::Downloading, false, 5, 3), row(P::Checking, false, 0, 2),
+        let rows = [row(P::Downloading, false, 5, 3), row(P::Checking, false, 999, 2),
+            row(P::Verifying, false, 999, 0),
             row(P::Downloading, true, 900, 900), row(P::Failed, false, 90, 90)];
         assert_eq!(throughput_now(rows.iter(), true), (5, 5));
         assert_eq!(throughput_now(rows.iter(), false), (0, 5));

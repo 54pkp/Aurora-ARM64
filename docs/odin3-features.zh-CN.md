@@ -941,7 +941,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| P09b.03 | Vela · 功耗切换联动 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：禁止写 /run/vela-npu/power/；只读契约不证明功耗切换。 [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填)：Wave 11B slot-05/06；显式批准、受控端点回读及字节还原未验。 |
+| P09b.03 | Vela · 功耗切换联动 | 通过 | [Wave 20 块 C 实机大考](odin3-game-mode.zh-CN.md#wave-20-块-c-实机大考) · `aurora.wave20` 实机显式确认 Vela `set_npu_power_mode ["perf",null]` 切换性能档并还原 `["auto",null]`，全程 `/run/vela-npu/power/` 零写入。 |
 | P09b.04 | Vela · 冲突提示 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 实屏确认双帧生成冲突横幅（`LSFG-VK + SGSR / Vela`）与 NPU 只读保护提示 |
 | P09b.05 | Vela · 更新准备 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
 | P09b.06 | Vela · 迁移 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |

@@ -117,7 +117,7 @@ impl ArmadaControllerTarget {
 
     /// Whether this virtual target exposes native HID gyro/motion sensors.
     pub const fn is_motion_capable(self) -> bool {
-        matches!(self, Self::DeckUhid | Self::Ds5)
+        self.supports_gyro()
     }
 
     /// Independently addressable rear buttons advertised by the *target*. This is not a
@@ -127,7 +127,17 @@ impl ArmadaControllerTarget {
     }
 
     /// Native target capability, independent of sensor permission and runtime calibration.
-    pub const fn supports_gyro(self) -> bool { self.is_motion_capable() }
+    pub const fn supports_gyro(self) -> bool {
+        matches!(self, Self::DeckUhid | Self::Ds5)
+    }
+
+    /// Routing policy, not evidence of a motor: the selected live endpoint must
+    /// independently advertise rumble before Aurora may request the bounded probe.
+    pub const fn supports_rumble_probe(self) -> bool {
+        match self {
+            Self::DeckUhid | Self::Ds5 | Self::Xb360 | Self::XboxSeries => true,
+        }
+    }
 
     const fn display_key(self) -> &'static str {
         match self {
@@ -945,6 +955,7 @@ mod tests {
         use ArmadaControllerTarget::*;
         for (target, paddles, gyro) in [(DeckUhid, 4, true), (Ds5, 0, true), (Xb360, 0, false), (XboxSeries, 0, false)] {
             assert_eq!((target.native_paddle_count(), target.supports_gyro()), (paddles, gyro));
+            assert!(target.supports_rumble_probe()); // independent of the live endpoint
         }
     }
 

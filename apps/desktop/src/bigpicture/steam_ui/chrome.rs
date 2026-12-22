@@ -96,6 +96,7 @@ impl UserPresence {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TopBarLayout {
+    status_unit: f32,
     pub bar_rect: Rect,
     pub search_rect: Rect,
     pub download_rect: Option<Rect>,
@@ -167,10 +168,69 @@ impl PageChrome {
 
 }
 
-/// A covered page can still contain the full status cluster. Reserve the same
-/// width budget for hit boxes and glyphs, independent of the page decoration.
-fn status_scale(base: f32, width: f32) -> f32 {
-    base.min(width / 500.0)
+// Reserve the actual optional cells, a usable leading search target, gaps
+// and safe edges before allocating one shared icon/text scale to the cluster.
+mod status_flow {
+    pub(super) fn unit(
+        base: f32,
+        width: f32,
+        height: f32,
+        download: bool,
+        recording: bool,
+        bluetooth: bool,
+        battery: bool,
+        native: bool,
+    ) -> f32 {
+        let gap = if native { 14.0 } else { 10.0 };
+        let mut budget = 44.0 + 48.0 + 32.0 + 58.0 + 22.0 + 32.0 + 4.0 * gap;
+        for (present, points) in [
+            (download, 72.0),
+            (recording, 22.0),
+            (bluetooth, 18.0),
+            (battery, if native { 62.0 } else { 82.0 }),
+        ] {
+            if present {
+                budget += points + gap;
+            }
+        }
+        base.min(width / budget).min(height / 32.0)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff() {
+            for (w, h) in [
+                (1280.0, 720.0),
+                (1280.0, 800.0),
+                (1920.0, 1080.0),
+                (1007.0, 661.0),
+            ] {
+                for dpi in [1.0, 1.5] {
+                    for skin in [false, true] {
+                        for bits in 0u8..16 {
+                            let fit = |width| {
+                                unit(
+                                    2.6,
+                                    width,
+                                    40.0_f32.min(h / dpi * 0.25),
+                                    bits & 1 != 0,
+                                    bits & 2 != 0,
+                                    bits & 4 != 0,
+                                    bits & 8 != 0,
+                                    skin,
+                                )
+                            };
+                            let s = fit(w / dpi);
+                            assert!(s > 0.0 && s <= 2.6 && fit(w / dpi + 1.0) >= s);
+                        }
+                    }
+                }
+            }
+            let fit = |all| unit(3.0, 760.0, 120.0, all, all, all, all, true);
+            assert!(fit(true) < fit(false));
+        }
+    }
 }
 
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
@@ -186,18 +246,19 @@ fn compute_top_bar_layout(
     odin: Option<PageChrome>,
 ) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
-    let safe_screen = if primitives::rect_is_finite(screen) {
-        screen
-    } else {
-        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
-    };
+    let safe_screen=screen;
+    if !primitives::rect_is_finite(screen) {
+        return TopBarLayout {status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
+            download_rect:None,bell_rect:Rect::NOTHING,recording_rect:None,bt_rect:None,
+            wifi_rect:Rect::NOTHING,battery_rect:None,clock_rect:Rect::NOTHING,avatar_rect:Rect::NOTHING};
+    }
 
     let bar_h = header_height(safe_screen, s);
     let bar_rect = Rect::from_min_max(
         safe_screen.min,
         pos2(safe_screen.right(), safe_screen.top() + bar_h),
     );
-    let s = status_scale(s, bar_rect.width());
+    let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,odin.is_some());
     let cy = bar_rect.center().y;
     let pad_right = if odin.is_some() {
         (bar_rect.width() * 0.018).clamp(12.0 * s, 24.0 * s)
@@ -296,6 +357,7 @@ fn compute_top_bar_layout(
     ).intersect(bar_rect);
 
     TopBarLayout {
+        status_unit:s,
         bar_rect,
         search_rect,
         download_rect,
@@ -405,14 +467,13 @@ fn paint_top_bar_chrome(
     p: &Painter,
     layout: &TopBarLayout,
     state: &TopBarState<'_>,
-    scale: f32,
+    _scale: f32,
     odin: Option<PageChrome>,
 ) {
     if !primitives::rect_is_finite(layout.bar_rect) {
         return;
     }
-    let s = primitives::sanitize_scale(scale);
-    let s = status_scale(s, layout.bar_rect.width());
+    let s = layout.status_unit;
     let odin_home = odin == Some(PageChrome::Home) && !state.opaque;
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
@@ -1394,8 +1455,7 @@ pub(crate) struct FooterPrompt<'a> {
 }
 
 fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
-    // Home's captured gamepad legend begins about 50 px from either edge
-    // at 1920x1080. Do not change the safe area of the other footer routes.
+    // Use page-relative safe edges, with a minimum measured in logical units.
     let inset = if home {
         width * 0.026
     } else {
@@ -1527,7 +1587,7 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let s = odin.map_or(s, |_| status_scale(s, bar_rect.width()).min(bar_rect.height()/30.0));
+    let s = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
     let cy = bar_rect.center().y;
     let item_gap = if odin.is_some() { 16.0 * s } else { 12.0 * s };
     let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
@@ -1554,155 +1614,198 @@ fn paint_footer_chrome_for_home(
         }
     };
 
-    let mut lx = inner.left();
-    for item in prompts.iter().filter(|it| it.align_left) {
+    let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
+        .chain(prompts.iter().filter(|i| !i.align_left)).collect();
+    let left_count = ordered.iter().filter(|i| i.align_left).count();
+    let measures: Vec<_> = ordered.iter().map(|i| {
+        let width = |label: &str| glyphs::measure_prompt_item_inset(
+            p, glyph_for(i), label, family, s, item_inset);
+        (width(""), width(i.label))
+    }).collect();
+    let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count);
+    for ((item, (min, natural)), (a,b)) in ordered.into_iter().zip(measures).zip(slots) {
+        let slot = Rect::from_min_max(pos2(inner.left()+a,bar_rect.top()),
+            pos2(inner.left()+b,bar_rect.bottom()));
+        if !slot.is_positive() { continue; }
+        let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        if item.flashed {
-            let w_item = glyphs::measure_prompt_item_inset(p, glyph, item.label, family, s, item_inset);
-            let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
-            let pill = Rect::from_min_size(pos2(lx, cy - pill_h * 0.5), vec2(w_item, pill_h));
-            clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
-        }
-        let visual = glyphs::paint_prompt_item_inset(
-            &clipped, pos2(lx, cy), glyph, item.label, family, style, s, item_inset,
-        );
-        hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
-        lx = visual.right() + item_gap;
-    }
-
-    // 5. Right-aligned contextual prompts (`.FooterLegend { justify-content: flex-end }`).
-    let right_items: Vec<&FooterPrompt<'_>> = prompts.iter().filter(|it| !it.align_left).collect();
-    if !right_items.is_empty() {
-        let widths: Vec<f32> = right_items
-            .iter()
-            .map(|it| glyphs::measure_prompt_item_inset(p, glyph_for(it), it.label, family, s, item_inset))
-            .collect();
-        let gaps_total = item_gap * (right_items.len().saturating_sub(1) as f32);
-        let total_right_w: f32 = widths.iter().sum::<f32>() + gaps_total;
-        let mut rx = (inner.right() - total_right_w).max(lx);
-
-        for (item, w_item) in right_items.into_iter().zip(widths.into_iter()) {
-            let style = style_for(item);
-            if item.flashed {
-                let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
-                let pill = Rect::from_min_size(pos2(rx, cy - pill_h * 0.5), vec2(w_item, pill_h));
-                clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
+        let visual = if natural <= slot.width()+0.01 {
+            glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset)
+        } else {
+            if item.flashed { cell.rect_filled(slot, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
+            let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT*s).min(slot.height());
+            let width = glyphs::measure_glyph(&cell,glyph,family,glyph_height,s);
+            let fit = (slot.width()/min.max(1.0)).min(1.0);
+            let gr = Rect::from_min_size(pos2(slot.left()+item_inset*s*fit,cy-glyph_height*fit*0.5),
+                vec2(width*fit,glyph_height*fit));
+            glyphs::paint_glyph(&cell,gr,glyph,family,style,s);
+            let tx = gr.right()+8.0*s;
+            if tx < slot.right() {
+                paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
+                    w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
             }
-            let visual = glyphs::paint_prompt_item_inset(
-                &clipped, pos2(rx, cy), glyph_for(item), item.label, family, style, s, item_inset,
-            );
-            hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
-            rx = visual.right() + item_gap;
-        }
+            slot
+        };
+        hit_rects.push((item.hint_index, visual.intersect(slot)));
     }
 
     hit_rects
 }
 
-// Geometry in design pixels (1920 × 1080). Only the live keyboard rail uses it.
-// Keep this data independent of egui so hit and paint geometry have one source.
-mod gap6_reference {
+// Logical keyboard/legend geometry. Measure content first; place it against
+// the actual safe edges. A viewport's pixel resolution never selects a route.
+mod footer_flow {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Key { Menu, Filter, Sort, Options, Select, Back }
-
-    // The viewport and current font/row scale are logical points. A DPI,
-    // pixel count or a particular aspect ratio is not a device capability.
-    pub(super) fn unit(width: f32, bar_height: f32, min_target: f32) -> Option<f32> {
-        if ![width, bar_height, min_target].iter().all(|v| v.is_finite() && *v > 0.0) {
+    pub(super) enum Key {
+        Menu,
+        Filter,
+        Sort,
+        Options,
+        Select,
+        Back,
+    }
+    pub(super) fn unit(w: f32, h: f32, target: f32) -> Option<f32> {
+        if ![w, h, target].into_iter().all(|v| v.is_finite() && v > 0.0)
+            || w < 3.0 * target
+            || h < target
+        {
             return None;
         }
-        let u = (width / 1920.0).min(bar_height / 64.0);
-        (46.0 * u >= min_target).then_some(u)
+        Some(h / (target + 20.0))
     }
-
-    // (key, cap left, cap width, label left, last interactive x). Options never takes
-    // an empty slot: when focus is not on a game the library controls move right.
-    pub(super) fn slots(library: bool, options: bool) -> Vec<(Key, f32, f32, f32, f32)> {
-        use Key::*;
-        // Shift+Tab is already Previous Tab in Aurora. Advertise the real Home/Menu
-        // binding rather than stealing that chord just to match the screenshot.
-        let mut slots = vec![(Menu, 50.0, 100.0, 166.0, 270.0)];
-        if library {
-            let shift = if options { 0.0 } else { 152.0 };
-            slots.push((Filter, 983.0 + shift, 58.0, 1057.0 + shift, 1170.0 + shift));
-            slots.push((Sort, 1182.0 + shift, 59.0, 1256.0 + shift, 1392.0 + shift));
-        }
-        if options { slots.push((Options, 1405.0, 59.0, 1480.0, 1545.0)); }
-        slots.extend([(Select, 1558.0, 90.0, 1664.0, 1729.0),
-                      (Back, 1741.0, 68.0, 1824.0, 1886.0)]);
-        slots
-    }
-
-    type Slot = (Key, f32, f32, f32, f32);
-
-    // Keep the left menu anchored, the command cluster right aligned and all
-    // translated labels inside their own targets. Fall back to the regular
-    // adaptive legend if those two groups would overlap.
+    pub(super) type Slot = (Key, f32, f32, f32, f32);
     pub(super) fn fitted_slots(
-        library: bool, options: bool, width: f32, mut label_width: impl FnMut(Key) -> f32,
+        lib: bool,
+        opt: bool,
+        w: f32,
+        mut measure: impl FnMut(Key) -> (f32, f32),
     ) -> Option<Vec<Slot>> {
-        if !width.is_finite() || width <= 0.0 { return None; }
-        let mut slots = slots(library, options);
-        let mut shift = width - 1920.0;
-        for slot in slots.iter_mut().rev() {
-            let (key, left, cap, text, right) = *slot;
-            let measured = label_width(key);
-            if !measured.is_finite() || measured < 0.0 { return None; }
-            let grow = (measured + 2.0 - (right - text)).max(0.0);
-            if key == Key::Menu {
-                slot.4 += grow;
-            } else {
-                *slot = (key, left + shift - grow, cap, text + shift - grow, right + shift);
-                shift -= grow;
-            }
+        use Key::*;
+        if !w.is_finite() || w <= 0.0 {
+            return None;
         }
-        slots.windows(2).all(|p| p[0].4 + 4.0 <= p[1].1).then_some(slots)
+        let inset = (w * 0.026).clamp(8.0, 52.0);
+        let gap = 12.0;
+        let mut keys = vec![Menu];
+        if lib {
+            keys.extend([Filter, Sort]);
+        }
+        if opt {
+            keys.push(Options);
+        }
+        keys.extend([Select, Back]);
+        let mut slots = Vec::with_capacity(keys.len());
+        let mut trailing = w - inset;
+        for key in keys.into_iter().rev() {
+            let (cap_text, label) = measure(key);
+            if ![cap_text, label]
+                .into_iter()
+                .all(|x| x.is_finite() && x >= 0.0)
+            {
+                return None;
+            }
+            let cap = (cap_text + 18.0).max(42.0);
+            let span = cap + gap + label + 2.0;
+            let x = if key == Menu { inset } else { trailing - span };
+            if x < inset || x + span > trailing + 0.001 {
+                return None;
+            }
+            slots.push((key, x, cap, x + cap + gap, x + span));
+            trailing = x - gap;
+        }
+        slots.reverse();
+        Some(slots)
+    }
+
+    /// One slot per original hint. Preserve normal geometry while it fits,
+    /// then take space from captions before touching the glyph budget.
+    pub(super) fn legend(
+        w: f32,
+        gap: f32,
+        measures: &[(f32, f32)],
+        left: usize,
+    ) -> Vec<(f32, f32)> {
+        let n = measures.len();
+        if n == 0 || !w.is_finite() || w <= 0.0 {
+            return vec![];
+        }
+        let gap = gap.max(0.0).min(w / (3.0 * n as f32));
+        let room = w - gap * n.saturating_sub(1) as f32;
+        let min_sum = measures.iter().map(|m| m.0).sum::<f32>();
+        let extra = measures.iter().map(|m| (m.1 - m.0).max(0.0)).sum::<f32>();
+        let glyph_ratio = (room / min_sum.max(f32::EPSILON)).min(1.0);
+        let text_ratio = ((room - min_sum).max(0.0) / extra.max(f32::EPSILON)).min(1.0);
+        let widths: Vec<f32> = measures
+            .iter()
+            .map(|&(min, natural)| min * glyph_ratio + (natural - min).max(0.0) * text_ratio)
+            .collect();
+        let left = left.min(n);
+        let rw = widths[left..].iter().sum::<f32>() + gap * n.saturating_sub(left + 1) as f32;
+        let mut x = 0.0_f32;
+        widths
+            .into_iter()
+            .enumerate()
+            .map(|(i, width)| {
+                if i == left {
+                    x = (w - rw).max(x);
+                }
+                let start = x.min(w);
+                let end = (x + width).min(w);
+                x = end + gap;
+                (start, end)
+            })
+            .collect()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         #[test]
-        fn wave2b_keyboard_rail_uses_logical_room_and_translated_label_widths() {
-            assert_eq!(unit(1920.0, 64.0, 44.0), Some(1.0));
-            assert_eq!(unit(2560.0, 64.0, 44.0), Some(1.0));
-            assert_eq!(unit(640.0, 64.0, 44.0), None);
+        fn live_edges_follow_logical_room_and_actual_text_not_reference_offsets() {
+            for (physical, dpi) in [(1280.0, 1.0), (1280.0, 1.5), (1920.0, 1.5), (1717.0, 1.25)] {
+                let w = physical / dpi;
+                for lib in [false, true] {
+                    for opt in [false, true] {
+                        let r = fitted_slots(lib, opt, w, |_| (26.0, 45.0)).unwrap();
+                        assert_eq!(r.iter().any(|v| v.0 == Key::Options), opt);
+                        assert_eq!(r.iter().any(|v| v.0 == Key::Filter), lib);
+                        assert!(r.windows(2).all(|a| a[0].4 < a[1].1));
+                        assert!(r.iter().all(|s| s.1 >= 0.0
+                            && s.1 + s.2 < s.3
+                            && s.3 + 45.0 <= s.4
+                            && s.4 <= w));
+                    }
+                }
+            }
+            assert!(fitted_slots(true, true, 400.0, |_| (90.0, 400.0)).is_none());
             assert_eq!(unit(f32::NAN, 64.0, 44.0), None);
-            let short = fitted_slots(true, true, 1920.0, |_| 20.0).unwrap();
-            assert_eq!(short, slots(true, true));
-            let long = fitted_slots(true, true, 2100.0, |_| 170.0).unwrap();
-            assert!(long.windows(2).all(|p| p[0].4 < p[1].1));
-            assert!(long.iter().all(|s| s.4 - s.3 >= 170.0));
-            assert_eq!(long.last().unwrap().4, 2100.0 - 34.0);
-            assert!(fitted_slots(true, true, 1920.0, |_| 1000.0).is_none());
         }
         #[test]
-        fn w195_gap6_library_f9_tracks_focus_without_a_dead_slot() {
-            let full = slots(true,true);
-            let empty = slots(true,false);
-            assert_eq!(full.iter().map(|s| s.0).collect::<Vec<_>>(),
-                [Key::Menu,Key::Filter,Key::Sort,Key::Options,Key::Select,Key::Back]);
-            assert_eq!(full[1].1,983.0);
-            assert_eq!(empty[1].1,1135.0);
-            assert!(!empty.iter().any(|s| s.0==Key::Options));
-            assert_eq!(full.last(),empty.last());
-        }
-        #[test]
-        fn w195_gap6_home_detail_have_no_sort_and_all_hits_are_disjoint() {
-            for options in [false,true] {
-                let home = slots(false,options);
-                assert!(!home.iter().any(|s| matches!(s.0,Key::Filter|Key::Sort)));
-                for lib in [false,true] {
-                    let r = slots(lib,options);
-                    assert!(r.windows(2).all(|p| p[0].4 < p[1].1));
-                    assert!(r.iter().all(|s| s.1+s.2<s.3 && s.3<s.4 && s.4<=1920.0));
+        fn every_localized_hint_keeps_its_own_target_on_overflow() {
+            let m = [
+                (32.0, 80.0),
+                (48.0, 400.0),
+                (55.0, 620.0),
+                (21.0, 84.0),
+                (32.0, 206.0),
+            ];
+            for w in [90.0, 300.0, 853.0, 1280.0, 2000.0] {
+                for left in 0..=m.len() {
+                    let r = legend(w, 16.0, &m, left);
+                    assert_eq!(r.len(), m.len());
+                    assert!(r.windows(2).all(|a| a[0].1 <= a[1].0));
+                    assert!(r.iter().all(|&(a, b)| a >= 0.0 && a < b && b <= w));
+                    if w > 1600.0 {
+                        for (&(a, b), m) in r.iter().zip(m) {
+                            assert!((b - a - m.1).abs() < 0.01);
+                        }
+                    }
                 }
             }
         }
     }
 }
-
 
 /// Logical layout gate shared by the semantic footer and its keyboard-only F9 menu.
 /// Compute a readable logical unit; actual translated labels are measured before painting.
@@ -1717,12 +1820,12 @@ pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, sc
         return None;
     }
     // Use the adaptive legend when the fixed keyboard hints have no room.
-    gap6_reference::unit(screen.width(), footer_height(screen, scale), paint::MIN_HIT_TARGET_PX)
+    footer_flow::unit(screen.width(), footer_height(screen, scale), paint::MIN_HIT_TARGET_PX)
 }
 
 fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
     page: &Page) -> bool {
-    use gap6_reference::Key;
+    use footer_flow::Key;
     // Overlay owners still receive A/B/Guide from their existing input paths;
     // they must never reveal the covered grid's options or sort action.
     let sort = matches!(page, Page::Tab(Tab::Library))
@@ -1765,9 +1868,10 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             Key::Select => ("Enter", t!("Select"), Some(Press::A)),
             Key::Back => ("Esc", t!("Back"), Some(Press::B)),
         };
-    let Some(slots) = gap6_reference::fitted_slots(library && !overlay, options, bar.width() / u, |key| {
-        let label = command(key).1;
-        p.layout_no_wrap(label.to_owned(), w::font(29.0 * u), Color32::WHITE).size().x / u
+    let Some(slots) = footer_flow::fitted_slots(library && !overlay, options, bar.width() / u, |key| {
+        let (cap,label,_) = command(key);
+        let width = |v: &str| p.layout_no_wrap(v.to_owned(), w::font(29.0 * u), Color32::WHITE).size().x / u;
+        (width(cap),width(label))
     }) else { return false; };
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     if sort {
@@ -1776,7 +1880,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     } else {
         paint_footer_chrome_for_home(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay, if overlay { None } else { odin });
     }
-    let cy = bar.bottom() - 37.5 * u;
+    let cy = bar.center().y;
     let x = |v| screen.left() + v * u;
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
     for (key,l,kw,tx,r) in slots {
@@ -2405,7 +2509,8 @@ mod tests {
         let page = Page::Tab(Tab::Library);
         for skin in ActiveSkin::ALL {
             bp.skin.set_skin(skin);
-            for (w, h) in [(1280.,720.),(1920.,1080.),(2560.,1440.),(3840.,2160.)] {
+            for (physical_w, physical_h, dpi) in [(1280.,720.,1.),(1280.,800.,1.),(1280.,720.,1.5),(1280.,800.,1.5),(1920.,1080.,1.5),(1920.,1080.,1.),(2560.,1440.,1.),(3840.,2160.,1.)] {
+                let (w,h) = (physical_w/dpi,physical_h/dpi);
                 let screen = Rect::from_min_size(pos2(11.,23.), vec2(w,h));
                 for zoom in [1.,1.25,1.5,1.75,2.] {
                     let s = bp.launcher_page_scale(bp.compute_scale(&ctx, screen, zoom));

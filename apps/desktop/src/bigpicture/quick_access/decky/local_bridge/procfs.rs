@@ -414,9 +414,9 @@ fn root_forkserver(view: &ProcView, p: &Proc) -> bool {
 
 fn root_helper_command(raw: &str) -> bool {
     let mut args = raw.strip_suffix('\0').unwrap_or(raw).split('\0').peekable();
-    if args.next().is_none_or(str::is_empty) {
+    let Some(argv0) = args.next().filter(|s| !s.is_empty()) else {
         return false;
-    }
+    };
     // These Python flags take no argument. Skip at most seven exact tokens;
     // never search the rest of argv for -c/-m, split bundles or skip operands.
     for _ in 0..7 {
@@ -429,10 +429,18 @@ fn root_helper_command(raw: &str) -> bool {
         (Some("-m"), Some(module)) => args.next().is_none()
             && ROOT_HELPERS.iter().any(|(name, _)| module == *name),
         (Some("-c"), Some(code)) => {
-            if !matches!(args.next(), None | Some("--multiprocessing-fork")) || args.next().is_some() {
+            // Python 3.14 + PyInstaller forkserver appends the loader's own argv[0]
+            // as sys.argv[1] after `-c <code>`. Never accept arbitrary trailing args.
+            let trailing_ok = match args.next() {
+                None | Some("--multiprocessing-fork") => true,
+                Some(tail) => tail == argv0,
+            };
+            if !trailing_ok || args.next().is_some() {
                 return false;
             }
-            let Some((import, call)) = code.trim_start().split_once(';') else { return false };
+            let code = code.trim_start();
+            let code = code.strip_prefix("import sys;").map(str::trim_start).unwrap_or(code);
+            let Some((import, call)) = code.split_once(';') else { return false };
             let call = call.trim();
             ROOT_HELPERS.iter().any(|(module, entry)| {
                 import.trim_end() == format!("from {module} import {entry}")
@@ -1576,6 +1584,40 @@ mod tests {
         view.denied_exe_pids = vec![2065, 2014];
         fs::remove_file(f.proc_root.join("2144/exe")).unwrap();
         assert_eq!(check(&view), Err(VerifyError::WrongOwner.at("launcher_image")));
+    }
+
+    #[test]
+    fn w21_odin3_python314_forkserver_4layer_eacces_chain_passes_and_rejects_bad_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let alias = odin_forkserver_tree(&f);
+        let loader_bin = fs::canonicalize(f.plugin_dir.parent().unwrap().parent().unwrap().join("services/PluginLoader")).unwrap();
+        let loader_str = loader_bin.display().to_string();
+        // Exact Python 3.14 + PyInstaller PluginLoader forkserver cmdline captured on Odin 3:
+        // 2192 (FEX backend, uid=1000) -> 2144 (Wine Cellar main.py, uid=1000, EACCES)
+        // -> 2106 (PluginLoader forkserver, uid=0, EACCES) -> 2065 (Decky Loader, uid=0, EACCES)
+        let py314_fork = format!(
+            "{loader_str}\0-B\0-S\0-I\0-c\0import sys; from multiprocessing.forkserver import main; main(10, 12, ['__main__'], sys_argv=sys.argv[1:], **{{'sys_path': ['/tmp/_MEI/base_library.zip'], 'main_path': '/tmp/_MEI/main.py', 'authkey_r': 14}})\0{loader_str}\0"
+        );
+        f.cmdline(2106, &py314_fork);
+        let unit_file = f._tmp.path().join("plugin_loader.service");
+        fs::write(&unit_file, format!("[Service]\nExecStart={loader_str}\n")).unwrap();
+        fs::set_permissions(&unit_file, fs::Permissions::from_mode(0o644)).unwrap();
+        for pid in [2192, 2144, 2106, 2065, 2014] {
+            f.write(&format!("{pid}/cgroup"), "0::/system.slice/plugin_loader.service\n");
+        }
+        let check = |view: &ProcView| super::verify(view, &declaration(), &alias, &f.backend_path, None);
+        let mut view = ProcView::at(f.proc_root.clone());
+        view.systemd_unit_paths = vec![unit_file];
+        view.denied_exe_pids = vec![2144, 2106, 2065, 2014];
+        assert!(check(&view).is_ok(), "Odin3 4-layer Python 3.14 forkserver EACCES chain must pass");
+
+        // Arbitrary trailing argument (not matching argv0) must still be rejected.
+        let bad_tail = format!(
+            "{loader_str}\0-B\0-S\0-I\0-c\0import sys; from multiprocessing.forkserver import main; main(10, 12)\0/tmp/evil\0"
+        );
+        f.cmdline(2106, &bad_tail);
+        assert_eq!(check(&view), Err(VerifyError::NotLoaderOwned.at("loader_ancestry")));
     }
 
     #[test]

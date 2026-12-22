@@ -597,9 +597,70 @@ fn visible(live: &LiveInput) -> LiveInput {
     v
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeReceipt {
+    NoEndpoint, Disabled, Unverified, Feedback(client::pads::haptics::PulseFeedback),
+}
+
+impl ProbeReceipt {
+    fn observed(endpoint: bool, enabled: bool, feedback: Option<client::pads::haptics::PulseFeedback>) -> Self {
+        if !endpoint { Self::NoEndpoint } else if !enabled { Self::Disabled }
+        else { feedback.map(Self::Feedback).unwrap_or(Self::Unverified) }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        use client::pads::haptics::PulseFeedback::*;
+        match self {
+            Self::NoEndpoint => t!("No vibration endpoint detected"),
+            Self::Disabled => t!("Off"),
+            Self::Unverified => t!("Not verified"),
+            Self::Feedback(Requested) => t!("Pulse requested"),
+            Self::Feedback(DriverAccepted) => t!("Driver accepted the pulse; confirm vibration by touch."),
+            Self::Feedback(NotDelivered) => t!("Pulse not delivered"),
+        }
+    }
+}
+
+fn backend_feedback(id: &str) -> Option<client::pads::haptics::PulseFeedback> {
+    #[cfg(not(windows))]
+    { client::pads::diagnostic_pulse_feedback(id) }
+    #[cfg(windows)]
+    { let _ = id; None } // The Windows API enqueues without a delivery receipt.
+}
+
+pub(super) struct ProbeAddress { pad: Device, transport: client::ConnectionKind }
+
+impl From<&DetectedController> for ProbeAddress {
+    fn from(p: &DetectedController) -> Self { Self { pad: Device::from(p), transport: p.connection } }
+}
+
+impl ProbeAddress {
+    fn dispatch(&self, pads: &[DetectedController], enabled: bool, send: impl FnOnce(&str)) -> bool {
+        if enabled && pads.iter().any(|p| self.pad.matches(p) && self.transport == p.connection
+            && p.has_rumble && addressable(pads, p)
+            && owned_target(&self.pad).is_none_or(profile_allows_probe))
+        {
+            send(&self.pad.id);
+            true
+        } else { false }
+    }
+
+    pub(super) fn request(&self) -> bool {
+        let snapshot = client::poll_controllers();
+        self.dispatch(&snapshot.controllers, client::controller_settings().calibration.rumble_enabled,
+            client::trigger_test_rumble)
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct View {
     live: Option<LiveInput>,
+    // A reader may follow only the same proven composite and interface, never a
+    // USB/Bluetooth look-alike. Transport, live endpoint and receipts are per epoch.
+    bound: Option<Arc<Device>>,
+    transport: Option<client::ConnectionKind>,
+    has_rumble: bool,
+    pulse_requested: bool,
     motion_capture: super::controller_wizard::MotionCapture,
     seen: Buttons,
     disconnected: bool,
@@ -612,7 +673,49 @@ struct View {
     selected_back_only: bool,
 }
 
+fn owned_target(device: &Device) -> Option<EmulatedDevice> {
+    use EmulatedDevice::*;
+    if !device.id.ends_with("#ip=odin-0") || is_sysfs(device.backend) { return None; }
+    match (device.vendor, device.product) {
+        (0x28de, 0x1205) => Some(DeckUhid),
+        (0x054c, 0x0ce6) => Some(DualSense),
+        (0x045e, 0x028e) => Some(Xbox360),
+        (0x045e, 0x0b12) => Some(XboxSeries),
+        _ => None,
+    }
+}
+
+fn profile_allows_probe(profile: EmulatedDevice) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use crate::bigpicture::odin::controller_target::ArmadaControllerTarget;
+        ArmadaControllerTarget::from_armada_id(profile.inputplumber_target_id())
+            .is_some_and(|target| target.supports_rumble_probe())
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = profile; true } // Other platforms use the observed endpoint alone.
+}
+
 impl View {
+    fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController]) -> Option<(&'a DetectedController, bool)> {
+        if self.disconnected { return None; }
+        let bound = self.bound.as_deref().unwrap_or(initial);
+        let transport_matches = |pad: &DetectedController| self.transport.is_none_or(|kind| kind == pad.connection);
+        let mut same = pads.iter().filter(|p| !is_sysfs(p.backend) && p.id.trim() == bound.id.trim());
+        if let Some(pad) = same.next() {
+            return (same.next().is_none() && bound.matches(pad) && transport_matches(pad)
+                && bound.has_gyro == pad.has_gyro && addressable(pads, pad)).then_some((pad, false));
+        }
+        // A changed instance ID has no stable meaning for external USB/Bluetooth twins.
+        // Only the launcher's source-bound primary Odin stream has a trusted composite mark.
+        let profile = owned_target(self.bound.as_ref()?)?;
+        let mut primary = pads.iter().filter(|p| !is_sysfs(p.backend) && p.id.ends_with("#ip=odin-0"));
+        let pad = primary.next()?;
+        (primary.next().is_none() && addressable(pads, pad) && transport_matches(pad)
+            && pad.backend == bound.backend && pad.name == bound.name && pad.has_gyro == bound.has_gyro
+            && owned_target(&Device::from(pad)) == Some(profile)).then_some((pad, true))
+    }
+
     fn ingest(&mut self, chosen: &Device, all: &DetectionSnapshot, swap: bool, now: Instant) -> bool {
         self.ingest_pads(chosen, &all.controllers, swap, now)
     }
@@ -620,7 +723,7 @@ impl View {
     fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
         let previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
-        let chosen_id = chosen.id.trim();
+        let chosen_id = self.bound.as_deref().unwrap_or(chosen).id.trim();
         let match_count = if chosen_id.is_empty() {
             0
         } else {
@@ -628,11 +731,23 @@ impl View {
                 .filter(|p| !is_sysfs(p.backend) && p.id.trim() == chosen_id)
                 .count()
         };
-        if !self.disconnected
-            && !chosen_id.is_empty()
-            && match_count == 1
-            && let Some(pad) = pads.iter().find(|p| chosen.matches(p) && addressable(pads, p))
-        {
+        if let Some((pad, rebound)) = self.resolve(chosen, pads) {
+            if rebound {
+                *self = Self { selected_back_only: self.selected_back_only, ..Self::default() };
+            }
+            if self.bound.is_none() {
+                let next = Device::from(pad);
+                if !next.has_gyro && owned_target(&next)
+                    == Some(EmulatedDevice::Xbox360)
+                    && matches!(&self.motion_reason, MotionReason::HardwareUnavailable)
+                {
+                    self.motion_reason = MotionReason::VirtualXbox360 { target_profile: "xb360".into() };
+                }
+                self.bound = Some(Arc::new(next));
+            }
+            self.transport = Some(pad.connection);
+            self.has_rumble = pad.has_rumble;
+            if !pad.has_rumble { self.pulse_requested = false; }
             let pressed = Buttons::from_live(&pad.live);
             // A held confirm or stuck button on entry must not mark that
             // control as tested or prevent checking other buttons.
@@ -655,6 +770,10 @@ impl View {
             // Reconnection requires a new explicit selection, even if a
             // recycled slot, device path or SDL instance ID looks familiar.
             self.disconnected = true;
+            self.bound = None;
+            self.transport = None;
+            self.has_rumble = false;
+            self.pulse_requested = false;
             self.live = None;
             self.motion_capture.stop();
             self.seen = Buttons::default();
@@ -671,7 +790,7 @@ impl View {
             })
         });
         if self.live.is_some() || self.disconnected {
-            for p in pads.iter().filter(|p| !self.selected_back_only || chosen.matches(p)) {
+            for p in pads.iter().filter(|p| !self.selected_back_only || self.bound.as_ref().is_some_and(|d| d.matches(p))) {
                 if p.live.raw_buttons & back == 0 && unique(p) && !self.armed.iter().any(|d| d.matches(p)) {
                     self.armed.push(Arc::new(Device::from(p)));
                 }
@@ -717,13 +836,14 @@ pub(super) struct Test {
 impl Test {
     fn begin(
         mut pad: Device,
+        transport: client::ConnectionKind,
         label: String,
         ctx: &Context,
         swap: bool,
         rt: &tokio::runtime::Handle,
         read_only: bool,
     ) -> Self {
-        let shared = Arc::new(Mutex::new(View { selected_back_only: read_only, ..View::default() }));
+        let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only, ..View::default() }));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
@@ -739,7 +859,9 @@ impl Test {
                 let reason = classify_motion_reason(&probe_pad, targets.as_deref());
                 if let Some(view_lock) = weak.upgrade() {
                     let mut view = view_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !view.disconnected && view.motion_reason != reason {
+                    if !view.disconnected && view.bound.as_ref().is_none_or(|b| b.id == probe_pad.id)
+                        && !(owned_target(&probe_pad).is_some() && matches!(&reason, MotionReason::HardwareUnavailable))
+                        && view.motion_reason != reason {
                         view.motion_reason = reason;
                         drop(view);
                         probe_wake.request_repaint_of(egui::ViewportId::ROOT);
@@ -816,6 +938,7 @@ use super::controller_calibration_active;
 
 pub(super) struct TestRequest {
     pad: Device,
+    transport: client::ConnectionKind,
     display_name: String,
     row_id: Id,
     origin: TestOrigin,
@@ -844,7 +967,9 @@ fn activate_with(
     // The cached visible row can outlive the actual connection. Use the same
     // exact latest-snapshot identity guard before opening the existing reader.
     let snapshot = current();
-    if !request.pad.available(&snapshot.controllers) || (request.origin == TestOrigin::WizardGyro &&
+    if !request.pad.available(&snapshot.controllers)
+        || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport)
+        || (request.origin == TestOrigin::WizardGyro &&
         !wizard_gyro_device(&snapshot, configured_global_target()).is_ok_and(|p| request.pad.matches(p))) {
         bp.settings.controller_cache = None;
         focus_refresh(bp);
@@ -864,7 +989,7 @@ pub(super) fn activate(
     swap: bool, rt: &tokio::runtime::Handle,
 ) {
     if activate_with(bp, request, client::poll_controllers, |request| {
-        Test::begin(request.pad, request.display_name, ctx, swap, rt,
+        Test::begin(request.pad, request.transport, request.display_name, ctx, swap, rt,
             request.origin.read_only())
     }) {
         ctx.request_repaint();
@@ -894,6 +1019,7 @@ pub(super) fn device_rows(
             let key = format!("ctrl-test-{}", item.id.trim());
             let request = TestRequest {
                 pad: Device::from(item),
+                transport: item.connection,
                 display_name: display_name.clone(),
                 row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
                 origin,
@@ -1007,6 +1133,12 @@ fn input_test_at(
         let sample = reader.motion_capture.take();
         (reader.clone(), sample)
     };
+    if let Some(bound) = &view.bound && test.pad.id != bound.id {
+        // A sample from the old stream can never finish or persist a calibration.
+        test.pad.id.clone_from(&bound.id);
+        test.pad.has_gyro = bound.has_gyro;
+        test.gyro_calibrator = GyroCalibrator::with_prior_bias(bound.has_gyro, test.gyro_calibrator.bias());
+    }
     if !test.read_only && let Some(live) = &view.live {
         if live.has_motion && test.pad.has_gyro {
             test.gyro_calibrator.set_has_imu(true);
@@ -1045,8 +1177,40 @@ fn input_test_at(
     });
     // Only the reader can confirm that Back stayed down. A repaint
     // after a stalled or disconnected sample is not a fresh observation.
+    // Reserve a distinct strip instead of covering P1-P4, calibration, or Back.
+    let rect = ui.max_rect();
+    let footer = (rect.height() * 0.065).clamp(20.0, 54.0).min(rect.height().max(0.0));
+    let mut canvas = rect;
+    canvas.max.y -= footer;
+    let mut device_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
     let (clicked, calibrate_clicked) =
-        display::draw_with_gyro(ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap, gyro_ui);
+        display::draw_with_gyro(&mut device_ui, theme, s, &test.pad, &view, test.calibration, test.leaving, swap, gyro_ui);
+    if !test.leaving && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
+        let mut strip = rect;
+        strip.min.y = canvas.max.y;
+        let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let enabled = test.calibration.rumble_enabled;
+        let receipt = ProbeReceipt::observed(view.has_rumble, enabled,
+            if view.pulse_requested { backend_feedback(&bound.id) } else { None });
+        footer_ui.label(format!("{}: {}", t!("Vibration test"), receipt.label()));
+        if matches!(receipt, ProbeReceipt::Feedback(_)) {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        if !test.read_only && view.has_rumble && enabled && test._subscription.is_some()
+            && footer_ui.small_button(t!("Test a short vibration pulse")).clicked()
+            && backend_feedback(&bound.id).is_none()
+        {
+            let address = ProbeAddress { pad: (**bound).clone(), transport };
+            if address.request() {
+                let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if current.bound.as_ref() == Some(bound) && current.transport == Some(transport) {
+                    current.pulse_requested = true;
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     if calibrate_clicked && can_calibrate {
         test.gyro_calibrator.set_has_imu(true);
         if test.gyro_calibrator.start().is_ok() {
@@ -1191,6 +1355,118 @@ mod selection_tests {
             has_rumble: false,
             has_gyro: false,
             live: LiveInput { raw_buttons, ..Default::default() },
+        }
+    }
+
+    fn odin_deck(id: &str) -> DetectedController {
+        let mut pad = detected(id, "Odin Deck", "SDL3", 0);
+        pad.vendor_id = 0x28de;
+        pad.product_id = 0x1205;
+        pad.has_rumble = true;
+        pad.has_gyro = true;
+        pad
+    }
+
+    #[test]
+    fn same_owned_interface_rebinds_and_starts_a_clean_observation_epoch() {
+        let now = Instant::now();
+        let a = odin_deck("sdl-1#ip=odin-0");
+        let chosen = Device::from(&a);
+        let mut view = View::default();
+        view.ingest_pads(&chosen, std::slice::from_ref(&a), false, now);
+        let mut pressed = a.clone();
+        pressed.live.paddles = [true; 4];
+        view.ingest_pads(&chosen, &[pressed], false, now);
+        assert_ne!(view.seen.0, 0);
+        view.pulse_requested = true;
+        view.motion_capture.start();
+        let mut b = odin_deck("sdl-4#ip=odin-0");
+        b.live.paddles[1] = true;
+        view.ingest_pads(&chosen, std::slice::from_ref(&b), false, now);
+        assert!(!view.disconnected && !view.pulse_requested);
+        assert_eq!(view.bound.as_ref().unwrap().id, b.id);
+        assert_eq!(view.live.as_ref().unwrap().paddles, [false, true, false, false]);
+        assert_eq!(view.seen.0, 0); // held on rebind is not a fresh press
+        assert_eq!(view.motion_capture.take(), None);
+        b.live.paddles = [false; 4];
+        view.ingest_pads(&chosen, &[b], false, now);
+        assert_eq!(view.live.as_ref().unwrap().paddles, [false; 4]);
+    }
+
+    #[test]
+    fn target_transport_or_ambiguous_replacement_clears_and_requires_reselection() {
+        let now = Instant::now();
+        let a = odin_deck("sdl-1#ip=odin-0");
+        let chosen = Device::from(&a);
+        let mut ds5 = odin_deck("sdl-4#ip=odin-0");
+        ds5.vendor_id = 0x054c;
+        ds5.product_id = 0x0ce6;
+        let mut wireless = a.clone();
+        wireless.connection = ConnectionKind::Wireless;
+        for replacement in [vec![ds5], vec![wireless], vec![odin_deck("unrelated-usb")],
+            vec![odin_deck("sdl-4#ip=odin-0"), odin_deck("sdl-9#ip=odin-0")], vec![a.clone(), a.clone()]]
+        {
+            let mut view = View::default();
+            view.ingest_pads(&chosen, std::slice::from_ref(&a), false, now);
+            view.pulse_requested = true;
+            view.ingest_pads(&chosen, &replacement, false, now);
+            assert!(view.disconnected && view.live.is_none() && view.bound.is_none());
+            assert!(!view.has_rumble && !view.pulse_requested && view.seen.0 == 0);
+            view.ingest_pads(&chosen, std::slice::from_ref(&a), false, now);
+            assert!(view.disconnected && view.live.is_none());
+        }
+    }
+
+    #[test]
+    fn observed_owned_xb360_reports_target_limit_even_without_a_bus_reply() {
+        let mut xb = odin_deck("sdl-7#ip=odin-0");
+        xb.vendor_id = 0x045e;
+        xb.product_id = 0x028e;
+        xb.has_gyro = false;
+        let device = Device::from(&xb);
+        let mut view = View::default();
+        view.ingest_pads(&device, &[xb], false, Instant::now());
+        assert_eq!(view.motion_reason, MotionReason::VirtualXbox360 { target_profile: "xb360".into() });
+    }
+
+    #[test]
+    fn live_p1_to_p4_are_independent_of_latched_history() {
+        for mask in 0u32..16 {
+            let mut sample = odin_deck("sdl-1#ip=odin-0");
+            let chosen = Device::from(&sample);
+            let mut v = View::default();
+            let now = Instant::now();
+            v.ingest_pads(&chosen, std::slice::from_ref(&sample), false, now);
+            sample.live.paddles = std::array::from_fn(|i| mask & (1 << i) != 0);
+            v.ingest_pads(&chosen, std::slice::from_ref(&sample), false, now);
+            assert_eq!(Buttons::from_live(v.live.as_ref().unwrap()).0 >> 18, mask);
+            sample.live.paddles = [false; 4];
+            v.ingest_pads(&chosen, &[sample], false, now);
+            assert_eq!(Buttons::from_live(v.live.as_ref().unwrap()).0 >> 18, 0);
+            assert_eq!(v.seen.0 >> 18, mask);
+        }
+    }
+
+    #[test]
+    fn fake_pulse_dispatch_requires_fresh_unique_endpoint_and_never_claims_motor_movement() {
+        use client::pads::haptics::PulseFeedback::*;
+        let a = odin_deck("sdl-1#ip=odin-0");
+        let address = ProbeAddress::from(&a);
+        let mut missing = a.clone(); missing.has_rumble = false;
+        let mut wireless = a.clone(); wireless.connection = ConnectionKind::Wireless;
+        let mut changed = a.clone(); changed.product_id = 1;
+        for (items, enabled, expected) in [(vec![a.clone()], true, true), (vec![a.clone()], false, false),
+            (vec![], true, false), (vec![missing], true, false), (vec![a.clone(), a.clone()], true, false),
+            (vec![wireless], true, false), (vec![changed], true, false)] {
+            let mut calls = 0;
+            assert_eq!(address.dispatch(&items, enabled, |id| { assert_eq!(id, a.id.as_str()); calls += 1; }), expected);
+            assert_eq!(calls, expected as usize);
+        }
+        for result in [None, Some(Requested), Some(DriverAccepted), Some(NotDelivered)] {
+            assert_eq!(ProbeReceipt::observed(false, true, result), ProbeReceipt::NoEndpoint);
+            assert_eq!(ProbeReceipt::observed(true, false, result), ProbeReceipt::Disabled);
+            assert_eq!(ProbeReceipt::observed(true, true, result),
+                result.map(ProbeReceipt::Feedback).unwrap_or(ProbeReceipt::Unverified));
         }
     }
 

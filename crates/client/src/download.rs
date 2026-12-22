@@ -223,6 +223,26 @@ pub enum ThrottleDeferReason {
     },
 }
 
+/// The authority behind a pause. Merely observing a paused worker does not
+/// identify the source or authorize a resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseOrigin {
+    Manual,
+    GameplayPolicy,
+    ScheduleWindow,
+    Sleep,
+}
+
+impl ThrottleDeferReason {
+    fn pause_origin(self) -> Option<PauseOrigin> {
+        match self {
+            Self::BlockedWhilePlaying => Some(PauseOrigin::GameplayPolicy),
+            Self::OutsideScheduleWindow { .. } => Some(PauseOrigin::ScheduleWindow),
+            Self::AutoUpdatesDisabled => None,
+        }
+    }
+}
+
 /// Outcome of evaluating a [`ThrottlePolicy`] against a [`ThrottleContext`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottleDecision {
@@ -327,8 +347,34 @@ pub fn apply_throttle_to_progress(
     decision
 }
 
-static ACTIVE_THROTTLE_POLICY: std::sync::LazyLock<std::sync::RwLock<ThrottlePolicy>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(ThrottlePolicy::default()));
+/// Register the actual transfer counters, never a detached snapshot. A policy
+/// edit and a worker entering the registry serialize under the same write lock.
+#[derive(Default)]
+struct LiveThrottle {
+    policy: ThrottlePolicy,
+    workers: Vec<std::sync::Weak<depot::Progress>>,
+}
+
+impl LiveThrottle {
+    fn attach(&mut self, progress: &Arc<depot::Progress>) {
+        let entry = Arc::downgrade(progress);
+        self.workers.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&entry));
+        self.workers.push(entry);
+        progress.limit_kbps.store(self.policy.effective_limit_kbps(), Ordering::Release);
+    }
+
+    fn publish(&mut self, policy: ThrottlePolicy) {
+        self.policy = policy;
+        self.workers.retain(|w| {
+            let Some(worker) = w.upgrade() else { return false };
+            worker.limit_kbps.store(policy.effective_limit_kbps(), Ordering::Release);
+            true
+        });
+    }
+}
+
+static ACTIVE_THROTTLE_POLICY: std::sync::LazyLock<std::sync::RwLock<LiveThrottle>> =
+    std::sync::LazyLock::new(Default::default);
 
 // A complete snapshot of explicit overrides for the current library. Read once per
 // refresh, before entering the global policy lock. Missing entries follow global.
@@ -367,9 +413,7 @@ pub fn per_game_gameplay_throttle(id: AppId) -> GameplayThrottleOverride {
 
 /// Store the active bandwidth/schedule throttle policy used by new downloads.
 pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
-    if let Ok(mut guard) = ACTIVE_THROTTLE_POLICY.write() {
-        *guard = policy;
-    }
+    ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner()).publish(policy);
 }
 
 /// Publish the complete settings snapshot, including admission and live policy.
@@ -384,11 +428,13 @@ pub(crate) struct WorkerThrottle {
     pub(crate) owns_pause: bool,
     pub(crate) priority: bool,
     resume_override: bool,
+    pause_origin: Option<PauseOrigin>,
 }
 
 impl WorkerThrottle {
     pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
         self.owns_pause = false;
+        self.pause_origin = (!resume).then_some(PauseOrigin::Manual);
         self.resume_override = resume && playing;
     }
 
@@ -420,12 +466,25 @@ impl WorkerThrottle {
     /// Only signal a resume. The session revalidates the target before
     /// clearing Progress.paused, never from a detached progress ticker.
     fn transition(&mut self, decision: ThrottleDecision, paused: bool, connection_pause: bool, online: bool) -> bool {
-        if !decision.is_allowed() {
-            self.owns_pause |= !paused || connection_pause;
+        // Never acquire a pause already owned by a person or a distinct
+        // controller. In particular, another game's exit is not consent.
+        if matches!(self.pause_origin, Some(PauseOrigin::Manual | PauseOrigin::Sleep)) {
             return false;
         }
-        if online && (self.owns_pause || connection_pause) {
+        if let Some(reason) = decision.defer_reason() {
+            if !paused || connection_pause {
+                self.pause_origin = reason.pause_origin();
+                self.owns_pause = self.pause_origin == Some(PauseOrigin::GameplayPolicy);
+            }
+            return false;
+        }
+        if self.pause_origin == Some(PauseOrigin::ScheduleWindow) {
+            return false;
+        }
+        let release_game = self.owns_pause && self.pause_origin == Some(PauseOrigin::GameplayPolicy);
+        if online && (release_game || connection_pause) {
             self.owns_pause = false;
+            self.pause_origin = None;
             return true;
         }
         false
@@ -435,10 +494,9 @@ impl WorkerThrottle {
 /// Update only the active bandwidth cap in KiB/s (`0` = unlimited) while preserving
 /// the configured schedule window and gameplay policy.
 pub fn set_speed_limit(limit_kbps: u32) {
-    if let Ok(mut guard) = ACTIVE_THROTTLE_POLICY.write() {
-        guard.limit_bandwidth = limit_kbps > 0;
-        guard.limit_kib_per_sec = limit_kbps;
-    }
+    let mut live = ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner());
+    let policy = ThrottlePolicy { limit_bandwidth: limit_kbps > 0, limit_kib_per_sec: limit_kbps, ..live.policy };
+    live.publish(policy);
 }
 
 /// Read the active bandwidth cap in KiB/s (`0` = unlimited).
@@ -448,10 +506,7 @@ pub fn speed_limit_kbps() -> u64 {
 
 /// Read the currently configured bandwidth/schedule throttle policy.
 pub fn active_throttle_policy() -> ThrottlePolicy {
-    ACTIVE_THROTTLE_POLICY
-        .read()
-        .map(|guard| *guard)
-        .unwrap_or_default()
+    ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner()).policy
 }
 
 /// Evaluate the globally configured [`ThrottlePolicy`] against `ctx`.
@@ -463,8 +518,10 @@ pub fn evaluate_active_throttle(ctx: &ThrottleContext) -> ThrottleDecision {
 /// Evaluate the globally configured [`ThrottlePolicy`] against `ctx` and apply
 /// the resulting bandwidth cap and deferral state to `progress`.
 pub fn apply_active_throttle(progress: &depot::Progress, ctx: &ThrottleContext) -> ThrottleDecision {
-    let policy = active_throttle_policy();
-    apply_throttle_to_progress(progress, &policy, ctx)
+    // Keep the policy read lock through the atomic cap store: a lagging
+    // refresh must not overwrite a settings edit with its previous snapshot.
+    let live = ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner());
+    apply_throttle_to_progress(progress, &live.policy, ctx)
 }
 
 /// Pre-contracted user-facing notice key when a download is paused after an error.
@@ -1175,10 +1232,7 @@ pub(crate) async fn run_tracked(
     owner: u64,
     progress: Arc<depot::Progress>,
 ) -> Result<depot::Report, Failure> {
-    let policy_kbps = active_throttle_policy().effective_limit_kbps();
-    if policy_kbps > 0 && progress.limit_kbps.load(Ordering::Relaxed) == 0 {
-        progress.limit_kbps.store(policy_kbps, Ordering::Relaxed);
-    }
+    ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner()).attach(&progress);
     progress.set_phase(depot::Phase::Preparing);
     wait_if_paused(&progress).await?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1214,7 +1268,7 @@ pub(crate) async fn run_tracked(
         async move {
             let conn = SteamCdnAuth::live_connection(&mut rx)
                 .await
-                .ok_or_else(|| depot::Error::Format("CM connection unavailable for content servers".to_string()))?;
+                .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
             content_servers_for_apps(&conn, cell_id, &ids).await
         }
     })
@@ -1268,9 +1322,7 @@ pub(crate) async fn run_tracked(
             let depot_id = d.id;
             async move {
                 let Some(live_conn) = SteamCdnAuth::live_connection(&mut rx).await else {
-                    return Ok(Err(DepotKeyError::Failed(
-                        "CM connection unavailable for depot key".to_string(),
-                    )));
+                    return Err(depot::Error::Io(std::io::ErrorKind::NotConnected.into()));
                 };
                 Ok(depot_key(&live_conn, app_id, depot_id).await)
             }
@@ -1301,7 +1353,7 @@ pub(crate) async fn run_tracked(
             async move {
                 let live_conn = SteamCdnAuth::live_connection(&mut rx)
                     .await
-                    .ok_or_else(|| depot::Error::Format("CM connection unavailable for manifest request code".to_string()))?;
+                    .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
                 request_code(&live_conn, app_id, depot_id, gid, &branch).await
             }
         })
@@ -1321,7 +1373,7 @@ pub(crate) async fn run_tracked(
                         let fresh_conn = SteamCdnAuth::live_connection(&mut rx)
                             .await
                             .ok_or_else(|| {
-                                depot::Error::Format("CM connection unavailable for manifest request code".to_string())
+                                depot::Error::Io(std::io::ErrorKind::NotConnected.into())
                             })?;
                         request_code(&fresh_conn, app_id, depot_id, gid, &branch).await
                     }
@@ -2515,6 +2567,42 @@ mod throttle_tests {
         let _ = worker.context(false, GameplayThrottleOverride::UseGlobal);
         assert!(!evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::NeverAllow)).is_allowed());
         assert!(evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::AlwaysAllow)).is_allowed());
+    }
+
+    #[test]
+    fn wave22_live_worker_observes_cap_edits_without_restarting_or_unpausing() {
+        let mut live = LiveThrottle::default();
+        let p = Arc::new(depot::Progress::default());
+        p.paused.store(true, Ordering::Release);
+        live.attach(&p);
+        for (enabled, limit, expected) in [(true, 900, 900), (true, 350, 350), (false, 350, 0)] {
+            live.publish(ThrottlePolicy { limit_bandwidth: enabled, limit_kib_per_sec: limit, ..Default::default() });
+            assert_eq!(p.limit_kbps.load(Ordering::Acquire), expected);
+            assert!(p.paused.load(Ordering::Acquire));
+            assert!(!p.cancel.load(Ordering::Acquire));
+        }
+        drop(p);
+        live.publish(ThrottlePolicy::default());
+        assert!(live.workers.is_empty());
+    }
+
+    #[test]
+    fn wave22_game_exit_cannot_release_manual_sleep_or_schedule_pause() {
+        let allow = ThrottleDecision::Allow { cap_bytes_per_sec: None, limit_kbps: 0 };
+        for origin in [PauseOrigin::Manual, PauseOrigin::Sleep, PauseOrigin::ScheduleWindow] {
+            let mut worker = WorkerThrottle { pause_origin: Some(origin), ..Default::default() };
+            assert!(!worker.transition(allow, true, false, true));
+        }
+        let policy = ThrottlePolicy::default();
+        let mut worker = WorkerThrottle::default();
+        let p = depot::Progress::default();
+        let enter = apply_throttle_to_progress(&p, &policy, &worker.context(true, GameplayThrottleOverride::NeverAllow));
+        assert!(!worker.transition(enter, false, false, true));
+        assert_eq!(worker.pause_origin, Some(PauseOrigin::GameplayPolicy));
+        assert!(p.paused.load(Ordering::Acquire));
+        assert!(!p.cancel.load(Ordering::Acquire));
+        assert!(worker.transition(allow, true, false, true));
+        assert!(!worker.transition(allow, true, false, true));
     }
 
     #[test]

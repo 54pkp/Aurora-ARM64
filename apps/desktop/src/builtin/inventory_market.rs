@@ -5,6 +5,7 @@
 use ui::widgets::EditMenu;
 use super::{Inventory, hex, wallet_currency};
 use client::Command;
+use crate::bigpicture::steam_skin_store_extra::MarketFeeGate;
 use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -71,6 +72,9 @@ pub struct SellDialog {
     currency: i32,
     game_fee: f64,
     hash: String,
+    // The opener binds this to the observed store region. Never reuse a
+    // sale review across a region change, even with the same wallet currency.
+    quote_country: Option<String>,
     rules: fees::Rules,
     review: Option<(SaleReview, u64)>,
     sending: bool,
@@ -109,6 +113,7 @@ impl SellDialog {
             currency,
             game_fee,
             hash,
+            quote_country: None,
             rules,
             review: None,
             sending: false,
@@ -170,6 +175,15 @@ impl SellDialog {
         self.review = None;
     }
 
+    fn submit_guarded(&mut self, gate: MarketFeeGate, current: Option<SaleReview>, frame: u64,
+        clicked: bool, cancel: bool, in_flight: bool) -> Option<SaleReview> {
+        if gate != MarketFeeGate::ReviewOnly {
+            self.cancel_review();
+            return None;
+        }
+        self.submit_step(current, frame, clicked, cancel, in_flight)
+    }
+
     fn submit_step(
         &mut self,
         current: Option<SaleReview>,
@@ -197,6 +211,63 @@ fn precise(units: u64, currency: i32) -> String {
         units / 100,
         units % 100
     )
+}
+
+// There is no country allowlist. Use Steam's live store-country context and
+// actual negative evidence; a price/read error is never evidence of eligibility.
+fn country_known(country: &str) -> bool {
+    country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic())
+        && !["XX", "ZZ"].iter().any(|s| country.eq_ignore_ascii_case(s))
+}
+
+fn reported_region_block(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    (lower.contains("region") || lower.contains("country") || lower.contains("location"))
+        && ["restrict", "not available", "unavailable", "not eligible", "not supported", "disabled", "blocked"]
+            .iter().any(|part| lower.contains(part))
+}
+
+fn market_restricted(state: &client::State, key: &(AppId, String), reviewed_country: Option<&str>) -> bool {
+    !country_known(&state.country) || reviewed_country.is_some_and(|c| !c.eq_ignore_ascii_case(&state.country))
+        || [state.market_prices.get(key).and_then(|r| r.as_ref().err()),
+            state.my_listings.as_ref().and_then(|r| r.as_ref().err()),
+            state.market_history.as_ref().and_then(|r| r.as_ref().err())]
+            .into_iter().flatten().any(|err| reported_region_block(err))
+}
+
+// Do not let a valid per-item override hide a malformed wallet fee envelope.
+// Passing None here makes both the gate and its read-only retry inspect the bad default.
+fn quoted_item_fee(rules: Option<fees::Rules>, item_fee: Option<f64>) -> Option<f64> {
+    if rules.is_some_and(|r| !(0.0..=1.0).contains(&r.game_default)) { None } else { item_fee }
+}
+
+fn sale_fee_gate(state: &client::State, owner: SteamId, key: &(AppId, String), item_fee: Option<f64>,
+    in_flight: bool, reviewed_country: Option<&str>) -> MarketFeeGate {
+    let can_query = owner != 0 && owner == state.steam_id && state.account != "demo"
+        && state.phase == client::state::Phase::LoggedIn && state.online() && state.market_currency().is_some()
+        && key.0 != 0 && !key.1.trim().is_empty();
+    let rules = state.market_fee_rules(key.0, &key.1);
+    MarketFeeGate::for_quote(market_restricted(state, key, reviewed_country), can_query, in_flight,
+        rules, quoted_item_fee(rules, item_fee))
+}
+
+// Only an explicit click can acquire this slot. It is released by Inventory's
+// existing matching full MarketPrice event (or account reset), never by repaint.
+fn take_fee_retry(clicked: bool, state: &client::State, owner: SteamId, key: &(AppId, String),
+    item_fee: Option<f64>, reviewed_country: Option<&str>, pending: &mut std::collections::HashSet<(AppId, String)>) -> Option<Command> {
+    if !clicked { return None; }
+    let item_fee = quoted_item_fee(state.market_fee_rules(key.0, &key.1), item_fee);
+    let cmd = MarketFeeGate::retry_quote(state, owner, key.0, &key.1, item_fee,
+        market_restricted(state, key, reviewed_country), pending.contains(key))?;
+    if pending.insert(key.clone()) { Some(cmd) } else { None }
+}
+
+fn fee_notice(ui: &mut Ui, t: &Theme, gate: MarketFeeGate) -> bool {
+    if let Some(reason) = gate.reason() {
+        ui.label(w::text(reason, 12.5, t.away));
+    }
+    matches!(gate, MarketFeeGate::Missing { retry: true })
+        && ui.link(w::text(t!("Retry"), 12.5, t.accent)).clicked()
 }
 
 fn usable_rules(rules: &fees::Rules, game: f64) -> bool {
@@ -535,7 +606,10 @@ impl Inventory {
 
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
-        let Some(currency) = wallet_currency(ctx) else { return };
+        let Some(currency) = wallet_currency(ctx) else {
+            if mine { let _ = fee_notice(ui, t, MarketFeeGate::Missing { retry: false }); }
+            return;
+        };
         let key = (app, item.market_hash_name.clone());
         let cached = ctx.state.market_prices.get(&key);
         let view = match cached {
@@ -544,10 +618,16 @@ impl Inventory {
             Some(Ok(p)) if p.currency != currency => PriceCacheView::MissingOrStaleCurrency,
             Some(Ok(_)) => PriceCacheView::MatchingCurrency,
         };
-        if self.should_fetch_full_price(&key, view) {
+        if !market_restricted(ctx.state, &key, None) && self.should_fetch_full_price(&key, view) {
             ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
         }
         w::caption(ui, t, t!("Community Market"));
+        let gate = sale_fee_gate(ctx.state, ctx.state.steam_id, &key, item.market_fee, self.full_in_flight.contains(&key), None);
+        if (mine || matches!(view, PriceCacheView::Error) || gate == MarketFeeGate::Restricted)
+            && let Some(cmd) = take_fee_retry(fee_notice(ui, t, gate), ctx.state, ctx.state.steam_id, &key,
+                item.market_fee, None, &mut self.full_in_flight) {
+            ctx.send(cmd);
+        }
         let price = match cached {
             None => {
                 for wd in [160.0, 220.0, 120.0] {
@@ -565,12 +645,6 @@ impl Inventory {
             }
             Some(Err(e)) => {
                 ui.label(w::text(i18n::tr_dyn(e), 12.5, t.text_faint));
-                let retrying = self.full_in_flight.contains(&key);
-                ui.add_enabled_ui(!retrying, |ui| {
-                    if ui.link(w::text(t!("Try again"), 12.5, t.accent)).clicked() && self.full_in_flight.insert(key.clone()) {
-                        ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
-                    }
-                });
                 if market_link(ui, t) {
                     let owner = self.resolved_owner(ctx.state.steam_id);
                     self.request_external_handoff(owner, Some(item.asset_id), item.name.clone(), &client::market::listing_url(app, &item.market_hash_name));
@@ -618,10 +692,7 @@ impl Inventory {
 
         let rules = ctx.state.market_fee_rules(app, &item.market_hash_name)
             .filter(|r| usable_rules(r, item.market_fee.unwrap_or(r.game_default)));
-        if mine && rules.is_none() {
-            ui.label(w::text(t!("Market fees unavailable. Selling is disabled."), 12.5, t.away));
-        }
-        if mine && let Some(rules) = rules {
+        if mine && gate == MarketFeeGate::ReviewOnly && let Some(rules) = rules {
             let game_fee = item.market_fee.unwrap_or(rules.game_default);
             ui.add_space(10.0);
             let min_pay = fees::buyer_pays(1, game_fee, &rules);
@@ -637,18 +708,18 @@ impl Inventory {
                         let r = w::button(ui, t, Some(icons::LIGHTNING), &t!("Quick sell · {price}", price = money(q, currency)), w::Kind::Primary, w::Size::Sm)
                             .on_hover_text(t!("List it just below the cheapest listing, so it sells first."));
                         if r.clicked() {
-                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
+                            self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
                         }
                     }
                     if let Some(b) = price.highest_buy.filter(|b| *b >= min_pay) {
                         let r = w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = money(b, currency)), w::Kind::Secondary, w::Size::Sm)
                             .on_hover_text(t!("List it at the highest buy order, so it sells right away."));
                         if r.clicked() {
-                            self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, Some(Prefill::HighestBid(b)), currency);
+                            self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::HighestBid(b)), currency);
                         }
                     }
                     if w::button(ui, t, Some(icons::TAG), t!("Sell…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.open_sell(ctx.state.steam_id, item, count, app, rules, game_fee, None, currency);
+                        self.open_sell(ctx.state, item, count, app, rules, game_fee, None, currency);
                     }
                 });
             });
@@ -661,8 +732,12 @@ impl Inventory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_sell(&mut self, owner: SteamId, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, prefill: Option<Prefill>, currency: i32) {
-        if owner == 0
+    fn open_sell(&mut self, state: &client::State, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, prefill: Option<Prefill>, currency: i32) {
+        let owner = state.steam_id;
+        let key = (app, item.market_hash_name.clone());
+        if sale_fee_gate(state, owner, &key, item.market_fee, self.full_in_flight.contains(&key), None) != MarketFeeGate::ReviewOnly
+            || state.market_fee_rules(app, &key.1) != Some(rules) || state.market_currency() != Some(currency)
+            || state.inventory_access.is_none() || owner == 0
             || item.asset_id == 0
             || app == 0
             || item.context_id == 0
@@ -695,6 +770,7 @@ impl Inventory {
             item.market_hash_name.clone(),
             rules,
         );
+        dialog.quote_country = Some(state.country.clone());
         dialog.prefill = prefill;
         self.sell = Some(dialog);
     }
@@ -717,7 +793,38 @@ impl Inventory {
         let already_in_flight = self.writes_locked();
         let Some(d) = self.sell.as_mut() else { return };
         let me = ctx.state.steam_id;
+        if me == 0 || me != d.owner || d.quote_country.is_none() {
+            self.sell = None;
+            return;
+        }
         let key = (d.app, d.hash.clone());
+        let live_item_fee = ctx.state.inventories.get(&(d.owner, d.app, d.context))
+            .and_then(|inv| inv.items.iter().find(|i| i.asset_id == d.asset && i.context_id == d.context && i.market_hash_name == d.hash))
+            .and_then(|item| item.market_fee);
+        let gate = sale_fee_gate(ctx.state, d.owner, &key, live_item_fee, self.full_in_flight.contains(&key), d.quote_country.as_deref());
+        if gate != MarketFeeGate::ReviewOnly {
+            // A previously armed review is not reusable when the next quote arrives.
+            d.cancel_review();
+            let mut retry = false;
+            let mut close = false;
+            let blocked = ui::widgets::modal(ui.ctx(), egui::Id::unique(("sell-blocked-fees", d.edit_id))).show(ui.ctx(), |ui| {
+                ui.set_width(420.0);
+                ui.label(w::text_bold(t!("Put up for sale"), 18.0, t.text));
+                if d.sending {
+                    ui.label(w::text(t!("Listing your item…"), 13.0, t.text_dim));
+                } else {
+                    retry = fee_notice(ui, t, gate);
+                    close = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                }
+            });
+            if !d.sending && (close || blocked.should_close() || review_interrupted(ui)) {
+                self.cancel_sell_draft();
+            } else if let Some(cmd) = take_fee_retry(retry, ctx.state, d.owner, &key, live_item_fee,
+                d.quote_country.as_deref(), &mut self.full_in_flight) {
+                ctx.send(cmd);
+            }
+            return;
+        }
         let currency = d.currency;
         let rules = d.rules;
         let valid_quote = d.quote_valid(
@@ -834,12 +941,16 @@ impl Inventory {
             });
         });
         let cancel = close || modal.should_close() || review_interrupted(ui);
+        // Re-read the current quote/owner/region and in-flight state at the
+        // actual consent boundary, for BOTH Review sale and final Confirm sale.
+        let final_gate = sale_fee_gate(ctx.state, d.owner, &key, live_item_fee,
+            self.full_in_flight.contains(&key), d.quote_country.as_deref());
         if !sending && cancel {
             self.cancel_sell_draft();
         } else if edit_sale && !sending {
             d.cancel_review();
         } else if let Some(ticket) = ctx.state.inventory_access.clone()
-            && let Some(sale) = d.submit_step(current, ui.ctx().cumulative_frame_nr(), clicked, false, already_in_flight)
+            && let Some(sale) = d.submit_guarded(final_gate, current, ui.ctx().cumulative_frame_nr(), clicked, false, already_in_flight)
         {
             let key = (d.app, d.context, d.asset);
             let cmd = Command::SellItem { ticket, currency: sale.currency, app_id: sale.app, context_id: sale.context,
@@ -1374,6 +1485,84 @@ mod write_tests {
             assert_eq!(pays, fees::buyer_pays(receive, 0.1, &r));
             assert!(pays <= limit && fees::buyer_pays(receive + 1, 0.1, &r) > limit);
         }
+    }
+
+    fn fee_state() -> client::State {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "synthetic-owner".into();
+        state.country = "JP".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.wallet = Some((0, 23));
+        state.quote_currency = Some(23);
+        state
+    }
+
+    #[test]
+    fn actual_fee_retry_reads_only_once_per_quote_in_flight() {
+        let mut state = fee_state();
+        let key = (12, "synthetic item".to_owned());
+        let mut pending = std::collections::HashSet::new();
+        state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23, ..Default::default() }));
+        assert_eq!(sale_fee_gate(&state, 7, &key, None, false, None), MarketFeeGate::Missing { retry: true });
+        assert!(take_fee_retry(false, &state, 7, &key, None, None, &mut pending).is_none());
+        assert!(take_fee_retry(true, &state, 8, &key, None, None, &mut pending).is_none());
+        assert!(matches!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending),
+            Some(Command::MarketPrice { app_id: 12, hash_name, currency: 23, country, full: true })
+                if hash_name == key.1 && country == "JP"));
+        assert!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending).is_none());
+        assert_eq!(sale_fee_gate(&state, 7, &key, None, true, None), MarketFeeGate::Missing { retry: false });
+        pending.remove(&key); // the host's matching full MarketPrice receipt
+        state.market_prices.insert(key.clone(), Err("synthetic transient read error".into()));
+        assert!(matches!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending),
+            Some(Command::MarketPrice { full: true, .. })));
+        pending.remove(&key);
+        // A good item override cannot conceal a corrupted base-currency quote.
+        let broken = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: f64::NAN };
+        state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23, fee_rules: Some(broken), ..Default::default() }));
+        assert_eq!(sale_fee_gate(&state, 7, &key, Some(0.1), false, None), MarketFeeGate::Missing { retry: true });
+        assert!(matches!(take_fee_retry(true, &state, 7, &key, Some(0.1), None, &mut pending), Some(Command::MarketPrice { full: true, .. })));
+        pending.remove(&key);
+        state.market_prices.insert(key.clone(), Err("Community Market is not available in your region".into()));
+        assert_eq!(sale_fee_gate(&state, 7, &key, None, false, None), MarketFeeGate::Restricted);
+        assert!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending).is_none());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn missing_changed_or_invalid_fees_revoke_an_open_sale_review_before_confirm() {
+        let mut state = fee_state();
+        let key = (12, "synthetic item".to_owned());
+        let valid = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let price = |rules| Ok(MarketPrice { currency: 23, fee_rules: rules, ..Default::default() });
+        let mut d = SellDialog::new(7, 12, 2, 4, "Synthetic".into(), String::new(), None, 3, 115, 23, 0.1, key.1.clone(), valid);
+        let sale = sample().checked(3);
+        for invalid in [None, Some(fees::Rules { percent: f64::NAN, ..valid }),
+            Some(fees::Rules { game_default: 1.01, ..valid }),
+            Some(fees::Rules { minimum: u32::MAX as u64 + 1, ..valid })] {
+            state.market_prices.insert(key.clone(), price(Some(valid)));
+            let ready = sale_fee_gate(&state, 7, &key, None, false, Some("JP"));
+            assert_eq!(ready, MarketFeeGate::ReviewOnly);
+            assert!(d.submit_guarded(ready, sale, 10, true, false, false).is_none());
+            assert!(d.review.is_some());
+            state.market_prices.insert(key.clone(), price(invalid));
+            let blocked = sale_fee_gate(&state, 7, &key, None, false, Some("JP"));
+            assert_eq!(blocked, MarketFeeGate::Missing { retry: true });
+            assert!(d.submit_guarded(blocked, sale, 11, true, false, false).is_none());
+            assert!(d.review.is_none() && !d.sending);
+        }
+        state.market_prices.insert(key.clone(), price(Some(valid)));
+        assert_eq!(sale_fee_gate(&state, 7, &key, Some(f64::INFINITY), false, Some("JP")), MarketFeeGate::Missing { retry: true });
+        assert_eq!(sale_fee_gate(&state, 7, &key, None, false, Some("US")), MarketFeeGate::Restricted);
+        state.my_listings = Some(Err("Market restricted in this country".into()));
+        assert_eq!(sale_fee_gate(&state, 7, &key, None, false, Some("JP")), MarketFeeGate::Restricted);
+        assert!(d.submit_guarded(MarketFeeGate::Restricted, sale, 12, true, false, false).is_none());
+        // Recovery only enables a fresh two-step review; it never issues a listing.
+        let ready = MarketFeeGate::ReviewOnly;
+        assert!(d.submit_guarded(ready, sale, 13, false, false, false).is_none());
+        assert!(d.submit_guarded(ready, sale, 14, true, false, false).is_none());
+        assert_eq!(d.submit_guarded(ready, sale, 15, true, false, false), sale);
     }
 
     #[test]

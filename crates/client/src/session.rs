@@ -518,7 +518,7 @@ enum LaunchUpdate {
     OfficialExited(Option<(u32, u64)>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CleanExit,
-    Failed(&'static str),
+    Failed(std::borrow::Cow<'static, str>),
     Exited(Option<std::path::PathBuf>),
 }
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
@@ -5035,7 +5035,7 @@ async fn online(
                     if st.drm_relaunch.remove(&app_id) {
                         sink(Event::RelaunchForSteamDrm { app_id });
                     } else {
-                        sink(Event::Error(failure.unwrap_or("Game launch could not be verified.").into()));
+                        sink(Event::Error(failure.unwrap_or_else(|| "Game launch could not be verified.".into()).into_owned()));
                     }
                     continue;
                 }
@@ -6888,7 +6888,7 @@ impl Online {
             match LaunchProbe::prepare(app_id) {
                 Ok(probe) => probe,
                 Err(reason) => {
-                    odin_observer::report_unverified(app_id, false, false, Some(reason), |event| sink(event));
+                    odin_observer::report_unverified(app_id, false, false, Some(reason.into()), |event| sink(event));
                     return Ok(());
                 }
             }

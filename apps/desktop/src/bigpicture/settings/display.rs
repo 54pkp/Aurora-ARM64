@@ -31,6 +31,102 @@ fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationS
     }
 }
 
+fn refresh_rate_label(rate: panel_refresh::OdinRefreshRate) -> String {
+    t!("{hz} Hz", hz = rate.as_hz())
+}
+
+fn output_mode_label(mode: dock_profile::DisplayMode) -> String {
+    t!(
+        "{width} × {height} @ {hz} Hz",
+        width = mode.width,
+        height = mode.height,
+        hz = mode.refresh_hz
+    )
+}
+
+fn dock_plan_summary(plan: &dock_profile::ActiveOutputPlan) -> String {
+    let (mode, connector, output) = match &plan.mode_state {
+        dock_profile::DockMode::Handheld => (
+            t!("Handheld"),
+            plan.connector_id.as_str(),
+            if plan.auto_hdr_preserved {
+                t!("Auto-HDR")
+            } else {
+                t!("SDR")
+            },
+        ),
+        dock_profile::DockMode::Docked { connector_id, .. } => (
+            t!("Docked External"),
+            connector_id.as_str(),
+            plan.audio_sink.as_str(),
+        ),
+    };
+    // Connector and sink are reported device identifiers, not translation keys.
+    t!(
+        "{mode} · {connector} ({display}) · {scaling} · {output}",
+        mode = mode,
+        connector = connector,
+        display = output_mode_label(plan.display_mode),
+        scaling = dock_scaling_label(plan.scaling),
+        output = output
+    )
+}
+
+// Both stores update the object before persisting it. Publish the candidate
+// only after the writer succeeds; the UI must not advertise a failed change.
+mod saved_display {
+    pub(super) fn commit<T: Clone>(
+        live: &mut T,
+        write: impl FnOnce(&mut T) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut next = live.clone();
+        write(&mut next)?;
+        *live = next;
+        Ok(())
+    }
+    // The current dock worker exposes a diagnostic string, not a typed save
+    // result. Recognize only its own persistence marker, not generic errors.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn dock_save_failed(receipt: &str) -> bool {
+        receipt.contains("; profile not saved: ")
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn dock_save_failure_is_not_inferred_from_route_or_device_errors() {
+            assert!(!dock_save_failed(
+                "DP-1 unavailable; fallback: DSI-1 confirmed"
+            ));
+            assert!(dock_save_failed(
+                "DSI-1 confirmed; profile not saved: disk full"
+            ));
+        }
+        #[test]
+        fn only_successful_saves_replace_live_display_state() {
+            let mut actual = String::from("baseline");
+            let err = commit(&mut actual, |p| {
+                *p = "rejected".into();
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(actual, "baseline");
+            commit(&mut actual, |p| {
+                *p = "confirmed".into();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, "confirmed");
+        }
+    }
+}
+
+fn display_save_error(actions: &mut Vec<Action>, message: &'static str, error: std::io::Error) {
+    tracing::warn!(kind=?error.kind(),"display settings save failed");
+    actions.push(Action::Toast(message.into()));
+}
+
 pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     ensure_display_color_loaded(&mut bp.settings, ctx);
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -124,6 +220,18 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             Ok((revision, persisted, _probes)) => {
                 if revision == bp.settings.dock_revision {
                     bp.settings.dock_machine = Some(persisted);
+                    #[cfg(target_os="linux")]
+                    {
+                        let pending=Id::unique("display-edit-awaiting-save");
+                        let requested=ctx.data_mut(|d| {
+                            if d.get_temp::<u64>(pending)==Some(revision) {
+                                d.remove::<u64>(pending); true
+                            } else { false }
+                        });
+                        if requested && saved_display::dock_save_failed(&dock_profile::dock_receipt().detail) {
+                            f.actions.push(Action::Toast(t!("Could not save the dock display profile.").into()));
+                        }
+                    }
                 }
                 bp.settings.dock_probe_at = Some(Instant::now());
                 bp.settings.dock_rx = None;
@@ -157,28 +265,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .iter()
         .position(|m| *m == requested.scaling)
         .unwrap_or(0);
-    let dock_summary = match &plan.mode_state {
-        dock_profile::DockMode::Handheld => format!(
-            "{} · {} ({}×{}@{}Hz) · {} · {}",
-            t!("Handheld"),
-            plan.connector_id,
-            plan.display_mode.width,
-            plan.display_mode.height,
-            plan.display_mode.refresh_hz,
-            dock_scaling_label(plan.scaling),
-            if plan.auto_hdr_preserved { "Auto-HDR" } else { "SDR" },
-        ),
-        dock_profile::DockMode::Docked { connector_id, .. } => format!(
-            "{} · {} ({}×{}@{}Hz) · {} · {}",
-            t!("Docked External"),
-            connector_id,
-            plan.display_mode.width,
-            plan.display_mode.height,
-            plan.display_mode.refresh_hz,
-            dock_scaling_label(plan.scaling),
-            plan.audio_sink,
-        ),
-    };
+    let dock_summary = dock_plan_summary(&plan);
     #[cfg(target_os = "linux")]
     panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
     let refresh_rate = panel_refresh::PanelRefreshStore::global()
@@ -199,10 +286,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             "disp-refresh-rate",
             t!("Refresh rate"),
             cal_status_text,
-            refresh_rate.label().to_string(),
+            refresh_rate_label(refresh_rate),
             !is_120hz,
             is_120hz,
-            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(|rate| rate.label()),
+            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
                 Some(is_120hz as usize), |bp, f, _, change| {
                 let cur = panel_refresh::PanelRefreshStore::global()
                     .lock()
@@ -218,11 +305,17 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 ];
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
                 let next = rates[change.index(rates.len(), idx)];
-                bp.settings.panel_refresh_rate = Some(next);
-                if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
-                    let _ = store.set_baseline(next);
+                if f.app.demo || next == cur { return; }
+                let result=panel_refresh::PanelRefreshStore::global().lock()
+                    .map_err(|_| std::io::Error::other("panel refresh state unavailable"))
+                    .and_then(|mut store| saved_display::commit(&mut *store,|candidate|candidate.set_baseline(next)));
+                match result {
+                    Ok(()) => {
+                        bp.settings.panel_refresh_rate=Some(next);
+                        spawn_panel_refresh(f,next);
+                    }
+                    Err(error)=>display_save_error(f.actions,t!("Could not save the display refresh rate."),error),
                 }
-                spawn_panel_refresh(f, next);
             }),
         ),
         choice(
@@ -410,11 +503,14 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                         queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Scale(id,next));
                         return;
                     }
-                    let _ = (&id,f,ctx);
+                    let _ = (&id,ctx);
                     let dock=bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                    dock.set_active_scaling(next);
-                    if dock.save_to_disk().is_ok() {
-                        bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
+                    match saved_display::commit(dock,|candidate| {
+                        candidate.set_active_scaling(next);
+                        candidate.save_to_disk()
+                    }) {
+                        Ok(()) => bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1),
+                        Err(error) => display_save_error(f.actions,t!("Could not save the dock display profile."),error),
                     }
                 }
             }),
@@ -443,7 +539,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let mode = requested.display_mode;
             let modes = receipt.modes;
             let selected=modes.iter().position(|m|*m==mode);
-            let label=|m: dock_profile::DisplayMode| format!("{}x{} @ {} Hz",m.width,m.height,m.refresh_hz);
+            let label=output_mode_label;
             let entries=modes.iter().copied().map(label).collect::<Vec<_>>();
             let id=requested.connector_id.clone();
             out.push(choice("disp-dock-mode",t!("External display mode"),t!("Advertised connector modes"),
@@ -535,11 +631,11 @@ pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool)
     match preset {
         Default if game => t!("Default"),
         Default => t!("Native"),
-        Hd => "1280 × 720",
-        Wxga => "1280 × 800",
-        FullHd => "1920 × 1080",
-        Qhd => "2560 × 1440",
-        Uhd => "3840 × 2160",
+        Hd => t!("1280 × 720"),
+        Wxga => t!("1280 × 800"),
+        FullHd => t!("1920 × 1080"),
+        Qhd => t!("2560 × 1440"),
+        Uhd => t!("3840 × 2160"),
     }
 }
 
@@ -716,9 +812,7 @@ pub(super) fn save_display_color_to_path(
     };
     let json = serde_json::to_string_pretty(&clean)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    display_ergonomics::save_json_atomic_private(path, &json)
 }
 
 pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
@@ -815,6 +909,7 @@ fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit
     let (tx,rx)=std::sync::mpsc::channel();
     bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
     let rev=bp.settings.dock_revision;
+    ctx.data_mut(|d|d.insert_temp(Id::unique("display-edit-awaiting-save"),rev));
     dock_profile::enqueue_dock_edit(edit);
     bp.settings.dock_rx=Some(rx);
     let ctx=ctx.clone();
@@ -848,7 +943,6 @@ pub(super) fn start_dock_probe(
 
 pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
-    let acc_labels = accessibility::AccessibilityLabels::for_lang(i18n::language());
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
@@ -863,7 +957,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         .unwrap_or(0);
     let scale_choice = choice(
             "disp-acc-text-scale",
-            if steam_ui { t!("UI Scale") } else { acc_labels.ui_text_scale },
+            if steam_ui { t!("UI Scale") } else { t!("UI Text Scale") },
             if steam_ui { "" } else { t!("Accessibility") },
             format!("{txt_pct}%"),
             txt_idx == 0,
@@ -902,7 +996,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         scale_choice,
         toggle(
             "disp-acc-high-contrast",
-            acc_labels.high_contrast,
+            t!("High Contrast"),
             if steam_ui { t!("Makes text and controls easier to distinguish.") }
             else { t!("Accessibility") },
             bp.settings.accessibility_cfg.high_contrast,
@@ -920,7 +1014,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         ),
         toggle(
             "disp-acc-reduced-motion",
-            acc_labels.reduced_motion,
+            t!("Reduce Motion"),
             if steam_ui { t!("Reduces interface animations and transitions.") }
             else { t!("Accessibility") },
             reduced_motion,
@@ -939,7 +1033,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         ),
         choice(
             "disp-acc-colorblind",
-            acc_labels.colorblind_filter,
+            t!("Colorblind Filter"),
             if steam_ui { t!("Changes how the display separates colors.") }
             else { t!("Accessibility") },
             cb_mode.label(i18n::language()).to_string(),

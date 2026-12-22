@@ -468,6 +468,9 @@ pub(crate) struct PerfHudSnapshot {
     pub native_fps: Option<f32>,
     /// Optional frame-generation output FPS (e.g. LSFG-VK), kept strictly separate from `native_fps`.
     pub framegen_output_fps: Option<f32>,
+    /// Counter and physical direct-scanout receipt; neither is inferred from FPS or hook presence.
+    pub generated_frames: Option<u64>,
+    pub direct_scanout: Option<bool>,
     /// Current frametime in milliseconds.
     pub frametime_ms: Option<f32>,
     /// Recent frametime history ring buffer for the sparkline graph.
@@ -817,6 +820,13 @@ fn layout_with_pack(
         temp_tone(snapshot.gpu_temp_c),
     );
 
+    let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
+        snapshot.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
+        if snapshot.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+    let scanout = || HudSegment::new(label_for!(locale.lang(), t!("Direct scanout")),
+        match snapshot.direct_scanout { Some(true) => label_for!(locale.lang(), t!("Yes")),
+            Some(false) => label_for!(locale.lang(), t!("No")), None => MISSING_METRIC }.to_owned(),
+        if snapshot.direct_scanout.is_some() { MetricTone::Normal } else { MetricTone::Muted });
     let (rows, panel_rect, content_rect, sparkline_rect) = match level {
         PerfOverlayLevel::Off => return None,
         PerfOverlayLevel::FpsOnly => {
@@ -865,9 +875,9 @@ fn layout_with_pack(
         PerfOverlayLevel::DetailVertical => {
             let mut rows = Vec::with_capacity(5);
             rows.push(HudRow::pair(native_seg, ft_seg));
-            if let Some(fg) = framegen_seg {
-                rows.push(HudRow::single(fg));
-            }
+            rows.push(HudRow::pair(framegen_seg.unwrap_or_else(|| HudSegment::new(
+                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted)), counter()));
+            rows.push(HudRow::single(scanout()));
             rows.push(HudRow::single(cpu_seg));
             rows.push(HudRow::single(gpu_seg));
             rows.push(HudRow::single(HudSegment::new(
@@ -893,9 +903,9 @@ fn layout_with_pack(
         PerfOverlayLevel::FullVertical => {
             let mut rows = Vec::with_capacity(9);
             rows.push(HudRow::pair(native_seg, ft_seg));
-            if let Some(fg) = framegen_seg {
-                rows.push(HudRow::single(fg));
-            }
+            rows.push(HudRow::pair(framegen_seg.unwrap_or_else(|| HudSegment::new(
+                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted)), counter()));
+            rows.push(HudRow::single(scanout()));
             let ft_summary = match snapshot.frametime_history.stats() {
                 Some(st) => format!("{:.1}/{:.1}/{:.1} ms", st.min_ms, st.avg_ms, st.max_ms),
                 None => MISSING_METRIC.to_string(),
@@ -961,6 +971,32 @@ fn layout_with_pack(
     })
 }
 
+/// Published only by a visible QAM after verifying the producer launch key.
+#[derive(Clone, Copy)]
+pub(super) struct HudObservation {
+    pub launch: (model::AppId, u64),
+    pub native_mfps: Option<u32>,
+    pub output_mfps: Option<u32>,
+    pub generated: Option<u64>,
+    pub direct: Option<bool>,
+}
+
+pub(super) fn publish_hud_observation(ctx: &egui::Context, sample: Option<HudObservation>) {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| d.insert_temp(Id::unique("w22-scoped-hud"), (stamp, sample)));
+}
+
+fn visible_hud_observation(ctx: &egui::Context, active_app: model::AppId) -> Option<HudObservation> {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let (written, value) = ctx.data(|d| d.get_temp::<((egui::ViewportId, u64), Option<HudObservation>)>(
+        Id::unique("w22-scoped-hud")))?;
+    let value = value?;
+    // The standalone overlay caller has no launch revision. Never reuse a
+    // previous frame's QAM evidence, even when the AppId happens to match.
+    (written == stamp && value.launch.0 != 0 && value.launch.0 == active_app)
+        .then_some(value)
+}
+
 /// Paints the Performance Overlay HUD in a strictly non-interactive `egui::Area`.
 ///
 /// Uses `Area::interactable(false)` so the HUD never steals gamepad, keyboard, or pointer input.
@@ -971,6 +1007,17 @@ pub(crate) fn paint_perf_hud(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
+    if !level.is_visible() { return None; }
+    let enriched = (level >= PerfOverlayLevel::DetailVertical).then(|| visible_hud_observation(ctx, client::pads::active_game_app_id())).flatten()
+        .map(|observed| {
+            let mut s = snapshot.clone();
+            if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
+            s.framegen_output_fps = observed.output_mfps.map(|v| v as f32 / 1000.0);
+            s.generated_frames = observed.generated;
+            s.direct_scanout = observed.direct;
+            s
+        });
+    let snapshot = enriched.as_ref().unwrap_or(snapshot);
     // Production overlay snapshots carry the battery percent but not its terminal
     // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1175,6 +1222,8 @@ mod tests {
         let mut snap = PerfHudSnapshot {
             native_fps: Some(59.6),
             framegen_output_fps: None,
+            generated_frames: None,
+            direct_scanout: None,
             frametime_ms: Some(16.7),
             frametime_history: FrametimeRing::new(60),
             cpu_percent: Some(42.4),
@@ -1308,6 +1357,44 @@ mod tests {
     }
 
     #[test]
+    fn visible_qam_receipt_cannot_bleed_into_other_game_exit_or_later_hud_frame() {
+        let ctx = egui::Context::default();
+        let mut first = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let sample = HudObservation { launch: (7, 3), native_mfps: Some(50000), output_mfps: None,
+                generated: None, direct: None };
+            publish_hud_observation(ui.ctx(), Some(sample));
+            assert_eq!(visible_hud_observation(ui.ctx(), 7).map(|s| s.launch), Some((7, 3)));
+            assert!(visible_hud_observation(ui.ctx(), 8).is_none());
+            assert!(visible_hud_observation(ui.ctx(), 0).is_none());
+        });
+        first.textures_delta.clear();
+        let mut next = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(visible_hud_observation(ui.ctx(), 7).is_none());
+        });
+        next.textures_delta.clear();
+    }
+
+    #[test]
+    fn detailed_reports_four_separate_metrics_and_never_guesses_direct_or_generated() {
+        let mut snap = sample_snapshot();
+        snap.native_fps = Some(42.0);
+        snap.framegen_output_fps = Some(77.0);
+        snap.generated_frames = Some(123);
+        snap.direct_scanout = Some(false);
+        for level in [PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+            let show = |snap: &PerfHudSnapshot| flat_text(&compute_perf_hud_layout(level, snap, viewport_1080p(),
+                HudCorner::TopLeft, HudLocale::En).unwrap());
+            let s = show(&snap);
+            for v in ["Native FPS 42", "FrameGen Out 77", "Generated frames 123", "Direct scanout No"] {
+                assert!(s.contains(v), "{s}");
+            }
+            let missing = show(&PerfHudSnapshot { native_fps: Some(42.0), scanout_mode: Some("In-Game Hook".into()),
+                ..Default::default() });
+            for v in ["Output FPS --", "Generated frames --", "Direct scanout --"] { assert!(missing.contains(v), "{missing}"); }
+        }
+    }
+
+    #[test]
     fn native_fps_and_framegen_output_fps_stay_strictly_separate() {
         let vp = viewport_1080p();
         let mut snap = sample_snapshot();
@@ -1347,6 +1434,8 @@ mod tests {
         let mut bad = PerfHudSnapshot {
             native_fps: Some(f32::NAN),
             framegen_output_fps: Some(f32::INFINITY),
+            generated_frames: None,
+            direct_scanout: None,
             frametime_ms: Some(f32::NEG_INFINITY),
             frametime_history: FrametimeRing::new(16),
             cpu_percent: Some(-10.0),

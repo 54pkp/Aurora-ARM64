@@ -53,6 +53,7 @@ pub(crate) struct FrameGenSnapshot {
     /// exclude scanout. Actual direct scanout requires independent feedback.
     pub direct_scanout_preserved: bool,
     pub installed_layers: Vec<&'static str>,
+    pub(super) launch: Option<(model::AppId, u64)>,
     pub report: Option<(std::time::SystemTime, LayerReport)>,
 }
 
@@ -65,6 +66,7 @@ impl Default for FrameGenSnapshot {
             layer_manifest: None,
             direct_scanout_preserved: true,
             installed_layers: Vec::new(),
+            launch: None,
             report: None,
         }
     }
@@ -223,17 +225,21 @@ pub(crate) fn detect_framegen_live() -> FrameGenSnapshot {
 /// includes native frames; it is not the FPS of generated frames alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct LayerReport {
+    // The producer, not a reader-side mtime heuristic, identifies the launch.
+    launch: (model::AppId, u64),
     pub native_mfps: Option<u32>,
     pub output_mfps: Option<u32>,
     pub generated_count: Option<u64>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn parse_layer_report(raw: &[u8], app: model::AppId) -> Option<LayerReport> {
+fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
+    let (app, revision) = launch;
     if app == 0 || raw.len() > 128 * 1024 { return None; }
     let report: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let expected = app.to_string();
     if report.get("app_id")?.as_str()? != expected.as_str() { return None; }
+    if report.get("launch_revision")?.as_u64()? != revision { return None; }
     let rate = |key: &str| {
         let fps = report.get(key)?.as_f64()?;
         (fps.is_finite() && (0.0..=9999.0).contains(&fps))
@@ -241,24 +247,31 @@ fn parse_layer_report(raw: &[u8], app: model::AppId) -> Option<LayerReport> {
     };
     let fg = report.get("fg_active").and_then(|v| v.as_bool()) == Some(true);
     let values = LayerReport {
+        launch,
         native_mfps: rate("native_fps"),
         output_mfps: if fg { rate("output_fps") } else { None },
         generated_count: if fg { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
     };
-    (values != LayerReport::default()).then_some(values)
+    (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()).then_some(values)
 }
 
-pub(super) fn fresh_layer_report(
-    sample: Option<(std::time::SystemTime, LayerReport)>,
-    now: std::time::SystemTime,
-) -> Option<LayerReport> {
-    let (recorded, report) = sample?;
-    (now.duration_since(recorded).ok()? <= std::time::Duration::from_secs(5)).then_some(report)
+impl FrameGenSnapshot {
+    /// Check at consumption as well as collection. An mtime and app alone cannot
+    /// distinguish a delayed write from the preceding launch of the same game.
+    pub(super) fn measured_for(
+        &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
+    ) -> Option<LayerReport> {
+        let required = launch?;
+        let (recorded, report) = self.report?;
+        (self.launch == Some(required) && report.launch == required
+            && now.duration_since(recorded).ok()? <= std::time::Duration::from_secs(5))
+            .then_some(report)
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn read_layer_report(
-    app: model::AppId, since: std::time::SystemTime,
+    launch: (model::AppId, u64), since: std::time::SystemTime,
 ) -> Option<(std::time::SystemTime, LayerReport)> {
     use std::fs::OpenOptions;
     use std::io::Read;
@@ -275,6 +288,7 @@ pub(super) fn read_layer_report(
     let uid = unsafe { libc::geteuid() };
     let dm = dir.metadata().ok()?;
     if dm.uid() != uid || dm.mode() & 0o022 != 0 { return None; }
+    let app = launch.0;
     let path = format!("/proc/self/fd/{}/status-{app}.json", dir.as_raw_fd());
     let file = OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -286,7 +300,7 @@ pub(super) fn read_layer_report(
     { return None; }
     let mut raw = Vec::new();
     file.take(128 * 1024 + 1).read_to_end(&mut raw).ok()?;
-    Some((when, parse_layer_report(&raw, app)?))
+    Some((when, parse_layer_report(&raw, launch)?))
 }
 
 /// A saved launch configuration is evidence of intent, not proof of a
@@ -460,19 +474,29 @@ mod tests {
 
     #[test]
     fn measured_native_output_and_generated_counts_are_separate_and_scoped() {
-        let bytes = br#"{"app_id":"7","fg_active":true,"native_fps":41.5,"output_fps":79.8,"actual_gen_frames":109}"#;
-        let r = parse_layer_report(bytes, 7).unwrap();
+        let bytes = br#"{"app_id":"7","launch_revision":3,"fg_active":true,"native_fps":41.5,"output_fps":79.8,"actual_gen_frames":109}"#;
+        let r = parse_layer_report(bytes, (7, 3)).unwrap();
         assert_eq!((r.native_mfps, r.output_mfps, r.generated_count), (Some(41500), Some(79800), Some(109)));
         let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(50);
-        assert_eq!(fresh_layer_report(Some((now, r)), now), Some(r));
-        assert_eq!(fresh_layer_report(Some((now, r)), now + std::time::Duration::from_secs(6)), None);
-        assert_eq!(fresh_layer_report(Some((now, r)), now - std::time::Duration::from_secs(1)), None);
+        let snap = FrameGenSnapshot { launch: Some((7, 3)), report: Some((now, r)), ..Default::default() };
+        assert_eq!(snap.measured_for(Some((7, 3)), now), Some(r));
+        assert_eq!(snap.measured_for(None, now), None);
+        assert_eq!(snap.measured_for(Some((7, 4)), now), None);
+        assert_eq!(parse_layer_report(bytes, (7, 4)), None);
+        assert_eq!(parse_layer_report(br#"{"app_id":"7","native_fps":42}"#, (7, 3)), None);
+        for output in ["null", "-9", "10000", r#""inf""#] {
+            let raw = format!(r#"{{"app_id":"7","launch_revision":3,"fg_active":true,"native_fps":50,"output_fps":{output},"multiplier":2}}"#);
+            let partial = parse_layer_report(raw.as_bytes(), (7, 3)).unwrap();
+            assert_eq!((partial.native_mfps, partial.output_mfps, partial.generated_count), (Some(50000), None, None));
+        }
+        assert_eq!(snap.measured_for(Some((7, 3)), now + std::time::Duration::from_secs(6)), None);
+        assert_eq!(snap.measured_for(Some((7, 3)), now - std::time::Duration::from_secs(1)), None);
         let line = format_layer_rates(Some(r));
         assert!(line.contains("41.5") && line.contains("79.8") && line.contains("109"));
-        assert_eq!(parse_layer_report(bytes, 8), None);
-        let no_fg = br#"{"app_id":"7","fg_active":false,"native_fps":60,"output_fps":120,"actual_gen_frames":100}"#;
-        assert_eq!(parse_layer_report(no_fg, 7), Some(LayerReport { native_mfps: Some(60000), ..Default::default() }));
-        assert_eq!(parse_layer_report(br#"{"app_id":"7","multiplier":4,"refresh_hz":120}"#, 7), None);
+        assert_eq!(parse_layer_report(bytes, (8, 3)), None);
+        let no_fg = br#"{"app_id":"7","launch_revision":3,"fg_active":false,"native_fps":60,"output_fps":120,"actual_gen_frames":100}"#;
+        assert_eq!(parse_layer_report(no_fg, (7, 3)), Some(LayerReport { launch: (7, 3), native_mfps: Some(60000), ..Default::default() }));
+        assert_eq!(parse_layer_report(br#"{"app_id":"7","launch_revision":3,"multiplier":4,"refresh_hz":120}"#, (7, 3)), None);
         assert!(format_layer_rates(None).contains(t!("Not measured")));
         assert_eq!(USER_LAYERS.len(), 6);
     }

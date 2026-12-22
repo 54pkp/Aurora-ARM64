@@ -19,8 +19,12 @@ pub(crate) enum QuickSettingsAction {
     ToggleDoNotDisturb,
 }
 
+// The host's QAM navigation uses this same namespace for pointer and pad input.
+fn row_id(key: &'static str) -> Id {
+    Id::unique(("bp-qa", key))
+}
 fn dnd_id() -> Id {
-    Id::unique(("bp-qa", "quick-dnd"))
+    row_id("quick-dnd")
 }
 
 /// Keep the existing QAM row ID and emit only a UI intent. The caller owns
@@ -34,10 +38,19 @@ pub(crate) fn draw(
     active: bool,
     model: &QuickSettingsModel,
 ) -> Option<QuickSettingsAction> {
+    // A covered page may still be painted during transitions. It must not
+    // register a second live D-pad target or consume the owning page's A edge.
+    let active = active && ui.is_enabled();
+    let mut passive = Focus::default();
+    let focus = if active { focus } else { &mut passive };
     let hit = primitives::sp_row_toggle(
         ui,
         focus,
-        dnd_id(),
+        if active {
+            dnd_id()
+        } else {
+            dnd_id().with("passive-paint")
+        },
         rect,
         if active {
             clip.intersect(ui.clip_rect())
@@ -60,6 +73,15 @@ pub(crate) enum QuickSettingsNavigation {
     OpenGeneralSettings,
 }
 
+impl QuickSettingsNavigation {
+    fn id(self) -> Id {
+        row_id(match self {
+            Self::OpenControllerSettings => "reorder-controllers",
+            Self::OpenGeneralSettings => "settings",
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_navigation(
     ui: &Ui,
@@ -72,22 +94,17 @@ pub(crate) fn draw_navigation(
     target: QuickSettingsNavigation,
 ) -> Option<QuickSettingsNavigation> {
     use QuickSettingsNavigation as N;
-    let (key, icon, label) = match target {
-        N::OpenControllerSettings => (
-            "reorder-controllers",
-            icons::CONTROLLER,
-            t!("Controller settings"),
-        ),
-        N::OpenGeneralSettings => ("settings", icons::GEAR, t!("Settings")),
+    let (icon, label) = match target {
+        N::OpenControllerSettings => (icons::CONTROLLER, t!("Controller settings")),
+        N::OpenGeneralSettings => (icons::GEAR, t!("Settings")),
     };
     let clip = clip.intersect(ui.clip_rect());
-    let hit = focus.item(
-        ui,
-        Id::unique(("bp-qa", key)),
-        rect,
-        if active { clip } else { Rect::NOTHING },
-        place,
-    );
+    let active = active && ui.is_enabled();
+    let hit = active.then(|| focus.item(ui, target.id(), rect, clip, place));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if focused {
+        focus.hide_ring();
+    } // The QAM row owns the focused surface.
     let visible = clip.intersect(rect);
     if visible.is_positive() {
         steam_skin_panels::paint_qam_action_row(
@@ -96,13 +113,13 @@ pub(crate) fn draw_navigation(
             icon,
             label,
             icons::CARET_RIGHT,
-            hit.focused,
+            focused,
             false,
             primitives::sanitize_scale(scale),
             &SteamSkinPalette::steam_deck_dark(),
         );
     }
-    (active && hit.activated).then_some(target)
+    hit.is_some_and(|h| h.activated).then_some(target)
 }
 
 #[cfg(test)]
@@ -141,6 +158,7 @@ mod tests {
                 )
                 .textures_delta
                 .clear();
+                assert_eq!(focus.exists(dnd_id()), active);
                 assert_eq!(
                     action,
                     expect_action.then_some(QuickSettingsAction::ToggleDoNotDisturb),
@@ -148,6 +166,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn covered_duplicate_leaves_confirm_for_the_single_owning_navigation_row() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 360.));
+        let target = QuickSettingsNavigation::OpenGeneralSettings;
+        let mut f = Focus::default();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                f.current = Some(target.id());
+                f.begin(ui, None, true);
+                let mut draw = |active| {
+                    draw_navigation(ui, &mut f, screen, screen, 1., active, Place::Page, target)
+                };
+                assert_eq!(draw(false), None);
+                assert_eq!(draw(true), Some(target));
+                assert_eq!(draw(true), None);
+            },
+        )
+        .textures_delta
+        .clear();
     }
 
     #[test]
@@ -191,7 +235,7 @@ mod tests {
                 )
                 .textures_delta
                 .clear();
-                assert!(focus.exists(id));
+                assert_eq!(focus.exists(id), active);
                 assert_eq!(action, expect);
             }
         }

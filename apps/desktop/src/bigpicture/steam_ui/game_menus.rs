@@ -4758,6 +4758,10 @@ mod tests {
                 let mut bp = BigPicture::default();
                 bp.sync_skin_with_ctx(&ctx);
                 bp.open(Page::GameManage(id), 0.0);
+                // On ARM64 Linux (`STANDALONE_ARM`), DLC apply review is gated behind `online()`;
+                // keep the synthetic session online while opening/cancelling inline reviews (zero I/O).
+                let saved_link = app.state.link;
+                app.state.link = client::Link::Online;
                 let mut tick = |bp: &mut BigPicture, accept| {
                     let mut result = (0.0, None);
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
@@ -4820,6 +4824,7 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(apply));
                 assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (offset,offset));
                 drop(tick);
+                app.state.link = saved_link;
 
                 // Actual shortcut cover picker: choose no file, cancel, and recover the
                 // original search and row. No import, backend mutation or system picker.

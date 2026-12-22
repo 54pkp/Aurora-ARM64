@@ -881,7 +881,7 @@ mod tests {
         );
 
         // 2. Non-zero exit or signal crash STILL fails even after 30s runtime.
-        for code in [Some(1), Some(127), None] {
+        for code in [Some(1), Some(42), Some(126), Some(127), Some(255), None] {
             let mut crashed = State::default();
             assert_eq!(crashed.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Other, false), None);
             assert_eq!(crashed.observe(Duration::from_secs(30), Leader::Exited(code), Scope::Empty, Windows::Empty, false), None);

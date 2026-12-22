@@ -73,6 +73,17 @@ impl WakeDebouncer {
         }
     }
 
+    /// A clock-only wake uses the same settle deadline as a logind resume.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn observe_clock_offset(&mut self, previous: &mut Option<i64>, current: Option<i64>, now: Instant) {
+        if let Some(offset) = current {
+            if !self.sleeping_emitted && detect_suspend_clock_jump(*previous, Some(offset)) {
+                let _ = self.on_action(Action::Resume, now);
+            }
+            *previous = Some(offset);
+        }
+    }
+
     fn remaining(&self, now: Instant) -> Option<Duration> {
         self.pending_resume_at
             .map(|deadline| deadline.saturating_duration_since(now))
@@ -459,6 +470,11 @@ mod live {
                     let since = Instant::now();
                     // A full sleep/wake pair may have been queued during setup.
                     if let Some(action) = state.snapshot(session.saw_prepare || session.preparing) {
+                        // Reconnected already schedules a recovery after the observation gap.
+                        // Consume its clock offset so the next poll cannot replay the same gap.
+                        if action == Action::Reconnected && check_clock_jump {
+                            last_clock_offset = clock_suspend_offset_ms();
+                        }
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
                             if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
                                 let _ = quiesce_rx.borrow_and_update();
@@ -560,17 +576,9 @@ mod live {
                                 }
                             }
                             LoopTick::ClockCheck => {
-                                let current_offset = clock_suspend_offset_ms();
-                                if !debouncer.sleeping_emitted
-                                    && super::detect_suspend_clock_jump(last_clock_offset, current_offset)
-                                {
-                                    eprintln!("aurora-resume: monotonic/boottime clock jump detected; synthesizing wake recovery");
-                                    last_clock_offset = current_offset;
-                                    session.reacquire_inhibitor().await;
-                                    emit(Action::Resume);
-                                } else if current_offset.is_some() {
-                                    last_clock_offset = current_offset;
-                                }
+                                debouncer.observe_clock_offset(
+                                    &mut last_clock_offset, clock_suspend_offset_ms(), std::time::Instant::now(),
+                                );
                             }
                         }
                     }
@@ -1108,6 +1116,26 @@ mod transition_tests {
         );
         // Polling again without a new edge returns None.
         assert_eq!(tracker.observe(false, stamp), None);
+    }
+
+    #[test]
+    fn clock_only_and_signalled_sleep_share_one_settled_resume() {
+        use super::{Action, Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
+        let t = Instant::now();
+        let mut d = WakeDebouncer::default();
+        let mut offset = Some(10);
+        d.observe_clock_offset(&mut offset, None, t);
+        d.observe_clock_offset(&mut offset, Some(2000), t);
+        assert_eq!(d.poll_settled(t), None);
+        assert_eq!(d.on_action(Action::PrepareForSleep, t + Duration::from_millis(5)), Some(Action::PrepareForSleep));
+        assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE), None);
+        d.observe_clock_offset(&mut offset, Some(5000), t + WAKE_DEBOUNCE);
+        assert_eq!(d.on_action(Action::Resume, t + WAKE_DEBOUNCE), None);
+        assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 2), Some(Action::Resume));
+        d.observe_clock_offset(&mut offset, Some(5000), t + WAKE_DEBOUNCE * 2);
+        assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 3), None);
+        d.observe_clock_offset(&mut offset, Some(8000), t + WAKE_DEBOUNCE * 3);
+        assert_eq!(d.poll_settled(t + WAKE_DEBOUNCE * 4), Some(Action::Resume));
     }
 
     #[test]

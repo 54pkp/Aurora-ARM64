@@ -38,7 +38,9 @@ pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
         let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
             else { return false; };
         let written = child.stdin.take().is_some_and(|mut s| {
-            set_nonblock(s.as_raw_fd()).and_then(|_| send(&mut s, &[128; 6144], &AtomicBool::new(false))).is_ok()
+            let fd = s.as_raw_fd();
+            set_nonblock(fd).and_then(|_| write_frame(&[128; 6144], 6144, 6144,
+                &AtomicBool::new(false), |data| s.write(data), || poll(fd, libc::POLLOUT).map(|_| ()))).is_ok()
         });
         let ok = finish_child(&mut child, TIMEOUT);
         written && ok
@@ -52,19 +54,20 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
         match child.try_wait() {
             Ok(Some(s)) => return s.success(),
             Ok(None) if Instant::now() < until => thread::sleep(TICK),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < until => continue,
             _ => { let _ = child.kill(); let _ = child.wait(); return false; }
         }
     }
 }
 
-pub(super) struct Capture { stop: Arc<AtomicBool>, worker: Option<JoinHandle<Result<()>>> }
+pub(super) struct Capture { stop: Arc<AtomicBool>, worker: Option<JoinHandle<Result<()>>>, finalized: Option<bool> }
 impl Capture {
     pub(super) fn start(path: &Path, encoder: VideoEncoder, quality: RecordingQuality, target: Target) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false)); let flag = stop.clone();
         let (ready, rx) = mpsc::sync_channel(1); let bin=path.to_owned();
         let worker = thread::Builder::new().name("aurora-rec-screencopy".into())
             .spawn(move || record(&flag, &bin, encoder, quality, target, ready))?;
-        let mut handle = Self { stop, worker: Some(worker) };
+        let mut handle = Self { stop, worker: Some(worker), finalized: None };
         // Do not acknowledge capture until the compositor granted a frame and FFmpeg accepted it.
         if rx.recv_timeout(TIMEOUT + TICK).is_err() {
             handle.finish(); return Err(io::Error::other("native recording unavailable"));
@@ -74,7 +77,7 @@ impl Capture {
     pub(super) fn running(&self) -> bool { self.worker.as_ref().is_some_and(|h| !h.is_finished()) }
     pub(super) fn finish(&mut self) -> bool {
         self.stop.store(true, Ordering::Release);
-        self.worker.take().is_none_or(|h| h.join().is_ok_and(|s| s.is_ok()))
+        *self.finalized.get_or_insert_with(|| self.worker.take().is_some_and(|h| h.join().is_ok_and(|s| s.is_ok())))
     }
 }
 impl Drop for Capture { fn drop(&mut self) { self.finish(); } }
@@ -105,16 +108,27 @@ fn poll(fd: RawFd, events: i16) -> Result<i16> {
     }
     Ok(p.revents)
 }
-fn send(out: &mut std::process::ChildStdin, mut src: &[u8], stop: &AtomicBool) -> Result<()> {
-    let until=Instant::now()+TIMEOUT;
-    while !src.is_empty() {
-        check(stop, until)?;
-        match out.write(src) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => src=&src[n..],
-            Err(e) if e.kind()==io::ErrorKind::Interrupted => {},
-            Err(e) if e.kind()==io::ErrorKind::WouldBlock => { poll(out.as_raw_fd(),libc::POLLOUT)?; },
-            Err(e) => return Err(e),
+// Submit whole frames: honoring a stop between rows feeds FFmpeg a truncated
+// rawvideo packet at EOF. Once a frame starts, drain it with ONE bounded
+// deadline (not a fresh timeout for every padded screen row).
+fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
+    mut write: impl FnMut(&[u8]) -> Result<usize>, mut writable: impl FnMut() -> Result<()>) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    check(stop, deadline)?;
+    if row == 0 || row > stride || pixels.is_empty() || pixels.len() % stride != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for padded in pixels.chunks_exact(stride) {
+        let mut src = &padded[..row];
+        while !src.is_empty() {
+            if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+            match write(src) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => src = &src[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => writable()?,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -142,7 +156,7 @@ struct Output { global: u32, object: Option<wl_output::WlOutput>, name: String, 
 struct State {
     outputs: Vec<Output>, selected: Option<u32>, shm: Option<wl_shm::WlShm>,
     manager: Option<manager::ZwlrScreencopyManagerV1>, syncs: u32,
-    spec: Option<Spec>, invert: bool, ready: bool, failed: bool,
+    spec: Option<Spec>, invert: bool, ready: bool, failed: bool, selected_removed: bool,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
@@ -158,7 +172,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                if s.selected==Some(name) { s.failed=true; }
+                if s.selected==Some(name) { s.selected_removed=true; }
                 s.outputs.retain(|o| o.global!=name);
             },
             _=>{}
@@ -205,6 +219,7 @@ fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool,
         check(stop,deadline)?;
         q.dispatch_pending(s).map_err(io::Error::other)?;
         if s.failed {return Err(io::Error::other("display denied or interrupted capture"));}
+        if s.selected_removed { return Err(cancelled()); }
         if done(s) { return Ok(()); }
         let mut interest=libc::POLLIN;
         match conn.flush() {
@@ -237,9 +252,9 @@ impl Shared {
     fn feed(&mut self,out:&mut std::process::ChildStdin,stop:&AtomicBool)->Result<()> {
         self.file.read_exact_at(&mut self.pixels,0)?;
         let row=self.spec.width as usize*4;
-        if self.spec.stride as usize==row { return send(out,&self.pixels,stop); }
-        for bytes in self.pixels.chunks_exact(self.spec.stride as usize){send(out,&bytes[..row],stop)?;}
-        Ok(())
+        let fd = out.as_raw_fd();
+        write_frame(&self.pixels, self.spec.stride as usize, row, stop, |data| out.write(data),
+            || poll(fd, libc::POLLOUT).map(|_| ()))
     }
 }
 impl Drop for Shared {fn drop(&mut self){self.buffer.destroy();self.pool.destroy();}}
@@ -273,7 +288,7 @@ fn ffmpeg_args(spec:Spec,invert:bool,encoder:VideoEncoder,quality:RecordingQuali
     Ok(args)
 }
 
-struct Encoder { child: Child }
+struct Encoder { child: Child, finalized: Option<bool> }
 impl Encoder {
     fn start(path:&Path,spec:Spec,invert:bool,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
         let args=ffmpeg_args(spec,invert,e,quality,t)?;
@@ -283,10 +298,13 @@ impl Encoder {
             .and_then(|s|set_nonblock(s.as_raw_fd())) {
             let _=child.kill();let _=child.wait();return Err(e);
         }
-        Ok(Self{child})
+        Ok(Self{child, finalized: None})
+    }
+    fn finish(&mut self) -> bool {
+        *self.finalized.get_or_insert_with(|| finish_child(&mut self.child, TIMEOUT))
     }
 }
-impl Drop for Encoder { fn drop(&mut self){finish_child(&mut self.child,TIMEOUT);} }
+impl Drop for Encoder { fn drop(&mut self){self.finish();} }
 
 fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQuality,target:Target,
           ready:mpsc::SyncSender<()>) -> Result<()> {
@@ -331,11 +349,17 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
         }
         Ok(())
     })();
-    let stopped=result.as_ref().is_err_and(|e|e.kind()==io::ErrorKind::Interrupted)
-        && stop.load(Ordering::Acquire);
-    let flushed=encoder.as_mut().is_some_and(|(enc,_)|finish_child(&mut enc.child,TIMEOUT));
-    if !stopped {result?;}
-    if !flushed{return Err(io::Error::other("encoder did not finalize video"));}
+    let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
+    capture_end(result, stop.load(Ordering::Acquire), s.selected_removed, ready.is_none(), flushed)
+}
+
+// Output removal ends the current capture; never switch to another screen.
+// A missing first frame, capture denial or failed muxer is not a success.
+fn capture_end(result: Result<()>, stop: bool, selected_removed: bool, first_frame: bool, flushed: bool) -> Result<()> {
+    let expected = result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        && (stop || selected_removed);
+    if !expected { result?; }
+    if !first_frame || !flushed { return Err(io::Error::other("encoder did not finalize video")); }
     Ok(())
 }
 
@@ -361,6 +385,28 @@ mod tests {
         assert!(Spec{stride:200,..spec(wl_shm::Format::Argb8888)}.size().is_err());
         assert!(Spec{stride:u32::MAX,..spec(wl_shm::Format::Argb8888)}.size().is_err());
     }
+    #[test]
+    fn removal_or_stop_only_accepts_finalized_recording_with_a_frame() {
+        assert!(capture_end(Err(cancelled()), false, true, true, true).is_ok());
+        assert!(capture_end(Err(cancelled()), true, false, true, true).is_ok());
+        assert!(capture_end(Err(cancelled()), false, true, false, true).is_err());
+        assert!(capture_end(Err(cancelled()), false, true, true, false).is_err());
+        assert!(capture_end(Err(io::ErrorKind::PermissionDenied.into()), false, true, true, true).is_err());
+        assert!(capture_end(Err(cancelled()), false, false, true, true).is_err());
+    }
+
+    #[test]
+    fn stop_does_not_truncate_a_started_padded_frame() {
+        let stop = AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        write_frame(&[1,2,0,3,4,0], 3, 2, &stop, |src| {
+            bytes.push(src[0]); stop.store(true, Ordering::Release); Ok(1)
+        }, || Ok(())).unwrap();
+        assert_eq!(bytes, [1,2,3,4]);
+        assert_eq!(write_frame(&[5,6], 2, 2, &stop, |_| panic!(), || Ok(())).unwrap_err().kind(),
+            io::ErrorKind::Interrupted);
+    }
+
     #[test] fn encoder_eof_flush_and_stalled_encoder_are_both_reaped() {
         let sh=Path::new("/bin/sh");
         let mut flush=media_command(sh).args(["-c","read unused || exit 0"])

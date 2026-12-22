@@ -5603,3 +5603,28 @@
 "Not saved. The previous notification settings are still active for this session." = "Изменение не сохранено. В этом сеансе по-прежнему действуют прежние настройки уведомлений."
 "The downloads extension is unavailable. Its settings cannot be changed." = "Расширение загрузок недоступно. Его настройки изменить нельзя."
 "Region list unavailable." = "Список регионов недоступен."
+
+# Wave 22A (slot-13)
+"Global default" = "Глобальный профиль по умолчанию"
+"Per-game override" = "Профиль для игры"
+"Baseline restored" = "Базовый профиль восстановлен"
+"Armada profile readback" = "Профиль по данным Armada"
+"System draw (estimate)" = "Энергопотребление системы (оценка)"
+"Generated frames" = "Сгенерированные кадры"
+
+# Wave 22B (slot-03)
+"Vibration probe requires a detected endpoint" = "Для проверки вибрации нужен обнаруженный выход вибрации."
+"No vibration endpoint detected" = "Выход вибрации не обнаружен."
+
+# Wave 22B (slot-05)
+"1280 × 720" = "1280 × 720"
+"1280 × 800" = "1280 × 800"
+"1920 × 1080" = "1920 × 1080"
+"2560 × 1440" = "2560 × 1440"
+"3840 × 2160" = "3840 × 2160"
+"Auto-HDR" = "Авто-HDR"
+"Could not save the display refresh rate." = "Не удалось сохранить частоту обновления экрана."
+"Could not save the dock display profile." = "Не удалось сохранить профиль дисплея док-станции."
+"{hz} Hz" = "{hz} Гц"
+"{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector} ({display}) · {scaling} · {output}"
+"{width} × {height} @ {hz} Hz" = "{width} × {height}, {hz} Гц"

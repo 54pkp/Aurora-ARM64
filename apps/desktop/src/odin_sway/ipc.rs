@@ -19,6 +19,8 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const SEND_TICK: u32 = 10;
+pub(super) const REPAINT_TICK_PAYLOAD: &str = "aurora-repaint";
 const WORKSPACE: u32 = 0x80000000;
 const OUTPUT: u32 = 0x80000001;
 const WINDOW: u32 = 0x80000003;
@@ -149,6 +151,15 @@ async fn recv_event<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u32, Value)> {
     Ok((kind, value))
 }
 
+fn encode_ipc_request(kind: u32, body: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(14 + body.len());
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&u32::try_from(body.len())?.to_ne_bytes());
+    bytes.extend_from_slice(&kind.to_ne_bytes());
+    bytes.extend_from_slice(body.as_bytes());
+    Ok(bytes)
+}
+
 async fn request_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     kind: u32,
@@ -156,11 +167,7 @@ async fn request_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     write_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<Value> {
-    let mut bytes = Vec::with_capacity(14 + body.len());
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&u32::try_from(body.len())?.to_ne_bytes());
-    bytes.extend_from_slice(&kind.to_ne_bytes());
-    bytes.extend_from_slice(body.as_bytes());
+    let bytes = encode_ipc_request(kind, body)?;
     tokio::time::timeout(write_timeout, async {
         s.write_all(&bytes).await?;
         s.flush().await
@@ -178,6 +185,12 @@ async fn request_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: &str) -> Result<Value> {
     request_with_timeout(s, kind, body, IPC_WRITE_TIMEOUT, IPC_READ_TIMEOUT).await
+}
+
+/// SEND_TICK accepts a raw fixed UTF-8 body, not a RUN_COMMAND or JSON string.
+async fn send_repaint_tick<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<bool> {
+    let reply = request(s, SEND_TICK, REPAINT_TICK_PAYLOAD).await?;
+    reply.get("success").and_then(Value::as_bool).ok_or_else(|| "malformed Sway SEND_TICK receipt".into())
 }
 
 async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, cmd: &str) -> Result<Value> {
@@ -428,10 +441,11 @@ async fn follow_with_reconnect<S, Conn, Fut, F>(
     F: Fn(u32) -> Option<Process> + Clone,
 {
     let mut attempts = 0usize;
+    let mut repaint_budget = super::RepaintTickBudget::default();
     let mut watch = Watch::new(pid, identify.clone());
     loop {
         let launcher = watch.launcher_app_id();
-        match events.run(pid, &mut watch, headless).await {
+        match events.run(pid, &mut watch, headless, &mut repaint_budget).await {
             Ok(()) => {
                 eprintln!("aurora-sway: window event stream closed; attempting reconnect");
             }
@@ -558,11 +572,12 @@ impl<S: CommandSocket> Events<S> {
         pid: u32,
         watch: &mut Watch<F>,
         headless: bool,
+        repaint_budget: &mut super::RepaintTickBudget,
     ) -> Result<()> {
         // Default-enable workspace parking on real --drm sessions unless
         // explicitly disabled with AURORA_SWAY_PARK_SPLIT=0; keep --virtual opt-in.
         let park_split = park_split_enabled(headless, std::env::var_os(super::PARK_SPLIT).as_deref());
-        self.observe(pid, watch, park_split).await
+        self.observe(pid, watch, park_split, repaint_budget).await
     }
 
     #[cfg(test)]
@@ -572,11 +587,13 @@ impl<S: CommandSocket> Events<S> {
         mut watch: Watch<F>,
         park_split: bool,
     ) -> Result<()> {
-        self.observe(pid, &mut watch, park_split).await
+        let mut budget = super::RepaintTickBudget::default();
+        self.observe(pid, &mut watch, park_split, &mut budget).await
     }
 
     async fn observe<F: Fn(u32) -> Option<Process>>(
         &mut self, pid: u32, watch: &mut Watch<F>, park_split: bool,
+        repaint_budget: &mut super::RepaintTickBudget,
     ) -> Result<()> {
         // A pending Focus correction or Park move can be coalesced. Restore
         // is driven by the same timer, but keeps its lease until the game's
@@ -603,7 +620,40 @@ impl<S: CommandSocket> Events<S> {
                 if due != SwapchainRecoveryAction::None {
                     log_watchdog_action("transition-deadline", due, &watchdog);
                 }
-                let repaint_in = watchdog.repaint_wait_ms(now_ms);
+                if due == SwapchainRecoveryAction::RequestCompositorRepaint {
+                    if repaint_budget.begin(Instant::now()) {
+                        let receipt = run_bounded_action(send_repaint_tick(&mut self.commands),
+                            "repaint-tick", &mut consecutive_timeouts).await;
+                        let accepted = matches!(&receipt, Ok(BoundedAction::Ok(true)));
+                        repaint_budget.finish(accepted);
+                        match receipt {
+                            Ok(BoundedAction::Ok(true)) => repaint_budget.log("acknowledged"),
+                            Ok(BoundedAction::Ok(false)) => {
+                                repaint_budget.log("rejected; reconnecting");
+                                return Err("Sway rejected SEND_TICK".into());
+                            }
+                            Ok(BoundedAction::TransientTimeout) => {
+                                repaint_budget.log("timed out; reconnecting command socket");
+                                if !reconnect_commands_after_timeout(
+                                    &mut self.commands,
+                                    #[cfg(target_os = "linux")]
+                                    self.reconnect.as_ref(),
+                                    #[cfg(test)]
+                                    &mut self.reconnect_commands_override,
+                                ).await {
+                                    return Err("Sway SEND_TICK timed out; fresh IPC pair required".into());
+                                }
+                            }
+                            Err(err) => {
+                                repaint_budget.log("failed; reconnecting");
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        repaint_budget.log("throttled");
+                    }
+                }
+                let repaint_in = watchdog.repaint_wait_ms(started.elapsed().as_millis() as u64);
                 // The placeholder action is disabled below; never run a restore
                 // unless a real focus/restore deadline has been scheduled.
                 let (deadline, reason) = pending.unwrap_or((tokio::time::Instant::now(), Action::Restore));
@@ -1570,6 +1620,54 @@ mod tests {
         command.read_exact(&mut body).await.unwrap();
         assert_eq!(body, want.as_bytes());
         command.write_all(&ipc_packet(kind, response)).await.unwrap();
+    }
+
+    #[test]
+    fn repaint_request_frame_is_raw_fixed_payload_not_a_command() {
+        let frame = encode_ipc_request(SEND_TICK, REPAINT_TICK_PAYLOAD).unwrap();
+        assert_eq!(&frame[..6], b"i3-ipc");
+        assert_eq!(&frame[6..10], &14_u32.to_ne_bytes());
+        assert_eq!(&frame[10..14], &10_u32.to_ne_bytes());
+        assert_eq!(&frame[14..], b"aurora-repaint");
+        assert_eq!(frame.len(), 28);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_transition_deadline_writes_one_tick_to_command_socket_only() {
+        let (events, event_peer) = tokio::io::duplex(128);
+        let (commands, mut command_peer) = tokio::io::duplex(128);
+        let mut connection = Events::mock_connection(events, commands);
+        let mut watch = Watch::new(42, |_| None);
+        let mut budget = super::super::RepaintTickBudget::default();
+        let peer = async {
+            // No window event and no compositor/device are involved. Read the
+            // actual bytes the observer emitted after the watchdog deadline.
+            let mut frame = [0u8; 28];
+            tokio::time::timeout(Duration::from_secs(5), command_peer.read_exact(&mut frame)).await.unwrap().unwrap();
+            assert_eq!(frame.as_slice(), encode_ipc_request(10, "aurora-repaint").unwrap());
+            command_peer.write_all(&ipc_packet(10, &json!({"success":true}))).await.unwrap();
+            drop(event_peer); // let observe finish via the normal EOF path
+        };
+        let (result, ()) = tokio::join!(connection.observe(42, &mut watch, false, &mut budget), peer);
+        assert!(result.is_err());
+        assert_eq!((budget.attempts, budget.acknowledged, budget.failed), (1, 1, 0));
+        drop(connection);
+        let mut rest = Vec::new();
+        command_peer.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "a tick must never also send a power/focus command");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repaint_tick_uses_exact_send_tick_frame_and_requires_boolean_receipt() {
+        for (response, expected) in [
+            (json!({"success": true}), Some(true)), (json!({"success": false}), Some(false)),
+            (json!({"success": "true"}), None), (json!([{"success": true}]), None),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(128);
+            let (receipt, ()) = tokio::join!(send_repaint_tick(&mut client),
+                ipc_exchange(&mut peer, 10, "aurora-repaint", &response));
+            assert_eq!(receipt.ok(), expected);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

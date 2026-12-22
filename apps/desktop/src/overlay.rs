@@ -2175,7 +2175,7 @@ fn sway_action_to_press(
         SwayIpcAction::VolumeMute => Some(Press::VolumeMute),
         SwayIpcAction::BrightnessUp => Some(Press::BrightnessStep(1)),
         SwayIpcAction::BrightnessDown => Some(Press::BrightnessStep(-1)),
-        SwayIpcAction::Screenshot => None,
+        SwayIpcAction::CompositorRepaint | SwayIpcAction::Screenshot => None,
         SwayIpcAction::Guide => Some(Press::Guide),
         SwayIpcAction::QuickAccess => Some(Press::QuickAccess),
         SwayIpcAction::ToggleOsk => Some(Press::ToggleOsk),
@@ -2196,6 +2196,11 @@ fn dispatch_sway_ipc_action(
     shot_flag: &AtomicBool,
     odin_presses: &std::sync::Mutex<Vec<crate::bigpicture::input::Press>>,
 ) -> bool {
+    // Repaint is a wake receipt, never a controller or screenshot action. It
+    // succeeds even if the input queue is full; do not acquire the queue lock.
+    if action == screenshot_receipts::SwayIpcAction::CompositorRepaint {
+        return true;
+    }
     if action == screenshot_receipts::SwayIpcAction::Screenshot {
         shot_flag.store(true, Ordering::Release);
         return true;
@@ -2232,6 +2237,8 @@ fn handle_sway_ipc_event(
     };
     let Some(action) = serde_json::from_slice(payload).ok().and_then(|event| parse(&event)) else { return };
     if dispatch_sway_ipc_action(action, shot_flag, odin_presses) {
+        // LinuxWake requests the Odin LogicWake and ROOT viewport repaint.
+        // For CompositorRepaint this call is the entire observable action.
         wake();
         if matches!(action, SwayIpcAction::QuickAccess | SwayIpcAction::Guide | SwayIpcAction::Screenshot) {
             eprintln!("aurora-sway-ipc: dispatched {action:?}");
@@ -5623,6 +5630,30 @@ mod overlay_page_tests {
         assert!(!overlay.take_shot_requested);
         overlay.request_screenshot();
         assert!(overlay.take_shot_requested);
+    }
+
+    #[test]
+    fn compositor_repaint_only_wakes_once_and_preserves_pending_input_and_screenshots() {
+        use crate::bigpicture::input::Press;
+        for pending_shot in [false,true] {
+            let shot = AtomicBool::new(pending_shot);
+            let before = vec![Press::Guide; MAX_QUEUED_SWAY_PRESSES];
+            let queue = std::sync::Mutex::new(before.clone());
+            let mut wakes = 0;
+            for (kind, body) in [
+                (SWAY_BINDING_EVENT, br#"{"change":"run","binding":{"command":"nop aurora-repaint"}}"#.as_slice()),
+                (SWAY_BINDING_EVENT, br#"{"first":false,"payload":"aurora-repaint"}"#),
+                (SWAY_TICK_EVENT, br#"{"first":true,"payload":"aurora-repaint"}"#),
+                (SWAY_TICK_EVENT, br#"{"first":false,"payload":"aurora-repaint "}"#),
+                (99, br#"{"first":false,"payload":"aurora-repaint"}"#),
+            ] { handle_sway_ipc_event(kind, body, &shot, &queue, || wakes += 1); }
+            assert_eq!(wakes, 0);
+            handle_sway_ipc_event(SWAY_TICK_EVENT, br#"{"first":false,"payload":"aurora-repaint"}"#,
+                &shot, &queue, || wakes += 1);
+            assert_eq!(wakes, 1);
+            assert_eq!(*queue.lock().unwrap(), before);
+            assert_eq!(shot.load(Ordering::Acquire), pending_shot);
+        }
     }
 
     #[test]

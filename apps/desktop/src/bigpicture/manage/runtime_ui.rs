@@ -163,7 +163,14 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
             }
         }
         EffectiveRuntime::Unavailable { reason } => {
-            let text = client::missing_compat_tool_name(reason)
+            let named = client::missing_compat_tool_name(reason).or_else(|| {
+                let name = reason
+                    .strip_prefix("Selected compatibility tool '")?
+                    .strip_suffix("' is unavailable. Reset to Automatic or choose an installed tool.")?;
+                (!name.trim().is_empty() && !name.chars().any(char::is_control) && !name.contains(['/', '\\']))
+                    .then_some(name)
+            });
+            let text = named
                 .map(|name| missing_tool_message(&clean_label(name)))
                 .unwrap_or_else(|| i18n::tr_dyn(reason));
             (text, true)

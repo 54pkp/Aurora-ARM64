@@ -218,6 +218,8 @@ pub(crate) fn draw_battery_hero(
 /// Read-only row kinds, using existing resolved host values and stable host IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadoutKind {
+    AppliedProfile,
+    SystemDraw,
     GlobalProfile,
     PerGameProfile,
     Battery,
@@ -247,6 +249,8 @@ pub(crate) fn draw_readout(
         return;
     }
     let (icon, label) = match model.kind {
+        K::AppliedProfile => (icons::SLIDERS, t!("Armada profile readback")),
+        K::SystemDraw => (icons::LIGHTNING, t!("System draw (estimate)")),
         K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
         K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
         K::Battery => (icons::LIGHTNING, t!("Battery")),

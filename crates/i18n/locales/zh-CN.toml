@@ -5465,3 +5465,28 @@
 "Not saved. The previous notification settings are still active for this session." = "未保存。本次会话仍使用原有通知设置。"
 "The downloads extension is unavailable. Its settings cannot be changed." = "下载扩展不可用，无法更改该扩展的设置。"
 "Region list unavailable." = "地区列表不可用。"
+
+# Wave 22A (slot-13)
+"Global default" = "全局默认配置"
+"Per-game override" = "逐游戏覆盖配置"
+"Baseline restored" = "已还原基线配置"
+"Armada profile readback" = "Armada 配置读回"
+"System draw (estimate)" = "整机功耗（估算）"
+"Generated frames" = "已生成帧数"
+
+# Wave 22B (slot-03)
+"Vibration probe requires a detected endpoint" = "检测到振动端点后才能测试振动。"
+"No vibration endpoint detected" = "未检测到振动端点。"
+
+# Wave 22B (slot-05)
+"1280 × 720" = "1280 × 720"
+"1280 × 800" = "1280 × 800"
+"1920 × 1080" = "1920 × 1080"
+"2560 × 1440" = "2560 × 1440"
+"3840 × 2160" = "3840 × 2160"
+"Auto-HDR" = "自动 HDR"
+"Could not save the display refresh rate." = "无法保存显示器刷新率。"
+"Could not save the dock display profile." = "无法保存扩展坞显示配置。"
+"{hz} Hz" = "{hz} Hz"
+"{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector}（{display}）· {scaling} · {output}"
+"{width} × {height} @ {hz} Hz" = "{width} × {height}，{hz} Hz"

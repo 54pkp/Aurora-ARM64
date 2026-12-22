@@ -429,6 +429,8 @@ const SWAY_SCREENSHOT_COMMAND: &str = "nop aurora-screenshot";
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwayIpcAction {
+    // Tick-only. Do not put this in the shared binding/token allowlist.
+    CompositorRepaint,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -489,7 +491,15 @@ pub(super) fn parse_sway_tick_event(event: &serde_json::Value) -> Option<SwayIpc
     if event["first"].as_bool() != Some(false) {
         return None;
     }
-    parse_sway_action_token(event["payload"].as_str()?)
+    let payload = event["payload"].as_str()?;
+    // The supervised ARM64 build uses the sender's single source of truth.
+    // The portable listener/fixtures also accept the same on-wire spelling.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const REPAINT: &str = crate::odin_sway::REPAINT_TICK_PAYLOAD;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    const REPAINT: &str = "aurora-repaint";
+    if payload == REPAINT { Some(SwayIpcAction::CompositorRepaint) }
+    else { parse_sway_action_token(payload) }
 }
 
 /// Match a Sway `binding` IPC event (`0x80000005`) produced by our F12 binding.
@@ -1267,6 +1277,20 @@ mod tests {
         assert!(unavail.contains("not found"));
         let failed = wayland_capture_failed_err("exit status: 1");
         assert!(failed.contains("exit status: 1"));
+    }
+
+    #[test]
+    fn repaint_is_exact_noninitial_tick_only_never_a_binding_token() {
+        use serde_json::json;
+        assert_eq!(parse_sway_tick_event(&json!({"first":false,"payload":"aurora-repaint"})),
+            Some(SwayIpcAction::CompositorRepaint));
+        for event in [
+            json!({"first":true,"payload":"aurora-repaint"}), json!({"payload":"aurora-repaint"}),
+            json!({"first":"false","payload":"aurora-repaint"}), json!({"first":false,"payload":17}),
+            json!({"first":false,"payload":"aurora-repaint "}), json!({"first":false,"payload":"nop aurora-repaint"}),
+        ] { assert_eq!(parse_sway_tick_event(&event), None); }
+        assert_eq!(parse_sway_action_token("aurora-repaint"), None);
+        assert_eq!(parse_sway_binding_event(&json!({"change":"run","binding":{"command":"nop aurora-repaint"}})), None);
     }
 
     #[test]

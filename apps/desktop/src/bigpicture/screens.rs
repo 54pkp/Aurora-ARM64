@@ -6397,6 +6397,20 @@ fn wishlist_page_window(total: usize, page: usize, page_size: usize) -> (usize, 
     (clamped_page, total_pages, start, end)
 }
 
+fn wishlist_focus_view(visit: u64, page: usize, filter: client::wishlist::WishlistFilter,
+    sort: client::wishlist::WishlistSort) -> Id {
+    Id::unique(("bp-wish-destination", visit, page, filter as u8, sort as u8))
+}
+
+fn take_wishlist_focus(pending: &mut Option<super::steam_skin_store_extra::WishlistPageFocus>,
+    owner: model::SteamId, view: Id, frame: u64, manual: bool, registered: &[AppId]) -> Option<Id> {
+    let ticket = (*pending)?;
+    // egui may render the newly selected page again during the issuing frame.
+    // Never consume the ticket on that pass, but immediately revoke a new scope or input.
+    if !manual && ticket.owner == owner && ticket.view == view && ticket.issued_frame == frame { return None; }
+    pending.take()?.destination(owner, view, frame, manual, registered)
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
 
@@ -6413,7 +6427,13 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         f.app.client.send(load);
     }
 
-    let state_key = Id::unique(("bp-wishlist-view-state", f.app.state.steam_id));
+    let owner = f.app.state.steam_id;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let visit = bp.page_since.to_bits();
+    // One per viewport, not per owner: a switch must discard the old ticket.
+    let focus_key = Id::unique(("bp-wish-page-focus", ui.ctx().viewport_id()));
+    let mut pending_focus = ui.ctx().data(|d| d.get_temp::<super::steam_skin_store_extra::WishlistPageFocus>(focus_key));
+    let state_key = Id::unique(("bp-wishlist-view-state", owner));
     let (mut filter, mut sort, mut page) = ui
         .ctx()
         .data(|d| d.get_temp::<(WishlistFilter, WishlistSort, usize)>(state_key))
@@ -6560,12 +6580,16 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
 
     if filter != prev_filter || sort != prev_sort {
         page = 0;
+        pending_focus = None;
     }
     y += 86.0 * s;
 
     let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
     if visible.is_empty() {
-        ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort, 0usize)));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(state_key, (filter, sort, 0usize));
+            d.remove::<super::steam_skin_store_extra::WishlistPageFocus>(focus_key);
+        });
         let (title, body) = if all_rows.is_empty() {
             (
                 t!("Your wishlist is empty"),
@@ -6635,6 +6659,19 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         y = rect.bottom() + 10.0 * s;
     }
 
+    // All (at most 30) new row IDs have now registered. A manual direction,
+    // pointer choice or Tab takes priority; no focus is ever put on a filter by this handoff.
+    if pending_focus.is_some() {
+        let ids: Vec<AppId> = page_rows.iter().map(|row| row.app_id).collect();
+        let manual = bp.focus.last_dir.is_some() || ui.input(|i| i.key_pressed(egui::Key::Tab)
+            || i.pointer.any_pressed() || (bp.focus.by_pointer && i.pointer.delta() != egui::Vec2::ZERO));
+        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, page, filter, sort), frame, manual, &ids) {
+            bp.focus.current = Some(id);
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+            bp.preferred = Some(id);
+        }
+    }
     if total_pages > 1 {
         y += 8.0 * s;
         let mut px = left;
@@ -6678,12 +6715,12 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             px = r_next.right() + 16.0 * s;
         }
         if page_changed {
-            bp.focus.current = None;
-            let (_, _, next_start, _) =
-                wishlist_page_window(visible.len(), page, BP_WISHLIST_PAGE_SIZE);
-            if let Some(first_row) = visible.get(next_start) {
-                bp.preferred = Some(Id::unique(("bp-wish-row", first_row.app_id)));
-            }
+            let (_, _, next_start, next_end) = wishlist_page_window(visible.len(), page, BP_WISHLIST_PAGE_SIZE);
+            // Keep this frame's real pager focused until next frame registers the
+            // destination. Clearing it now makes Focus::end fall back to the All chip.
+            pending_focus = visible[next_start..next_end].iter().find(|row| row.app_id != 0).map(|row|
+                super::steam_skin_store_extra::WishlistPageFocus { owner, issued_frame: frame,
+                    view: wishlist_focus_view(visit, page, filter, sort), first_app: row.app_id });
             let sc = bp.scroller("page");
             sc.pos = 0.0;
             sc.target = 0.0;
@@ -6702,7 +6739,11 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         y += 76.0 * s;
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort, page)));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(state_key, (filter, sort, page));
+        if let Some(ticket) = pending_focus { d.insert_temp(focus_key, ticket); }
+        else { d.remove::<super::steam_skin_store_extra::WishlistPageFocus>(focus_key); }
+    });
     y - top + 60.0 * s
 }
 
@@ -11435,6 +11476,28 @@ mod steam_skin_screens_tests {
 
         let no_sale = vec![rows[0].clone()];
         assert!(filter_and_sort_wishlist_rows(&no_sale, WishlistFilter::OnSale, WishlistSort::Rank).is_empty());
+    }
+
+    #[test]
+    fn wishlist_page_consumes_registered_destination_once_and_yields_to_manual_navigation() {
+        use client::wishlist::{WishlistFilter::*, WishlistSort::*};
+        let view = wishlist_focus_view(9, 1, All, Rank);
+        let ticket = super::super::steam_skin_store_extra::WishlistPageFocus { owner: 7, issued_frame: 20, view, first_app: 31 };
+        let mut pending = Some(ticket);
+        assert_eq!(take_wishlist_focus(&mut pending, 7, view, 20, false, &[1, 2]), None);
+        assert!(pending.is_some());
+        let row = Id::unique(("bp-wish-row", 31u32));
+        assert_eq!(take_wishlist_focus(&mut pending, 7, view, 21, false, &[32, 31]), Some(row));
+        assert_eq!(take_wishlist_focus(&mut pending, 7, view, 21, false, &[32, 31]), None);
+        for (owner, dest, manual) in [(8, view, false), (7, view, true),
+            (7, wishlist_focus_view(9, 1, OnSale, Rank), false), (7, wishlist_focus_view(9, 1, All, Name), false),
+            (7, wishlist_focus_view(10, 1, All, Rank), false), (7, wishlist_focus_view(9, 0, All, Rank), false)] {
+            let mut pending = Some(ticket);
+            assert_eq!(take_wishlist_focus(&mut pending, owner, dest, 21, manual, &[31]), None);
+            assert!(pending.is_none());
+        }
+        assert_eq!(take_wishlist_focus(&mut Some(ticket), 7, view, 21, false, &[32]),
+            Some(Id::unique(("bp-wish-row", 32u32))));
     }
 
     #[test]

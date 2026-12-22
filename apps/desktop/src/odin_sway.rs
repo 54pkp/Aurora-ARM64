@@ -31,6 +31,53 @@ mod plan;
 pub(crate) use crate::odin_resume::recovery::command_toggles_dpms;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// The overlay consumes the same fixed payload as the authenticated sender.
+pub(crate) const REPAINT_TICK_PAYLOAD: &str = ipc::REPAINT_TICK_PAYLOAD;
+const MIN_REPAINT_TICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// One budget per supervised session, not per IPC connection. An acknowledged
+/// tick is a wake receipt, not evidence that the panel presented a frame.
+#[derive(Default)]
+struct RepaintTickBudget {
+    last_attempt: Option<Instant>,
+    attempts: u64,
+    acknowledged: u64,
+    failed: u64,
+    throttled: u64,
+    failure_streak: u8,
+}
+
+impl RepaintTickBudget {
+    fn interval(&self) -> Duration {
+        MIN_REPAINT_TICK_INTERVAL * (1_u32 << self.failure_streak.min(3))
+    }
+
+    fn begin(&mut self, now: Instant) -> bool {
+        if self.last_attempt.is_some_and(|last| now.saturating_duration_since(last) < self.interval()) {
+            self.throttled = self.throttled.saturating_add(1);
+            return false;
+        }
+        self.last_attempt = Some(now);
+        self.attempts = self.attempts.saturating_add(1);
+        true
+    }
+
+    fn finish(&mut self, acknowledged: bool) {
+        if acknowledged {
+            self.acknowledged = self.acknowledged.saturating_add(1);
+            self.failure_streak = 0;
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            self.failure_streak = self.failure_streak.saturating_add(1);
+        }
+    }
+
+    fn log(&self, outcome: &str) {
+        eprintln!("aurora-sway: repaint tick {outcome} (attempts={}, acknowledged={}, failed={}, throttled={}, min_interval_ms={})",
+            self.attempts, self.acknowledged, self.failed, self.throttled, self.interval().as_millis());
+    }
+}
 const HELPER: &str = "--odin-sway-ready";
 const HANDSHAKE: &str = "AURORA_SWAY_HANDSHAKE";
 const EXE: &str = "AURORA_SWAY_EXECUTABLE";
@@ -932,6 +979,27 @@ async fn scanout_diag_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_tick_budget_throttles_boundaries_and_caps_failure_backoff() {
+        let mut budget = RepaintTickBudget::default();
+        let mut now = Instant::now();
+        assert!(budget.begin(now));
+        budget.finish(true);
+        assert!(!budget.begin(now + Duration::from_millis(499)));
+        now += Duration::from_millis(500);
+        for delay in [1000, 2000, 4000, 4000] {
+            assert!(budget.begin(now));
+            budget.finish(false);
+            assert_eq!(budget.interval(), Duration::from_millis(delay));
+            assert!(!budget.begin(now + Duration::from_millis(delay - 1)));
+            now += Duration::from_millis(delay);
+        }
+        assert!(budget.begin(now));
+        budget.finish(true);
+        assert_eq!(budget.interval(), MIN_REPAINT_TICK_INTERVAL);
+        assert_eq!((budget.attempts, budget.acknowledged, budget.failed, budget.throttled), (6, 2, 4, 5));
+    }
 
     #[test]
     fn only_accept_explicit_session_modes_and_known_parameters() {

@@ -380,6 +380,7 @@ pub(crate) enum GameReconciliation {
     BigPictureActive,
     DesktopActive,
     GameSurvived { app_id: Option<AppId> },
+    GameReplaced { app_id: Option<AppId> },
     GameExitedRestoreBigPicture { app_id: Option<AppId> },
     GameExitedRestoreDesktop { app_id: Option<AppId> },
 }
@@ -1449,6 +1450,12 @@ impl Recovery {
     /// the UI thread across a `PrepareForSleep(true)` -> `PrepareForSleep(false)`
     /// pair, wake reconciliation still knows whether a game was running.
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
+        // A replacement is not the pre-sleep game exiting during thaw.
+        if matches!(snapshot.activity, PreSleepActivity::GameRunning { .. })
+            && self.pending_reconcile.is_some_and(|p| p.snapshot.activity != snapshot.activity)
+        {
+            self.pending_reconcile = None;
+        }
         if self.phase != Phase::Sleeping && self.pending_reconcile.is_none() {
             self.last_awake = Some(snapshot);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1554,9 +1561,15 @@ impl Recovery {
         let game_running_now = current.game_running();
 
         let (reconciliation, pad_refresh, restore_bigpicture_focus) = match snapshot.activity {
-            PreSleepActivity::GameRunning { app_id, shortcut } => {
-                let _ = shortcut;
-                if game_running_now {
+            PreSleepActivity::GameRunning { app_id, .. } => {
+                let live = current.as_snapshot();
+                if game_running_now && live.activity != snapshot.activity {
+                    // Another game owns input/focus. Don't queue the old game's exit.
+                    self.pending_reconcile = None;
+                    self.last_awake = Some(live);
+                    (GameReconciliation::GameReplaced { app_id: live.activity.app_id() },
+                        PadRefreshAction::LiveResyncOnly, false)
+                } else if game_running_now {
                     self.pending_reconcile = Some(PendingReconcile {
                         snapshot,
                         deadline: now + GAME_RECONCILE_WINDOW,
@@ -1657,6 +1670,10 @@ impl Recovery {
         demo: bool,
     ) -> Option<DelayedGameExit> {
         let pending = self.pending_reconcile?;
+        if now > pending.deadline {
+            self.pending_reconcile = None;
+            return None;
+        }
         if !current_game_running {
             self.pending_reconcile = None;
             return Some(DelayedGameExit {
@@ -2062,6 +2079,27 @@ mod tests {
                 .is_none()
         );
         assert!(recovery.next_reconcile_wait(now + GAME_RECONCILE_WINDOW).is_none());
+    }
+
+    #[test]
+    fn replaced_game_or_exit_after_thaw_window_cannot_restore_old_focus() {
+        let t = Instant::now();
+        let old = big_picture_state(Some(620), true);
+        let new = big_picture_state(Some(730), true);
+        let mut r = Recovery::default();
+        r.on_prepare_for_sleep(old.as_snapshot());
+        let wake = r.on_wake(t, new, false);
+        assert_eq!(wake.reconciliation, GameReconciliation::GameReplaced { app_id: Some(730) });
+        assert!(!wake.restore_bigpicture_focus);
+        assert!(!wake.display.allow_dpms_toggle);
+        assert!(r.next_reconcile_wait(t).is_none());
+        r.on_prepare_for_sleep(old.as_snapshot());
+        r.on_wake(t, old, false);
+        r.observe_awake(new.as_snapshot());
+        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+        r.on_prepare_for_sleep(old.as_snapshot());
+        r.on_wake(t, old, false);
+        assert!(r.tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(1), false, false).is_none());
     }
 
     #[test]

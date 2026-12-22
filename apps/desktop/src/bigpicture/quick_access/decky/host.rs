@@ -636,7 +636,7 @@ impl Host {
                         .filter(|r| self.armada_tab_review(r))
                         .map(|r| r.id)
                         .collect();
-                    self.session_sweep = (!ids.is_empty()).then(|| (now + Duration::from_millis(300), ids));
+                    self.session_sweep = (!ids.is_empty()).then(|| (now + Duration::from_millis(800), ids));
                 }
                 self.send(Action::TrustSession(r.id));
             } else {

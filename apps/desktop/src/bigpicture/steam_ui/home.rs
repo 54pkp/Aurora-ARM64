@@ -714,6 +714,10 @@ fn draw_inner_with_art(
             bp.preferred = Some(focus_id);
         }
         let hit = bp.focus.item(ui, focus_id, card_layout.rect, clip, Place::Page);
+        if !card_layout.is_go_to_library && let Some(response)=hit.response.as_ref() {
+            let title=model.carousel[card_layout.index].title.trim();
+            if !title.is_empty() { response.clone().on_hover_text(title); }
+        }
         // A viewport or UI-scale change can hide a still-selected card
         // without producing a D-pad move. Follow only the non-pointer focus
         // and leave a manual wheel scroll on this frame alone.
@@ -972,6 +976,209 @@ fn odin_home_native_zh_label(
         .then_some(candidate)
 }
 
+// One scroll offset and one focus owner for all three Home tabs. Coordinates
+// are logical points, not physical pixels; offscreen items remain navigable.
+mod home_tab_flow {
+    pub(super) fn layout(
+        w: f32,
+        widths: &[f32],
+        gap: f32,
+        current: usize,
+        prior: f32,
+        reveal: bool,
+    ) -> Option<(Vec<(f32, f32)>, f32)> {
+        if !w.is_finite() || w <= 0.0 || widths.is_empty() {
+            return None;
+        }
+        let mut end = 0.0;
+        let mut cells = Vec::with_capacity(widths.len());
+        for &natural in widths {
+            if !natural.is_finite() || natural <= 0.0 {
+                return None;
+            }
+            let x = if cells.is_empty() {
+                0.0
+            } else {
+                end + gap.max(0.0)
+            };
+            end = x + natural.min(w);
+            cells.push((x, end));
+        }
+        if end <= w {
+            return None;
+        }
+        let mut offset = if prior.is_finite() { prior } else { 0.0 };
+        if reveal {
+            let (a, b) = cells[current.min(cells.len() - 1)];
+            offset = offset.clamp((b - w).max(0.0), a.max(0.0));
+        }
+        offset = offset.clamp(0.0, end - w);
+        for (a, b) in &mut cells {
+            *a -= offset;
+            *b -= offset;
+        }
+        Some((cells, offset))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn localized_tabs_reveal_focused_item_in_both_directions_at_any_scale() {
+            for w in [110.25, 320.0, 1280.0 / 1.5, 1280.0] {
+                let mut previous = 0.0;
+                for current in [0, 1, 2, 1, 0] {
+                    let (cells, offset) = layout(
+                        w,
+                        &[w * 2.0, w * 0.8, w * 0.7],
+                        9.0,
+                        current,
+                        previous,
+                        true,
+                    )
+                    .unwrap();
+                    assert!(cells.windows(2).all(|r| r[0].1 < r[1].0));
+                    assert!(cells[current].0 >= -0.001 && cells[current].1 <= w + 0.001);
+                    let (_, stable) =
+                        layout(w, &[w * 2.0, w * 0.8, w * 0.7], 9.0, current, offset, true)
+                            .unwrap();
+                    assert!((stable - offset).abs() < 0.001);
+                    previous = offset;
+                }
+            }
+            assert!(layout(600.0, &[50.0, 100.0, 80.0], 9., 2, 999., true).is_none());
+        }
+        #[test]
+        fn manual_scroll_clamps_and_next_focus_is_revealed() {
+            let widths = [220., 200., 100.];
+            let (cells, offset) = layout(170., &widths, 10., 0, 1000., false).unwrap();
+            assert!((cells[2].1 - 170.).abs() < 0.001);
+            let (first, reset) = layout(170., &widths, 10., 0, offset, true).unwrap();
+            assert_eq!(reset, 0.0);
+            assert_eq!(first[0], (0.0, 170.0));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overflow_home_tabs(
+    ui: &Ui,
+    focus: &mut Focus,
+    row: Rect,
+    clip: Rect,
+    tabs: &[SpTabItem<'_>],
+    active: usize,
+    s: f32,
+    flank: f32,
+) -> Option<Option<usize>> {
+    // Reserve shoulder controls in the wide painter when present. On overflow
+    // the rail uses the whole row; shoulder input still selects the same tabs.
+    let p = ui.painter();
+    let font = w::font_bold(16.0 * s);
+    let labels: Vec<_> = tabs
+        .iter()
+        .map(|t| {
+            if let Some(n) = t.count.filter(|&n| n > 0) {
+                format!("{}  {n}", t.label)
+            } else {
+                t.label.to_string()
+            }
+        })
+        .collect();
+    let widths: Vec<_> = tabs
+        .iter()
+        .zip(&labels)
+        .map(|(tab, label)| {
+            (paint::text_width(p, label, font.clone())
+                + 32.0 * s
+                + if tab.unread_dot { 12.0 * s } else { 0.0 })
+            .max(paint::MIN_HIT_TARGET_PX)
+        })
+        .collect();
+    let gap = 10.0 * s;
+    let room = (row.width() - flank.min(row.width() * 0.25)).max(1.0);
+    let owner = focus
+        .current
+        .and_then(|id| tabs.iter().position(|t| t.id == id));
+    let anchor = owner.unwrap_or(active);
+    let state = ui.make_persistent_id("home-lower-tabs-horizontal-offset");
+    let (old, prev, old_w) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, usize, f32)>(state))
+        .unwrap_or((0., usize::MAX, 0.));
+    let visible = row.intersect(clip).intersect(ui.clip_rect());
+    let wheel = ui.input(|i| {
+        if i.pointer.hover_pos().is_some_and(|p| visible.contains(p)) {
+            i.smooth_scroll_delta.x
+        } else {
+            0.
+        }
+    });
+    let reveal =
+        anchor != prev || (old_w - room).abs() > 0.01 || (owner.is_some() && !focus.by_pointer);
+    let (cells, offset) = home_tab_flow::layout(room, &widths, gap, anchor, old - wheel, reveal)?;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(state, (offset, anchor, room)));
+    let start = row.center().x - room * 0.5;
+    let visible = visible.intersect(Rect::from_min_max(
+        pos2(start, row.top()),
+        pos2(start + room, row.bottom()),
+    ));
+    let mut activated = None;
+    for (i, ((a, b), tab)) in cells.into_iter().zip(tabs).enumerate() {
+        let target = Rect::from_min_max(pos2(start + a, row.top()), pos2(start + b, row.bottom()));
+        let hit = focus.item(ui, tab.id, target, visible, Place::Page);
+        if hit.activated {
+            activated = Some(i);
+        }
+        if let Some(r) = hit.response {
+            r.on_hover_text(tab.label);
+        }
+        let cell = visible.intersect(target);
+        if !cell.is_positive() {
+            continue;
+        }
+        let ink = if hit.focused {
+            focus.hide_ring();
+            SpPalette::FOCUS_INK
+        } else if i == active {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
+        let painter = p.with_clip_rect(cell);
+        if hit.focused {
+            painter.rect_filled(
+                target,
+                primitives::corner_radius(4.0 * s),
+                SpPalette::FOCUS_BG,
+            );
+        }
+        let pad = (8.0 * s).min(target.width() * 0.1);
+        let dot = if tab.unread_dot {
+            (8.0 * s).min(target.width() * 0.15)
+        } else {
+            0.0
+        };
+        if dot > 0.0 {
+            painter.circle_filled(
+                pos2(target.right() - pad - dot * 0.5, target.center().y),
+                dot * 0.35,
+                SpPalette::BLUE_8,
+            );
+        }
+        paint::line(
+            &painter,
+            pos2(target.left() + pad, target.center().y),
+            Align2::LEFT_CENTER,
+            &labels[i],
+            font.clone(),
+            ink,
+            (target.width() - 2.0 * pad - dot).max(1.0),
+        );
+    }
+    Some(activated)
+}
+
 // Odin's normal populated Home has a quiet three-item legend. Stick to the
 // existing tab IDs, focus host and actions; the lower footer still advertises
 // shoulder switching when it applies.
@@ -1023,20 +1230,15 @@ fn draw_odin_home_tab_row(
     }).collect();
     let total_w = runs.iter().map(|r| r.content_w).sum::<f32>()
         + tab_gap * (tabs.len().saturating_sub(1) as f32);
-    // Respect unusual translations and very high zoom. Do not clip away a
-    // tab/action to fit the ref; use the existing responsive painter then.
-    if total_w + 12.0 * s > row.width() {
-        return primitives::sp_tab_bar(ui, focus, row, clip, tabs, active, family, s);
-    }
-
     let news = style == HomeTabRowStyle::NewsPane;
+    if let Some(action) = overflow_home_tabs(ui, focus, row, clip, tabs, active, s,
+        if news { 96.0*s } else { 0.0 }) { return action; }
     let cy = row.center().y + if news { 0.0 } else { 3.0 * s };
     if news {
         use super::glyphs::{self, GlyphStyle, SteamGlyph};
-        let u = row.width() / 1812.0;
+        let h = (25.0*s).min(row.height()*0.72);
         for (left, pad, key) in [(true, SteamGlyph::Lb, "F6"), (false, SteamGlyph::Rb, "F7")] {
             let glyph = if matches!(family, GlyphFamily::Keyboard) { SteamGlyph::KeyCap(key) } else { pad };
-            let h = 38.0*u;
             let width = glyphs::measure_glyph(p, glyph, family, h, s);
             let x = if left { row.left() } else { row.right()-width };
             glyphs::paint_glyph(p, Rect::from_min_size(pos2(x,cy-h*0.5),vec2(width,h)),
@@ -1188,6 +1390,8 @@ fn draw_lower_tabs(
             ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
             input.glyph_family, s, row_style,
         )
+    } else if let Some(action) = overflow_home_tabs(ui, &mut bp.focus, visible_tabs, clip,
+        &tab_items, model.active_tab.index(), s, 96.0*s) { action
     } else {
         primitives::sp_tab_bar(
             ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
@@ -1751,21 +1955,27 @@ fn paint_carousel_game_capsule(
     let placeholder = |p: &Painter, shown: Rect| {
         let title = card.title.trim();
         let bounds = shown.shrink(10.0 * s);
-        if title.is_empty() || !bounds.is_positive() {
+        if !bounds.is_positive() {
             return;
         }
         let clip = p.clip_rect().intersect(bounds);
         if !clip.is_positive() {
             return;
         }
+        if title.is_empty() {
+            // No cover AND no title: use a neutral game glyph, never invent a title.
+            p.with_clip_rect(clip).text(clip.center(), Align2::CENTER_CENTER, icons::CONTROLLER,
+                w::font((20.0*s).min(clip.width()).min(clip.height())), SpPalette::GREYNEUTRAL_11);
+            return;
+        }
         paint::line(
             &p.with_clip_rect(clip),
-            bounds.center(),
+            clip.center(),
             Align2::CENTER_CENTER,
             title,
             w::font_semibold(16.0 * s),
             SpPalette::HIGH_EMPHASIS,
-            bounds.width(),
+            clip.width(),
         );
     };
     let header = art::header(card.app_id);
@@ -1935,9 +2145,11 @@ fn paint_focused_carousel_label(
             portrait_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
         _ => None,
     };
+    let visible_band = label_band_rect.intersect(p.clip_rect());
+    if !primitives::rect_is_finite(visible_band) { return; }
     let lift_y = (1.0 - alpha) * 4.0 * s;
     let (clip, x, max_w) = featured.or(portrait).unwrap_or_else(|| {
-        let band = label_band_rect;
+        let band = visible_band;
         let min_label_w = 240.0 * s;
         let x = card_rect.left().clamp(band.left(), (band.right() - min_label_w).max(band.left()));
         let width = card_rect.width().max(min_label_w).min((band.right() - x).max(1.0));
@@ -4818,6 +5030,47 @@ mod tests {
             assert!(home_lower_panel_top(tabs.bottom() - 140.0, scale, true) < view.bottom());
             let empty = compute_home_carousel_layout(view, view.top(), 0, 0.0, scale);
             assert!(empty.cards.is_empty() && empty.strip_rect.top() < strip.top());
+        }
+    }
+
+    #[test]
+    fn cropped_no_cover_caption_elides_chinese_within_the_visible_band() {
+        let mut model=sample_home_model(HomeTab::WhatsNew);
+        model.carousel[0].title="银河探险队的超长游戏名称".repeat(16);
+        let card=&model.carousel[0];
+        let clip=Rect::from_min_max(pos2(80.,40.),pos2(264.,122.));
+        let full=Rect::from_min_max(pos2(-140.,40.),pos2(570.,122.));
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            paint_focused_carousel_label(&ui.painter().with_clip_rect(clip),full,full,card,1.,1.,HomeCaptionStyle::Legacy);
+        });
+        out.textures_delta.clear();
+        let shapes=flatten_clipped_shapes(&out.shapes);
+        let text=shapes.iter().find_map(|s| match s {
+            Shape::Text(t) if t.galley.job.text==card.title => Some(t), _=>None
+        }).expect("the visible title was painted");
+        assert!(text.galley.elided && text.galley.rows.len()==1);
+        assert!(clip.contains_rect(Rect::from_min_size(text.pos,text.galley.size())));
+    }
+
+    #[test]
+    fn narrow_translated_home_tabs_keep_one_visible_confirm_target() {
+        let ctx=egui::Context::default();
+        let row=Rect::from_min_size(pos2(20.,32.),vec2(165.,48.));
+        let labels=["最近更新的超长中文标签","正在一起玩的好友","为你推荐的超长中文标签"];
+        let tabs=HomeTab::ALL.map(|t|SpTabItem{id:t.id(),label:labels[t.index()],count:None,unread_dot:false});
+        for idx in [0,1,2,1,0] {
+            let mut f=Focus::default();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(row.expand(20.)),..Default::default()},|ui|{
+                f.current=Some(tabs[idx].id);f.begin(ui,None,true);
+                assert_eq!(overflow_home_tabs(ui,&mut f,row,row,&tabs,0,1.5,0.),Some(Some(idx)));
+                assert!(tabs.iter().all(|tab|f.exists(tab.id)));
+            });
+            out.textures_delta.clear();
+            let boxes=flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s|match s{
+                Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG => Some(r.rect),_=>None,
+            }).collect::<Vec<_>>();
+            assert_eq!(boxes.len(),1);assert!(row.expand(0.01).contains_rect(boxes[0]));
         }
     }
 

@@ -157,6 +157,11 @@ impl DeckySkinTheme {
 /// optional reduced-motion / high-contrast accessibility overrides.
 pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
     let palette = prefs.skin.palette();
+    let skin_token = match prefs.skin {
+        DeckySkinTheme::AuroraDefault => "aurora-default",
+        DeckySkinTheme::SteamGameMode => "steam-game-mode",
+    };
+    let contrast_token = if prefs.high_contrast { "more" } else { "normal" };
     let scale_pct = prefs.clamped_ui_scale_pct();
     let scale_whole = scale_pct / 100;
     let scale_frac = scale_pct % 100;
@@ -239,6 +244,9 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          \x20\x20--dfl-focus-ink: {focus_ink};\n\
          \x20\x20--aurora-surface-hover: {surface_hover};\n\
          \x20\x20--aurora-border-subtle: {border_color};\n\
+         \x20\x20--decky-active-skin: {skin_token};\n\
+         \x20\x20--decky-contrast: {contrast_token};\n\
+         \x20\x20--dfl-ui-scale: var(--aurora-ui-scale);\n\
          \x20\x20--aurora-ui-scale-pct: {scale_pct}%;\n\
          \x20\x20--aurora-ui-scale: {scale_whole}.{scale_frac:02};\n\
          \x20\x20color-scheme: dark;\n\
@@ -265,10 +273,11 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
     // Base document styling & UI scale.
     let _ = writeln!(
         css,
-        "html, body {{\n\
+        "html {{ font-size: {scale_pct}%; }}\n\
+         body {{ font-size: inherit; }}\n\
+         html, body {{\n\
          \x20\x20background-color: var(--color-greyneutral-2);\n\
          \x20\x20color: var(--gpSystemLightestGrey);\n\
-         \x20\x20font-size: {scale_pct}%;\n\
          \x20\x20scroll-behavior: {scroll_behavior};\n\
          \x20\x20margin: 0;\n\
          }}",
@@ -756,6 +765,23 @@ mod tests {
         }
 
         assert_balanced_js_delimiters(js);
+    }
+
+    #[test]
+    fn live_skin_round_trip_replaces_tokens_without_compounding_scale_or_losing_focus() {
+        let style = |skin, contrast, pct| DeckyVisualPrefs::from_active_skin(skin, false, contrast, pct).render_css_variables();
+        let initial = style(ActiveSkin::AuroraDefault, false, 100);
+        let steam = style(ActiveSkin::SteamGameMode, true, 125);
+        assert!(initial.contains("--decky-active-skin: aurora-default;"));
+        assert!(steam.contains("--decky-active-skin: steam-game-mode;"));
+        assert!(steam.contains("--decky-contrast: more;") && steam.contains("--aurora-ui-scale: 1.25;"));
+        assert_eq!(steam.matches("font-size: 125%;").count(), 1);
+        assert!(steam.contains("html { font-size: 125%; }") && steam.contains("body { font-size: inherit; }"));
+        for css in [&initial, &steam] {
+            assert!(css.contains(":focus-visible") && css.contains("solid var(--gpFocus-Ring)"));
+            assert!(!css.contains("outline: none"));
+        }
+        assert_eq!(style(ActiveSkin::AuroraDefault, false, 100), initial);
     }
 
     #[test]

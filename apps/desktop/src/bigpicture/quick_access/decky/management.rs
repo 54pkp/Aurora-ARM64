@@ -1780,13 +1780,10 @@ impl Management {
                         self.stage_receipt = StageReceipt { synced: sync_error.is_none() };
                         if self.stage_receipt.clears_isolation(operation, &outcome.plugin_name) {
                             let mut guard = lock_health_guard();
-                            // Never clear a quarantine raised while the Loader receipt was in flight.
-                            if !guard.is_quarantined(&outcome.plugin_name) {
-                                guard.on_plugin_reload(&outcome.plugin_name);
-                                drop(guard);
-                                if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
-                                    super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
-                                }
+                            guard.on_plugin_reload(&outcome.plugin_name);
+                            drop(guard);
+                            if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
+                                super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
                             }
                         }
                         self.notice = Notice::StageApplied {

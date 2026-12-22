@@ -219,6 +219,132 @@ pub(crate) fn is_tls_clock_skew_error(err_msg: &str) -> bool {
     false
 }
 
+// Read-only clock diagnostics have their own generation: a real time correction
+// is not a suspend, and must not synthesize a game/network/pad wake.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) mod wake_readback {
+    #[derive(Default)]
+    struct Cache {
+        wake_epoch: u64,
+        generation: u64,
+        running: bool,
+        snapshot: Option<(bool, String)>,
+    }
+
+    impl Cache {
+        fn invalidate(&mut self, wake_epoch: u64, clock_step: bool) -> Option<u64> {
+            if self.wake_epoch == wake_epoch && !clock_step { return None; }
+            self.wake_epoch = wake_epoch;
+            self.generation = self.generation.wrapping_add(1);
+            self.snapshot = None;
+            if self.running { return None; }
+            self.running = true;
+            Some(self.generation)
+        }
+
+        // Only the newest generation may publish. Coalesce any intervening
+        // wakes/steps into one follow-up on the same worker.
+        fn finish(&mut self, ticket: u64, value: Option<(bool, String)>) -> Option<u64> {
+            if ticket != self.generation { return Some(self.generation); }
+            self.running = false;
+            self.snapshot = value;
+            None
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn cache() -> &'static std::sync::Mutex<Cache> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    /// No I/O and never waits on a worker. Unavailable or invalidated
+    /// observations stay unknown; a time jump is never evidence of NTP sync.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn cached_snapshot() -> Option<(bool, String)> {
+        let c = cache().try_lock().ok()?;
+        (c.wake_epoch == crate::odin_resume::recovery::global_wake_epoch())
+            .then(|| c.snapshot.clone()).flatten()
+    }
+
+    fn parse_properties(text: &str) -> Option<(bool, String)> {
+        let mut synchronized = None;
+        let mut zone = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("NTPSynchronized=") {
+                if synchronized.is_some() { return None; }
+                synchronized = Some(match value { "yes" => true, "no" => false, _ => return None });
+            } else if let Some(value) = line.strip_prefix("Timezone=") {
+                if zone.is_some() || value.len() > 255 || value.split('/').any(|part|
+                    part.is_empty() || matches!(part, "." | "..") ||
+                    !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))) {
+                    return None;
+                }
+                zone = Some(value.to_owned());
+            }
+        }
+        Some((synchronized?, zone?))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn observe(clock_step: bool) {
+        use crate::odin_resume::recovery::global_wake_epoch;
+        let ticket = cache().lock().ok().and_then(|mut c| c.invalidate(global_wake_epoch(), clock_step));
+        let Some(mut ticket) = ticket else { return; };
+        // Query only two local timedate1 properties. No HTTP, RTC, NTP setter,
+        // user preference writes, or waiting on the GUI thread.
+        if std::thread::Builder::new().name("aurora-clock-readback".into()).spawn(move || loop {
+            let value = std::process::Command::new("/usr/bin/timeout")
+                .args(["--kill-after=1s", "2s", "/usr/bin/timedatectl", "--no-pager", "show",
+                    "--property=NTPSynchronized", "--property=Timezone"])
+                .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .output().ok().filter(|o| o.status.success())
+                .and_then(|o| parse_properties(std::str::from_utf8(&o.stdout).ok()?));
+            let Ok(mut c) = cache().lock() else { break; };
+            let _ = c.invalidate(global_wake_epoch(), false);
+            match c.finish(ticket, value) {
+                Some(next) => ticket = next,
+                None => {
+                    drop(c);
+                    let sample = cached_snapshot();
+                    tracing::debug!(synchronized = ?sample.as_ref().map(|v| v.0),
+                        has_timezone = sample.is_some(), "refreshed read-only clock diagnostics");
+                    break;
+                }
+            }
+        }).is_err() {
+            if let Ok(mut c) = cache().lock() { c.running = false; }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn stale_result_cannot_replace_latest_wake_or_clock_step() {
+            let mut c = Cache::default();
+            assert_eq!(c.invalidate(0, false), None);
+            let t = c.invalidate(1, false).unwrap();
+            assert_eq!(c.invalidate(1, false), None);
+            assert_eq!(c.invalidate(1, true), None);
+            assert_eq!(c.invalidate(2, false), None);
+            let next = c.finish(t, Some((true, "Old".into()))).unwrap();
+            assert!(c.snapshot.is_none());
+            assert_eq!(c.finish(next, Some((false, "UTC".into()))), None);
+            assert_eq!(c.snapshot, Some((false, "UTC".into())));
+            assert!(c.invalidate(3, false).is_some() && c.snapshot.is_none());
+        }
+        #[test]
+        fn clock_readback_needs_both_exact_properties() {
+            assert_eq!(parse_properties("Timezone=Etc/GMT+8\nNTPSynchronized=no"), Some((false,"Etc/GMT+8".into())));
+            for invalid in ["NTPSynchronized=yes", "NTPSynchronized=maybe\nTimezone=UTC",
+                "Timezone=UTC\nTimezone=A\nNTPSynchronized=yes", "Timezone=../UTC\nNTPSynchronized=yes"] {
+                assert!(parse_properties(invalid).is_none());
+            }
+        }
+    }
+}
+
 /// Emitted when wall-clock time steps forward significantly faster than
 /// monotonic elapsed time (e.g. `chronyd` stepping +5,155,145s after cold boot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +442,17 @@ impl ClockJumpDetector {
 
     /// Observe a `(wall_utc, monotonic_ms)` sample.
     pub(crate) fn observe(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<ClockJumpEvent> {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        let backward_step = self.last_wall_utc.zip(self.last_monotonic_ms)
+            .and_then(|(w, m)| monotonic_ms.checked_sub(m).map(|d| w.saturating_add(d / 1000)))
+            .is_some_and(|expected| expected.saturating_sub(wall_utc) > self.threshold_secs);
+        let event = self.observe_wall_step(wall_utc, monotonic_ms);
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        wake_readback::observe(event.is_some() || backward_step);
+        event
+    }
+
+    fn observe_wall_step(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<ClockJumpEvent> {
         let prev = match (self.last_wall_utc, self.last_monotonic_ms) {
             (Some(w), Some(m)) => Some((w, m)),
             _ => None,

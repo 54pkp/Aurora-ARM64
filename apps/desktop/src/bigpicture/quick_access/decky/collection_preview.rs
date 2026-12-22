@@ -256,7 +256,7 @@ impl ReviewChange {
             _ => i18n::t!("Edit local test shelf"),
         };
         Some(PreviewCandidate {
-            id: format!("review-{}", candidate_id(&norm)), name: format!("{}: {} (+{} / −{})", self.before.name, action, ids(&added), ids(&removed)),
+            id: candidate_id(&norm), name: format!("{}: {} (+{} / −{})", self.before.name, action, ids(&added), ids(&removed)),
             normalized_name: norm, category: None, appids: self.after.clone(),
             duplicate: state, same_members_as: None, selected: false,
         })
@@ -349,6 +349,7 @@ pub(super) struct ManualPreview {
     state: PreviewState,
     filter: PreviewFilter,
     existing_names: BTreeSet<String>,
+    installed: Option<BTreeSet<u32>>,
     candidates: Vec<PreviewCandidate>,
     skipped_empty: usize,
     skipped_invalid: usize,
@@ -374,15 +375,24 @@ impl ManualPreview {
         let owner_str = owner.to_string();
         let mut carriers = inputs.iter().filter(|r| r.name == NATIVE_VIEW);
         let mut native_view = None;
-        let (suggested, changes) = if let Some(marker) = carriers.next() {
+        let mut installed = None;
+        let (mut suggested, changes) = if let Some(marker) = carriers.next() {
             if carriers.next().is_some() || !marker.appids.is_empty() { return None; }
             let token = marker.category.as_deref()?.parse::<u64>().ok()?;
             let source = super::services::tech::review_source(owner, plugin, token)?;
             native_view = Some(token);
+            installed = source.installed_for(visible_apps);
             source.review_snapshot()?
         } else {
             (Vec::new(), Vec::new())
         };
+
+        // Surface the existing category picker without changing the native
+        // selection/commit protocol. This suggestion is never pre-selected.
+        if let Some(ids) = installed.as_ref().filter(|ids| !ids.is_empty()) {
+            suggested.push(CandidateInput { name: i18n::t!("Installed games").into(),
+                category: Some(i18n::t!("Installed").into()), appids: ids.iter().copied().collect() });
+        }
 
         // Build deterministic lookup tables for existing Aurora collections.
         let mut sorted_existing: Vec<(&ExistingCollection, String)> = existing
@@ -512,6 +522,7 @@ impl ManualPreview {
             state: PreviewState::Active,
             filter: PreviewFilter::default(),
             existing_names,
+            installed,
             candidates,
             skipped_empty,
             skipped_invalid,
@@ -560,16 +571,25 @@ impl ManualPreview {
             .map(normalize_collection_name)
             .filter(|s| !s.is_empty());
 
+        // The Installed category is available directly in the native picker;
+        // the optional query prefix combines installation with another category.
+        let by_category = category_filter.as_deref() == Some(normalize_collection_name(i18n::t!("Installed")).as_str());
+        let stripped = query.strip_prefix("installed:");
+        let only_installed = by_category || stripped.is_some();
+        let query = stripped.unwrap_or(&query).trim();
         self.candidates
             .iter()
             .filter(|candidate| {
+                if only_installed && !self.installed.as_ref().is_some_and(|ids| !ids.is_disjoint(&candidate.appids)) {
+                    return false;
+                }
                 if self.filter.hide_duplicates && candidate.duplicate != DuplicateStatus::Unique {
                     return false;
                 }
                 if candidate.appids.len() < self.filter.min_games {
                     return false;
                 }
-                if let Some(wanted_cat) = category_filter.as_deref() {
+                if !by_category && let Some(wanted_cat) = category_filter.as_deref() {
                     let matches_cat = candidate
                         .category
                         .as_deref()
@@ -580,12 +600,12 @@ impl ManualPreview {
                     }
                 }
                 if !query.is_empty() {
-                    let name_hit = candidate.normalized_name.contains(&query);
+                    let name_hit = candidate.normalized_name.contains(query);
                     let cat_hit = candidate
                         .category
                         .as_deref()
                         .map(normalize_collection_name)
-                        .is_some_and(|cat| cat.contains(&query));
+                        .is_some_and(|cat| cat.contains(query));
                     if !name_hit && !cat_hit {
                         return false;
                     }
@@ -1011,6 +1031,35 @@ mod tests {
         assert_eq!(preview.selected_count(), 0);
         assert!(!preview.toggle(&proton_entry.id));
         assert_eq!(preview.commit_plan(718, &[]), Err(PreviewError::AlreadyCommitted));
+    }
+
+    #[test]
+    fn installed_filter_intersects_category_without_mutating_members_or_selection() {
+        let visible = BTreeSet::from([11, 22, 33]);
+        let input = |name: &str, category: &str, ids: &[u32]| CandidateInput {
+            name:name.into(), category:Some(category.into()), appids:ids.to_vec(),
+        };
+        let mut view = ManualPreview::new(718, Some(718), "Tech Collections", &visible, &[],
+            &[input("Local DX", "API", &[11,22]),input("Remote DX","API",&[33]),input("Local GPU","GPU",&[11])]).unwrap();
+        view.installed = Some(BTreeSet::from([11]));
+        view.set_filter(PreviewFilter {query:"installed:".into(), category:Some("api".into()), ..Default::default()});
+        let rows = view.filtered_candidates();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].appids, BTreeSet::from([11,22]));
+        assert_eq!(rows[0].id, candidate_id("local dx"));
+        assert_eq!(view.selected_count(),0);
+        view.installed = None;
+        assert!(view.filtered_candidates().is_empty());
+    }
+
+    #[test]
+    fn normalized_candidate_id_does_not_change_between_import_and_member_review() {
+        let before = ExistingCollection {name:"  Test   Shelf ".trim().into(), appids:BTreeSet::from([1,2])};
+        let edit = ReviewChange {owner:718,id:7,before:before.clone(),kind:ChangeKind::Replace,after:BTreeSet::from([2,3])};
+        let row = edit.candidate(718,&BTreeSet::from([1,2,3]),&[before]).unwrap();
+        assert_eq!(row.id, candidate_id(&normalize_collection_name("TEST shelf")));
+        assert_eq!(row.appids,BTreeSet::from([2,3]));
+        assert!(!row.selected);
     }
 
     #[test]

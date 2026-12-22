@@ -92,6 +92,86 @@ fn sanitize_launch_options(raw: &str) -> Option<&str> {
     Some(raw)
 }
 
+/// Inspect an already-disclosed value; never reconstruct, execute or persist it.
+/// Return raw borrowed word spans so quoting, whitespace and empty arguments
+/// in the original Launch Options remain byte-for-byte untouched.
+fn literal_launch_words(raw: &str) -> Option<Vec<&str>> {
+    let mut words = Vec::new();
+    let (mut start, mut quote, mut escaped) = (None, None, false);
+    for (at, c) in raw.char_indices() {
+        if escaped { escaped = false; continue; }
+        if c == '\\' && quote != Some('\'') {
+            start.get_or_insert(at); escaped = true; continue;
+        }
+        if let Some(q) = quote {
+            if c == q { quote = None; }
+            continue;
+        }
+        if c.is_whitespace() {
+            if let Some(i) = start.take() { words.push(&raw[i..at]); }
+        } else {
+            start.get_or_insert(at);
+            if c == '"' || c == '\'' { quote = Some(c); }
+            else if matches!(c, '|' | '&' | ';' | '<' | '>' | '$' | '\x60' | '(' | ')') { return None; }
+        }
+    }
+    if escaped || quote.is_some() { return None; }
+    if let Some(i) = start { words.push(&raw[i..]); }
+    Some(words)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WrapperReadout { names: Vec<&'static str>, duplicates: Vec<&'static str>, conflicts: Vec<&'static str> }
+
+fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
+    let words = literal_launch_words(sanitize_launch_options(raw)?)?;
+    let marker = words.iter().position(|&word| word == "%command%")?;
+    if words[marker+1..].contains(&"%command%") { return None; }
+    let mut out = WrapperReadout::default();
+    let mut disabled = [false; 3];
+    let labels = ["lsfg-vk", "vela", "armada"];
+    let mut prefix = true;
+    for raw in &words[..marker] {
+        // A quoted full path is an argument, not several wrapper names. Only
+        // recognize exact conventional names/paths in an unambiguous chain.
+        let word = raw.strip_prefix('"').and_then(|w| w.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|w| w.strip_suffix('\''))).unwrap_or(raw);
+        let executable = word.strip_prefix("/usr/bin/").or_else(|| word.strip_prefix("/bin/")).unwrap_or(word);
+        let kind = match executable {
+            "lsfg-vk" => 0, "vela" | "vela-run" | "vela-launch" => 1, "armada-run" => 2,
+            "env" => { prefix = true; continue; }
+            "gamemoderun" | "mangohud" => { prefix = false; continue; }
+            _ if prefix => {
+                let (key, value) = word.split_once('=')?;
+                if key.is_empty() || !key.as_bytes()[0].is_ascii_alphabetic() && !key.starts_with('_')
+                    || !key.bytes().all(|c|c.is_ascii_alphanumeric() || c == b'_') { return None; }
+                let (id, on) = match key {
+                    "ENABLE_LSFG_VK" => (0,true), "DISABLE_LSFG_VK" => (0,false),
+                    "ENABLE_VELA" => (1,true), "DISABLE_VELA" => (1,false),
+                    "ENABLE_ARMADA_CONTROL" => (2,true), "DISABLE_ARMADA_CONTROL" => (2,false),
+                    _ => continue,
+                };
+                match value {
+                    "1" if on => id, "0" if on => { disabled[id] = true; continue; }
+                    "1" => { disabled[id] = true; continue; } "0" => continue,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if !word.contains('=') { prefix = false; }
+        let name = labels[kind];
+        if out.names.contains(&name) {
+            if !out.duplicates.contains(&name) { out.duplicates.push(name); }
+        } else { out.names.push(name); }
+    }
+    if out.names.contains(&labels[0]) && out.names.contains(&labels[1]) { out.conflicts.push("frame-generation"); }
+    for (idx, name) in labels.iter().enumerate() {
+        if disabled[idx] && out.names.contains(name) { out.conflicts.push(name); }
+    }
+    Some(out)
+}
+
 fn validate_resolution_str(text: &str) -> bool {
     let dimension = |d: &str| {
         !d.starts_with('0')
@@ -183,6 +263,10 @@ fn details(snapshot: &Value, row: &Value) -> Option<Value> {
     }
     if let Some(opts) = row["launch_options"].as_str().and_then(sanitize_launch_options) {
         value["launch_options"] = json!(opts);
+        if let Some(summary) = launch_wrapper_readout(opts) {
+            value["wrapper_summary"] = json!({"wrappers":summary.names,
+                "duplicates":summary.duplicates, "conflicts":summary.conflicts});
+        }
     }
     if let Some(res) = resolution(row) {
         value["resolution"] = res;
@@ -305,6 +389,7 @@ pub(super) mod tech {
         pub(in super::super) owner: u64,
         pub(in super::super) version: String,
         scope: String,
+        installed: Option<(BTreeSet<u32>, BTreeSet<u32>)>,
         proposals: Mutex<BTreeMap<String, Pending>>,
         proof: Mutex<Weak<Proof>>,
     }
@@ -315,7 +400,28 @@ pub(super) mod tech {
             }
         }
     }
+    fn disclosed_installation(info: &Value) -> Option<(BTreeSet<u32>, BTreeSet<u32>)> {
+        let rows = info.get("apps")?.as_array()?;
+        if rows.len() > super::MAX_COLLECTION_SYNC_RAW_APPS { return None; }
+        let mut known = BTreeSet::new();
+        let mut installed = BTreeSet::new();
+        for row in rows {
+            if row["hidden"] == true || row["private"] == true { continue; }
+            let id = super::app_id(row.get("appid")?)?;
+            if id == 0 || !known.insert(id) { return None; }
+            if row.get("installed")?.as_bool()? { installed.insert(id); }
+        }
+        Some((known, installed))
+    }
+
     impl Source {
+        pub(in super::super) fn installed_for(&self, visible: &BTreeSet<u32>) -> Option<BTreeSet<u32>> {
+            let (known, installed) = self.installed.as_ref()?;
+            // A bounded, stale or partial projection is not an inventory of the
+            // current collection. Don't silently label unknown games uninstalled.
+            visible.is_subset(known).then(|| visible.intersection(installed).copied().collect())
+        }
+
         pub(in super::super) fn disclosed(
             owner: u64, approved: u64, name: &str, version: &str, info: &mut Value,
         ) -> Option<Arc<Self>> {
@@ -325,8 +431,11 @@ pub(super) mod tech {
             let scope = Preview::for_view(owner, Some(approved), name)?.scope_for(owner)?.to_owned();
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let token = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+            // Read only the already disclosed account snapshot. Missing data
+            // remains unknown, and the preview re-intersects live visibility.
+            let installed = disclosed_installation(info);
             let source = Arc::new(Self {
-                token, owner, version: version.to_owned(), scope, proposals: Mutex::default(), proof: Mutex::default(),
+                token, owner, version: version.to_owned(), scope, installed, proposals: Mutex::default(), proof: Mutex::default(),
             });
             SOURCES.get_or_init(Mutex::default).lock().ok()?.insert(token, Arc::downgrade(&source));
             info.as_object_mut()?.insert(TOKEN.into(), json!(token.to_string()));
@@ -587,8 +696,9 @@ pub(super) mod tech {
             self.check(owner)?;
             let receipt = self.issued.get(&key).ok_or(())?;
             let rows = store.rows();
+            let mut matching_id = rows.iter().filter(|(id, _)| *id == key);
             if self.owner != Some(owner) || !receipt.appids.is_subset(visible)
-                || !rows.iter().any(|(id,row)| *id == key && row == receipt)
+                || matching_id.next().map(|(_, row)| row) != Some(receipt) || matching_id.next().is_some()
             { return Err(()); }
             let mut next = receipt.clone();
             let delete = matches!(&edit, Change::Delete);
@@ -799,6 +909,36 @@ pub(super) mod tech {
             assert!(another_view.issued.is_empty());
             assert!(another_view.change(718,&visible,id,Change::Delete,&mut shelf).is_err());
             assert_eq!(shelf.writes,1);
+        }
+
+        #[test]
+        fn installation_facets_are_owned_bounded_and_unknown_stays_unknown() {
+            let mut info = json!({"apps":[{"appid":10,"installed":true},{"appid":20,"installed":false},
+                {"appid":30,"private":true,"installed":true}]});
+            let source = Source::disclosed(718,718,"Tech Collections","fixture",&mut info).unwrap();
+            assert_eq!(source.installed_for(&BTreeSet::from([10,20])), Some(BTreeSet::from([10])));
+            assert_eq!(source.installed_for(&BTreeSet::from([10,30])), None);
+            assert!(disclosed_installation(&json!({"apps":[{"appid":10}]})).is_none());
+            assert!(disclosed_installation(&json!({"apps":[{"appid":10,"installed":true},{"appid":10,"installed":false}]})).is_none());
+        }
+
+        #[test]
+        fn deleting_test_collection_cannot_adopt_a_manual_normalized_name_twin() {
+            let visible = BTreeSet::from([10,20]);
+            let mut shelf = Fixture::default();
+            let mut view = ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],
+                &[input("Test Shelf","API",&[10])]).unwrap();
+            let candidate = view.candidates()[0].id.clone();
+            view.toggle(&candidate);
+            let mut receipts = Receipts::default();
+            assert_eq!(receipts.import(718,&visible,&mut view,&mut shelf),Ok(1));
+            let key = *receipts.issued.keys().next().unwrap();
+            let manual = shelf.create(&ExistingCollection{name:"TEST   shelf".into(),appids:BTreeSet::from([20])}).unwrap();
+            let before = shelf.rows[&manual].clone();
+            assert!(receipts.change(718,&visible,manual,Change::Delete,&mut shelf).is_err());
+            receipts.change(718,&visible,key,Change::Delete,&mut shelf).unwrap();
+            assert_eq!(shelf.rows.get(&manual), Some(&before));
+            assert!(!shelf.rows.contains_key(&key));
         }
 
         #[test]
@@ -2313,6 +2453,26 @@ mod tests {
         let mut existing = full.clone();
         add_tools(&mut existing, json!([]), &BTreeMap::new(), MAX_BYTES);
         assert_eq!(existing, full);
+    }
+
+    #[test]
+    fn read_only_wrapper_summary_deduplicates_only_known_prefixes_and_preserves_arguments() {
+        let raw = r#"env ENABLE_ARMADA_CONTROL=1 armada-run '/usr/bin/lsfg-vk' lsfg-vk vela-run %command% "two words" "" 'armada-run'"#;
+        let summary = launch_wrapper_readout(raw).unwrap();
+        assert_eq!(summary.names, ["armada","lsfg-vk","vela"]);
+        assert_eq!(summary.duplicates, ["armada","lsfg-vk"]);
+        assert_eq!(summary.conflicts, ["frame-generation"]);
+        assert_eq!(literal_launch_words(raw).unwrap().last(),Some(&"'armada-run'"));
+        let snapshot = json!({"apps":[{"appid":7,"display_name":"Fixture","launch_options":raw}]});
+        let args = json!({"appid":7});
+        assert_eq!(answer(&snapshot,"get_launch_options",&args),Some(json!(raw)));
+        let detail = answer(&snapshot,"get_app_details",&args).unwrap();
+        assert_eq!(detail["launch_options"],json!(raw));
+        assert_eq!(detail["wrapper_summary"]["conflicts"],json!(["frame-generation"]));
+        assert!(launch_wrapper_readout(r#"helper "--tag=vela" %command%"#).is_none());
+        assert!(launch_wrapper_readout("lsfg-vk 'unfinished %command%").is_none());
+        assert!(launch_wrapper_readout("DISABLE_VELA=1 vela %command%").unwrap().conflicts.contains(&"vela"));
+        assert!(launch_wrapper_readout(r#"%command% "lsfg-vk" vela-run"#).unwrap().names.is_empty());
     }
 
     #[test]

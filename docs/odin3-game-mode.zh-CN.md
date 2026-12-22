@@ -723,7 +723,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | P07 | Odin3 NPU Power · 实机已验证 | 仅查看 NPU 状态、各档实际参数和 Vela 服务，不开放写入。12 月 16 日 120 Hz Sway Vulkan 实机在 QAM → Decky 打开原装面板（`d_npu4`–`d_npu6.png`）：顶部明确标示「只读」，实时显示 `NPU 空闲 (当前无推理任务)`、`HMX 48.2°C · HVX 47.5°C · DDR 49.8°C`、`整机 2.5 W (USB-PD) · 电量 100%`、`补帧引擎 已接管 · 系统 NPU 守护 已接管`；全部性能/功耗档位、核心/总线电压上限（`SVS..MAX`）、帧间深度休眠与 `vela-npu.service` 开关均呈置灰只读态，且与底层 `systemctl is-active vela-npu.service`（`active`、`fsr4npud --power-preset auto`）一致，`/run/vela-npu/power/` 目录零写入。 | 状态与 Vela 一致，读状态无写入。后端修复并重新确认前不调档、不重装、不切服务 · [Wave 9 回填](#wave-9-实机回填)：历史状态只签只读面板；生产写入不在已验证范围。 |
 | P08 | Tech Collections · 缺口 | 加载数据，筛选并预览匹配项，手选生成、修改、重复导入、删除测试收藏夹 | Aurora 本地收藏成员匹配且重开保留。相同数据幂等，无自动导入、误删及 Steam 写回 |
 | P09a | Vela · 缺口 | 检查逐游戏目标、模型、分辨率、快速网格、精确模式、NPU 超分与补帧、全局暂停及重置 | 模型和输出实际切换，全局暂停可恢复，启动、退出和窗口修复只影响目标游戏 |
-| P09b | Vela · 缺口 | 验证功耗联动、冲突提示、更新准备、迁移、取消、回退和报告预览 | 与 NPU 插件一致。取消后无安装、卸载或外发。报告先脱敏、预览，获明确授权后才发送 · [Wave 9 回填](#wave-9-实机回填)：受控功耗写入未签，旧目录永久禁写。 |
+| P09b | Vela · 缺口 | 验证功耗联动、冲突提示、更新准备、迁移、取消、回退和报告预览 | 与 NPU 插件一致。取消后无安装、卸载或外发。报告先脱敏、预览，获明确授权后才发送 · [Wave 20 块 C 实机大考](#wave-20-块-c-实机大考)：`P09b.03` 已实机验证 Vela `set_npu_power_mode ["perf",null]` 显式确认切换性能档并还原 `["auto",null]`，`/run/vela-npu/power/` 零写入；更新准备、迁移、回退与报告预览待验。 |
 | P10 | 跨插件 · 缺口 | 分别在 Steam 游戏和非 Steam 快捷方式中组合 Armada Control、LSFG、Vela 与 NPU 设置，再切换游戏并退出 | 包装器只添加一次，保留原参数、路径引号、环境与 HDR。冲突先解释并交用户决定，不静默覆盖，退出能恢复 |
 
 ## 版本验收与例外
@@ -738,3 +738,10 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | 2026-12-15，c7f3bb3 | A01–A02、D05–D06、W12、W21 | 开发包及单独前端实验，Odin 3 虚拟屏，合成按键 | [构建与菜单证据](odin3-decky-host.zh-CN.md#整包与合成器联调)及[色彩协议](odin3-hdr.zh-CN.md) | 仅在临时目录运行，已清理。未切换物理会话、操作真实插件设置或游戏存档 |
 
 在申请更改日常默认启动项之前，汇总每一项通过证据、仍有差异的具体行为、明确不支持的范围与恢复路径，交用户决定。未回答前保持现有默认启动方式。
+
+## Wave 20 块 C 实机大考
+
+- 范围：Odin 3 实机基于 `aurora.wave20`（`503e2239`）执行全量 Decky 插件实机复核，全程未改动正式 `/var/home/armada/Applications/Aurora/` 与 `/run/vela-npu/power/`。
+- `P09b.03` 转**通过**：Vela 0.25.1 显式确认 `set_npu_power_mode ["perf",null]` 切换性能档并恢复 `["auto",null]`，`/run/vela-npu/power/` 零写入。
+- `P06a.06–.09`、`P06d.01` 复验稳态通过：`LSFG-VK + SGSR` 原 `t.output_fps.toFixed` 遇 `null` JS 崩溃已消除，5 页签与控件完整渲染，`update_settings` 受原生权限弹窗守卫；`P09a.01–.03`、`P09b.01–.02/.04`、`D04.01/.03/.04`、`P08.01/.08`、`D03.04` 均已维持通过态。
+- 实机捕获 3 项精准根因待 Wave 22 复验：① `Odin3 NPU Power 0.1.1` `set_npu_profile` 线协议 `args` 双重包装致 `preset must be a string`；② `Wine Cellar 0.1.7` Python 3.14 `forkserver`（`import sys;` 前缀与尾部 `argv0`）触发 `loader_ancestry` `NotLoaderOwned`；③ `Armada Control 0.1.0` `sanitize_armada_initial_config` 静态兼容工具表拒收 `armada-proton`/`peanuts-direct` 触发 `Aurora 服务不可用`。

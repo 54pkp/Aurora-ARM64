@@ -6,6 +6,7 @@ use super::{
 };
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     env, fs,
     io::{self, ErrorKind},
@@ -45,6 +46,21 @@ impl Receipt {
     }
 }
 
+// Only the reaped exit status and the cancellation bit enter this UI text.
+/// Numeric shell conventions are recovery hints, not proof of the underlying cause.
+fn format_unverified_exit_reason(cancelled: bool, code: Option<i32>) -> Cow<'static, str> {
+    if cancelled {
+        return Cow::Borrowed("Game launch cancelled.");
+    }
+    match code {
+        Some(255) => Cow::Borrowed("Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game."),
+        Some(126) => Cow::Borrowed("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."),
+        Some(127) => Cow::Borrowed("Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."),
+        Some(code) => Cow::Owned(format!("Launcher exit code {code} before the game window was ready.")),
+        None => Cow::Borrowed("A system signal terminated the launcher before the game window was ready."),
+    }
+}
+
 // A failed observation ends preparation only. GameStopped would also
 // trigger post-play actions. A global Error alone can leave the spinner
 // up while another title is playing, or dismiss a newer preparation.
@@ -52,7 +68,7 @@ pub(super) fn report_unverified(
     app_id: AppId,
     relaunch: bool,
     superseded: bool,
-    failure: Option<&'static str>,
+    failure: Option<Cow<'static, str>>,
     mut emit: impl FnMut(crate::Event),
 ) {
     emit(crate::Event::LaunchCancelled { app_id });
@@ -62,7 +78,7 @@ pub(super) fn report_unverified(
     if relaunch {
         emit(crate::Event::RelaunchForSteamDrm { app_id });
     } else {
-        emit(crate::Event::Error(failure.unwrap_or("Game launch could not be verified.").into()));
+        emit(crate::Event::Error(failure.unwrap_or(Cow::Borrowed("Game launch could not be verified.")).into_owned()));
     }
 }
 
@@ -430,11 +446,7 @@ impl Probe {
                 }
                 Some(Change::Failed(code)) => {
                     tracing::warn!(app_id, ?code, "launcher closed before a game window was verified");
-                    let reason = if cancelled {
-                        "Game launch cancelled."
-                    } else {
-                        "The launcher exited before a game window could be verified."
-                    };
+                    let reason = format_unverified_exit_reason(cancelled, code);
                     let _ = tx.send((app_id, LaunchUpdate::Failed(reason)));
                     return;
                 }
@@ -459,15 +471,59 @@ impl Probe {
 
 #[cfg(test)]
 mod receipts {
-    use super::{report_clean_unverified, report_unverified};
+    use super::{format_unverified_exit_reason, report_clean_unverified, report_unverified};
     use crate::{Event, State};
+
+    #[test]
+    fn cancellation_wins_over_exit_code_or_signal() {
+        for code in [Some(255), Some(0), None] {
+            assert_eq!(format_unverified_exit_reason(true, code), "Game launch cancelled.");
+        }
+    }
+
+    #[test]
+    fn status_diagnostics_reach_the_public_error_without_paths_or_retries() {
+        for (code, hint, other_hint) in [
+            (Some(255), "selected compatibility tool", "drive containing the game"),
+            (Some(126), "execute permission", "runtime"),
+            (Some(127), "launcher", "required runtime files"),
+            (Some(42), "exit code 42", "window"),
+            (None, "system signal", "before the game window"),
+        ] {
+            let mut events = Vec::new();
+            report_unverified(7, false, false, Some(format_unverified_exit_reason(false, code)), |e| events.push(e));
+            let [Event::LaunchCancelled { app_id: 7 }, Event::Error(msg)] = events.as_slice() else {
+                panic!("expected cancellation followed only by a diagnostic");
+            };
+            assert!(msg.contains(hint) && msg.contains(other_hint), "{msg}");
+            if let Some(code) = code {
+                assert!(msg.contains(&format!("exit code {code}")));
+            }
+        }
+    }
+
+    #[test]
+    fn formatted_failure_respects_supersession_drm_and_clean_exit() {
+        for (superseded, relaunch) in [(true, false), (true, true), (false, true)] {
+            let mut events = Vec::new();
+            report_unverified(7, relaunch, superseded, Some(format_unverified_exit_reason(false, Some(255))), |e| events.push(e));
+            if superseded {
+                assert!(matches!(events.as_slice(), [Event::LaunchCancelled { app_id: 7 }]));
+            } else {
+                assert!(matches!(events.as_slice(), [Event::LaunchCancelled { app_id: 7 }, Event::RelaunchForSteamDrm { app_id: 7 }]));
+            }
+        }
+        let mut events = Vec::new();
+        report_clean_unverified(7, false, false, |e| events.push(e));
+        assert!(matches!(events.as_slice(), [Event::LaunchCancelled { app_id: 7 }]));
+    }
 
     #[test]
     fn unverified_exit_ends_only_its_preparation() {
         let mut state = State::default();
         state.apply(&Event::GameStarted { app_id: 1 });
         state.apply(&Event::GameLaunching { app_id: 2 });
-        report_unverified(2, false, false, Some("failed"), |event| state.apply(&event));
+        report_unverified(2, false, false, Some("failed".into()), |event| state.apply(&event));
         assert_eq!(state.launching, None);
         assert_eq!(state.playing, Some(1));
         assert_eq!(state.last_error.as_deref(), Some("failed"));
@@ -478,7 +534,7 @@ mod receipts {
         let mut state = State::default();
         state.apply(&Event::GameLaunching { app_id: 2 });
         state.apply(&Event::GameLaunching { app_id: 3 });
-        report_unverified(2, false, true, Some("late"), |event| state.apply(&event));
+        report_unverified(2, false, true, Some("late".into()), |event| state.apply(&event));
         assert_eq!(state.launching, Some(3));
         assert!(state.last_error.is_none());
     }

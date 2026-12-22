@@ -894,6 +894,19 @@ struct NpuRequest {
     writer: &'static NpuWriter,
 }
 
+fn npu_profile_wire_request(call_id: u64, plugin_name: &str, method: &str, canonical: Vec<Value>) -> Value {
+    let mut wire_args = Vec::with_capacity(canonical.len() + 2);
+    wire_args.push(json!(plugin_name));
+    wire_args.push(json!(method));
+    wire_args.extend(canonical);
+    json!({
+        "type": 0,
+        "id": call_id,
+        "route": "loader/call_plugin_method",
+        "args": wire_args,
+    })
+}
+
 impl NpuRequest {
     fn commit(self, identity: &Identity) -> Result<Value, Failure> {
         self.validate(identity)?;
@@ -931,12 +944,7 @@ impl NpuRequest {
         }).await.map_err(|_| Failure::Unavailable)??;
         super::verify_loader_peer_procfs(&mut wire.socket).await?;
         let call_id = request_id();
-        let req = json!({
-            "type": 0,
-            "id": call_id,
-            "route": "loader/call_plugin_method",
-            "args": [wire.identity.name, method, canonical],
-        });
+        let req = npu_profile_wire_request(call_id, &wire.identity.name, method, canonical);
         let text = req.to_string();
         if text.len() > LIMIT {
             return Err(Failure::Invalid);
@@ -1678,6 +1686,17 @@ mod wave11b_npu_tests {
         assert!(NpuChange::parse(&id,"set_npu_profile",&[json!("/run/vela-npu/power")]).is_none());
         assert_eq!(NpuChange::Service(true).observable_fixed_profile(), None);
         assert_eq!(NpuChange::Service(false).observable_fixed_profile(), None);
+        let wire_req = npu_profile_wire_request(42, NPU, "set_npu_profile", vec![json!("eco")]);
+        assert_eq!(
+            wire_req,
+            json!({
+                "type": 0,
+                "id": 42,
+                "route": "loader/call_plugin_method",
+                "args": [NPU, "set_npu_profile", "eco"],
+            })
+        );
+        assert_eq!(wire_req["args"][2].as_str(), Some("eco"));
     }
 
     #[test]

@@ -5494,3 +5494,28 @@
 "Not saved. The previous notification settings are still active for this session." = "La modification n’a pas été enregistrée. Les réglages de notification précédents restent en vigueur pour cette session."
 "The downloads extension is unavailable. Its settings cannot be changed." = "L’extension de téléchargement est indisponible. Ses réglages ne peuvent pas être modifiés."
 "Region list unavailable." = "La liste des régions est indisponible."
+
+# Wave 22A (slot-13)
+"Global default" = "Profil global par défaut"
+"Per-game override" = "Profil spécifique au jeu"
+"Baseline restored" = "Profil de référence rétabli"
+"Armada profile readback" = "Profil signalé par Armada"
+"System draw (estimate)" = "Consommation du système (estimation)"
+"Generated frames" = "Images générées"
+
+# Wave 22B (slot-03)
+"Vibration probe requires a detected endpoint" = "Le test de vibration nécessite une sortie de vibration détectée."
+"No vibration endpoint detected" = "Aucune sortie de vibration détectée."
+
+# Wave 22B (slot-05)
+"1280 × 720" = "1280 × 720"
+"1280 × 800" = "1280 × 800"
+"1920 × 1080" = "1920 × 1080"
+"2560 × 1440" = "2560 × 1440"
+"3840 × 2160" = "3840 × 2160"
+"Auto-HDR" = "HDR automatique"
+"Could not save the display refresh rate." = "Impossible d’enregistrer la fréquence de rafraîchissement de l’écran."
+"Could not save the dock display profile." = "Impossible d’enregistrer le profil d’affichage de la station d’accueil."
+"{hz} Hz" = "{hz} Hz"
+"{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector} ({display}) · {scaling} · {output}"
+"{width} × {height} @ {hz} Hz" = "{width} × {height} à {hz} Hz"

@@ -376,9 +376,7 @@ impl Context {
                 if let Some(existing) = find_idempotent_match_mut(
                     &mut file.records,
                     &self.plugin_name,
-                    &name,
                     &exe,
-                    &start_dir,
                     &launch_options,
                     &desktop_entry,
                     self.user_home.as_deref(),
@@ -402,6 +400,13 @@ impl Context {
                         save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
                     }
                     return Ok(json!(appid));
+                }
+                // The shared read projection admits exactly one row per owned
+                // desktop entry. Different argv is not a replay: require an
+                // explicit Update rather than overwrite it or break Reload.
+                if !desktop_entry.is_empty() && file.records.iter().any(|r| r.is_owned_by(&self.plugin_name)
+                    && same_desktop_reference(&r.desktop_entry, &desktop_entry, self.user_home.as_deref())) {
+                    return Err(Error::Invalid);
                 }
                 let plugin_count = file
                     .records
@@ -436,52 +441,26 @@ impl Context {
                 icon,
                 desktop_entry,
             } => {
-                let Some(locked) = open_locked_dir(&self.config_root, false, true).map_err(|_| Error::Storage)? else {
-                    return Err(Error::NotOwned);
-                };
-                let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
-                    return Err(Error::NotOwned);
-                };
-                if let Some(ref de) = desktop_entry
-                    && !de.is_empty()
-                    && file
-                        .records
-                        .iter()
-                        .any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name) && same_desktop_reference(&r.desktop_entry, de, self.user_home.as_deref()))
-                {
-                    return Err(Error::Invalid);
-                }
-                let Some(record) = file
-                    .records
-                    .iter_mut()
-                    .find(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
-                else {
-                    return Err(Error::NotOwned);
-                };
-                let previous = record.clone();
-                if let Some(name) = name {
-                    record.name = name;
-                }
-                if let Some(exe) = exe {
-                    record.exe = exe;
-                }
-                if let Some(start_dir) = start_dir {
-                    record.start_dir = start_dir;
-                }
-                if let Some(launch_options) = launch_options {
-                    record.launch_options = launch_options;
-                }
-                if let Some(icon) = icon {
-                    record.icon = icon;
-                }
-                if let Some(desktop_entry) = desktop_entry {
-                    record.desktop_entry = desktop_entry;
-                }
-                if *record == previous {
-                    return Ok(Value::Bool(true));
-                }
-                save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
-                Ok(Value::Bool(true))
+                self.mutate_owned(appid, move |record| {
+                    if let Some(name) = name {
+                        record.name = name;
+                    }
+                    if let Some(exe) = exe {
+                        record.exe = exe;
+                    }
+                    if let Some(start_dir) = start_dir {
+                        record.start_dir = start_dir;
+                    }
+                    if let Some(launch_options) = launch_options {
+                        record.launch_options = launch_options;
+                    }
+                    if let Some(icon) = icon {
+                        record.icon = icon;
+                    }
+                    if let Some(desktop_entry) = desktop_entry {
+                        record.desktop_entry = desktop_entry;
+                    }
+                })
             }
             Operation::SetName { appid, name } => self.mutate_owned(appid, |record| record.name = name),
             Operation::SetExe { appid, exe } => self.mutate_owned(appid, |record| record.exe = exe),
@@ -595,18 +574,21 @@ impl Context {
         let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
             return Err(Error::NotOwned);
         };
-        let Some(record) = file
-            .records
-            .iter_mut()
-            .find(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
-        else {
-            return Err(Error::NotOwned);
-        };
-        let previous = record.clone();
-        apply(record);
-        if *record == previous {
-            return Ok(Value::Bool(true));
+        let Some(idx) = file.records.iter().position(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
+            else { return Err(Error::NotOwned) };
+        let mut next = file.records[idx].clone();
+        apply(&mut next);
+        if next == file.records[idx] { return Ok(Value::Bool(true)); }
+        // The exact same rule applies to the bulk update and individual setters.
+        // Sibling plugins and old/unattributed rows confer no ownership.
+        if file.records.iter().any(|r| r.appid != appid && r.is_owned_by(&self.plugin_name)
+            && ((!next.desktop_entry.is_empty()
+                && same_desktop_reference(&r.desktop_entry, &next.desktop_entry, self.user_home.as_deref()))
+                || shortcut_identity_matches(r, &self.plugin_name, &next.exe, &next.launch_options,
+                    &next.desktop_entry, self.user_home.as_deref()))) {
+            return Err(Error::Invalid);
         }
+        file.records[idx] = next;
         save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
         Ok(Value::Bool(true))
     }
@@ -619,31 +601,18 @@ fn same_desktop_reference(stored: &str, requested: &str, home: Option<&Path>) ->
             .as_deref() == Some(requested))
 }
 
+fn shortcut_identity_matches(
+    row: &PluginShortcut, plugin: &str, exe: &str, args: &str, entry: &str, home: Option<&Path>,
+) -> bool {
+    row.is_owned_by(plugin) && row.launch_options == args &&
+        if entry.is_empty() { row.desktop_entry.is_empty() && row.exe == exe }
+        else { same_desktop_reference(&row.desktop_entry, entry, home) }
+}
+
 fn find_idempotent_match_mut<'a>(
-    records: &'a mut [PluginShortcut],
-    plugin: &str,
-    name: &str,
-    exe: &str,
-    start_dir: &str,
-    launch_options: &str,
-    desktop_entry: &str,
-    home: Option<&Path>,
+    records: &'a mut [PluginShortcut], plugin: &str, exe: &str, args: &str, entry: &str, home: Option<&Path>,
 ) -> Option<&'a mut PluginShortcut> {
-    if !desktop_entry.is_empty()
-        && let Some(idx) = records
-            .iter()
-            .position(|r| r.is_owned_by(plugin) && same_desktop_reference(&r.desktop_entry, desktop_entry, home))
-    {
-        return Some(&mut records[idx]);
-    }
-    records.iter_mut().find(|r| {
-        r.is_owned_by(plugin)
-            && r.name == name
-            && r.exe == exe
-            && r.start_dir == start_dir
-            && r.launch_options == launch_options
-            && r.desktop_entry == desktop_entry
-    })
+    records.iter_mut().find(|row| shortcut_identity_matches(row, plugin, exe, args, entry, home))
 }
 
 pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
@@ -2408,6 +2377,31 @@ mod tests {
         assert_eq!(vdf_after, vdf_bytes);
         assert_eq!(Sha256::digest(&vdf_after).as_slice(), vdf_hash_before.as_slice());
         assert_eq!(local::shortcuts::load(&steam_root, Some(101)), user_shortcuts);
+    }
+
+    #[test]
+    fn owner_executable_and_original_argv_survive_renames_and_owned_updates() {
+        let tmp = private_root();
+        let ctx = test_ctx(tmp.path(), 42, "Armada Emulation");
+        let peer = test_ctx(tmp.path(), 42, "Armada Store");
+        let add = |ctx: &Context, name: &str, dir: &str, options: &str| ctx.execute(
+            parse_request("add_shortcut", &json!({"name":name,"exe":"/usr/bin/flatpak",
+                "start_dir":dir,"launch_options":options})).unwrap());
+        let first = add(&ctx, "Old label", "/tmp/a", r#"run "a b""#).unwrap();
+        assert_eq!(add(&ctx, "New label", "/tmp/b", r#"run "a b""#).unwrap(), first);
+        let other = add(&ctx, "New label", "/tmp/b", "run a b").unwrap();
+        assert_ne!(other, first);
+        let sibling = add(&peer, "New label", "/tmp/b", r#"run "a b""#).unwrap();
+        assert_eq!(ctx.execute(parse_request("update_shortcut", &json!({"appid":first,
+            "launch_options":"run a b"})).unwrap()), Err(Error::Invalid));
+        let reloaded = ctx.execute(Operation::Reload).unwrap();
+        assert_eq!(reloaded.as_array().unwrap().len(), 2);
+        assert_eq!(ctx.execute(Operation::Reload).unwrap(), reloaded);
+        let id = first.as_u64().unwrap() as u32;
+        assert_eq!(peer.execute(Operation::Remove { appid:id }), Err(Error::NotOwned));
+        assert_eq!(ctx.execute(Operation::Remove { appid:id }), Ok(json!(true)));
+        assert_eq!(ctx.execute(Operation::Remove { appid:id }), Err(Error::NotOwned));
+        assert_eq!(peer.execute(Operation::Reload).unwrap()[0]["appid"], sibling);
     }
 
     #[test]

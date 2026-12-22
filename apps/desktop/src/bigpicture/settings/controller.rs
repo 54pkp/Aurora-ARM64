@@ -115,9 +115,9 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
             let [x, y, z] = pad.live.raw_gyro; format!("X {x:+.2} / Y {y:+.2} / Z {z:+.2}")
         } else { t!("No live gyro sample").into() }));
         if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
-            let id = pad.id.clone();
+            let address = pad_test::ProbeAddress::from(pad);
             rows.push(panel_button("odin-bounded-pulse", icons::CONTROLLER, t!("Test a short vibration pulse"),
-                act(move |_, _, _| client::trigger_test_rumble(&id))));
+                act(move |_, _, _| { address.request(); })));
             if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
                 rows.push(info(t!("Vibration test"), match result {
                     PulseFeedback::Requested => t!("Pulse requested"),
@@ -125,6 +125,8 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
                     PulseFeedback::NotDelivered => t!("Pulse not delivered"),
                 }.into()));
             }
+        } else if !pad.has_rumble {
+            rows.push(info(t!("Vibration test"), pad_test::ProbeReceipt::NoEndpoint.label().into()));
         }
     }
     rows
@@ -251,15 +253,11 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         let global_target = game_input::effective_global_target();
         let targets = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS;
         let target_idx = targets.iter().position(|d| *d == global_target).unwrap_or(0);
-        let target_note = if global_target.is_motion_capable() {
-            t!("Native gyro supported")
-        } else {
-            t!("No native gyro on this target")
-        };
+        let target_note = game_input::target_capability_summary(global_target);
         out.push(choice(
             "ctrl-global-virtual-target",
             t!("Default virtual controller target"),
-            target_note,
+            &target_note,
             global_target.label().to_string(),
             target_idx == 0,
             target_idx + 1 >= targets.len(),
@@ -347,14 +345,14 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     for (index, pad) in devices.controllers.iter().enumerate() {
         out.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
         if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
-            let pad_id = pad.id.clone();
+            let address = pad_test::ProbeAddress::from(pad);
             out.push(Row::Button {
                 key: format!("ctrl-rumble-{}", pad.id),
                 icon: icons::CONTROLLER,
                 label: t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad))),
                 danger: false,
                 checked: false,
-                act: act(move |_, _, _| client::trigger_test_rumble(&pad_id)),
+                act: act(move |_, _, _| { address.request(); }),
             });
         }
     }
