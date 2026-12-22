@@ -289,6 +289,12 @@ impl FocusArbitratorState {
                 }
             }
             FocusEvent::OpenOsk => {
+                // On a fullscreen game the left drawer is replaced by the
+                // keyboard, not parked behind it. A host text request can
+                // replace it directly, without a separate CloseTopOverlay.
+                if matches!(self.stack.as_slice(), [.., ForegroundLayer::InGameActive { .. }, ForegroundLayer::LeftSteamMenu]) {
+                    self.stack.pop();
+                }
                 if self.active_layer() != ForegroundLayer::OnScreenKeyboard {
                     self.stack.push(ForegroundLayer::OnScreenKeyboard);
                 }
@@ -459,6 +465,33 @@ mod tests {
         assert!(!eff.layer_changed);
         assert!(!eff.routing_changed);
         assert!(!eff.intercept_changed);
+    }
+
+    #[test]
+    fn g10_arbitrator_returns_ingame_active_after_menu_to_keyboard_handoff() {
+        // Host replacement does not explicitly pop; the controller handoff
+        // does. Either way the retiring left menu must not survive the OSK.
+        for explicit_close in [false, true] {
+            let mut state = FocusArbitratorState::new();
+            let app_id = 70300;
+            state.apply_event(FocusEvent::GameStarted { app_id });
+            let menu = state.apply_event(FocusEvent::OpenLeftMenu);
+            assert_eq!(menu.routing_target, InputRoutingTarget::AuroraUi);
+            assert_eq!(menu.intercept_desired, InterceptDesired::InterceptUi2);
+            if explicit_close { state.apply_event(FocusEvent::CloseTopOverlay); }
+            let keyboard = state.apply_event(FocusEvent::OpenOsk);
+            assert_eq!(keyboard.routing_target, InputRoutingTarget::OskCapture);
+            assert_eq!(keyboard.intercept_desired, InterceptDesired::InterceptUi2);
+            assert_eq!(state.overlay_active_for_game(), Some(app_id));
+            assert_eq!(state.active_game_for_focus_restore(), None);
+            assert!(!state.apply_event(FocusEvent::OpenOsk).layer_changed);
+            let closed = state.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(closed.active_layer, ForegroundLayer::InGameActive { app_id });
+            assert_eq!(closed.routing_target, InputRoutingTarget::RunningGame);
+            assert_eq!(closed.intercept_desired, InterceptDesired::Passthrough0);
+            assert_eq!(state.active_game_for_focus_restore(), Some(app_id));
+            assert!(!closed.refocus_launcher_window);
+        }
     }
 
     #[test]

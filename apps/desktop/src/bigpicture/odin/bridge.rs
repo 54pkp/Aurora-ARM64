@@ -138,6 +138,14 @@ pub(super) struct Bridge {
     pause_sync: Option<Arc<PauseSync>>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MapPhase {
+    #[default]
+    Idle,
+    BeforeMap,
+    Mapped,
+}
+
 /// Never put a command ahead of the receipt handshake. At most one reset
 /// is in flight. Coalesce later transitions but require their own reply.
 #[derive(Default)]
@@ -147,6 +155,9 @@ struct Reset {
     pending: bool,
     sent: bool,
     acquire_pending: bool,
+    map_after_acquire: bool,
+    phase: MapPhase,
+    opening_epoch: Option<CaptureEpoch>,
 }
 
 impl Reset {
@@ -154,16 +165,61 @@ impl Reset {
         self.paused = paused;
         self.pending = true;
         self.acquire_pending = false;
+        self.clear_opening();
+    }
+
+    fn clear_opening(&mut self) {
+        self.phase = MapPhase::Idle;
+        self.map_after_acquire = false;
+        if let Some(epoch) = self.opening_epoch.take() {
+            epoch.revoke();
+        }
+    }
+
+    fn opening_press(&mut self, code: u8, epoch: Option<&CaptureEpoch>) {
+        if ![Key::Guide as u8, Key::Quick as u8, Key::Keyboard as u8].contains(&code) {
+            return;
+        }
+        let Some(epoch) = epoch.filter(|e| e.is_live()) else { return };
+        if self.opening_epoch.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.0, &epoch.0)) {
+            // A host-initiated ACQUIRE may already have mapped before its
+            // first button exposes the epoch. Do not retire a mapped grab early.
+            if self.phase != MapPhase::Mapped || self.opening_epoch.is_some() {
+                self.phase = MapPhase::BeforeMap;
+            }
+            self.opening_epoch = Some(epoch.clone());
+        }
     }
 
     fn request_acquire(&mut self) {
         if !self.paused {
             self.acquire_pending = true;
+            self.phase = MapPhase::BeforeMap;
         }
     }
 
-    fn cancel_acquire(&mut self) {
+    fn cancel_before_map(&mut self) -> bool {
+        if std::mem::take(&mut self.phase) != MapPhase::BeforeMap { return false; }
         self.acquire_pending = false;
+        self.clear_opening();
+        // No mapped layer exists to drain. RESYNC itself revokes capture
+        // and establishes a fresh input fence. Appending RETIRE behind an
+        // in-flight fence would leave the guard ignoring the next Guide.
+        if self.ready && !self.paused && !self.sent {
+            self.pending = true;
+        }
+        true
+    }
+
+    fn mapped(&mut self) -> bool {
+        if self.acquire_pending {
+            // A host can map its first frame while waiting for INVALIDATED.
+            self.map_after_acquire = true;
+            return false;
+        }
+        if !self.accepts() { return false; }
+        self.phase = MapPhase::Mapped;
+        true
     }
 
     fn command(&mut self) -> Option<u8> {
@@ -178,6 +234,11 @@ impl Reset {
         if self.acquire_pending && !self.paused {
             self.acquire_pending = false;
             return Some(plumber::ACQUIRE);
+        }
+        if self.map_after_acquire && !self.paused {
+            self.map_after_acquire = false;
+            self.phase = MapPhase::Mapped;
+            return Some(plumber::MAPPED);
         }
         None
     }
@@ -370,8 +431,8 @@ impl Bridge {
     }
 
     fn flush_reset(&mut self) {
-        if let Some(command) = self.reset.command() {
-            self.notify(command);
+        while let Some(command) = self.reset.command() {
+            self.write_command(command);
         }
     }
 
@@ -390,6 +451,7 @@ impl Bridge {
                 Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
                 Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
                 Ok(Event::Press(code, capture)) if self.reset.accepts() => {
+                    self.reset.opening_press(code, capture.as_ref());
                     return Ok(decode(code, swap).map(|press| (press, capture)));
                 }
                 Ok(Event::Press(..)) => continue,
@@ -406,6 +468,10 @@ impl Bridge {
     }
 
     pub(super) fn finish_drawer(&mut self, resync: bool, was_closing: bool, drain_chord: bool) {
+        if self.reset.cancel_before_map() {
+            self.flush_reset();
+            return;
+        }
         if drain_chord {
             self.notify(plumber::RETIRE);
         }
@@ -428,8 +494,17 @@ impl Bridge {
                 | plumber::ACQUIRE
         ));
         if matches!(command, plumber::RETIRE | plumber::CLOSED) {
-            self.reset.cancel_acquire();
+            if self.reset.cancel_before_map() {
+                self.flush_reset();
+                return;
+            }
+            if !self.reset.accepts() { return; }
         }
+        if command == plumber::MAPPED && !self.reset.mapped() { return; }
+        self.write_command(command);
+    }
+
+    fn write_command(&mut self, command: u8) {
         if self.lost.load(Ordering::Acquire) { return; }
         if self.socket.write_all(&[command]).is_err() {
             self.lost.store(true, Ordering::Release);
@@ -504,6 +579,51 @@ mod tests {
         assert!(bridge.accepts_capture(&next));
         observe_capture(&mut current, plumber::INVALIDATED);
         assert!(!bridge.accepts_capture(&next));
+    }
+
+    #[test]
+    fn g10_bridge_resync_rearms_acquire_after_pre_map_retire() {
+        // Pure transitions: no timing, device, socket or InputPlumber needed.
+        let mut r = Reset { ready: true, ..Reset::default() };
+        let old = CaptureEpoch::new();
+        r.opening_press(Key::Keyboard as u8, Some(&old));
+        assert!(r.cancel_before_map());
+        assert!(!old.is_live());
+        assert_eq!(r.command(), Some(plumber::RESYNC));
+        assert!(!r.accepts());
+
+        // An unsent acquire/mapped pair is cancelled by pre-map close,
+        // without RETIRE overtaking the fence or resurrecting an old epoch.
+        r.request_acquire();
+        assert!(!r.mapped());
+        assert!(r.cancel_before_map());
+        r.sent = false; // INVALIDATED
+        assert_eq!(r.command(), None);
+        assert!(r.accepts());
+
+        r.invalidate(true);
+        assert_eq!(r.command(), Some(plumber::PAUSE));
+        r.request_acquire(); // ignored in PAUSE
+        r.invalidate(false);
+        r.request_acquire(); // new generation, waits for both replies
+        assert!(!r.mapped());
+        assert_eq!(r.command(), None);
+        r.sent = false; // acknowledgement of PAUSE
+        assert_eq!(r.command(), Some(plumber::RESYNC));
+        assert_eq!(r.command(), None);
+        r.sent = false; // acknowledgement of RESYNC
+        assert_eq!(r.command(), Some(plumber::ACQUIRE));
+        assert_eq!(r.command(), Some(plumber::MAPPED));
+        assert_eq!(r.command(), None);
+        let host_epoch = CaptureEpoch::new();
+        r.opening_press(Key::Guide as u8, Some(&host_epoch));
+        assert!(!r.cancel_before_map()); // already mapped before the first button
+        host_epoch.revoke();
+        let fresh = CaptureEpoch::new();
+        r.opening_press(Key::Guide as u8, Some(&fresh));
+        assert!(r.accepts() && fresh.is_live() && !old.is_live());
+        assert!(r.cancel_before_map());
+        assert_eq!(r.command(), Some(plumber::RESYNC));
     }
 
     #[test]
@@ -794,8 +914,9 @@ mod tests {
         assert_eq!(cmd, [plumber::RESYNC]);
         bridge.acquire();
         bridge.notify(plumber::RETIRE);
-        guard.read_exact(&mut cmd).unwrap();
-        assert_eq!(cmd, [plumber::RETIRE]);
+        // The outstanding RESYNC already fences the cancelled, unsent ACQUIRE.
+        // Writing RETIRE after that fence would disable the next physical press.
+        assert!(guard.read_exact(&mut cmd).is_err());
         tx.send(Event::Invalidated).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         assert!(guard.read_exact(&mut cmd).is_err());

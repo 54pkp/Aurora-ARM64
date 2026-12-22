@@ -5665,3 +5665,8 @@
 "LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame." = "Запрошены и LSFG-VK, и Vela. Счётчики не указывают, какой конвейер создал кадр."
 "The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options." = "Средство запуска отклонило конфликтующие запросы генерации кадров или масштабирования. Проверьте параметры запуска игры."
 "Isolation was not cleared. Refresh the plugin list and review the current package before retrying." = "Изоляция не снята. Обновите список плагинов и проверьте текущий пакет перед повторной попыткой."
+"Clip source changed before export" = "Исходный файл клипа изменился до экспорта"
+"Clip source changed during export" = "Исходный файл клипа изменился во время экспорта"
+"FFmpeg could not export the clip" = "FFmpeg не смог экспортировать клип"
+"Trim end exceeds source duration" = "Конец обрезки превышает длительность исходного файла"
+"Trim produced an empty clip" = "В результате обрезки получился пустой клип"

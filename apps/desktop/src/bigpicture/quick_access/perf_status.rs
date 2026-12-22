@@ -194,7 +194,19 @@ impl DirectScanoutStatus {
     /// hardware direct scanout on a physical display. Virtual outputs and
     /// missing/unconfirmed feedback always return `false`.
     pub(super) fn is_hardware_direct(self) -> bool {
-        matches!(self, Self::HardwareDirect { .. } | Self::Active { .. })
+        self.observed_panel_direct() == Some(true)
+    }
+
+    /// Deliberately independent of layer/config/refresh data. Mixed,
+    /// virtual or missing feedback cannot establish a boolean panel state.
+    fn observed_panel_direct(self) -> Option<bool> {
+        match self {
+            Self::HardwareDirect { .. } => Some(true),
+            Self::Active { frames, confirmed } if frames > 0 && frames == confirmed => Some(true),
+            Self::GpuComposite { .. } => Some(false),
+            Self::Composited { frames } if frames > 0 => Some(false),
+            _ => None,
+        }
     }
 
     pub(super) fn is_virtual(self) -> bool {
@@ -1449,6 +1461,16 @@ pub(super) fn format_scanout_summary_for_lang(scanout: DirectScanoutStatus, lang
     }
 }
 
+fn effective_framegen_readout(
+    report: Option<super::framegen_status::LayerReport>, scanout: DirectScanoutStatus, steam: bool,
+) -> std::borrow::Cow<'static, str> {
+    if !observed_framegen(report) { return t!("Not confirmed").into(); }
+    let observed = t!("Frame generation observed in this launch");
+    if steam && scanout.is_hardware_direct() {
+        format!("{} · {}", observed, t!("Direct scanout observed")).into()
+    } else { observed.into() }
+}
+
 pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
     format_scanout_summary_for_lang(scanout, i18n::language())
 }
@@ -2039,7 +2061,12 @@ impl Panel {
                 .unwrap_or_default();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !isolated {
-                if should_probe_planes(force_planes, last_planes_topology.as_ref(), &snap.display.topology) {
+                // A new live FG sample can coincide with a presentation-path
+                // change without changing connectors. Do not pair it with
+                // old DRM evidence just because the topology stayed put.
+                let key = scope.map(|(launch, _)| launch);
+                let live_fg = observed_framegen(snap.framegen.measured_for(key, std::time::SystemTime::now()));
+                if should_probe_planes(force_planes || live_fg, last_planes_topology.as_ref(), &snap.display.topology) {
                     let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
                     let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
                     snap.scanout = classify_live_planes_probe(&probe);
@@ -2089,6 +2116,9 @@ impl Panel {
             self.start_refresh(f, rows.ui.ctx().clone(), isolated, false);
         }
 
+        let current = f.app.state.playing.filter(|id| *id != 0).map(|id| (id, f.app.state.playing_revision));
+        let report = self.snapshot.as_mut().and_then(|snap|
+            snap.framegen.take_current_readout(current, std::time::SystemTime::now()));
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
             compositor: detect_compositor_from_env(),
             ..Default::default()
@@ -2164,15 +2194,9 @@ impl Panel {
                 direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
             },
         ));
-        let current = f.app.state.playing.filter(|id| *id != 0).map(|id| (id, f.app.state.playing_revision));
-        let report = view.framegen.measured_for(current, std::time::SystemTime::now());
         if rows.active {
             use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
-            let direct = match view.scanout {
-                DirectScanoutStatus::HardwareDirect { .. } | DirectScanoutStatus::Active { .. } => Some(true),
-                DirectScanoutStatus::GpuComposite { .. } | DirectScanoutStatus::Composited { .. } => Some(false),
-                _ => None,
-            };
+            let direct = view.scanout.observed_panel_direct();
             let sample = current.filter(|_| !demo && !isolated && self.snapshot.is_some())
                 .map(|launch| HudObservation { launch, native_mfps: report.and_then(|r| r.native_mfps),
                     output_mfps: report.and_then(|r| r.output_mfps),
@@ -2220,9 +2244,8 @@ impl Panel {
             let intent = game_pipeline_intent(raw.unwrap_or(""));
             let request = if raw.is_some() { intent.label() } else { t!("Not confirmed").to_owned() };
             status_row(rows, "perf-game-pipeline", icons::SLIDERS, t!("Per-game pipeline request"), &request, false);
-            let effective = if observed_framegen(report) { t!("Frame generation observed in this launch") }
-                            else { t!("Not confirmed") };
-            status_row(rows, "perf-fg-effective", icons::SPARKLE, t!("Frame generation"), effective, false);
+            let effective = effective_framegen_readout(report, view.scanout, super::is_steam_skin(rows.ui.ctx()));
+            status_row(rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), effective.as_ref(), false);
             if intent.rejected_conflict {
                 rows.note(t!("The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options."));
             } else if intent.overlap() {
@@ -2469,6 +2492,10 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
         for (key, icon, label, value, alert) in [
             ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
             ("perf-battery", icons::LIGHTNING, t!("Battery"), "↑7.4\u{00a0}W · 32.1\u{00a0}°C", false),
+            ("perf-framegen", icons::SPARKLE, framegen_row_label(), "2x", false),
+            ("perf-fg-effective", icons::SPARKLE, framegen_row_label(), "Observed", false),
+            ("perf-native-fps", icons::CHART_BAR, t!("Native FPS"), "41.3", false),
+            ("perf-output-fps", icons::CHART_BAR, t!("Output FPS"), "81.7", false),
             ("perf-compositor", icons::STACK, t!("Compositor"), "Virtual display", false),
             ("perf-scanout", icons::EYE, t!("Direct scanout"), "No feedback", false),
         ] {
@@ -2501,6 +2528,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         "perf-applied-source" => Some(super::ReadoutKind::AppliedProfile),
         "perf-system-draw" => Some(super::ReadoutKind::SystemDraw),
         "perf-battery" => Some(super::ReadoutKind::Battery),
+        "perf-framegen" | "perf-fg-effective" => Some(super::ReadoutKind::FrameGeneration),
         "perf-native-fps" => Some(super::ReadoutKind::NativeFps),
         "perf-output-fps" => Some(super::ReadoutKind::OutputFps),
         "perf-compositor" => Some(super::ReadoutKind::Compositor),
@@ -3623,6 +3651,31 @@ POWER_SUPPLY_VOLTAGE_NOW=4376839
 POWER_SUPPLY_CURRENT_NOW=-250000
 POWER_SUPPLY_POWER_NOW=72433729";
         assert_eq!(parse_power_mw(light_load), Some(1094));
+    }
+
+    #[test]
+    fn w21_04_qam_performance_shows_distinct_native_and_output_fps_with_scanout_truth() {
+        use super::super::framegen_status::parse_layer_report;
+        let key = (9, 12);
+        let report = parse_layer_report(br#"{"app_id":"9","launch_revision":12,"fg_active":true,"native_fps":41.3,"output_fps":81.7,"actual_gen_frames":13}"#, key);
+        assert_eq!(layer_readouts(report), ["41.3", "81.7", "13"]);
+        assert!(observed_framegen(report));
+        for (feedback, direct) in [
+            (DirectScanoutStatus::HardwareDirect { rotation_mask: 8, buffer: [1920, 1080], destination: [1080, 1920] }, Some(true)),
+            (scanout_from_counts(5, 5), Some(true)), (scanout_from_counts(5, 0), Some(false)),
+            (scanout_from_counts(5, 2), None), (DirectScanoutStatus::VirtualOutput, None),
+            (DirectScanoutStatus::Unconfirmed, None), (DirectScanoutStatus::NoRecentFrames, None),
+        ] {
+            assert_eq!(feedback.observed_panel_direct(), direct);
+            assert_eq!(feedback.is_hardware_direct(), direct == Some(true));
+            assert_eq!(effective_framegen_readout(report, feedback, true).contains(t!("Direct scanout observed")), direct == Some(true));
+            assert_eq!(effective_framegen_readout(report, feedback, false), t!("Frame generation observed in this launch"));
+            assert_eq!(effective_framegen_readout(None, feedback, true), t!("Not confirmed"));
+            assert_eq!(layer_readouts(report), ["41.3", "81.7", "13"]);
+        }
+        let only_native = parse_layer_report(br#"{"app_id":"9","launch_revision":12,"fg_active":false,"native_fps":41.3,"output_fps":81.7}"#, key);
+        assert_eq!(layer_readouts(only_native), ["41.3", t!("Not measured"), t!("Not measured")]);
+        assert!(!observed_framegen(only_native));
     }
 
     #[test]

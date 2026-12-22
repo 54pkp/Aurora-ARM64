@@ -705,6 +705,63 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
     if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len, display) } else { mp4(r, 0, len, display) }
 }
 
+/// A bounded, read-only structural test, not a decoder. Refuse header-only/truncated
+/// cuts. Finalized MKV/WebM and fragmented MP4 may legitimately lack a duration;
+/// those remain playable but never acquire an invented trim limit.
+pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bool {
+    use std::io::SeekFrom;
+    fn inspect<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<bool> {
+        fn word(r: &mut impl std::io::Read, n: usize) -> Option<u64> {
+            let mut b = [0; 8]; r.read_exact(&mut b[8-n..]).ok()?; Some(u64::from_be_bytes(b))
+        }
+        fn vint(r: &mut impl std::io::Read, tag: bool) -> Option<(u64, bool)> {
+            let b = word(r, 1)? as u8;
+            let n = b.leading_zeros() as usize + 1;
+            if n > if tag { 4 } else { 8 } { return None; }
+            let mut value = u64::from(if tag { b } else { b & !(1 << (8-n)) });
+            for _ in 1..n { value = (value << 8) | word(r, 1)?; }
+            Some((value, !tag && value == (1u64 << (7*n)) - 1))
+        }
+        let mut limit = r.seek(SeekFrom::End(0)).ok()?;
+        r.seek(SeekFrom::Start(0)).ok()?;
+        let ebml = word(r, 4)? == 0x1a45dfa3;
+        let (mut pos, mut level, mut movie, mut media) = (0u64, 0, false, false);
+        for _ in 0..4096 {
+            if pos == limit { return Some(!ebml && movie && media); }
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            if ebml {
+                let (tag, _) = vint(r, true)?;
+                let (size, indefinite) = vint(r, false)?;
+                let payload = r.stream_position().ok()?;
+                let end = if indefinite {
+                    if !matches!(tag, 0x18538067 | 0x1f43b675) { return None; }
+                    limit
+                } else { payload.checked_add(size)? };
+                if payload > end || end > limit { return None; }
+                match (level, tag) {
+                    (0, 0x18538067) | (1, 0x1f43b675) | (2, 0xa0) => {
+                        level += 1; pos = payload; limit = end;
+                    }
+                    (2, 0xa3) | (3, 0xa1) if end - payload > 4 => return Some(true),
+                    _ => pos = end,
+                }
+            } else {
+                let n = word(r, 4)?;
+                let kind = word(r, 4)?;
+                let size = match n { 0 => limit.checked_sub(pos)?, 1 => word(r, 8)?, _ => n };
+                let end = pos.checked_add(size)?;
+                let payload = r.stream_position().ok()?;
+                if end > limit || end < payload { return None; }
+                movie |= kind == u64::from(u32::from_be_bytes(*b"moov")) && end-payload >= 8;
+                media |= kind == u64::from(u32::from_be_bytes(*b"mdat")) && end > payload;
+                pos = end;
+            }
+        }
+        None
+    }
+    inspect(r) == Some(true)
+}
+
 /// Safely enumerate local Aurora game recording clips (`aurora_clip_<app_id>_*.{mp4,mkv}`,
 /// `aurora_replay_<app_id>_*.{mp4,mkv}`) under `root` (e.g. `$XDG_DATA_HOME/aurora/recordings/`).
 ///
@@ -745,16 +802,21 @@ pub fn scan_recordings_dir(
         source,
     })?;
 
-    let entries = fs::read_dir(&canonical_root).map_err(|source| MediaError::Io {
-        path: canonical_root.clone(),
-        source,
-    })?;
+    let entries = match fs::read_dir(&canonical_root) {
+        Ok(entries) => entries,
+        // A sandboxed or temporarily unreadable recordings directory should not
+        // take down the whole album. Never create a sidecar or attempt chmod.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(Vec::new()),
+        Err(source) => return Err(MediaError::Io { path: canonical_root.clone(), source }),
+    };
 
+    // Sort names before deduping hard links so repeated scans select the same alias.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_unstable_by_key(|entry| entry.file_name());
     let mut items = Vec::new();
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
+    #[cfg(unix)]
+    let mut seen = HashSet::new();
+    for entry in entries {
         let path = entry.path();
         if !is_clip_path(&path) {
             continue;
@@ -788,6 +850,12 @@ pub fn scan_recordings_dir(
         }
 
         let Some((app_id, timestamp)) = path.file_name().and_then(|name| recording_in_scope(name, filter_app_id)) else { continue; };
+        if !clip_has_media_payload(&mut file) { continue; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !seen.insert((fmeta.dev(), fmeta.ino())) { continue; }
+        }
         let captured_epoch_secs = timestamp.unwrap_or_else(|| mtime_epoch_secs(&meta));
         let game_name = match app_id {
             Some(id_num) => format!("App {id_num}"),
@@ -1761,6 +1829,54 @@ mod tests {
         );
     }
 
+    // Synthetically bounded boxes, never real or decoded personal recordings.
+    fn indexed_movie(seconds: u32, marker: u8) -> Vec<u8> {
+        let mut data = Vec::from(*b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
+        data.extend_from_slice(b"\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd");
+        for x in [0u32, 0, 0, 1000, seconds * 1000] { data.extend(x.to_be_bytes()); }
+        data.extend_from_slice(b"\x00\x00\x00\x09mdat");
+        data.push(marker);
+        data
+    }
+
+    #[test]
+    fn g17_media_manager_indexes_trimmed_clip_without_duplicating_or_mutating_source() {
+        let tmp = TempMediaDir::new("trim-index");
+        let source_bytes = indexed_movie(4, 1);
+        let output_bytes = indexed_movie(2, 2);
+        let src = tmp.write_file("recordings/aurora_clip_42_100.mp4", &source_bytes);
+        let cut = tmp.write_file("recordings/aurora_clip_42_100_trim_1_3.mp4", &output_bytes);
+        let outside = tmp.write_file("outside/unrelated.mp4", b"unchanged");
+        tmp.write_file("recordings/empty.mp4", b"");
+        tmp.write_file("recordings/damaged.mp4", &output_bytes[..output_bytes.len()-1]);
+        tmp.write_file("recordings/metadata-only.mp4", &output_bytes[..output_bytes.len()-9]);
+        tmp.write_file("recordings/.trim-partial.tmp", &output_bytes);
+        let root = tmp.path().join("recordings");
+        #[cfg(unix)]
+        fs::hard_link(&cut, root.join("aurora_clip_42_100_trim_1_3_alias.mp4")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = fs::metadata(&root).unwrap().permissions();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            let in_read_only_dir = scan_recordings_dir(&root, None);
+            fs::set_permissions(&root, permissions).unwrap();
+            assert_eq!(in_read_only_dir.unwrap().len(), 2);
+        }
+        let scan = || scan_recordings_dir(&root, None).unwrap();
+        let items = scan();
+        assert_eq!(items, scan());
+        assert_eq!(items.len(), 2);
+        for (p, seconds) in [(&src, 4), (&cut, 2)] {
+            let expected = fs::canonicalize(p).unwrap();
+            assert!(items.iter().any(|i| i.file_path == expected && i.duration_secs == Some(seconds)));
+        }
+        assert!(scan_media_roots(None, Some(&tmp.path().join("absent")), None).is_empty());
+        assert_eq!(fs::read(src).unwrap(), source_bytes);
+        assert_eq!(fs::read(cut).unwrap(), output_bytes);
+        assert_eq!(fs::read(outside).unwrap(), b"unchanged");
+    }
+
     #[test]
     fn scan_recordings_dir_indexes_clips_skips_ring_and_rejects_symlinks() {
         let tmp = TempMediaDir::new("scan-recordings");
@@ -1769,9 +1885,9 @@ mod tests {
         fs::create_dir_all(&rec_root).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let clip_a = tmp.write_file("recordings/aurora_clip_70300_1700000100.mp4", b"mp4-a");
-        let replay_a = tmp.write_file("recordings/aurora_replay_70300_1700000200.mkv", b"mkv-a");
-        let _clip_b = tmp.write_file("recordings/aurora_clip_553420_1700000300.mp4", b"mp4-b");
+        let clip_a = tmp.write_file("recordings/aurora_clip_70300_1700000100.mp4", &indexed_movie(2, 0));
+        let replay_a = tmp.write_file("recordings/aurora_replay_70300_1700000200.mkv", &indexed_movie(2, 1));
+        let _clip_b = tmp.write_file("recordings/aurora_clip_553420_1700000300.mp4", &indexed_movie(2, 2));
         let _hidden_part = tmp.write_file("recordings/.aurora_clip_70300_1700000400.part.mkv", b"part");
         let _ring_seg = tmp.write_file("recordings/.ring/ring_1000_000001.ts", b"ts-seg");
         let outside_clip = tmp.write_file("outside/escape.mp4", b"outside-mp4");
@@ -1797,7 +1913,7 @@ mod tests {
             ));
         }
 
-        let import = tmp.write_file("recordings/import.mp4", b"import");
+        let import = tmp.write_file("recordings/import.mp4", &indexed_movie(2, 3));
         let global = scan_recordings_dir(&rec_root, Some(0)).expect("scan global media page");
         assert_eq!(global.len(), 4);
         assert!(global.iter().any(|clip| clip.app_id.is_none() && clip.file_path == fs::canonicalize(&import).unwrap()));

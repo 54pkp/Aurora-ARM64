@@ -194,7 +194,7 @@ fn w16_controller_actions_are_compact_and_paint_once_without_covering_device_nam
     let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
         let p = ui.painter();
         let title = p.layout_no_wrap("Test controller".into(), w::font(16.0 * 1.9), Color32::WHITE);
-        paint_settings_action_field(p, f, "G", &title, Color32::WHITE, "Test input", false, 1.9);
+        SettingsPageLayout::paint_settings_action_field(p, f, "G", &title, Color32::WHITE, "Test input", false, 1.9);
     });
     result.textures_delta.clear();
     assert_eq!(result.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -293,7 +293,7 @@ fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
     let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
         let p = ui.painter();
         let empty = p.layout_no_wrap(String::new(), w::font(16.0 * 1.9), Color32::WHITE);
-        paint_settings_action_field(p, f, "G", &empty, Color32::WHITE, caption, false, 1.9);
+        SettingsPageLayout::paint_settings_action_field(p, f, "G", &empty, Color32::WHITE, caption, false, 1.9);
     });
     result.textures_delta.clear();
     let texts:Vec<_> = result.shapes.iter().filter_map(|s| match &s.shape {
@@ -540,7 +540,7 @@ fn w19_described_row_pitch_aligns_to_the_keyboard_reference_without_squeezing_co
     let note = 29.25;
     let row = steam_field_height(label, note, true, s);
     assert!((row - 121.5).abs() < 0.6);
-    assert!((row + steam_settings_card_gap(s) - 133.0).abs() < 0.7);
+    assert!((row + SettingsPageLayout::steam_settings_card_gap(s) - 133.0).abs() < 0.7);
     assert!(steam_field_height(label, note * 2.0, true, s) > row + 28.0);
     assert_eq!(steam_field_height(14.0, 0.0, false, 0.65), 44.0);
 }
@@ -2390,7 +2390,7 @@ fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
             } else {
                 assert!((h - 89.3).abs() < 1.0);
             }
-            paint_steam_system_status(ui.painter(),
+            SettingsPageLayout::paint_steam_system_status(ui.painter(),
                 Rect::from_min_size(pos2(510.0, 429.0), vec2(width, h)), layout);
         });
         out.textures_delta.clear();
@@ -2561,7 +2561,7 @@ fn w26_display_refresh_places_the_real_color_card_back_near_o78() {
     let legacy = settings_dropdown_box(row, s, columns);
     let compact = settings_display_refresh_selector_box(row, s, columns);
     assert!((height - 88.0).abs() < 0.5);
-    assert!((row.bottom() + steam_settings_card_gap(s) - 445.0).abs() < 0.6);
+    assert!((row.bottom() + SettingsPageLayout::steam_settings_card_gap(s) - 445.0).abs() < 0.6);
     assert!((compact.height() - 57.3).abs() < 0.2);
     assert!(compact.height() > 44.0 && row.contains_rect(compact));
     assert_eq!((compact.left(), compact.right(), compact.center().y),
@@ -2608,7 +2608,7 @@ fn w27_controller_headings_follow_real_inventory_count_and_reference_pitch() {
     let cs = steam_settings_control_scale(s, true);
     let width = 1357.0;
     let inventory = steam_controller_heading_rect(pos2(510.0, 194.0), width, cs, false);
-    let gap = steam_settings_card_gap(s);
+    let gap = SettingsPageLayout::steam_settings_card_gap(s);
     let first_card = inventory.bottom() + gap;
     let pitch = settings_action_card_height(0.0, cs) + gap;
     assert!((first_card - 262.0).abs() < 0.6);
@@ -2681,7 +2681,7 @@ fn w28_customization_intro_matches_reference_card_pitch_without_new_items() {
         let next = paint_steam_customization_intro(&p, origin, 1357.0, cs, title, note);
         let card_h = steam_field_height(34.0, 25.0, true, s);
         assert!((next - 304.0).abs() < 1.5, "first card {next}");
-        assert!((next + card_h + steam_settings_card_gap(s) - 437.0).abs() < 1.5);
+        assert!((next + card_h + SettingsPageLayout::steam_settings_card_gap(s) - 437.0).abs() < 1.5);
     });
     out.textures_delta.clear();
     let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -2748,7 +2748,7 @@ fn w29_text_scale_default_marker_and_card_fit_actual_settings_ruler() {
     let h = settings_wide_slider_row_height(WideSliderKind::TextScale, cs, true);
     let card = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, h));
     assert!((card.bottom() - 370.0).abs() < 0.6);
-    assert!((card.bottom() + steam_settings_card_gap(s) - 382.0).abs() < 0.6);
+    assert!((card.bottom() + SettingsPageLayout::steam_settings_card_gap(s) - 382.0).abs() < 0.6);
     let (field, _) = settings_wide_slider_track(card, WideSliderKind::TextScale, cs);
     let [a, b, tip] = settings_text_scale_default_marker(card, field, cs).unwrap();
     let line = primitives::compute_sp_slider_geometry(field, 0.6, cs).track;
@@ -2818,7 +2818,7 @@ fn w30_controller_compact_heading_uses_rendered_inventory_without_losing_calibra
     let cs = steam_settings_control_scale(s, true);
     let width = 1357.0;
     let inventory = steam_controller_heading_rect(pos2(510.0, 194.0), width, cs, false);
-    let row_gap = steam_settings_card_gap(s);
+    let row_gap = SettingsPageLayout::steam_settings_card_gap(s);
     let first = inventory.bottom() + row_gap;
     let pitch = settings_action_card_height(0.0, cs) + row_gap;
     assert!((first - 262.0).abs() < 0.6, "R14 first card must not move");
@@ -3715,11 +3715,11 @@ fn leading_info_top_reveal_and_wrapped_row_height() {
     assert_eq!(adjust_first_row_reveal(None, Some(first_id), first_row, 520.0), None);
 
     // Wrapped SteamOS Row::Info height enforces the standard floor and expands for multi-line text.
-    let min_h = steam_wrapped_info_row_height(10.0, 10.0, 1.0);
+    let min_h = SettingsPageLayout::steam_wrapped_info_row_height(10.0, 10.0, 1.0);
     assert!(min_h >= steam_skin_settings::STANDARD_ROW_HEIGHT);
-    let two_line_h = steam_wrapped_info_row_height(20.0, 42.0, 1.0);
+    let two_line_h = SettingsPageLayout::steam_wrapped_info_row_height(20.0, 42.0, 1.0);
     assert_eq!(two_line_h, 20.0 + 6.0 + 42.0 + 24.0);
-    let three_line_h = steam_wrapped_info_row_height(20.0, 63.0, 1.0);
+    let three_line_h = SettingsPageLayout::steam_wrapped_info_row_height(20.0, 63.0, 1.0);
     assert!(three_line_h > two_line_h);
 }
 
@@ -4306,4 +4306,174 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
         }
     }
     println!("{DONE}");
+}
+
+
+/// Keep the demo client, offline profile and process-wide preferences isolated
+/// just like the root-controller fixture. No manager or real account is needed.
+fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
+    const CHILD: &str = "AURORA_SLIM_SETTINGS_FIXTURE";
+    const DONE: &str = "slim-settings-offline-fixture-finished";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let exact = thread.name().expect("named Rust test");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login"])
+            .env(CHILD, "1").output().expect("launch offline Settings fixture");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = crate::app::SteamApp::new(&cc, None);
+    assert!(app.demo);
+    app.prefs.bigpicture_instant_menus = true;
+    run(&ctx, &mut app);
+    println!("{DONE}");
+}
+
+fn slim_row_pass(area: Rect, steam_skin: bool) -> SettingsRowPass {
+    SettingsRowPass {
+        area, rows_top: area.top(), x: area.left(), width: area.width(), header_scrolls: false,
+        reduced_motion: true, steam_skin, steam_launcher: true, reference: None, gap_style: None,
+        gap_group: None, gap2: false, gap2_system: false, gap7_screen: false,
+        gap8_downloads: false, gap1b_cards: false, gap19_security: false, download_unit: None,
+        controller_inventory: false, visible_controller_cards: 0, gap18_inventory: false,
+        gap18_advanced: false, security_grouped: false, security_more_open: false,
+        security_more_id: Id::unique("fixture-local-options"), skin_overlay: false, dir: None,
+    }
+}
+
+fn slim_rows_frame(
+    ctx: &egui::Context, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+    steam: bool, width: f32, rows: impl Fn() -> Vec<Row>,
+    mut check: impl FnMut(&Ui, &RenderedSettingsRows),
+) {
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 1024.0));
+    let area = Rect::from_min_size(pos2(32.0, 24.0), vec2(width, 900.0));
+    let raw = egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+    let _ = ctx.run_ui(raw, |ui| {
+        let mut actions = Vec::new();
+        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+            view, pad: 24.0, now: 1.0, x: false, y: false, lt: false, rt: false,
+            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+        bp.focus.begin(ui, None, false);
+        let out = slim_row_pass(area, steam).render(bp, ui, &mut f, rows());
+        check(ui, &out);
+        assert!(out.picked.is_none() && out.picked_step.is_none() && actions.is_empty());
+        bp.focus.end(&[], nav_id(bp.settings.section));
+    });
+}
+
+#[test]
+fn settings_shell_slim_preserves_aurora_default_and_steam_row_focus_ids() {
+    with_slim_settings_host(|ctx, app| {
+        for steam in [false, true] {
+            let mut bp = BigPicture::default();
+            bp.settings.open_at(SYSTEM);
+            let status = Id::unique(("bp-status", SYSTEM, "Backend"));
+            let toggle_id = Id::unique(("bp-set-row", SYSTEM, "fixture-lock"));
+            let button_id = Id::unique(("bp-set-row", SYSTEM, "fixture-open"));
+            bp.focus.current = Some(toggle_id);
+            slim_rows_frame(ctx, app, &mut bp, steam, 600.0, || vec![
+                Row::Info { label: "Backend".into(), value: "ready".into() },
+                toggle_enabled("fixture-lock", "Lock", "Unavailable now", false, false, act(|_, _, _| {})),
+                action_row("fixture-open", "", "Open", act(|_, _, _| {})),
+            ], |_, out| {
+                assert_eq!(out.rendered_rows.iter().map(|r| r.0).collect::<Vec<_>>(), [status, toggle_id, button_id]);
+                assert_eq!(out.first_row, Some(out.rendered_rows[0]));
+                assert_eq!(out.reveal, Some(out.rendered_rows[1]), "disabled row must retain focus and reveal");
+            });
+        }
+    });
+}
+
+#[test]
+fn settings_extracted_row_renderer_keeps_wrapped_info_and_toggle_bounds_identical() {
+    const VALUE: &str = "One\nTwo\nThree";
+    const NOTE: &str = "This note wraps onto a second line at narrow widths.";
+    with_slim_settings_host(|ctx, app| {
+        for steam in [false, true] {
+            for width in [246.0_f32, 384.0] {
+                let mut bp = BigPicture::default();
+                bp.settings.open_at(GENERAL);
+                let id = Id::unique(("bp-set-row", GENERAL, "fixture-toggle"));
+                bp.focus.current = Some(id);
+                slim_rows_frame(ctx, app, &mut bp, steam, width, || vec![
+                    Row::Info { label: "Details".into(), value: VALUE.into() },
+                    toggle("fixture-toggle", "Setting", NOTE, false, act(|_, _, _| {})),
+                ], |ui, out| {
+                    let measure = |text: &str, font, room, lines| {
+                        layout_wrapped(ui.painter(), text, font, Color32::WHITE, room, lines).size().y
+                    };
+                    let (info_h, toggle_h, gap) = if steam {
+                        let room = (width - 2.0 * steam_skin_settings::settings_field_inset(width, 1.0)).max(40.0);
+                        let info_h = (measure("Details", w::font_semibold(16.0), room, 2) + 6.0
+                            + measure(VALUE, w::font_semibold(15.0), room, 3) + 24.0).max(52.0);
+                        let ctrl = steam_settings_control_scale(1.0, true);
+                        let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
+                        let room = steam_skin_settings::settings_toggle_geometry(bounds, ctrl, true).label.width().max(1.0);
+                        let toggle_h = steam_field_height(measure("Setting", w::font(16.0), room, 2),
+                            measure(NOTE, w::font(12.0), room, 3), true, 1.0);
+                        (info_h, toggle_h, SettingsPageLayout::steam_settings_card_gap(1.0))
+                    } else {
+                        let left = measure("Details", w::font_semibold(21.0), (width * 0.54 - 24.0).max(60.0), 2);
+                        let right = measure(VALUE, w::font_medium(21.0), (width * 0.42 - 24.0).max(60.0), 3);
+                        let room = (width - 134.0).max(80.0);
+                        let toggle_h = (16.0 + measure("Setting", w::font_semibold(22.0), room, 2)
+                            + 6.0 + measure(NOTE, w::font(17.5), room, 3) + 16.0).max(98.0);
+                        ((left.max(right) + 32.0).max(76.0), toggle_h, 10.0)
+                    };
+                    let &[(actual, top, bottom)] = out.rendered_rows.as_slice() else {
+                        panic!("unregistered Info must leave only one focus target")
+                    };
+                    assert_eq!(actual, id);
+                    assert!((top - info_h - gap).abs() < 0.05 && (bottom - top - toggle_h).abs() < 0.05,
+                        "steam={steam} width={width} toggle={top}..{bottom} expected info={info_h} gap={gap} toggle={toggle_h}");
+                    assert_eq!(out.reveal, Some((id, top, bottom)));
+                });
+            }
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[test]
+fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
+    with_slim_settings_host(|ctx, app| {
+        let mut bp = BigPicture::default();
+        let mut now = 1.0;
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.open_settings_at(SYSTEM, now);
+        draw(ctx, app, &mut bp, None, &mut now);
+        draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
+        let npu = Id::unique(("bp-status", SYSTEM, t!("NPU power status (read-only)")));
+        let count = bp.settings.root_row_ids.len();
+        for _ in 0..=count {
+            if bp.focus.current == Some(npu) { break; }
+            draw(ctx, app, &mut bp, Some(Dir::Down), &mut now);
+        }
+        assert_eq!(bp.focus.current, Some(npu));
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
+            bp.sync_skin_with_ctx(ctx);
+            draw(ctx, app, &mut bp, None, &mut now);
+            assert_eq!(bp.focus.current, Some(npu), "both skins must keep the same real status row");
+        }
+        draw(ctx, app, &mut bp, Some(Dir::Left), &mut now);
+        assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
+        draw(ctx, app, &mut bp, Some(Dir::Down), &mut now);
+        assert_ne!(bp.settings.section, SYSTEM);
+        assert_eq!(bp.focus.current, Some(nav_id(bp.settings.section)));
+        draw(ctx, app, &mut bp, Some(Dir::Up), &mut now);
+        assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
+        draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
+        assert!(!bp.settings.root_row_ids.is_empty());
+        assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
+    });
 }

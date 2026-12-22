@@ -19,6 +19,50 @@ use gap1a::rail::{
 /// Stateless settings presentation. Its implementations live in the existing Steam settings-pages
 /// module, not in a second renderer. Keep legacy entry points for callers shared by both skins.
 struct SettingsPageLayout;
+
+/// Snapshot of the page projection used to draw both skins. The page owns
+/// selection, scrolling and effect dispatch; the renderer reports real row bounds.
+struct SettingsRowPass {
+    area: Rect,
+    rows_top: f32,
+    x: f32,
+    width: f32,
+    reduced_motion: bool,
+    header_scrolls: bool,
+    steam_skin: bool,
+    steam_launcher: bool,
+    reference: Option<gap1a::Reference>,
+    gap_style: Option<gap1a::Reference>,
+    gap_group: Option<gap1a::Group>,
+    gap2: bool,
+    gap2_system: bool,
+    gap7_screen: bool,
+    gap8_downloads: bool,
+    gap1b_cards: bool,
+    gap19_security: bool,
+    download_unit: Option<f32>,
+    controller_inventory: bool,
+    visible_controller_cards: usize,
+    gap18_inventory: bool,
+    gap18_advanced: bool,
+    security_grouped: bool,
+    security_more_open: bool,
+    security_more_id: Id,
+    skin_overlay: bool,
+    dir: Option<Dir>,
+}
+
+type RowBounds = (Id, f32, f32);
+
+struct RenderedSettingsRows {
+    height: f32,
+    first_row: Option<RowBounds>,
+    reveal: Option<RowBounds>,
+    rendered_rows: Vec<RowBounds>,
+    picked: Option<Act>,
+    picked_step: Option<(StepAct, ChoiceChange)>,
+}
+
 mod account;
 use account::*;
 pub(crate) use account::{
@@ -231,9 +275,6 @@ fn steam_field_height(label_h: f32, note_h: f32, has_note: bool, s: f32) -> f32 
 fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
     SettingsPageLayout::steam_settings_control_scale(scale, launcher)
 }
-fn steam_settings_card_gap(s: f32) -> f32 {
-    SettingsPageLayout::steam_settings_card_gap(s)
-}
 pub(crate) fn resolve_row_focus(current: Option<Id>, rendered: &[Id], fallback_index: Option<usize>) -> Option<Id> {
     SettingsPageLayout::resolve_row_focus(current, rendered, fallback_index)
 }
@@ -257,21 +298,11 @@ fn steam_system_group_rect(origin: egui::Pos2, width: f32, scale: f32) -> Rect {
 fn layout_steam_system_status(p: &Painter, label: &str, value: &str, width: f32, scale: f32) -> SteamSystemStatus {
     SettingsPageLayout::layout_steam_system_status(p, label, value, width, scale)
 }
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn paint_steam_system_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
-    SettingsPageLayout::paint_steam_system_status(p, row, status)
-}
-fn steam_wrapped_info_row_height(label_h: f32, value_h: f32, s: f32) -> f32 {
-    SettingsPageLayout::steam_wrapped_info_row_height(label_h, value_h, s)
-}
 fn settings_action_card_height(label_h: f32, scale: f32) -> f32 {
     SettingsPageLayout::settings_action_card_height(label_h, scale)
 }
 fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
     SettingsPageLayout::settings_action_field(row, scale)
-}
-fn paint_settings_action_field(p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>, title_color: Color32, button: &str, focused: bool, s: f32) {
-    SettingsPageLayout::paint_settings_action_field(p, field, leading_icon, title, title_color, button, focused, s)
 }
 fn steam_step_value_font(steam_skin: bool, scale: f32) -> egui::FontId {
     SettingsPageLayout::steam_step_value_font(steam_skin, scale)
@@ -1426,600 +1457,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         0
     };
     check_storage_return_row(bp, &list_rows);
-    let section = bp.settings.section;
-    let pos = bp.scroller("rows").pos;
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    let row_clip = area.intersect(ui.clip_rect());
-    child.set_clip_rect(row_clip);
-    let q = child.painter().clone();
-    let mut y = rows_top - pos;
-    let mut picked: Option<Act> = None;
-    let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
-    let mut first_row = None;
-    let mut reveal = None;
-    let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
-    // When Family's heading scrolls, it contributes to the same extent and
-    // focus reveal coordinates as the real rows. No synthetic page offsets.
-    let row_top = if header_scrolls { area.top() - pos } else { y };
-    // The same-device official capture uses separated cards. Keep legacy
-    // spacing for AuroraDefault and use actual card bounds for focus/reveal.
-    let row_gap = if gap2 { 6.0 * s } else { gap_style.map_or_else(|| if steam_skin { steam_settings_card_gap(s) } else { 10.0 * s },
-        |style| 11.0 * style.unit) };
-    let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
-    let field_label_font = gap_style.map_or_else(|| if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) },
-        |style| w::font(30.0 * style.unit));
-    let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit));
-    let field_height = |label_h, note_h, has_note| {
-        if gap2 {
-            // Measured groups use 88px for a short action and 121-122px for
-            // a described field at reference scale. Never truncate wrapped text.
-            steam_field_height(label_h, note_h, has_note, s).max(if has_note { 68.0 } else { 49.0 } * s)
-        } else if let Some(style) = gap_style {
-            let min = if has_note { 122.0 } else { 87.0 } * style.unit;
-            steam_field_height(label_h, note_h, has_note, s).max(min)
-        } else if steam_skin { steam_field_height(label_h, note_h, has_note, s) }
-        else { compute_row_height(label_h, note_h, has_note, s) }
-    };
-
-    bp.settings.choice_ids.clear();
-    bp.settings.choice_can_step_left.clear();
-
-    let surface_col = f.t.surface;
-    let surface_hover_col = f.t.surface_hover;
-    let register_row = |bp: &mut BigPicture,
-                        child: &Ui,
-                        rendered_rows: &mut Vec<(Id, f32, f32)>,
-                        first_row: &mut Option<(Id, f32, f32)>,
-                        reveal: &mut Option<(Id, f32, f32)>,
-                        key: &str,
-                        r: Rect, qa_title: &str| -> (Id, super::focus::Hit, Rect) {
-        paint::qa_record_control(&q, r.intersect(row_clip), qa_title);
-        let id = Id::unique(("bp-set-row", section, key));
-        let bounds = (id, r.top() - row_top, r.bottom() - row_top);
-        let row_idx = rendered_rows.len();
-        rendered_rows.push(bounds);
-        first_row.get_or_insert(bounds);
-        let hit = if gap_group.is_some_and(|group| group.key() == key) {
-            bp.focus.item(child, id, r, row_clip, Place::Bar)
-        } else if steam_skin {
-            steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, s, gap2 || gap7_screen || gap1b_cards || download_unit.is_some())
-        } else {
-            bp.focus.item(child, id, r, row_clip, Place::Bar)
-        };
-        if hit.focused {
-            bp.settings.last_row_index = Some(row_idx);
-            *reveal = Some(bounds);
-        }
-        if steam_skin {
-            (id, hit, r)
-        } else {
-            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
-            q.rect_filled(
-                shown,
-                paint::radius(14.0 * s),
-                w::mix(surface_col.gamma_multiply(0.85), surface_hover_col, hit.glow),
-            );
-            if hit.focused {
-                bp.focus.ring_around_clipped(shown, 14.0 * s, row_clip);
-            }
-            (id, hit, shown)
-        }
-    };
-
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    let mut update_card = false;
-    for (index, row) in list_rows.into_iter().enumerate() {
-        // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
-        if gap19_security && index == 0 && let Some(style) = gap_style {
-            let h = 68.0 * style.unit;
-            paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
-                t!("Lock screen"), w::font(30.0 * style.unit),
-                steam_skin_settings::COLOR_SETTING_LABEL, width);
-            y += h;
-        }
-        if gap7_screen && let Some(style) = gap_style {
-            let group = match &row {
-                Row::Toggle { key, .. } if section == SETTINGS_HOME && key == "gap7-news-updates" =>
-                    Some(t!("What's New")),
-                Row::Button { key, .. } if section == LIBRARY && key == "library-activate" =>
-                    Some(t!("Add a game")),
-                _ => None,
-            };
-            if let Some(title) = group {
-                let h = 103.0 * style.unit;
-                paint::line(&q, pos2(x, y + h * 0.62), Align2::LEFT_CENTER, title,
-                    w::font_bold(33.0 * style.unit), Color32::WHITE, width);
-                y += h;
-            }
-        }
-        // The Steam Play heading belongs to the first real Proton control. It
-        // contributes to the same scroll/reveal extent without another focus stop.
-        #[cfg(target_os = "linux")]
-        if section == COMPATIBILITY && matches!(&row, Row::Button { key, .. } if key == "compat-auto")
-            && let Some(style) = gap_style.filter(|_| gap1b_cards)
-        {
-            let h = 76.0 * style.unit;
-            paint::line(&q, pos2(x, y + h * 0.48), Align2::LEFT_CENTER, "Steam Play",
-                w::font(30.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
-            y += h;
-        }
-        if let Some(u) = download_unit
-            && let Some(group) = super::gap8::DownloadHeading::before(gap8_download_key(&row))
-        {
-            use super::gap8::DownloadHeading;
-            let (title, font) = match group {
-                DownloadHeading::Updates => (t!("Game updates"), w::font(30.0 * u)),
-                DownloadHeading::Shaders => (t!("Shader pre-caching"), w::font_bold(31.0 * u)),
-            };
-            let (height, center) = group.band(u);
-            paint::line(&q, pos2(x, y + center), Align2::LEFT_CENTER, title, font,
-                steam_skin_settings::COLOR_SETTING_LABEL, width);
-            y += height;
-        }
-        match row {
-            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-            Row::SystemGroupHeading { group } => {
-                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-                { update_card = gap2_system && matches!(group, SystemGroup::Updates | SystemGroup::ClientPackage); }
-                let title = group.title();
-                let r = steam_system_group_rect(pos2(x, y), width, control_scale);
-                paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
-                    title, w::font(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
-                y = r.bottom() + row_gap;
-            }
-            Row::Info { label, value } => {
-                if section == REMOTE_READOUT && index == 0 && let Some(style) = gap_style {
-                    // A read-only OFF switch must not steal the first controller focus.
-                    let status = style.remote_status(&q, pos2(x, y), width, &value);
-                    y = status.bottom() + row_gap;
-                    continue;
-                }
-                if let Some(style) = gap_style.filter(|_| !gap1b_cards || gap8_downloads) {
-                    // Retain existing semantic IDs for Cloud/Store/Compatibility readouts.
-                    // Read-only focus for controller traversal, never an account or streaming action.
-                    let id = Id::unique(("bp-gap1a-readout", section, index, label.as_str()));
-                    let local_disclosure = security_grouped && index == 0;
-                    let r = if local_disclosure {
-                        w201_security_summary(&q, pos2(x, y), width, style.unit, &value,
-                            security_more_open, bp.focus.current == Some(id))
-                    } else {
-                        style.readout(&q, pos2(x, y), width, &label, &value,
-                            section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
-                            section == GAME_RECORDING, bp.focus.current == Some(id))
-                    };
-                    let bounds = (id, r.top() - row_top, r.bottom() - row_top);
-                    rendered_rows.push(bounds);
-                    first_row.get_or_insert(bounds);
-                    let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                    if local_disclosure && hit.activated {
-                        ui.ctx().data_mut(|d| d.insert_temp(security_more_id, !security_more_open));
-                    }
-                    if hit.focused {
-                        bp.settings.last_row_index = Some(rendered_rows.len() - 1);
-                        reveal = Some(bounds);
-                    }
-                    y = r.bottom() + row_gap;
-                    continue;
-                }
-                if controller_inventory && index == 0 {
-                    let title = steam_controller_heading_rect(pos2(x, y), width, control_scale, false);
-                    paint_steam_controller_heading(&q, title, &label,
-                        Some((&value, field_note_font.clone())), control_scale);
-                    y = title.bottom() + row_gap;
-                    continue;
-                }
-                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-                // Read-only status rows must be reachable with a controller too.
-                if section == SYSTEM
-                    || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(section, LIBRARY | STORAGE))
-                {
-                    let storage_info = section == STORAGE;
-                    let pad = if steam_skin {
-                        steam_skin_settings::settings_field_inset(width, s)
-                    } else {
-                        16.0 * s
-                    };
-                    let full = if steam_skin && !storage_info {
-                        (width - 2.0 * pad).max(1.0)
-                    } else {
-                        (width - 32.0 * s).max(40.0)
-                    };
-                    let id = Id::unique(("bp-status", section, label.as_str()));
-                    let (text_col, dim_col) = if steam_skin {
-                        (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
-                    } else {
-                        (f.t.text, f.t.text_dim)
-                    };
-                    let system_status = (section == SYSTEM && steam_skin && !bp.in_game())
-                        .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
-                    let (h, status_galley) = if let Some(status) = system_status.as_ref() {
-                        (if update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
-                    } else if storage_info {
-                        (98.0 * s, None)
-                    } else {
-                        let font = if steam_skin { field_label_font.clone() } else { w::font(17.5 * s) };
-                        let g = layout_wrapped(&q, &format!("{label} · {value}"), font, text_col, full, 3);
-                        let h = if steam_skin {
-                            steam_field_height(g.size().y, 0.0, false, s)
-                        } else {
-                            (g.size().y + 20.0 * s).max(76.0 * s)
-                        };
-                        (h, Some(g))
-                    };
-                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    y += h + row_gap;
-                    let bounds = (id, r.top() - row_top, r.bottom() - row_top);
-                    let row_idx = rendered_rows.len();
-                    rendered_rows.push(bounds);
-                    first_row.get_or_insert(bounds);
-                    let hit = if steam_skin {
-                        steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, s, gap2)
-                    } else {
-                        let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                        q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
-                        hit
-                    };
-                    if hit.focused {
-                        bp.settings.last_row_index = Some(row_idx);
-                        if !steam_skin {
-                            bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
-                        }
-                        reveal = Some(bounds);
-                    }
-                    if storage_info {
-                        // The right-hand column clipped both free-space values
-                        // at 1080p in Chinese. Keep the amount on its own line.
-                        let left_x = r.left() + 16.0 * s;
-                        paint::line(&q, pos2(left_x, r.top() + 26.0 * s), Align2::LEFT_CENTER,
-                            &label, w::font_medium(18.0 * s), dim_col, full);
-                        paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
-                            &value, w::font_semibold(20.0 * s), text_col, full);
-                    } else if let Some(status) = system_status {
-                        // The same existing bp-status ID, row hit rectangle and
-                        // reveal path remain in use, with no new action.
-                        paint_steam_system_status(&q, r, status);
-                    } else if let Some(g) = status_galley {
-                        let at = pos2(r.left() + pad, r.center().y - g.size().y * 0.5);
-                        if steam_skin {
-                            let ink = r.shrink2(vec2(pad, 0.0)).intersect(q.clip_rect());
-                            q.with_clip_rect(ink).galley(at, g, text_col);
-                        } else {
-                            q.galley(at, g, text_col);
-                        }
-                    }
-                    continue;
-                }
-                if steam_skin {
-                    let pad_x = steam_skin_settings::settings_field_inset(width, s);
-                    let inner_w = (width - 2.0 * pad_x).max(40.0);
-                    let val_font = w::font_semibold(15.0 * s);
-                    let needs_wrap = !value.is_empty()
-                        && (value.contains('\n')
-                            || paint::text_width(&q, &value, val_font.clone()) > inner_w * 0.45);
-                    if needs_wrap {
-                        let label_g = layout_wrapped(
-                            &q,
-                            &label,
-                            w::font_semibold(16.0 * s),
-                            steam_skin_settings::COLOR_INFO_LABEL,
-                            inner_w,
-                            2,
-                        );
-                        let val_g = layout_wrapped(
-                            &q,
-                            &value,
-                            val_font,
-                            steam_skin_settings::COLOR_INFO_VALUE,
-                            inner_w,
-                            3,
-                        );
-                        let label_h = label_g.size().y;
-                        let val_h = val_g.size().y;
-                        let h = steam_wrapped_info_row_height(label_h, val_h, s);
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + row_gap;
-                        steam_skin_settings::paint_settings_field_card(&q, r, false, s);
-                        let gap = 6.0 * s;
-                        let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
-                        q.galley(
-                            pos2(r.left() + pad_x, top_y),
-                            label_g,
-                            steam_skin_settings::COLOR_INFO_LABEL,
-                        );
-                        q.galley(
-                            pos2(r.left() + pad_x, top_y + label_h + gap),
-                            val_g,
-                            steam_skin_settings::COLOR_INFO_VALUE,
-                        );
-                    } else {
-                        let h = (steam_skin_settings::STANDARD_ROW_HEIGHT * s)
-                            .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + row_gap;
-                        steam_skin_settings::paint_settings_value_row(&q, r, &label, None, &value, false);
-                    }
-                    continue;
-                }
-                let (info_label_col, info_val_col, info_bg, info_rad) =
-                    (f.t.text_dim, f.t.text, f.t.surface.gamma_multiply(0.55), paint::radius(14.0 * s));
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), info_label_col, (width * 0.54 - 24.0 * s).max(60.0), 2);
-                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 3);
-                let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
-                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + row_gap;
-                q.rect_filled(r, info_rad, info_bg);
-                q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, info_label_col);
-                let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
-                q.galley(vr.min, val_g, info_val_col);
-            }
-            Row::StorageBar { label, detail, segments } => {
-                let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + row_gap;
-                let (lbl_col, dim_col) = if steam_skin {
-                    steam_skin_settings::paint_settings_field_card(&q, r, false, s);
-                    (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
-                } else {
-                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
-                    (f.t.text, f.t.text_dim)
-                };
-                let pad_x = 18.0 * s;
-                let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                paint::line(
-                    &q,
-                    pos2(r.left() + pad_x, r.top() + 22.0 * s),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    w::font_semibold(18.0 * s),
-                    lbl_col,
-                    inner_w,
-                );
-                let bar_rect = Rect::from_min_size(
-                    pos2(r.left() + pad_x, r.top() + 44.0 * s),
-                    vec2(inner_w, (16.0 * s).max(10.0)),
-                );
-                steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
-                paint::line(
-                    &q,
-                    pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
-                    Align2::LEFT_CENTER,
-                    &detail,
-                    w::font(14.5 * s),
-                    dim_col,
-                    inner_w,
-                );
-            }
-            Row::ColorPreview { params, hdr_bypass } => {
-                let h = (76.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + row_gap;
-                if steam_skin {
-                    steam_skin_settings::paint_settings_field_card(&q, r, false, s);
-                } else {
-                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
-                }
-                let swatch_rect = Rect::from_min_size(
-                    pos2(r.left() + 18.0 * s, r.top() + 14.0 * s),
-                    vec2((r.width() - 36.0 * s).max(40.0), (r.height() - 28.0 * s).max(20.0)),
-                );
-                super::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
-            }
-            Row::Toggle { key, label, note, on, enabled, act } => {
-                let (label_col, note_col) = if steam_skin {
-                    let secondary = steam_skin_settings::COLOR_SETTING_SECONDARY;
-                    (if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { secondary }, secondary)
-                } else {
-                    (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
-                };
-                // Keep each original note on focus, in expanded view or for a disabled control.
-                let brief = security_grouped && !security_more_open && enabled
-                    && matches!(key.as_str(), "sec-pin-wake" | "sec-pin-desktop")
-                    && bp.focus.current != Some(Id::unique(("bp-set-row", section, key.as_str())));
-                let note_geometry = !brief && !note.is_empty();
-                let room = if steam_skin {
-                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
-                    steam_skin_settings::settings_toggle_geometry(bounds, control_scale, note_geometry).label.width().max(1.0)
-                } else {
-                    (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
-                };
-                let label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, 2);
-                let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, 3));
-                let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
-                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + row_gap;
-                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                if steam_skin {
-                    let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
-                    if enabled {
-                        let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
-                        let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
-                        primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
-                    } else {
-                        steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
-                    }
-                    steam_skin_settings::paint_settings_toggle_text(
-                        &q, geom.label, label_g, note_g, (label_col, note_col), s,
-                    );
-                } else {
-                    let text_x = shown.left() + 24.0 * s;
-                    let right = shown.right() - 24.0 * s;
-                    let track = Rect::from_center_size(
-                        pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s),
-                    );
-                    let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
-                    let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
-                    let fill = if enabled {
-                        w::mix(f.t.raised, f.t.accent, k)
-                    } else {
-                        f.t.raised.gamma_multiply(0.5)
-                    };
-                    q.rect_filled(track, paint::radius(18.0 * s), fill);
-                    q.circle_filled(
-                        pos2(track.left() + 18.0 * s + k * 32.0 * s, track.center().y),
-                        13.0 * s,
-                        if enabled { Color32::WHITE } else { f.t.text_faint },
-                    );
-                    let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
-                    let label_y = shown.center().y - total_h * 0.5;
-                    q.galley(pos2(text_x, label_y), label_g, label_col);
-                    if let Some(ng) = note_g {
-                        q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
-                    }
-                }
-                route_settings_action(
-                    &mut picked, f.actions, hit.activated, (!enabled).then_some(note.as_str()), act,
-                );
-            }
-            Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
-                let appearance = dropdowns::ChoicePresentation {
-                    reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
-                    section, x, width, control_scale, row_gap, row_clip, s, dir,
-                    field_label_font: &field_label_font, field_note_font: &field_note_font,
-                };
-                // Only retain a static title when QA is enabled; never clone a live value.
-                let qa_title = paint::qa_choice_label(&label);
-                let entry = dropdowns::ChoiceEntry {
-                    key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
-                };
-                let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
-                    field_height, |bp, key, rect| register_row(bp, &child, &mut rendered_rows,
-                        &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or("")));
-                y = next_y;
-                if next_step.is_some() { picked_step = next_step; }
-            }
-            Row::Button { key, icon, label, danger, checked, act } => {
-                if gap7_screen && let Some(style) = gap_style
-                    && matches!(key.as_str(), "manage-hidden-games" | "library-activate") {
-                    let u = style.unit;
-                    let h = (122.0 * u).max(paint::MIN_HIT_TARGET_PX);
-                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                    let (pad, cw, ch) = gap7::action(width, h, u);
-                    let button = Rect::from_center_size(pos2(r.right()-pad-cw/2.0, r.center().y), vec2(cw,ch));
-                    let hidden = key == "manage-hidden-games";
-                    let cta = if hidden { t!("Manage") } else { t!("Add a game") };
-                    let title = if hidden {
-                        let owner = f.app.state.steam_id;
-                        let n = super::screens::with_library(f.app, f.actions, |lib, cx|
-                            lib.managed_hidden(owner, cx.state.steam_id).map(|set| set.len())).flatten();
-                        n.map(|n| format!("{} · {n}", t!("Hidden Games"))).unwrap_or_else(|| label.clone())
-                    } else { label };
-                    paint::line(&q, pos2(r.left()+26.0*u,r.center().y), Align2::LEFT_CENTER, &title,
-                        w::font_medium(30.0*u), Color32::WHITE, (button.left()-r.left()-52.0*u).max(1.0));
-                    q.rect_filled(button, paint::radius(4.0*u),
-                        if hit.focused { Color32::WHITE } else { Color32::from_rgb(68,70,77) });
-                    paint::line(&q, button.center(), Align2::CENTER_CENTER, cta, w::font_medium(28.0*u),
-                        if hit.focused { Color32::from_rgb(14,20,27) } else { Color32::WHITE }, button.width()-12.0*u);
-                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
-                    y = r.bottom()+row_gap;
-                    continue;
-                }
-                if let Some((style, group)) = gap_style.zip(gap_group).filter(|(_, group)| group.key() == key) {
-                    let closed = group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]);
-                    if group == gap1a::Group::Remote {
-                        let (row, button) = style.remote_help_bounds(pos2(x, y), width);
-                        let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row, &label);
-                        style.paint_remote_help(&q, row, button, closed, hit.focused);
-                        route_settings_action(&mut picked, f.actions, hit.activated, None, act);
-                        y = row.bottom() + row_gap;
-                        continue;
-                    }
-                    let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
-                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                    style.paint_group(&q, r, &label, closed, hit.focused);
-                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
-                    y = r.bottom() + row_gap;
-                    continue;
-                }
-                let c = if steam_skin {
-                    if danger { steam_skin_settings::COLOR_SETTING_DANGER } else { steam_skin_settings::COLOR_SETTING_LABEL }
-                } else if danger {
-                    f.t.danger
-                } else {
-                    f.t.text
-                };
-                if (gap18_inventory && !gap18_advanced && key == gap18_inventory::ADVANCED)
-                    || (!gap18_inventory && steam_controller_advanced_heading(controller_inventory, &key)) {
-                    // Advance the normal scroll cursor before registering the
-                    // original action, never adding a focus stop or a second button.
-                    let heading = if gap18_inventory {
-                        steam_controller_heading_rect(pos2(x, y), width, control_scale, true)
-                    } else {
-                        steam_controller_advanced_heading_rect(pos2(x, y), width, control_scale, visible_controller_cards)
-                    };
-                    paint_steam_controller_heading(&q, heading, t!("Advanced Settings"),
-                        None, control_scale);
-                    y = heading.bottom();
-                }
-                let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
-                    // The real global route previews templates; do not promise a desktop editor.
-                    Some((t!("Button layout"), t!("View")))
-                } else if controller_inventory {
-                    gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
-                } else if steam_skin && section == DISPLAY {
-                    display_color_labels(&key, &label)
-                } else {
-                    None
-                };
-                let gap18_unit = reference.filter(|_| controller_inventory).map(|style| style.unit);
-                let action_field = |rect: Rect| {
-                    let mut field = gap18_inventory_field(rect, control_scale, gap18_unit)?;
-                    if gap18_inventory && icon.is_empty() {
-                        field.title.min.x = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), control_scale);
-                    }
-                    Some(field)
-                };
-                if let Some((title, button)) = affordance
-                    && let Some(field) = action_field(Rect::from_min_size(
-                        pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale)),
-                    ))
-                {
-                    let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
-                    let h = settings_action_card_height(label_g.size().y, control_scale);
-                    let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                    y += h + row_gap;
-                    let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                    if let Some(field) = action_field(shown) {
-                        paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
-                    }
-                    // The right button is paint only; the existing row owns
-                    // the one semantic focus, click and activation path.
-                    route_settings_action(&mut picked, f.actions, hit.activated, None, act);
-                    continue;
-                }
-                let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
-                let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, 2);
-                let h = field_height(label_g.size().y, 0.0, false);
-                let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                y += h + row_gap;
-                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                let pad = if steam_skin {
-                    steam_skin_settings::settings_field_inset(shown.width(), s)
-                } else {
-                    24.0 * s
-                };
-                let text_x = shown.left() + pad;
-                let right = shown.right() - pad;
-                q.text(pos2(text_x + 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icon, w::font(25.0 * s), c);
-                q.galley(pos2(text_x + 48.0 * s, shown.center().y - label_g.size().y * 0.5), label_g, c);
-                if checked {
-                    let check_col = if steam_skin {
-                        if hit.focused {
-                            steam_skin_settings::COLOR_SETTING_LABEL
-                        } else {
-                            steam_skin_settings::COLOR_SETTING_VALUE
-                        }
-                    } else {
-                        f.t.accent
-                    };
-                    q.text(pos2(right - 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(25.0 * s), check_col);
-                }
-                route_settings_action(&mut picked, f.actions, hit.activated, None, act);
-            }
-        }
-    }
+    let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
+        SettingsRowPass {
+            area, rows_top, x, width, header_scrolls, reduced_motion,
+            steam_skin, steam_launcher, reference, gap_style, gap_group,
+            gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
+            gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
+            gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
+            dir,
+        }.render(bp, ui, f, list_rows);
     // Keep the existing Settings scroll endpoints and do not replay background
     // input on the picker open/dismiss frame.
     if skin_overlay || settings_dropdown_open(bp) {
@@ -2030,7 +1476,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         bp.settings.root_rendered = true;
         bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
     }
-    let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
     let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
     let wheel = if ui.rect_contains_pointer(area) {
         ui.input(|i| i.smooth_scroll_delta.y)

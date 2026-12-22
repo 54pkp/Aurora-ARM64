@@ -19,6 +19,47 @@ mod cloud_policy;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 mod cart_scope;
+pub use cart_scope::{Decision, TransactionKind};
+
+/// One-shot local review. Approval reports a decision; it does not place an order.
+pub struct TransactionReview {
+    prompt: std::sync::Arc<()>,
+    ticket: std::sync::Arc<()>,
+    pub default: Decision,
+}
+
+enum ReviewRequest {
+    Open { kind: TransactionKind, owner: SteamId, currency: Option<i32>, ticket: std::sync::Arc<()>,
+           reply: tokio::sync::oneshot::Sender<TransactionReview> },
+    Answer { review: TransactionReview, choice: Decision,
+             reply: tokio::sync::oneshot::Sender<Option<TransactionKind>> },
+}
+
+impl crate::Client {
+    fn queue_transaction_review(&self, ticket: std::sync::Arc<()>, request: ReviewRequest) -> bool {
+        let crate::ClientTx::Engine(tx, inbox) = &self.tx else { return false };
+        // The engine consumes the typed envelope before dispatching its read-only carrier.
+        let mut queued = Queued::new(Command::LoadCart { ticket }, inbox);
+        queued.transaction_review = Some(request);
+        tx.send(queued).is_ok()
+    }
+
+    /// Start a review bound to the caller's observed owner, wallet and live cart ticket.
+    pub async fn review_transaction(&self, kind: TransactionKind, owner: SteamId, currency: Option<i32>,
+        ticket: std::sync::Arc<()>) -> Option<TransactionReview> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if !self.queue_transaction_review(ticket.clone(), ReviewRequest::Open { kind, owner, currency, ticket, reply }) { return None; }
+        rx.await.ok()
+    }
+
+    /// Consumes the review; stale, cancelled and disconnected answers never grant approval.
+    pub async fn answer_transaction_review(&self, review: TransactionReview, choice: Decision) -> Option<TransactionKind> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if !self.queue_transaction_review(review.ticket.clone(), ReviewRequest::Answer { review, choice, reply }) { return None; }
+        rx.await.ok().flatten()
+    }
+}
+
 mod inventory_scope;
 mod review_scope;
 mod friend_join;
@@ -335,6 +376,7 @@ fn pause_or_wake_queued_before_a_same_app_replacement_is_stale() {
 // Stamp before enqueueing. A StopGame already waiting in the channel
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
+    transaction_review: Option<ReviewRequest>,
     command: Command,
     // None means the original public manual command. Never infer Sleep from it.
     sleep: Option<crate::SleepGrant>,
@@ -368,6 +410,7 @@ impl Queued {
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
         Self {
+            transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             command,
             sleep: None,
@@ -2415,6 +2458,8 @@ fn notification_read_cannot_follow_an_old_inbox() {
     assert!(!state.notification_live());
 }
 
+type SaleAssetSnapshot = std::sync::Arc<std::sync::OnceLock<HashMap<u64, (String, Option<f64>, u64)>>>;
+
 /// Data the online loop keeps between messages.
 struct Online {
     handoffs: Handoffs,
@@ -2479,7 +2524,10 @@ struct Online {
     concurrency: u32,
     refresh_token: String,
     /// Short-lived web token for steamcommunity.com (memory only).
-    web: crate::market::WebCache,
+    web: crate::market::OwnedWebCache,
+    // Replace the cell at request time. A stale async reply can fill only its old cell.
+    sale_assets: HashMap<(AppId, u64), SaleAssetSnapshot>,
+    sale_rules: HashMap<(AppId, String), std::sync::Arc<std::sync::OnceLock<model::fees::Rules>>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
     // A reconnect can retain the login and app while replacing the connection.
@@ -3052,6 +3100,8 @@ async fn online(
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
         web: Default::default(),
+        sale_assets: Default::default(),
+        sale_rules: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
@@ -3455,6 +3505,7 @@ async fn online(
         let mut join_scope = None;
         let mut cloud_revision = 0;
         let mut chat_attempt = None;
+        let mut transaction_review = None;
         let mut sleep_grant = None;
         let mut social_order = None;
         let mut cloud_review = None;
@@ -3478,6 +3529,7 @@ async fn online(
             },
             cmd = cmds.recv() => match cmd.map(|item| {
                 cloud_revision = item.cloud_revision;
+                transaction_review = item.transaction_review;
                 sleep_grant = item.sleep;
                 chat_attempt = item.chat;
                 social_order = item.social_order;
@@ -3489,6 +3541,11 @@ async fn online(
                 None => {
                     st.record_active_unconnected_play();
                     return Ok("Shutting down".into());
+                }
+                Some(_) if transaction_review.is_some() => {
+                    if let Some(request) = transaction_review.take() {
+                        st.cart.review(st.me, st.link, st.wallet_currency, request);
+                    }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
@@ -5661,6 +5718,8 @@ impl Online {
                 let currency = (w.has_wallet() && w.currency() > 0).then_some(w.currency());
                 let changed = currency != self.wallet_currency;
                 if changed {
+                    self.cart.invalidate_review();
+                    self.sale_rules.clear();
                     self.wallet_currency = currency;
                     self.quote_events = currency.filter(|c| crate::market::known_currency(*c))
                         .map(|_| login_events::LoginEvents::new(sink));
@@ -6475,8 +6534,13 @@ impl Online {
         });
     }
 
-    fn load_inventory(&self, steam_id: SteamId, app_id: AppId, context_id: u64, language: String, sink: &Sink) {
+    fn load_inventory(&mut self, steam_id: SteamId, app_id: AppId, context_id: u64, language: String, sink: &Sink) {
         let (conn, sink) = (self.conn.clone(), sink.clone());
+        let evidence = (steam_id == self.me && self.link == Link::Online).then(|| {
+            let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+            self.sale_assets.insert((app_id, context_id), cell.clone());
+            cell
+        });
         tokio::spawn(async move {
             let mut inv = model::Inventory { steam_id, app_id, context_id, ..Default::default() };
             let mut start = None;
@@ -6518,6 +6582,10 @@ impl Online {
             }
             if inv.total == 0 {
                 inv.total = inv.items.len() as u32;
+            }
+            if let Some(cell) = evidence.filter(|_| inv.error.is_none()) {
+                let _ = cell.set(inv.items.iter().filter(|i| i.marketable && !i.market_hash_name.is_empty())
+                    .map(|i| (i.asset_id, (i.market_hash_name.clone(), i.market_fee, i.amount))).collect());
             }
             sink(Event::Inventory(inv));
         });
@@ -6575,18 +6643,36 @@ impl Online {
         });
     }
 
-    fn market_price(&self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool) {
+    fn market_price(&mut self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool) {
         let Some(scope) = &self.quote_events else { return };
         if self.link != Link::Online || self.wallet_currency != Some(currency) {
             return;
         }
+        let evidence = full.then(|| {
+            let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+            self.sale_rules.insert((app_id, hash_name.clone()), cell.clone());
+            cell
+        });
         self.with_web(&scope.events, move |web, sink| async move {
             let result = crate::market::price(web.as_deref().ok(), app_id, &hash_name, currency, &country, full).await;
+            if let (Some(cell), Ok(quote)) = (evidence, &result) {
+                if let Some(rules) = quote.fee_rules.filter(|_| quote.currency == currency) { let _ = cell.set(rules); }
+            }
             sink(Event::MarketPrice { app_id, hash_name, full, result });
         });
     }
 
     fn sell_item(&mut self, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64, sink: &Sink) {
+        let permitted = self.sale_assets.get(&(app_id, context_id)).and_then(|cell| cell.get())
+            .and_then(|assets| assets.get(&asset_id)).is_some_and(|(name, item_rate, available)| {
+                let rules = self.sale_rules.get(&(app_id, name.clone())).and_then(|cell| cell.get());
+                amount > 0 && amount <= *available && receive > 0 && receive <= i32::MAX as u64
+                    && crate::market::wallet_fee_rate(self.wallet_currency, rules, *item_rate).is_ok()
+            });
+        if !permitted {
+            sink(Event::ItemListed { app_id, context_id, asset_id, result: Err("Current market fee quote unavailable".into()) });
+            return;
+        }
         self.with_inventory(true, sink, move |web, sink| async move {
             let result = match web {
                 Ok(w) => crate::market::sell(&w, app_id, context_id, asset_id, amount, receive).await,
@@ -7955,6 +8041,9 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.web = Default::default();
+        self.sale_rules.clear();
+        self.sale_assets.clear();
         self.quote_events = None;
         self.wallet_currency = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8530,6 +8619,10 @@ fn cart_lines(cart: Option<proto::webui::AccountCartContents>) -> Vec<model::Car
 }
 
 fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model::InventoryItem {
+    let raw_rate = d.market_fee();
+    let market_fee = raw_rate.parse::<f64>().ok().filter(|rate| (0.0..=1.0).contains(rate));
+    // Only an omitted override permits using the wallet default.
+    let valid_rate = raw_rate.is_empty() || market_fee.is_some();
     let color = |c: &str| Some(c.trim_start_matches('#').to_string()).filter(|c| !c.is_empty());
     model::InventoryItem {
         asset_id: a.assetid(),
@@ -8542,7 +8635,7 @@ fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model:
         icon: d.icon_url().to_string(),
         icon_large: Some(d.icon_url_large().to_string()).filter(|s| !s.is_empty()),
         tradable: d.tradable(),
-        marketable: d.marketable(),
+        marketable: d.marketable() && valid_rate,
         market_hash_name: d.market_hash_name().to_string(),
         description: d.descriptions.iter().filter(|l| !l.value().trim().is_empty()).map(|l| (l.value().to_string(), color(l.color()))).collect(),
         tags: d
@@ -8560,7 +8653,7 @@ fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model:
         trade_hold_days: d.market_tradable_restriction().max(0) as u32,
         market_hold_days: d.market_marketable_restriction().max(0) as u32,
         commodity: d.commodity(),
-        market_fee: d.market_fee().parse().ok(),
+        market_fee,
         card_set: card_set(d.tags.iter().map(|t| (t.category(), t.internal_name())), d.market_hash_name()),
     }
 }

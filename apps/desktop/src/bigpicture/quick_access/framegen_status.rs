@@ -233,7 +233,7 @@ pub(super) struct LayerReport {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
+pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
     let (app, revision) = launch;
     if app == 0 || raw.len() > 128 * 1024 { return None; }
     let report: serde_json::Value = serde_json::from_slice(raw).ok()?;
@@ -261,11 +261,21 @@ impl FrameGenSnapshot {
     pub(super) fn measured_for(
         &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
-        let required = launch?;
+        let required = launch.filter(|(app, _)| *app != 0)?;
         let (recorded, report) = self.report?;
         (self.launch == Some(required) && report.launch == required
-            && now.duration_since(recorded).ok()? <= std::time::Duration::from_secs(5))
+            && now.duration_since(recorded).ok()? <= HUD_MAX_AGE)
             .then_some(report)
+    }
+
+    /// Expiration is destructive: a clock correction or return to an old
+    /// scope cannot resurrect a sample that the UI already rejected.
+    pub(super) fn take_current_readout(
+        &mut self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
+    ) -> Option<LayerReport> {
+        let current = self.measured_for(launch, now);
+        if current.is_none() { self.report = None; }
+        current
     }
 }
 
@@ -277,7 +287,7 @@ pub(super) fn read_layer_report(
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     // Anchor both opens on file descriptors, do not follow links, and never
     // read pipes/devices or a sample written by another user or launch.
@@ -296,7 +306,7 @@ pub(super) fn read_layer_report(
     let m = file.metadata().ok()?;
     let when = m.modified().ok()?;
     if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > 128 * 1024
-        || when < since || SystemTime::now().duration_since(when).ok()? > Duration::from_secs(5)
+        || when < since || SystemTime::now().duration_since(when).ok()? > HUD_MAX_AGE
     { return None; }
     let mut raw = Vec::new();
     file.take(128 * 1024 + 1).read_to_end(&mut raw).ok()?;
@@ -732,6 +742,27 @@ mod tests {
         let (all, lsfg) = probe_user_layers(Some(home), Some);
         assert_eq!(all.len(), 6);
         assert!(lsfg.unwrap().ends_with("VkLayer_LSFGVK_ARM64_frame_generation.json"));
+    }
+
+    #[test]
+    fn s05_09_stale_layer_report_clears_on_game_switch_or_exit() {
+        use std::time::{Duration, SystemTime};
+        let key = (7, 3);
+        let bytes = br#"{"app_id":"7","launch_revision":3,"fg_active":true,"native_fps":41,"output_fps":81}"#;
+        let r = parse_layer_report(bytes, key).unwrap();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let sample = || FrameGenSnapshot { launch: Some(key), report: Some((at, r)), ..Default::default() };
+        let mut live = sample();
+        assert_eq!(live.take_current_readout(Some(key), at + HUD_MAX_AGE), Some(r));
+        for (next, now) in [(Some((8, 3)), at), (Some((7, 4)), at), (None, at),
+            (Some(key), at - Duration::from_millis(1)), (Some(key), at + HUD_MAX_AGE + Duration::from_millis(1))] {
+            let mut snap = sample();
+            assert_eq!(snap.take_current_readout(next, now), None);
+            assert!(snap.report.is_none());
+            assert_eq!(snap.take_current_readout(Some(key), at), None);
+        }
+        assert_eq!(parse_layer_report(bytes, (8, 3)), None);
+        assert_eq!(parse_layer_report(bytes, (7, 4)), None);
     }
 
     #[test]

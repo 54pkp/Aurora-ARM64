@@ -2409,7 +2409,9 @@ mod tests {
         modal.revalidate(9, 17, true, |_| false, None, None, |_| Some(&current));
         assert_eq!(modal.focused(), Some(Cancel));
         modal.handle_press(Press::Move(Dir::Right), 9);
+        assert_eq!(modal.focused(), Some(Cancel));
         assert_eq!(modal.handle_press(Press::A, 9), None);
+        modal.handle_press(Press::Move(Dir::Right), 10);
         assert_eq!(modal.handle_press(Press::A, 10), Some(KeepLocalUpload));
     }
 

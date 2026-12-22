@@ -225,6 +225,7 @@ pub(crate) enum ReadoutKind {
     Battery,
     NativeFps,
     OutputFps,
+    FrameGeneration,
     Compositor,
     DirectScanout,
 }
@@ -256,6 +257,7 @@ pub(crate) fn draw_readout(
         K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
         K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
         K::Battery => (icons::LIGHTNING, t!("Battery")),
+        K::FrameGeneration => (icons::SPARKLE, crate::bigpicture::quick_access::framegen_status::framegen_row_label()),
         K::NativeFps => (icons::CHART_BAR, t!("Native FPS")),
         K::OutputFps => (icons::CHART_BAR, t!("Output FPS")),
         K::Compositor => (icons::STACK, t!("Compositor")),

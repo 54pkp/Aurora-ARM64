@@ -8,9 +8,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Reply = Result<Vec<model::CartLine>, ()>;
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TransactionKind {
+pub enum TransactionKind {
     Cart,
     Purchase,
     Wallet,
@@ -18,15 +17,13 @@ pub(super) enum TransactionKind {
     Refund,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Decision {
+pub enum Decision {
     #[default]
     Cancel,
     Confirm,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Decision {
     pub(super) fn from_buttons(confirm: bool, cancel: bool) -> Self {
         if confirm && !cancel {
@@ -37,17 +34,16 @@ impl Decision {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone)]
 pub(super) struct PreConfirm {
     kind: TransactionKind,
     owner: SteamId,
     ticket: Arc<()>,
     currency: Option<i32>,
+    prompt: Arc<()>,
     default_decision: Decision,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl PreConfirm {
     pub(super) fn open(
         kind: TransactionKind,
@@ -68,6 +64,7 @@ impl PreConfirm {
             owner,
             ticket,
             currency,
+            prompt: Arc::new(()),
             default_decision: Decision::default(),
         })
     }
@@ -146,7 +143,6 @@ impl Scope {
         true
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn begin_preconfirm(
         &mut self,
         kind: TransactionKind,
@@ -167,7 +163,6 @@ impl Scope {
         self.preconfirm.is_some()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn resolve_preconfirm(
         &mut self,
         owner: SteamId,
@@ -181,6 +176,30 @@ impl Scope {
             _ => None,
         };
         PreConfirm::resolve(&mut self.preconfirm, owner, link, live, currency, confirm, cancel)
+    }
+
+    pub(super) fn invalidate_review(&mut self) {
+        self.preconfirm = None;
+    }
+
+    pub(super) fn review(&mut self, owner: SteamId, link: Link, currency: Option<i32>, req: super::ReviewRequest) {
+        use super::{ReviewRequest, TransactionReview};
+        match req {
+            ReviewRequest::Open { kind, owner: expected, currency: quoted, ticket, reply } => {
+                if expected != owner || quoted != currency
+                    || !self.begin_preconfirm(kind, owner, link, &ticket, currency) { return; }
+                let Some(p) = &self.preconfirm else { return };
+                let review = TransactionReview { prompt: p.prompt.clone(), ticket, default: p.default_decision() };
+                if reply.send(review).is_err() { self.invalidate_review(); }
+            }
+            ReviewRequest::Answer { review, choice, reply } => {
+                // A delayed answer must not consume a newer review, even for the same cart ticket.
+                if !self.preconfirm.as_ref().is_some_and(|p| Arc::ptr_eq(&p.prompt, &review.prompt)) { return; }
+                let result = self.resolve_preconfirm(owner, link, currency,
+                    choice == Decision::Confirm, choice == Decision::Cancel);
+                let _ = reply.send(result);
+            }
+        }
     }
 
     pub(super) async fn next(&mut self) -> Reply {
@@ -307,6 +326,51 @@ mod tests {
         assert!(scope.begin(Link::Online, &fresh, false, &sink));
         scope.finish(Err(()), &sink);
         assert!(matches!(scope.status, Status::Failed(_)));
+    }
+
+    fn open_review(scope: &mut Scope, kind: TransactionKind, ticket: &Arc<()>) -> super::super::TransactionReview {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        scope.review(7, Link::Online, Some(1), super::super::ReviewRequest::Open {
+            kind, owner: 7, currency: Some(1), ticket: ticket.clone(), reply,
+        });
+        rx.try_recv().unwrap()
+    }
+
+    fn answer_review(scope: &mut Scope, review: super::super::TransactionReview, owner: SteamId, link: Link,
+        currency: Option<i32>, choice: Decision) -> Option<TransactionKind> {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        scope.review(owner, link, currency, super::super::ReviewRequest::Answer { review, choice, reply });
+        rx.try_recv().ok().flatten()
+    }
+
+    #[test]
+    fn n02_cart_preconfirm_wired_to_session_defaults_cancel_and_drops_on_disconnect() {
+        let ticket = Arc::new(());
+        let mut s = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+        let first = open_review(&mut s, TransactionKind::Cart, &ticket);
+        let current = open_review(&mut s, TransactionKind::Purchase, &ticket);
+        assert_eq!(current.default, Decision::Cancel);
+        assert_eq!(answer_review(&mut s, first, 7, Link::Online, Some(1), Decision::Confirm), None);
+        let fallback = current.default;
+        assert_eq!(answer_review(&mut s, current, 7, Link::Online, Some(1), fallback), None);
+        let wallet = open_review(&mut s, TransactionKind::Wallet, &ticket);
+        let sink: Sink = Arc::new(|_| {});
+        s.connected(&sink);
+        assert_eq!(answer_review(&mut s, wallet, 7, Link::Online, Some(1), Decision::Confirm), None);
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn n02_gift_and_refund_preconfirm_reject_currency_or_account_mismatch() {
+        let ticket = Arc::new(());
+        let mut s = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+        for kind in [TransactionKind::Gift, TransactionKind::Refund] {
+            for (owner, cur) in [(8, Some(1)), (7, Some(23)), (7, None)] {
+                let prompt = open_review(&mut s, kind, &ticket);
+                assert_eq!(answer_review(&mut s, prompt, owner, Link::Online, cur, Decision::Confirm), None);
+                assert!(s.preconfirm.is_none() && s.pending.is_none());
+            }
+        }
     }
 
     #[test]

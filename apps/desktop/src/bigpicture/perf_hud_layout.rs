@@ -516,8 +516,9 @@ impl PerfHudSnapshot {
     }
 
     pub(crate) fn sanitized_framegen_fps(&self) -> Option<f32> {
-        self.framegen_output_fps
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 9999.0)
+        // A measured zero is not an absent observation (and never a reason
+        // to substitute the other rate).
+        sanitize_non_negative(self.framegen_output_fps, 9999.0)
     }
 
     pub(crate) fn sanitized_frametime_ms(&self) -> Option<f32> {
@@ -831,12 +832,13 @@ fn layout_with_pack(
         PerfOverlayLevel::Off => return None,
         PerfOverlayLevel::FpsOnly => {
             let mut segs = vec![native_seg];
-            let width = if let Some(fg) = framegen_seg {
-                segs.push(fg);
-                (260.0 * scale).round()
-            } else {
-                (142.0 * scale).round()
-            };
+            if let Some(fg) = framegen_seg { segs.push(fg); }
+            // Keep the native-only pill unchanged. When a layer or a plane
+            // is measured, show the independent panel state, never infer it.
+            if framegen_fps.is_some() || snapshot.direct_scanout.is_some() {
+                segs.push(scanout());
+            }
+            let width = (match segs.len() { 1 => 142.0, 2 => 288.0, _ => 420.0 } * scale).round();
             let height = (row_h + 2.0 * pad_y).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
             let content = panel.shrink2(vec2(pad_x, pad_y));
@@ -846,6 +848,9 @@ fn layout_with_pack(
             let mut segs = vec![native_seg];
             if let Some(fg) = framegen_seg {
                 segs.push(fg);
+            }
+            if framegen_fps.is_some() || snapshot.direct_scanout.is_some() {
+                segs.push(scanout());
             }
             segs.push(ft_seg);
             segs.push(cpu_seg);
@@ -873,11 +878,12 @@ fn layout_with_pack(
             (vec![HudRow { segments: segs }], panel, content, spark_rect)
         }
         PerfOverlayLevel::DetailVertical => {
-            let mut rows = Vec::with_capacity(5);
+            let mut rows = Vec::with_capacity(7);
             rows.push(HudRow::pair(native_seg, ft_seg));
-            rows.push(HudRow::pair(framegen_seg.unwrap_or_else(|| HudSegment::new(
-                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted)), counter()));
+            rows.push(HudRow::single(framegen_seg.unwrap_or_else(|| HudSegment::new(
+                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
+            rows.push(HudRow::single(counter()));
             rows.push(HudRow::single(cpu_seg));
             rows.push(HudRow::single(gpu_seg));
             rows.push(HudRow::single(HudSegment::new(
@@ -901,11 +907,12 @@ fn layout_with_pack(
             (rows, panel, content, spark_rect)
         }
         PerfOverlayLevel::FullVertical => {
-            let mut rows = Vec::with_capacity(9);
+            let mut rows = Vec::with_capacity(11);
             rows.push(HudRow::pair(native_seg, ft_seg));
-            rows.push(HudRow::pair(framegen_seg.unwrap_or_else(|| HudSegment::new(
-                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted)), counter()));
+            rows.push(HudRow::single(framegen_seg.unwrap_or_else(|| HudSegment::new(
+                label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
+            rows.push(HudRow::single(counter()));
             let ft_summary = match snapshot.frametime_history.stats() {
                 Some(st) => format!("{:.1}/{:.1}/{:.1} ms", st.min_ms, st.avg_ms, st.max_ms),
                 None => MISSING_METRIC.to_string(),
@@ -1008,7 +1015,7 @@ pub(crate) fn paint_perf_hud(
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
-    let enriched = (level >= PerfOverlayLevel::DetailVertical).then(|| visible_hud_observation(ctx, client::pads::active_game_app_id())).flatten()
+    let enriched = visible_hud_observation(ctx, client::pads::active_game_app_id())
         .map(|observed| {
             let mut s = snapshot.clone();
             if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
@@ -1052,6 +1059,20 @@ pub(crate) fn paint_perf_hud_current_locale(
     paint_perf_hud(ctx, level, snapshot, corner, HudLocale::current())
 }
 
+/// Measure the actual localized glyphs and every inter-segment gap. Remeasure
+/// after resizing: hinting can round glyph advances differently at a new size.
+fn fit_hud_row(mut font: FontId, mut gap: f32, width: f32, measure: impl Fn(&FontId, f32) -> f32) -> (FontId, f32) {
+    let room = (width - 2.0).max(0.0);
+    for _ in 0..4 {
+        let needed = measure(&font, gap);
+        if needed <= room || needed <= 0.0 { break; }
+        let ratio = (room / needed).clamp(0.01, 1.0);
+        font.size *= ratio;
+        gap *= ratio;
+    }
+    (font, gap)
+}
+
 fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
     let scale = if layout.scale.is_finite() {
         layout.scale.clamp(0.5, 3.0)
@@ -1079,20 +1100,12 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
         if let Some(row) = layout.rows.first() {
             let mut cursor_x = layout.content_rect.left();
             let cy = layout.content_rect.center().y;
-            let mut sep_gap = (14.0 * layout.scale).round();
-            let mut font = font.clone();
-            // On a narrow screen reserve space for the complete final battery
-            // group instead of clipping its NBSP unit or its pack temperature.
-            if text_clip.width() < 1000.0 * layout.scale {
-                let row_text = row.segments.iter().map(|seg| format!("{} {}", seg.label, seg.value))
-                    .collect::<Vec<_>>().join("|");
-                let glyph_width = clipped.layout_no_wrap(row_text, font.clone(), label_color).size().x;
-                let gaps = row.segments.len().saturating_mul(2).saturating_sub(1) as f32;
-                let fit = ((text_clip.width() - 2.0) / (glyph_width + gaps * sep_gap * 0.6).max(1.0))
-                    .clamp(0.01, 1.0);
-                font.size *= fit;
-                sep_gap *= fit;
-            }
+            let (font, sep_gap) = fit_hud_row(font.clone(), (14.0 * layout.scale).round(),
+                text_clip.width(), |font, gap| {
+                    let measure = |s: String| clipped.layout_no_wrap(s, font.clone(), label_color).size().x;
+                    let groups: f32 = row.segments.iter().map(|s| measure(format!("{} ", s.label)) + measure(s.value.clone())).sum();
+                    groups + row.segments.len().saturating_sub(1) as f32 * (measure("|".into()) + 1.2 * gap)
+                });
             for (idx, seg) in row.segments.iter().enumerate() {
                 if idx > 0 {
                     let sep_galley = clipped.layout_no_wrap("|".to_string(), font.clone(), Color32::from_white_alpha(55));
@@ -1122,6 +1135,17 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
         let clipped = p.with_clip_rect(layout.content_rect);
         for (row_idx, row) in layout.rows.iter().enumerate() {
             let cy = layout.content_rect.top() + row_h * (row_idx as f32 + 0.5);
+            let (font, gap) = fit_hud_row(font.clone(), (10.0 * layout.scale).round(),
+                layout.content_rect.width(), |font, gap| {
+                    let measure = |s: String| clipped.layout_no_wrap(s, font.clone(), label_color).size().x;
+                    if row.segments.len() == 1 {
+                        let s = &row.segments[0];
+                        measure(s.label.clone()) + gap + measure(s.value.clone())
+                    } else {
+                        row.segments.iter().map(|s| measure(format!("{} ", s.label)) + measure(s.value.clone())).sum::<f32>()
+                            + row.segments.len().saturating_sub(1) as f32 * gap
+                    }
+                });
             if row.segments.len() == 1 {
                 let seg = &row.segments[0];
                 clipped.text(
@@ -1140,7 +1164,6 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
                 );
             } else {
                 let mut cursor_x = layout.content_rect.left();
-                let gap = (10.0 * layout.scale).round();
                 for seg in &row.segments {
                     let lbl_text = format!("{} ", seg.label);
                     let lbl_w = clipped.layout_no_wrap(lbl_text.clone(), font.clone(), label_color).size().x;
@@ -1391,6 +1414,57 @@ mod tests {
             let missing = show(&PerfHudSnapshot { native_fps: Some(42.0), scanout_mode: Some("In-Game Hook".into()),
                 ..Default::default() });
             for v in ["Output FPS --", "Generated frames --", "Direct scanout --"] { assert!(missing.contains(v), "{missing}"); }
+        }
+    }
+
+    #[test]
+    fn p06d_05_hud_layout_separates_native_and_generated_rates_without_overlap() {
+        let mut snap = sample_snapshot();
+        snap.native_fps = Some(41.0);
+        snap.framegen_output_fps = Some(0.0);
+        assert_eq!(snap.sanitized_framegen_fps(), Some(0.0));
+        assert_eq!(snap.sanitized_native_fps(), Some(41.0));
+        snap.framegen_output_fps = Some(83.0);
+        snap.generated_frames = Some(u64::MAX);
+        snap.direct_scanout = Some(true);
+        let levels = [PerfOverlayLevel::FpsOnly, PerfOverlayLevel::HorizontalBar,
+            PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical];
+        for screen in [vec2(640.0, 360.0), vec2(1280.0, 720.0)] {
+            for locale in [HudLocale::En, HudLocale::from_lang(i18n::Lang::French), HudLocale::ZhCn] {
+                let l = labels_for(locale);
+                let direct = label_for!(locale.lang(), t!("Direct scanout"));
+                let yes = label_for!(locale.lang(), t!("Yes"));
+                let expected = [l.native_fps, "41", l.framegen_fps, "83", direct, yes];
+                for level in levels {
+                    let vp = Rect::from_min_size(Pos2::ZERO, screen);
+                    let layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, locale).unwrap();
+                    let ctx = egui::Context::default();
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() },
+                        |ui| paint_layout_contents(ui, &layout, &snap));
+                    output.textures_delta.clear();
+                    let mut seen = Vec::new();
+                    for clipped in &output.shapes {
+                        if let Shape::Text(text) = &clipped.shape {
+                            let label = text.galley.text().trim();
+                            if !expected.contains(&label) { continue; }
+                            let rect = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(!text.galley.elided && clipped.clip_rect.expand(1.0).contains_rect(rect),
+                                "{level:?}/{locale:?}: clipped {label:?}");
+                            if let Some(spark) = layout.sparkline_rect {
+                                assert!(!spark.intersect(rect).is_positive(), "plot overlaps {label:?}");
+                            }
+                            for (_, previous) in &seen {
+                                let overlap = rect.intersect(*previous);
+                                assert!(overlap.width() <= 1.0 || overlap.height() <= 1.0,
+                                    "{level:?}/{locale:?}: overlap at {label:?}");
+                            }
+                            seen.push((label, rect));
+                        }
+                    }
+                    assert!(expected.iter().all(|wanted| seen.iter().any(|(label, _)| label == wanted)),
+                        "{level:?}/{locale:?}: incomplete metric labels/values: {seen:?}");
+                }
+            }
         }
     }
 

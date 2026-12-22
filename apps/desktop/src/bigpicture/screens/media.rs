@@ -140,12 +140,18 @@ fn cmp_os_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
         .then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
+fn compare_media(order: SortOrder, a: (SystemTime, &std::ffi::OsStr), b: (SystemTime, &std::ffi::OsStr))
+    -> std::cmp::Ordering
+{
+    match order {
+        SortOrder::Newest => b.0.cmp(&a.0).then_with(|| cmp_os_name(a.1, b.1)),
+        SortOrder::Oldest => a.0.cmp(&b.0).then_with(|| cmp_os_name(a.1, b.1)),
+        SortOrder::Name => cmp_os_name(a.1, b.1).then_with(|| b.0.cmp(&a.0)),
+    }
+}
+
 fn sort_entries(entries: &mut [MediaEntry], order: SortOrder) {
-    entries.sort_by(|a, b| match order {
-        SortOrder::Newest => b.modified.cmp(&a.modified).then_with(|| cmp_os_name(&a.name, &b.name)),
-        SortOrder::Oldest => a.modified.cmp(&b.modified).then_with(|| cmp_os_name(&a.name, &b.name)),
-        SortOrder::Name => cmp_os_name(&a.name, &b.name).then_with(|| b.modified.cmp(&a.modified)),
-    });
+    entries.sort_by(|a, b| compare_media(order, (a.modified, &a.name), (b.modified, &b.name)));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,13 +196,15 @@ enum ShotError {
     Corrupt,
 }
 
+#[derive(Clone)]
 struct Album {
-    dir: Option<File>,
+    dir: Option<Arc<File>>,
     path: PathBuf,
-    game_shots: Vec<(File, PathBuf)>,
-    recordings_dir: Option<File>,
+    game_shots: Vec<(Arc<File>, PathBuf)>,
+    recordings_dir: Option<Arc<File>>,
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
+    modified: Vec<SystemTime>,
     sizes: Vec<u64>,
     durations: Vec<Option<u32>>,
     sources: Vec<EntrySource>,
@@ -460,7 +468,7 @@ fn scan_filtered_with_recordings(
                         source: EntrySource::GameShots(game_shots.len()),
                     });
                 }
-                if files.len() > first { game_shots.push((shots, path.join(game_name).join("screenshots"))); }
+                if files.len() > first { game_shots.push((Arc::new(shots), path.join(game_name).join("screenshots"))); }
             }
         }
     }
@@ -503,8 +511,10 @@ fn scan_filtered_with_recordings(
         && let Ok(Some(rec_fd)) = open_dir_no_symlinks(rec_root)
     {
         if let Ok(entries) = std::fs::read_dir(fd(&rec_fd)) {
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            let mut seen = std::collections::HashSet::new();
             for entry in entries {
-                let Ok(entry) = entry else { continue };
                 let name = entry.file_name();
                 let name_path = Path::new(&name);
                 if !is_clip_file(name_path) {
@@ -526,6 +536,9 @@ fn scan_filtered_with_recordings(
                 if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
+                use std::os::unix::fs::MetadataExt;
+                if !local::media_manager::clip_has_media_payload(&mut file)
+                    || !seen.insert((meta.dev(), meta.ino())) { continue; }
                 let modified = if let Some(parsed_ts) = parsed_ts {
                     SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(parsed_ts))
                         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -550,17 +563,19 @@ fn scan_filtered_with_recordings(
     }
 
     sort_entries(&mut files, order);
+    let modified = files.iter().map(|entry| entry.modified).collect();
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
     let durations = files.iter().map(|entry| entry.duration_secs).collect();
     let sources = files.iter().map(|entry| entry.source).collect();
     let names = files.into_iter().map(|entry| entry.name).collect();
     Ok(Some(Album {
-        dir: primary_dir,
+        dir: primary_dir.map(Arc::new),
         path,
         game_shots,
-        recordings_dir,
+        recordings_dir: recordings_dir.map(Arc::new),
         recordings_path,
         names,
+        modified,
         sizes,
         durations,
         sources,
@@ -867,18 +882,39 @@ impl Drop for ClipChild {
 }
 
 fn wait_clip_player(child: &mut ClipChild, cancel: &AtomicBool) -> std::io::Result<Option<std::process::ExitStatus>> {
+    wait_for_owned_player(child, cancel, ClipChild::exited, ClipChild::finish)
+}
+
+fn wait_for_owned_player<C, T>(child: &mut C, cancel: &AtomicBool,
+    mut exited: impl FnMut(&mut C) -> std::io::Result<bool>,
+    mut finish: impl FnMut(&mut C) -> std::io::Result<T>) -> std::io::Result<Option<T>> {
     loop {
         if cancel.load(Ordering::Acquire) {
-            child.finish()?;
+            finish(child)?;
             return Ok(None);
         }
-        match child.exited() {
-            Ok(true) => return child.finish().map(Some),
+        match exited(child) {
+            Ok(true) => return finish(child).map(Some),
             Ok(false) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => { if !child.reaped { let _ = child.finish(); } return Err(e); }
+            Err(e) => { let _ = finish(child); return Err(e); }
         }
     }
+}
+
+// The worker, not the page, holds the process-wide slot. Dropping/replacing one
+// gallery cannot release it under a still-running player or stderr drainer.
+static PLAYER_BUSY: AtomicBool = AtomicBool::new(false);
+struct PlayerLease<'a>(&'a AtomicBool);
+impl<'a> PlayerLease<'a> {
+    fn take(busy: &'a AtomicBool) -> Option<Self> {
+        // Do not construct the guard on failure: its destructor releases the slot.
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self(busy))
+    }
+}
+impl Drop for PlayerLease<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
 fn run_clip_player(mut cmd: std::process::Command, check_stderr: bool, cancel: &AtomicBool) -> PlaybackResult {
@@ -1032,11 +1068,11 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
 impl Album {
     fn entry_dir(&self, idx: usize) -> Option<(&File, &Path)> {
         match self.sources.get(idx).copied().unwrap_or(EntrySource::Primary) {
-            EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f, p.as_path())),
-            EntrySource::Primary => self.dir.as_ref().map(|f| (f, self.path.as_path())),
+            EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f.as_ref(), p.as_path())),
+            EntrySource::Primary => self.dir.as_deref().map(|f| (f, self.path.as_path())),
             EntrySource::Recordings => self
                 .recordings_dir
-                .as_ref()
+                .as_deref()
                 .zip(self.recordings_path.as_deref()),
         }
     }
@@ -1045,6 +1081,41 @@ impl Album {
         let name = self.names.get(idx)?;
         let (_, root_path) = self.entry_dir(idx)?;
         Some(root_path.join(name))
+    }
+
+    /// Apply a verified publication to a snapshot without rescanning Steam, disturbing
+    /// the visible album, or inserting the same completion twice. Full scans and
+    /// incremental inserts use the exact same ordering and canonical selection key.
+    fn upsert_trim(&mut self, path: &Path, expected: recording::TrimSourceStamp, game: AppId,
+        order: SortOrder) -> Option<()> {
+        let root = self.recordings_path.as_deref()?;
+        if path.parent() != Some(root) { return None; }
+        let name = path.file_name()?;
+        let (_, ts) = local::media_manager::recording_in_scope(name, Some(game))?;
+        let dir = self.recordings_dir.as_deref()?;
+        let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(fd(dir).join(name)).ok()?;
+        let meta = file.metadata().ok()?;
+        if resolve_validated_clip_path(root, name, &meta)?.as_path() != path
+            || !local::media_manager::clip_has_media_payload(&mut file) { return None; }
+        let duration = local::media_manager::clip_trim_limit_secs(&mut file);
+        let modified = match ts {
+            Some(ts) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts))?,
+            None => meta.modified().ok()?,
+        };
+        if recording::TrimSourceStamp::read(path).ok()? != expected { return None; }
+        if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
+            self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
+            self.names.remove(i); self.modified.remove(i); self.sizes.remove(i);
+            self.durations.remove(i); self.sources.remove(i);
+        }
+        let i = self.names.iter().enumerate().position(|(i, n)|
+            compare_media(order, (modified, name), (self.modified[i], n)).is_lt())
+            .unwrap_or(self.names.len());
+        self.names.insert(i, name.to_os_string()); self.modified.insert(i, modified);
+        self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
+        self.sources.insert(i, EntrySource::Recordings);
+        Some(())
     }
 
     fn current_root_path(&self) -> Option<&Path> {
@@ -1165,6 +1236,7 @@ impl Album {
                 Err(ShotError::Corrupt) => break Some(Err(ShotError::Corrupt)),
                 Err(ShotError::Missing) => {
                     self.names.remove(self.at);
+                    self.modified.remove(self.at);
                     if self.at < self.sizes.len() {
                         self.sizes.remove(self.at);
                     }
@@ -1828,15 +1900,17 @@ impl Gallery {
         if self.shared || self.scope.as_ref().is_none_or(|(_, app, _)| *app != game) {
             return;
         }
-        if path.file_name().and_then(|n| n.to_str())
-            .and_then(local::media_manager::parse_aurora_recording_filename)
-            .is_none_or(|(app, _)| app != Some(game))
-        {
+        // Game zero is the global gallery: imports and game-tagged trims both belong.
+        if path.file_name().and_then(|n| local::media_manager::recording_in_scope(n, Some(game))).is_none() {
             return;
         }
         if self.tab == MediaTab::Screenshots {
             self.cancel_playback();
             self.tab = MediaTab::Clips;
+            // The old snapshot contains screenshots only; a new clip tab needs its first scan.
+            self.album = None;
+            self.texture = None;
+            self.shot_error = None;
         }
         // Ignore a scan started before the save and scan the new file's scope.
         self.pending = None;
@@ -1846,13 +1920,15 @@ impl Gallery {
 
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &Frame, ctx: &egui::Context) {
         if self.pending_playback.is_some() { return; }
+        let Some(lease) = PlayerLease::take(&PLAYER_BUSY) else { return; };
         let (tx, result) = oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let tile_source = self.album.as_ref().filter(|a| origin == steam_tile_id(a.at)).map(|_| source.clone());
+        let tile_source = Some(source.clone());
         self.pending_playback = Some(PendingPlayback { origin, tile_source, cancel: Arc::clone(&cancel), result });
         let wake = ctx.clone();
         f.app._rt.spawn_blocking(move || {
             let result = launch_clip_playback_blocking(&source, cancel);
+            drop(lease); // only after child and private helpers have been stopped/reaped
             let _ = tx.send(result);
             wake.request_repaint();
         });
@@ -1865,7 +1941,9 @@ impl Gallery {
             .find(|&i| a.entry_path(i).as_deref() == Some(path)));
         // An index alone can now denote another file. Never focus its row
         // on the user's behalf if the original clip has disappeared.
-        (index.map(steam_tile_id).unwrap_or_else(|| control_id(4)), index)
+        let control = play.origin == shot_focus_id() || play.origin == clip_play_action_id();
+        (index.map(|i| if control { play.origin } else { steam_tile_id(i) })
+            .unwrap_or_else(|| control_id(4)), index)
     }
 
     fn finish_playback(&mut self) -> Option<(Id, Option<&'static str>)> {
@@ -2086,6 +2164,9 @@ impl Gallery {
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
         });
+        let snapshot = if trim_stamp.is_some() && focus_clip.is_some() && !fresh && !switch {
+            self.album.clone()
+        } else { None };
         let root = root.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
@@ -2094,7 +2175,14 @@ impl Gallery {
             if tx.is_closed() {
                 return;
             }
-            let album = scan_filtered(&root, owner, id, shared, order, tab);
+            let updated = snapshot.and_then(|mut a| {
+                a.upsert_trim(focus_clip.as_deref()?, trim_stamp?, id, order)?;
+                Some(a)
+            });
+            let album = match updated {
+                Some(a) => Ok(Some(a)),
+                None => scan_filtered(&root, owner, id, shared, order, tab),
+            };
             if tx.is_closed() {
                 return;
             }
@@ -4244,13 +4332,21 @@ mod tests {
         assert_eq!(gallery.shoulder_tab(false, true), None);
     }
 
+    fn synthetic_movie(seconds: u32) -> Vec<u8> {
+        let mut b = Vec::from(*b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
+        b.extend_from_slice(b"\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd");
+        for x in [0u32, 0, 0, 1000, seconds * 1000] { b.extend(x.to_be_bytes()); }
+        b.extend_from_slice(b"\x00\x00\x00\x09mdatX");
+        b
+    }
+
     #[test]
     fn w26b_global_album_indexes_imports_and_only_current_account_screenshots() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("steam");
         let rec = temp.path().join("recordings");
         std::fs::create_dir(&rec).unwrap();
-        std::fs::write(rec.join("local-import.mp4"), b"clip").unwrap();
+        std::fs::write(rec.join("local-import.mp4"), synthetic_movie(3)).unwrap();
         std::os::unix::fs::symlink(rec.join("local-import.mp4"), rec.join("linked.mkv")).unwrap();
         for (owner, app) in [(7, 10), (7, 20), (8, 20)] {
             let dir = location(&root, owner, app).unwrap();
@@ -4281,9 +4377,9 @@ mod tests {
         let replay_a = rec_dir.join("aurora_replay_70300_1700000200.mkv");
         let other_game = rec_dir.join("aurora_clip_553420_1700000300.mp4");
         let outside_clip = outside_dir.join("escape.mp4");
-        std::fs::write(&clip_a, b"fake-mp4-clip").unwrap();
-        std::fs::write(&replay_a, b"fake-mkv-replay").unwrap();
-        std::fs::write(&other_game, b"other-game-clip").unwrap();
+        std::fs::write(&clip_a, synthetic_movie(3)).unwrap();
+        std::fs::write(&replay_a, synthetic_movie(3)).unwrap();
+        std::fs::write(&other_game, synthetic_movie(3)).unwrap();
         std::fs::write(&outside_clip, b"outside-secret").unwrap();
         std::os::unix::fs::symlink(&outside_clip, rec_dir.join("aurora_clip_70300_1700000400.mp4"))
             .unwrap();
@@ -4424,6 +4520,39 @@ mod tests {
     }
 
     #[test]
+    fn g17_08_media_player_reaps_child_on_back_and_restores_clip_focus() {
+        // Model a worker, gallery replacement, and an already-reordered clip with
+        // only an injected child, synthetic files and channels: no player or pad.
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        let source = rec.join("aurora_clip_42_100.mp4");
+        std::fs::write(&source, synthetic_movie(3)).unwrap();
+        std::fs::write(rec.join("aurora_clip_42_200.mp4"), synthetic_movie(2)).unwrap();
+        let album = scan_filtered_with_recordings(&tmp.path().join("not-opened"), 7, 42, false,
+            SortOrder::Newest, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        let busy = AtomicBool::new(false);
+        let lease = PlayerLease::take(&busy).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, result) = oneshot::channel();
+        let mut gallery = Gallery { album: Some(album), pending_playback: Some(PendingPlayback {
+            origin: steam_tile_id(0), tile_source: Some(source), result, cancel: Arc::clone(&cancel)
+        }), ..Gallery::default() };
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.finish_playback().is_none());
+        assert!(PlayerLease::take(&busy).is_none());
+        let mut reaped = 0;
+        let result = wait_for_owned_player(&mut reaped, &cancel, |_| panic!("cancel before poll"),
+            |n| { *n += 1; Ok(()) }).unwrap();
+        assert_eq!((result, reaped), (None, 1));
+        drop(lease);
+        tx.send(Ok(())).unwrap();
+        assert_eq!(gallery.finish_playback(), Some((steam_tile_id(1), None)));
+        assert_eq!(gallery.select_index, Some(1));
+        assert!(PlayerLease::take(&busy).is_some());
+    }
+
+    #[test]
     fn playback_back_keeps_origin_and_losing_gallery_cancels_worker() {
         let cancel = Arc::new(AtomicBool::new(false));
         let (_tx, result) = oneshot::channel();
@@ -4475,22 +4604,18 @@ mod tests {
         std::fs::create_dir(&rec).unwrap();
         let source = rec.join("aurora_clip_42_100.mp4");
         let output = rec.join("aurora_clip_42_100_trim_1_3.mp4");
-        let movie = |secs: u32| {
-            let mut b = Vec::new();
-            b.extend_from_slice(&36u32.to_be_bytes()); b.extend_from_slice(b"moov");
-            b.extend_from_slice(&28u32.to_be_bytes()); b.extend_from_slice(b"mvhd");
-            for x in [0u32, 0, 0, 1000, secs * 1000] { b.extend_from_slice(&x.to_be_bytes()); }
-            b
-        };
-        std::fs::write(&source, movie(4)).unwrap();
+        std::fs::write(&source, synthetic_movie(4)).unwrap();
         let hash = Sha256::digest(std::fs::read(&source).unwrap());
         let before = recording::TrimSourceStamp::read(&source).unwrap();
-        std::fs::write(&output, movie(2)).unwrap();
+        let mut album = scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
+            SortOrder::Name, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        assert_eq!(album.names.len(), 1);
+        std::fs::write(&output, synthetic_movie(2)).unwrap();
         let done = TrimCompletion { source: source.clone(), before, output: output.clone(),
             published: recording::TrimSourceStamp::read(&output).unwrap() };
         let mut want = Some(done.verified_path().unwrap());
-        let mut album = scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
-            SortOrder::Name, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        for _ in 0..2 { album.upsert_trim(&output, done.published, 42, SortOrder::Name).unwrap(); }
+        assert_eq!(album.names.len(), 2);
         album.at = take_clip_focus_index(&mut want, (0..album.names.len()).map(|i| album.entry_path(i))).unwrap();
         assert_ne!(album.entry_path(0).unwrap(), output);
         assert_eq!(album.entry_path(album.at).as_ref(), Some(&output));
@@ -4545,7 +4670,7 @@ mod tests {
         let rec = tmp.path().join("recordings");
         std::fs::create_dir(&rec).unwrap();
         let paths = [rec.join("aurora_clip_42_100.mp4"), rec.join("aurora_clip_42_200.mp4")];
-        for path in &paths { std::fs::write(path, b"synthetic clip").unwrap(); }
+        for path in &paths { std::fs::write(path, synthetic_movie(3)).unwrap(); }
         let initial = scan_filtered_with_recordings(&tmp.path().join("steam"), 7, 42, false,
             SortOrder::Newest, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
         let mut g = Gallery { album: Some(initial), ..Gallery::default() };

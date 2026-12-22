@@ -26,7 +26,30 @@ impl Web {
     }
 }
 
-pub type WebCache = Arc<tokio::sync::Mutex<Option<(Arc<Web>, Instant)>>>;
+#[derive(Default)]
+pub struct WebCacheInner {
+    // Fetch serialization does not delay revocation of the credential.
+    refresh: tokio::sync::Mutex<()>,
+    state: std::sync::Mutex<WebCacheState>,
+}
+#[derive(Default)]
+struct WebCacheState { retired: bool, cached: Option<(Arc<Web>, Instant)> }
+pub type WebCache = Arc<WebCacheInner>;
+
+/// A login/connection owns the cache. Detached workers receive only its revocable handle.
+#[derive(Default)]
+pub(crate) struct OwnedWebCache(pub(crate) WebCache);
+impl std::ops::Deref for OwnedWebCache {
+    type Target = WebCache;
+    fn deref(&self) -> &WebCache { &self.0 }
+}
+impl Drop for OwnedWebCache {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.retired = true;
+        s.cached = None;
+    }
+}
 
 const COMMUNITY: &str = "https://steamcommunity.com";
 const STEAM_WEB_HOSTS: [&str; 3] = ["steamcommunity.com", "store.steampowered.com", "help.steampowered.com"];
@@ -37,21 +60,22 @@ fn cached_web_valid(w: &Web, me: SteamId, elapsed: Duration) -> bool {
 
 /// Drop the cached web session so the next call generates a fresh access token.
 pub async fn invalidate_web(cache: &WebCache) {
-    *cache.lock().await = None;
+    cache.state.lock().unwrap_or_else(|e| e.into_inner()).cached = None;
 }
 
 /// The signed-in web session, made on first use and renewed every 20 minutes.
 pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache) -> Result<Arc<Web>, String> {
-    let mut slot = cache.lock().await;
-    if me == 0 || refresh.is_empty() {
-        *slot = None;
-        return Err("Steam didn't give a web sign-in".into());
-    }
-    if let Some((w, at)) = slot.as_ref() {
-        if cached_web_valid(w, me, at.elapsed()) {
-            return Ok(w.clone());
+    let _guard = cache.refresh.lock().await;
+    {
+        let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.retired || me == 0 || refresh.is_empty() {
+            slot.cached = None;
+            return Err("Steam web session unavailable".into());
         }
-        *slot = None;
+        if let Some((w, at)) = &slot.cached {
+            if cached_web_valid(w, me, at.elapsed()) { return Ok(w.clone()); }
+        }
+        slot.cached = None;
     }
     let req = CAuthenticationAccessTokenGenerateForAppRequest { refresh_token: Some(refresh.to_string()), steamid: Some(me), ..Default::default() };
     let r: CAuthenticationAccessTokenGenerateForAppResponse =
@@ -63,7 +87,9 @@ pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache
     let jar = build_cookie_jar(me, r.access_token(), &session_id);
     let http = build_web_http(jar)?;
     let w = Arc::new(Web { http, me, session_id });
-    *slot = Some((w.clone(), Instant::now()));
+    let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.retired { return Err("Steam web session changed".into()); }
+    slot.cached = Some((w.clone(), Instant::now()));
     Ok(w)
 }
 
@@ -811,6 +837,44 @@ pub struct SellerFeePreview {
     pub steam_fee: u64,
     pub game_fee: u64,
     pub total_fee: u64,
+}
+
+/// Absence is not a zero-percent quote. These errors cannot authorize a sale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeUnavailable { UnknownCurrency, MissingRules, InvalidRate, InvalidAmount }
+
+pub(crate) fn wallet_fee_rate(currency: Option<i32>, rules: Option<&model::fees::Rules>,
+    item_rate: Option<f64>) -> Result<f64, FeeUnavailable> {
+    if !currency.is_some_and(known_currency) { return Err(FeeUnavailable::UnknownCurrency); }
+    let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
+    let game = item_rate.unwrap_or(rules.game_default);
+    if [rules.percent, rules.game_default, game].iter().any(|r| !(0.0..=1.0).contains(r)) {
+        return Err(FeeUnavailable::InvalidRate);
+    }
+    // Rates come from a Steam page with signed 32-bit minor-unit fields.
+    if rules.minimum > i32::MAX as u64 || rules.base > i32::MAX as u64 {
+        return Err(FeeUnavailable::InvalidAmount);
+    }
+    Ok(game)
+}
+
+pub fn checked_seller_fee_preview(buyer_pays: u64, currency: Option<i32>,
+    item_rate: Option<f64>, rules: Option<&model::fees::Rules>) -> Result<SellerFeePreview, FeeUnavailable> {
+    let game = wallet_fee_rate(currency, rules, item_rate)?;
+    let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
+    if buyer_pays == 0 || buyer_pays > i32::MAX as u64 { return Err(FeeUnavailable::InvalidAmount); }
+    // Keep even extreme but representable minimum fees logarithmic. All inputs
+    // here are bounded i32 minor units, so the model's u64 sums do not overflow.
+    let (mut lo, mut hi) = (0_u64, buyer_pays);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if model::fees::buyer_pays(mid, game, rules) <= buyer_pays { lo = mid; }
+        else { hi = mid - 1; }
+    }
+    if lo == 0 { return Err(FeeUnavailable::InvalidAmount); }
+    let (steam_fee, game_fee) = model::fees::split(lo, game, rules);
+    let total_fee = steam_fee + game_fee;
+    Ok(SellerFeePreview { buyer_pays: lo + total_fee, you_receive: lo, steam_fee, game_fee, total_fee })
 }
 
 /// Compute a read-only seller fee breakdown from a buyer-facing price in minor units (cents).
@@ -2060,6 +2124,23 @@ var g_strInventoryLoadURL = "x";</script>"#;
         )
         .unwrap_err();
         assert!(matches!(all_err, super::MyListingsError::RateLimited(_)));
+    }
+
+    #[test]
+    fn n07_08_market_fee_preview_fails_closed_when_wallet_or_rules_unavailable() {
+        use super::{checked_seller_fee_preview as quote, FeeUnavailable::*};
+        let r = model::fees::Rules::default();
+        assert_eq!(quote(115, None, None, Some(&r)), Err(UnknownCurrency));
+        assert_eq!(quote(115, Some(999), None, Some(&r)), Err(UnknownCurrency));
+        assert_eq!(quote(115, Some(1), None, None), Err(MissingRules));
+        assert_eq!(quote(115, Some(1), Some(f64::NAN), Some(&r)), Err(InvalidRate));
+        assert_eq!(quote(115, Some(1), None, Some(&model::fees::Rules { percent: -1.0, ..r })), Err(InvalidRate));
+        assert_eq!(quote(115, Some(1), None, Some(&r)).unwrap().total_fee, 15);
+        let cache = super::OwnedWebCache::default();
+        let worker = cache.0.clone();
+        drop(cache);
+        let state = worker.state.lock().unwrap();
+        assert!(state.retired && state.cached.is_none());
     }
 
     #[test]

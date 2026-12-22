@@ -1128,7 +1128,7 @@ fn mux_output(cmd: &mut std::process::Command, phase: &'static str, duration_sec
     }
 }
 
-fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged: fs::File) -> bool {
+fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged: fs::File) -> Result<(), &'static str> {
     use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
     // Only inherited, already-open file descriptors are offered to the output
@@ -1137,7 +1137,7 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged
     let (sink, check) = ("/proc/self/fd/1", "/proc/self/fd/0");
     #[cfg(not(target_os = "linux"))]
     let (sink, check) = ("fd:", "fd:");
-    let Ok(writer) = staged.try_clone() else { return false; };
+    let writer = staged.try_clone().map_err(|_| i18n::t!("Failed to trim clip locally"))?;
     let encoded = mux_output(media_command(ffmpeg)
         .args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
                "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
@@ -1145,12 +1145,15 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged
         .args(["-t", &range.duration_secs().to_string(), "-map", "0:v:0", "-map", "0:a?",
                "-c", "copy", "-f", "mp4", sink])
         .stdin(Stdio::null()).stdout(writer).stderr(Stdio::null()), "trim", range.duration_secs());
-    if encoded.is_none() { return false; }
+    if encoded.is_none() { return Err(i18n::t!("FFmpeg could not export the clip")); }
+    if staged.metadata().map_err(|_| i18n::t!("Failed to trim clip locally"))?.len() == 0 {
+        return Err(i18n::t!("Trim produced an empty clip"));
+    }
     let measured = local::media_manager::clip_duration_secs(&mut staged);
     if measured.is_none() || staged.seek(SeekFrom::Start(0)).is_err() {
         tracing::warn!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
             "trim produced an unreadable container duration");
-        return false;
+        return Err(i18n::t!("This video can't be played"));
     }
     tracing::debug!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
         measured_duration_secs = ?measured, "measured staged trim");
@@ -1161,12 +1164,13 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged
                "-f", "mov", "-i", check, "-map", "0:v:0", "-frames:v", "1", "-an",
                "-progress", "pipe:1", "-f", "null", "-"])
         .stdin(staged).stdout(Stdio::piped()).stderr(Stdio::null()), "trim-first-frame", range.duration_secs());
-    verified.is_some_and(|out| std::str::from_utf8(&out.stdout).is_ok_and(|text|
-        text.lines().any(|line| line.strip_prefix("frame=").is_some_and(|n| n.trim() == "1"))))
+    let decodes = verified.is_some_and(|out| std::str::from_utf8(&out.stdout).is_ok_and(|text|
+        text.lines().any(|line| line.strip_prefix("frame=").is_some_and(|n| n.trim() == "1"))));
+    if decodes { Ok(()) } else { Err(i18n::t!("This video can't be played")) }
 }
 
 fn export_trim_in(root: &Path, source: &Path, before: TrimSourceStamp, target: &Path,
-    render: impl FnOnce(fs::File) -> bool) -> Result<PathBuf, &'static str> {
+    render: impl FnOnce(fs::File) -> Result<(), &'static str>) -> Result<PathBuf, &'static str> {
     if target.parent() != Some(root) || target == source || !is_supported_clip_extension(target) {
         return Err(i18n::t!("Could not publish clip without overwriting media"));
     }
@@ -1175,8 +1179,21 @@ fn export_trim_in(root: &Path, source: &Path, before: TrimSourceStamp, target: &
     let staged = tempfile::Builder::new().prefix(".trim-").suffix(".tmp").tempfile_in(root)
         .map_err(|_| i18n::t!("Cannot create a private export directory"))?;
     let clone = || staged.reopen().map_err(|_| i18n::t!("Failed to trim clip locally"));
-    if !render(clone()?) || !staged_mp4_ready(&mut clone()?) || TrimSourceStamp::read(source)? != before {
-        return Err(i18n::t!("Failed to trim clip locally"));
+    if TrimSourceStamp::read(source)? != before {
+        return Err(i18n::t!("Clip source changed before export"));
+    }
+    render(clone()?)?;
+    if staged.as_file().metadata().map_err(|_| i18n::t!("Failed to trim clip locally"))?.len() == 0 {
+        return Err(i18n::t!("Trim produced an empty clip"));
+    }
+    if !staged_mp4_ready(&mut clone()?) {
+        return Err(i18n::t!("This video can't be played"));
+    }
+    // Detect writeback errors before publishing a visible name. On failure the
+    // private, same-directory temporary file is still owned by its drop guard.
+    staged.as_file().sync_all().map_err(|_| i18n::t!("Failed to trim clip locally"))?;
+    if TrimSourceStamp::read(source)? != before {
+        return Err(i18n::t!("Clip source changed during export"));
     }
     // On failure the owned tempfile (including the one in PersistError) unlinks itself;
     // no existing destination is removed to make room for this publication.
@@ -1844,7 +1861,7 @@ impl RecordingManager {
         Ok(expected)
     }
 
-    /// Locally trim `source` to `range` using `ffmpeg -ss ... -to ... -c copy`.
+    /// Stream-copy a measured half-open time range without rewriting the source.
     /// Strictly rejects invalid ranges (`start >= end`), symlink traversal, and
     /// non-regular files. Never modifies `source` or any Steam VDF.
     pub(crate) fn trim_clip_local(
@@ -1862,13 +1879,13 @@ impl RecordingManager {
         let total = trim_duration(&validated).ok_or_else(|| {
             tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
                 "trim source duration unavailable");
-            i18n::t!("Failed to trim clip locally")
+            i18n::t!("Duration unknown")
         })?;
         let range = ClipTrimRange::checked(i64::from(range.start_secs), i64::from(range.end_secs), total)
             .ok_or_else(|| {
                 tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
                     source_duration_secs = total, "trim interval exceeds source");
-                i18n::t!("Failed to trim clip locally")
+                i18n::t!("Trim end exceeds source duration")
             })?;
         let out_path = trimmed_output_path(&root, &validated, range)?;
         export_trim_in(&root, &validated, before, &out_path, |output|
@@ -2468,7 +2485,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_trim_bounds_and_atomic_temporary_cleanup_use_only_synthetic_files() {
+    fn g17_09_trim_clip_local_atomic_export_preserves_source_bytes_and_cleans_on_failure() {
         let work = tempfile::tempdir().unwrap();
         let root = work.path();
         let source = root.join("aurora_clip_42_100.mp4");
@@ -2496,12 +2513,16 @@ mod tests {
         use std::io::Write;
         let partial = |mut f: fs::File| {
             f.write_all(b"partial").unwrap();
-            false
+            Err(i18n::t!("FFmpeg could not export the clip"))
         };
-        assert!(export_trim_in(root, &source, stamp, &target, partial).is_err());
+        assert_eq!(export_trim_in(root, &source, stamp, &target, partial),
+            Err(i18n::t!("FFmpeg could not export the clip")));
+        assert!(!pending() && !target.exists());
+        assert_eq!(export_trim_in(root, &source, stamp, &target, |_| Ok(())),
+            Err(i18n::t!("Trim produced an empty clip")));
         assert!(!pending() && !target.exists());
         assert_eq!(Sha256::digest(fs::read(&source).unwrap()), original_hash);
-        let header_only = |mut f: fs::File| { f.write_all(&movie).unwrap(); true };
+        let header_only = |mut f: fs::File| { f.write_all(&movie).unwrap(); Ok(()) };
         assert!(export_trim_in(root, &source, stamp, &target, header_only).is_err());
         assert!(!pending() && !target.exists());
         let mut payload = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00".to_vec();
@@ -2515,7 +2536,7 @@ mod tests {
         publish_replay_in(root, &replay, 3, render_replay).unwrap();
         assert!(publish_replay_in(root, &replay, 3, render_replay).is_err());
         assert_eq!(fs::read(replay).unwrap(), payload);
-        let render = |mut f: fs::File| { f.write_all(&payload).unwrap(); true };
+        let render = |mut f: fs::File| { f.write_all(&payload).unwrap(); Ok(()) };
         assert!(export_trim_in(root, &source, stamp, &source, render).is_err());
         fs::write(&target, b"existing sibling").unwrap();
         assert!(export_trim_in(root, &source, stamp, &target, render).is_err());

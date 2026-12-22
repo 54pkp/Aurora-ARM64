@@ -711,6 +711,28 @@ pub fn paint_storage_breakdown_bar(
     }
 }
 
+/// Paint a measured, wrapped information row without adding an interactive target.
+pub(super) fn paint_wrapped_settings_info(
+    q: &Painter, r: Rect, pad_x: f32,
+    label_g: std::sync::Arc<egui::Galley>, val_g: std::sync::Arc<egui::Galley>, s: f32,
+) {
+    let label_h = label_g.size().y;
+    let val_h = val_g.size().y;
+    paint_settings_field_card(q, r, false, s);
+    let gap = 6.0 * s;
+    let top_y = r.center().y - (label_h + gap + val_h) * 0.5;
+    q.galley(
+        pos2(r.left() + pad_x, top_y),
+        label_g,
+        COLOR_INFO_LABEL,
+    );
+    q.galley(
+        pos2(r.left() + pad_x, top_y + label_h + gap),
+        val_g,
+        COLOR_INFO_VALUE,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

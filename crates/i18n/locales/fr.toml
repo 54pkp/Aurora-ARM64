@@ -5556,3 +5556,8 @@
 "LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame." = "LSFG-VK et Vela sont tous deux demandés. Les compteurs en direct n’indiquent pas quelle chaîne a produit une image."
 "The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options." = "Le lanceur a rejeté des demandes incompatibles de génération d’images ou de mise à l’échelle. Vérifiez les options de lancement du jeu."
 "Isolation was not cleared. Refresh the plugin list and review the current package before retrying." = "L’isolation n’a pas été levée. Actualisez la liste des extensions et vérifiez le paquet actuel avant de réessayer."
+"Clip source changed before export" = "La source du clip a changé avant l’exportation"
+"Clip source changed during export" = "La source du clip a changé pendant l’exportation"
+"FFmpeg could not export the clip" = "FFmpeg n’a pas pu exporter le clip"
+"Trim end exceeds source duration" = "La fin du découpage dépasse la durée de la source"
+"Trim produced an empty clip" = "Le découpage a produit un clip vide"

@@ -5527,3 +5527,8 @@
 "LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame." = "同时请求了 LSFG-VK 和 Vela。实时计数器无法识别是哪条管线生成了帧。"
 "The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options." = "启动器已拒绝相互冲突的帧生成或超分请求。请检查此游戏的启动选项。"
 "Isolation was not cleared. Refresh the plugin list and review the current package before retrying." = "未解除隔离。请刷新插件列表，核对当前软件包后再重试。"
+"Clip source changed before export" = "导出前剪辑源文件已更改"
+"Clip source changed during export" = "导出过程中剪辑源文件已更改"
+"FFmpeg could not export the clip" = "FFmpeg 无法导出该剪辑"
+"Trim end exceeds source duration" = "裁剪结束时间超过源文件时长"
+"Trim produced an empty clip" = "裁剪生成的剪辑为空"

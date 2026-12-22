@@ -378,7 +378,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 |
 | L08.12 | 网络与磁盘速率区分 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `1281930 tModLoader` 下载中清晰区分磁盘预分配阶段与网络传输速率，暂停 4.6s 时网络归零与磁盘状态解耦 |
 | L08.13 | 重开恢复队列 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
-| L08.14 | 退出提示取消 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需开启实盘多GB下载并退出会话 |
+| L08.14 | 退出提示取消 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机在活跃下载 `1281930`（`3151 KB/s`）时打开电源操作触发红框警示弹窗，默认焦落 `取消`，按 `A` 取消后下载未中断并持续以 `2177–5180 KB/s` 续传 |
 | L09.01 | 切换下载地区 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.02 | 设置带宽上限 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.03 | 设置更新时段 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
@@ -387,7 +387,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L09.06 | 逐游戏更新策略 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.07 | 逐游戏后台下载覆盖 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.08 | 实测限速约束 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机对 `1281930 tModLoader` 开启带宽限速后，下载速率由 `9.5 MB/s` 明显受限至 `0.7–2.8 MB/s`（耗时拉长 >16s） |
-| L09.09 | 游戏中实际暂停下载 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 本轮未验证游戏中暂停下载 |
+| L09.09 | 游戏中实际暂停下载 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机关闭「允许游戏时下载」后启动 `1281930` 下载，进 `VVVVVV (70300)` 自动暂停降至噪声 `4–13 KB/s`，退游自动恢复至 `666–1496 KB/s` |
 | L10.01 | DLC安装管理 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | L10.02 | 版本分支列表 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L10.03 | 切换分支 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
@@ -570,8 +570,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G17.05 | 删除测试媒体 | 通过 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G17.06 | 未经确认禁止上传 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) |
 | G17.07 | 游戏录制 | 通过 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · w13b-02 显示后台录制、回放缓冲区已启用及红点；现场 QA 另记 262,144 B TS 切片与停录清理。仅签后台录制，不含回放、剪辑。 |
-| G17.08 | 回放 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · 4ccf31df 媒体页已有 ffplay 回退；指定游戏片段在 Odin 3 的解码、画面及返回仍待实测。 |
-| G17.09 | 剪辑 | 未测 | [Wave 12–13](odin3-game-mode.zh-CN.md#wave-1213-实机回填) · 已有本地 trim_clip_local 入口；待 Wave 14 实机核对源片不变、裁剪范围及生成片段。 |
+| G17.08 | 回放 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机 `Media -> 游戏录像片段` 正常加载，点击 `播放视频` 触发 `ffplay` 1080p 全屏回放正常，`B` 键干净退出、零僵尸进程 |
+| G17.09 | 剪辑 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机 `裁剪片段` 8s→3s 导出 `aurora_clip_70300_20261222_173000_trim_0_3.mp4`（`ffprobe`: `h264/aac`, `3.018594s`），原片 SHA-256 100% 不变 |
 | G18.01 | 局域网发现 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
 | G18.02 | 配对 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
 | G18.03 | 画面接收 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
@@ -851,7 +851,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P03b.03 | Armada Emulation · 移除指定条目 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03b.04 | Armada Emulation · 重载入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P03b.05 | Armada Emulation · 桌面入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P04a.01 | Armada Store · 商店持续读取 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 单次允许只读 getter 后实屏加载 5 大分类目录，零权限循环 |
+| P04a.01 | Armada Store · 商店持续读取 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 单次允许只读 getter 后实屏加载 5 大分类目录，零权限循环；[Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) 复验 `Armada Store 0.2.0` 授权后无报错完整渲染 5 大分类且未篡改用户快捷方式 |
 | P04a.02 | Armada Store · Android搜索 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P04a.03 | Armada Store · 手选导入 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P04a.04 | Armada Store · 应用安装 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
@@ -912,14 +912,14 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P07.01 | Odin3 NPU Power · 只读标记 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.02 | Odin3 NPU Power · NPU活动状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.03 | Odin3 NPU Power · 温度传感器 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P07.04 | Odin3 NPU Power · 功耗状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.04 | Odin3 NPU Power · 功耗状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) `aurora.wave26` 实机经原生权限弹窗从 `Eco` 真切回 `✓ 智能动态能效（推荐）(Auto)`（`config.bin seq 1670->1674, preset_id=3, mode=2, power_mode=1`），关 QAM 重入 2 次零断连，`/run/vela-npu/power/` 0 写入 |
 | P07.05 | Odin3 NPU Power · 档位参数 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.06 | Odin3 NPU Power · 核心电压上限 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.07 | Odin3 NPU Power · 总线电压上限 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P08.01 | Tech Collections · 已登录账号预览匹配项 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在 `管理插件` 临时显露 `Tech Collections 0.1.3` 后实屏只读预览 12,295 项库匹配分类（`升频技术: 236`、`DLSS SR: 192`、`FSR 1–4`、`XeSS SR: 65`）并干净还原隐藏（零写 Steam VDF、`"records":[]`） |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在 `管理插件` 临时显露 `Tech Collections 0.1.3` 后实屏只读预览 12,295 项库匹配分类（`升频技术: 236`、`DLSS SR: 192`、`FSR 1–4`、`XeSS SR: 65`）并干净还原隐藏（零写 Steam VDF、`"records":[]`）；[Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) 复验取消隐藏 + 授权 + 扫描 12,251 项本地库预览分类（`P08.04–.06` 离线态同步报错未标绿） |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |

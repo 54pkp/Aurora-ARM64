@@ -2,7 +2,7 @@
 //! D-Bus-only mappings. The rest of the pad is diverted for the shortest
 //! possible time, from the first down edge until the last release.
 use crate::bigpicture::quick_access::chord_bridge::{
-    CAPTURE_ACK_LIMIT, ChordDebouncer, ChordTrigger, GUIDE_CHORD_WINDOW, RELEASE_DRAIN_LIMIT,
+    CAPTURE_ACK_LIMIT, CHORD_DEBOUNCE, ChordDebouncer, ChordTrigger, GUIDE_CHORD_WINDOW, RELEASE_DRAIN_LIMIT,
 };
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,8 @@ pub(super) struct Gate {
     // A verified profile action, distinct from a shadow edge (which a rebind cancels).
     pending_action: Option<Key>,
     direct_keyboard_until: Option<Instant>,
+    // Raw X may repeat after the same late edge opened and mapped the OSK.
+    late_keyboard_until: Option<Instant>,
     target_held: u32,
     target_down_at: [Option<Instant>; 3],
     capture_by: Option<Instant>,
@@ -178,9 +180,10 @@ impl Gate {
         }
         if self.guide_chord && self.held & Key::Guide.mask() != 0 { return Step::Ignore; }
         self.held |= bit;
+        if self.late_keyboard_until.is_some_and(|until| now < until) {
+            return Step::Ignore; // Don't move the deadline for the same physical X.
+        }
         self.guide_chord = true;
-        self.pending_guide = None;
-        self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
         self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
     }
 
@@ -239,14 +242,10 @@ impl Gate {
     }
 
     fn emit_shadow(&mut self, partner: Key, now: Instant) -> Step {
-        self.pending_guide = None;
         self.guide_chord = true;
         // Keep physical levels but do not borrow this chord's pre-press again.
         self.target_down_at = [None; 3];
         self.shadow_echo = Some((partner, now + GUIDE_CHORD_WINDOW));
-        if partner == Key::West {
-            self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
-        }
         let step = self.guide_partner(partner, now);
         if partner == Key::R1 && self.draining && self.target_held & partner.mask() != 0 {
             self.shadow_rb_drain = true;
@@ -305,10 +304,7 @@ impl Gate {
         }
         let shadow = self.pending_shadow.take();
         match self.pending_action.take() {
-            Some(Key::Keyboard) => {
-                self.direct_keyboard_until = Some(now + GUIDE_CHORD_WINDOW);
-                self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now)
-            }
+            Some(Key::Keyboard) => self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now),
             Some(Key::Quick) => self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now),
             Some(Key::Screenshot) => self.send_screenshot_chord(now),
             Some(Key::SaveClip) => self.send_save_clip_chord(now),
@@ -355,7 +351,6 @@ impl Gate {
                 && value >= 0.5
                 && !self.guide_chord
             {
-                self.pending_guide = None;
                 self.guide_chord = true;
                 return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
             }
@@ -435,9 +430,13 @@ impl Gate {
             if down {
                 self.escape = Some(now + Duration::from_secs(3));
                 self.guide_down_at = Some(now);
-                self.pending_guide = None;
+                // A contact bounce must not postpone the first release's menu deadline.
+                if !within_guide_window {
+                    self.pending_guide = None;
+                }
                 self.guide_chord = self.held & (Key::Quick.mask() | Key::Keyboard.mask()) != 0
-                    || self.direct_keyboard_until.is_some_and(|until| now < until);
+                    || self.direct_keyboard_until.is_some_and(|until| now < until)
+                    || self.late_keyboard_until.is_some_and(|until| now < until);
                 return Step::Ignore;
             }
             self.escape = None;
@@ -452,7 +451,7 @@ impl Gate {
             // as an unmapped one. Do not dispatch its Guide/close action until
             // an intentional short tap can be distinguished from Guide+X/A.
             if !self.open_sent && held_for.is_some_and(|held| held < GUIDE_CHORD_HOLD) {
-                self.pending_guide = Some(now + GUIDE_CHORD_WINDOW);
+                self.pending_guide.get_or_insert(now + GUIDE_CHORD_WINDOW);
                 return Step::Ignore;
             }
             if self.capture_by.is_some() {
@@ -473,7 +472,6 @@ impl Gate {
         if down && within_guide_window && !self.guide_chord
             && matches!(key, Key::South | Key::West | Key::North | Key::R1)
         {
-            self.pending_guide = None;
             self.guide_chord = true;
             return self.guide_partner(key, now);
         }
@@ -502,6 +500,11 @@ impl Gate {
         if !self.visible {
             return Step::Ignore;
         }
+        if matches!(key, Key::West | Key::North)
+            && self.late_keyboard_until.is_some_and(|until| now < until)
+        {
+            return Step::Ignore;
+        }
         if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
             self.repeat = Some((key, now + Duration::from_millis(380)));
         } else if key == Key::East {
@@ -514,6 +517,9 @@ impl Gate {
     }
 
     fn guide_partner(&mut self, key: Key, now: Instant) -> Step {
+        if key == Key::R1 {
+            self.pending_guide = None;
+        }
         match key {
             Key::South => self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now),
             Key::West | Key::North => self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now),
@@ -533,10 +539,19 @@ impl Gate {
     }
 
     fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
-        if self.defer_until_capture(key) { return Step::Ignore; }
+        if trigger == ChordTrigger::Keyboard {
+            let until = now + GUIDE_CHORD_WINDOW;
+            // A late X from any transport owns the entire physical shortcut,
+            // including an out-of-order duplicate Guide or X after mapping.
+            if self.pending_guide.is_some() {
+                self.late_keyboard_until = Some(now + CHORD_DEBOUNCE);
+            }
+            self.direct_keyboard_until = Some(until);
+        }
         if trigger != ChordTrigger::Guide {
             self.pending_guide = None;
         }
+        if self.defer_until_capture(key) { return Step::Ignore; }
         // Before the first frame maps, never let a duplicate chord bounce
         // queue a close right behind the initial open trigger. Update the
         // debounce window so a bounce right after map cannot slip through.
@@ -628,6 +643,7 @@ impl Gate {
         // a queued keyboard ACK or a shadow edge from its predecessor open it.
         self.pending_action = None;
         self.direct_keyboard_until = None;
+        self.late_keyboard_until = None;
         self.pending_shadow = None;
         self.capture_by = None;
         self.shadow_echo = None;
@@ -788,6 +804,9 @@ impl Gate {
         if self.capture_by.is_none() && self.pending_guide.is_some_and(|t| t <= now) {
             self.pending_guide = None;
             if self.captured && !self.draining && !self.guide_chord {
+                // If a bounced Guide level is still high, its later release
+                // belongs to the tap being emitted now, not a second menu.
+                self.guide_chord = self.held & Key::Guide.mask() != 0;
                 return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
             }
             return Step::Ignore;
@@ -1045,6 +1064,49 @@ impl MultiPadRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g10_guide_release_before_x_in_chord_window_upgrades_once_without_menu_leak() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        for source in ["ui_action", "ui_context", "ui_osk", "shadow"] {
+            let mut g = Gate::default();
+            assert_eq!(g.profile_event_with_target_chords("ui_guide", 1., t, None), Step::Acquire);
+            assert_eq!(g.captured_chord(at(4)), Step::Ignore);
+            assert_eq!(g.profile_event("ui_guide", 0., at(10)), Step::Ignore);
+            // The partner beats the original release deadline by just 1 ms.
+            let step = if source == "shadow" { g.target_x_shadow(true, at(129)) }
+                else { g.profile_event(source, 1., at(129)) };
+            assert_eq!(step, Step::Key(Key::Keyboard), "{source}");
+            g.mapped();
+            if source == "shadow" {
+                assert_eq!(g.target_x_shadow(false, at(130)), Step::Ignore);
+            } else {
+                assert_eq!(g.profile_event(source, 0., at(130)), Step::Ignore);
+            }
+            assert_eq!(g.due(at(130)), Step::Ignore);
+            for (edge, level, ms) in [("ui_guide", 1., 134), ("ui_guide", 0., 135),
+                ("ui_action", 1., 140), ("ui_action", 0., 141), ("ui_osk", 1., 150),
+                ("ui_osk", 0., 151), ("ui_guide", 1., 302), ("ui_guide", 0., 303),
+                ("ui_action", 1., 304), ("ui_action", 0., 305)] {
+                assert_eq!(g.profile_event(edge, level, at(ms)), Step::Ignore, "{source}: {edge}");
+            }
+            assert_eq!(g.due(at(430)), Step::Ignore);
+            assert_eq!(g.profile_event("ui_action", 1., at(431)), Step::Key(Key::West));
+            assert_eq!(g.profile_event("ui_action", 0., at(432)), Step::Ignore);
+            assert_eq!(g.closed(at(433)), Step::Release);
+        }
+
+        let mut solo = Gate::default();
+        assert_eq!(solo.event("ui_guide", 1., t), Step::Acquire);
+        assert_eq!(solo.event("ui_guide", 0., at(10)), Step::Ignore);
+        assert_eq!(solo.event("ui_guide", 1., at(127)), Step::Ignore);
+        assert_eq!(solo.due(at(129)), Step::Ignore);
+        assert_eq!(solo.due(at(130)), Step::Key(Key::Guide));
+        assert_eq!(solo.event("ui_guide", 0., at(135)), Step::Ignore);
+        assert_eq!(solo.due(at(300)), Step::Ignore);
+        assert_eq!(solo.closed(at(300)), Step::Release);
+    }
 
     #[test]
     fn mapped_guide_waits_for_the_late_partner_and_close_drains_once() {

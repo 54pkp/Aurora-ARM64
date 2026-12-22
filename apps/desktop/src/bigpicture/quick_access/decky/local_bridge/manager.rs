@@ -2047,6 +2047,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("steam");
         let compat = root.join("compatibilitytools.d");
+        let valve_dir = root.join("steamapps/common/Proton - Experimental");
+        fs::create_dir_all(&valve_dir).unwrap();
+        fs::write(valve_dir.join("proton"), b"#!/bin/sh\n").unwrap();
         let tool_dir = compat.join("GE-Proton10-34");
         fs::create_dir_all(&tool_dir).unwrap();
         fs::write(tool_dir.join("proton"), b"#!/bin/sh\n").unwrap();
@@ -2055,7 +2058,7 @@ mod tests {
             CompatToolEntry {
                 name: "proton-experimental-arm64".into(),
                 display: "Proton Experimental (ARM64)".into(),
-                dir: Some(root.join("steamapps/common/Proton - Experimental")),
+                dir: Some(valve_dir),
                 valve_managed: true,
             },
             CompatToolEntry {
