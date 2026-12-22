@@ -1947,24 +1947,39 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
 /// identifies the launcher owning the scope. The game retains its own PGID.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY");
-    let active = std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && wayland.as_deref().is_some_and(|s| !s.is_empty());
-    cmd.env_remove("AURORA_ODIN_SESSION");
-    odin_launch::scrub_non_gamescope_wsi(
+    let active = odin_scope_apply_env(
         &mut cmd,
-        wayland.as_deref(),
+        std::env::var_os("AURORA_ODIN_SESSION").as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
         std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").as_deref(),
         std::env::var_os("DISABLE_GAMESCOPE_WSI").as_deref(),
+        std::env::var_os("AURORA_ODIN_GAME_LSFG").as_deref(),
     );
     if active {
-        odin_scope_graphics(&mut cmd, std::env::var_os("AURORA_ODIN_GAME_LSFG").as_deref());
         crate::odin_turnip::apply(&mut cmd, app_id);
     }
     if !active || !Path::new("/usr/bin/systemd-run").is_file() {
         return cmd;
     }
     odin_scoped_command(cmd, app_id, std::process::id())
+}
+
+/// Prepare every game's environment. A compositor can isolate its own graphics
+/// even outside an Odin-managed scope (for example, standalone Sway/KWin).
+/// Return whether the separate Turnip/systemd session policy applies.
+#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+fn odin_scope_apply_env(
+    cmd: &mut Command,
+    odin_session: Option<&std::ffi::OsStr>,
+    wayland: Option<&std::ffi::OsStr>,
+    gamescope: Option<&std::ffi::OsStr>,
+    disable_wsi: Option<&std::ffi::OsStr>,
+    game_lsfg: Option<&std::ffi::OsStr>,
+) -> bool {
+    cmd.env_remove("AURORA_ODIN_SESSION");
+    odin_launch::scrub_non_gamescope_wsi(cmd, wayland, gamescope, disable_wsi);
+    odin_scope_graphics(cmd, game_lsfg);
+    odin_session == Some(std::ffi::OsStr::new("1")) && wayland.is_some_and(|s| !s.is_empty())
 }
 
 /// Restore the exact pre-session implicit-layer override for games only.
@@ -6413,6 +6428,53 @@ mod tests {
         assert_eq!(executable(&app, &install_dir), Some(install_dir.join(legacy_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standalone_game_restores_lsfg_and_scrubs_wsi_without_enabling_scope() {
+        use std::ffi::OsStr;
+        for session in [None, Some(OsStr::new("0"))] {
+            for (saved, disabled) in [
+                ("unset", None),
+                ("set:0", Some("0")),
+                ("set:1", Some("1")),
+                ("set:", Some("")),
+            ] {
+                let mut game = Command::new("game");
+                assert!(!odin_scope_apply_env(&mut game, session, Some(OsStr::new("wayland-0")),
+                    None, None, Some(OsStr::new(saved))));
+                let env: std::collections::BTreeMap<_, _> = game.get_envs().collect();
+                assert_eq!(env[OsStr::new("DISABLE_LSFG_SGSR")], disabled.map(OsStr::new));
+                assert_eq!(env[OsStr::new("AURORA_ODIN_GAME_LSFG")], None);
+                assert_eq!(env[OsStr::new("ENABLE_GAMESCOPE_WSI")], None);
+                assert_eq!(env[OsStr::new("DISABLE_GAMESCOPE_WSI")], Some(OsStr::new("1")));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standalone_game_preserves_command_overrides_and_scope_gate() {
+        use std::ffi::OsStr;
+        for explicit in [None, Some(""), Some("custom")] {
+            let mut game = Command::new("game");
+            if let Some(value) = explicit {
+                game.env("DISABLE_LSFG_SGSR", value);
+            } else {
+                game.env_remove("DISABLE_LSFG_SGSR");
+            }
+            assert!(!odin_scope_apply_env(&mut game, None, None, None, None, Some(OsStr::new("set:1"))));
+            let env: std::collections::BTreeMap<_, _> = game.get_envs().collect();
+            assert_eq!(env[OsStr::new("DISABLE_LSFG_SGSR")], explicit.map(OsStr::new));
+            assert_eq!(env[OsStr::new("AURORA_ODIN_GAME_LSFG")], None);
+        }
+        for (display, active) in [(None, false), (Some(""), false), (Some("wayland-0"), true)] {
+            let mut game = Command::new("game");
+            assert_eq!(odin_scope_apply_env(&mut game, Some(OsStr::new("1")),
+                display.map(OsStr::new), None, None, None), active);
+            assert!(!game.get_envs().any(|(key, _)| key == "DISABLE_LSFG_SGSR"));
+        }
     }
 
     #[test]

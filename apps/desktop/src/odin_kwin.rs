@@ -286,8 +286,27 @@ fn is_virtual_sandbox_isolated() -> Result<bool> {
 pub(crate) struct KwinCommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub env_set: BTreeMap<String, String>,
+    pub env_set: BTreeMap<String, OsString>,
     pub env_remove: Vec<String>,
+}
+
+/// Keep the compositor off this implicit layer without changing the game's
+/// pre-session policy. Preserve an outer shell's marker, including raw bytes.
+fn set_kwin_shell_graphics(
+    env_set: &mut BTreeMap<String, OsString>,
+    inherited_marker: Option<OsString>,
+    inherited_disable: Option<&OsStr>,
+) {
+    let game_marker = inherited_marker.unwrap_or_else(|| match inherited_disable {
+        None => OsString::from("unset"),
+        Some(value) => {
+            let mut saved = OsString::from("set:");
+            saved.push(value);
+            saved
+        }
+    });
+    env_set.insert("AURORA_ODIN_GAME_LSFG".into(), game_marker);
+    env_set.insert("DISABLE_LSFG_SGSR".into(), "1".into());
 }
 
 /// Build the standalone `kwin_wayland` command without Gamescope or Plasma shell.
@@ -339,39 +358,43 @@ pub(crate) fn build_kwin_command(
     }
 
     let mut env_set = BTreeMap::new();
-    env_set.insert("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned());
-    env_set.insert("XDG_CURRENT_DESKTOP".to_owned(), "kwin-aurora".to_owned());
-    env_set.insert("QT_QPA_PLATFORM".to_owned(), "wayland".to_owned());
-    env_set.insert("DISABLE_LSFG_SGSR".to_owned(), "1".to_owned());
-    env_set.insert("DISABLE_GAMESCOPE_WSI".to_owned(), "1".to_owned());
-    env_set.insert("AURORA_COMPOSITOR".to_owned(), "kwin".to_owned());
+    env_set.insert("XDG_SESSION_TYPE".to_owned(), "wayland".into());
+    env_set.insert("XDG_CURRENT_DESKTOP".to_owned(), "kwin-aurora".into());
+    env_set.insert("QT_QPA_PLATFORM".to_owned(), "wayland".into());
+    set_kwin_shell_graphics(
+        &mut env_set,
+        std::env::var_os("AURORA_ODIN_GAME_LSFG"),
+        std::env::var_os("DISABLE_LSFG_SGSR").as_deref(),
+    );
+    env_set.insert("DISABLE_GAMESCOPE_WSI".to_owned(), "1".into());
+    env_set.insert("AURORA_COMPOSITOR".to_owned(), "kwin".into());
     env_set.insert(
         "AURORA_WAYLAND_SESSION".to_owned(),
-        if settings.headless { "probe" } else { "drm" }.to_owned(),
+        if settings.headless { "probe" } else { "drm" }.into(),
     );
     env_set.insert(
         "XDG_CONFIG_HOME".to_owned(),
-        isolated_config_dir.to_string_lossy().into_owned(),
+        isolated_config_dir.as_os_str().to_owned(),
     );
     env_set.insert(
         "AURORA_PREVIOUS_CONFIG".to_owned(),
-        previous_xdg_config.unwrap_or("").to_owned(),
+        previous_xdg_config.unwrap_or("").into(),
     );
     if settings.headless {
         env_set.insert(
             "KWIN_RENDER_NODES".to_owned(),
-            "/dev/dri/renderD128".to_owned(),
+            "/dev/dri/renderD128".into(),
         );
     }
     if settings.color_pipeline {
-        env_set.insert("KWIN_DRM_USE_COLOR_PIPELINE".to_owned(), "1".to_owned());
+        env_set.insert("KWIN_DRM_USE_COLOR_PIPELINE".to_owned(), "1".into());
     }
     if !settings.direct_scanout {
-        env_set.insert("KWIN_DRM_NO_DIRECT_SCANOUT".to_owned(), "1".to_owned());
+        env_set.insert("KWIN_DRM_NO_DIRECT_SCANOUT".to_owned(), "1".into());
     }
     let enable_menu_controller = !settings.headless && settings.menu_controller;
     if enable_menu_controller {
-        env_set.insert(MENU_CONTROLLER_ENV.to_owned(), "1".to_owned());
+        env_set.insert(MENU_CONTROLLER_ENV.to_owned(), "1".into());
     }
 
     let mut env_remove = vec![
@@ -2365,6 +2388,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kwin_saves_game_lsfg_before_isolating_shell_and_preserves_outer_marker() {
+        for (outer, inherited, expected) in [
+            (None, None, "unset"),
+            (None, Some(""), "set:"),
+            (None, Some("0"), "set:0"),
+            (None, Some("1"), "set:1"),
+            (Some("unset"), Some("1"), "unset"),
+            (Some("set:0"), Some("1"), "set:0"),
+            (Some(""), Some("1"), ""),
+        ] {
+            let mut env = BTreeMap::new();
+            set_kwin_shell_graphics(&mut env, outer.map(OsString::from), inherited.map(OsStr::new));
+            assert_eq!(env["DISABLE_LSFG_SGSR"], OsStr::new("1"));
+            assert_eq!(env["AURORA_ODIN_GAME_LSFG"], OsStr::new(expected));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut env = BTreeMap::new();
+            set_kwin_shell_graphics(&mut env, None, Some(OsStr::from_bytes(b"\xff")));
+            assert_eq!(env["AURORA_ODIN_GAME_LSFG"].as_bytes(), b"set:\xff");
+        }
+    }
+
+    #[test]
     fn kwin_settings_and_command_builder_enforce_standalone_drm_without_bloat() {
         for bad in [
             vec![],
@@ -2405,11 +2453,11 @@ mod tests {
         assert!(spec.args.contains(&"./launch-aurora".to_owned()));
         // Never invoke Gamescope or Plasma shell.
         assert!(!spec.args.iter().any(|a| a.contains("gamescope") || a.contains("plasma")));
-        assert_eq!(spec.env_set.get("DISABLE_GAMESCOPE_WSI").map(String::as_str), Some("1"));
-        assert_eq!(spec.env_set.get("DISABLE_LSFG_SGSR").map(String::as_str), Some("1"));
-        assert_eq!(spec.env_set.get("AURORA_COMPOSITOR").map(String::as_str), Some("kwin"));
-        assert_eq!(spec.env_set.get(MENU_CONTROLLER_ENV).map(String::as_str), Some("1"));
-        assert_eq!(spec.env_set.get("KWIN_DRM_USE_COLOR_PIPELINE").map(String::as_str), Some("1"));
+        assert_eq!(spec.env_set.get("DISABLE_GAMESCOPE_WSI").and_then(|v| v.to_str()), Some("1"));
+        assert_eq!(spec.env_set.get("DISABLE_LSFG_SGSR").and_then(|v| v.to_str()), Some("1"));
+        assert_eq!(spec.env_set.get("AURORA_COMPOSITOR").and_then(|v| v.to_str()), Some("kwin"));
+        assert_eq!(spec.env_set.get(MENU_CONTROLLER_ENV).and_then(|v| v.to_str()), Some("1"));
+        assert_eq!(spec.env_set.get("KWIN_DRM_USE_COLOR_PIPELINE").and_then(|v| v.to_str()), Some("1"));
         assert!(spec.env_remove.contains(&"ENABLE_GAMESCOPE_WSI".to_owned()));
         assert!(spec.env_remove.contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
 
@@ -2440,7 +2488,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            bspec.env_set.get("KWIN_DRM_NO_DIRECT_SCANOUT").map(String::as_str),
+            bspec.env_set.get("KWIN_DRM_NO_DIRECT_SCANOUT").and_then(|v| v.to_str()),
             Some("1")
         );
 
@@ -2457,7 +2505,7 @@ mod tests {
         .unwrap();
         assert!(vspec.args.contains(&"--virtual".to_owned()));
         assert!(!vspec.args.contains(&"--xwayland".to_owned()));
-        assert_eq!(vspec.env_set.get("KWIN_RENDER_NODES").map(String::as_str), Some("/dev/dri/renderD128"));
+        assert_eq!(vspec.env_set.get("KWIN_RENDER_NODES").and_then(|v| v.to_str()), Some("/dev/dri/renderD128"));
         assert!(!vspec.env_set.contains_key(MENU_CONTROLLER_ENV));
         assert!(vspec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
     }
@@ -3128,13 +3176,13 @@ mod tests {
         assert!(spec.args.contains(&"--xwayland".to_owned()));
         assert!(!spec.args.contains(&"--virtual".to_owned()));
         assert_eq!(
-            spec.env_set.get("AURORA_WAYLAND_SESSION").map(String::as_str),
+            spec.env_set.get("AURORA_WAYLAND_SESSION").and_then(|v| v.to_str()),
             Some("drm")
         );
         assert_eq!(
             spec.env_set
                 .get("KWIN_DRM_NO_DIRECT_SCANOUT")
-                .map(String::as_str),
+                .and_then(|v| v.to_str()),
             Some("1")
         );
         assert!(!spec.env_set.contains_key("KWIN_DRM_USE_COLOR_PIPELINE"));
@@ -3162,7 +3210,7 @@ mod tests {
             .env_remove
             .contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
         assert_eq!(
-            dspec.env_set.get(MENU_CONTROLLER_ENV).map(String::as_str),
+            dspec.env_set.get(MENU_CONTROLLER_ENV).and_then(|v| v.to_str()),
             Some("1")
         );
         assert!(!dspec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
