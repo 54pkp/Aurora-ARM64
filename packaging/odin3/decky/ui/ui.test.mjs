@@ -161,6 +161,7 @@ function createDOM() {
   const document = new Element("#document");
   document.nodeType = 9;
   document.createElement = name => name === "input" ? new Input(name, document) : new Element(name, document);
+  document.createElementNS = (ns, name) => Object.assign(document.createElement(name), {namespaceURI:ns});
   document.createTextNode = value => Object.assign(document.createElement("#text"), {nodeValue: value});
   document.body = document.activeElement = document.createElement("body");
   document.appendChild(document.body);
@@ -2639,4 +2640,36 @@ test("an uneven CSS grid does not wrap, skip a hidden card, or activate an offsc
   move("right"); assert.equal(active(),last); assert.equal(offset,216);
   grid.scrollLeft=0; move("accept"); assert.equal(offset,216); assert.deepEqual(actions,[]);
   move("accept"); assert.deepEqual(actions,["last"]);
+});
+
+test("blank capsules are not focus targets; icon, zero, label action and binary controls survive", t => {
+  const {h, api, mount, buttons, active, move} = setup(t);
+  let actions = 0;
+  mount(h("section", null,
+    h(api.ButtonItem, null, [null, false, "   "]),
+    h(api.DialogButton, {id: "blank"}, h("span", null, "  ")),
+    h(api.DialogButton, {id: "broken-icon"}, h("img", {src: ""})),
+    h(api.DialogButton, {id: "zero"}, 0),
+    h(api.ButtonItem, {id: "label", label: "Long game profile name", onClick: () => actions++}),
+    h(api.DialogButton, {id: "icon"}, h("svg", null, h("path", {d:"M0 0h10"}))),
+    h(api.Toggle, {checked:false}), h(api.DialogCheckbox, {checked:false})));
+  const rows = buttons();
+  assert.equal(rows.length, 5);
+  assert.deepEqual(rows.slice(0,3).map(n => n.getAttribute("id")), ["zero","label","icon"]);
+  assert.equal(rows[1].textContent,"Long game profile name");
+  rows.forEach((node, i) => { node.position = [0, 42*i]; });
+  assert.equal(active(), rows[0]); move("down"); move("accept");
+  assert.equal(actions, 1);
+});
+
+test("wrapped grid chooses a nearby ragged row before a farther aligned card and reveals nearest edges", t => {
+  const {h, api, mount, buttons, active, move} = setup(t);
+  mount(h("div", {style:{display:"flex", flexWrap:"wrap", flexDirection:"row"}},
+    ...["a","b","c","d"].map(id=>h(api.DialogButton,{key:id,id},id))));
+  const [a,b,c,d] = buttons();
+  a.position=[0,0]; b.position=[108,0]; c.position=[0,48]; d.position=[108,96];
+  let reveal; c.scrollIntoView=options=>{reveal=options;};
+  move("right"); assert.equal(active(),b); move("down"); assert.equal(active(),c);
+  assert.equal(reveal.block,"nearest"); assert.equal(reveal.inline,"nearest"); assert.equal(reveal.behavior,"instant");
+  move("right"); assert.equal(active(),c); move("down"); assert.equal(active(),d);
 });

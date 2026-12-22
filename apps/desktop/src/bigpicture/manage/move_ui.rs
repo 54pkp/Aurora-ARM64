@@ -97,8 +97,8 @@ fn same_drive(
         || dest_canonical.is_some_and(|b| b == source)
 }
 
-fn targets_same_mount(source_mount: Option<&Path>, dest_mount: Option<&Path>) -> bool {
-    source_mount.zip(dest_mount).is_some_and(|(a, b)| a == b)
+fn targets_same_mount(source: Option<&LibraryId>, dest: Option<&LibraryId>) -> bool {
+    source.zip(dest).is_some_and(|(a, b)| a.shares_rename_domain(b))
 }
 
 fn is_title_active(state: &client::State, id: AppId) -> bool {
@@ -608,11 +608,7 @@ fn observe_uninstall(bp: &BigPicture, ctx: &egui::Context, f: &mut Frame, id: Ap
     let slot = std::sync::Arc::new(std::sync::OnceLock::new());
     let (out, repaint) = (slot.clone(), ctx.clone());
     if std::thread::Builder::new().spawn(move || {
-        let check = || local::odin_storage::recheck(library.root(), Some(&library));
-        let result = check().and_then(|_pinned| {
-            let residue = local::odin_storage::uninstall_residue(library.root(), id, &game)?;
-            check().map(|_| residue)
-        });
+        let result = local::odin_storage::uninstall_residue_selected(&library, id, &game);
         let _ = out.set(result);
         repaint.request_repaint();
     }).is_err() { let _ = slot.set(Err(StorageError::Unavailable)); }
@@ -996,10 +992,9 @@ pub(super) fn show(
                 continue;
             }
             if let Ok(selection) = choice {
-                let same_mount = targets_same_mount(
-                    source_lib.as_ref().map(LibraryId::mount_point),
-                    dest_lib.as_ref().map(LibraryId::mount_point),
-                );
+                // Use the full copy budget unless both reviewed steamapps directories
+                // share a kernel mount and device (not merely equal mountpoint strings).
+                let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
                 // A probe cannot dispatch a move, even if
                 // the page or owner changes while the mount probe is outstanding.
                 let shader_cache = ShaderSlot::default();
@@ -1246,6 +1241,43 @@ fn partial_copy_io_failure_keeps_in_install_saves_and_retires_only_our_staging_i
 
 #[cfg(test)]
 #[test]
+fn protected_prefix_before_move_and_language_manifest_after_publish() {
+    use local::manage::{move_game_checked, Progress};
+    use local::storage_breakdown::{MovePreflightError, preflight_move_game_at_selection};
+    use std::fs;
+    let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let from = tmp.path().join("original");
+    let to = tmp.path().join("card");
+    let game = "steamapps/common/Fixture";
+    let manifest = "steamapps/appmanifest_91007.acf";
+    let acf = br#""AppState" { "appid" "91007" "name" "Fixture" "installdir" "Fixture" "StateFlags" "4" "UserConfig" { "language" "schinese" } }"#;
+    fs::create_dir_all(from.join(game)).unwrap();
+    fs::create_dir_all(to.join("steamapps/common")).unwrap();
+    fs::write(from.join(game).join("save.bin"), b"original save").unwrap();
+    fs::write(from.join(manifest), acf).unwrap();
+    let selected = local::scan_library(&from).pop().unwrap();
+    let check = || preflight_move_game_at_selection(&selected, &to, &[], Some(1), None);
+    for (i, lib) in [&from, &to].into_iter().enumerate() {
+        let prefix = lib.join("steamapps/compatdata/91007");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("keeper"), b"keep").unwrap();
+        assert_eq!(check().unwrap_err(), MovePreflightError::ProtectedPrefix(lib.clone()));
+        assert_eq!(fs::read(from.join(manifest)).unwrap(), acf);
+        fs::rename(&prefix, tmp.path().join(format!("protected-{i}"))).unwrap();
+    }
+    check().unwrap();
+    move_game_checked(&selected, &to, &Progress::default(), false, |_| Ok(())).unwrap();
+    assert!(!from.join(manifest).exists());
+    assert_eq!(fs::read(to.join(manifest)).unwrap(), acf);
+    assert_eq!(fs::read(to.join(game).join("save.bin")).unwrap(), b"original save");
+    assert_eq!(local::scan_library(&to).pop().unwrap().library, to);
+    for i in 0..2 {
+        assert_eq!(fs::read(tmp.path().join(format!("protected-{i}/keeper"))).unwrap(), b"keep");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn protected_prefix_refusal_identifies_only_the_selected_library() {
     let source = Path::new("/fixture/internal");
     let dest = Path::new("/fixture/card");
@@ -1384,10 +1416,8 @@ fn move_same_drive_and_mount_detection_fails_closed() {
     assert!(!same_drive(internal, sd, Some(internal), Some(sd)));
 
     // Unknown mount fails closed to cross-mount (false).
-    assert!(!targets_same_mount(None, Some(Path::new("/"))));
-    assert!(!targets_same_mount(Some(Path::new("/")), None));
-    assert!(!targets_same_mount(Some(Path::new("/")), Some(Path::new("/run/media/sd"))));
-    assert!(targets_same_mount(Some(Path::new("/")), Some(Path::new("/"))));
+    assert!(!targets_same_mount(None, None));
+    // Positive and changed-volume identity cases: odin_storage::tests below the UI.
 }
 
 #[cfg(test)]

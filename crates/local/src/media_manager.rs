@@ -595,15 +595,25 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
 /// Read only bounded container metadata from an already-open regular file; no decoder,
 /// subprocess or network access. Incomplete/live/unknown headers have no duration.
 pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u32> {
+    measured_clip_seconds(r, true)
+}
+
+/// Last whole-second boundary for lossless cut controls. Unlike the display value,
+/// 9.4 seconds must never authorize seeking to the tenth second.
+pub fn clip_trim_limit_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u32> {
+    measured_clip_seconds(r, false)
+}
+
+fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: bool) -> Option<u32> {
     use std::io::{Read, Seek, SeekFrom};
     fn bytes<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
         let mut b = [0u8; N]; r.read_exact(&mut b).ok()?; Some(b)
     }
-    fn seconds(value: f64) -> Option<u32> {
+    fn seconds(value: f64, display: bool) -> Option<u32> {
         (value.is_finite() && value > 0.0 && value <= u32::MAX as f64)
-            .then(|| value.ceil() as u32)
+            .then(|| if display { value.ceil() as u32 } else { value.floor() as u32 })
     }
-    fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64) -> Option<u32> {
+    fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64, display: bool) -> Option<u32> {
         let mut in_movie = false;
         for _ in 0..256 {
             if pos.checked_add(8)? > limit { break; }
@@ -630,7 +640,7 @@ pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option
                         if n == u64::MAX { return None; } n
                     };
                     if scale == 0 || ticks == 0 { return None; }
-                    return u32::try_from(ticks.div_ceil(scale)).ok();
+                    return u32::try_from(if display { ticks.div_ceil(scale) } else { ticks / scale }).ok();
                 }
                 _ => pos = end,
             }
@@ -645,7 +655,7 @@ pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option
         for _ in 1..n { value = (value << 8) | u64::from(bytes::<1>(r)?[0]); }
         Some((value, !id && value == (1u64 << (7 * n)) - 1))
     }
-    fn ebml(r: &mut (impl Read + Seek), mut limit: u64) -> Option<u32> {
+    fn ebml(r: &mut (impl Read + Seek), mut limit: u64, display: bool) -> Option<u32> {
         let (mut level, mut scale, mut duration) = (0, 1_000_000u64, None);
         let mut pos = 0u64;
         for _ in 0..256 {
@@ -676,12 +686,12 @@ pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option
                 _ => pos = end,
             }
         }
-        seconds(duration? * scale as f64 / 1_000_000_000.0)
+        seconds(duration? * scale as f64 / 1_000_000_000.0, display)
     }
 
     let len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
-    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len) } else { mp4(r, 0, len) }
+    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len, display) } else { mp4(r, 0, len, display) }
 }
 
 /// Safely enumerate local Aurora game recording clips (`aurora_clip_<app_id>_*.{mp4,mkv}`,
@@ -1713,12 +1723,14 @@ mod tests {
         let mut mp4 = Vec::from([0,0,0,36,b'm',b'o',b'o',b'v', 0,0,0,28,b'm',b'v',b'h',b'd']);
         mp4.extend([0;12]); mp4.extend(1000u32.to_be_bytes()); mp4.extend(9401u32.to_be_bytes());
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), Some(10));
+        assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&mp4)), Some(9));
         mp4.pop();
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), None);
         let mut webm = vec![0x1a,0x45,0xdf,0xa3,0x80,0x18,0x53,0x80,0x67,0xff,
                             0x15,0x49,0xa9,0x66,0x87,0x44,0x89,0x84];
         webm.extend(1500.0f32.to_be_bytes());
         assert_eq!(clip_duration_secs(&mut Cursor::new(&webm)), Some(2));
+        assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&webm)), Some(1));
         assert_eq!(clip_duration_secs(&mut Cursor::new([0u8;256])), None);
     }
 

@@ -123,6 +123,7 @@ struct Work {
     chunk: Chunk,
     /// Where an identical chunk sits in the currently installed file.
     reuse_from: Option<(PathBuf, u64)>,
+    alternate: Option<(PathBuf, u64)>,
 }
 
 /// Derive a deterministic 16-hex-char manifest fingerprint from `jobs` so
@@ -524,34 +525,40 @@ async fn install_inner(
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
                 report.files += 1;
-                // Only the legacy installer may skip based on manifest and length alone.
+                // A cached manifest identifies expected content, not the bytes currently on disk.
+                let physical_len = fs::symlink_metadata(&path).ok()
+                    .filter(|m| !is_symlink_or_reparse(m) && m.is_file()).map(|m| m.len());
                 let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let checked = stage.as_ref().map(|parts| parts.intact(&path, f, &progress_plan, same_as_old)).transpose()?;
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let checked: Option<bool> = None;
                 if checked.unwrap_or_else(|| {
-                    let size_ok = fs::symlink_metadata(&path)
-                        .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
-                        .unwrap_or(false);
-                    size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf)
-                        .is_some_and(|h| f.sha.len() == 20 && h == f.sha))
+                    physical_len == Some(f.size) && f.sha.len() == 20
+                        && sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| h == f.sha)
                 }) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
                 }
+                if checked.is_none() && same_as_old && physical_len == Some(f.size) {
+                    return Err(Error::Format("Local file differs from the unchanged manifest. Verify game files before retrying.".into()));
+                }
                 let idx = files.len();
                 for (chunk_index, c) in f.chunks.iter().enumerate() {
-                    let reuse_from = if c.sha.len() == 20 {
-                        old_chunks.get(c.sha.as_slice()).cloned()
-                    } else {
-                        None
+                    // Either location may have changed since planning. Try the current
+                    // file first, then the old manifest's location; never trust either.
+                    let current = (c.sha.len() == 20 && intact_range(physical_len, c.offset, c.size))
+                        .then(|| (path.clone(), c.offset));
+                    let old = old_chunks.get(c.sha.as_slice()).filter(|v| Some(*v) != current.as_ref()).cloned();
+                    let (reuse_from, alternate) = match current {
+                        Some(found) => (Some(found), old),
+                        None => (old, None),
                     };
                     if reuse_from.is_none() {
                         progress_plan.download_total.fetch_add(c.compressed as u64, Ordering::Relaxed);
                     }
-                    work.push(Work { file: idx, chunk_index, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
+                    work.push(Work { file: idx, chunk_index, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from, alternate });
                 }
                 let planned = f.clone();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -721,10 +728,12 @@ async fn install_inner(
                     let off = *off;
                     let size = w.chunk.size as usize;
                     let sha = w.chunk.sha.clone();
+                    let alternate = w.alternate.clone();
                     let read_pin = chunk_writer.clone();
                     let reused_data = tokio::task::spawn_blocking(move || {
                         let _pin = read_pin;
-                        read_range(&src, off, size).filter(|d| chunk::verify(d, &sha))
+                        let verified = |p: &Path, at| read_range(p, at, size).filter(|d| chunk::verify(d, &sha));
+                        verified(&src, off).or_else(|| alternate.as_ref().and_then(|(p, at)| verified(p, *at)))
                     })
                     .await
                     .ok()
@@ -1044,11 +1053,17 @@ async fn sleeping_throttle_observes_unlimited_and_cancellation() {
     }
 }
 
+fn intact_range(physical_len: Option<u64>, offset: u64, size: u32) -> bool {
+    size != 0 && size as usize <= chunk::MAX_CHUNK_SIZE
+        && offset.checked_add(u64::from(size)).zip(physical_len).is_some_and(|(end, n)| end <= n)
+}
+
 fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return None;
     }
+    if !intact_range(Some(meta.len()), offset, u32::try_from(len).ok()?) { return None; }
     let mut f = fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0u8; len];
@@ -1522,6 +1537,26 @@ mod security_tests {
         assert_eq!(integrity_retry_delay(0, 0), None);
         assert!(integrity_retry_delay(1, 7) < integrity_retry_delay(2, 7));
         assert_eq!(integrity_retry_delay(3, 0), None);
+    }
+
+    #[test]
+    fn repair_only_fetches_missing_or_changed_ranges_without_an_old_manifest() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("aurora-repair-ranges-{}-{nonce}", std::process::id()));
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"ABCDxxxxYZ").unwrap();
+        drop(file);
+        let size = Some(10);
+        let need = [b"ABCD", b"EFGH", b"YZ99"].iter().enumerate().filter_map(|(i, data)| {
+            let off = i as u64 * 4;
+            let candidate = intact_range(size, off, 4).then(|| read_range(&path, off, 4)).flatten();
+            (!candidate.is_some_and(|v| chunk::verify(&v, &Sha1::digest(&data[..])))).then_some(i)
+        }).collect::<Vec<_>>();
+        assert_eq!(need, [1, 2]);
+        assert!(!intact_range(None, 0, 4));
+        assert!(!intact_range(Some(u64::MAX), u64::MAX, 1));
+        assert_eq!(fs::read(&path).unwrap(), b"ABCDxxxxYZ");
+        fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

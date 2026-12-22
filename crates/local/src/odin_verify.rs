@@ -11,23 +11,32 @@ pub enum Outcome {
     NeedsReview(usize),
 }
 
+/// Return only unambiguous manifest-relative file names, never a write authorization.
+pub fn repair_files(report: &VerifyReport) -> Option<Vec<String>> {
+    if report.cancelled || report.files == 0 || !report.unchecked_depots.is_empty()
+        || report.ok.checked_add(report.missing.len())?.checked_add(report.corrupt.len())? != report.files {
+        return None;
+    }
+    let mut paths = std::collections::BTreeMap::new();
+    for name in report.missing.iter().chain(&report.corrupt) {
+        let relative = name.replace('\\', "/");
+        if !relative.split('/').all(crate::is_valid_folder_name)
+            || paths.insert(relative.to_lowercase(), relative).is_some() {
+            return None;
+        }
+    }
+    Some(paths.into_values().collect())
+}
+
 pub fn classify(report: &VerifyReport) -> Outcome {
     if report.cancelled {
         return Outcome::Cancelled;
     }
-    let Some(failed) = report.missing.len().checked_add(report.corrupt.len()) else {
-        return Outcome::Incomplete;
-    };
-    if report.files == 0
-        || !report.unchecked_depots.is_empty()
-        || report.ok.checked_add(failed) != Some(report.files)
-    {
-        return Outcome::Incomplete;
-    }
-    if failed == 0 {
+    let Some(files) = repair_files(report) else { return Outcome::Incomplete; };
+    if files.is_empty() {
         Outcome::Passed
     } else {
-        Outcome::NeedsReview(failed)
+        Outcome::NeedsReview(files.len())
     }
 }
 
@@ -119,6 +128,17 @@ mod tests {
         assert_eq!(classify(&r), Outcome::Cancelled);
     }
 
+    #[test]
+    fn repair_set_rejects_cross_depot_aliases_and_unsafe_names() {
+        let mut r = VerifyReport { files: 3, ok: 1, missing: vec!["Data/one".into()],
+            corrupt: vec!["dir\\two".into()], ..Default::default() };
+        assert_eq!(repair_files(&r).unwrap(), ["Data/one", "dir/two"]);
+        for bad in ["DATA\\ONE", "../save", "/outside", "bad//name", "C:/escape"] {
+            r.corrupt = vec![bad.into()];
+            assert_eq!(classify(&r), Outcome::Incomplete);
+        }
+    }
+
     fn game(app_id: AppId, volume: &str) -> InstalledGame {
         let library = std::path::Path::new(if cfg!(windows) { "D:/" } else { "/" }).join(volume);
         InstalledGame {
@@ -158,12 +178,14 @@ mod tests {
         // Atomically own a fresh fixture; never open the user's Steam roots.
         let nonce = RandomState::new().hash_one(std::process::id());
         let root = std::env::temp_dir().join(format!("aurora-local-uninstall-{nonce:016x}"));
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+            let mut b = builder;
+            b.mode(0o700);
+            b
+        };
         builder.create(&root).unwrap();
 
         fn fixture(root: &Path, id: AppId, folder: &str, marker: &[u8]) -> (std::path::PathBuf, Vec<u8>) {

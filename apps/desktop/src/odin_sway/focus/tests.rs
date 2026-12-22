@@ -679,9 +679,11 @@ mod parked_ipc {
             park(&mut rig).await;
             send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
             // The unique game window closed, but late Proton children keep
-            // the launch alive past the old two-second limit. No IPC/event
-            // outside the timer is needed when the cgroup eventually empties.
-            assert!(timeout(Duration::from_millis(2150), rig.control.read_u8()).await.is_err());
+            // the launch alive past the old two-second limit. The scanout
+            // watchdog emits one SEND_TICK at 2 s; no restore IPC is sent
+            // until the cgroup eventually empties.
+            exchange(&mut rig.control, 10, "aurora-repaint", &json!({"success": true})).await;
+            assert!(timeout(Duration::from_millis(200), rig.control.read_u8()).await.is_err());
             rig.populated.store(0, Ordering::SeqCst);
             let mut stranded = parked_on("DSI-1");
             stranded["nodes"][1]["nodes"][0]["focused"] = json!(false);

@@ -266,19 +266,20 @@ impl Settings {
             return;
         }
         if let Some(value) = self.effective() {
-            let (sanitized, stripped) = sanitize_tu_debug_for_scanout(value);
+            let (mut sanitized, stripped) = sanitize_tu_debug_for_scanout(value);
+            let ambiguous = self.mode().is_none();
+            if ambiguous {
+                // Do not choose a conflicting inherited mode by ordering. An
+                // explicit per-game override already returned above.
+                sanitized = flags(Some(&sanitized)).filter(|f| !matches!(*f, "sysmem" | "gmem"))
+                    .collect::<Vec<_>>().join(",");
+                eprintln!("aurora-turnip: conflicting inherited sysmem/gmem for app {}; choose one rendering mode", self.id);
+            }
             if stripped {
-                eprintln!(
-                    "aurora-turnip: stripped TU_DEBUG=noubwc to preserve UBWC direct scanout for app {}",
-                    self.id
-                );
-                if sanitized.is_empty() {
-                    // Omitting the assignment would re-inherit the host's
-                    // TU_DEBUG (which can contain the same unsafe flag).
-                    cmd.env_remove(TU);
-                } else {
-                    cmd.env(TU, sanitized);
-                }
+                eprintln!("aurora-turnip: stripped TU_DEBUG=noubwc to preserve UBWC direct scanout for app {}", self.id);
+            }
+            if sanitized.is_empty() && (stripped || ambiguous) {
+                cmd.env_remove(TU);
             } else {
                 cmd.env(TU, sanitized);
             }
@@ -557,6 +558,17 @@ mod tests {
         std::os::unix::fs::symlink(&base, &custom).unwrap();
         assert!(matches!(load_at(7, &base, &custom), Err(Error::Unavailable)));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_inherited_render_modes_do_not_override_explicit_child_options() {
+        for (raw, expected) in [("sysmem,gmem", None), ("noubwc,gmem,perf,sysmem", Some("perf"))] {
+            let s = sample(raw, json!({}));
+            let mut cmd = Command::new("fixture"); s.apply(&mut cmd);
+            assert_eq!(cmd.get_envs().next().unwrap().1, expected.map(AsRef::as_ref));
+            cmd.env(TU, "sysmem"); s.apply(&mut cmd);
+            assert_eq!(cmd.get_envs().next().unwrap().1, Some("sysmem".as_ref()));
+        }
     }
 
     #[test]

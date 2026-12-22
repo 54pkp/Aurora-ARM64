@@ -280,7 +280,10 @@ impl Policy {
     pub(super) fn started_with(&mut self, app: AppId, checked: Option<Permit>) {
         let mut g = self.inbox.lock();
         if !self.owns_login(&g) { return }
-        let eligible = checked.is_some_and(|p| p.same_generation() && g.grants.get(&app)
+        // A transport switch between preflight and launch invalidates sending,
+        // not this same grant's local observation. Stage that exit for review.
+        let may_send = checked.as_ref().is_some_and(Permit::valid);
+        let eligible = checked.is_some_and(|p| p.same_target() && g.grants.get(&app)
             .is_some_and(|current| Weak::ptr_eq(&p.grant, &Arc::downgrade(current))));
         g.grants.remove(&app);
         self.exits.remove(&app);
@@ -293,7 +296,7 @@ impl Policy {
                 grant: Arc::downgrade(g.grants.entry(app).or_default()),
                 connection: Arc::downgrade(&self.connection),
                 root: Arc::downgrade(&g.root_lifetime),
-                transfer: !self.disconnected,
+                transfer: may_send && !self.disconnected,
             });
         } else {
             self.skipped.insert(app);
@@ -387,6 +390,23 @@ mod queued_regressions {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn transport_change_during_preflight_stages_exit_without_minting_upload_consent() {
+        let inbox = Inbox::default();
+        let mut p = inbox.login(17);
+        let first = inbox.issue(Some(17), true, &[]);
+        assert!(p.apply(first, true, vec![]));
+        let checked = p.preflight(7).unwrap();
+        p.disconnect();
+        p.reconnect();
+        let fresh = inbox.issue(Some(17), true, &[]);
+        assert!(p.apply(fresh, true, vec![]));
+        p.started_with(7, Some(checked));
+        assert!(p.finished(7), "stage the observed local run for reconciliation");
+        assert!(!p.can_retry(7) && p.permit(7).is_none());
+        assert!(p.manual_at(fresh).unwrap().valid());
+    }
 
     #[test]
     fn offline_edits_keep_the_queue_not_the_old_transfer_or_consent() {

@@ -36,6 +36,8 @@ struct Transfer {
     plan: super::Plan,
     local: Option<String>,
     remote: Option<String>,
+    local_time: Option<u64>,
+    remote_metadata: Option<(u64, u64)>,
     tombstones: BTreeSet<Tombstone>,
 }
 
@@ -158,6 +160,8 @@ impl Review {
                 plan,
                 local: local.map(str::to_owned),
                 remote: remote.map(|r| r.sha.clone()),
+                local_time: local.map(|_| super::mtime(path)),
+                remote_metadata: remote.map(|r| (r.time, r.size)),
                 tombstones: tombstones.iter().cloned().collect(),
             });
         }
@@ -990,15 +994,38 @@ impl RetryJournal {
         }
         // Never silently discard an unreadable journal or its only rollback receipt.
         let existing = Self::load_scoped(path, Some((account, app_id)))?;
-        Ok(if existing.resumes(&fresh, converged) { existing } else { fresh })
+        if existing.resumes(&fresh, converged) { return Ok(existing); }
+        // A disappeared companion is not proof that the interrupted batch
+        // converged. Never replace its journal with a new rollback point for
+        // overlapping targets. A genuinely disjoint job keeps the old backup
+        // intact in its immutable rollback directory.
+        if existing.backup.is_some() && fresh.planned.iter().any(|next| existing.planned.iter()
+            .any(|old| old.local_path == next.local_path || old.cloud_name == next.cloud_name)) {
+            return Err(CHANGED.into());
+        }
+        Ok(fresh)
     }
 
     pub(crate) fn backup_receipt(&self) -> Option<&BackupReceipt> {
         self.backup.as_ref()
     }
 
-    pub(crate) fn attach_backup(&mut self, receipt: BackupReceipt) {
+    /// An interrupted plan owns its first receipt. Do not replace it with a
+    /// backup of the intermediate state if files changed during an outage.
+    pub(super) fn reuse_backup(&self, originals: &[(String, PathBuf, String)]) -> Result<bool, String> {
+        match self.backup_receipt() {
+            None => Ok(false),
+            Some(first) if first.covers(originals) => Ok(true),
+            Some(_) => Err(CHANGED.into()),
+        }
+    }
+
+    pub(crate) fn attach_backup(&mut self, receipt: BackupReceipt) -> Result<(), String> {
+        if let Some(first) = &self.backup {
+            return if first == &receipt { Ok(()) } else { Err(CHANGED.into()) };
+        }
         self.backup = Some(receipt);
+        Ok(())
     }
 
     pub(crate) fn mark_committed(&mut self, cloud_name: String, target_sha: String) {
@@ -1337,6 +1364,23 @@ mod cloud_policy {
         check(&[slot.clone(), deleted(r"save\slot")], indexes, Decision::Refresh);
         check(slots, &[], Decision::Refresh);
         check(slots, &[Tombstone { time: Some(11), ..index.clone() }], Decision::Refresh);
+    }
+
+    #[test]
+    fn changed_companion_metadata_requires_fresh_review_even_with_equal_digest() {
+        use super::super::Plan;
+        for (time, size, expected) in [(9, 4, Decision::Apply), (10, 4, Decision::Refresh), (9, 5, Decision::Refresh)] {
+            let companion = |review: &mut Review, time, size| {
+                let f = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time, size };
+                review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&f), &[]);
+            };
+            let (mut old, report) = first();
+            companion(&mut old, 9, 4);
+            let mut fresh = Review::new(&target(), Some(old), report.review.as_ref());
+            companion(&mut fresh, time, size);
+            add(&mut fresh, "slot", "save", "a", "b", "slot");
+            assert_eq!(fresh.decide(Mode::Sync, &["slot".into()], &[]), expected);
+        }
     }
 
     #[test]
@@ -1938,6 +1982,17 @@ mod cloud_policy {
         assert_eq!(std::fs::read(&slot1).unwrap(), cloud1);
         assert_eq!(std::fs::read(&slot2).unwrap(), local2);
         let original_backup_dir = cloud_journal.backup_receipt().unwrap().backup_dir.clone();
+        let first = cloud_journal.backup_receipt().unwrap().clone();
+        let mut different = first.clone();
+        different.timestamp += 1;
+        assert!(cloud_journal.attach_backup(first.clone()).is_ok());
+        assert!(cloud_journal.attach_backup(different).is_err());
+        assert!(cloud_journal.reuse_backup(&[("slots/slot2.sav".into(), slot2.clone(),
+            super::super::hex(&super::super::sha1(local2)))]).unwrap());
+        assert!(cloud_journal.reuse_backup(&[("slots/slot2.sav".into(), slot2.clone(),
+            super::super::hex(&super::super::sha1(b"edited during outage")))]).is_err());
+        assert_eq!(cloud_journal.backup_receipt(), Some(&first));
+
 
         // Retry after reconnect: slot1 is skipped (not re-fetched), slot2 completes,
         // and the ORIGINAL pre-overwrite backup is preserved intact.
@@ -2066,7 +2121,7 @@ mod cloud_policy {
         let resume = |same: &[PlannedTransfer]| RetryJournal::load_or_new(
             &journal, 7, 19, RetryDirection::CloudWins, &items[1..], same,
         );
-        assert!(resume(&[]).unwrap().backup_receipt().is_none());
+        assert!(resume(&[]).is_err(), "an unproven omitted slot cannot replace the original journal");
         let resumed = resume(&items[..1]).unwrap();
         let receipt = resumed.backup_receipt().unwrap();
         let local_hash = super::super::hex(&super::super::sha1(b"local-original"));

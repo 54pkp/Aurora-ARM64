@@ -26,10 +26,10 @@ use super::{
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
-    default_profiles_path, load_from_path, save_to_path,
+    default_profiles_path, open_for_edit, save_to_path,
 };
 #[cfg(test)]
-use client::perf_profile::{RuntimeEnvBaseline, transition_runtime_env};
+use client::perf_profile::{RuntimeEnvBaseline, load_from_path, transition_runtime_env};
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
@@ -481,6 +481,12 @@ impl AsyncSaver {
         }
     }
 
+    fn committed(&self, revision: u64) -> bool {
+        if self.worker.is_none() { return true; } // synchronous enqueue returned Ok
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_ok.is_some_and(|ok| ok >= revision && st.last_error.is_none_or(|error| error <= ok))
+    }
+
     fn poll_status(&self) -> (bool, bool) {
         if self.worker.is_none() {
             return (false, false);
@@ -707,14 +713,15 @@ impl ScopeReceiptProbe {
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
-    dirty: bool,
-    pending_load: Option<oneshot::Receiver<(ProfileStore, LoadStatus)>>,
+    pending_load: Option<oneshot::Receiver<Result<(ProfileStore, LoadStatus), std::io::ErrorKind>>>,
+    load_retry: Option<Instant>,
     store: ProfileStore,
     last_app: Option<AppId>,
     #[cfg(test)]
     active_override_app: Option<AppId>,
     corrupt_fallback: bool,
     save_error: bool,
+    expected_save: u64,
     saver: AsyncSaver,
     armada_requested: bool,
     armada_checked: Option<Instant>,
@@ -774,8 +781,8 @@ impl Panel {
     pub(super) fn invalidate(&mut self) {
         self.saver.flush();
         self.loaded = false;
-        self.dirty = false;
         self.pending_load = None;
+        self.load_retry = None;
         self.last_app = None;
         #[cfg(test)]
         {
@@ -816,7 +823,7 @@ impl Panel {
         if self.last_app != normalized {
             self.saver.request_flush_async();
             self.last_app = normalized;
-            trace_scope(&self.store, normalized, "observe_app", self.loaded && self.pending_load.is_none(), None);
+            if self.store_ready() { trace_scope(&self.store, normalized, "observe_app", true, None); }
             self.armada_pending = None;
             self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
             self.armada_apply_pending = None;
@@ -864,22 +871,37 @@ impl Panel {
         configured.map(armada_from_preset).unwrap_or_default()
     }
 
-    fn poll_background(&mut self) {
+    fn store_ready(&self) -> bool { self.loaded && self.pending_load.is_none() }
+
+    fn poll_store_load(&mut self) {
         if let Some(rx) = self.pending_load.as_mut() {
-            match rx.try_recv() {
-                Ok((store, status)) => {
-                    if !self.dirty {
+            let reply = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                Err(oneshot::error::TryRecvError::Closed) => Some(Err(std::io::ErrorKind::Interrupted)),
+            };
+            if let Some(reply) = reply {
+                self.pending_load = None;
+                match reply {
+                    Ok((store, status)) => {
                         self.store = store;
                         self.corrupt_fallback = status == LoadStatus::CorruptFallback;
+                        self.loaded = true;
+                        self.load_retry = None;
+                        trace_scope(&self.store, self.last_app, "observe_app", true, None);
                     }
-                    self.pending_load = None;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.pending_load = None;
+                    Err(kind) => {
+                        self.loaded = false;
+                        self.load_retry = Some(Instant::now() + Duration::from_secs(2));
+                        tracing::warn!(?kind, "performance profile editor could not initialize");
+                    }
                 }
             }
         }
+    }
+
+    fn poll_background(&mut self) {
+        self.poll_store_load();
         if let Some(rx) = self.armada_pending.as_mut() {
             match rx.try_recv() {
                 Ok(telemetry) => {
@@ -910,45 +932,49 @@ impl Panel {
         let (failed, succeeded) = self.saver.poll_status();
         if failed {
             self.save_error = true;
-        } else if succeeded {
+        } else if succeeded && self.saver.committed(self.expected_save) {
             self.save_error = false;
             self.corrupt_fallback = false;
         }
     }
 
     fn ensure_loaded(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
-        if self.loaded {
-            return;
-        }
-        self.loaded = true;
+        if self.loaded || self.pending_load.is_some() { return; }
         if isolated {
             self.store = ProfileStore::default();
             self.corrupt_fallback = false;
+            self.loaded = true;
+            self.load_retry = None;
+            return;
+        }
+        if let Some(next) = self.load_retry && next > Instant::now() {
+            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
             return;
         }
         let (tx, rx) = oneshot::channel();
         self.pending_load = Some(rx);
         frame.app._rt.spawn(async move {
             let path = default_profiles_path();
-            let loaded = tokio::task::spawn_blocking(move || load_from_path(&path))
-                .await
-                .unwrap_or_else(|_| (ProfileStore::default(), LoadStatus::Missing));
+            let loaded = tokio::task::spawn_blocking(move || open_for_edit(&path).map_err(|e| e.kind()))
+                .await.unwrap_or(Err(std::io::ErrorKind::Interrupted));
             if tx.send(loaded).is_ok() {
                 ctx.request_repaint();
             }
         });
     }
 
-    fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>) {
+    fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>, immediate: bool) {
         if isolated {
             self.save_error = false;
             return;
         }
         let path = default_profiles_path();
         match self.saver.enqueue(path.clone(), self.store.clone(), ctx) {
-            Ok(_) => {
-                self.save_error = false;
-                self.corrupt_fallback = false;
+            Ok(revision) => {
+                self.expected_save = revision;
+                if immediate { self.saver.flush(); }
+                self.save_error = immediate && !self.saver.committed(revision);
+                if !self.save_error { self.corrupt_fallback = false; }
             }
             Err(err) => {
                 tracing::warn!("could not save performance profiles to {}: {err}", path.display());
@@ -1139,6 +1165,11 @@ impl Panel {
         self.observe_app(active_app);
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
+        if !self.store_ready() {
+            // Never let the default placeholder replace a still-unread multi-game store.
+            rows.note(if self.load_retry.is_some() { t!("Unavailable") } else { t!("Loading…") });
+            return;
+        }
         self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
 
         #[cfg(target_os = "linux")]
@@ -1162,6 +1193,8 @@ impl Panel {
         }
 
         let mut changed = false;
+        let mut scope_changed = false;
+        let mut live_edit = false;
 
         if let Some(app_id) = active_app {
             if pre_launch_target(active_app, f.app.state.playing).is_some() {
@@ -1179,11 +1212,13 @@ impl Panel {
             ) {
                 let (edited, request) = edit_scope(&mut self.store, Some(app_id), f.app.state.playing, ScopeEdit::PerGame(next));
                 changed |= edited;
+                scope_changed |= edited;
+                live_edit |= edited && f.app.state.playing == active_app;
                 if edited {
                     trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
                                 self.loaded && self.pending_load.is_none(), request);
                 }
-                if let Some(next_armada) = request {
+                if !live_edit && let Some(next_armada) = request {
                     self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
                 }
             }
@@ -1221,7 +1256,9 @@ impl Panel {
                 changed |= self.store.update_active(active_app, |p| {
                     p.armada_power_profile = Some(preset_from_armada(next));
                 });
-                if active_app.is_none() || f.app.state.playing == active_app {
+                scope_changed = true;
+                live_edit |= active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
+                if !live_edit && (active_app.is_none() || f.app.state.playing == active_app) {
                     self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
                 }
                 rows.ui.ctx().request_repaint();
@@ -1427,10 +1464,12 @@ impl Panel {
         {
             let (edited, request) = edit_scope(&mut self.store, active_app, f.app.state.playing, ScopeEdit::Reset);
             changed |= edited;
+            scope_changed |= edited;
+            live_edit |= edited && active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
             if edited {
                 trace_scope(&self.store, active_app, "reset", self.loaded && self.pending_load.is_none(), request);
             }
-            if let Some(next_armada) = request {
+            if !live_edit && let Some(next_armada) = request {
                 self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
             }
         }
@@ -1444,11 +1483,21 @@ impl Panel {
                 armada_power::sync_hardware_profiles(&self.store);
                 self.armada_checked = None;
             }
-            self.dirty = true;
-            self.persist(isolated, Some(rows.ui.ctx().clone()));
+            self.persist(isolated, Some(rows.ui.ctx().clone()), scope_changed || self.store.is_per_game_enabled(active_app));
             rows.ui.ctx().request_repaint();
         }
 
+        #[cfg(target_os = "linux")]
+        if !isolated && live_edit && let Some(game) = active_app {
+            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+            self.armada_apply_pending = None;
+            self.armada_pending = None;
+            self.armada_telemetry = None;
+            self.armada_checked = None;
+            self.armada_requested = false;
+            self.armada_unconfirmed = self.store.active_profile(active_app).armada_power_profile.map(armada_from_preset);
+            armada_power::queue_game_power_edit(game, &self.store);
+        }
         let final_profile = self.store.active_profile(active_app);
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
@@ -2058,6 +2107,60 @@ mod tests {
         assert_eq!(env_a.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("30"));
         assert_eq!(env_a.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
         assert_eq!(env_b, base);
+    }
+
+    #[test]
+    fn cold_missing_or_zero_byte_store_is_ready_only_after_load_and_first_edit_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        for empty in [false, true] {
+            let path = dir.path().join(if empty { "empty" } else { "new" }).join("aurora").join(PROFILES_FILENAME);
+            if empty {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, []).unwrap();
+            }
+            let mut panel = Panel::default();
+            let (tx, rx) = oneshot::channel();
+            panel.pending_load = Some(rx);
+            panel.last_app = Some(210970);
+            panel.poll_store_load();
+            assert!(!panel.store_ready());
+            let (store, status) = open_for_edit(&path).unwrap();
+            assert_eq!(status, LoadStatus::Missing);
+            assert!(path.parent().unwrap().is_dir());
+            assert_eq!(path.exists(), empty); // do not overwrite a first-use file just by opening
+            tx.send(Ok((store, status))).unwrap();
+            panel.poll_store_load();
+            assert!(panel.store_ready());
+            assert!(panel.store.set_per_game_enabled(210970, true));
+            assert!(panel.store.update_active(Some(210970), |p| p.armada_power_profile = Some(PowerProfilePreset::Performance)));
+            let rev = panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+            panel.saver.flush();
+            assert!(panel.saver.committed(rev));
+            let (saved, status) = load_from_path(&path);
+            assert_eq!(status, LoadStatus::Loaded);
+            assert_eq!(saved, panel.store);
+            assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+            // A returning reader must see all games, not overwrite them with placeholder defaults.
+            assert_eq!(open_for_edit(&path).unwrap().0, saved);
+        }
+    }
+
+    #[test]
+    fn failed_cold_load_never_authorizes_placeholder_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"preserve").unwrap();
+        let path = blocker.join(PROFILES_FILENAME);
+        let mut p = Panel::default();
+        let (tx, rx) = oneshot::channel(); p.pending_load = Some(rx);
+        tx.send(open_for_edit(&path).map_err(|e| e.kind())).unwrap();
+        p.poll_store_load();
+        assert!(!p.store_ready() && p.load_retry.is_some());
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"preserve");
+        let (tx, rx) = oneshot::channel(); p.pending_load = Some(rx);
+        drop(tx); // cancelled I/O must not masquerade as a successfully empty store
+        p.poll_store_load();
+        assert!(!p.store_ready());
     }
 
     #[test]

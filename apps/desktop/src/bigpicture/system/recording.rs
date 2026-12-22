@@ -1058,7 +1058,7 @@ fn trim_duration(source: &Path) -> Option<u32> {
         open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     if let Some(secs) = open.open(source).ok()
-        .and_then(|mut f| local::media_manager::clip_duration_secs(&mut f)) {
+        .and_then(|mut f| local::media_manager::clip_trim_limit_secs(&mut f)) {
         return Some(secs);
     }
     // Ring transport-stream segments need a container probe. Never assume a
@@ -1072,51 +1072,89 @@ fn trim_duration(source: &Path) -> Option<u32> {
             .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         if !out.status.success() || out.stdout.len() > 64 { return None; }
         let secs = std::str::from_utf8(&out.stdout).ok()?.trim().parse::<f64>().ok()?;
-        (secs.is_finite() && secs > 0.0 && secs <= f64::from(u32::MAX)).then(|| secs.ceil() as u32)
+        (secs.is_finite() && secs > 0.0 && secs <= f64::from(u32::MAX)).then(|| secs.floor() as u32)
     }
     #[cfg(not(target_os = "linux"))]
     { None }
 }
 
-/// Atomically install a sibling without replacing an existing name. Older
-/// kernels/filesystems may use an equally no-clobber hard link within the same volume.
-fn publish_trim_noclobber(staged: &Path, target: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err));
-        let from = c_path(staged)?;
-        let to = c_path(target)?;
-        let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
-        if rc == 0 { return Ok(()); }
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) { return Err(err); }
+/// Verify the container written by the copy muxer, not just its exit status.
+/// A header-only MOV can carry a valid duration but has no playable media.
+fn staged_mp4_ready(file: &mut fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(len) = file.metadata().ok().map(|m| m.len()) else { return false; };
+    let (mut pos, mut brand, mut data) = (0u64, false, false);
+    for _ in 0..256 {
+        if pos == len { break; }
+        let mut header = [0u8; 8];
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut header).is_err() { return false; }
+        let mut header_len = 8;
+        let size = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+            0 => len - pos,
+            1 => {
+                let mut wide = [0u8; 8];
+                if file.read_exact(&mut wide).is_err() { return false; }
+                header_len = 16;
+                u64::from_be_bytes(wide)
+            }
+            size => u64::from(size),
+        };
+        let Some(end) = pos.checked_add(size) else { return false; };
+        if size < header_len || end > len { return false; }
+        brand |= &header[4..] == b"ftyp" && size >= header_len + 8;
+        data |= &header[4..] == b"mdat" && size > header_len;
+        pos = end;
     }
-    fs::hard_link(staged, target)
+    pos == len && brand && data && local::media_manager::clip_duration_secs(file).is_some_and(|s| s > 0)
+}
+
+fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged: fs::File) -> bool {
+    use std::io::{Seek, SeekFrom};
+    use std::process::Stdio;
+    // Only inherited, already-open file descriptors are offered to the output
+    // muxer and validation decoder. A gallery/user pathname is never writable.
+    #[cfg(target_os = "linux")]
+    let (sink, check) = ("/proc/self/fd/1", "/proc/self/fd/0");
+    #[cfg(not(target_os = "linux"))]
+    let (sink, check) = ("fd:", "fd:");
+    let Ok(writer) = staged.try_clone() else { return false; };
+    let encoded = media_command(ffmpeg)
+        .args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+               "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
+        .arg(source)
+        .args(["-t", &range.duration_secs().to_string(), "-map", "0:v:0", "-map", "0:a?",
+               "-c", "copy", "-f", "mp4", sink])
+        .stdin(Stdio::null()).stdout(writer).stderr(Stdio::null()).output();
+    if !encoded.is_ok_and(|out| out.status.success()) || staged.seek(SeekFrom::Start(0)).is_err() { return false; }
+    // Empty tracks can exit successfully too. Require an actual decoded video
+    // frame before publication, without transcoding the saved stream-copy.
+    let verified = media_command(ffmpeg)
+        .args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,fd",
+               "-f", "mov", "-i", check, "-map", "0:v:0", "-frames:v", "1", "-an",
+               "-progress", "pipe:1", "-f", "null", "-"])
+        .stdin(staged).stderr(Stdio::null()).output();
+    verified.is_ok_and(|out| out.status.success() && std::str::from_utf8(&out.stdout).is_ok_and(|text|
+        text.lines().any(|line| line.strip_prefix("frame=").is_some_and(|n| n.trim() == "1"))))
 }
 
 fn export_trim_in(root: &Path, source: &Path, before: TrimSourceStamp, target: &Path,
-    render: impl FnOnce(&Path) -> bool) -> Result<PathBuf, &'static str> {
-    if target.parent() != Some(root) || target == source {
+    render: impl FnOnce(fs::File) -> bool) -> Result<PathBuf, &'static str> {
+    if target.parent() != Some(root) || target == source || !is_supported_clip_extension(target) {
         return Err(i18n::t!("Could not publish clip without overwriting media"));
     }
-    let work = tempfile::Builder::new().prefix(".trim-").tempdir_in(root)
+    // The encoder receives only a duplicate of the newly-created output descriptor.
+    // The .tmp sibling is never reopened by name for writing and is never indexed.
+    let staged = tempfile::Builder::new().prefix(".trim-").suffix(".tmp").tempfile_in(root)
         .map_err(|_| i18n::t!("Cannot create a private export directory"))?;
-    let result = (|| {
-        let staged = work.path().join("trim.mp4");
-        if !render(&staged) { return Err(i18n::t!("Failed to trim clip locally")); }
-        // Refuse a partial/empty file, alias of the input, or source replaced
-        // during rendering before the new sibling becomes visible.
-        before.checked_output(source, &staged)?;
-        publish_trim_noclobber(&staged, target)
-            .map_err(|_| i18n::t!("Could not publish clip without overwriting media"))?;
-        before.checked_output(source, target)
-    })();
-    // Do not silently report success if the private work directory was not
-    // removed; cleanup runs on encode, validation and atomic-publish failures.
-    work.close().map_err(|_| i18n::t!("Failed to trim clip locally"))?;
-    result
+    let clone = || staged.reopen().map_err(|_| i18n::t!("Failed to trim clip locally"));
+    if !render(clone()?) || !staged_mp4_ready(&mut clone()?) || TrimSourceStamp::read(source)? != before {
+        return Err(i18n::t!("Failed to trim clip locally"));
+    }
+    // On failure the owned tempfile (including the one in PersistError) unlinks itself;
+    // no existing destination is removed to make room for this publication.
+    staged.persist_noclobber(target)
+        .map_err(|_| i18n::t!("Could not publish clip without overwriting media"))?;
+    before.checked_output(source, target)
 }
 
 /// Return the cached `ffmpeg` binary path on Linux (non-blocking if warm).
@@ -1797,19 +1835,8 @@ impl RecordingManager {
         let range = ClipTrimRange::checked(i64::from(range.start_secs), i64::from(range.end_secs), total)
             .ok_or_else(|| i18n::t!("Failed to trim clip locally"))?;
         let out_path = trimmed_output_path(&root, &validated, range)?;
-        export_trim_in(&root, &validated, before, &out_path, |tmp| {
-            let encoded = media_command(&ffmpeg)
-                .args(["-nostdin", "-n", "-v", "error", "-protocol_whitelist", "file",
-                       "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
-                .arg(&validated)
-                .args(["-t", &range.duration_secs().to_string(), "-c", "copy", "-movflags", "+faststart"])
-                .arg(tmp).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()).status().is_ok_and(|status| status.success());
-            // A zero encoder exit is not a publishable clip without a measurable
-            // movie header. This is the same reader that supplies the gallery row.
-            encoded && fs::File::open(tmp).ok().and_then(|mut f| local::media_manager::clip_duration_secs(&mut f))
-                .is_some_and(|secs| secs > 0)
-        })
+        export_trim_in(&root, &validated, before, &out_path, |output|
+            copy_trim_with(&ffmpeg, &validated, range, output))
     }
 }
 
@@ -2344,15 +2371,21 @@ mod tests {
             let name = name.to_string_lossy();
             name.starts_with(".trim-") || name.ends_with(".tmp")
         });
-        let partial = |p: &Path| {
-            fs::write(p, b"partial").unwrap();
-            fs::write(p.with_extension("tmp"), b"synthetic encoder sidecar").unwrap();
+        use std::io::Write;
+        let partial = |mut f: fs::File| {
+            f.write_all(b"partial").unwrap();
             false
         };
         assert!(export_trim_in(root, &source, stamp, &target, partial).is_err());
         assert!(!pending() && !target.exists());
         assert_eq!(Sha256::digest(fs::read(&source).unwrap()), original_hash);
-        let render = |p: &Path| { fs::write(p, b"exported clip").unwrap(); true };
+        let header_only = |mut f: fs::File| { f.write_all(&movie).unwrap(); true };
+        assert!(export_trim_in(root, &source, stamp, &target, header_only).is_err());
+        assert!(!pending() && !target.exists());
+        let mut payload = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00".to_vec();
+        payload.extend_from_slice(&movie);
+        payload.extend_from_slice(b"\x00\x00\x00\x09mdatX");
+        let render = |mut f: fs::File| { f.write_all(&payload).unwrap(); true };
         assert!(export_trim_in(root, &source, stamp, &source, render).is_err());
         fs::write(&target, b"existing sibling").unwrap();
         assert!(export_trim_in(root, &source, stamp, &target, render).is_err());
@@ -2360,7 +2393,7 @@ mod tests {
         assert!(!pending());
         let other = root.join("new.mp4");
         assert_eq!(export_trim_in(root, &source, stamp, &other, render), Ok(other.clone()));
-        assert_eq!(fs::read(&other).unwrap(), b"exported clip");
+        assert_eq!(fs::read(&other).unwrap(), payload);
         assert!(!pending());
         assert_eq!(fs::read(&source).unwrap(), movie);
         assert_eq!(TrimSourceStamp::read(&source).unwrap(), stamp);

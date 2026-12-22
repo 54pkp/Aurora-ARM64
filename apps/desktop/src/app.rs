@@ -1953,6 +1953,7 @@ impl SteamApp {
             self.bigpicture.before_decky_event(&e, &self.state);
             let was_online = self.state.online();
             let prev_steam_id = self.state.steam_id;
+            let prior_play_revision = self.state.playing_revision;
             if matches!(&e, Event::GameLaunching { .. }) {
                 self.overlay.forget_ended_screenshot_launch();
             }
@@ -1962,6 +1963,11 @@ impl SteamApp {
                 self.resume_recovery.sleep_downloads.observe_progress(worker, d.paused);
             }
             self.state.apply(&e);
+            if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
+                self.client.observe_playing_revision(self.state.steam_id, self.state.playing_revision);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.client.observe_transfer_worker(self.state.steam_id, self.state.held.worker());
             self.bigpicture.observe_settings_family(&self.state, &e, family_received);
             bump_state_revs(&e, prev_steam_id, &mut self.apps_rev, &mut self.player_games_rev);
             if client::STANDALONE_ARM {
@@ -4153,8 +4159,9 @@ impl SteamApp {
                 let effects = self.resume_recovery.on_prepare_for_sleep(current.as_snapshot());
                 if !self.demo {
                     let candidate = self.sleep_download_candidate();
-                    if let Some(app_id) = self.resume_recovery.sleep_downloads.capture(candidate) {
-                        self.client.send(Command::PauseDownload { app_id });
+                    if let Some(app_id) = self.resume_recovery.sleep_downloads.capture(candidate)
+                        && let Some((worker, false)) = candidate && worker.0 == app_id {
+                        self.client.send_sleep_download(Command::sleep_download(self.state.steam_id, worker, false));
                     }
                 }
                 let reset = self.resume_recovery.last_controller_reset();
@@ -4269,7 +4276,11 @@ impl SteamApp {
             let candidate = self.sleep_download_candidate();
             match self.resume_recovery.sleep_downloads.tick(now, current, candidate) {
                 Some(DownloadResumeTick::Resume(app_id)) => {
-                    self.client.send(Command::ResumeDownload { app_id });
+                    // The worker's pause event may arrive after wake. The serialized Client
+                    // requires the exact successfully enqueued Sleep command, not a row bit.
+                    if let Some((worker, _)) = candidate && worker.0 == app_id {
+                        self.client.send_sleep_download(Command::sleep_download(self.state.steam_id, worker, true));
+                    }
                 }
                 Some(DownloadResumeTick::Wait(until_expiry)) => {
                     ctx.request_repaint_after_for(until_expiry, egui::ViewportId::ROOT);
@@ -4433,6 +4444,41 @@ impl SteamApp {
     }
 }
 
+#[cfg(test)]
+mod independent_hud_launch_tests {
+    use super::hud_generation;
+    #[test]
+    fn visible_hud_uses_the_actual_playing_generation_without_a_drawer() {
+        assert_eq!(hud_generation(true, false, Some(11), 7), Some((11, 7)));
+        assert_ne!(hud_generation(true, false, Some(11), 8), Some((11, 7)));
+        assert_eq!(hud_generation(false, false, Some(11), 7), None);
+        assert_eq!(hud_generation(true, true, Some(11), 7), None);
+        assert_eq!(hud_generation(true, false, None, 7), None);
+        assert_eq!(hud_generation(true, false, Some(0), 7), None);
+    }
+}
+
+// Scope for the independent in-game overlay. Unlike QAM-local telemetry this is
+// driven by the actual game lifecycle; obtaining it cannot probe or schedule I/O.
+fn hud_generation(visible: bool, isolated: bool, playing: Option<model::AppId>, revision: u64) -> Option<(model::AppId, u64)> {
+    if !visible || isolated { return None; }
+    playing.filter(|id| *id != 0).map(|id| (id, revision))
+}
+
+impl SteamApp {
+    pub(crate) fn standalone_hud_launch(&self) -> Option<(model::AppId, u64)> {
+        hud_generation(self.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off,
+            self.demo, self.state.playing, self.state.playing_revision)
+    }
+
+    fn publish_standalone_hud_launch(&self, ctx: &egui::Context) {
+        let Some(launch) = self.standalone_hud_launch() else { return };
+        // A frame stamp makes a retired observation unusable without polling when Off.
+        let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr(), launch);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora-standalone-hud-launch"), stamp));
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -4534,6 +4580,7 @@ impl eframe::App for SteamApp {
             }
         }
         self.tick_power_and_battery_policies(ctx);
+        self.publish_standalone_hud_launch(ctx);
         crate::overlay::logic(self, ctx);
         self.drained_in_logic = true;
     }

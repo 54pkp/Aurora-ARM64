@@ -1056,6 +1056,10 @@ impl Drawer {
                         app.prefs.hide_chat_previews,
                         56.0,
                         corner,
+                        main.input(|i| i.time),
+                        if bp.quick_access.is_none() {
+                            root.level_hud.occupied_rect(screen, super::steam_skin_overlay::policy_toast_anchor(corner), hud_now)
+                        } else { None },
                     );
                 }
             } else if was_open {
@@ -1388,30 +1392,37 @@ fn should_show_ingame_toast_layer(
         && (!direct_scanout_suppressed || has_feedback_toasts)
 }
 
-fn toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool) -> Vec<(String, String, u64)> {
-    toasts
-        .iter()
-        .rev()
-        .take(3)
-        .map(|toast| {
-            let (title, body) = toast.display_parts(hide_chat_previews);
-            (title, body, toast.until.to_bits())
-        })
-        .collect()
+// ROOT creates toast.until = ROOT time + 5 s. A fresh Wayland surface is not
+// a fresh toast: interpolate ROOT time while it is parked, never restart it.
+const NOTICE_MS: u32 = 5_000;
+struct NoticeClock { root: f64, sampled: Instant }
+impl NoticeClock {
+    fn sample(&mut self, root: f64, at: Instant) -> f64 {
+        let now = self.root + at.saturating_duration_since(self.sampled).as_secs_f64();
+        if root.is_finite() && root > now { self.root = root; self.sampled = at; root } else { now }
+    }
 }
 
-fn toast_remaining_duration(toasts: &[crate::app::Toast], main_now: f64) -> Duration {
-    let max_rem = toasts
-        .iter()
-        .map(|toast| toast.until - main_now)
-        .filter(|rem| rem.is_finite())
-        .fold(0.0_f64, f64::max);
-    let secs = if max_rem <= 0.0 {
-        5.0
-    } else {
-        max_rem.clamp(0.2, 5.5)
-    };
-    Duration::from_secs_f64(secs)
+fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
+    let start = until - f64::from(NOTICE_MS) / 1000.0;
+    (until.is_finite() && now.is_finite() && start <= now && now < until)
+        .then(|| (((now - start) * 1000.0) as u32).min(NOTICE_MS - 1))
+}
+
+fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
+    let (title, body) = toast.display_parts(private);
+    // Match the main HUD's legacy, untyped chat-preview protection as well.
+    let clean = title.replace(char::is_control, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if private && (matches!(clean.as_str(), "New message" | "New chat messages")
+        || clean == i18n::tr_dyn("New message") || clean == i18n::tr_dyn("New chat messages")) {
+        (clean, String::new())
+    } else { (title, body) }
+}
+
+fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
+    -> impl Iterator<Item = (&crate::app::Toast, u32)> {
+    toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback())
+        .filter_map(move |t| Some((t, notice_elapsed(t.until, now)?))).take(3)
 }
 
 /// Lightweight non-interactive (`KeyboardInteractivity::None`) `odin_layer`
@@ -1424,11 +1435,12 @@ struct ToastOverlay {
     slot: bool,
     closing: bool,
     dirty: bool,
-    started: Instant,
-    last_signature: Vec<(String, String, u64)>,
+    configure_deadline: Instant,
+    clock: NoticeClock,
+    next_wake: Option<Instant>,
+    last_signature: Vec<(String, String, u64, u32)>,
+    last_corner: Option<super::system::notif_rules::ToastCorner>,
     had_hud: bool,
-    monotonic_expiry: Option<Instant>,
-    max_shown_until: f64,
     damage: damage::Damage,
 }
 
@@ -1463,6 +1475,7 @@ impl ToastOverlay {
         ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
         t.apply(&ctx);
         ctx.set_pixels_per_point(layer_pixels_per_point(main));
+        let opened = Instant::now();
         Ok(Self {
             host,
             ctx,
@@ -1470,11 +1483,12 @@ impl ToastOverlay {
             slot: false,
             closing: false,
             dirty: true,
-            started: Instant::now(),
+            configure_deadline: opened + Duration::from_secs(4),
+            clock: NoticeClock { root: main_now, sampled: opened },
+            next_wake: None,
             last_signature: Vec::new(),
             had_hud: false,
-            monotonic_expiry: None,
-            max_shown_until: 0.0,
+            last_corner: None,
             damage: damage::Damage::default(),
         })
     }
@@ -1525,29 +1539,22 @@ impl ToastOverlay {
             return true;
         }
         let now_instant = Instant::now();
-        let main_now = main.input(|i| i.time);
+        let root_now = main.input(|i| i.time);
+        let main_now = self.clock.sample(root_now, now_instant);
         app.toasts.retain(|t| t.until > main_now);
-        let sig = toast_signature(&app.toasts, app.prefs.hide_chat_previews);
-        if sig != self.last_signature {
-            self.last_signature = sig;
-            self.max_shown_until = app.toasts.iter().map(|t| t.until).fold(0.0_f64, f64::max);
-            self.monotonic_expiry = (!app.toasts.is_empty())
-                .then(|| now_instant + toast_remaining_duration(&app.toasts, main_now));
-            self.dirty = true;
-        } else if self.monotonic_expiry.is_some_and(|exp| now_instant >= exp) {
-            // Monotonic expiry fallback when ROOT is parked off-screen and
-            // `main.input(|i| i.time)` does not advance.
-            let cutoff = self.max_shown_until;
-            app.toasts.retain(|t| t.until > cutoff);
-            self.monotonic_expiry = None;
-        }
         let suppressed = direct_scanout_toast_suppressed();
-        let has_renderable = if suppressed {
-            has_visible_feedback_toasts(&app.toasts, main_now)
-        } else {
-            !app.toasts.is_empty()
-        };
-        let hud_now = hud.presentation_time(main_now);
+        let toasts: Vec<_> = visible_notices(&app.toasts, main_now, suppressed).collect();
+        let hide_chat = app.prefs.hide_chat_previews;
+        let corner = super::system::notif_rules::live_policy().corner;
+        let sig = toasts.iter().map(|(t, ms)| {
+            let (title, body) = notice_copy(t, hide_chat);
+            (title, body, t.until.to_bits(), super::steam_skin_overlay::toast_opacity(*ms, NOTICE_MS).to_bits())
+        }).collect::<Vec<_>>();
+        self.dirty |= self.last_signature != sig || self.last_corner != Some(corner);
+        self.last_signature = sig;
+        self.last_corner = Some(corner);
+        let has_renderable = !toasts.is_empty();
+        let hud_now = hud.presentation_time(root_now);
         let hud_active = show_hud && hud.alive(hud_now);
         if hud_active {
             if let Some(delay) = hud.next_frame(hud_now, reduced) {
@@ -1560,14 +1567,27 @@ impl ToastOverlay {
             self.close();
             return true;
         }
-        if let Some(exp) = self.monotonic_expiry {
-            let delay = exp
-                .saturating_duration_since(now_instant)
-                .max(Duration::from_millis(100));
-            main.request_repaint_after_for(delay, ViewportId::ROOT);
+        // The launcher's ROOT can be occluded: let the already-active worker
+        // wake logic at the next fade/expiry, without forcing a surface swap.
+        let mut delay = None;
+        for (_, ms) in &toasts {
+            let d = if *ms < 250 || *ms >= NOTICE_MS - 400 { 16.min(NOTICE_MS - *ms) }
+                else { NOTICE_MS - 400 - *ms };
+            let d = Duration::from_millis(u64::from(d.max(1)));
+            delay = Some(delay.map_or(d, |old: Duration| old.min(d)));
+        }
+        if hud_active && let Some(d) = hud.next_frame(hud_now, reduced) {
+            delay = Some(delay.map_or(d, |old| old.min(d)));
+        }
+        if let Some(d) = delay {
+            let at = now_instant + d;
+            if self.next_wake.is_none_or(|old| old <= now_instant || at + Duration::from_millis(1) < old) {
+                if !self.host.wake_at(at) { self.close(); return true; }
+                self.next_wake = Some(at);
+            }
         }
         let Some([w, h]) = self.size else {
-            if self.started.elapsed() >= Duration::from_secs(4) {
+            if now_instant >= self.configure_deadline {
                 self.close();
             }
             return true;
@@ -1582,10 +1602,9 @@ impl ToastOverlay {
             Pos2::ZERO,
             Vec2::new(w as f32 / target_ppp, h as f32 / target_ppp),
         );
-        let now = self.started.elapsed().as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(screen),
-            time: Some(now),
+            time: Some(main_now),
             focused: false,
             events: Vec::new(),
             max_texture_side: Some(8192),
@@ -1596,15 +1615,10 @@ impl ToastOverlay {
         vp.monitor_size = Some(screen.size());
         vp.focused = Some(false);
         let t = &app.prefs.theme;
-        let hide_chat = app.prefs.hide_chat_previews;
-        let corner = super::system::notif_rules::live_policy().corner;
-        let toasts: Vec<&crate::app::Toast> = if suppressed {
-            app.toasts.iter().filter(|toast| toast.is_feedback()).collect()
-        } else {
-            app.toasts.iter().collect()
-        };
+        let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
+        let occupied = if hud_active { hud.occupied_rect(screen, anchor, hud_now) } else { None };
         let mut out = self.ctx.run_ui(raw, |ui| {
-            if app.overlay.ingame.is_none() { paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 20.0, corner); }
+            if app.overlay.ingame.is_none() { paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied); }
             if hud_active { hud.paint(ui.ctx(), t, hud_now, reduced, false, steam); }
         });
         let ppp = out.pixels_per_point;
@@ -2383,34 +2397,35 @@ fn paint_ingame_footer_hint_strip(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts(
-    ui: &egui::Ui,
-    screen: Rect,
-    toasts: &[crate::app::Toast],
-    t: &ui::Theme,
-    hide_chat_previews: bool,
-    bottom_margin: f32,
-    corner: super::system::notif_rules::ToastCorner,
+    ui: &egui::Ui, screen: Rect, toasts: &[crate::app::Toast], t: &ui::Theme,
+    hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
+    now: f64, occupied: Option<Rect>,
 ) {
-    let refs: Vec<&crate::app::Toast> = toasts.iter().collect();
-    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, bottom_margin, corner);
+    let refs: Vec<_> = visible_notices(toasts, now, direct_scanout_toast_suppressed()).collect();
+    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts_refs(
-    ui: &egui::Ui,
-    screen: Rect,
-    toasts: &[&crate::app::Toast],
-    t: &ui::Theme,
-    hide_chat_previews: bool,
-    bottom_margin: f32,
-    corner: super::system::notif_rules::ToastCorner,
+    ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
+    hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
+    occupied: Option<Rect>,
 ) {
     use super::system::notif_rules::ToastCorner;
     if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
         return;
     }
-    let p = ui.painter();
-    let card_w = 340.0_f32.min((screen.width() - 40.0).max(200.0));
+    let card_w = 340.0_f32.min(screen.width() - 40.0);
+    let left_x = if matches!(corner, ToastCorner::TopLeft | ToastCorner::BottomLeft) {
+        screen.left() + 20.0
+    } else { screen.right() - 20.0 - card_w };
+    let (mut lo, mut hi) = (screen.top() + 20.0, screen.bottom() - footer.max(20.0));
+    if let Some(hud) = occupied.filter(|h| left_x < h.right() && h.left() < left_x + card_w) {
+        if hud.center().y <= screen.center().y { lo = lo.max(hud.bottom() + 8.0); }
+        else { hi = hi.min(hud.top() - 8.0); }
+    }
     let pad_left = 22.0;
     let pad_right = 16.0;
     let pad_y = 12.0;
@@ -2418,13 +2433,12 @@ fn paint_ingame_toasts_refs(
     let title_font = ui::widgets::font_semibold(15.0);
     let body_font = ui::widgets::font(13.5);
     let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
-    let mut cursor_y = match corner {
-        ToastCorner::TopRight | ToastCorner::TopLeft => screen.top() + 20.0,
-        ToastCorner::BottomRight | ToastCorner::BottomLeft => screen.bottom() - bottom_margin,
-    };
+    let mut cursor_y = if matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft) { lo } else { hi };
 
-    for toast in toasts.iter().rev().take(3) {
-        let (title, body) = toast.display_parts(hide_chat_previews);
+    for &(toast, elapsed) in toasts {
+        let mut p = ui.painter().clone();
+        p.set_opacity(super::steam_skin_overlay::toast_alpha_and_tick(ui.ctx(), elapsed, NOTICE_MS));
+        let (title, body) = notice_copy(toast, hide_chat_previews);
         let title_galley = p.layout(title, title_font.clone(), t.text, inner_w);
         let body_galley = (!body.is_empty()).then(|| p.layout(body, body_font.clone(), t.text_dim, inner_w));
         let body_h = body_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
@@ -2433,7 +2447,7 @@ fn paint_ingame_toasts_refs(
             ToastCorner::TopRight | ToastCorner::TopLeft => {
                 let top = cursor_y;
                 let bottom = top + card_h;
-                if bottom > screen.bottom() - 16.0 {
+                if bottom > hi {
                     break;
                 }
                 cursor_y = bottom + 10.0;
@@ -2442,21 +2456,14 @@ fn paint_ingame_toasts_refs(
             ToastCorner::BottomRight | ToastCorner::BottomLeft => {
                 let bottom = cursor_y;
                 let top = bottom - card_h;
-                if top < screen.top() + 16.0 {
+                if top < lo {
                     break;
                 }
                 cursor_y = top - 10.0;
                 (top, bottom)
             }
         };
-        let (left_x, right_x) = match corner {
-            ToastCorner::BottomLeft | ToastCorner::TopLeft => {
-                (screen.left() + 20.0, screen.left() + 20.0 + card_w)
-            }
-            ToastCorner::BottomRight | ToastCorner::TopRight => {
-                (screen.right() - 20.0 - card_w, screen.right() - 20.0)
-            }
-        };
+        let right_x = left_x + card_w;
         let card_rect = Rect::from_min_max(
             egui::pos2(left_x, top_y),
             egui::pos2(right_x, bottom_y),
@@ -2499,9 +2506,10 @@ mod tests {
             crate::app::Toast::feedback_for_test("Two", "Extra text", 10.0),
             crate::app::Toast::feedback_for_test("Three", "", 10.0),
         ];
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft, 7.0, None);
         });
+        output.textures_delta.clear();
         let fill = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
         let cards: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
@@ -2516,6 +2524,31 @@ mod tests {
         for pair in cards.windows(2) {
             assert_eq!(pair[1].top(), pair[0].bottom() + 10.0);
             assert!(!pair[1].intersects(pair[0]));
+        }
+    }
+
+    #[test]
+    fn no_hook_all_four_corners_avoid_the_active_hud_and_stay_in_bounds() {
+        use super::super::system::notif_rules::ToastCorner::*;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::pos2(31.0, 42.0), egui::vec2(320.0, 240.0));
+        let toast = crate::app::Toast::feedback_for_test("Receipt", "body", 10.0);
+        for corner in [TopLeft, TopRight, BottomLeft, BottomRight] {
+            let y = if matches!(corner, TopLeft | TopRight) { screen.top() + 14.0 } else { screen.bottom() - 58.0 };
+            let hud = Rect::from_min_size(egui::pos2(screen.left() + 16.0, y), egui::vec2(260.0, 44.0));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_ingame_toasts_refs(ui, screen, &[(&toast, 500), (&toast, 500)], &theme, true, 0.0, corner, Some(hud));
+            });
+            out.textures_delta.clear();
+            let bg = egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242);
+            let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == bg => Some(r.rect), _ => None
+            }).collect();
+            assert!(!cards.is_empty());
+            assert!(cards.iter().all(|r| screen.contains_rect(*r) && !r.intersects(hud)));
+            assert!(cards.windows(2).all(|r| !r[0].intersects(r[1])));
         }
     }
 
@@ -2645,31 +2678,20 @@ mod tests {
     }
 
     #[test]
-    fn toast_signature_and_remaining_duration_track_changes_and_clamp_bounds() {
-        let t1 = crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 15.0);
-        let t2 = crate::app::Toast::feedback_for_test("Screenshot saved", "Brotato", 17.0);
-        let sig1 = toast_signature(std::slice::from_ref(&t1), false);
-        let sig2 = toast_signature(&[t1, t2], false);
-        assert_ne!(sig1, sig2);
-        assert_eq!(sig2.len(), 2);
-        assert_eq!(sig2[0].1, "Brotato");
-
-        let rem = toast_remaining_duration(
-            &[crate::app::Toast::feedback_for_test("Shot", "", 15.0)],
-            12.0,
-        );
-        assert_eq!(rem, Duration::from_secs(3));
-        // Clamped upper bound (5.5s) and fallback (5.0s) when main clock is ahead.
-        let clamped_hi = toast_remaining_duration(
-            &[crate::app::Toast::feedback_for_test("Shot", "", 100.0)],
-            10.0,
-        );
-        assert_eq!(clamped_hi, Duration::from_millis(5500));
-        let fallback = toast_remaining_duration(
-            &[crate::app::Toast::feedback_for_test("Shot", "", 5.0)],
-            10.0,
-        );
-        assert_eq!(fallback, Duration::from_secs(5));
+    fn parked_clock_preserves_original_fade_and_expires_each_notice() {
+        use crate::app::Toast;
+        let at = Instant::now();
+        let mut clock = NoticeClock { root: 100.0, sampled: at };
+        assert_eq!(notice_elapsed(105.0, clock.sample(100.0, at)), Some(0));
+        assert_eq!(notice_elapsed(105.0, clock.sample(100.0, at + Duration::from_millis(125))), Some(125));
+        assert_eq!(notice_elapsed(105.0, clock.sample(105.5, at + Duration::from_secs(1))), None);
+        let cards = [Toast::feedback_for_test("New message", "secret", 110.0),
+            Toast::chat_for_test("other", "secret", 110.0)];
+        let visible: Vec<_> = visible_notices(&cards, 106.0, true).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(notice_copy(visible[0].0, true).1, "");
+        assert_eq!(notice_copy(&cards[1], true).1, "");
+        assert!(visible_notices(&cards, 110.0, false).next().is_none());
     }
 
     #[test]

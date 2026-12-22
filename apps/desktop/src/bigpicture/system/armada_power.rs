@@ -1343,6 +1343,12 @@ struct GamePowerState {
 
 #[cfg(any(test, target_os = "linux"))]
 impl GamePowerState {
+    fn plan(&self, per_game: Option<ArmadaPowerProfile>, global: Option<ArmadaPowerProfile>) -> (&'static str, Option<ArmadaPowerProfile>) {
+        if per_game.is_some() { ("override", per_game) }
+        else if self.pre_game_baseline.is_some() { ("restore", global.or(self.pre_game_baseline)) }
+        else { ("idle", None) }
+    }
+
     fn reconcile(
         &mut self,
         per_game: Option<ArmadaPowerProfile>,
@@ -1350,7 +1356,7 @@ impl GamePowerState {
         mut read: impl FnMut() -> Option<ArmadaPowerProfile>,
         mut write: impl FnMut(ArmadaPowerProfile) -> bool,
     ) -> Result<(&'static str, Option<ArmadaPowerProfile>), &'static str> {
-        let Some(target) = per_game.or(global).or(self.pre_game_baseline) else {
+        let Some(target) = self.plan(per_game, global).1 else {
             return Ok(("idle", None));
         };
         let live = read().ok_or("live Profile unavailable; no write")?;
@@ -1404,61 +1410,82 @@ fn game_power_preset(value: client::perf_profile::PowerProfilePreset) -> ArmadaP
 }
 
 #[cfg(target_os = "linux")]
+type GameTargets = (Option<ArmadaPowerProfile>, Option<ArmadaPowerProfile>);
+
+#[cfg(target_os = "linux")]
+fn game_targets(store: &client::perf_profile::ProfileStore, game: Option<u32>) -> GameTargets {
+    let per_game = game.and_then(|id| store.per_game.get(&id)).filter(|entry| entry.enabled)
+        .and_then(|entry| entry.profile.armada_power_profile).map(game_power_preset);
+    (per_game, store.global.armada_power_profile.map(game_power_preset))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn queue_game_power_transition(active: Option<u32>) {
-    use std::sync::{OnceLock, mpsc};
-    static QUEUE: OnceLock<Option<mpsc::Sender<Option<u32>>>> = OnceLock::new();
-    // This is the application's latest transition, independent of whether
-    // the controller subsystem is initialized, disabled, or reconnecting.
-    static LATEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    LATEST.store(active.unwrap_or(0), Ordering::Release);
+    queue_game_power(active.filter(|id| *id != 0), None);
+}
+
+/// A live QAM edit uses the same baseline owner as launches and restores. A
+/// stale detail-page edit must never create a new foreground game transition.
+#[cfg(target_os = "linux")]
+pub(crate) fn queue_game_power_edit(game: u32, store: &client::perf_profile::ProfileStore) {
+    if game != 0 { queue_game_power(Some(game), Some(game_targets(store, Some(game)))); }
+}
+
+#[cfg(target_os = "linux")]
+fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Work = (Option<u32>, Option<u32>, u64, Option<GameTargets>);
+    static QUEUE: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
+    static LATEST: Mutex<(Option<u32>, u64)> = Mutex::new((None, 0));
+    let (from, ticket) = {
+        let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+        if edit.is_some() && latest.0 != game { return; }
+        let from = latest.0;
+        *latest = (game, latest.1.wrapping_add(1));
+        (from, latest.1)
+    };
     let sender = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Option<u32>>();
+        let (tx, rx) = mpsc::channel::<Work>();
         std::thread::Builder::new().name("aurora-game-profile".into()).spawn(move || {
             let mut state = GamePowerState::default();
-            let mut previous = None;
-            while let Ok(first) = rx.recv() {
-                let game = rx.try_iter().last().unwrap_or(first);
-                let current = || LATEST.load(Ordering::Acquire) == game.unwrap_or(0);
+            while let Ok((previous, game, ticket, edit)) = rx.recv() {
+                let current = || *LATEST.lock().unwrap_or_else(|e| e.into_inner()) == (game, ticket);
                 if !current() { continue; }
-                let (store, _) = client::perf_profile::load_from_path(
-                    &client::perf_profile::default_profiles_path()
-                );
-                let per_game = game.and_then(|id| store.per_game.get(&id))
-                    .filter(|entry| entry.enabled)
-                    .and_then(|entry| entry.profile.armada_power_profile)
-                    .map(game_power_preset);
-                let global = store.global.armada_power_profile.map(game_power_preset);
+                let (per_game, global) = edit.unwrap_or_else(|| {
+                    let (store, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
+                    game_targets(&store, game)
+                });
                 for attempt in 0..2 {
                     if !current() { break; }
+                    let (reason, requested) = state.plan(per_game, global);
+                    let before = state.pre_game_baseline;
                     let result = state.reconcile(per_game, global, live_game_power_profile, |target| {
                         current() && profile_command(target).to_std_command().ok()
                             .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success())
                     });
+                    let baseline = before.or(state.pre_game_baseline);
                     match result {
-                        Ok((reason, observed)) => {
-                            if let Some(live) = observed { record_last_requested_profile(live); }
-                            tracing::info!(from_app = ?previous, to_app = ?game, reason = reason,
-                                profile = ?observed, baseline = ?state.pre_game_baseline, "game power transition");
+                        Ok((detail, observed)) => {
+                            let (reason, requested) = if detail == "external_change" { ("idle", None) } else { (reason, requested) };
+                            if requested.is_some() && let Some(live) = observed { record_last_requested_profile(live); }
+                            tracing::info!(from_app = ?previous, to_app = ?game, reason, detail, ?requested,
+                                profile = ?observed, ?baseline, remaining_baseline = ?state.pre_game_baseline, "game power transition");
                             break;
                         }
-                        Err(reason) => {
-                            tracing::warn!(from_app = ?previous, to_app = ?game, reason = reason,
-                                attempt = attempt + 1, baseline = ?state.pre_game_baseline,
+                        Err(detail) => {
+                            tracing::warn!(from_app = ?previous, to_app = ?game, reason, detail, ?requested,
+                                profile = ?Option::<ArmadaPowerProfile>::None, ?baseline, attempt = attempt + 1,
                                 "game power transition unconfirmed");
-                            if attempt == 0 {
-                                // One bounded retry, always with a fresh observation.
-                                std::thread::sleep(std::time::Duration::from_millis(150));
-                            }
+                            if attempt == 0 { std::thread::sleep(std::time::Duration::from_millis(150)); }
                         }
                     }
                 }
-                previous = game;
             }
         }).map_err(|err| tracing::warn!(%err, "could not start game profile worker")).ok()?;
         Some(tx)
     });
-    if let Some(tx) = sender {
-        if tx.send(active).is_err() { tracing::warn!("game profile worker stopped"); }
+    if let Some(tx) = sender && tx.send((from, game, ticket, edit)).is_err() {
+        tracing::warn!("game profile worker stopped");
     }
 }
 
@@ -1484,6 +1511,32 @@ mod game_transition_tests {
             assert_eq!((live.get(), state.pre_game_baseline), (result, baseline));
         }
         assert_eq!(writes.get(), 3, "exit after a no-override game is idle");
+    }
+
+    #[test]
+    fn cold_home_a_home_b_home_override_or_global_does_not_drift_the_baseline() {
+        for b in [Some(P::Balanced), None] {
+            let mut state = GamePowerState::default();
+            let live = Cell::new(P::Balanced);
+            let writes = Cell::new(0);
+            for (from, to, game, global, reason, target, expected, baseline) in [
+                (None, None, None, Some(P::Eco), "idle", None, P::Balanced, None),
+                (None, Some(210970), Some(P::Performance), None, "override", Some(P::Performance), P::Performance, Some(P::Balanced)),
+                (Some(210970), None, None, None, "restore", Some(P::Balanced), P::Balanced, None),
+                (None, Some(730), b, Some(P::Performance), if b.is_some() { "override" } else { "idle" },
+                 b, b.unwrap_or(P::Eco), b.map(|_| P::Eco)),
+                (Some(730), None, None, None, if b.is_some() { "restore" } else { "idle" },
+                 b.map(|_| P::Eco), P::Eco, None),
+            ] {
+                if to == Some(730) { live.set(P::Eco); } // user changed the real Home baseline
+                assert_eq!(state.plan(game, global), (reason, target), "{from:?}->{to:?}");
+                state.reconcile(game, global,
+                    || { assert_ne!(reason, "idle"); Some(live.get()) },
+                    |p| { writes.set(writes.get() + 1); live.set(p); true }).unwrap();
+                assert_eq!((live.get(), state.pre_game_baseline), (expected, baseline));
+            }
+            assert_eq!(writes.get(), if b.is_some() { 4 } else { 2 });
+        }
     }
 
     #[test]

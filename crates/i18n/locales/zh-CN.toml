@@ -5490,3 +5490,7 @@
 "{hz} Hz" = "{hz} Hz"
 "{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector}（{display}）· {scaling} · {output}"
 "{width} × {height} @ {hz} Hz" = "{width} × {height}，{hz} Hz"
+"Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy." = "请检查网络连接，再重新核对两端存档，或取消。重新核对不会覆盖任何一端的存档。"
+"Review removal of local files" = "查看移除本地文件的确认选项"
+"Remove downloaded files from this device?" = "要从此设备移除已下载的文件吗？"
+"Missing required item IDs: {ids}" = "缺少的必需物品 ID：{ids}"

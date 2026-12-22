@@ -347,7 +347,7 @@ pub(super) struct Host<E> {
 }
 pub(super) type Live = Host<Timed>;
 
-use super::super::audio_mixer::{AudioOutputDevice, AudioUiPrefs, ReplugPlan, clamp_volume_to_ceiling};
+use super::super::audio_mixer::{AudioOutputDevice, AudioUiPrefs, ReplugPlan, clamp_volume_to_ceiling, hotplug_volume, same_returned_output};
 #[cfg(not(test))]
 use super::super::audio_mixer::{HeadphoneUnplugGuard, HotplugWork};
 
@@ -357,8 +357,14 @@ use super::super::audio_mixer::{HeadphoneUnplugGuard, HotplugWork};
 struct OutputWrites { last_mute: Option<(Target, std::sync::Weak<()>)> }
 static OUTPUT_WRITES: std::sync::Mutex<OutputWrites> = std::sync::Mutex::new(OutputWrites { last_mute: None });
 static OUTPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+struct RouteSample {
+    active: AudioOutputDevice,
+    epoch: u64,
+    inventory: Vec<Output>,
+    target: Target,
+}
 thread_local! {
-    static OUTPUT_SAMPLE: std::cell::RefCell<Option<(AudioOutputDevice, String, u64)>> = const { std::cell::RefCell::new(None) };
+    static OUTPUT_SAMPLE: std::cell::RefCell<Option<RouteSample>> = const { std::cell::RefCell::new(None) };
 }
 
 fn same_physical_analog_sink(a: &Target, b: &Target) -> bool {
@@ -370,13 +376,54 @@ fn same_physical_analog_sink(a: &Target, b: &Target) -> bool {
 // restore to a numeric node that was recycled under the same display label.
 fn route_key(target: &Target) -> String { format!("{target:?}") }
 
+// None means the inventory is incomplete/ambiguous, not "unplugged".
+fn returning_target(
+    outputs: &[Output],
+    current: &Target,
+    previous: &AudioOutputDevice,
+    old_key: &str,
+) -> Option<Option<Target>> {
+    if !outputs.iter().any(|o| &o.target == current) {
+        return None;
+    }
+    let mut found = None;
+    for o in outputs {
+        // Only identity fields of this conversion are consulted. Volume and
+        // mute are read separately from the live endpoint before any mutation.
+        let identity = super::output_to_mixer_device(o, 0, false);
+        if same_returned_output(previous, &identity, old_key, &route_key(&o.target)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(o.target.clone());
+        }
+    }
+    Some(found)
+}
+
 #[cfg(not(test))]
 impl HeadphoneUnplugGuard {
     pub(in crate::bigpicture::system) fn host_witness(output: &AudioOutputDevice) -> (String, u64) {
         let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
         OUTPUT_SAMPLE.with(|sample| sample.borrow().as_ref()
-            .filter(|(dev, _, e)| dev == output && *e == epoch)
-            .map(|(_, key, e)| (key.clone(), *e)).unwrap_or_else(|| (String::new(), epoch)))
+            .filter(|s| &s.active == output && s.epoch == epoch)
+            .map(|s| (route_key(&s.target), s.epoch)).unwrap_or_else(|| (String::new(), epoch)))
+    }
+
+    pub(in crate::bigpicture::system) fn return_presence(
+        speaker: &AudioOutputDevice,
+        previous: &AudioOutputDevice,
+        old_key: &str,
+        epoch: u64,
+    ) -> Option<bool> {
+        OUTPUT_SAMPLE.with(|s| {
+            let s = s.borrow();
+            let sample = s.as_ref()?;
+            if &sample.active != speaker || sample.epoch != epoch {
+                return None;
+            }
+            returning_target(&sample.inventory, &sample.target, previous, old_key).map(|t| t.is_some())
+        })
     }
 
     pub(in crate::bigpicture::system) fn queue_hotplug(work: HotplugWork, lifetime: std::sync::Weak<()>) -> bool {
@@ -401,6 +448,12 @@ impl HeadphoneUnplugGuard {
                                 writes.last_mute = receipt.map(|target| (target, alive.clone()));
                             }
                         }
+                        HotplugWork::Return{previous,personal_key,speaker_key,epoch} if current==epoch => {
+                            let receipt=writes.last_mute.as_ref().filter(|(_,o)|o.ptr_eq(&alive)).map(|(t,_)|t);
+                            if host.restore_route(&previous,&personal_key,&speaker_key,receipt,valid,AudioUiPrefs::load_from_disk) {
+                                OUTPUT_EPOCH.fetch_add(1,Ordering::AcqRel);
+                            }
+                        }
                         HotplugWork::Personal(plan) if current == plan.write_epoch => {
                             // ANY external/manual write removed this receipt, even a mute on the same sink.
                             let receipt = writes.last_mute.as_ref().filter(|(_, owner)| owner.ptr_eq(&alive)).map(|(t, _)| t);
@@ -421,32 +474,161 @@ impl HeadphoneUnplugGuard {
 }
 
 impl<E: Executor> Host<E> {
-    fn protect_speakers(&mut self, key: &str, observed: &AudioOutputDevice, want_mute: bool,
-        fresh: impl Fn() -> bool, mut preferences: impl FnMut() -> AudioUiPrefs) -> (bool, Option<Target>)
-    {
-        if !fresh() { return (false, None); }
-        let Some(before) = self.pulse().or_else(|| self.wire()) else { return (false, None); };
+    fn protect_speakers(
+        &mut self,
+        key: &str,
+        observed: &AudioOutputDevice,
+        want_mute: bool,
+        fresh: impl Fn() -> bool,
+        mut preferences: impl FnMut() -> AudioUiPrefs,
+    ) -> (bool, Option<Target>) {
+        if !fresh() {
+            return (false, None);
+        }
+        let Some(before) = self.pulse().or_else(|| self.wire()) else {
+            return (false, None);
+        };
         let target = &before.current.target;
         let dev = super::output_to_mixer_device(&before.current, before.volume, before.muted);
-        if route_key(target) != key || dev != *observed
+        if route_key(target) != key
+            || dev != *observed
             || dev.device_kind != super::super::audio_mixer::AudioDeviceKind::BuiltInSpeakers
-        { return (false, None); }
+        {
+            return (false, None);
+        }
         let mut changed = false;
         let mut receipt = None;
+        let mut level = before.volume;
         if want_mute && !before.muted && preferences().auto_mute_on_unplug && fresh() {
-            if !self.write(target, "set-sink-mute", "1") { return (false, None); }
-            changed = true;
-            let after = self.pulse().or_else(|| self.wire());
-            if !after.is_some_and(|a| a.current.target == *target && a.muted && a.volume == before.volume) {
-                return (true, None);
+            let muted = self.write(target, "set-sink-mute", "1");
+            changed = muted;
+            // Even if muting was refused, lower an unsafe level on the still
+            // verified speaker. Never use a stale read to touch a new route.
+            let Some(after) = self.pulse().or_else(|| self.wire()) else {
+                return (changed, None);
+            };
+            if after.current.target != *target {
+                return (changed, None);
             }
-            receipt = Some(target.clone());
+            level = after.volume;
+            if muted && after.muted && after.volume == before.volume {
+                receipt = Some(target.clone());
+            }
         }
-        let safe = clamp_volume_to_ceiling(before.volume, preferences().max_safe_volume_pct);
-        if u16::from(safe) < before.volume && fresh() {
+        let safe = hotplug_volume(level, preferences().max_safe_volume_pct);
+        if u16::from(safe) < level && fresh() {
             changed |= self.write(target, "set-sink-volume", &format!("{safe}%"));
         }
         (changed, receipt)
+    }
+
+    // Only the full passive hotplug lane can reach this operation. The fast
+    // first-frame reader cannot enqueue writes. Never select by a label/id alone.
+    fn restore_route(
+        &mut self,
+        previous: &AudioOutputDevice,
+        old_key: &str,
+        speaker_key: &str,
+        owned_mute: Option<&Target>,
+        fresh: impl Fn() -> bool,
+        mut preferences: impl FnMut() -> AudioUiPrefs,
+    ) -> bool {
+        let Some(owned) = owned_mute else {
+            return false;
+        };
+        let prefs = preferences();
+        if !fresh() || !prefs.auto_mute_on_unplug || route_key(owned) != speaker_key {
+            return false;
+        }
+        let Some(before) = self.pulse().or_else(|| self.wire()) else {
+            return false;
+        };
+        let speaker = &before.current.target;
+        if speaker != owned
+            || !before.muted
+            || super::output_to_mixer_device(&before.current, before.volume, before.muted).device_kind
+                != super::super::audio_mixer::AudioDeviceKind::BuiltInSpeakers
+        {
+            return false;
+        }
+        let Some(Some(target)) = returning_target(&before.outputs, speaker, previous, old_key) else {
+            return false;
+        };
+        if target == *speaker {
+            return false;
+        }
+        let shared = same_physical_analog_sink(speaker, &target);
+        let read = |host: &mut Self| -> Option<u16> {
+            if shared {
+                let a = host.pulse()?;
+                return (a.current.target == *speaker && a.muted).then_some(a.volume);
+            }
+            match &target {
+                Target::Pulse { name, .. } | Target::PulsePort { name, .. } => {
+                    let data = host
+                        .exec
+                        .command("pactl", &["--format=json", "list", "sinks"])?;
+                    let a = pulse_snapshot(name, &data)?;
+                    (a.current.target == target).then_some(a.volume)
+                }
+                Target::Wire { id, .. } => {
+                    let id = id.to_string();
+                    let probe =
+                        |host: &mut Self| wire_output(&host.exec.command("wpctl", &["inspect", &id])?);
+                    if probe(host)?.target != target {
+                        return None;
+                    }
+                    let (n, _) = wire_levels(&host.exec.command("wpctl", &["get-volume", &id])?)?;
+                    (probe(host)?.target == target).then_some(n)
+                }
+            }
+        };
+        let Some(level) = read(self) else {
+            return false;
+        };
+        let ceiling = hotplug_volume(level, prefs.max_safe_volume_pct);
+        let mut changed = false;
+        if level > u16::from(ceiling) {
+            if !fresh() || !self.write(&target, "set-sink-volume", &format!("{ceiling}%")) {
+                return false;
+            }
+            changed = true;
+        }
+        let Some(level) = read(self) else {
+            return changed;
+        };
+        let prefs = preferences();
+        if !fresh()
+            || !prefs.auto_mute_on_unplug
+            || level > u16::from(hotplug_volume(level, prefs.max_safe_volume_pct))
+        {
+            return changed;
+        }
+        let Some(check) = self.pulse().or_else(|| self.wire()) else {
+            return changed;
+        };
+        if !check.muted
+            || check.current.target != *speaker
+            || returning_target(&check.outputs, speaker, previous, old_key)
+                != Some(Some(target.clone()))
+            || !fresh()
+        {
+            return changed;
+        }
+        // Do not unmute either endpoint. A shared jack can undo only this
+        // guard's mute after the *next observed default* confirms the route.
+        let selected = match &target {
+            Target::PulsePort { name, port, .. } if shared => {
+                self.exec.command("pactl", &["set-sink-port", name, port])
+            }
+            Target::Pulse { name, .. } | Target::PulsePort { name, .. } => {
+                self.exec.command("pactl", &["set-default-sink", name])
+            }
+            Target::Wire { id, .. } => self
+                .exec
+                .command("wpctl", &["set-default", &id.to_string()]),
+        };
+        selected.is_some() || changed
     }
 
     // Only called for a one-shot guard intent, never from an audio/levels read.
@@ -457,14 +639,14 @@ impl<E: Executor> Host<E> {
         let Some(actual) = self.pulse().or_else(|| self.wire()) else { return false; };
         let dev = super::output_to_mixer_device(&actual.current, actual.volume, actual.muted);
         let target = &actual.current.target;
-        if route_key(target) != plan.personal_key || dev != plan.observed || !dev.device_kind.is_personal_headphone() {
+        if route_key(target) != plan.personal_key || dev != plan.observed || !dev.device_kind.protects_speaker_fallback() {
             return false;
         }
         let owned_port_mute = last_mute.is_some_and(|old|
             route_key(old) == plan.speaker_key && same_physical_analog_sink(old, target));
         let prefs = preferences();
         let (volume, unmute) = plan.levels(prefs.max_safe_volume_pct, owned_port_mute, prefs.auto_mute_on_unplug);
-        let ceiling = clamp_volume_to_ceiling(actual.volume, prefs.max_safe_volume_pct);
+        let ceiling = hotplug_volume(actual.volume, prefs.max_safe_volume_pct);
         let volume = volume.or_else(|| (u16::from(ceiling) < actual.volume).then_some(ceiling));
         let mut changed = false;
         if owned_port_mute && plan.protected && prefs.auto_mute_on_unplug && plan.previous.muted && !dev.muted && fresh() {
@@ -484,7 +666,7 @@ impl<E: Executor> Host<E> {
             let prefs = preferences();
             if prefs.auto_mute_on_unplug && now.current.target == *target && now.muted
                 && now.volume == volume.map(u16::from).unwrap_or(actual.volume)
-                && now.volume <= u16::from(super::super::audio_mixer::clamp_safe_volume_ceiling(prefs.max_safe_volume_pct))
+                && now.volume <= u16::from(hotplug_volume(u16::MAX, prefs.max_safe_volume_pct))
                 && fresh()
             {
                 changed |= self.write(target, "set-sink-mute", "0");
@@ -507,8 +689,12 @@ mod hotplug_tests {
                 ["--format=json", "list", "sinks"] => Some(serde_json::json!([{
                     "index": 7, "name": "alsa_output.synthetic", "active_port": self.port,
                     "description": self.port, "mute": self.mute,
+                    "ports": [{"name":"analog-output-speaker","availability":"yes"},{"name":"analog-output-headphones","availability":"yes"}],
                     "volume": {"mono": {"value_percent": format!("{}%", self.volume)}}
                 }]).to_string()),
+                ["set-sink-port","alsa_output.synthetic","analog-output-headphones"]=>{
+                    self.port="analog-output-headphones";self.writes.push("route:headphones".into());Some(String::new())
+                }
                 ["set-sink-mute", "alsa_output.synthetic", level] => {
                     self.mute = *level == "1"; self.writes.push(format!("mute:{level}")); Some(String::new())
                 }
@@ -519,6 +705,49 @@ mod hotplug_tests {
                 _ => None,
             }
         }
+    }
+
+    #[test]
+    fn synthetic_shared_port_reselects_only_owned_muted_fallback_and_keeps_it_muted() {
+        let mut h = Host {
+            exec: Synthetic {
+                port: "analog-output-speaker",
+                volume: 74,
+                mute: true,
+                writes: vec![],
+            },
+        };
+        let a = h.audio().unwrap();
+        let sp = a.current.target;
+        let returned = a
+            .outputs
+            .iter()
+            .find(|o| matches!(&o.target,Target::PulsePort{port,..} if port.ends_with("headphones")))
+            .unwrap();
+        let previous = super::super::output_to_mixer_device(returned, 65, false);
+        let key = route_key(&returned.target);
+        let speaker_key = route_key(&sp);
+        assert!(!h.restore_route(
+            &previous,
+            &key,
+            &speaker_key,
+            None,
+            || true,
+            AudioUiPrefs::default
+        ));
+        assert!(h.exec.writes.is_empty());
+        assert!(h.restore_route(
+            &previous,
+            &key,
+            &speaker_key,
+            Some(&sp),
+            || true,
+            AudioUiPrefs::default
+        ));
+        assert_eq!(h.exec.writes, ["route:headphones"]);
+        let after = h.audio().unwrap();
+        assert_eq!(route_key(&after.current.target), key);
+        assert!(after.muted);
     }
 
     #[test]
@@ -677,7 +906,9 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
             let channels = sink.get("volume")?.as_object()?;
             let mut volume = None;
             for ch in channels.values() {
-                let v = ch.get("value_percent")?.as_str()?.trim().strip_suffix('%')?.parse::<u16>().ok()?;
+                let v = measured_level::pulse(
+                    ch.get("value_percent").and_then(|v|v.as_str()), ch.get("value").and_then(|v|v.as_u64())
+                )?;
                 volume = Some(volume.unwrap_or(0).max(v));
             }
             active = Some((current_output, volume?, muted));
@@ -706,21 +937,86 @@ fn wire_output(text: &str) -> Option<Output> {
     })
 }
 
+// A first frame is a readback, never an implicit write or a guessed zero.
+// Pulse's machine value is 16.16 with 65536 at 100%; wpctl uses a unit ratio.
+mod measured_level {
+    pub(super) fn pulse(percent: Option<&str>, raw: Option<u64>) -> Option<u16> {
+        let pct = percent.and_then(|v| v.trim().strip_suffix('%')?.trim().parse::<u16>().ok());
+        let raw_pct = raw.and_then(|n| {
+            let n = u32::try_from(n).ok()?;
+            let rounded = (u64::from(n) * 100 + 32768) / 65536;
+            u16::try_from(rounded.max(u64::from(n != 0))).ok()
+        });
+        // Prefer an actual machine value over a rounded display string.
+        raw_pct.or(pct)
+    }
+
+    pub(super) fn wire(text: &str) -> Option<(u16, bool)> {
+        let mut parts = text.trim().strip_prefix("Volume:")?.split_whitespace();
+        let ratio = parts.next()?.parse::<f64>().ok()?;
+        if !ratio.is_finite() || ratio < 0.0 || ratio > f64::from(u16::MAX) / 100.0 {
+            return None;
+        }
+        let muted = match parts.next() {
+            None => false,
+            Some("[MUTED]") => true,
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        let pct = (ratio * 100.0).round() as u16;
+        Some((pct.max(u16::from(ratio > 0.0)), muted))
+    }
+
+    pub(super) fn panel(max: u32, actual: Option<u32>, requested: Option<u32>) -> Option<u32> {
+        if max == 0 {
+            return None;
+        }
+        // actual_brightness is what the panel reports. The requested register
+        // can still be zero immediately after a display wake.
+        actual
+            .filter(|&v| v <= max)
+            .or_else(|| requested.filter(|&v| v <= max))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn first_audio_read_preserves_live_volume_under_mute_and_distinguishes_unknown() {
+            assert_eq!(pulse(Some("0%"), Some(1)), Some(1));
+            assert_eq!(pulse(None, Some(32768)), Some(50));
+            assert_eq!(pulse(Some("0%"), Some(0)), Some(0));
+            assert_eq!(pulse(Some("73%"), None), Some(73));
+            assert_eq!(pulse(Some("missing"), None), None);
+            assert_eq!(wire("Volume: 0.734 [MUTED]"), Some((73, true)));
+            assert_eq!(wire("Volume: 0.001"), Some((1, false)));
+            assert_eq!(wire("Volume: 0.0"), Some((0, false)));
+            for bad in [
+                "",
+                "Volume: NaN",
+                "Volume: inf",
+                "Volume: -0.1",
+                "Volume: 0.2 unknown",
+            ] {
+                assert_eq!(wire(bad), None);
+            }
+        }
+        #[test]
+        fn first_backlight_prefers_measured_nonzero_but_never_invents_light() {
+            assert_eq!(panel(4095, Some(1536), Some(0)), Some(1536));
+            assert_eq!(panel(4095, Some(0), Some(1536)), Some(0));
+            assert_eq!(panel(4095, None, Some(1536)), Some(1536));
+            assert_eq!(panel(100, Some(101), Some(32)), Some(32));
+            assert_eq!(panel(100, None, None), None);
+            assert_eq!(panel(0, Some(0), Some(0)), None);
+        }
+    }
+}
+
 fn wire_levels(text: &str) -> Option<(u16, bool)> {
-    let mut parts = text.trim().strip_prefix("Volume:")?.split_whitespace();
-    let level: f32 = parts.next()?.parse().ok()?;
-    if !level.is_finite() || level < 0.0 {
-        return None;
-    }
-    let mute = match parts.next() {
-        None => false,
-        Some("[MUTED]") => true,
-        _ => return None,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(((level * 100.).round() as u16, mute))
+    measured_level::wire(text)
 }
 
 impl<E: Executor> Host<E> {
@@ -1341,10 +1637,9 @@ fn read_number(path: &Path) -> Option<u32> {
 
 fn read_panel(path: &Path) -> Option<Light> {
     let max = read_number(&path.join("max_brightness"))?;
-    let raw = read_number(&path.join("brightness")).or_else(|| read_number(&path.join("actual_brightness")))?;
-    if max == 0 || raw > max {
-        return None;
-    }
+    let actual=read_number(&path.join("actual_brightness"));
+    let requested=read_number(&path.join("brightness"));
+    let raw=measured_level::panel(max,actual,requested)?;
     let writable = std::fs::OpenOptions::new().write(true).open(path.join("brightness")).is_ok()
         || (sane_name(path.file_name()?.to_str()?) && brightnessctl_available());
     Some(Light { id: Backlight { path: path.to_owned(), max }, raw, writable })
@@ -1385,7 +1680,10 @@ impl<E: Executor> Backend for Host<E> {
         if self.exec.track_output_policy() {
             OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = audio.as_ref()
                 .filter(|_| epoch == OUTPUT_EPOCH.load(Ordering::Acquire))
-                .map(|a| (super::output_to_mixer_device(&a.current, a.volume, a.muted), route_key(&a.current.target), epoch)));
+                .map(|a| RouteSample {
+                    active: super::output_to_mixer_device(&a.current, a.volume, a.muted),
+                    target: a.current.target.clone(), inventory: a.outputs.clone(), epoch,
+                }));
         }
         audio
     }

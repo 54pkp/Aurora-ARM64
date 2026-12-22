@@ -243,6 +243,7 @@ pub(crate) fn clamp_visible_conflicts(
 }
 
 /// Format the overflow row for a truncated conflict-file list.
+#[cfg(test)]
 pub(crate) fn extra_files_label(extra: usize) -> Option<String> {
     if extra == 0 {
         None
@@ -254,6 +255,7 @@ pub(crate) fn extra_files_label(extra: usize) -> Option<String> {
 /// Human-friendly, length-bounded file name for the narrow preview rows.
 /// Empty names, trailing separators and control characters are handled
 /// without panicking or leaving a blank row.
+#[cfg(test)]
 pub(crate) fn file_display_name(name: &str, max_chars: usize) -> String {
     let base = name.rsplit(['/', '\\', '%']).find(|part| !part.is_empty()).unwrap_or("");
     let cleaned: String = base.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -664,12 +666,9 @@ impl ReviewModal {
                     return;
                 }
                 if !rep.errors.is_empty() {
-                    let msg = rep
-                        .errors
-                        .iter()
-                        .find(|(_, reason)| !reason.trim().is_empty())
-                        .map(|(_, reason)| i18n::tr_dyn(reason))
-                        .unwrap_or_else(|| t!("Could not sync cloud saves. Try again.").to_string());
+                    // The backend detail can include local paths. This screen
+                    // offers a read-only recheck, never replaying the choice.
+                    let msg = t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").to_string();
                     if let Some(res) = session.resolving.as_mut()
                         && res.error.as_deref() != Some(msg.as_str()) {
                         res.error = Some(msg);
@@ -881,6 +880,9 @@ pub(crate) fn show(
     let steam_theme = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let t = steam_theme.as_ref().unwrap_or(&f.t);
     let modal_palette = super::steam_skin_modals::SteamModalPalette::steam_deck();
+    // A clipped child UI owns the scrollable rows; the action bar keeps its
+    // independent controller focus and never scrolls off the card.
+    let mut files_ui = ui.new_child(egui::UiBuilder::new().id_salt(("cloud-review-file-view", app_id)));
     let p = ui.painter();
 
     // Dim full screen behind the review card (SteamGameMode paints scrim + card
@@ -1090,88 +1092,16 @@ pub(crate) fn show(
         extra_row_h,
         files_block_pad,
     );
-    if shown_files > 0 {
-        let list_clip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), (y + avail_files_h).max(y)));
-        let lp = p.with_clip_rect(list_clip);
-        for c in session.report.conflicts.iter().take(shown_files) {
-            let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), file_row_h - 4.0 * s));
-            lp.rect_filled(
-                row,
-                paint::radius(if steam_skin { 4.0 * s } else { 8.0 * s }),
-                if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_3 } else { t.surface },
-            );
-            let short = file_display_name(&c.name, 42);
-            let name_w = if steam_skin {
-                row.width() * 0.26
-            } else {
-                (row.width() * 0.34).max(120.0 * s)
-            };
-            paint::line(
-                &lp,
-                pos2(row.left() + 12.0 * s, row.center().y),
-                Align2::LEFT_CENTER,
-                &short,
-                w::font_semibold(15.5 * s),
-                t.text,
-                name_w,
-            );
-            let local_desc = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
-            let cloud_desc = if session.report.files.iter().any(|f| f.name == c.name) {
-                format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size))
-            } else {
-                t!("No cloud copy").to_string()
-            };
-            let detail_x = row.left() + 12.0 * s + name_w + 12.0 * s;
-            let available = (row.right() - detail_x - 20.0 * s) / 2.0;
-            let detail_w = if steam_skin { available.max(0.0) } else { available.max(80.0 * s) };
-            let date_font = if steam_skin { 13.5 } else { 14.5 };
-            paint::line(
-                &lp,
-                pos2(detail_x, row.center().y),
-                Align2::LEFT_CENTER,
-                &local_desc,
-                w::font(date_font * s),
-                t.text_dim,
-                detail_w,
-            );
-            let has_remote = session.report.files.iter().any(|f| f.name == c.name);
-            paint::line(
-                &lp,
-                pos2(detail_x + detail_w + 10.0 * s, row.center().y),
-                Align2::LEFT_CENTER,
-                &cloud_desc,
-                w::font(date_font * s),
-                if has_remote { t.text_dim } else { t.away },
-                detail_w,
-            );
-            y += file_row_h;
-        }
-        if let Some(extra_label) = extra_files_label(extra_files) {
-            paint::line(
-                &lp,
-                pos2(inner.left() + 4.0 * s, y),
-                Align2::LEFT_TOP,
-                &extra_label,
-                w::font(15.0 * s),
-                t.text_faint,
-                inner.width(),
-            );
-            y += extra_row_h;
-        }
-        y += 8.0 * s;
-    } else if extra_files > 0 && avail_files_h >= extra_row_h {
-        if let Some(extra_label) = extra_files_label(extra_files) {
-            paint::line(
-                p,
-                pos2(inner.left() + 4.0 * s, y),
-                Align2::LEFT_TOP,
-                &extra_label,
-                w::font(15.0 * s),
-                t.text_faint,
-                inner.width(),
-            );
-            y += extra_row_h + 6.0 * s;
-        }
+    if !session.report.conflicts.is_empty() && avail_files_h > 1.0 {
+        let ideal = shown_files as f32 * file_row_h + if extra_files > 0 { extra_row_h } else { 0.0 };
+        let list_h = (ideal.max(file_row_h)).min(avail_files_h);
+        let list_clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
+        let scroll: i32 = if window_focused { presses.iter().map(|(press, _)| match press {
+            Press::Scroll(n) => i32::from(*n), _ => 0,
+        }).sum() } else { 0 };
+        paint_conflict_rows(&mut files_ui, list_clip, &session.report, session.owner,
+            session.opened_frame, scroll, s, t.text, t.text_dim);
+        y += list_h + 6.0 * s;
     }
 
     // ---- Non-destructive backup guarantee / in-progress / error note ----
@@ -1397,6 +1327,38 @@ pub(crate) fn show(
     }
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
+    owner: SteamId, opening_frame: u64, scroll: i32, s: f32, text: Color32, dim: Color32) {
+        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(list_clip)
+            .layout(egui::Layout::top_down(egui::Align::Min)));
+        list.set_clip_rect(list_clip.intersect(ui.clip_rect()));
+        let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+        egui::ScrollArea::vertical()
+            .id_salt(("cloud-review-files", owner, report.app_id, opening_frame))
+            .auto_shrink([false, false]).max_height(list_clip.height())
+            .show(&mut list, |ui| {
+                if scroll != 0 { ui.scroll_with_delta(vec2(0.0, -(scroll as f32) * (34.0 * s))); }
+                for c in &report.conflicts {
+                    // Do not ellipsize the object or either timestamp: wrapping
+                    // increases row height inside the scroll viewport instead.
+                    let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+                    let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
+                    let cloud = if remote_names.contains(c.name.as_str()) {
+                        format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size))
+                    } else { t!("No cloud copy").to_string() };
+                    ui.columns(3, |columns| {
+                        for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
+                            columns[column].add(egui::Label::new(egui::RichText::new(value)
+                                .font(w::font(14.5 * s)).color(color)).wrap().selectable(false));
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+}
+
 fn cloud_review_width(view_width: f32, pad: f32, scale: f32) -> f32 {
     (view_width - 2.0 * pad).max(1.0).min(920.0 * scale)
 }
@@ -1486,6 +1448,40 @@ fn paint_meta_card(
 mod tests {
     use super::*;
     use model::{CloudConflict, CloudFile};
+
+    #[test]
+    fn review_file_viewport_can_scroll_past_preview_without_truncating_rows() {
+        let ctx = egui::Context::default();
+        let mut report = CloudReport { app_id: 440, ..Default::default() };
+        for i in 0..12 {
+            let name = format!("subfolder/long-save-slot-{i:02}.sav");
+            report.conflicts.push(model::CloudConflict { name, local_time: 1716400000 + i,
+                cloud_time: 0, local_size: 17, cloud_size: 0 });
+        }
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 115.0));
+        let mut first_y = None;
+        let mut moved = false;
+        for frame in 0..40 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), time: Some(frame as f64 / 60.0),
+                ..Default::default() }, |ui| paint_conflict_rows(ui, area, &report, 17, 1,
+                    if frame > 0 { 2 } else { 0 }, 1.0, Color32::WHITE, Color32::GRAY));
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.job.text.starts_with("subfolder/") {
+                        assert!(!t.galley.elided);
+                        if t.galley.job.text.ends_with("00.sav") {
+                            let start = *first_y.get_or_insert(t.pos.y);
+                            moved |= t.pos.y < start - 1.0;
+                        } else if t.galley.job.text.ends_with("11.sav") && t.pos.y < area.bottom() {
+                            moved = true;
+                        }
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(first_y.is_some() && moved, "controller must scroll the file viewport, not the buttons");
+    }
 
     #[test]
     fn steam_review_long_chinese_timestamp_is_not_elided() {
@@ -2342,6 +2338,9 @@ mod tests {
         let s = modal.session.as_ref().unwrap();
         assert_eq!(s.focused, Cancel);
         assert_eq!(s.actions(), [Cancel, CheckAgain]);
+        assert!(s.resolving.as_ref().unwrap().error.as_ref().is_some_and(|note| !note.contains("backup failed")));
+        assert_eq!(modal.handle_press(Press::A, 8), None, "stale A on the error frame is not consent");
+        let s = modal.session.as_ref().unwrap();
         assert!(!s.admits_dispatch(UseCloudWithBackup, 17, true, Some(&original)));
         assert!(!s.admits_dispatch(CheckAgain, 17, false, Some(&failed)));
         assert!(s.admits_dispatch(CheckAgain, 17, true, Some(&failed)));

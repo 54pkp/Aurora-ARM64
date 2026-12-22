@@ -447,8 +447,11 @@ fn signals_from_env<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
 }
 
 impl FrameGenSignals {
-    fn from_plugins(p: &PluginLaunchSpec) -> Self {
-        let mut signals = signals_from_env(p.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    fn from_plugins(p: &PluginLaunchSpec, explicit: &BTreeSet<&str>) -> Self {
+        // A shadowed env default will not reach the child. Typed wrapper
+        // requests below still count, regardless of explicit opt-outs.
+        let mut signals = signals_from_env(p.env.iter().filter(|(k, _)| !explicit.contains(k.as_str()))
+            .map(|(k, v)| (k.as_str(), v.as_str())));
         signals.armada_on |= p.armada_control;
         signals.npu_on |= p.npu_wrapper;
         signals.mangohud_on |= p.mangohud;
@@ -725,18 +728,18 @@ fn compose_launch_inner(
     }
     check_internal_signals(user_sig).map_err(WrapperComposeError::Conflict)?;
 
-    // Include plugin-supplied environment selections as well as typed wrapper
-    // choices; the same union is checked before availability probes below.
-    let plugin_sig = FrameGenSignals::from_plugins(plugins);
-    check_internal_signals(plugin_sig).map_err(WrapperComposeError::Conflict)?;
-    check_internal_signals(user_sig.combined(plugin_sig)).map_err(WrapperComposeError::Conflict)?;
-
     let user_keys: BTreeSet<&str> = parsed
         .env
         .iter()
         .chain(inline_env_pairs.iter())
         .map(|(k, _)| k.as_str())
         .collect();
+
+    // Include plugin-supplied environment selections as well as typed wrapper
+    // choices; the same union is checked before availability probes below.
+    let plugin_sig = FrameGenSignals::from_plugins(plugins, &user_keys);
+    check_internal_signals(plugin_sig).map_err(WrapperComposeError::Conflict)?;
+    check_internal_signals(user_sig.combined(plugin_sig)).map_err(WrapperComposeError::Conflict)?;
 
     // Keep the final value for each plugin-supplied default variable while preserving
     // declaration order and never overwriting explicit user per-game settings.
@@ -832,7 +835,11 @@ pub(super) fn checked_composition(
     // Report a concrete conflict before checking local wrapper availability.
     // Never consider game argv or an opaque player's program as plugin policy.
     let user_signals = user_prefix_signals(&parsed.env, &parsed.wrapper[..n]);
-    let plugin_signals = FrameGenSignals::from_plugins(plugins);
+    let explicit = parsed.env.iter().map(|(key, _)| key.as_str()).chain(
+        parsed.wrapper[..n].iter().filter_map(|word| word.split_once('='))
+            .filter(|(key, _)| is_env_name(key)).map(|(key, _)| key)
+    ).collect();
+    let plugin_signals = FrameGenSignals::from_plugins(plugins, &explicit);
     check_internal_signals(user_signals.combined(plugin_signals))
         .map_err(|c| WrapperComposeError::Conflict(c).to_string())?;
     if player_shortcut && n < parsed.wrapper.len() {
@@ -1422,6 +1429,32 @@ mod tests {
         scope.exit_game();
         assert_eq!(scope.current_env(), &base);
         assert!(scope.active_wrappers().is_empty());
+    }
+
+    #[test]
+    fn shadowed_plugin_defaults_preserve_one_engine_arguments_and_child_mode() {
+        for shortcut in [false, true] {
+            for mode in ["", "sysmem", "gmem"] {
+                let p = PluginLaunchSpec {armada_control: true, framegen: FrameGenPlugin::LsfgVk,
+                    env: vec![("ENABLE_VELA".into(), "1".into()), ("TU_DEBUG".into(), "sysmem".into())],
+                    ..Default::default()};
+                let raw = format!(r#"TU_DEBUG='{mode}' env ENABLE_VELA=0 armada-run %command% "a b" 'a"b'"#);
+                let compose = |raw: &str| if shortcut { compose_shortcut_launch(raw, &p, true) }
+                    else { compose_steam_launch(raw, &p, true) };
+                let plan = compose(&raw).unwrap();
+                assert_eq!(compose(&plan.to_launch_options()).unwrap(), plan);
+                let prepared = checked_composition(&raw, &p, shortcut, true, |_| true, || false).unwrap();
+                assert_eq!(prepared.args, ["a b", "a\"b"]);
+                assert_eq!(prepared.wrapper.iter().filter(|x| *x == "/usr/bin/armada-run").count(), 1);
+                let first = plan.wrap_child(Command::new("/synthetic/game"), "a", true);
+                assert_eq!(first.get_envs().find(|(k, _)| *k == "TU_DEBUG").unwrap().1, Some(mode.as_ref()));
+                let next = ComposedLaunch::default().wrap_child(Command::new("/synthetic/game2"), "b", true);
+                assert!(!next.get_envs().any(|(k, _)| k == "TU_DEBUG"));
+                assert!(checked_composition(&raw.replace("ENABLE_VELA=0", "ENABLE_VELA=1"), &p,
+                    shortcut, true, |_| panic!("no program probes for conflicts"), || false)
+                    .unwrap_err().contains("Choose one"));
+            }
+        }
     }
 
     #[test]

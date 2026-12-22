@@ -483,51 +483,50 @@ pub fn default_profiles_path() -> PathBuf {
     crate::store::config_dir().join(PROFILES_FILENAME)
 }
 
+/// Passive readers never create a user's configuration directory.
 pub fn load_from_path(path: &Path) -> (ProfileStore, LoadStatus) {
+    read_profiles(path, false).unwrap_or_else(|err| {
+        tracing::warn!(kind = ?err.kind(), "performance profile store unavailable");
+        (ProfileStore::default(), LoadStatus::CorruptFallback)
+    })
+}
+
+/// The editor is ready after this completes, not merely after it starts loading.
+/// An absent or zero-byte first store is valid; the first changed profile is the
+/// first JSON we publish. Merely opening the UI never overwrites another writer.
+pub fn open_for_edit(path: &Path) -> std::io::Result<(ProfileStore, LoadStatus)> {
+    ensure_profiles_parent(path)?;
+    read_profiles(path, true)
+}
+
+fn read_profiles(path: &Path, editing: bool) -> std::io::Result<(ProfileStore, LoadStatus)> {
+    use std::io::{Error, ErrorKind};
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (ProfileStore::default(), LoadStatus::Missing);
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok((ProfileStore::default(), LoadStatus::Missing));
         }
-        Err(err) => {
-            tracing::warn!("could not stat performance profiles at {}: {err}", path.display());
-            return (ProfileStore::default(), LoadStatus::CorruptFallback);
-        }
+        Err(err) => return Err(err),
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
-        tracing::warn!(
-            "refusing unsafe or oversized performance profile file at {}, restoring defaults",
-            path.display()
-        );
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
+        return Err(Error::new(ErrorKind::InvalidData, "unsafe or oversized performance profile file"));
     }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            tracing::warn!("could not open performance profiles at {}: {err}", path.display());
-            return (ProfileStore::default(), LoadStatus::CorruptFallback);
-        }
-    };
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    if let Err(err) = file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes) {
-        tracing::warn!("could not read performance profiles at {}: {err}", path.display());
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
-    }
+    std::fs::File::open(path)?.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_PROFILE_BYTES {
-        tracing::warn!("performance profiles at {} exceeded size limit, restoring defaults", path.display());
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
+        return Err(Error::new(ErrorKind::InvalidData, "oversized performance profile file"));
+    }
+    if bytes.is_empty() {
+        // Preserve the passive reader's legacy diagnostic; first-use editing
+        // treats an existing empty file exactly like a missing store.
+        let status = if editing { LoadStatus::Missing } else { LoadStatus::CorruptFallback };
+        return Ok((ProfileStore::default(), status));
     }
     match serde_json::from_slice::<ProfileStore>(&bytes) {
-        Ok(mut store) => {
-            store.sanitize();
-            (store, LoadStatus::Loaded)
-        }
+        Ok(mut store) => { store.sanitize(); Ok((store, LoadStatus::Loaded)) }
         Err(err) => {
-            tracing::warn!(
-                "corrupt performance profiles at {} ({err}), falling back to defaults",
-                path.display()
-            );
-            (ProfileStore::default(), LoadStatus::CorruptFallback)
+            tracing::warn!(line = err.line(), column = err.column(), "malformed performance profile; using defaults");
+            Ok((ProfileStore::default(), LoadStatus::CorruptFallback))
         }
     }
 }
@@ -557,11 +556,12 @@ fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::Fi
     ))
 }
 
-/// Persist `store` atomically (unique temp file in target dir -> write -> fsync -> rename).
-pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+/// Prepare the configuration directory without publishing a default store.
+fn ensure_profiles_parent(path: &Path) -> std::io::Result<&Path> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -573,6 +573,12 @@ pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
     {
         std::fs::create_dir_all(dir)?;
     }
+    Ok(dir)
+}
+
+/// Publish only a complete, synchronized JSON file in the target directory.
+pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    let dir = ensure_profiles_parent(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {

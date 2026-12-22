@@ -433,7 +433,7 @@ fn scan_filtered_with_recordings(
                     duration_secs: if is_clip_file(&entry.path()) {
                         OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                             .open(fd(dir).join(entry.file_name())).ok().and_then(|mut file|
-                                local::media_manager::clip_duration_secs(&mut file))
+                                local::media_manager::clip_trim_limit_secs(&mut file))
                     } else { None },
                     source: EntrySource::Primary,
                 });
@@ -493,7 +493,7 @@ fn scan_filtered_with_recordings(
                     modified,
                     name,
                     size_bytes: meta.len(),
-                    duration_secs: local::media_manager::clip_duration_secs(&mut file),
+                    duration_secs: local::media_manager::clip_trim_limit_secs(&mut file),
                     source: EntrySource::Recordings,
                 });
             }
@@ -720,7 +720,7 @@ fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::proc
     match player {
         ClipPlayer::Mpv(bin) => {
             let mut cmd = recording::media_command(bin);
-            cmd.args(["--fs", "--keep-open=no", "--osc=yes", "--"])
+            cmd.args(["--fs", "--no-terminal", "--keep-open=no", "--osc=yes", "--"])
                 .arg(clip_path);
             cmd
         }
@@ -731,7 +731,7 @@ fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::proc
         }
         ClipPlayer::Ffplay(bin) => {
             let mut cmd = recording::media_command(bin);
-            cmd.args(["-fs", "-autoexit", "-loglevel", "error", "--"]).arg(clip_path);
+            cmd.args(["-hide_banner", "-nostats", "-fs", "-autoexit", "-loglevel", "error", "--"]).arg(clip_path);
             cmd
         }
     }
@@ -957,7 +957,7 @@ fn decode_entry(
         };
         // Keep preview, measured duration and size tied to the one selected inode.
         // The directory scan might have run before a trim was published or replaced.
-        let duration = local::media_manager::clip_duration_secs(&mut file);
+        let duration = local::media_manager::clip_trim_limit_secs(&mut file);
         let thumb = thumbnail(&validated, clip_stamp);
         if std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
             || resolve_validated_clip_path(dir_path, name, &meta).is_none()
@@ -1481,6 +1481,7 @@ pub(in crate::bigpicture) struct Gallery {
     trim: Option<TrimModalState>,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
+    focus_after_delete: bool,
     pending_trim_stamp: Option<recording::TrimSourceStamp>,
     pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
@@ -1577,6 +1578,7 @@ fn neighbor_index(i: usize, len: usize, step: i8) -> usize {
     }
 }
 
+#[cfg(test)]
 /// Resolve the selected index after a gallery re-scan (new arrival, reorder,
 /// or removal): keep identity by filename when still present, otherwise land
 /// on the appropriate neighbor without skipping or repeating an entry.
@@ -1587,17 +1589,14 @@ fn selection(
     step: i8,
     neighbor: Option<&std::ffi::OsStr>,
 ) -> usize {
-    let len = names.len();
-    if len == 0 {
-        return 0;
-    }
-    if let Some(idx) = previous.and_then(|name| names.iter().position(|n| n.as_os_str() == name)) {
-        return advance(idx, len, step);
-    }
-    // A simultaneous arrival can shift the deleted file's former index.
-    if let Some(idx) = neighbor.and_then(|name| names.iter().position(|n| n.as_os_str() == name)) {
-        return idx;
-    }
+    let locate = |wanted: Option<&std::ffi::OsStr>| wanted.and_then(|w| names.iter().position(|n| n.as_os_str() == w));
+    selection_indices(names.len(), locate(previous), previous_at, step, locate(neighbor))
+}
+
+fn selection_indices(len: usize, previous: Option<usize>, previous_at: usize, step: i8, neighbor: Option<usize>) -> usize {
+    if len == 0 { return 0; }
+    if let Some(idx) = previous { return advance(idx, len, step); }
+    if let Some(idx) = neighbor { return idx; }
     match step {
         1 => if previous_at < len { previous_at } else { 0 },
         -1 => previous_at.min(len).checked_sub(1).unwrap_or(len - 1),
@@ -1942,7 +1941,9 @@ impl Gallery {
                         && !self.fullscreen && !self.filter_dropdown_open
                         && self.confirm.is_none() && self.trim.is_none()
                     {
-                        self.pending_focus = Some(if is_steam_skin(ctx) {
+                        self.pending_focus = Some(if album.names.is_empty() {
+                            if is_steam_skin(ctx) { media_tab_id(tab) } else { control_id(0) }
+                        } else if is_steam_skin(ctx) {
                             steam_tile_id(album.at)
                         } else {
                             shot_focus_id()
@@ -2011,15 +2012,17 @@ impl Gallery {
             return;
         }
         // Keep displaying the same-scope frame during a user-requested read.
-        // Only carry over the selected filename and one adjacent candidate.
-        let prev_sel = if tab_changed {
-            None
-        } else {
-            self.album.as_ref().map(|a| {
-                let neighbor = neighbor_index(a.at, a.names.len(), step);
-                (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
-            })
-        };
+        // Retain source-qualified paths; the two merged roots may have identical basenames.
+        let prev_sel = self.album.as_ref().map(|a| {
+            let neighbor = neighbor_index(a.at, a.names.len(), step);
+            (a.entry_path(a.at), a.at, a.entry_path(neighbor))
+        });
+        let refocus = std::mem::take(&mut self.focus_after_delete)
+            && !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none();
+        if tab_changed {
+            // Never show an obsolete tab's list while its replacement is loading.
+            self.album = None;
+        }
         let trim_stamp = self.pending_trim_stamp.take();
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
@@ -2036,10 +2039,11 @@ impl Gallery {
             if tx.is_closed() {
                 return;
             }
-            let (prev_name, prev_at, neighbor) = prev_sel.unwrap_or_default();
+            let (mut prev_path, prev_at, mut neighbor) = prev_sel.unwrap_or_default();
             let result = album.map(|a| {
                 a.map(|mut a| {
-                    let base = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
+                    let locate = |wish: &mut Option<PathBuf>| take_clip_focus_index(wish, (0..a.names.len()).map(|i| a.entry_path(i)));
+                    let base = selection_indices(a.names.len(), locate(&mut prev_path), prev_at, step, locate(&mut neighbor));
                     let verified_trim = |path: &Path| trim_stamp.is_none_or(|expected|
                         recording::TrimSourceStamp::read(path).ok() == Some(expected));
                     let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)))
@@ -2056,8 +2060,8 @@ impl Gallery {
                     let target_path = wanted.and_then(|i| a.entry_path(i));
                     let image = a.load_current();
                     // load_current can remove a disappearing file and pick its neighbour.
-                    let focus_new_clip = a.inspected.is_some() && target_path.as_deref().is_some_and(verified_trim)
-                        && a.entry_path(a.at) == target_path;
+                    let focus_new_clip = refocus || (a.inspected.is_some() && target_path.as_deref().is_some_and(verified_trim)
+                        && a.entry_path(a.at) == target_path);
                     (a, image, focus_new_clip)
                 })
             });
@@ -2275,8 +2279,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                             });
                         bp.media.confirm = None;
                         bp.media.refresh = true;
-                        bp.media.pending_focus = Some(shot_focus_id());
-                        restore_focus(&mut bp.focus, shot_focus_id());
+                        // A scan started before deletion must not restore its stale tile.
+                        bp.media.pending = None;
+                        bp.media.focus_after_delete = deleted;
+                        let interim = if is_steam_skin(ui.ctx()) {
+                            bp.media.album.as_ref().filter(|a| !deleted || a.names.len() > 1)
+                                .map_or(media_tab_id(bp.media.tab), |a| steam_tile_id(a.at))
+                        } else { shot_focus_id() };
+                        bp.media.pending_focus = Some(interim);
+                        restore_focus(&mut bp.focus, interim);
                         if deleted {
                             f.app.toast(f.now, t!("Screenshot deleted"), "");
                         } else {
@@ -4272,7 +4283,7 @@ mod tests {
         let clip = Path::new("-clip with spaces.mp4");
         let cmd = build_clip_player_command(&ClipPlayer::Ffplay("ffplay".into()), clip);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["-fs", "-autoexit", "-loglevel", "error", "--", "-clip with spaces.mp4"]);
+        assert_eq!(args, ["-hide_banner", "-nostats", "-fs", "-autoexit", "-loglevel", "error", "--", "-clip with spaces.mp4"]);
     }
 
     #[test]
@@ -4518,6 +4529,15 @@ mod tests {
     }
 
     #[test]
+    fn deleted_tile_chooses_surviving_neighbor_not_another_roots_namesake() {
+        let paths = ["/primary/a.mp4", "/recordings/b.mp4", "/recordings/neighbor.mp4"];
+        let lookup = |name: &str| take_clip_focus_index(&mut Some(PathBuf::from(name)),
+            paths.iter().map(|p| Some(PathBuf::from(p))));
+        assert_eq!(selection_indices(paths.len(), lookup("/recordings/a.mp4"), 0, 0,
+            lookup("/recordings/neighbor.mp4")), 2);
+    }
+
+    #[test]
     fn new_clip_focus_matches_full_path_only_once_after_reordering() {
         let mut pending = Some(PathBuf::from("/recordings/new.mp4"));
         let paths = || ["/other/new.mp4", "/recordings/old.mp4", "/recordings/new.mp4"]
@@ -4539,7 +4559,7 @@ mod tests {
             .collect();
         assert_eq!(
             mpv_args,
-            vec!["--fs", "--keep-open=no", "--osc=yes", "--", "/tmp/aurora_clip_70300_1700000100.mp4"]
+            vec!["--fs", "--no-terminal", "--keep-open=no", "--osc=yes", "--", "/tmp/aurora_clip_70300_1700000100.mp4"]
         );
 
         let gst_cmd =

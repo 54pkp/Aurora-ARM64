@@ -41,9 +41,11 @@ impl Wake {
     }
 
     pub fn request(&self) {
-        if !self.logic.as_ref().is_some_and(eframe::LogicWake::request) {
-            self.main.request_repaint_of(egui::ViewportId::ROOT);
-        }
+        if self.logic.as_ref().is_some_and(eframe::LogicWake::request) { return; }
+        // The root backend may have installed/replaced the handle after this
+        // host opened. A parked ROOT needs a logic event, not only a repaint.
+        if eframe::LogicWake::for_context(&self.main).is_some_and(|live| live.request()) { return; }
+        self.main.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -91,6 +93,7 @@ pub(crate) enum Message {
 
 enum Work {
     Show { trace: bool },
+    WakeAt(Instant),
     Render(Frame),
     Commit(String),
     CommitFallback(String),
@@ -139,6 +142,7 @@ impl Host {
         let (sender, events) = mpsc::channel();
         let (frames, receiver) = mpsc::sync_channel(8);
         let (wake, socket) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
         // Bounded queue preserves every textures_delta (including frees) while
         // leaving headroom for Hide/Show lifecycle commands.
         let state = State {
@@ -178,8 +182,24 @@ impl Host {
         })
     }
 
+    fn enqueue(&mut self, work: Work) -> bool {
+        if self.frames.try_send(work).is_err() { return false; }
+        loop {
+            match self.wake.write(&[1]) {
+                Ok(1) => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Already readable: the consumer drains all queued work.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                _ => { self.close(); return false; }
+            }
+        }
+    }
+
+    /// Wake logic on the existing surface worker; no new surface swap or frame slot.
+    pub fn wake_at(&mut self, when: Instant) -> bool { self.enqueue(Work::WakeAt(when)) }
+
     pub fn show(&mut self, trace: bool) -> bool {
-        self.frames.try_send(Work::Show { trace }).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.enqueue(Work::Show { trace })
     }
 
     pub fn hide(&mut self) -> bool {
@@ -189,22 +209,22 @@ impl Host {
             self.close();
             return false;
         }
-        self.frames.try_send(Work::Hide).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.enqueue(Work::Hide)
     }
 
     pub fn submit(&mut self, frame: Frame) -> bool {
         if self.track_pages {
             self.drew_pages |= crate::bigpicture::frame_pacer::drew_drawer_page();
         }
-        self.frames.try_send(Work::Render(frame)).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.enqueue(Work::Render(frame))
     }
 
     pub fn commit_text(&mut self, text: String) -> bool {
-        self.frames.try_send(Work::Commit(text)).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.enqueue(Work::Commit(text))
     }
 
     pub fn commit_fallback_text(&mut self, text: String) -> bool {
-        self.frames.try_send(Work::CommitFallback(text)).is_ok() && self.wake.write_all(&[1]).is_ok()
+        self.enqueue(Work::CommitFallback(text))
     }
 
     // Keep the receiver alive until the worker has released the EGL surface,
@@ -589,6 +609,8 @@ fn worker(
         let mut has_buffer = false;
         let started = std::time::Instant::now();
         let mut shutdown = !warm;
+        let mut reopen = None;
+        let mut logic_deadline: Option<Instant> = None;
 
         // A render/configure error must take the same resource teardown as
         // an explicit hide. Propagate it only after the native owners retire.
@@ -634,12 +656,23 @@ fn worker(
             } else {
                 placement_timeout.unwrap_or(-1)
             };
+            let timeout = if let Some(at) = logic_deadline {
+                let d = at.saturating_duration_since(Instant::now());
+                if d.is_zero() {
+                    drop(guard);
+                    logic_deadline = None;
+                    state.repaint.request();
+                    continue;
+                }
+                let ms = ((d.as_millis() + 1).min(i32::MAX as u128)) as i32;
+                if timeout < 0 { ms } else { timeout.min(ms) }
+            } else { timeout };
             // SAFETY: both descriptors are borrowed from live owners. poll only
             // writes revents on the two stack entries.
             let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
             if count == 0 {
                 drop(guard);
-                if state.size.is_some() && placement_timeout.is_some() {
+                if logic_deadline.is_some_and(|at| Instant::now() >= at) || (state.size.is_some() && placement_timeout.is_some()) {
                     continue;
                 }
                 return Err("layer configure timed out".into());
@@ -685,8 +718,10 @@ fn worker(
                             disconnected = true;
                             break;
                         }
-                        Ok(Work::Hide) => has_hide = true,
-                        Ok(work) => pending.push(work),
+                        Ok(work) => {
+                            has_hide |= matches!(work, Work::Hide);
+                            pending.push(work);
+                        }
                     }
                 }
                 match classify_active_batch(disconnected, has_hide) {
@@ -695,14 +730,28 @@ fn worker(
                         break 'active Ok(());
                     }
                     ActiveBatchAction::HideWithoutCommit => {
-                        // Never reuse a painter whose atlas updates were cancelled.
-                        shutdown |= pending.iter().any(|w| matches!(w, Work::Render(f) if !f.textures.is_empty()));
+                        reopen = show_after_hide(&pending);
+                        // Drop stale primitives but consume their atlas deltas
+                        // in queue order while the warm context is still current.
+                        for item in pending {
+                            if !shutdown && let Work::Render(f) = item && !f.textures.is_empty() {
+                                if let Some(r) = renderer.as_mut().filter(|r| r.has_surface()) {
+                                    r.update_textures_only(f);
+                                } else {
+                                    shutdown = true; // missing atlas history: retire both halves
+                                }
+                            }
+                        }
                         break 'active Ok(());
                     }
                     ActiveBatchAction::Process => {}
                 }
                 for work in pending {
                     let frame = match work {
+                        Work::WakeAt(at) => {
+                            logic_deadline = Some(logic_deadline.map_or(at, |old| old.min(at)));
+                            continue;
+                        }
                         Work::Hide => break 'active Ok(()),
                         Work::Show { trace } => {
                             state.trace = trace;
@@ -863,6 +912,13 @@ fn worker(
             state.size = None;
             state.seat = Default::default();
             state.phase = WorkerPhase::Parked;
+            if let Some(trace) = reopen {
+                // The null commit, destroy and roundtrip have completed. An
+                // obsolete Hidden must not dismiss the newly requested surface.
+                state.trace = trace;
+                state.repaint.request();
+                continue 'session;
+            }
             state.send(Message::Hidden);
 
             'parked: loop {
@@ -1003,6 +1059,21 @@ fn classify_active_batch(disconnected: bool, has_hide: bool) -> ActiveBatchActio
     }
 }
 
+/// A Hide always tears down the old surface. Only the last subsequent Show
+/// can reopen it, after the teardown barrier, never by painting a stale frame.
+fn show_after_hide(batch: &[Work]) -> Option<bool> {
+    let mut seen_hide = false;
+    let mut reopen = None;
+    for item in batch {
+        match item {
+            Work::Hide => { seen_hide = true; reopen = None; }
+            Work::Show { trace } if seen_hide => reopen = Some(*trace),
+            _ => {}
+        }
+    }
+    reopen
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParkedOutcome {
     StayParked { ack_hidden: bool },
@@ -1018,7 +1089,7 @@ fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcom
         (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
         // W15.03/W15.04: Drop stale renders/commits while parked without
         // recreating wl_surface / zwlr_layer_surface_v1.
-        (other, Some(Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_))) => other,
+        (other, Some(Work::WakeAt(_) | Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_))) => other,
     }
 }
 
@@ -1211,6 +1282,14 @@ mod tests {
         f.textures.free(egui::TextureId::Managed(1));
         let action = fold_parked_work(ParkedOutcome::StayParked { ack_hidden: false }, Some(&Work::Render(f)));
         assert_eq!(action, ParkedOutcome::Exit);
+    }
+
+    #[test]
+    fn active_hide_then_show_reopens_only_after_teardown_and_ignores_old_ticks() {
+        let tick = Work::WakeAt(std::time::Instant::now());
+        assert_eq!(super::show_after_hide(&[Work::Show { trace: true }, Work::Hide]), None);
+        assert_eq!(super::show_after_hide(&[Work::Hide, tick, Work::Show { trace: false }]), Some(false));
+        assert_eq!(super::show_after_hide(&[Work::Hide, Work::Show { trace: true }, Work::Hide]), None);
     }
 
     #[test]

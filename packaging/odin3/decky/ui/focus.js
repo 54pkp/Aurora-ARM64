@@ -179,7 +179,7 @@ export function focus(node) {
   if (!usable(node) || scope() !== root) return false;
   const {nativeFocused, nativeBlurred} = attempt;
   if (!nativeFocused && flushSync(() => mark(node, true, !nativeBlurred))) dirty();
-  node.scrollIntoView({block: "nearest", inline: "nearest"});
+  node.scrollIntoView({behavior: "instant", block: "nearest", inline: "nearest"});
   return true;
 }
 export function takeFocus(root) {
@@ -414,25 +414,32 @@ function gridOf(node, root) {
   if (node.matches("[role=tab]")) return; // a tablist inside a grid still owns its horizontal sequence
   for (let el = node.parentElement; el && root?.contains(el); el = el.parentElement) {
     if (el.matches("[role=tablist]")) return;
-    if (el.matches("[role=grid],[data-decky-flow=grid]") ||
-        ["grid", "inline-grid"].includes(getComputedStyle(el).display)) return el;
+    const {display, flexWrap, flexDirection} = getComputedStyle(el);
+    if (el.matches("[role=grid],[data-decky-flow=grid]") || ["grid", "inline-grid"].includes(display) ||
+        (["flex", "inline-flex"].includes(display) && ["wrap", "wrap-reverse"].includes(flexWrap) &&
+         !flexDirection?.startsWith("column"))) return el;
     if (el === root) break;
   }
 }
 
 function gridPeer(items, root, grid, from, axis, positive) {
   const [start, end, low, high] = axis, a = from.getBoundingClientRect();
-  let best, bestGap = Infinity, bestCenter = Infinity;
+  const vertical = start === "top";
+  let best, bestGap = Infinity, bestCross = Infinity, bestCenter = Infinity;
   for (const node of items) {
     if (node === from || node.contains(from) || from.contains(node) || gridOf(node, root) !== grid) continue;
     const b = node.getBoundingClientRect();
     const advance = (b[start] + b[end] - a[start] - a[end]) * (positive ? 0.5 : -0.5);
     const overlap = Math.min(a[high], b[high]) - Math.max(a[low], b[low]);
-    if (!(advance > 1 && overlap > 0)) continue; // no diagonal wrap into another row/column
+    if (advance <= 1 || (!vertical && overlap <= 0)) continue;
+    // In a wrapped/ragged row the nearest column need not overlap. Never
+    // mistake another card on this same row (e.g. taller text) for Down.
+    if (vertical && (positive ? b.top < a.bottom - 6 : b.bottom > a.top + 6)) continue;
     const gap = Math.max(0, positive ? b[start] - a[end] : a[start] - b[end]);
     const center = Math.abs(b[low] + b[high] - a[low] - a[high]) / 2;
-    if (gap < bestGap || (gap === bestGap && center < bestCenter)) {
-      best = node; bestGap = gap; bestCenter = center;
+    const cross = Math.max(0, -overlap);
+    if (gap < bestGap || (gap === bestGap && (cross < bestCross || (cross === bestCross && center < bestCenter)))) {
+      best = node; bestGap = gap; bestCross = cross; bestCenter = center;
     }
   }
   return best;
@@ -449,8 +456,7 @@ function neighbor(root, from, key) {
   if (grid) {
     const peer = gridPeer(items, root, grid, from, axis, positive);
     if (peer || horizontal) return peer;
-    // Up/down may leave the grid for the settings list, never jump to a
-    // diagonal card just because its column has no next row.
+    // Only leave the grid when there is no further visible row.
   }
   const field = !horizontal && from.closest(".dfl-field");
   const flow = horizontal && horizontalFlow(from);

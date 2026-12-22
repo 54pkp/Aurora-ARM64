@@ -4647,10 +4647,12 @@ mod tests {
                 cloud: Some(Default::default()), ..Default::default()
             })].into_iter().collect());
             app.local.games.clear();
+            app.local.libraries.clear();
             if installed {
                 let library = profile.path().join("fixture-library");
                 let install_dir = library.join("steamapps").join("common").join(name);
                 std::fs::create_dir_all(&install_dir).unwrap();
+                app.local.libraries.push(library.clone());
                 app.local.games.push(model::InstalledGame {
                     app_id: id, name: name.into(), install_dir, library,
                     size_on_disk: 64, last_updated: None, last_update_bytes: None,
@@ -5426,14 +5428,17 @@ mod tests {
         assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, None, true, false, false, &mut dispatch).1,
             UninstallDialogIntent::Stay);
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, true, true, true, &mut dispatch).1,
+        // Losing window focus resets the modal back to Cancel; re-select Confirm before testing Locked.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, Some(Dir::Right), false, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &swapped, 7, cancel), None);
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &game, 8, cancel), None);
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
     }

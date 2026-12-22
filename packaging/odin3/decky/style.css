@@ -170,6 +170,18 @@
   scroll-margin: 5px;
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-button) { font-weight: 550; }
+:is(.plugin-content, .dfl-layer) :is(.dfl-button, .dfl-label, .dfl-description, .dfl-hints, .dfl-copy) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-control, .dfl-button) > :where(span, div) {
+  min-width: 0;
+  max-width: 100%;
+}
+/* A custom icon component can legitimately resolve to null after loading. */
+:is(.plugin-content, .dfl-layer) .dfl-button:empty:not([role=checkbox]):not([role=switch]),
+:is(.plugin-content, .dfl-layer) .dfl-control:empty { display: none; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-input) {
   background-color: var(--gpBackground-DarkHard, var(--dfl-base, #0e141b));
   border-color: var(--gpSystemGrey, var(--dfl-line, #67707b));

@@ -1,7 +1,6 @@
 //! Downloading subscribed Workshop items, the way Steam does: into
-//! `<library>/steamapps/workshop/content/<app>/<item>`, recorded in
-//! `steamapps/workshop/appworkshop_<app>.acf`. Games find them there through
-//! ISteamUGC (our steamclient DLL reads the same folder).
+//! the selected library's Workshop content tree. Aurora records installs in
+//! its own per-library data directory; Steam's ACF/VDF is never a write target.
 //!
 //! Most items are depot content: the item's `hcontent_file` is a manifest in
 //! the game's own depot (depot id = app id), fetched and installed like a
@@ -119,6 +118,22 @@ fn workshop_details_must_belong_to_the_requested_game() {
     assert_eq!(pending, [11].into());
 }
 
+#[derive(Debug, Default)]
+struct DependencyGaps {
+    missing: std::collections::BTreeSet<u64>,
+    deferred: std::collections::BTreeSet<u64>,
+    more_deferred: bool,
+}
+
+impl DependencyGaps {
+    fn defer(&mut self, id: u64, cap: usize) {
+        if !self.deferred.contains(&id) {
+            if self.deferred.len() < cap.clamp(1, MAX_DEPENDENCY_ITEMS) { self.deferred.insert(id); }
+            else { self.more_deferred = true; }
+        }
+    }
+}
+
 /// Resolve seed items and their transitive `children` dependencies using
 /// bounded BFS (`depth <= max_depth`, total unique items `<= max_items`,
 /// `HashSet` visited guard for cycle safety).
@@ -127,20 +142,22 @@ async fn resolve_dependencies_bfs<T, F, Fut>(
     max_depth: usize,
     max_items: usize,
     mut fetch_batch: F,
-) -> Result<(Vec<(u64, T)>, HashSet<u64>, Vec<u64>), String>
+) -> Result<(Vec<(u64, T)>, HashSet<u64>, DependencyGaps), String>
 where
     F: FnMut(Vec<u64>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<(u64, T, Vec<u64>)>, String>>,
 {
     let mut visited: HashSet<u64> = HashSet::new();
     let mut frontier: Vec<(u64, usize)> = Vec::new();
+    let max_items = max_items.min(MAX_DEPENDENCY_ITEMS);
+    let mut gaps = DependencyGaps::default();
     for id in seeds {
-        if id != 0 && visited.len() < max_items && visited.insert(id) {
-            frontier.push((id, 0));
-        }
+        if id == 0 || visited.contains(&id) { continue; }
+        if visited.len() == max_items { gaps.defer(id, max_items); continue; }
+        visited.insert(id);
+        frontier.push((id, 0));
     }
     let mut resolved = Vec::new();
-    let mut missing = Vec::new();
     while !frontier.is_empty() {
         let batch_ids: Vec<u64> = frontier.iter().map(|&(id, _)| id).collect();
         let depth_by_id: HashMap<u64, usize> = frontier.iter().copied().collect();
@@ -153,22 +170,21 @@ where
                 continue;
             }
             resolved.push((id, item));
-            if depth < max_depth {
-                for cid in children {
-                    if cid != 0 && visited.len() < max_items && visited.insert(cid) {
-                        next_frontier.push((cid, depth + 1));
-                    }
-                }
+            for cid in children {
+                if cid == 0 || visited.contains(&cid) { continue; }
+                if depth >= max_depth || visited.len() == max_items { gaps.defer(cid, max_items); continue; }
+                visited.insert(cid);
+                next_frontier.push((cid, depth + 1));
             }
         }
         for id in batch_ids {
             if !returned.contains(&id) {
-                missing.push(id);
+                gaps.missing.insert(id);
             }
         }
         frontier = next_frontier;
     }
-    Ok((resolved, visited, missing))
+    Ok((resolved, visited, gaps))
 }
 
 /// Download (or update) `items`, or every subscribed item when `items` is
@@ -216,13 +232,14 @@ where
     let ids = if items.is_empty() { subscriptions.await? } else { items };
     let mut report = Report::default();
     let ws = library.join("steamapps").join("workshop");
-    let mut record = Record::load(&ws, app);
     let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
     if seed_ids.is_empty() {
         return Ok(report);
     }
 
-    let (resolved, _, missing) = resolve_dependencies_bfs(
+    let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record directory unavailable")?;
+    let record = Record::read(owned.parent().ok_or("invalid Aurora Workshop record")?, app).map_err(|e| e.to_string())?;
+    let (resolved, _, gaps) = resolve_dependencies_bfs(
         seed_ids,
         MAX_DEPENDENCY_DEPTH,
         MAX_DEPENDENCY_ITEMS,
@@ -317,9 +334,12 @@ where
         match result {
             Ok(size) => {
                 tracing::info!("workshop {app}/{id} ({title}): {size} bytes");
-                record.installed.insert(id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me });
-                // Saved after each item, so an interrupted sync keeps what's done.
-                record.save(&ws, app).map_err(|e| e.to_string())?;
+                // Merge only the completed item against the latest private
+                // record; a simultaneous sync must not revert a sibling item.
+                Record::update(&owned, app, |record| {
+                    record.installed.insert(id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me });
+                    Ok(true)
+                }).map_err(|e| e.to_string())?;
                 report.downloaded.push((id, title));
             }
             Err(e) => {
@@ -328,7 +348,15 @@ where
             }
         }
     }
-    for id in missing.into_iter().chain(pending) {
+    // Not returned is different from not queried. Never declare bounded,
+    // unvisited children installed, absent, or successfully synchronized.
+    for (index, id) in gaps.deferred.into_iter().enumerate() {
+        let why = if index == 0 && gaps.more_deferred {
+            "Dependency not checked: traversal limit reached; additional items were not checked"
+        } else { "Dependency not checked: traversal limit reached" };
+        report.failed.push((id, id.to_string(), why.into()));
+    }
+    for id in gaps.missing.into_iter().chain(pending) {
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
     }
     Ok(report)
@@ -625,29 +653,92 @@ struct Installed {
     subscribed_by: SteamId,
 }
 
-/// `appworkshop_<app>.acf`, the record Steam keeps of installed items.
+/// Aurora-owned metadata, isolated by the native canonical library path.
+pub fn workshop_record_path(library: &Path, app: AppId) -> Option<PathBuf> {
+    if app == 0 || !library.is_absolute() { return None; }
+    let library = library.canonicalize().ok()?;
+    #[cfg(not(test))]
+    let data = crate::store::local_data_dir();
+    // Unit tests, including restart fixtures, never use the person's data root.
+    #[cfg(test)]
+    let data = {
+        if !library.starts_with(std::env::temp_dir().canonicalize().ok()?) { return None; }
+        library.join(".aurora-test-data")
+    };
+    private_record_path(&data, &library, app)
+}
+
+fn private_record_path(data: &Path, library: &Path, app: AppId) -> Option<PathBuf> {
+    if app == 0 || !data.is_absolute() || !library.is_absolute() { return None; }
+    let tag = Sha1::digest(library.as_os_str().as_encoded_bytes());
+    let root = data.join("workshop-records");
+    let dir = root.join(format!("{tag:x}"));
+    for path in [data, root.as_path(), dir.as_path()] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && plain_record_part(&meta) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return None,
+        }
+    }
+    Some(dir.join(format!("appworkshop_{app}.acf")))
+}
+
+fn plain_record_part(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    !meta.file_type().is_symlink()
+}
+
+/// Private, compatible ACF representation. Never use a Steam manifest as a
+/// template, migration source, fallback, or destination.
+#[derive(Default)]
 struct Record {
     installed: BTreeMap<u64, Installed>,
 }
 
 impl Record {
-    fn load(ws: &Path, app: AppId) -> Record {
+    fn read(dir: &Path, app: AppId) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind, Read};
+        let file = dir.join(format!("appworkshop_{app}.acf"));
+        let invalid = || Error::new(ErrorKind::InvalidData, "invalid Aurora Workshop record");
+        let meta = match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            result => result?,
+        };
+        const MAX: u64 = 8 * 1024 * 1024;
+        if !meta.is_file() || !plain_record_part(&meta) || meta.len() > MAX { return Err(invalid()); }
+        let mut text = String::new();
+        std::fs::File::open(file)?.take(MAX + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX { return Err(invalid()); }
+        let doc = vdf::parse(&text).map_err(|_| invalid())?;
+        let root = doc.path(&["AppWorkshop"]).ok_or_else(invalid)?;
+        if root.u64("appid") != Some(u64::from(app)) { return Err(invalid()); }
+        let details = root.obj("WorkshopItemDetails").ok_or_else(invalid)?;
+        let items = root.obj("WorkshopItemsInstalled").ok_or_else(invalid)?;
         let mut installed = BTreeMap::new();
-        let text = std::fs::read_to_string(ws.join(format!("appworkshop_{app}.acf"))).unwrap_or_default();
-        if let Ok(doc) = vdf::parse(&text) {
-            let details = doc.path(&["AppWorkshop", "WorkshopItemDetails"]);
-            if let Some(items) = doc.path(&["AppWorkshop", "WorkshopItemsInstalled"]) {
-                for (id, v) in items.iter() {
-                    let (Ok(id), Some(o)) = (id.parse::<u64>(), v.as_obj()) else { continue };
-                    let by = details.and_then(|d| d.obj(&id.to_string())).and_then(|d| d.u64("subscribedby")).unwrap_or(0);
-                    installed.insert(
-                        id,
-                        Installed { size: o.u64("size").unwrap_or(0), updated: o.u64("timeupdated").unwrap_or(0) as u32, manifest: o.u64("manifest").unwrap_or(0), subscribed_by: by },
-                    );
-                }
-            }
+        for (key, value) in items.iter() {
+            let id = key.parse::<u64>().ok().filter(|id| *id != 0).ok_or_else(invalid)?;
+            let obj = value.as_obj().ok_or_else(invalid)?;
+            let detail = details.obj(key).ok_or_else(invalid)?;
+            let updated = obj.u64("timeupdated").and_then(|n| u32::try_from(n).ok()).ok_or_else(invalid)?;
+            let entry = Installed {size: obj.u64("size").ok_or_else(invalid)?, updated,
+                manifest: obj.u64("manifest").ok_or_else(invalid)?,
+                subscribed_by: detail.u64("subscribedby").ok_or_else(invalid)?};
+            if installed.insert(id, entry).is_some() { return Err(invalid()); }
         }
-        Record { installed }
+        Ok(Self { installed })
+    }
+
+    fn update(path: &Path, app: AppId, change: impl FnOnce(&mut Self) -> std::io::Result<bool>) -> std::io::Result<bool> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().map_err(|_| std::io::Error::other("Workshop record unavailable"))?;
+        let dir = path.parent().ok_or_else(|| std::io::Error::other("missing private record directory"))?;
+        let mut record = Self::read(dir, app)?;
+        if !change(&mut record)? { return Ok(false); }
+        record.save(dir, app)?;
+        Ok(true)
     }
 
     fn save(&self, ws: &Path, app: AppId) -> std::io::Result<()> {
@@ -668,7 +759,7 @@ impl Record {
                     .with("subscribedby", i.subscribed_by.to_string()),
             );
         }
-        let total: u64 = self.installed.values().map(|i| i.size).sum();
+        let total = self.installed.values().fold(0u64, |sum, item| sum.saturating_add(item.size));
         let doc = vdf::Obj::default().with_obj(
             "AppWorkshop",
             vdf::Obj::default()
@@ -681,15 +772,7 @@ impl Record {
                 .with_obj("WorkshopItemsInstalled", installed)
                 .with_obj("WorkshopItemDetails", details),
         );
-        std::fs::create_dir_all(ws)?;
-        let acf = ws.join(format!("appworkshop_{app}.acf"));
-        let tmp = ws.join(format!("appworkshop_{app}.acf.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, vdf::write(&doc))?;
-        if let Err(e) = std::fs::rename(&tmp, &acf) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        crate::store::write_private(&ws.join(format!("appworkshop_{app}.acf")), vdf::write(&doc).as_bytes())
     }
 }
 
@@ -710,14 +793,17 @@ pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Resu
     }
     let ws = library.join("steamapps").join("workshop");
     let item = workshop_item_handle(&ws, app, file_id, 0, 0);
-    let existed = item.folder.exists();
-    local::manage::delete_workshop_files(&item)?;
-    let mut record = Record::load(&ws, app);
-    let removed_record = record.installed.remove(&file_id).is_some();
-    if removed_record {
-        record.save(&ws, app).map_err(|e| e.to_string())?;
-    }
-    Ok(existed || removed_record)
+    let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record unavailable")?;
+    Record::update(&owned, app, |record| {
+        if !record.installed.contains_key(&file_id) {
+            return Err(std::io::Error::other("No Aurora-owned record for the selected Workshop item"));
+        }
+        // No remote subscription path reaches this: a separately confirmed
+        // local deletion is limited to a currently recorded owned item.
+        local::manage::delete_workshop_files(&item).map_err(std::io::Error::other)?;
+        record.installed.remove(&file_id);
+        Ok(true)
+    }).map_err(|e| e.to_string())
 }
 
 /// Policy for local files when unsubscribing from a Workshop item.
@@ -736,7 +822,8 @@ pub fn installed_ids(library: &Path, app: AppId) -> std::collections::BTreeSet<u
         return std::collections::BTreeSet::new();
     }
     let ws = library.join("steamapps").join("workshop");
-    let record = Record::load(&ws, app);
+    let Some(record) = workshop_record_path(library, app)
+        .and_then(|p| Record::read(p.parent()?, app).ok()) else { return Default::default() };
     record
         .installed
         .keys()
@@ -777,10 +864,16 @@ pub fn apply_unsubscribe_local_policy(
     file_id: u64,
     policy: LocalDeleteConfirmation,
 ) -> Result<bool, String> {
-    if policy == LocalDeleteConfirmation::KeepLocalFiles {
-        return Ok(false);
+    with_explicit_local_removal(policy, || prune_unsubscribed_item(library, app, file_id))
+}
+
+fn with_explicit_local_removal(
+    policy: LocalDeleteConfirmation, remove: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    match policy {
+        LocalDeleteConfirmation::KeepLocalFiles => Ok(false),
+        LocalDeleteConfirmation::ConfirmedDelete => remove(),
     }
-    prune_unsubscribed_item(library, app, file_id)
 }
 
 #[cfg(test)]
@@ -808,7 +901,7 @@ pub(crate) mod workshop_preserve_fixture {
     }
 
     fn acf(lib: &Path, app: AppId) -> PathBuf {
-        ws(lib).join(format!("appworkshop_{app}.acf"))
+        workshop_record_path(lib, app).unwrap()
     }
 
     fn payload(lib: &Path, app: AppId, item: u64) -> PathBuf {
@@ -837,7 +930,7 @@ pub(crate) mod workshop_preserve_fixture {
                 },
             );
         }
-        record.save(&ws(lib), app).unwrap();
+        record.save(acf(lib, app).parent().unwrap(), app).unwrap();
         std::fs::read(acf(lib, app)).unwrap()
     }
 
@@ -1001,7 +1094,7 @@ mod tests {
                 root.join("owned-library"),
                 root.join("owned-library/steamapps"),
                 root.join("owned-library/steamapps/workshop"),
-                root.join("owned-library/steamapps/workshop/appworkshop_42.acf"),
+                workshop_record_path(&root.join("owned-library"), APP).unwrap(),
             ] {
                 assert_eq!(
                     entry.canonicalize().unwrap(),
@@ -1100,12 +1193,45 @@ mod tests {
     }
 
     #[test]
+    fn private_record_paths_are_library_scoped_and_never_the_steam_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("aurora");
+        let a = tmp.path().join("library-a"); let b = tmp.path().join("library-b");
+        let private = private_record_path(&data,&a,42).unwrap();
+        assert!(private.starts_with(data.join("workshop-records")));
+        assert_ne!(private, a.join("steamapps/workshop/appworkshop_42.acf"));
+        assert_ne!(private, private_record_path(&data,&b,42).unwrap());
+        assert_ne!(private, private_record_path(&data,&a,43).unwrap());
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn private_acf_updates_preserve_sibling_items_and_refuse_corrupt_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("owned-records");
+        let private = dir.join("appworkshop_42.acf");
+        let foreign = temp.path().join("library/steamapps/workshop/appworkshop_42.acf");
+        for id in [12, 23] {
+            Record::update(&private, 42, |record| {
+                record.installed.insert(id, Installed {size:1, updated:2, manifest:3, subscribed_by:4});
+                Ok(true)
+            }).unwrap();
+        }
+        assert_eq!(Record::read(&dir,42).unwrap().installed.keys().copied().collect::<Vec<_>>(), [12,23]);
+        assert!(!foreign.exists());
+        std::fs::write(&private, b"invalid fixture").unwrap();
+        assert!(Record::update(&private,42, |_| panic!("do not overwrite unreadable records")).is_err());
+        assert_eq!(std::fs::read(&private).unwrap(), b"invalid fixture");
+        assert!(!foreign.exists());
+    }
+
+    #[test]
     fn record_round_trips() {
         let dir = std::env::temp_dir().join(format!("sir-ws-{}", std::process::id()));
         let mut r = Record { installed: BTreeMap::new() };
         r.installed.insert(42, Installed { size: 10, updated: 5, manifest: 7, subscribed_by: 9 });
         r.save(&dir, 477160).unwrap();
-        let back = Record::load(&dir, 477160);
+        let back = Record::read(&dir, 477160).unwrap();
         let i = &back.installed[&42];
         assert_eq!((i.size, i.updated, i.manifest, i.subscribed_by), (10, 5, 7, 9));
         let _ = std::fs::remove_dir_all(dir);
@@ -1151,6 +1277,14 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_unsubscribe_does_not_even_open_local_storage() {
+        assert_eq!(with_explicit_local_removal(LocalDeleteConfirmation::KeepLocalFiles,
+            || panic!("ordinary unsubscribe must never invoke local IO")), Ok(false));
+        // An explicit action may reach the separate handler; no files are used.
+        assert_eq!(with_explicit_local_removal(LocalDeleteConfirmation::ConfirmedDelete, || Ok(true)), Ok(true));
+    }
+
+    #[test]
     fn unsubscribe_never_auto_deletes_local_files_without_explicit_confirmation() {
         let lib = std::env::temp_dir().join(format!("sir-ws-unsub-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&lib);
@@ -1162,7 +1296,7 @@ mod tests {
 
         let mut rec = Record { installed: BTreeMap::new() };
         rec.installed.insert(9001, Installed { size: 9, updated: 100, manifest: 55, subscribed_by: 77 });
-        rec.save(&ws, 477160).unwrap();
+        rec.save(workshop_record_path(&lib, 477160).unwrap().parent().unwrap(), 477160).unwrap();
 
         // Default unsubscribe policy MUST preserve local files and ACF record.
         let deleted = apply_unsubscribe_local_policy(&lib, 477160, 9001, LocalDeleteConfirmation::KeepLocalFiles).unwrap();
@@ -1197,6 +1331,21 @@ mod tests {
     }
 
     #[test]
+    fn missing_dependency_is_reported_once_and_distinguished_from_an_unqueried_child() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (_, visited, gaps) = resolve_dependencies_bfs(vec![1], 4, 3, |batch| async move {
+                Ok(batch.into_iter().filter(|id| *id != 2).map(|id| (id, (),
+                    if id == 1 { vec![2,2,3,4,1,0] } else { vec![2,4] })).collect())
+            }).await.unwrap();
+            assert_eq!(visited, HashSet::from([1,2,3]));
+            assert_eq!(gaps.missing.into_iter().collect::<Vec<_>>(), [2]);
+            assert_eq!(gaps.deferred.into_iter().collect::<Vec<_>>(), [4]);
+            assert!(!gaps.more_deferred);
+        });
+    }
+
+    #[test]
     fn bounded_bfs_resolves_dag_and_terminates_on_cycles() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
@@ -1228,7 +1377,7 @@ mod tests {
             let ids: Vec<u64> = resolved.into_iter().map(|(id, _)| id).collect();
             assert_eq!(ids, vec![1, 2, 3, 4, 5]);
             assert_eq!(visited, [1, 2, 3, 4, 5].into_iter().collect());
-            assert!(missing.is_empty());
+            assert!(missing.missing.is_empty());
         });
     }
 
@@ -1253,7 +1402,8 @@ mod tests {
             let ids: Vec<u64> = resolved.into_iter().map(|(id, _)| id).collect();
             assert_eq!(ids, vec![1, 2, 3, 4, 5]);
             assert!(!visited.contains(&6));
-            assert!(missing.is_empty());
+            assert!(missing.missing.is_empty());
+            assert_eq!(missing.deferred.into_iter().collect::<Vec<_>>(), [6]);
 
             // Wide fanout of 200 children from root 1; item cap = 128 -> caps strictly at 128.
             let (capped, visited_cap, _) = resolve_dependencies_bfs(

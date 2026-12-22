@@ -1984,7 +1984,11 @@ async fn sync_reviewed_inner(
             if revoked(&mut report, valid) {
                 return report;
             }
-            if journal.backup_receipt().is_some_and(|receipt| receipt.covers(&overwrite_targets)) {
+            let reuse = match journal.reuse_backup(&overwrite_targets) {
+                Ok(reuse) => reuse,
+                Err(e) => { report.review_changed = true; report.errors.push((String::new(), e)); return report; }
+            };
+            if reuse {
                 true
             } else {
                 let backup_root = backup_base.clone();
@@ -2024,7 +2028,10 @@ async fn sync_reviewed_inner(
                             t.app_id,
                             receipt.backup_dir.display()
                         );
-                        journal.attach_backup(receipt);
+                        if let Err(e) = journal.attach_backup(receipt) {
+                            report.errors.push((String::new(), e));
+                            return report;
+                        }
                         true
                     }
                     Ok(None) => {

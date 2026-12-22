@@ -182,10 +182,93 @@ impl BacklightCurve {
         (t * 100.0) as f32
     }
 
-    /// Exact integer inverse mapping from a hardware backlight value to UI
+    /// Integer readback from a hardware backlight value to UI
     /// brightness percentage (`0..=100`).
     pub(crate) fn raw_to_percent(&self, raw: u32) -> u8 {
-        self.raw_to_percent_f32(raw).round().clamp(0.0, 100.0) as u8
+        // Integer display readback distinguishes a physically lit low-level
+        // panel from an observed off panel; never invent light for raw zero.
+        let pct=self.raw_to_percent_f32(raw).round().clamp(0.0, 100.0) as u8;
+        pct.max(u8::from(raw>0 && self.max_brightness>0))
+    }
+}
+
+// Half-open local-time windows and resume reconciliation are independent of
+// elapsed uptime: suspend, DST and crossing midnight can skip either boundary.
+mod night_clock {
+    pub(super) const fn active(minute: u16, start: u16, end: u16) -> bool {
+        let day = super::MINUTES_PER_DAY;
+        let start = start % day;
+        let span = (end % day + day - start) % day;
+        (minute % day + day - start) % day < span
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Default)]
+    pub(super) struct Resume {
+        epoch: u64,
+        awaiting_panel_clock: bool,
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    impl Resume {
+        pub(super) fn minute(
+            &mut self,
+            epoch: u64,
+            cached: u16,
+            wall: impl FnOnce() -> Option<u16>,
+        ) -> Option<u16> {
+            if epoch != self.epoch {
+                self.epoch = epoch;
+                self.awaiting_panel_clock = true;
+            }
+            let cached = cached % super::MINUTES_PER_DAY;
+            if !self.awaiting_panel_clock {
+                return Some(cached);
+            }
+            let fresh = wall().filter(|m| *m < super::MINUTES_PER_DAY)?;
+            self.awaiting_panel_clock = fresh != cached;
+            Some(fresh)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn midnight_is_half_open_even_if_sleep_skips_both_edges() {
+            let (start, end) = (22 * 60, 7 * 60);
+            for (m, want) in [
+                (start - 1, false),
+                (start, true),
+                (1439, true),
+                (0, true),
+                (end - 1, true),
+                (end, false),
+                (1441, true),
+            ] {
+                assert_eq!(active(m, start, end), want);
+            }
+            for m in 0..1440 {
+                assert!(!active(m, 0, 0));
+                assert_eq!(active(m, 60, 120), (60..120).contains(&m));
+            }
+        }
+        #[test]
+        fn a_new_wake_uses_current_wall_clock_until_the_ui_snapshot_catches_up() {
+            let mut r = Resume::default();
+            let (start, end) = (1320, 420);
+            assert_eq!(
+                r.minute(0, 1380, || panic!("no wall poll in steady state")),
+                Some(1380)
+            );
+            let mut is_night = |epoch, cached, now| {
+                r.minute(epoch, cached, || now)
+                    .map(|m| active(m, start, end))
+            };
+            assert_eq!(is_night(1, 1380, None), None);
+            assert_eq!(is_night(1, 1380, Some(480)), Some(false));
+            assert_eq!(is_night(1, 1380, Some(481)), Some(false));
+            assert_eq!(is_night(1, 481, Some(481)), Some(false));
+            assert_eq!(is_night(2, 481, Some(15)), Some(true));
+        }
     }
 }
 
@@ -241,16 +324,7 @@ impl NightModeSchedule {
     /// Returns `true` if `minute_of_day` (normalized modulo `1440`) falls inside
     /// `start_minute..end_minute`, handling midnight wrap-around cleanly.
     pub(crate) const fn is_active_at(&self, minute_of_day: u16) -> bool {
-        let minute = minute_of_day % MINUTES_PER_DAY;
-        let start = self.start_minute();
-        let end = self.end_minute();
-        if start == end {
-            false
-        } else if start < end {
-            minute >= start && minute < end
-        } else {
-            minute >= start || minute < end
-        }
+        night_clock::active(minute_of_day,self.start_minute(),self.end_minute())
     }
 
     /// Formats the schedule as `"HH:MM - HH:MM"`.
@@ -341,6 +415,19 @@ impl NightModeConfig {
 
     /// Evaluates Night Mode at `minute_of_day` (`0..1440`) and `is_hdr_active`.
     pub(crate) fn evaluate(&self, minute_of_day: u16, is_hdr_active: bool) -> NightModeEvaluation {
+        // Settings samples the wall clock on wake. QAM may still carry its
+        // pre-suspend HH:MM: don't replay that value on the next frame.
+        #[cfg(all(target_os="linux",target_arch="aarch64",not(test)))]
+        let minute_of_day=if self.enabled && self.use_schedule {
+            thread_local! {static CLOCK: std::cell::RefCell<night_clock::Resume> = Default::default();}
+            let epoch=crate::odin_resume::recovery::global_wake_epoch();
+            let fresh=CLOCK.with(|c|c.borrow_mut().minute(epoch,minute_of_day,||{
+                let (hm,_)=super::local_clock_hm();
+                super::parse_hm_to_minute_of_day(&hm)
+            }));
+            let Some(minute)=fresh else {return NightModeEvaluation{status:NightModeStatus::ScheduledInactive,notice:None};};
+            minute
+        } else {minute_of_day};
         self.evaluate_with_output(
             minute_of_day, is_hdr_active, crate::bigpicture::color_pass::live_output_hdr_active(),
         )
@@ -998,6 +1085,9 @@ mod tests {
         let curve = BacklightCurve::odin3();
         assert_eq!(curve.min_visible(), 41);
         assert_eq!(curve.percent_to_raw(0), 41);
+        assert_eq!(curve.raw_to_percent(0), 0);
+        assert_eq!(curve.raw_to_percent(1), 1);
+        assert_eq!(curve.raw_to_percent(curve.min_visible()), 1);
         assert_eq!(curve.percent_to_raw(100), ODIN3_MAX_BRIGHTNESS);
 
         let mut prev = curve.percent_to_raw(0);

@@ -888,7 +888,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
 | P06a.09 | LSFG-VK + SGSR · DLL重扫 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 信息页准确显示 `lsfg-vk.dll` 就绪并与磁盘一致，重扫受权限守卫保护 |
 | P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实屏即刻渲染 Vela 待命 / 2× FP16 / SGSR 2.0 / 120Hz 实时上报，不再卡在“连接中” |
-| P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 信息页可用，但当前没有活动游戏，未核验目标游戏身份。 |
+| P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 通过 | [Wave 21 块 D 实机回填](odin3-game-mode.zh-CN.md#wave-21-块-d-实机回填) · `aurora.wave21` 实机在活动游戏 `The Witness` 下打开 Tab 3 `Odin3`，准确识别单游戏目标 `The Witness`（跟随全局）。 |
 | P06d.03 | LSFG-VK + SGSR · 全局状态 | 通过 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · w19-01/02 实屏：SGSR 独立模式、补帧关闭、输出 1920 × 1080／原生直出，运行库等待 Vulkan 层。 |
 | P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 下方逐游戏配置区可见，但无独立配置样本或运行中游戏的状态读回。 |
 | P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · 当前等待画面，未取得运行中游戏原生帧与补帧后输出的成对读数。 |

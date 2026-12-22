@@ -1000,10 +1000,121 @@ pub enum Link {
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
+// A typed front-door command keeps the old public PauseDownload syntax intact.
+// The transfer ticket and its origin never survive a session or job replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepTransfer { owner: SteamId, app: AppId, job: u64, resume: bool }
+
+impl Command {
+    pub fn sleep_download(owner: SteamId, worker: (AppId, u64), resume: bool) -> SleepTransfer {
+        SleepTransfer { owner, app: worker.0, job: worker.1, resume }
+    }
+}
+
+#[derive(Default)]
+struct TransferOrigin {
+    worker: Option<(SteamId, AppId, u64)>,
+    origin: Option<download::PauseOrigin>,
+}
+
+impl TransferOrigin {
+    fn observe(&mut self, owner: SteamId, worker: Option<(AppId, u64)>) {
+        let next = worker.filter(|(app, job)| owner != 0 && *app != 0 && *job != 0)
+            .map(|(app, job)| (owner, app, job));
+        if next != self.worker { self.worker = next; self.origin = None; }
+    }
+
+    fn manual(&mut self, cmd: &Command) {
+        let (app, paused) = match cmd {
+            Command::PauseDownload { app_id } => (*app_id, true),
+            Command::ResumeDownload { app_id } | Command::CancelDownload { app_id } => (*app_id, false),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::CancelReviewedDownload { app_id, .. } => (*app_id, false),
+            _ => return,
+        };
+        if self.worker.is_some_and(|(_, active, _)| active == app) {
+            self.origin = paused.then_some(download::PauseOrigin::Manual);
+        }
+    }
+
+    fn control(&mut self, request: SleepTransfer) -> Option<Command> {
+        use download::PauseOrigin::Sleep;
+        if self.worker != Some((request.owner, request.app, request.job)) { return None; }
+        match (request.resume, self.origin) {
+            (false, None) => { self.origin = Some(Sleep); Some(Command::PauseDownload { app_id: request.app }) }
+            (true, Some(Sleep)) => { self.origin = None; Some(Command::ResumeDownload { app_id: request.app }) }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod sleep_transfer_origin_tests {
+    use super::*;
+
+    #[test]
+    fn manual_commands_from_any_clone_supersede_a_sleep_ticket() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let other = client.clone();
+        client.observe_transfer_worker(7, Some((12, 91)));
+        let sleep = Command::sleep_download(7, (12, 91), false);
+        let wake = Command::sleep_download(7, (12, 91), true);
+        other.send(Command::PauseDownload { app_id: 12 });
+        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        assert!(!client.send_sleep_download(sleep) && !client.send_sleep_download(wake));
+        other.send(Command::ResumeDownload { app_id: 12 });
+        assert!(matches!(rx.try_recv(), Ok(Command::ResumeDownload { app_id: 12 })));
+        assert!(client.send_sleep_download(sleep));
+        assert!(!client.send_sleep_download(sleep));
+        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        other.send(Command::PauseDownload { app_id: 12 });
+        assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 12 })));
+        assert!(!client.send_sleep_download(wake));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnected_queue_never_creates_sleep_ownership() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        client.observe_transfer_worker(4, Some((19, 50)));
+        drop(rx);
+        assert!(!client.send_sleep_download(Command::sleep_download(4, (19, 50), false)));
+        assert!(!client.send_sleep_download(Command::sleep_download(4, (19, 50), true)));
+    }
+
+    #[test]
+    fn sleep_recovers_only_once_and_never_crosses_account_or_job() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        for (owner, job) in [(4, 50), (4, 51), (5, 51)] {
+            client.observe_transfer_worker(owner, Some((19, job)));
+            let sleep = Command::sleep_download(owner, (19, job), false);
+            let wake = Command::sleep_download(owner, (19, job), true);
+            assert!(!client.send_sleep_download(wake));
+            assert!(client.send_sleep_download(sleep));
+            assert!(matches!(rx.try_recv(), Ok(Command::PauseDownload { app_id: 19 })));
+            assert!(!client.send_sleep_download(Command::sleep_download(owner + 1, (19, job), true)));
+            assert!(!client.send_sleep_download(Command::sleep_download(owner, (19, job + 1), true)));
+            assert!(client.send_sleep_download(wake));
+            assert!(matches!(rx.try_recv(), Ok(Command::ResumeDownload { app_id: 19 })));
+            assert!(!client.send_sleep_download(wake));
+            assert!(client.send_sleep_download(sleep));
+            let _ = rx.try_recv().unwrap();
+        }
+        client.observe_transfer_worker(0, None);
+        assert!(!client.send_sleep_download(Command::sleep_download(5, (19, 51), true)));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 /// Handle used to send commands to the running engine. Cheap to clone.
 #[derive(Clone)]
 pub struct Client {
     tx: ClientTx,
+    transfer_origin: Arc<std::sync::Mutex<TransferOrigin>>,
+    generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
 }
 
 #[derive(Clone)]
@@ -1019,15 +1130,47 @@ impl Client {
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = session::CloudInbox::default();
         rt.spawn(session::run(rx, sink, inbox.clone()));
-        Self { tx: ClientTx::Engine(tx, inbox) }
+        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(), generations: Default::default() }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
-        Self { tx: ClientTx::Custom(tx) }
+        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(), generations: Default::default() }
+    }
+
+    /// Event-driven mirror of the actual GUI state revision, never a polling clock.
+    pub fn observe_playing_revision(&self, owner: SteamId, revision: u64) {
+        self.generations.lock().unwrap_or_else(|e| e.into_inner()).observe(owner, revision);
+    }
+
+    /// Observe the authoritative worker ticket already supplied by the event stream.
+    pub fn observe_transfer_worker(&self, owner: SteamId, worker: Option<(AppId, u64)>) {
+        self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(owner, worker);
+    }
+
+    /// Enqueue at most once, serialized with manual input from all Client clones.
+    pub fn send_sleep_download(&self, request: SleepTransfer) -> bool {
+        let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(command) = guard.control(request) else { return false };
+        let sent = self.send_with_review(command, None);
+        if !sent { guard.origin = None; }
+        sent
     }
 
     pub fn send(&self, cmd: Command) {
+        if matches!(&cmd, Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::CancelDownload { .. }) {
+            let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
+            guard.manual(&cmd);
+            self.send_with_review(cmd, None);
+            return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(&cmd, Command::CancelReviewedDownload { .. }) {
+            let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
+            guard.manual(&cmd);
+            self.send_with_review(cmd, None);
+            return;
+        }
         self.send_with_review(cmd, None);
     }
 
@@ -1093,14 +1236,21 @@ impl Client {
         self.resolve_cloud(report, install_dir, keep_local, keep_cloud, then_launch);
     }
 
-    fn send_with_review(&self, cmd: Command, review: Option<Arc<()>>) {
+    fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
+        match &mut cmd {
+            Command::Launch { app_id, args, .. } | Command::LaunchWithoutCloud { app_id, args, .. }
+                | Command::CloudSync { app_id, then_launch: Some(args), .. } => {
+                args.generation = self.generations.lock().unwrap_or_else(|e| e.into_inner()).grant(*app_id);
+            }
+            _ => {}
+        }
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {
                 let mut queued = session::Queued::new(cmd, inbox);
                 queued.cloud_review = review;
-                let _ = tx.send(queued);
+                tx.send(queued).is_ok()
             }
-            ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
+            ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
 }

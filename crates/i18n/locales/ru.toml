@@ -5628,3 +5628,7 @@
 "{hz} Hz" = "{hz} Гц"
 "{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector} ({display}) · {scaling} · {output}"
 "{width} × {height} @ {hz} Hz" = "{width} × {height}, {hz} Гц"
+"Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy." = "Проверьте подключение, затем сверьте обе копии сохранения или отмените действие. Проверка не перезаписывает ни одну копию."
+"Review removal of local files" = "Проверить удаление локальных файлов"
+"Remove downloaded files from this device?" = "Удалить загруженные файлы с этого устройства?"
+"Missing required item IDs: {ids}" = "Идентификаторы недостающих обязательных предметов: {ids}"

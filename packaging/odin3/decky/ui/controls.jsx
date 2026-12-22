@@ -108,8 +108,31 @@ function Pad({element: Tag, base, props, children}) {
 export function Focusable(props) {
   return <Pad element="div" base="dfl-focus" props={props}>{props.children}</Pad>;
 }
+// Prune only content we can prove empty without executing plugin components.
+// Styled switch/checkbox affordances are visible even when they have no text.
+function hasContent(node) {
+  if (Array.isArray(node)) return node.some(hasContent);
+  if (typeof node === "string") return node.trim().length > 0;
+  if (typeof node === "number") return true;
+  if (!React.isValidElement(node)) return false;
+  const {type, props} = node;
+  if (props.hidden || props.style?.display === "none" || props.style?.visibility === "hidden") return false;
+  if (type === React.Fragment) return hasContent(props.children);
+  if (typeof type !== "string") return true;
+  if (type === "img") return typeof props.src === "string" && props.src.trim().length > 0;
+  if (type === "path") return typeof props.d === "string" && props.d.trim().length > 0;
+  if (type === "title" || type === "desc" || type === "defs") return false;
+  if (type === "use") return !!(props.href || props.xlinkHref);
+  if (["line", "circle", "rect", "ellipse", "polygon", "polyline", "input", "select", "canvas"].includes(type)) return true;
+  if (props.style?.backgroundImage && props.style.backgroundImage !== "none") return true;
+  return hasContent(props.children);
+}
 export function DialogButton(props) {
-  return <Pad element="button" base="DialogButton dfl-button" props={props}>{props.children}</Pad>;
+  const control = props.role === "switch" || props.role === "checkbox";
+  const content = hasContent(props.children) || control ? props.children :
+    hasContent(props.icon) ? props.icon : props["aria-label"];
+  if (!control && !hasContent(content)) return null;
+  return <Pad element="button" base="DialogButton dfl-button" props={props}>{content}</Pad>;
 }
 export function DialogButtonPrimary(props) {
   return <DialogButton {...props} className={classes("dfl-primary", props.className)}/>;
@@ -156,12 +179,13 @@ export function Field({label, description, icon, children, childrenLayout, layou
   const hints = [["A", props.onOKActionDescription], ["B", props.onCancelActionDescription],
     ["X", props.onSecondaryActionDescription], ["Y", props.onOptionsActionDescription]]
     .filter(([, hint]) => hint);
+  if (![label, description, icon, children].some(hasContent)) return null;
   return <Focusable ref={ref} {...props}
     className={classes("dfl-field", below && "dfl-below",
       childrenContainerWidth === "max" && "dfl-full-width", className)}
     data-separator={bottomSeparator} data-padding={padding} data-spacing={spacingBetweenLabelAndChild}
     data-children-width={childrenContainerWidth}>
-    {icon != null && <span className="dfl-icon">{icon}</span>}
+    {hasContent(icon) && <span className="dfl-icon">{icon}</span>}
     {(label != null || description != null) && <div className="dfl-copy">
       {label != null && <div className="dfl-label">{label}</div>}
       {description != null && <div className="dfl-description">{description}</div>}
@@ -174,8 +198,16 @@ export function Field({label, description, icon, children, childrenLayout, layou
 }
 
 export function ButtonItem({label, description, bottomSeparator, layout, childrenContainerWidth, ...props}) {
+  const content = [props.children, props.icon, props["aria-label"]].find(hasContent);
+  // Some plugins put the actionable caption in label rather than children.
+  // Move it into the button instead of keeping a blank second focus target.
+  if (!hasContent(content) && hasContent(label) && (props.onClick || props.onOKButton || props.onActivate)) {
+    return <Field {...{description, bottomSeparator, layout, childrenContainerWidth}} disabled={props.disabled}>
+      <DialogButton {...props}>{label}</DialogButton>
+    </Field>;
+  }
   return <Field {...{label, description, bottomSeparator, layout, childrenContainerWidth}} disabled={props.disabled}>
-    <DialogButton {...props}/>
+    {hasContent(content) && <DialogButton {...props}>{content}</DialogButton>}
   </Field>;
 }
 

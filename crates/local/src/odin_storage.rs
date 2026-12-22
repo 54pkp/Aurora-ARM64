@@ -26,8 +26,10 @@ pub(crate) fn remember_libraries(roots: &[PathBuf]) {
 /// now happens to be mounted just because an old game row still exists.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn scanned_library(root: &Path) -> Result<LibraryId, StorageError> {
-    LIBRARIES.read().map_err(|_| StorageError::IdentityUnknown)?
-        .iter().find(|(path, _)| path == root).map(|(_, id)| id.clone()).unwrap_or(Err(StorageError::Unavailable))
+    let id = LIBRARIES.read().map_err(|_| StorageError::IdentityUnknown)?
+        .iter().find(|(path, _)| path == root).map(|(_, id)| id.clone()).unwrap_or(Err(StorageError::Unavailable))?;
+    id.check_requested_location(root)?;
+    Ok(id)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -99,6 +101,7 @@ pub fn ensure_no_fallback_target(
     {
         return Err(StorageError::LibraryChanged);
     }
+    id.check_requested_location(requested)?;
     Ok((id, space))
 }
 
@@ -128,6 +131,21 @@ pub struct LibraryId {
 }
 
 impl LibraryId {
+    // Revalidate the *requested* removable namespace, not just its canonical path.
+    // A missing card redirected into another library is not a language-update destination.
+    fn check_requested_location(&self, requested: &Path) -> Result<(), StorageError> {
+        if !valid_root(requested) || self.root != requested {
+            return Err(StorageError::LibraryChanged);
+        }
+        if let Some(base) = ["/run/media", "/media", "/mnt"].iter().map(Path::new)
+            .find(|base| requested.starts_with(base))
+            && (!self.mount_point.starts_with(base) || self.mount_point == base
+                || !requested.starts_with(&self.mount_point) || !self.canonical.starts_with(&self.mount_point)) {
+            return Err(StorageError::LibraryChanged);
+        }
+        Ok(())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -138,6 +156,15 @@ impl LibraryId {
 
     pub fn canonical_root(&self) -> &Path {
         &self.canonical
+    }
+
+    /// A pathname alone cannot establish that rename needs no cross-volume copy.
+    /// On Btrfs, different steamapps subvolumes may even report the same mount ID.
+    pub fn shares_rename_domain(&self, other: &Self) -> bool {
+        !self.boot.is_empty() && self.boot == other.boot && self.mount != 0
+            && self.mount == other.mount && self.unique_mount.is_some() && self.unique_mount == other.unique_mount
+            && self.mount_point == other.mount_point && self.device == other.device
+            && self.apps_device.is_some() && self.apps_device == other.apps_device
     }
 
     /// Kernels without unique mount IDs can recycle a legacy mount ID.
@@ -162,6 +189,29 @@ impl LibraryId {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rename_budget_and_language_target_require_the_reviewed_volume() {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" });
+    let mount = root.join("run/media/player/Card");
+    let lib = mount.join("Library");
+    let id = LibraryId { root: lib.clone(), canonical: lib.clone(), boot: "boot".into(),
+        mount: 20, unique_mount: Some(67), session_only: false, mount_point: mount.clone(),
+        device: 17, root_inode: 1, apps_inode: 2, apps_device: Some(17) };
+    assert!(id.shares_rename_domain(&id));
+    assert!(!id.shares_rename_domain(&LibraryId { apps_device: Some(87), ..id.clone() }));
+    assert!(!id.shares_rename_domain(&LibraryId { boot: "new".into(), ..id.clone() }));
+    assert!(!id.shares_rename_domain(&LibraryId { unique_mount: Some(68), ..id.clone() }));
+    assert!(!id.shares_rename_domain(&LibraryId { apps_device: None, ..id.clone() }));
+    let legacy = LibraryId { unique_mount: None, ..id.clone() };
+    assert!(!legacy.shares_rename_domain(&legacy));
+    assert!(id.check_requested_location(&lib).is_ok());
+    assert!(id.check_requested_location(&root.join("Internal")).is_err());
+    #[cfg(unix)]
+    assert!(LibraryId { canonical: root.join("home/internal"), mount_point: root.into(), ..id }
+        .check_requested_location(&lib).is_err());
 }
 
 /// Caller must match an existing installation to its ACF (or the task's
@@ -196,7 +246,8 @@ pub fn uninstall_residue(library: &Path, app_id: u32, game: &Path) -> Result<Uni
     let apps = library.join("steamapps");
     let common = apps.join("common");
     let folder = game.file_name().ok_or(StorageError::UnsafeDirectory)?;
-    if app_id == 0 || !valid_root(library) || !valid_root(game)
+    if app_id == 0 || !folder.to_str().is_some_and(crate::is_valid_folder_name)
+        || !valid_root(library) || !valid_root(game)
         || game != common.join(folder) || game.parent() != Some(common.as_path()) {
         return Err(StorageError::UnsafeDirectory);
     }
@@ -206,14 +257,37 @@ pub fn uninstall_residue(library: &Path, app_id: u32, game: &Path) -> Result<Uni
             return Err(StorageError::UnsafeDirectory);
         }
     }
-    let present = |p: &Path| match fs::symlink_metadata(p) {
+    residue_at(&apps, &common, app_id, folder)
+}
+
+/// Check the manifest and folder relative to the exact reviewed directories, not
+/// names that could temporarily resolve on a different card between rechecks.
+#[cfg(target_os = "linux")]
+pub fn uninstall_residue_selected(selection: &LibraryId, app_id: u32, game: &Path)
+    -> Result<UninstallResidue, StorageError>
+{
+    use std::os::fd::AsRawFd;
+    let library = selection.root();
+    let pin = recheck(library, Some(selection))?;
+    let folder = game.file_name().ok_or(StorageError::UnsafeDirectory)?;
+    if app_id == 0 || !folder.to_str().is_some_and(crate::is_valid_folder_name)
+        || !valid_root(library) || game.parent() != Some(library.join("steamapps/common").as_path()) {
+        return Err(StorageError::UnsafeDirectory);
+    }
+    let fd = |f: &std::fs::File| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+    let residue = residue_at(&fd(pin.steamapps()), &fd(pin.common().ok_or(StorageError::Unavailable)?), app_id, folder)?;
+    recheck(library, Some(selection)).map(|_| residue)
+}
+
+fn residue_at(apps: &Path, common: &Path, app_id: u32, folder: &std::ffi::OsStr) -> Result<UninstallResidue, StorageError> {
+    let present = |p: &Path| match std::fs::symlink_metadata(p) {
         Ok(_) => Ok(true), // A dangling link or replacement is residue. Do not follow it.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(StorageError::Unavailable),
     };
     Ok(UninstallResidue {
         manifest: present(&apps.join(format!("appmanifest_{app_id}.acf")))?,
-        install_dir: present(game)?,
+        install_dir: present(&common.join(folder))?,
     })
 }
 

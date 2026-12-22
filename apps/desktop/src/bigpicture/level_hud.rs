@@ -149,13 +149,19 @@ impl LevelHud {
         })
     }
 
+    /// Passive projection in the exact coordinate system used for painting.
+    /// Querying this never advances, renews or focuses the HUD.
+    pub(super) fn occupied_rect(&self, screen: Rect, anchor: Align2, now: f64) -> Option<Rect> {
+        self.alive(now).then(|| level_rect(screen, anchor)).flatten()
+    }
+
     pub(super) fn paint(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
         let Some(alpha) = self.alpha(now, reduced, qam) else { return };
         let e = self.entry.unwrap();
         let (label, value, percent) = e.kind.display();
         let corner = super::system::notif_rules::live_policy().corner;
         let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-        let Some(bounds) = level_rect(ctx.content_rect(), anchor) else { return };
+        let Some(bounds) = self.occupied_rect(ctx.content_rect(), anchor, now) else { return };
         let size = bounds.size();
         let top = bounds.min;
         let (bg, fg, rail, fill) = if steam {

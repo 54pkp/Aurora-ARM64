@@ -73,6 +73,15 @@ fn deliberate(first: bool, moved: bool, activated: bool, focused: bool, clicked:
     !first && !moved && activated && (focused || clicked)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelDecision { Dismiss, StopTransfer }
+
+fn cancel_decision(first: bool, moved: bool, dismiss: bool, stop: bool, focused: bool, clicked: bool) -> Option<CancelDecision> {
+    if dismiss { Some(CancelDecision::Dismiss) }
+    else if deliberate(first, moved, stop, focused, clicked) { Some(CancelDecision::StopTransfer) }
+    else { None }
+}
+
 fn input(ui: &Ui) -> Option<Input> {
     ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL))
 }
@@ -259,9 +268,14 @@ fn transfer_rates(status: &DownloadStatus, online: bool, display: QueueVisualSta
     }
 }
 
-fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualState) -> TransferMetrics {
+// Build one receipt for progress and both speed fields. During an active
+// network transfer, disk reuse is not downloaded data: keep exactly the same
+// shown() pair as the queue. Local check/failure may still show its own bytes.
+fn transfer_sample(status: &DownloadStatus, online: bool, state: QueueVisualState) -> (u64, u64, u64, u64) {
     let (mut done, mut total) = status.shown();
-    if done == 0 {
+    let live_download = state == QueueVisualState::Active && status.phase == model::DownloadPhase::Downloading
+        && total > 0;
+    if done == 0 && !live_download {
         // Reused stage data is not network data. If no network progress is
         // available, show the real local count against its own denominator.
         if status.disk_done > 0 {
@@ -271,6 +285,12 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
         }
     }
     if total > 0 { done = done.min(total); }
+    let (wire, disk) = transfer_rates(status, online, state);
+    (done, total, wire, disk)
+}
+
+fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualState) -> TransferMetrics {
+    let (done, total, net, disk) = transfer_sample(status, online, state);
     let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
     let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
     let bytes_line = if total > 0 {
@@ -282,7 +302,6 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     };
     // Reconciliation may still publish the previous worker's network sample
     // while a local stage is checked or finished. It is never a wire rate/ETA.
-    let (net, disk) = transfer_rates(status, online, state);
     let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
     } else if state != QueueVisualState::Active || (net == 0 && disk == 0) {
@@ -463,7 +482,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         bp.focus.current = Some(back);
         ui.ctx().request_repaint();
     }
-    let back_label = t!("Back");
+    let back_label = t!("Cancel");
     let btn_w = paint::pill_width(ui, false, back_label, s)
         .max(paint::pill_width(ui, true, label, s))
         .max(layout.button_min_w)
@@ -516,12 +535,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None).1
     };
     let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    if keep.activated {
-        bp.back(f.now);
-    } else if ui.ctx().current_pass_index() == 0 && deliberate(first, bp.focus.moved, cancel.activated, focused, clicked)
-    {
-        review.send(input.as_ref(), |command| f.app.client.send(command));
-        bp.back(f.now);
+    match cancel_decision(first, bp.focus.moved, keep.activated, cancel.activated, focused, clicked) {
+        Some(CancelDecision::Dismiss) => { bp.back(f.now); }
+        Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
+            review.send(input.as_ref(), |command| f.app.client.send(command));
+            bp.back(f.now);
+        }
+        _ => {}
     }
     y - top + 116.0 * s
 }
@@ -782,6 +802,27 @@ mod tests {
         assert_eq!(local.fraction, 0.5);
         assert!(local.bytes_line.starts_with("50%"));
         assert!(failed_detail(&d).ends_with(&local.bytes_line));
+    }
+
+    #[test]
+    fn default_cancel_dismisses_even_if_a_stale_stop_arrives_on_the_same_frame() {
+        assert_eq!(cancel_decision(true,false,true,true,true,true),Some(CancelDecision::Dismiss));
+        assert_eq!(cancel_decision(true,false,false,true,true,true),None);
+        assert_eq!(cancel_decision(false,true,false,true,true,false),None);
+        assert_eq!(cancel_decision(false,false,false,true,true,false),Some(CancelDecision::StopTransfer));
+    }
+
+    #[test]
+    fn live_queue_and_detail_share_wire_progress_without_counting_reused_disk_bytes() {
+        let mut d = DownloadStatus { app_id:42, phase:Phase::Downloading, downloaded:0, download_total:20,
+            disk_done:9, disk_total:10, speed:3, disk_speed:7, ..Default::default() };
+        for n in [0, 5, 20] {
+            d.downloaded = n;
+            let (done,total,wire,disk) = transfer_sample(&d,true,QueueVisualState::Active);
+            assert_eq!((done,total), d.shown());
+            assert_eq!((wire,disk), (d.speed,d.disk_speed));
+            assert_eq!(transfer_metrics(&d,true,QueueVisualState::Active).fraction,d.fraction());
+        }
     }
 
     #[test]

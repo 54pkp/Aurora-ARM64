@@ -745,3 +745,10 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - `P09b.03` 转**通过**：Vela 0.25.1 显式确认 `set_npu_power_mode ["perf",null]` 切换性能档并恢复 `["auto",null]`，`/run/vela-npu/power/` 零写入。
 - `P06a.06–.09`、`P06d.01` 复验稳态通过：`LSFG-VK + SGSR` 原 `t.output_fps.toFixed` 遇 `null` JS 崩溃已消除，5 页签与控件完整渲染，`update_settings` 受原生权限弹窗守卫；`P09a.01–.03`、`P09b.01–.02/.04`、`D04.01/.03/.04`、`P08.01/.08`、`D03.04` 均已维持通过态。
 - 实机捕获 3 项精准根因待 Wave 22 复验：① `Odin3 NPU Power 0.1.1` `set_npu_profile` 线协议 `args` 双重包装致 `preset must be a string`；② `Wine Cellar 0.1.7` Python 3.14 `forkserver`（`import sys;` 前缀与尾部 `argv0`）触发 `loader_ancestry` `NotLoaderOwned`；③ `Armada Control 0.1.0` `sanitize_armada_initial_config` 静态兼容工具表拒收 `armada-proton`/`peanuts-direct` 触发 `Aurora 服务不可用`。
+
+## Wave 21 块 D 实机回填
+
+- 范围：Odin 3 实机基于 `aurora.wave21`（`e692b532`）执行块 D 验收核对，严守各细项原始验收定义，不虚报未达成写入/效果对照的项。
+- `P06d.02` 转**通过**：活动游戏 `The Witness` 运行中打开 `LSFG-VK + SGSR` Tab 3 `Odin3`，准确识别单游戏目标 `The Witness`（跟随全局）；`P06d.04`（独立逐游戏状态）与 `P06d.05`（原生/输出帧率对照）仍保持受阻。
+- Tab 4 `SGSR` 与 Tab 5 `帧数优化` 面板可读/渲染复验：`P06b.01`（帧数优化页显示）原已为通过；`P06b.02–.06`（Turnip 动态/sysmem/GMEM 跨插件写入、刷新率联动、校准还原）与 `P06c.01–.03`（任务列表/结束指定测试进程/清理资源取消）均超出面板渲染范围，保持受阻。
+- 既绿项复核与受阻项边界：`G07.01`、`G08.15`、`G09.08`、`S05.07` 原已为通过（本轮作为块 D 锚点补证，不重复计数）；`A04.06/.07`（独立桌面 Plasma 窗口归属与手柄持有者往返）仍缺实机往返证据，保持受阻。

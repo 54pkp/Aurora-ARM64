@@ -1950,7 +1950,7 @@ fn m4_safe_console_navigation_keeps_both_original_destinations_and_ids() {
                     assert_eq!(route, (active && confirm && selected).then_some(expected));
                 });
                 out.textures_delta.clear();
-                assert!(focus.exists(qa_id(key)));
+                assert_eq!(focus.exists(qa_id(key)), active || skin != ActiveSkin::SteamGameMode);
             }
         }
     }

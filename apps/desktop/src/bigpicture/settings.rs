@@ -246,6 +246,71 @@ struct ClockDiagSnapshot {
     checked_unix: u64,
 }
 
+struct ClockProbeReceipt {
+    diagnostic: ClockDiagSnapshot,
+    readback: Option<(bool, String)>,
+}
+
+/// The shared cache publishes a value, not a generation handle. Fence private
+/// results without synthesizing a suspend or treating a clock step as sync.
+#[derive(Default)]
+struct SettingsClockReadback {
+    epoch: Option<u64>,
+    wall_sample: Option<(Instant, u64)>,
+    generation: u64,
+    running: Option<u64>,
+    needs_probe: bool,
+    explicit: bool,
+    local: Option<(bool, String)>,
+    shared: Option<(bool, String)>,
+    before_step: Option<(bool, String)>,
+}
+
+impl SettingsClockReadback {
+    fn wall_step(&self, now: Instant, wall: Option<u64>) -> bool {
+        let (Some((at, previous)), Some(wall)) = (self.wall_sample, wall) else { return false };
+        let Some(elapsed) = now.checked_duration_since(at) else { return true };
+        previous.saturating_add(elapsed.as_secs()).abs_diff(wall) > clock_recovery::DEFAULT_CLOCK_JUMP_THRESHOLD_SECS
+    }
+
+    fn fresh_at(&self, epoch: u64, now: Instant, wall: Option<u64>) -> bool {
+        self.epoch.is_none_or(|previous| previous == epoch) && !self.wall_step(now, wall)
+    }
+
+    fn observe(&mut self, epoch: u64, now: Instant, wall: Option<u64>, shared: Option<(bool, String)>) -> bool {
+        let new_epoch = self.epoch != Some(epoch);
+        let step = !new_epoch && self.wall_step(now, wall);
+        let old_shared = self.shared.clone();
+        if new_epoch || self.before_step.as_ref() != shared.as_ref() { self.before_step = None; }
+        if step && shared == self.shared { self.before_step = shared.clone(); }
+        self.epoch = Some(epoch);
+        if let Some(wall) = wall { self.wall_sample = Some((now, wall)); }
+        self.shared = shared.filter(|value| self.before_step.as_ref() != Some(value));
+        let changed_readback = old_shared != self.shared
+            && (old_shared.is_some() || self.local.is_some() || self.running.is_some());
+        if new_epoch || step || changed_readback {
+            self.generation = self.generation.wrapping_add(1);
+            self.local = None;
+            self.needs_probe = (new_epoch || step) && self.shared.is_none();
+            return true;
+        }
+        if self.shared.is_some() { self.needs_probe = false; }
+        false
+    }
+
+    fn reserve(&mut self, explicit: bool) -> bool {
+        if self.running.is_some() || (!explicit && !self.needs_probe) { return false; }
+        self.running = Some(self.generation);
+        self.explicit = explicit;
+        self.needs_probe = false;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.running.take() == Some(self.generation)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct BluetoothProbeSnapshot {
     adapter: bluez_manager::BluetoothAdapterState,
@@ -323,9 +388,9 @@ fn display_color_parts_returns_io_failure_and_emits_one_toast() {
     assert!(actions.is_empty());
     let previous = std::fs::read(&path).unwrap();
 
-    // An existing directory at the atomic writer's temporary filename fails
+    // An existing directory at the atomic writer's next temporary filename fails
     // even as root / Administrator and never truncates the prior good config.
-    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    std::fs::create_dir(path.with_extension(format!("{}.1.tmp", std::process::id()))).unwrap();
     color.set_temperature_k(4200);
     night.enabled = true;
     let write = persist_display_color_parts(color, night);
@@ -433,11 +498,10 @@ pub struct SettingsState {
     dock_probe_at: Option<Instant>,
     dock_revision: u64,
     dock_rx: Option<std::sync::mpsc::Receiver<(u64, dock_profile::DockStateMachine, Vec<dock_profile::ExternalDisplayProbe>)>>,
-    /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`) & async diagnostic probe.
-    clock_guard: Option<clock_recovery::ClockGuard>,
-    clock_guard_loaded: bool,
+    /// Settings only borrows the recovery owner's in-memory anchor.
+    clock_readback: SettingsClockReadback,
     clock_probe: Option<(Instant, ClockDiagSnapshot)>,
-    clock_rx: Option<std::sync::mpsc::Receiver<ClockDiagSnapshot>>,
+    clock_rx: Option<std::sync::mpsc::Receiver<ClockProbeReceipt>>,
     /// Stage 2: Strictly read-only Hardware / NPU / Battery async telemetry probe.
     hw_probe: Option<(Instant, HardwareProbeSnapshot)>,
     hw_rx: Option<std::sync::mpsc::Receiver<HardwareProbeSnapshot>>,

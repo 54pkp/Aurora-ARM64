@@ -839,6 +839,35 @@ fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
+// Compositor feedback may change after the plan was built (notably on wake).
+// The drawing boundary therefore gets a final veto; this never submits CTM or
+// requests composition for a DPU direct-scanout frame.
+mod tint_guard {
+    pub(super) fn visible_alpha(
+        alpha: u8,
+        max: u8,
+        live_hdr: bool,
+        direct_scanout: bool,
+    ) -> Option<u8> {
+        (!live_hdr && !direct_scanout && alpha != 0 && max != 0).then_some(alpha.min(max))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn stale_sdr_overlay_is_vetoed_if_hdr_or_direct_scanout_started_on_resume() {
+            for hdr in [false, true] {
+                for dpu in [false, true] {
+                    let a = visible_alpha(220, 96, hdr, dpu);
+                    assert_eq!(a, (!hdr && !dpu).then_some(96));
+                }
+            }
+            assert_eq!(visible_alpha(0, 96, false, false), None);
+            assert_eq!(visible_alpha(42, 96, false, false), Some(42));
+        }
+    }
+}
+
 /// Paints the Tier 2 universal live viewport color tint on a strictly
 /// click-through `Order::Foreground` layer (`ctx.layer_painter`, zero pointer
 /// hit-testing or focus capture).
@@ -857,10 +886,8 @@ pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
     let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = *plan else {
         return;
     };
-    let safe_alpha = a.min(MAX_TIER2_TINT_ALPHA);
-    if safe_alpha == 0 {
-        return;
-    }
+    let Some(safe_alpha)=tint_guard::visible_alpha(a,MAX_TIER2_TINT_ALPHA,
+        live_output_hdr_active(),live_direct_scanout_active()) else {return;};
 
     let screen = ctx.content_rect();
     if !rect_is_finite(screen) || screen.width() <= 0.0 || screen.height() <= 0.0 {

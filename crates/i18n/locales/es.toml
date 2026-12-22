@@ -5519,3 +5519,7 @@
 "{hz} Hz" = "{hz} Hz"
 "{mode} · {connector} ({display}) · {scaling} · {output}" = "{mode} · {connector} ({display}) · {scaling} · {output}"
 "{width} × {height} @ {hz} Hz" = "{width} × {height} a {hz} Hz"
+"Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy." = "Comprueba la conexión y vuelve a comparar ambas partidas, o cancela. La comprobación no sobrescribe ninguna copia."
+"Review removal of local files" = "Revisar la eliminación de archivos locales"
+"Remove downloaded files from this device?" = "¿Eliminar los archivos descargados de este dispositivo?"
+"Missing required item IDs: {ids}" = "ID de los artículos requeridos que faltan: {ids}"

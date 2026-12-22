@@ -858,12 +858,104 @@ impl GamePluginWrappers {
     }
 }
 
+/// One grant per observed state revision. All copies share a single consumption bit.
+/// The candidate is never persisted or trusted from user options; HUD equality still
+/// requires the actual observed GameStarted revision, not merely this projection.
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchGeneration {
+    app: AppId,
+    revision: u64,
+    available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PartialEq for LaunchGeneration {
+    fn eq(&self, other: &Self) -> bool {
+        self.app == other.app && self.revision == other.revision && std::sync::Arc::ptr_eq(&self.available, &other.available)
+    }
+}
+impl Eq for LaunchGeneration {}
+
+#[derive(Default)]
+pub(crate) struct LaunchGenerations {
+    observed: Option<(model::SteamId, u64)>,
+    pending: Option<LaunchGeneration>,
+}
+
+impl LaunchGenerations {
+    pub(crate) fn observe(&mut self, owner: model::SteamId, revision: u64) {
+        let scope = (owner != 0).then_some((owner, revision));
+        if self.observed != scope {
+            if let Some(old) = self.pending.take() { old.available.store(false, std::sync::atomic::Ordering::Release); }
+            self.observed = scope;
+        }
+    }
+
+    pub(crate) fn grant(&mut self, app: AppId) -> Option<LaunchGeneration> {
+        let (_, base) = self.observed?;
+        if app == 0 { return None; }
+        // A different requested app may replace an unused proposal, but never mint
+        // a second child for a revision already stamped at spawn.
+        if self.pending.as_ref().is_some_and(|g| g.app != app
+            && g.available.swap(false, std::sync::atomic::Ordering::AcqRel)) { self.pending = None; }
+        let grant = self.pending.get_or_insert_with(|| LaunchGeneration { app, revision: base.wrapping_add(1),
+            available: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) });
+        (grant.app == app).then(|| grant.clone())
+    }
+}
+
+fn bind_launch_generation(cmd: &mut Command, app: AppId, grant: Option<&LaunchGeneration>) {
+    const KEY: &str = "AURORA_LAUNCH_REVISION";
+    // Only the child command is modified, after user options/wrappers are assembled.
+    // Strip a stale inherited or explicit value even on paths without a trustworthy grant.
+    cmd.env_remove(KEY);
+    if let Some(grant) = grant.filter(|g| g.app == app && app != 0)
+        && grant.available.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        cmd.env(KEY, grant.revision.to_string());
+    }
+}
+
+#[cfg(test)]
+mod launch_generation_tests {
+    use super::*;
+    #[test]
+    fn only_the_matching_child_gets_one_readonly_generation() {
+        let key = std::ffi::OsStr::new("AURORA_LAUNCH_REVISION");
+        let projected = |app, grant: Option<&LaunchGeneration>| {
+            let mut cmd = Command::new("synthetic-never-spawned");
+            cmd.env(key, "untrusted-launch-option");
+            bind_launch_generation(&mut cmd, app, grant);
+            cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v).map(|v| v.to_owned())
+        };
+        let parent = std::env::var_os(key);
+        let mut book = LaunchGenerations::default();
+        assert!(book.grant(3).is_none());
+        book.observe(19, 41);
+        let discarded = book.grant(80).unwrap();
+        let old = book.grant(3).unwrap();
+        assert!(projected(80, Some(&discarded)).is_none());
+        let twin = old.clone();
+        assert!(projected(4, Some(&old)).is_none());
+        assert_eq!(projected(3, Some(&old)).as_deref(), Some(std::ffi::OsStr::new("42")));
+        assert!(projected(3, Some(&twin)).is_none());
+        book.observe(19, 42);
+        let never_started = book.grant(3).unwrap();
+        book.observe(20, 43);
+        assert!(projected(3, Some(&never_started)).is_none());
+        let fresh = book.grant(3).unwrap();
+        assert_eq!(projected(3, Some(&fresh)).as_deref(), Some(std::ffi::OsStr::new("44")));
+        assert!(projected(3, None).is_none());
+        assert_eq!(std::env::var_os(key), parent);
+    }
+}
+
 /// Arguments for starting an installed game: `user` comes from the player's
 /// local Launch Options (eligible for `VAR=val` and `%command%` wrappers),
 /// while `connect` comes from an untrusted remote invite, link, or Rich
 /// Presence and is strictly validated by [`safe_connect_args`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchArgs {
+    #[serde(skip)]
+    pub(crate) generation: Option<LaunchGeneration>,
     pub user: String,
     pub connect: String,
     /// Per-game Steam Input override (`0` = default, `1` = enable, `2` = disable).
@@ -1079,6 +1171,7 @@ pub fn spawn(
     args.check_selected_copy(app.app_id, install_dir)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
@@ -1318,6 +1411,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     args.check_selected_copy(app.app_id, install_dir)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
@@ -3395,7 +3489,7 @@ pub(crate) fn run_through_host_cancellable(
         Some(mask) => tracing::info!("controllers: headless launch, native XInput slot mask {mask:#06b} (bit 0 = player 1)"),
         None => tracing::warn!("controllers: headless launch, XInputGetState unavailable"),
     }
-    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, ignore_physical_pads);
+    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, ignore_physical_pads, args.generation.as_ref());
     let child = match game {
         Ok(c) => c,
         Err(e) => {
@@ -3441,6 +3535,7 @@ fn spawn_for_host(
     account: &str,
     overlay: Option<(u16, &str)>,
     ignore_physical_pads: bool,
+    generation: Option<&LaunchGeneration>,
 ) -> Result<Child, String> {
     let opts = UserOptions::parse(user_args);
     let mut cmd = command(app, install_dir, &opts, connect, 0, user_args)?;
@@ -3461,6 +3556,7 @@ fn spawn_for_host(
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
+    bind_launch_generation(&mut cmd, app.app_id, generation);
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
