@@ -11,7 +11,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::net::{UnixDatagram, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -628,6 +628,16 @@ async fn run_once(
     result
 }
 
+// Keep the journal cursor and monotonic healing window tied to this exact
+// launch attempt. In particular, capture both before the child can modeset.
+fn spawn_with_launch_stamp<T>(spawn_child: impl FnOnce() -> io::Result<T>)
+    -> io::Result<(T, SystemTime, Instant)> {
+    let launch_since = SystemTime::now();
+    let launch_at = Instant::now();
+    let child = spawn_child()?;
+    Ok((child, launch_since, launch_at))
+}
+
 async fn run_drm_attempt(
     settings: Settings, retryable: &mut bool, started_at: &mut Option<Instant>,
     allow_self_heal: bool, reload: &mut bool,
@@ -650,7 +660,7 @@ async fn run_drm_attempt(
     } else {
         "libexec/sway"
     });
-    if !settings.headless {
+    let stopped_gamescope = if !settings.headless {
         // Settings::read already rejected occupied seats. This can only target
         // the validated login's own Gamescope, never a compositor in another seat.
         tokio::select! {
@@ -658,10 +668,10 @@ async fn run_drm_attempt(
             _ = term.recv() => return Ok(()),
             _ = intr.recv() => return Ok(()),
             _ = hup.recv() => return Ok(()),
-            _ = drm_probe::stop_own_gamescope(settings.headless) => {}
+            stopped = drm_probe::stop_own_gamescope(settings.headless) => stopped,
         }
-    }
-    if let Some(probe) = check_prelaunch_kms(settings, |_| {
+    } else { false };
+    let stale_kms = if let Some(probe) = check_prelaunch_kms(settings, |_| {
         let caps = if settings.stock { drm_probe::WlrootsResetCaps::Stock }
                    else { drm_probe::detect_wlroots_caps(&dir.join("libwlroots-0.20.so")) };
         drm_probe::wait_for_panel_ready(caps)
@@ -673,10 +683,11 @@ async fn run_drm_attempt(
             _ = hup.recv() => return Ok(()),
             report = probe => report,
         };
-        if !report.panel_modes_ready || report.kms == drm_probe::PrelaunchKms::StaleColorPipeline {
+        if !report.panel_modes_ready || report.has_stale_kms() {
             eprintln!("aurora-sway: advisory prelaunch DRM state {report:?}; verifying actual outputs after Sway startup");
         }
-    }
+        report.has_stale_kms()
+    } else { false };
     let mut cmd = Command::new(dir.join("sway"));
     cmd.arg("-c")
         .arg(config)
@@ -712,7 +723,8 @@ async fn run_drm_attempt(
             cmd.env("WLR_ODIN_SCANOUT_ROTATION", "1");
         }
     }
-    let mut sway = spawn(&mut cmd).inspect_err(|_| *retryable = true)?;
+    let (mut sway, launch_since, launch_at) = spawn_with_launch_stamp(|| spawn(&mut cmd))
+        .inspect_err(|_| *retryable = true)?;
     let mut started = false;
     let mut suppress_retries = false;
     let pid = sway.id().ok_or("missing compositor pid")?;
@@ -742,7 +754,7 @@ async fn run_drm_attempt(
                 _ = intr.recv() => return Ok(()),
                 _ = hup.recv() => return Ok(()),
                 v = sway.wait() => return Err(format!("Sway ended during hot-switch watch: {}", v?).into()),
-                event = drm_probe::watch_hot_switch_dpu_fault() => event,
+                event = drm_probe::watch_hot_switch_dpu_fault(launch_since, launch_at, stopped_gamescope, stale_kms) => event,
             };
             if let Some((fault, elapsed)) = observation {
                 suppress_retries = true;
@@ -1120,6 +1132,15 @@ async fn scanout_diag_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_stamp_predates_child_entry() {
+        let (at_entry, _, monotonic_since) = spawn_with_launch_stamp(|| Ok(Instant::now())).unwrap();
+        assert!(monotonic_since <= at_entry);
+        let ((wall_at_entry, _), wall_since, _) =
+            spawn_with_launch_stamp(|| Ok((SystemTime::now(), Instant::now()))).unwrap();
+        assert!(wall_since <= wall_at_entry);
+    }
 
     #[test]
     fn repaint_tick_budget_throttles_boundaries_and_caps_failure_backoff() {

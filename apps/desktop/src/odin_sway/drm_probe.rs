@@ -340,12 +340,12 @@ fn owned_gamescope(pid: libc::pid_t, uid: u32, sid: libc::pid_t, login: Option<u
         }))
 }
 
-pub(super) async fn stop_own_gamescope(headless: bool) {
-    if headless || virtual_session() { return; }
+pub(super) async fn stop_own_gamescope(headless: bool) -> bool {
+    if headless || virtual_session() { return false; }
     let (uid, sid) = unsafe { (libc::geteuid(), libc::getsid(0)) };
-    if sid < 0 { return; }
+    if sid < 0 { return false; }
     let login = login_session(Path::new("/proc/self"));
-    let Ok(entries) = fs::read_dir("/proc") else { return; };
+    let Ok(entries) = fs::read_dir("/proc") else { return false; };
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|v| v.parse::<libc::pid_t>().ok())
@@ -359,13 +359,22 @@ pub(super) async fn stop_own_gamescope(headless: bool) {
             candidates.push(candidate);
         }
     }
+    let mut signalled = std::collections::HashSet::new();
     graceful_stop_gamescope(&candidates, |p, sig| {
         if pinned_alive(p) && owned_gamescope(p.pid, uid, sid, login) {
             // SAFETY: only this verified process handle, no process group or numeric PID fallback.
-            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.fd.as_raw_fd(), sig,
-                                    std::ptr::null::<libc::siginfo_t>(), 0u32); }
+            if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.fd.as_raw_fd(), sig,
+                                    std::ptr::null::<libc::siginfo_t>(), 0u32) } == 0 {
+                signalled.insert(p.pid);
+            }
         }
     }, pinned_alive, tokio::time::sleep).await;
+    // A candidate, failed signal, or pidfd poll error is not a confirmed stop.
+    candidates.iter().filter(|p| signalled.contains(&p.pid)).any(|p| {
+        let mut poll = libc::pollfd { fd: p.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: this pidfd remains owned and poll references one initialized element.
+        (unsafe { libc::poll(&mut poll, 1, 0) }) == 1 && poll.revents & libc::POLLIN != 0
+    })
 }
 
 pub(super) const POST_SWITCH_DPU_WATCH_SECS: u64 = 15;
@@ -504,16 +513,45 @@ pub(super) fn reserve_dpu_self_heal(fault: HotSwitchDpuFault, elapsed: Duration)
     DpuSelfHealGuard::reserve_in(&home.join("aurora-odin"), fault, elapsed, now.as_secs())
 }
 
-/// One incremental current-boot kernel stream; no historical scan and no system writes.
-pub(super) async fn watch_hot_switch_dpu_fault() -> Option<(HotSwitchDpuFault, Duration)> {
+/// Only an observed takeover follows new records. If readiness already used
+/// that window, still scan early modeset records once instead of sleeping.
+#[derive(Debug, PartialEq, Eq)]
+enum PreclientJournal { Snapshot, Follow(Duration) }
+
+impl PreclientJournal {
+    fn plan(stopped_gamescope: bool, stale_kms: bool, elapsed: Duration) -> Self {
+        let remaining = Duration::from_secs(2).saturating_sub(elapsed);
+        if (stopped_gamescope || stale_kms) && !remaining.is_zero() {
+            Self::Follow(remaining)
+        } else {
+            Self::Snapshot
+        }
+    }
+
+    fn budget(&self) -> Duration {
+        match self { Self::Snapshot => Duration::from_secs(1), Self::Follow(left) => *left }
+    }
+
+    fn args<'a>(&self, since: &'a str) -> Vec<&'a str> {
+        let mut args = vec!["-k", "-b", "--since", since, "--lines=all", "--no-pager", "--quiet", "-o", "cat"];
+        if matches!(self, Self::Follow(_)) { args.push("--follow"); }
+        args
+    }
+}
+
+/// Both queries start at compositor launch, not at the later GET_OUTPUTS receipt.
+pub(super) async fn watch_hot_switch_dpu_fault(
+    launch_since: std::time::SystemTime, launch_at: std::time::Instant,
+    stopped_gamescope: bool, stale_kms: bool,
+) -> Option<(HotSwitchDpuFault, Duration)> {
     use tokio::io::AsyncReadExt;
     if virtual_session() { return None; }
-    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let epoch = launch_since.duration_since(std::time::UNIX_EPOCH).ok()?;
     let since = format!("@{}.{:06}", epoch.as_secs(), epoch.subsec_micros());
-    let opened = std::time::Instant::now();
-    let found = tokio::time::timeout(Duration::from_secs(POST_SWITCH_DPU_WATCH_SECS), async {
+    let plan = PreclientJournal::plan(stopped_gamescope, stale_kms, launch_at.elapsed());
+    let found = tokio::time::timeout(plan.budget(), async {
         let mut child = tokio::process::Command::new("/usr/bin/journalctl")
-            .args(["-k", "-b", "--since", &since, "--follow", "--lines=all", "--no-pager", "--quiet", "-o", "cat"])
+            .args(plan.args(&since))
             .env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
             .kill_on_drop(true).spawn().ok()?;
         let mut stdout = child.stdout.take()?;
@@ -526,7 +564,7 @@ pub(super) async fn watch_hot_switch_dpu_fault() -> Option<(HotSwitchDpuFault, D
             for &byte in &chunk[..n] {
                 if byte == b'\n' {
                     if !oversized && let Some(fault) = classify_hot_switch_dpu_fault(&String::from_utf8_lossy(&line)) {
-                        return Some((fault, opened.elapsed()));
+                        return Some((fault, launch_at.elapsed()));
                     }
                     line.clear();
                     oversized = false;
@@ -784,7 +822,8 @@ fn probe_system_kms() -> Option<ProbeReport> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PrelaunchKms {
     Unavailable,
-    NoStaleColorPipeline,
+    Clean,
+    StaleRotation,
     StaleColorPipeline,
 }
 
@@ -792,6 +831,12 @@ pub(super) enum PrelaunchKms {
 pub(super) struct PrelaunchDrmReport {
     pub(super) panel_modes_ready: bool,
     pub(super) kms: PrelaunchKms,
+}
+
+impl PrelaunchDrmReport {
+    pub(super) fn has_stale_kms(&self) -> bool {
+        matches!(self.kms, PrelaunchKms::StaleRotation | PrelaunchKms::StaleColorPipeline)
+    }
 }
 
 fn panel_has_modes(sys_drm: &Path) -> bool {
@@ -846,8 +891,10 @@ pub(super) async fn wait_for_panel_ready(caps: WlrootsResetCaps) -> PrelaunchDrm
             }
             if report.has_stale_color_pipeline() {
                 PrelaunchKms::StaleColorPipeline
+            } else if report.has_stale_rotation() {
+                PrelaunchKms::StaleRotation
             } else {
-                PrelaunchKms::NoStaleColorPipeline
+                PrelaunchKms::Clean
             }
         }
         None => PrelaunchKms::Unavailable,
@@ -1251,6 +1298,33 @@ mod tests {
         for (caps, expected) in [(Stock, "stock"), (PatchedRotationOnly, "rotation-only"),
                                  (PatchedColorPipelineReset, "reset v2")] {
             assert!(report.advisory_messages_for_caps(caps)[1].contains(expected));
+        }
+    }
+
+    #[test]
+    fn clean_boot_takes_one_snapshot_without_following() {
+        let plan = PreclientJournal::plan(false, false, Duration::from_millis(250));
+        assert_eq!(plan, PreclientJournal::Snapshot);
+        assert_eq!(plan.budget(), Duration::from_secs(1));
+        let args = plan.args("@123.654321");
+        assert!(args.windows(4).any(|v| v == ["-k", "-b", "--since", "@123.654321"]));
+        assert!(!args.contains(&"--follow"));
+    }
+
+    #[test]
+    fn takeover_or_either_stale_property_uses_only_remaining_window() {
+        for (kms, stale) in [(PrelaunchKms::Clean,false), (PrelaunchKms::Unavailable,false),
+                (PrelaunchKms::StaleRotation,true), (PrelaunchKms::StaleColorPipeline,true)] {
+            let report = PrelaunchDrmReport { panel_modes_ready: true, kms };
+            assert_eq!(report.has_stale_kms(), stale);
+            for stopped in [false, true] {
+                let plan = PreclientJournal::plan(stopped, report.has_stale_kms(), Duration::from_millis(700));
+                assert_eq!(plan.args("@123.456").contains(&"--follow"), stopped || stale);
+                if stopped || stale {
+                    assert_eq!(plan.budget(), Duration::from_millis(1300));
+                    assert_eq!(PreclientJournal::plan(stopped, stale, Duration::from_secs(2)), PreclientJournal::Snapshot);
+                }
+            }
         }
     }
 
