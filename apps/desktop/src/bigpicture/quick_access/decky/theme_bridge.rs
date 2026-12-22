@@ -300,6 +300,15 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
 
     // Standardized gamepad focus ring and scroll-margin rules for @decky/ui
     // and generic interactive elements across any third-party plugin.
+    // Share native and offscreen paint, without repositioning a virtual-only target.
+    let native_focus = ".Focusable:focus:not([data-decky-no-ring]),\n\
+        .Focusable:focus-visible:not([data-decky-no-ring]),\n\
+        [data-decky-focus]:focus:not([data-decky-no-ring]),\n\
+        [data-decky-focus]:focus-visible:not([data-decky-no-ring]),\n\
+        button:focus-visible:not([data-decky-no-ring]),\n\
+        input:focus-visible:not([data-decky-no-ring]),\n\
+        select:focus-visible:not([data-decky-no-ring]),\n\
+        [tabindex]:not([tabindex=\"-1\"]):focus-visible:not([data-decky-no-ring])";
     let _ = writeln!(
         css,
         ".Focusable,\n\
@@ -311,18 +320,14 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          \x20\x20scroll-margin-block: 1.5rem;\n\
          \x20\x20scroll-margin-inline: 1rem;\n\
          }}\n\
-         .Focusable:focus,\n\
-         .Focusable:focus-visible,\n\
-         [data-decky-focus]:focus,\n\
-         [data-decky-focus]:focus-visible,\n\
-         button:focus-visible,\n\
-         input:focus-visible,\n\
-         select:focus-visible,\n\
-         [tabindex]:not([tabindex=\"-1\"]):focus-visible {{\n\
+         [data-decky-focus]:not([data-decky-no-ring]),\n\
+         {native_focus} {{\n\
          \x20\x20outline: var(--gpFocus-Outline-Width) solid var(--gpFocus-Ring) !important;\n\
          \x20\x20outline-offset: var(--gpFocus-Outline-Offset) !important;\n\
          \x20\x20box-shadow: {focus_shadow} !important;\n\
          \x20\x20border-radius: 4px;\n\
+         }}\n\
+         {native_focus} {{\n\
          \x20\x20position: relative;\n\
          \x20\x20z-index: 1;\n\
          }}",
@@ -804,6 +809,25 @@ mod tests {
             assert!(css.contains("scroll-padding-block: 1rem"));
             assert!(css.contains("scroll-margin-block: 1.5rem"));
             assert!(css.contains("padding-block-end: calc(1rem + var(--gpFocus-Outline-Width) + var(--gpFocus-Outline-Offset))"));
+        }
+    }
+
+    #[test]
+    fn virtual_focus_gets_the_skin_ring_and_shadow_without_native_focus() {
+        for skin in [DeckySkinTheme::SteamGameMode, DeckySkinTheme::AuroraDefault] {
+            for high_contrast in [false, true] {
+                let css = DeckyVisualPrefs::new(skin, false, high_contrast, 100).render_css_variables();
+                let (selectors, body) = css.split('}').filter_map(|rule| rule.split_once('{'))
+                    .find(|(head, _)| head.split(',').any(|s| s.trim() == "[data-decky-focus]:not([data-decky-no-ring])"))
+                    .expect("virtual focus must work without :focus or :focus-visible");
+                assert!(selectors.contains(".Focusable:focus"));
+                assert!(selectors.split(',').all(|s| s.trim().ends_with(":not([data-decky-no-ring])")));
+                assert!(!body.contains("position:") && !body.contains("z-index:"));
+                assert!(body.contains("outline: var(--gpFocus-Outline-Width) solid var(--gpFocus-Ring) !important;"));
+                assert!(body.contains("outline-offset: var(--gpFocus-Outline-Offset) !important;"));
+                assert!(body.contains("box-shadow: 0 0 0"));
+                assert_balanced_braces(&css);
+            }
         }
     }
 

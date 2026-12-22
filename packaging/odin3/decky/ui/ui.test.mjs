@@ -2528,6 +2528,31 @@ test("style.css binds theme tokens on zero-specificity :where(:root) and styles 
   assert.match(css, /\.FullWidthFieldScope[\s\S]*max-width:\s*none/);
 });
 
+test("Decky row, switch, tab and neutral button focus change paint only", () => {
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const scope = ":is(.plugin-content, .dfl-layer) ";
+  const focus = ":is(:focus, [data-decky-focus], .gpfocus)";
+  const field = ".dfl-field:has(:focus, [data-decky-focus], .gpfocus)";
+  const toggle = ".dfl-toggle:not([aria-checked=true])" + focus;
+  const hover = "background-color: var(--aurora-surface-hover, #2d323d)";
+  const buttonPaint = [hover, "color: #ffffff", "border-color: var(--dfl-focus, var(--gpFocus-Ring, #1a9fff))"];
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+  for (const [selector, paint] of [
+    [field, [hover]],
+    [field + " .dfl-label", ["color: #ffffff"]],
+    [field + " .dfl-description", ["color: var(--decky-text, #dcdedf)"]],
+    [toggle, [hover, "border-color: var(--dfl-focus, #1a9fff)"]],
+    [toggle + " > span", ["background-color: #ffffff"]],
+    [".dfl-tab-row > .dfl-button" + focus, buttonPaint],
+    [".dfl-button:not(.dfl-primary):not(.dfl-danger):not(.dfl-toggle):not(.dfl-checkbox)" + focus, buttonPaint],
+  ]) {
+    // Only split the top-level rule list, not commas inside :is() or :has().
+    const rule = rules.find(([, head]) => head.trim().split(/,\s*(?=:is\(\.plugin-content,)/).includes(scope + selector));
+    assert.ok(rule, "missing scoped selector " + selector);
+    assert.deepEqual(rule[2].split(";").map(d => d.trim()).filter(Boolean).sort(), [...paint].sort(), selector);
+  }
+});
+
 test("B2 synthetic webpack module finder, findSP, ModalResult.Update and new @decky/ui components", async t => {
   const ui = setup(t);
   const {api, h, mount, document} = ui;

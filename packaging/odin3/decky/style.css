@@ -289,6 +289,29 @@
   color: var(--decky-text, var(--gpSystemLightestGrey, #dcdedf));
   box-shadow: inset 0 -3px var(--dfl-accent, var(--gpColor-Blue, #1a9fff));
 }
+/* Paint-only cues also cover pad focus without native DOM focus. */
+:is(.plugin-content, .dfl-layer) .dfl-field:has(:focus, [data-decky-focus], .gpfocus) {
+  background-color: var(--aurora-surface-hover, #2d323d);
+}
+:is(.plugin-content, .dfl-layer) .dfl-field:has(:focus, [data-decky-focus], .gpfocus) .dfl-label {
+  color: #ffffff;
+}
+:is(.plugin-content, .dfl-layer) .dfl-field:has(:focus, [data-decky-focus], .gpfocus) .dfl-description {
+  color: var(--decky-text, #dcdedf);
+}
+:is(.plugin-content, .dfl-layer) .dfl-toggle:not([aria-checked=true]):is(:focus, [data-decky-focus], .gpfocus) {
+  background-color: var(--aurora-surface-hover, #2d323d);
+  border-color: var(--dfl-focus, #1a9fff);
+}
+:is(.plugin-content, .dfl-layer) .dfl-toggle:not([aria-checked=true]):is(:focus, [data-decky-focus], .gpfocus) > span {
+  background-color: #ffffff;
+}
+:is(.plugin-content, .dfl-layer) .dfl-tab-row > .dfl-button:is(:focus, [data-decky-focus], .gpfocus),
+:is(.plugin-content, .dfl-layer) .dfl-button:not(.dfl-primary):not(.dfl-danger):not(.dfl-toggle):not(.dfl-checkbox):is(:focus, [data-decky-focus], .gpfocus) {
+  background-color: var(--aurora-surface-hover, #2d323d);
+  color: #ffffff;
+  border-color: var(--dfl-focus, var(--gpFocus-Ring, #1a9fff));
+}
 /* Plugins can remove tab-strip padding. Keep its ring inside the scroll clip. */
 :is(.plugin-content, .dfl-layer) .dfl-tab-row [role=tab][data-decky-focus] { outline-offset: -3px; }
 .plugin-content:has(.dfl-tab-row) { scroll-padding-top: 68px; }
