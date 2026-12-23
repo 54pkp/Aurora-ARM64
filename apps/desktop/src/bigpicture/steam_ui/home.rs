@@ -3081,6 +3081,123 @@ mod tests {
     }
 
     #[test]
+    fn home_long_recents_hero_follows_every_index_before_and_after_reveal() {
+        const COUNT: usize = 12;
+        const TEXTURE_BASE: u64 = 9_000;
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let template = model.carousel[0].clone();
+        // Test-only unique identities and textures. No bytes are fetched or
+        // treated as genuine artwork; the loader is confined to this context.
+        model.carousel = (0..COUNT).map(|index| {
+            let mut card = template.clone();
+            card.app_id = 4_080_010_000 + index as AppId;
+            card.focus_id = Id::unique(("home-long-recents-fixture", card.app_id));
+            card.title = format!("Long recents fixture {index}");
+            card.running = false;
+            card
+        }).collect();
+        let urls: Vec<_> = model.carousel.iter()
+            .map(|card| home_draw_fixture_hero_uri(&art::hero(card.app_id), view, screen))
+            .collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(index, url)| {
+                (url.clone(), HeroTestState::Ready(TEXTURE_BASE + index as u64))
+            }).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+
+        let initial = compute_home_carousel_layout(view, view.top(), COUNT, 0.0, 1.5);
+        assert!(initial.cards[COUNT - 1].rect.left() > view.right(),
+            "the last game must start outside the horizontal viewport");
+        let max_scroll = initial.content_width - initial.strip_rect.width();
+        assert!(max_scroll > 0.0);
+        // Alternate far-apart indices, include the non-game tail twice, and
+        // visit every game. The first frame uses the old strip position;
+        // the second must expose the selected card using the real reveal.
+        let order = [0, 11, COUNT, 1, 10, 2, 9, 3, 8, 4, 7, 5, 6, COUNT, 0];
+        assert!((0..=COUNT).all(|index| order.contains(&index)));
+        let mut now = 0.0;
+        for index in order {
+            let focus = if index == COUNT { go_to_library_id() }
+                else { model.carousel[index].focus_id };
+            for settled in [false, true] {
+                now += 1.0;
+                let state = if index == COUNT { None }
+                    else if index == 8 && !settled { Some(HeroTestState::Missing) }
+                    else if index == 10 && !settled { Some(HeroTestState::Pending) }
+                    else { Some(HeroTestState::Ready(TEXTURE_BASE + index as u64)) };
+                if let Some(state) = state {
+                    loader.assets.lock().unwrap()[index].1 = state;
+                }
+                loader.calls.lock().unwrap().clear();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(screen);
+                        bp.focus.current = Some(focus);
+                        bp.focus.begin(ui, None, false);
+                        bp.focus.moved = !settled;
+                        let (_, action) = draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                            view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                        }, &model, HomeBackdropStyle::Live, None, None);
+                        assert_eq!(action, None);
+                    },
+                );
+                out.textures_delta.clear();
+                assert_eq!(bp.focus.current, Some(focus));
+                let expected_uri = match state {
+                    Some(HeroTestState::Ready(_) | HeroTestState::Pending) => Some(urls[index].as_str()),
+                    _ => None,
+                };
+                assert_eq!(bp.home_backdrop.as_deref(), expected_uri);
+                let calls = loader.calls.lock().unwrap();
+                if index == COUNT {
+                    assert!(calls.is_empty(), "GoToLibrary has no Hero");
+                } else {
+                    assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[index]),
+                        "only the selected game's Hero may be requested");
+                }
+                let painted: Vec<_> = out.shapes.iter().filter_map(|entry| {
+                    let Shape::Mesh(mesh) = &entry.shape else { return None; };
+                    let egui::TextureId::Managed(id) = mesh.texture_id else { return None; };
+                    if !(TEXTURE_BASE..TEXTURE_BASE + COUNT as u64).contains(&id) { return None; }
+                    // Horizontal recents reveal must not shift the Hero stage.
+                    for x in [screen.left(), screen.right()] {
+                        assert!(mesh.vertices.iter().any(|v| v.pos.x == x && v.pos.y == screen.top()
+                            && v.color.a() == 184));
+                    }
+                    Some(id)
+                }).collect();
+                let expected_texture = match state {
+                    Some(HeroTestState::Ready(id)) => vec![id],
+                    _ => vec![],
+                };
+                assert_eq!(painted, expected_texture, "no stale visible Hero at index {index}");
+                if settled {
+                    let pos = bp.scroller("steam-home-carousel").pos;
+                    let actual = compute_home_carousel_layout(view, view.top(), COUNT, pos, 1.5)
+                        .cards[index].rect;
+                    assert!(view.contains_rect(actual), "focused card was not revealed: {index}");
+                    let response = ctx.read_response(focus).expect("revealed focused card");
+                    assert!((response.rect.left() - actual.left()).abs() < 0.02);
+                    assert!((response.rect.right() - actual.right()).abs() < 0.02);
+                    if index == COUNT {
+                        assert!((pos - max_scroll).abs() < 0.02);
+                    }
+                    if index == 0 { assert!(pos.abs() < 0.02); }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn home_pointer_focus_switch_never_paints_previous_hero_for_one_frame() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
