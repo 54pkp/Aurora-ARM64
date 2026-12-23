@@ -1294,7 +1294,26 @@ pub fn cmd_get_armada_property(property: ArmadaProperty) -> ArgvCommand {
     )
 }
 
+#[cfg(not(test))]
 static LAST_REQUESTED_PROFILE: AtomicU8 = AtomicU8::new(0);
+
+// The production worker and UI share the cache. Synchronous fixtures instead
+// get their own cache so parallel tests cannot overwrite each other's requests.
+#[cfg(test)]
+std::thread_local! {
+    static LAST_REQUESTED_PROFILE: AtomicU8 = const { AtomicU8::new(0) };
+}
+
+fn with_last_requested_profile<R>(access: impl FnOnce(&AtomicU8) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        access(&LAST_REQUESTED_PROFILE)
+    }
+    #[cfg(test)]
+    {
+        LAST_REQUESTED_PROFILE.with(access)
+    }
+}
 
 fn record_last_requested_profile(profile: ArmadaPowerProfile) {
     let code = match profile {
@@ -1302,14 +1321,14 @@ fn record_last_requested_profile(profile: ArmadaPowerProfile) {
         ArmadaPowerProfile::Balanced => 2,
         ArmadaPowerProfile::Performance => 3,
     };
-    LAST_REQUESTED_PROFILE.store(code, Ordering::Release);
+    with_last_requested_profile(|slot| slot.store(code, Ordering::Release));
 }
 
 /// Returns the most recently requested [`ArmadaPowerProfile`] recorded whenever
 /// [`cmd_set_profile`] was built, if any.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn last_requested_profile() -> Option<ArmadaPowerProfile> {
-    match LAST_REQUESTED_PROFILE.load(Ordering::Acquire) {
+    match with_last_requested_profile(|slot| slot.load(Ordering::Acquire)) {
         1 => Some(ArmadaPowerProfile::Eco),
         2 => Some(ArmadaPowerProfile::Balanced),
         3 => Some(ArmadaPowerProfile::Performance),
@@ -2619,6 +2638,29 @@ mod tests {
         assert_eq!(npu_probe.supply_name, None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_armada_profile_requests_are_isolated() {
+        // Prime this thread to detect accidental sharing even before a worker
+        // writes. Command construction does not execute busctl.
+        let _ = cmd_set_profile(ArmadaPowerProfile::Performance);
+        let both_written = std::sync::Barrier::new(2);
+        let check = |profile| {
+            let initial = last_requested_profile();
+            let _ = cmd_set_profile(profile);
+            both_written.wait();
+            assert_eq!(initial, None);
+            assert_eq!(last_requested_profile(), Some(profile));
+        };
+
+        std::thread::scope(|scope| {
+            let eco = scope.spawn(|| check(ArmadaPowerProfile::Eco));
+            let balanced = scope.spawn(|| check(ArmadaPowerProfile::Balanced));
+            eco.join().unwrap();
+            balanced.join().unwrap();
+        });
+        assert_eq!(last_requested_profile(), Some(ArmadaPowerProfile::Performance));
     }
 
     #[test]
