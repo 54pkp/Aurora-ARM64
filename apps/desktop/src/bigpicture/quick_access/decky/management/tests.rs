@@ -318,6 +318,15 @@ struct D0411DiskEvidence {
     backup_package_sha256: String,
 }
 
+// The pre-confirm path must preserve both plugins and both saved grants.
+#[derive(Debug, PartialEq, Eq)]
+struct D0411PrewriteEvidence {
+    state: staging::StagingState,
+    target_sha256: String,
+    sibling_sha256: String,
+    grants: Vec<grants::Entry>,
+}
+
 #[derive(Debug)]
 struct D0411RestoreEvidence {
     result: Result<staging::DiskRecovery, staging::StageError>,
@@ -443,6 +452,17 @@ impl D0411Fixture {
         plan.commit_witnessed_for_test(owner, &self.grants)
     }
 
+    fn prewrite_evidence(&self) -> D0411PrewriteEvidence {
+        let plugins = self.homebrew().join("plugins");
+        D0411PrewriteEvidence {
+            state: self.lifecycle().load_state().unwrap(),
+            target_sha256: staging::compute_package_digest(&plugins.join(D0411_DIR)).unwrap(),
+            sibling_sha256: staging::compute_package_digest(&plugins.join(D0411_SIBLING_DIR)).unwrap(),
+            grants: self.grants.0.lock().unwrap().clone(),
+        }
+    }
+
+    // This is a post-commit check: the target's old grant is now revoked.
     fn assert_sibling_unchanged(&self) {
         let state = self.lifecycle().load_state().unwrap();
         assert_eq!(state.plugins[D0411_SIBLING], self.sibling);
@@ -590,12 +610,16 @@ fn d0411_draw_stage_route(
             ui, theme: &theme, focus, clip: viewport, span: viewport.x_range(),
             y: viewport.top() + 12.0, s: 1.0, active: !protected, place: Place::Page, open_style: true,
         };
+        let owner = Some(D0411_OWNER);
+        let frame = page.prepare_frame(owner, true, rows.active, backend.available());
+        assert_eq!(frame, if protected { FrameAction::Protected } else { FrameAction::Proceed });
+        let protected_frame = frame == FrameAction::Protected;
         let rt = tokio::runtime::Handle::current();
         let output = if page.stage_review.is_some() {
-            page.show_stage_review(&mut rows, ctx.clone(), Some(D0411_OWNER), protected, backend.clone(),
-                |_| (rt, None, Vec::new()))
+            page.show_stage_review(&mut rows, ctx.clone(), owner, protected_frame, backend.clone(),
+                move |_| (rt, None, Vec::new()))
         } else if page.zip_picker.is_some() {
-            page.show_stage_zip_picker(&mut rows, ctx.clone(), protected, backend.clone(), &rt)
+            page.show_stage_zip_picker(&mut rows, ctx.clone(), protected_frame, backend.clone(), &rt)
         } else {
             None
         };
@@ -613,7 +637,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     page.open(&mut section);
     let mode = ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() };
     let root = fs::canonicalize(fixture.home.path()).unwrap();
-    let picker = ZipPicker::open_at(mode, root.clone());
+    let picker = ZipPicker::open_at(mode, root);
     let entry = picker.entries.iter().position(|item| item.name == "next.zip").unwrap();
     page.zip_picker = Some(picker);
     page.suppress = true; // The management action just opened the picker.
@@ -622,6 +646,10 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     let backend = StageBackend::Isolated(Some(fixture.clone()));
     assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
     assert!(page.stage_pending.is_none(), "opening input must not select the ZIP");
+    assert!(!page.suppress, "opening suppression must be spent before the protected-frame check");
+    assert!(d0411_draw_stage_route(page, ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(page.zip_picker.is_some() && page.stage_pending.is_none(),
+        "protected input must not pick the ZIP even after opening suppression is spent");
     assert!(matches!(
         d0411_draw_stage_route(page, ctx, &mut focus, false, backend),
         Some(Navigation::Focus(target)) if target == BACK
@@ -658,21 +686,6 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     page.stage_receipt = StageReceipt { synced: true };
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
     let mut focus = crate::bigpicture::focus::Focus::default();
-    if reply == D0411Reply::Import {
-        let before = fixture.lifecycle().load_state().unwrap();
-        focus.current = Some(qa_id(CANCEL));
-        assert!(matches!(
-            d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
-            Some(Navigation::Focus(target)) if target == BACK
-        ));
-        assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none());
-        assert!(page.suppress);
-        assert_eq!(fixture.lifecycle().load_state().unwrap(), before);
-        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
-        assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
-        fixture.assert_sibling_unchanged();
-        d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
-    }
     focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
     // The focus row cannot commit on the first paint or in a protected frame.
     assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
@@ -741,6 +754,34 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(evidence.before.backup_package_sha256, fixture.previous.sha256);
         }
     }
+}
+
+#[tokio::test]
+async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
+    let fixture = D0411Fixture::new("D0411 Fixture Cancel", D0411Reply::Import);
+    let before = fixture.prewrite_evidence();
+    assert_eq!(before.grants.len(), 2, "fixture must include target and sibling grants");
+
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    assert_eq!(fixture.prewrite_evidence(), before, "ZIP review is not a commit");
+
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.default_focus());
+    assert_eq!(focus.current, Some(qa_id(CANCEL)));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none());
+    assert!(page.suppress);
+    assert_eq!(fixture.prewrite_evidence(), before, "cancel must keep both packages and both grants");
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
