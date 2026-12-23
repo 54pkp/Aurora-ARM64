@@ -316,6 +316,49 @@ const STEAM_QAM_FADE: f32 = 16.0;
 const STEAM_QAM_REVEAL_MARGIN: f32 = 28.0;
 const STEAM_QAM_BOTTOM_SPACE: f32 = STEAM_QAM_REVEAL_MARGIN + STEAM_QAM_FADE;
 
+// Banner and row clipping already belong to the body painter. Keep the fade
+// anchored to the full viewport, masking the visible focused row band.
+fn paint_steam_qam_scroll_fades(
+    painter: &egui::Painter,
+    viewport: Rect,
+    scroll_pos: f32,
+    content_height: f32,
+    scale: f32,
+    bg: Color32,
+    focused: Option<(Rect, Place)>,
+) {
+    let paint = |painter: &egui::Painter| {
+        paint_vertical_scroll_fades(
+            painter,
+            viewport,
+            scroll_pos,
+            content_height,
+            STEAM_QAM_FADE * scale,
+            bg,
+        );
+    };
+    let visible = viewport.intersect(painter.clip_rect());
+    let Some(row) = focused
+        .filter(|(_, place)| *place == Place::Page)
+        .map(|(row, _)| visible.intersect(row))
+        .filter(|row| row.is_positive())
+    else {
+        paint(painter);
+        return;
+    };
+
+    // Do not move a gradient to a row edge: retain its original opacity at
+    // every unmasked point, and leave the normal scrolling clip untouched.
+    for clip in [
+        Rect::from_min_max(visible.min, pos2(visible.right(), row.top())),
+        Rect::from_min_max(pos2(visible.left(), row.bottom()), visible.max),
+    ] {
+        if clip.is_positive() {
+            paint(&painter.with_clip_rect(clip));
+        }
+    }
+}
+
 // Native Decky notes are not buttons. Associate their measured end with the
 // preceding action for this paint pass only, without registering a focus item.
 #[cfg(any(test, target_os = "linux"))]
@@ -1381,12 +1424,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     } else {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
-    let pinned = banner_height > 0.0 && pane_bottom - banner_top - banner_height >= 140.0 * s;
-    // The panel already excludes global chrome. The Steam inset here is for
-    // the last control and its focus ink, not a second global footer.
-    let body_top = banner_top + if pinned { banner_height } else { 0.0 };
-    let body_bottom = qam_viewport_bottom(steam_skin, pane_bottom, banner_top, body_top, s);
-    let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), body_bottom));
+    let (viewport, pinned) =
+        qam_body_viewport(content_pane, pane_bottom, banner_top, banner_height, s, steam_skin);
+    let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
     let body_ui = clipped_child(ui, viewport, body_clip);
     let mut close = header_close;
@@ -1607,13 +1647,14 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
     if steam_skin {
-        paint_vertical_scroll_fades(
+        paint_steam_qam_scroll_fades(
             body_ui.painter(),
             viewport,
             section.scroll.pos,
             height,
-            STEAM_QAM_FADE * s,
+            s,
             palette.qam_panel_bg,
+            section.focus.focused(),
         );
     }
     #[cfg(target_os = "linux")]
@@ -3173,6 +3214,26 @@ fn w30_qam_tap_drag_and_controller_follow_center_travel_not_ink_bounds() {
     let (changed, y) = w30_qam_slider_input_frame(&old_skin, &mut focus, "volume", tap, true, true, 0, no_step);
     assert_eq!(changed, Some(25), "AuroraDefault keeps its previous width and percent mapping");
     assert!((y - (232.0 + 88.0 * 1.495)).abs() < 0.01);
+}
+
+fn qam_body_viewport(
+    content_pane: Rect,
+    pane_bottom: f32,
+    banner_top: f32,
+    banner_height: f32,
+    scale: f32,
+    steam_skin: bool,
+) -> (Rect, bool) {
+    let pinned = banner_height > 0.0 && pane_bottom - banner_top - banner_height >= 140.0 * scale;
+    // The panel already excludes global chrome; the Steam inset is for the
+    // last control and its focus ink, not a second global footer.
+    let body_top = banner_top + if pinned { banner_height } else { 0.0 };
+    let body_bottom = qam_viewport_bottom(steam_skin, pane_bottom, banner_top, body_top, scale);
+    let viewport = Rect::from_min_max(
+        pos2(content_pane.left(), body_top),
+        pos2(content_pane.right(), body_bottom),
+    );
+    (viewport, pinned)
 }
 
 fn qam_viewport_bottom(steam: bool, bottom: f32, banner: f32, body: f32, s: f32) -> f32 {
@@ -5998,6 +6059,132 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
             assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
                 pane_bottom - default_qam_footer(pane_bottom - view.top(), s));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn plan_a_pinned_qam_fades_keep_focused_edge_rows_readable() {
+    use super::steam_skin_switch::ActiveSkin;
+
+    const COUNT: usize = 12;
+    for (s, screen_size) in [(1.0, vec2(1280.0, 800.0)), (1.5, vec2(1920.0, 1080.0))] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), screen_size);
+        let layout = rail::compute_qam_layout(screen, s, 1.0, true);
+        let pane_bottom = layout.viewport.bottom();
+        let banner_top = qam_banner_top(layout.viewport.top(), pane_bottom, s, true);
+        let (view, pinned) =
+            qam_body_viewport(layout.content_pane, pane_bottom, banner_top, 208.0 * s, s, true);
+        assert!(pinned);
+        assert!((view.top() - banner_top - 208.0 * s).abs() < 0.01);
+        let clip = view.intersect(layout.bounds);
+        let theme = Theme::daylight();
+        let key = qa_id("plan-a-scroll-fade-row");
+        let first = key.with(0usize);
+        let last = key.with(COUNT - 1);
+        let frame = |state: &mut SectionState, selected: Id| {
+            let mut focused = Rect::NOTHING;
+            let mut height = 0.0;
+            let mut last_end = 0.0;
+            let mut pos = 0.0;
+            let out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let body = clipped_child(ui, view, clip);
+                    let pos_before_scroll = state.scroll.pos;
+                    pos = pos_before_scroll;
+                    state.focus.begin(&body, None, false);
+                    state.focus.redirect_direction(selected);
+                    let top = view.top() - pos_before_scroll;
+                    let mut rows = DrawerRows {
+                        ui: &body,
+                        theme: &theme,
+                        focus: &mut state.focus,
+                        clip,
+                        span: Rangef::new(view.left() + 24.0 * s, view.right() - 24.0 * s),
+                        y: top + 6.0 * s,
+                        s,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    for i in 0..COUNT {
+                        let rect = rows.next_rect(48.0);
+                        let _ = qa_tile(&mut rows, key.with(i), rect);
+                        last_end = rect.bottom() - top;
+                    }
+                    height = rows.y - top + STEAM_QAM_BOTTOM_SPACE * s;
+                    focused = state.focus.focused().expect("registered focus").0;
+                    paint_steam_qam_scroll_fades(
+                        body.painter(),
+                        view,
+                        pos_before_scroll,
+                        height,
+                        s,
+                        Color32::from_rgb(17, 33, 51),
+                        state.focus.focused(),
+                    );
+                    state.focus.end(&[selected], selected);
+                    state.reveal_steam_row(view, height, s, false, None);
+                    scroll_body(&body, &state.focus, &mut state.scroll, view, height, 0.0, true);
+                },
+            );
+            let fades: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                if !matches!(&shape.shape, egui::Shape::Mesh(_)) {
+                    return None;
+                }
+                let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
+                painted.is_positive().then_some(painted)
+            }).collect();
+            assert!(!fades.is_empty(), "the other edge still fades at {pos}");
+            for fade in fades {
+                assert!(clip.expand(0.01).contains_rect(fade));
+                assert!(!fade.intersect(focused).is_positive(), "fade covered focus at {pos}");
+            }
+            (focused, last_end)
+        };
+
+        let mut opened = QuickAccess::new(0.0, Section::Performance);
+        let state = &mut opened.sections[Section::Performance.index()];
+        let (initial, last_end) = frame(state, first);
+        assert!(clip.contains_rect(initial));
+        assert_eq!(state.scroll.pos, 0.0);
+
+        let enter_last = last_end - view.height() + 4.0 * s;
+        state.scroll.pos = enter_last;
+        state.scroll.target = enter_last;
+        let (last_in_fade, _) = frame(state, last);
+        assert!(clip.contains_rect(last_in_fade));
+        assert!(last_in_fade.bottom() > clip.bottom() - STEAM_QAM_FADE * s);
+        let (revealed_last, _) = frame(state, last);
+        assert!(revealed_last.bottom() <= clip.bottom() - STEAM_QAM_FADE * s);
+
+        // A manually scrolled-off row still clips; selecting the first row
+        // again reveals it. At the last few pixels only its fade is masked.
+        state.scroll.pos = 32.0 * s;
+        state.scroll.target = 32.0 * s;
+        let (cropped, _) = frame(state, first);
+        assert!(cropped.top() < clip.top() && cropped.intersect(clip).is_positive());
+        state.scroll.pos = 4.0 * s;
+        state.scroll.target = 4.0 * s;
+        let (returning_first, _) = frame(state, first);
+        assert!(clip.contains_rect(returning_first));
+        assert!(returning_first.top() < clip.top() + STEAM_QAM_FADE * s);
+        assert_eq!(state.scroll.pos, 0.0);
+        assert_eq!(frame(state, first).0, initial);
+
+        state.scroll.pos = enter_last;
+        state.scroll.target = enter_last;
+        let _ = frame(state, last);
+        assert!(state.scroll.pos > 0.0);
+
+        let mut reopened = QuickAccess::new(1.0, Section::Performance);
+        let state = &mut reopened.sections[Section::Performance.index()];
+        assert_eq!(frame(state, first).0, initial);
+        assert_eq!(state.scroll.pos, 0.0);
     }
 }
 
