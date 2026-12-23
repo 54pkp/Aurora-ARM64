@@ -913,7 +913,12 @@ pub(super) mod rail {
             );
             let Some(i) = slot.entry.section() else {
                 if slot.entry == steam_theme_nav::RailEntry::Divider {
-                    steam_skin_settings::paint_settings_rail_divider(&np, r, nav_scale);
+                    steam_skin_settings::paint_settings_rail_divider(
+                        &np,
+                        r,
+                        nav_scale,
+                        reference_rail_icons.then_some(f.view.width()),
+                    );
                 } else if let Some(names) = slot.entry.unavailable_label() {
                     paint_unavailable_settings_category(&np, r, names, nav_scale, f.view.width());
                 }

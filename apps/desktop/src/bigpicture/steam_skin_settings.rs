@@ -236,10 +236,15 @@ pub(super) fn display_rows_viewport(view: Rect, content_x: f32, width: f32, rows
     Rect::from_min_max(pos2(left, top), pos2(right, bottom))
 }
 
+// PageListItem uses the full viewport for its horizontal CSS padding.
+fn rail_label_inset(rail_width: f32, viewport_width: f32, scale: f32) -> f32 {
+    (12.0 * scale + 0.014 * viewport_width.max(0.0)).min(rail_width * 0.22)
+}
+
 /// PageListItem contents scale around 12% horizontally, but not the hit area.
 /// CSS viewport units use the full page width, not the rail width or physical DPI.
 pub(super) fn rail_label_metrics(rect: Rect, viewport_w: f32, s: f32, hot: bool) -> (f32, f32, f32) {
-    let inset = (12.0 * s + 0.014 * viewport_w.max(0.0)).min(rect.width() * 0.22);
+    let inset = rail_label_inset(rect.width(), viewport_w, s);
     let origin = rect.width() * 0.12;
     let zoom = if hot { 1.1 } else { 1.0 };
     let x = |offset: f32| rect.left() + origin + (offset - origin) * zoom;
@@ -421,14 +426,23 @@ pub(super) fn paint_settings_rail_row(
     }
 }
 
-/// Paint-only separator between observed Settings categories. o-76 uses
-/// y=410..412 and x=50..406 at the reference scale, with the rail color outside.
-pub(super) fn paint_settings_rail_divider(p: &Painter, rect: Rect, scale: f32) {
+/// Paint-only separator between Settings groups. The launcher reference
+/// (qa-dsh45) aligns both ends to the unzoomed row's horizontal padding.
+/// Other Steam Settings variants keep the previous o-76 geometry.
+pub(super) fn paint_settings_rail_divider(
+    p: &Painter,
+    rect: Rect,
+    scale: f32,
+    launcher_viewport_width: Option<f32>,
+) {
     if !rect_is_finite(rect) || !rect.is_positive() || !rect.intersects(p.clip_rect()) {
         return;
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let inset = (26.0 * s).min(rect.width() * 0.19);
+    let inset = launcher_viewport_width.map_or_else(
+        || (26.0 * s).min(rect.width() * 0.19),
+        |width| rail_label_inset(rect.width(), width, s),
+    );
     let h = s.max(1.0).min(rect.height());
     let line = Rect::from_min_max(
         pos2(rect.left() + inset, rect.center().y - h * 0.5),
@@ -1107,7 +1121,7 @@ mod tests {
         let gap = Rect::from_min_size(pos2(0.0, 396.0), vec2(456.0, 30.4));
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui| paint_settings_rail_divider(ui.painter(), gap, 1.9),
+            |ui| paint_settings_rail_divider(ui.painter(), gap, 1.9, None),
         );
         out.textures_delta.clear();
         let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -1119,6 +1133,36 @@ mod tests {
         assert!((ink[0].rect.right() - 406.0).abs() < 1.0);
         assert!((ink[0].rect.center().y - 411.0).abs() < 1.0);
         assert_eq!(ink[0].fill, SpPalette::FIELD_SEPARATOR);
+    }
+
+    #[test]
+    fn launcher_settings_dividers_align_to_unzoomed_page_padding() {
+        let ctx = egui::Context::default();
+        // qa-dsh45 System/Display/Keyboard share the same unscrolled
+        // 270.5 CSS px rail and separator samples (x=44..339 at 1.42 DPR).
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 761.0) * scale);
+            for (top, height) in [(208.0, 17.0), (561.0, 16.5)] {
+                let gap = Rect::from_min_size(pos2(0.0, top * scale), vec2(270.5, height) * scale);
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_settings_rail_divider(ui.painter(), gap, scale, Some(screen.width())),
+                );
+                out.textures_delta.clear();
+                let rulers: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(shape) if shape.rect.intersects(gap) => Some(shape),
+                    _ => None,
+                }).collect();
+                assert_eq!(rulers.len(), 1);
+                let rule = rulers[0];
+                let expected = 30.942 * scale;
+                assert!((rule.rect.left() - expected).abs() < 0.01);
+                assert!((gap.right() - rule.rect.right() - expected).abs() < 0.01);
+                assert!((rule.rect.center().y - gap.center().y).abs() < 0.01);
+                assert_eq!(rule.fill, SpPalette::FIELD_SEPARATOR);
+                assert!(gap.contains_rect(rule.rect));
+            }
+        }
     }
 
     #[test]
