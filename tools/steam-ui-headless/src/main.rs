@@ -1,7 +1,7 @@
 use aurora_steam_ui_headless::{RenderOnly, Scene};
 use std::{env, error::Error, fs::OpenOptions, path::PathBuf};
 
-const USAGE: &str = "usage: aurora-steam-ui-headless [home-chrome|home-header|home-footer|home-footer-wash] OUTPUT.png (fresh file)";
+const USAGE: &str = "usage: aurora-steam-ui-headless [home-chrome|home-header|home-footer|home-footer-wash|home-search|home-status|home-lower-tabs|home-recents|home-recents-tail|library-chrome|detail-chrome|settings-chrome] OUTPUT.png (fresh file)";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;

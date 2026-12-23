@@ -47,6 +47,7 @@ fn is_high_contrast_ctx(ctx: &egui::Context) -> bool {
 }
 
 include!("chrome_geometry.rs");
+include!("capsule_fallback_paint.rs");
 
 fn sanitize_rect(rect: Rect) -> Rect {
     let min_x = if rect.min.x.is_finite() { rect.min.x } else { 0.0 };
@@ -661,9 +662,7 @@ fn paint_capsule_card(
         };
         p.add(drop.as_shape(shown, cr));
     } else {
-        // Settled neighbours need a soft silhouette, not a tessellated blur perimeter.
-        p.rect_filled(shown.translate(vec2(0.0, 5.0 * s)).expand(3.0 * s), cr, Color32::from_black_alpha(26));
-        p.rect_filled(shown.translate(vec2(0.0, 3.0 * s)).expand(s), cr, Color32::from_black_alpha(52));
+        paint_capsule_resting_shadow(p, shown, cr, s);
     }
 
     // 3. Capsule artwork or its gradient placeholder, never both.
@@ -679,8 +678,7 @@ fn paint_capsule_card(
         _ => w::paint_cover_first(ui, shown, urls, cr),
     };
     if !loaded {
-        p.rect_filled(shown, cr, SpPalette::GREYNEUTRAL_6);
-        w::gradient(p, shown, SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_3, false);
+        paint_unloaded_capsule_background(p, shown, cr);
         placeholder(p, shown);
     }
 
@@ -694,7 +692,7 @@ fn paint_capsule_card(
     let edge = if let Some(ppp) = quiet_ppp {
         Stroke::new(width.min(1.0 / ppp), Color32::from_rgba_unmultiplied(6, 10, 14, 46))
     } else {
-        Stroke::new(width, Color32::from_rgba_unmultiplied(6, 10, 14, 115))
+        capsule_default_keyline(width)
     };
     p.rect_stroke(shown, cr, edge, StrokeKind::Inside);
 

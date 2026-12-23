@@ -313,6 +313,72 @@ mod tests {
     }
 
     #[test]
+    fn fixture_numeric_status_font_has_digits_percent_and_clock() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(scene::fixture_fonts());
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
+                let font = egui::FontId::monospace(18.0);
+                assert!(fonts.has_glyphs(&font, "0123456789%:"));
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn new_chrome_scenes_are_distinct_and_keep_body_unpainted() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let base = gate.capture(Scene::HomeChrome).unwrap();
+        for scene in [
+            Scene::HomeSearch,
+            Scene::HomeStatus,
+            Scene::HomeLowerTabs,
+            Scene::LibraryChrome,
+            Scene::DetailChrome,
+            Scene::SettingsChrome,
+        ] {
+            assert_eq!(Scene::from_name(scene.name()), Some(scene));
+            let frame = gate.capture(scene).unwrap();
+            assert_ne!(frame.rgba, base.rgba, "{}", scene.name());
+            assert!(
+                frame.rgba[60 * WIDTH * 4..(HEIGHT - 60) * WIDTH * 4]
+                    .chunks_exact(4)
+                    .all(|p| p == CLEAR),
+                "{}",
+                scene.name()
+            );
+        }
+        let search = gate.capture(Scene::HomeSearch).unwrap();
+        // Real focused Home search is white at the left edge; its actual status area stays distinct.
+        assert!(pixel(&search.rgba, 1, 30)[0] > 210);
+        assert!(pixel(&search.rgba, WIDTH - 1, 30)[0] < 210);
+    }
+
+    #[test]
+    fn shared_recents_geometry_and_unloaded_paint_have_visible_tail_and_bounded_chrome() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let first = gate.capture(Scene::HomeRecents).unwrap();
+        let tail = gate.capture(Scene::HomeRecentsTail).unwrap();
+        assert_eq!(first.rgba[..60 * WIDTH * 4], tail.rgba[..60 * WIDTH * 4]);
+        assert_eq!(
+            first.rgba[(HEIGHT - 60) * WIDTH * 4..],
+            tail.rgba[(HEIGHT - 60) * WIDTH * 4..]
+        );
+        assert_ne!(
+            first.rgba[60 * WIDTH * 4..(HEIGHT - 60) * WIDTH * 4],
+            tail.rgba[60 * WIDTH * 4..(HEIGHT - 60) * WIDTH * 4]
+        );
+        // A substantial emitted body is required; a blank chrome-only capture cannot pass.
+        for frame in [first, tail] {
+            let modified = frame.rgba[60 * WIDTH * 4..(HEIGHT - 60) * WIDTH * 4]
+                .chunks_exact(4)
+                .filter(|p| *p != CLEAR)
+                .count();
+            assert!(modified > 100_000);
+        }
+    }
+
+    #[test]
     fn clipping_and_shared_edges_blend_once() {
         let mut mesh = egui::Mesh::default();
         let red = Color32::from_rgba_premultiplied(128, 0, 0, 128);
