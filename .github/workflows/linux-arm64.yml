@@ -619,7 +619,7 @@ jobs:
             launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
             same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \
             community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
-            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts:: \
+            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts:: session::w44_held_entry_tests:: \
             recheck_only_forgets check_path_distinguishes disappeared_native_game proton_architecture_runtime_command \
             cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change \
             definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
