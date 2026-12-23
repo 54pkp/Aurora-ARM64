@@ -573,27 +573,39 @@ async fn d0411_collect(page: &mut Management, frame: u64) -> &'static str {
     }).await.expect("isolated stage operation did not return")
 }
 
-fn d0411_draw_review(
-    page: &mut Management, ctx: &egui::Context, focus: &mut crate::bigpicture::focus::Focus, press: bool,
-) -> controls::Decision {
+fn d0411_draw_stage_route(
+    page: &mut Management,
+    ctx: &egui::Context,
+    focus: &mut crate::bigpicture::focus::Focus,
+    protected: bool,
+    backend: StageBackend,
+) -> Option<Navigation> {
     use crate::bigpicture::focus::Place;
     let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
     let theme = ui::Theme::default();
-    let mut decision = controls::Decision::Wait;
+    let mut navigation = None;
     let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-        focus.begin_drawer(ui, None, press, |_| false, true);
+        focus.begin_drawer(ui, None, true, |_| false, true);
         let mut rows = DrawerRows {
             ui, theme: &theme, focus, clip: viewport, span: viewport.x_range(),
-            y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+            y: viewport.top() + 12.0, s: 1.0, active: !protected, place: Place::Page, open_style: true,
         };
-        let output = page.stage_review.as_mut().unwrap().show(&mut rows);
+        let rt = tokio::runtime::Handle::current();
+        let output = if page.stage_review.is_some() {
+            page.show_stage_review(&mut rows, ctx.clone(), Some(D0411_OWNER), protected, backend.clone(),
+                |_| (rt, None, Vec::new()))
+        } else if page.zip_picker.is_some() {
+            page.show_stage_zip_picker(&mut rows, ctx.clone(), protected, backend.clone(), &rt)
+        } else {
+            None
+        };
         if ctx.current_pass_index() == 0 {
-            decision = output;
+            navigation = output;
         }
     });
     // This headless test has no renderer to consume egui texture updates.
     frame_output.textures_delta.clear();
-    decision
+    navigation
 }
 
 async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
@@ -602,14 +614,19 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     let mode = ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() };
     let root = fs::canonicalize(fixture.home.path()).unwrap();
     let picker = ZipPicker::open_at(mode, root.clone());
-    let entry = picker.entries.iter().find(|item| item.name == "next.zip").unwrap();
-    let (zip, selection) = picker.select_file(entry).unwrap();
-    assert_eq!(zip, root.join("next.zip"));
+    let entry = picker.entries.iter().position(|item| item.name == "next.zip").unwrap();
     page.zip_picker = Some(picker);
-    page.launch_stage_zip(
-        &tokio::runtime::Handle::current(), ctx.clone(), zip, selection,
-        StageBackend::Isolated(Some(fixture.clone())),
-    );
+    page.suppress = true; // The management action just opened the picker.
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(entry));
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(page.stage_pending.is_none(), "opening input must not select the ZIP");
+    assert!(matches!(
+        d0411_draw_stage_route(page, ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.stage_pending.as_ref().is_some_and(|job| !job.writing));
     assert_eq!(d0411_collect(page, ctx.cumulative_frame_nr()).await, CANCEL);
     assert!(page.zip_picker.is_none());
     let preview = page.stage_review.as_ref().unwrap().plan.preview();
@@ -618,8 +635,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert!(!preview.target.root && preview.will_create_backup);
 }
 
-async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
-    let fixture = D0411Fixture::new(name, reply);
+fn d0411_ui_context() -> egui::Context {
     let ctx = egui::Context::default();
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -629,24 +645,47 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
         fonts.families.insert(font.family, fallback.clone());
     }
     ctx.set_fonts(fonts);
+    ctx
+}
+
+async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
+    let fixture = D0411Fixture::new(name, reply);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
     let mut page = Management::default();
     // A previous successful sync leaves synced=true; a terminal failed-upgrade
     // reply must not retain that stale success receipt.
     page.stage_receipt = StageReceipt { synced: true };
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
-    let review = page.stage_review.as_ref().unwrap();
     let mut focus = crate::bigpicture::focus::Focus::default();
-    focus.current = Some(review.confirm_id);
-    // Even if A reaches the confirm row, the first paint cannot commit the plan.
-    assert_eq!(d0411_draw_review(&mut page, &ctx, &mut focus, true), controls::Decision::Wait);
+    if reply == D0411Reply::Import {
+        let before = fixture.lifecycle().load_state().unwrap();
+        focus.current = Some(qa_id(CANCEL));
+        assert!(matches!(
+            d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+            Some(Navigation::Focus(target)) if target == BACK
+        ));
+        assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none());
+        assert!(page.suppress);
+        assert_eq!(fixture.lifecycle().load_state().unwrap(), before);
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+        fixture.assert_sibling_unchanged();
+        d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    }
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    // The focus row cannot commit on the first paint or in a protected frame.
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
     assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[name].active, fixture.previous);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
-    assert_eq!(d0411_draw_review(&mut page, &ctx, &mut focus, true), controls::Decision::Confirm);
-    let plan = page.stage_review.take().unwrap().plan;
-    page.launch_stage_commit(
-        ctx.clone(), Some(D0411_OWNER), plan, StageBackend::Isolated(Some(fixture.clone())),
-        |_| (tokio::runtime::Handle::current(), None, Vec::new()),
-    );
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.stage_review.is_none());
+    assert!(page.stage_pending.as_ref().is_some_and(|job| job.writing));
     assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
     assert!(plugin_is_quarantined(name) && !plugin_can_load(name));
@@ -728,7 +767,7 @@ async fn d0411_zip_stale_generation_and_wrong_backup_do_not_restore_disk() {
 #[tokio::test]
 async fn d0411_isolated_stage_never_falls_back_when_configuration_is_missing() {
     let fixture = D0411Fixture::new("D0411 Fixture Missing", D0411Reply::AckOnly);
-    let ctx = egui::Context::default();
+    let ctx = d0411_ui_context();
     let mut page = Management::default();
     let mut section = SectionState::default();
     page.open(&mut section);

@@ -2073,6 +2073,92 @@ impl Management {
         FrameAction::Proceed
     }
 
+    // The management page owns the route; only its live callers choose Live.
+    // Offline coverage substitutes the isolated backend, not the row decisions.
+    fn show_stage_review(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        ctx: egui::Context,
+        owner: Option<u64>,
+        protected: bool,
+        backend: StageBackend,
+        inputs: impl FnOnce(&egui::Context) -> (tokio::runtime::Handle, Option<model::AppId>, Vec<String>),
+    ) -> Option<Navigation> {
+        let outcome = self.stage_review.as_mut()?.show(rows);
+        if protected {
+            return None;
+        }
+        match outcome {
+            controls::Decision::Wait => None,
+            controls::Decision::Cancel => {
+                self.stage_review = None;
+                self.suppress = true;
+                Some(Navigation::Focus(BACK))
+            }
+            controls::Decision::Confirm => {
+                let review = self.stage_review.take()?;
+                self.launch_stage_commit(ctx, owner, review.plan, backend, inputs);
+                Some(Navigation::Focus(BACK))
+            }
+        }
+    }
+
+    fn show_stage_zip_picker(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        ctx: egui::Context,
+        protected: bool,
+        backend: StageBackend,
+        rt: &tokio::runtime::Handle,
+    ) -> Option<Navigation> {
+        let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
+        if rows.button(qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
+            return Some(Navigation::Back);
+        }
+        rows.heading(t!("Select plugin ZIP package"));
+        let mut next_dir: Option<PathBuf> = None;
+        let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
+        if let Some(picker) = &self.zip_picker {
+            if let ZipPickerMode::Upgrade { plugin_name } = &picker.mode {
+                rows.note(plugin_name);
+            }
+            rows.note(&picker.current_dir.display().to_string());
+            if picker.current_dir != picker.home_root
+                && let Some(parent) = picker.current_dir.parent()
+                && parent.starts_with(picker.home_root.as_path())
+                && rows.button(qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                && !blocked
+            {
+                next_dir = Some(parent.to_path_buf());
+            }
+            for (idx, entry) in picker.entries.iter().enumerate() {
+                let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
+                if rows.button(qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
+                    && !blocked
+                {
+                    if entry.is_dir {
+                        next_dir = Some(entry.path.clone());
+                    } else if let Some(selection) = picker.select_file(entry) {
+                        picked = Some(selection);
+                    }
+                }
+            }
+        }
+        if let Some(dir) = next_dir
+            && let Some(picker) = &mut self.zip_picker
+        {
+            picker.navigate_to(dir);
+            self.suppress = true;
+            ctx.request_repaint();
+            return Some(Navigation::Focus(BACK));
+        }
+        if let Some((zip_path, mode)) = picked {
+            self.launch_stage_zip(rt, ctx, zip_path, mode, backend);
+            return Some(Navigation::Focus(BACK));
+        }
+        None
+    }
+
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>) -> Option<Navigation> {
         if !self.is_open() {
             return None;
@@ -2214,27 +2300,11 @@ impl Management {
         if !protected && self.notice == Notice::Start && !self.has_in_flight() {
             self.launch(f, ctx.clone(), None);
         }
-        if let Some(review) = &mut self.stage_review {
-            let outcome = review.show(rows);
-            if protected {
-                return None;
-            }
-            return match outcome {
-                controls::Decision::Wait => None,
-                controls::Decision::Cancel => {
-                    self.stage_review = None;
-                    self.suppress = true;
-                    Some(Navigation::Focus(BACK))
-                }
-                controls::Decision::Confirm => {
-                    let review = self.stage_review.take()?;
-                    self.launch_stage_commit(ctx, owner, review.plan, StageBackend::Live, |ctx| {
-                        let active_app = active_app_for(f, ctx);
-                        (f.app._rt.handle().clone(), active_app, f.app.prefs.decky_plugin_order.clone())
-                    });
-                    Some(Navigation::Focus(BACK))
-                }
-            };
+        if self.stage_review.is_some() {
+            return self.show_stage_review(rows, ctx, owner, protected, StageBackend::Live, |ctx| {
+                let active_app = active_app_for(f, ctx);
+                (f.app._rt.handle().clone(), active_app, f.app.prefs.decky_plugin_order.clone())
+            });
         }
         if let Some(review) = &mut self.review {
             let outcome = review.show(rows, self.catalog.as_ref(), self.selected.and_then(Selection::runtime));
@@ -2288,52 +2358,7 @@ impl Management {
             };
         }
         if self.zip_picker.is_some() {
-            let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-            if rows.button(qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
-                return Some(Navigation::Back);
-            }
-            rows.heading(t!("Select plugin ZIP package"));
-            let mut next_dir: Option<PathBuf> = None;
-            let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
-            if let Some(picker) = &self.zip_picker {
-                if let ZipPickerMode::Upgrade { plugin_name } = &picker.mode {
-                    rows.note(plugin_name);
-                }
-                rows.note(&picker.current_dir.display().to_string());
-                if picker.current_dir != picker.home_root
-                    && let Some(parent) = picker.current_dir.parent()
-                    && parent.starts_with(picker.home_root.as_path())
-                    && rows.button(qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
-                    && !blocked
-                {
-                    next_dir = Some(parent.to_path_buf());
-                }
-                for (idx, entry) in picker.entries.iter().enumerate() {
-                    let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
-                    if rows.button(qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
-                        && !blocked
-                    {
-                        if entry.is_dir {
-                            next_dir = Some(entry.path.clone());
-                        } else if let Some(selection) = picker.select_file(entry) {
-                            picked = Some(selection);
-                        }
-                    }
-                }
-            }
-            if let Some(dir) = next_dir
-                && let Some(picker) = &mut self.zip_picker
-            {
-                picker.navigate_to(dir);
-                self.suppress = true;
-                ctx.request_repaint();
-                return Some(Navigation::Focus(BACK));
-            }
-            if let Some((zip_path, mode)) = picked {
-                self.launch_stage_zip(f.app._rt.handle(), ctx, zip_path, mode, StageBackend::Live);
-                return Some(Navigation::Focus(BACK));
-            }
-            return None;
+            return self.show_stage_zip_picker(rows, ctx, protected, StageBackend::Live, f.app._rt.handle());
         }
         if self.store.open {
             if !protected
