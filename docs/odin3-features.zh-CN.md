@@ -860,13 +860,13 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04a.05 | Armada Store · 应用替换 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
 | P04a.06 | Armada Store · 批量更新 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
 | P04a.07 | Armada Store · 任务取消 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P04a.08 | Armada Store · 失败重试不重复安装 | 未测 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P04a.08 | Armada Store · 失败重试不重复安装 | 未测 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh25 实机 BLOCKED：无安全失败安装样本，未安装/卸载/替换/重试（非 PASS/FAIL） |
 | P04b.01 | Armada Store · 创建应用快捷方式 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.02 | Armada Store · 启动指定应用 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.03 | Armada Store · 应用退出 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.04 | Armada Store · 移除后保留用户条目 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
-| P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh25 实机 BLOCKED：Store 原装面板 root 权限提示反复，一次确认超时，未稳定进入可操作菜单；未触发 reload，Decky PID 1976 未变（非 PASS/FAIL） |
+| P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh25 实机 BLOCKED：无已核实隔离可运行 Store 条目/真实启动结束回执，未点切换桌面（非 PASS/FAIL） |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.02 | Wine Cellar · 工具管理服务连接 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `NotLoaderOwned` 彻底消除，`aurora-decky-bridge: declared local bridge prepared/open/verify_backend declaration="wine-cellar-0.1.7-local-read" outcome="verified"`，`127.0.0.1:8887` WebSocket 实连成功 |
 | P05a.03 | Wine Cellar · 读取设置 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行「允许本次打开期间」后经 `127.0.0.1:8887` WebSocket 实收 4 次 `UpdateState`，`< Wine Cellar` 管理页展示真实状态与 `Dashboard / ProtonGE / Luxtorp / Installed` 无红字报错 |
@@ -935,12 +935,12 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09a.04 | Vela · 实际切换模型 | 受阻 | [Wave 18–19](odin3-game-mode.zh-CN.md#wave-1819-实机回填) · Vela 0.25.1 系统页已到 check_npu_update [3600] 授权提示；更新检查不等于模型切换，仍缺真实游戏中的模型与输出读回。 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.06 | Vela · 快速网格 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 只读渲染快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标 `Tunic.exe`，零写入 |
-| P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09a.08 | Vela · 实际NPU超分 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09a.09 | Vela · 实际补帧 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09a.10 | Vela · 全局暂停恢复 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09a.11 | Vela · 重置 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh23 实机 BLOCKED：Vela 0.25.1 无字面「精确模式」UI（仅 FSR4/Fast 低延迟），未打开 Vela 面板/无 exact 日志（非 PASS/FAIL） |
+| P09a.08 | Vela · 实际NPU超分 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh23 实机 BLOCKED：WS 直调 apply_npu_sr 回执 ok，但 TUNIC 无 VELA_NPUSR/libVkLayer_VELA*、diag loaded_graphs=[] total_jobs=0；非 UI 入口不能算 PASS |
+| P09a.09 | Vela · 实际补帧 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh23 实机 BLOCKED：仅只读 fg=false，未 apply（非 PASS/FAIL） |
+| P09a.10 | Vela · 全局暂停恢复 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh24 实机 BLOCKED：已打开真 Vela 面板（Home 上下文无游戏→无控件；TUNIC 后 F2 为 in-game layer QAM 不写 QA state）；未执行暂停/恢复（非 PASS/FAIL） |
+| P09a.11 | Vela · 重置 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh24 实机 BLOCKED：已打开真 Vela 面板但无目标游戏配置，未执行重置（非 PASS/FAIL） |
+| P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh24 实机 BLOCKED：已打开真 Vela 面板但无目标窗口控件，未执行 window_fix（非 PASS/FAIL） |
 | P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.03 | Vela · 功耗切换联动 | 通过 | [Wave 20 块 C 实机大考](odin3-game-mode.zh-CN.md#wave-20-块-c-实机大考) · `aurora.wave20` 实机显式确认 Vela `set_npu_power_mode ["perf",null]` 切换性能档并还原 `["auto",null]`，全程 `/run/vela-npu/power/` 零写入。 |
