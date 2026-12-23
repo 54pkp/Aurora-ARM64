@@ -5,6 +5,8 @@ use i18n::t;
 use ui::{icons, widgets as w};
 
 use super::super::super::{
+    focus::{Dir, Focus},
+    input::Press,
     paint,
     steam_skin::{SpPalette, SpTypography},
     steam_skin_panels::{SteamSkinPalette, paint_qam_focused_surface},
@@ -339,11 +341,89 @@ fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
     label + value + 12.0 * scale <= available
 }
 
+/// Native centered preset browser. The provider supplies the current value;
+/// browsing never returns a selection to the profile or hardware writer.
+#[derive(Default)]
+pub(crate) struct PresetPreview {
+    checked: Option<usize>,
+    focus: Focus,
+    dir: Option<Dir>,
+    confirm: bool,
+}
+
+impl PresetPreview {
+    pub(crate) fn open(&mut self, checked: usize) {
+        *self = Self { checked: Some(checked), ..Default::default() };
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn input(&mut self, press: Press) {
+        match press {
+            Press::Move(dir @ (Dir::Up | Dir::Down)) => {
+                self.dir = Some(dir);
+                self.confirm = false;
+            }
+            Press::A => self.confirm = self.dir.is_none(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn draw(&mut self, ui: &Ui, screen: Rect, scale: f32, presets: [&str; 3]) -> bool {
+        let Some(checked) = self.checked else { return false; };
+        let [eco, balanced, performance] = presets;
+        let options = [eco, balanced, performance, t!("Cancel")];
+        self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
+        let outcome = primitives::sp_dropdown_overlay(
+            ui, &mut self.focus, screen, t!("Read-only"), &options, checked, scale,
+        );
+        // Pressing A on a preset never silently substitutes for an explicit
+        // change. Only the separate Cancel option or outside/Back dismisses.
+        if matches!(outcome, primitives::SpDropdownOutcome::Selected(3) | primitives::SpDropdownOutcome::Cancelled) {
+            self.dismiss();
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn preset_browser_only_dismisses_and_does_not_change_the_checked_preset() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024., 640.));
+        let mut menu = PresetPreview::default();
+        menu.open(1);
+        let frame = |menu: &mut PresetPreview, input: Option<Press>| {
+            if let Some(input) = input {
+                menu.input(input);
+            }
+            let mut closed = false;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                closed = menu.draw(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]);
+            });
+            closed
+        };
+        assert!(!frame(&mut menu, None));
+        assert!(!frame(&mut menu, Some(Press::Move(Dir::Down))));
+        assert!(!frame(&mut menu, Some(Press::A)));
+        assert_eq!(menu.checked, Some(1));
+        assert!(!frame(&mut menu, Some(Press::Move(Dir::Down))));
+        assert!(frame(&mut menu, Some(Press::A)));
+        assert!(!menu.is_open());
+    }
 
     #[test]
     fn wave35a_localized_label_fits_before_elision_without_shrinking_short_labels() {

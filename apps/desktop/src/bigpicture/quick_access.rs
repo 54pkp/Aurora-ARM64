@@ -587,6 +587,7 @@ impl QuickAccess {
             self.controls.reset_app_volume();
         }
         self.perf_status.leave();
+        self.perf_profile.preset_preview.dismiss();
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
         }
@@ -736,6 +737,7 @@ impl QuickAccess {
             }
         }
         if !self.help_active && self.section == Section::Performance {
+            self.perf_profile.preset_preview.dismiss();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.color.clear_check();
             self.perf_status.leave();
@@ -876,6 +878,26 @@ impl QuickAccess {
             }
             // Keep this gate latched through paint. Odin calls input for
             // each edge separately; an A after B must not reach the shelf.
+            return;
+        }
+        // The centered preset preview owns its own input. A following B in
+        // the same drain must not close the QAM or activate its old focus item.
+        if self.perf_profile.preset_preview.is_open() {
+            self.pending = PendingInput::default();
+            for &(press, _) in presses {
+                match press {
+                    Press::QuickAccess => {
+                        self.close(now);
+                        break;
+                    }
+                    Press::B => {
+                        self.perf_profile.preset_preview.dismiss();
+                        self.block_navigation_activation();
+                        break;
+                    }
+                    press => self.perf_profile.preset_preview.input(press),
+                }
+            }
             return;
         }
         if self.protect_decky {
@@ -1170,6 +1192,26 @@ fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Durat
     (retired_this_frame && !layer).then_some(Duration::from_millis(16))
 }
 
+#[test]
+fn preset_preview_back_leaves_drawer_and_blocks_same_drain_confirm() {
+    let mut drawer = QuickAccess::new(1.0, Section::Performance);
+    drawer.steam_mode = true;
+    let row = qa_id("perf-armada-profile");
+    drawer.sections[Section::Performance.index()].focus.current = Some(row);
+    drawer.sections[Section::Performance.index()].scroll.pos = 116.0;
+    drawer.perf_profile.preset_preview.open(1);
+    drawer.input(&[(Press::Move(Dir::Down), false), (Press::A, false), (Press::Rb, false)], 2.0);
+    assert!(drawer.perf_profile.preset_preview.is_open());
+    assert_eq!(drawer.section, Section::Performance);
+    assert!(drawer.pending.dir.is_none() && !drawer.pending.press);
+    drawer.input(&[(Press::B, false)], 2.1);
+    drawer.input(&[(Press::A, false)], 2.1);
+    assert!(!drawer.perf_profile.preset_preview.is_open());
+    assert!(drawer.closing.is_none() && !drawer.pending.press);
+    assert_eq!(drawer.active_focus().current, Some(row));
+    assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 116.0);
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn p08_receipt_frame_shield_protects_individually_dispatched_suffix_edges() {
@@ -1277,13 +1319,23 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
     }
-    if outside && drawer.dismiss_outside(now, focused, editing) {
+    let allow_preset_preview = steam_skin && focused && bp.active && !editing
+        && !drawer.protect_decky && !drawer.help_active && drawer.section == Section::Performance
+        && drawer.closing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none();
+    if !allow_preset_preview {
+        drawer.perf_profile.preset_preview.dismiss();
+    }
+    let preset_preview_open = drawer.perf_profile.preset_preview.is_open();
+    if outside && !preset_preview_open && drawer.dismiss_outside(now, focused, editing) {
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
         ui.ctx().request_repaint();
     }
-    let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
+    let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
+        && drawer.closing.is_none() && !preset_preview_open;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
@@ -1761,6 +1813,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             }
         }
         drawer.receipt_text_shield = false;
+    }
+    if allow_preset_preview && drawer.closing.is_none() && drawer.perf_profile.preset_preview.is_open() {
+        let labels = super::system::armada_power::ArmadaPowerProfile::ALL
+            .map(|preset| preset.label(i18n::language()));
+        if drawer.perf_profile.preset_preview.draw(ui, screen, s, labels) {
+            drawer.block_navigation_activation();
+        }
+    } else {
+        drawer.perf_profile.preset_preview.dismiss();
     }
     bp.quick_access = Some(drawer);
 }
@@ -2362,6 +2423,77 @@ fn qa_choice(
         step.for_item(item, activated)
     } else {
         0
+    }
+}
+
+// Only the old discrete controller/click steps are returned. A decorative
+// notch rail does not add a new drag-to-write path for performance profiles.
+fn qa_steam_perf_notches(
+    rows: &mut DrawerRows<'_>, step: Step, item: Id, label: &str,
+    value: &str, fraction: f32, ticks: Option<&[&str]>,
+) -> i32 {
+    let ticks = ticks.filter(|labels| {
+        let s = rows.s;
+        let bleed = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+        let width = rows.span.span() + bleed * 2.0;
+        let stride = (width - 32.0 * s).max(0.0) / labels.len().saturating_sub(1).max(1) as f32;
+        let font = w::font_medium(10.0 * s);
+        width >= 180.0 * s && labels.iter().enumerate().all(|(i, text)| {
+            // The end labels are centered only 16pt from the clip edge.
+            let within_row = if i == 0 || i + 1 == labels.len() { 32.0 * s } else { 48.0 * s };
+            paint::text_width(rows.ui.painter(), text, font.clone()) <= (stride * 0.85).min(within_row)
+        })
+    });
+    let rect = steam_qam_field_rect(rows, if ticks.is_some() { 76.0 } else { 64.0 });
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    rows.focus.mark_steppable(item);
+    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+    let _ = paint_steam_sp_slider_row(
+        rows.ui.painter(), rect, None, ticks, label, value, fraction, hit.focused,
+        rows.s, &SteamSkinPalette::steam_deck_dark(), QamSliderRail::Standard,
+    );
+    if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
+        step.for_item(item, hit.activated)
+    } else {
+        0
+    }
+}
+
+fn qa_perf_reset(rows: &mut DrawerRows<'_>, has_override: bool) -> bool {
+    let label = t!("Reset profile");
+    if has_override {
+        return qa_button(rows, qa_id("perf-profile-reset"), icons::RESTORE, label, "", false);
+    }
+    if is_steam_skin(rows.ui.ctx()) {
+        // At defaults the footer remains visible but is not a focus target
+        // or a second write path. AuroraDefault keeps its old omitted row.
+        let rect = steam_qam_field_rect(rows, 48.0);
+        let painter = rows.ui.painter();
+        steam_skin_panels::paint_qam_field_surface(painter, rect, false, rows.s);
+        steam_skin_panels::paint_action_contents(
+            painter, rect, icons::RESTORE, label, "", rows.s,
+            SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_11,
+        );
+    }
+    false
+}
+
+fn qa_steam_perf_preset(rows: &mut DrawerRows<'_>, step: Step, label: &str, value: &str) -> (i32, bool) {
+    let item = qa_id("perf-armada-profile");
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    rows.focus.mark_steppable(item);
+    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+    steam_skin_panels::paint_qam_action_row(
+        rows.ui.painter(), rect, icons::LIGHTNING, label,
+        &format!("{value}  {}", icons::CARET_DOWN), hit.focused, false, rows.s,
+        &SteamSkinPalette::steam_deck_dark(),
+    );
+    if rows.active && rect.intersect(rows.clip).is_positive() {
+        let delta = step.for_item(item, false);
+        (delta, delta == 0 && hit.activated)
+    } else {
+        (0, false)
     }
 }
 
@@ -6322,6 +6454,53 @@ fn plan_a_pinned_qam_fades_keep_focused_edge_rows_readable() {
         let state = &mut reopened.sections[Section::Performance.index()];
         assert_eq!(frame(state, first).0, initial);
         assert_eq!(state.scroll.pos, 0.0);
+    }
+}
+
+#[test]
+fn steam_performance_reset_at_scroll_bottom_is_visible_and_only_active_for_an_override() {
+    use super::steam_skin_switch::ActiveSkin;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let view = Rect::from_min_size(pos2(905.0, 250.0), vec2(350.0, 420.0));
+    let id = qa_id("perf-profile-reset");
+    let theme = Theme::daylight();
+    let mut section = SectionState::default();
+    for frame in 0..3 {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let body = clipped_child(ui, view, view);
+            section.focus.current = Some(id);
+            section.focus.begin(&body, None, false);
+            let origin = view.top() - section.scroll.pos;
+            let mut rows = DrawerRows {
+                ui: &body, theme: &theme, focus: &mut section.focus, clip: view,
+                span: Rangef::new(view.left() + 20.0, view.right() - 20.0),
+                y: origin + 570.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+            };
+            let has_override = frame != 2;
+            assert!(!qa_perf_reset(&mut rows, has_override), "rendering is not a reset");
+            assert_eq!(rows.focus.exists(id), has_override);
+            let height = rows.y - origin + STEAM_QAM_BOTTOM_SPACE;
+            if has_override {
+                let (rect, place) = section.focus.focused().expect("registered reset");
+                assert!(matches!(place, Place::Page));
+                if frame == 0 {
+                    assert!(rect.top() >= view.bottom());
+                } else {
+                    assert!(view.contains_rect(rect) && rect.bottom() <= view.bottom() - STEAM_QAM_FADE);
+                }
+                section.reveal_steam_row(view, height, 1.0, false, None);
+                scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
+            }
+        });
+        if frame == 2 {
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
+                if t.galley.text() == t!("Reset profile"))), "read-only footer remains visible");
+        }
+        out.textures_delta.clear();
     }
 }
 
