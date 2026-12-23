@@ -1012,6 +1012,61 @@ mod tests {
     }
 
     #[test]
+    fn p08_category_only_filter_preserves_members_selection_and_import_plan() {
+        let visible = BTreeSet::from([10, 20, 30, 40]);
+        let inputs = [
+            CandidateInput {
+                name: "DX12".into(),
+                category: Some("API".into()),
+                appids: vec![10, 20],
+            },
+            CandidateInput {
+                name: "Proton".into(),
+                category: Some("Runtime".into()),
+                appids: vec![30, 40],
+            },
+        ];
+        let mut preview =
+            ManualPreview::new(718, Some(718), "Tech Collections", &visible, &[], &inputs).unwrap();
+        assert_eq!(preview.clone().commit_plan(718, &[]), Err(PreviewError::NothingSelected));
+
+        // A manual selection must survive even when its row is hidden.
+        let selected_id = preview.candidates()[0].id.clone();
+        assert!(preview.set_selected(&selected_id, true));
+        let original_rows = preview.candidates().to_vec();
+        let original_summary = preview.summary();
+        assert_eq!(original_summary.total_candidates, 2);
+        assert_eq!(original_summary.selected_candidates, 1);
+        let original_plan = preview.clone().commit_plan(718, &[]).unwrap();
+        assert_eq!(original_plan.collections.len(), 1);
+        assert_eq!(original_plan.collections[0].name, "DX12");
+        assert_eq!(original_plan.collections[0].appids, BTreeSet::from([10, 20]));
+
+        let cases: [(Option<&str>, &[&str]); 4] = [
+            (None, &["DX12", "Proton"]),
+            (Some("api"), &["DX12"]),
+            (Some("Runtime"), &["Proton"]),
+            (None, &["DX12", "Proton"]),
+        ];
+        for (category, expected_names) in cases {
+            preview.set_filter(PreviewFilter {
+                category: category.map(str::to_owned),
+                ..Default::default() // Empty query, no member threshold or duplicate filter.
+            });
+            let visible_names: Vec<_> =
+                preview.filtered_candidates().iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(visible_names.as_slice(), expected_names, "{category:?}");
+            assert_eq!(
+                preview.summary(),
+                PreviewSummary { visible_candidates: expected_names.len(), ..original_summary },
+                "{category:?}",
+            );
+            assert_eq!(preview.candidates(), original_rows.as_slice(), "{category:?}");
+            assert_eq!(preview.clone().commit_plan(718, &[]).unwrap(), original_plan, "{category:?}");
+        }
+    }
+
+    #[test]
     fn manual_preview_enforces_duplicate_import_protection_and_double_commit_guard() {
         let visible = BTreeSet::from([10, 20, 30]);
         let existing = vec![ExistingCollection {
