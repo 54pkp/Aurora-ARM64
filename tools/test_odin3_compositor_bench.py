@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from bisect import bisect_right
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -294,7 +295,7 @@ class CompareAndRubricTests(unittest.TestCase):
         scenario: str = "idle",
         hz: float = 120.0,
         duration_s: float = 30.0,
-        source: str = "frametime_log",
+        source: str = "drm_vblank_ioctl",
         count: int = 3600,
         game: str | None = None,
         game_samples: int = 300,
@@ -331,7 +332,7 @@ class CompareAndRubricTests(unittest.TestCase):
             },
             "frametime": {
                 "source": source,
-                "semantics": "fb_change" if source == "planes_fb_changes" else "present",
+                "semantics": "fb_change" if source == "planes_fb_changes" else "vblank",
                 "span_s": duration_s,
                 "count": count,
                 "p50_ms": p50,
@@ -468,26 +469,51 @@ class CompareAndRubricTests(unittest.TestCase):
 
     def _collect_csv_report(
         self, root: Path, compositor: str, column: str, span_s: int,
-        *, process_seen: bool = True,
+        *, process_seen: bool = True, isolated_tail: bool = False,
+        observed_span_s: int | None = None, transport: str = "csv",
     ) -> Path:
-        csv_path = root / f"{compositor}.csv"
-        count = 120 * span_s
-        csv_path.write_text(
-            column + "\n" + "\n".join(str(i * 1_000_000_000 // 120) for i in range(count + 1)),
-            encoding="utf-8",
+        path = root / f"{compositor}.{transport}"
+        second = 1_000_000_000
+        start, end = 100 * second, 130 * second
+        frames = [start + i * second // 120 for i in range(120 * span_s + 1)]
+        if isolated_tail:
+            frames.append(end)
+        text = (
+            column + "\n" + "\n".join(map(str, frames)) if transport == "csv"
+            else "\n".join(f"{column}={ns}" for ns in frames)
         )
+        path.write_text(text, encoding="utf-8")
+        coverage_args = []
+        if observed_span_s is not None:
+            # An independent observer can see every frame even when the export
+            # omits rows, or see zero new frames while its heartbeats continue.
+            seen = [start + i * second // 120 for i in range(120 * observed_span_s + 1)]
+            if isolated_tail and observed_span_s < 30:
+                seen.append(end)
+            beats = [start - second // 2, *range(start, end + 1, second), end + second // 2]
+            coverage_path = root / f"{compositor}.coverage.json"
+            coverage_path.write_text(json.dumps({
+                "clock": "CLOCK_MONOTONIC", "boot_id": "test-boot", "source": transport,
+                "semantics": "present", "heartbeats": [[ns, bisect_right(seen, ns), 0] for ns in beats],
+            }), encoding="utf-8")
+            coverage_args = ["--frametime-coverage", str(coverage_path)]
         out_path = root / f"{compositor}.json"
         # Stub the whole observation window; don't poll the host or wait 30 seconds.
         with mock.patch.object(
-            bench.time, "monotonic", side_effect=[100.0, 100.0, 130.0, 130.0]
-        ), mock.patch.object(bench, "_poll_planes_bin", return_value=[]), mock.patch.object(
+            bench.time, "monotonic", side_effect=[100.0, 130.0]
+        ), mock.patch.object(bench.time, "monotonic_ns", side_effect=[start, end]), mock.patch.object(
+            bench.time, "sleep"
+        ), mock.patch.object(bench, "_running_boot_id", return_value="test-boot"), mock.patch.object(
+            bench, "_poll_planes_bin", return_value=[]
+        ), mock.patch.object(
             bench, "_poll_ps", return_value="TUNIC 12.0 1024" if process_seen else ""
         ):
             self.assertEqual(
                 bench.main([
                     "--collect", "--compositor", compositor, "--scenario", "tunic",
                     "--game-proc", "TUNIC", "--seconds", "30",
-                    "--frametime-csv", str(csv_path),
+                    "--frametime-csv" if transport == "csv" else "--frametime-log", str(path),
+                    *coverage_args,
                     "--battery-uevent", str(root / "missing-uevent"),
                     "--thermal-root", str(root / "missing-thermal"), "--out", str(out_path),
                 ]),
@@ -547,6 +573,88 @@ class CompareAndRubricTests(unittest.TestCase):
             # Even if both clips are equally short, report metadata cannot make them whole runs.
             a["frametime"] = b["frametime"].copy()
             self._assert_incomparable([a, b], "frametime.span_s 2 s outside duration_s 30 s")
+
+    def test_short_csv_with_isolated_tail_displays_but_cannot_rank_without_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [
+                self._collect_csv_report(root, "full", "presented_ns", 30),
+                self._collect_csv_report(root, "tailed-clip", "presented_ns", 2, isolated_tail=True),
+            ]
+            a, b = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+            self.assertEqual(a["duration_s"], b["duration_s"])
+            self.assertEqual(b["frametime"]["span_s"], 30.0)
+            self.assertEqual(b["frametime"]["count"], 241)
+            self.assertEqual(b["frametime"]["max_ms"], 28000.0)
+            self.assertAlmostEqual(b["frametime"]["drop_pct"], 100 / 241)
+            self._assert_incomparable([a, b], "verified continuous same-window frametime coverage")
+            self._assert_incomparable([a, a], "verified continuous same-window frametime coverage")
+            self.assertIn("tailed-clip", bench.compare_reports_markdown([a, b]))
+
+    def test_complete_imports_rank_with_matching_continuous_same_window_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for transport in ("csv", "frametime_log"):
+                with self.subTest(transport=transport):
+                    paths = [
+                        self._collect_csv_report(root, name, "presented_ns", 30,
+                                                 observed_span_s=30, transport=transport)
+                        for name in ("a", "b")
+                    ]
+                    reports = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+                    self.assertEqual([r["frametime"]["count"] for r in reports], [3600, 3600])
+                    self.assertTrue(all("coverage" in r["frametime"] for r in reports))
+                    reports[0]["power"]["avg_power_w"] = 4.0
+                    reports[1]["power"]["avg_power_w"] = 6.0
+                    self.assertIs(bench.rank_reports(reports)["winner"], reports[0])
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        self.assertEqual(bench.main(["--compare", *(str(path) for path in paths)]), 0)
+                    self.assertNotIn("Incomparable", stdout.getvalue())
+                    self.assertIn("**Ranking:**", stdout.getvalue())
+
+    def test_same_long_gap_is_eligible_only_if_observer_confirms_no_frames_were_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            specs = [("complete", 30, False, 30), ("lost", 2, True, 30), ("stalled", 2, True, 2)]
+            paths = [
+                self._collect_csv_report(root, name, "presented_ns", span,
+                                         isolated_tail=tail, observed_span_s=observed)
+                for name, span, tail, observed in specs
+            ]
+            full, lost, stalled = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+            self.assertNotIn("coverage", lost["frametime"])
+            self.assertEqual(lost["frametime"]["max_ms"], stalled["frametime"]["max_ms"])
+            self.assertEqual(stalled["frametime"]["max_ms"], 28000.0)
+            self.assertEqual(stalled["frametime"]["dropped_frames"], 1)
+            self._assert_incomparable([full, lost], "verified continuous same-window frametime coverage")
+            self.assertNotEqual(bench.rank_reports([full, stalled])["deciding_tier"], "Incomparable")
+
+    def test_malformed_stale_or_inconsistent_import_coverage_does_not_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._collect_csv_report(Path(tmp), "full", "presented_ns", 30, observed_span_s=30)
+            raw = path.read_text(encoding="utf-8")
+            a = json.loads(raw)
+            for failure in ("wrong_boot", "wrong_window", "missed_heartbeat", "lost_event",
+                            "boolean_count", "modified_stats"):
+                with self.subTest(failure=failure):
+                    b = json.loads(raw)
+                    ft = b["frametime"]
+                    capture = ft["coverage"]["capture"]
+                    beats = capture["heartbeats"]
+                    if failure == "wrong_boot":
+                        capture["boot_id"] = "stale-boot"
+                    elif failure == "wrong_window":
+                        b["collection_window"]["end_ns"] += 1_000_000_000
+                    elif failure == "missed_heartbeat":
+                        del beats[10]
+                    elif failure == "lost_event":
+                        beats[10][2] = 1
+                    elif failure == "boolean_count":
+                        beats[0][1] = False
+                    else:
+                        ft["p99_ms"] += 1.0
+                    self._assert_incomparable([a, b], "verified continuous same-window frametime coverage")
 
     def test_spans_must_match_even_when_both_approximately_cover_their_run(self) -> None:
         a = self._make_report("sway", duration_s=30.0)
@@ -920,8 +1028,8 @@ class CompareFrametimeTieBreakTests(unittest.TestCase):
             "duration_s": 30.0,
             "scanout": {"direct_scanout_pct": direct_pct},
             "frametime": {
-                "source": "frametime_log",
-                "semantics": "present",
+                "source": "drm_vblank_ioctl",
+                "semantics": "vblank",
                 "span_s": 30.0,
                 "count": count,
                 "p50_ms": p50,

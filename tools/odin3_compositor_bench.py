@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
@@ -69,6 +70,8 @@ _NATIVE_FRAME_SEMANTICS = {
     "planes_fb_changes": "fb_change",
 }
 _IMPORTED_FRAME_SOURCES = {"csv", "frametime_log"}
+_CAPTURE_CLOCK = "CLOCK_MONOTONIC"
+_MAX_CAPTURE_HEARTBEAT_NS = 1_000_000_000
 
 # Linux DRM WAIT_VBLANK ioctl constants (<drm/drm.h>, <asm-generic/ioctl.h>).
 DRM_IOCTL_BASE = ord("d")
@@ -1095,6 +1098,74 @@ def _summarize_proc_samples(
     }
 
 
+def _running_boot_id() -> str:
+    return _read_frametime_input("/proc/sys/kernel/random/boot_id").strip()
+
+
+def _covered_import_timestamps(
+    evidence: Any, window: Any, source: str, semantics: str | None,
+) -> list[int] | None:
+    """Check independently captured heartbeat counts against the actual frame stream.
+
+    The capture sidecar has clock, boot_id, source, semantics and heartbeats.
+    Heartbeats are [monotonic_ns, cumulative_source_events, cumulative_lost_events]
+    recorded independently of frame arrival, at most one second apart. The first
+    heartbeat precedes the first frame and starts at zero; the last follows the
+    telemetry window. Count source events up through the heartbeat's time, not
+    merely rows written. A live heartbeat can have zero new frames. Do not
+    generate this evidence from exported CSV/log rows or from their span.
+    This checks consistency of evidence from a trusted capture process; it is
+    not authentication of arbitrary user-supplied reports.
+    """
+    if not isinstance(evidence, dict) or not isinstance(window, dict):
+        return None
+    capture = evidence.get("capture")
+    samples = evidence.get("timestamps_ns")
+    if not isinstance(capture, dict) or not isinstance(samples, list) or len(samples) < 2:
+        return None
+    boot_id = window.get("boot_id")
+    if not (
+        isinstance(boot_id, str) and boot_id.strip()
+        and capture.get("boot_id") == boot_id
+        and capture.get("clock") == window.get("clock") == _CAPTURE_CLOCK
+        and capture.get("source") == source
+        and capture.get("semantics") == semantics
+        and semantics in {"present", "vblank"}
+    ):
+        return None
+    start, end = window.get("start_ns"), window.get("end_ns")
+    if type(start) is not int or type(end) is not int or not 0 < start < end:
+        return None
+    if any(type(ts) is not int or ts <= 0 for ts in samples) or any(
+        a >= b for a, b in zip(samples, samples[1:])
+    ):
+        return None
+
+    heartbeats = capture.get("heartbeats")
+    if not isinstance(heartbeats, list) or len(heartbeats) < 2:
+        return None
+    prev_ns = None
+    for beat in heartbeats:
+        if not isinstance(beat, list) or len(beat) != 3 or any(type(x) is not int for x in beat):
+            return None
+        beat_ns, observed, lost = beat
+        if lost != 0 or observed != bisect_right(samples, beat_ns):
+            return None
+        if prev_ns is None:
+            if not 0 < beat_ns <= start or observed != 0:
+                return None
+        elif not 0 < beat_ns - prev_ns <= _MAX_CAPTURE_HEARTBEAT_NS:
+            return None
+        prev_ns = beat_ns
+    if beat_ns < end or observed != len(samples):
+        return None
+
+    # Keep real stalls, even very long ones. Trim only frames outside this
+    # benchmark's actual observation window, after validating the whole capture.
+    in_window = samples[bisect_left(samples, start):bisect_right(samples, end)]
+    return in_window if len(in_window) >= 2 else None
+
+
 def collect_live_report(
     *,
     compositor: str,
@@ -1106,6 +1177,7 @@ def collect_live_report(
     interval_ms: int = 100,
     frametime_csv: str | None = None,
     frametime_log: str | None = None,
+    frametime_coverage: str | None = None,
     vblank_device: str | None = None,
     vblank_crtc: int | None = None,
     battery_uevent_path: str | Path = "/sys/class/power_supply/battery/uevent",
@@ -1114,7 +1186,8 @@ def collect_live_report(
     """Run live read-only telemetry collection and return a schema v1 report dict."""
     interval_s = max(0.01, interval_ms / 1000.0)
     duration_s = max(0.0, float(seconds))
-    start_mono = time.monotonic()
+    start_mono_ns = time.monotonic_ns()
+    start_mono = start_mono_ns / 1_000_000_000
     deadline = start_mono + duration_s
 
     vblank_sampler: DrmVblankSampler | None = None
@@ -1215,7 +1288,8 @@ def collect_live_report(
         if sleep_for > 0:
             time.sleep(sleep_for)
 
-    elapsed_s = max(0.0, time.monotonic() - start_mono)
+    end_mono_ns = time.monotonic_ns()
+    elapsed_s = max(0.0, (end_mono_ns - start_mono_ns) / 1_000_000_000)
 
     vblank_timestamps: list[int] = []
     vblank_source: str | None = None
@@ -1228,12 +1302,11 @@ def collect_live_report(
     #   2. Explicit frametime/vblank CSV (--frametime-csv)
     #   3. Live DRM vblank ioctl or sysfs/drm_vblank sampler
     #   4. Fallback to odin3-planes framebuffer change timestamps
-    if frametime_log:
-        timestamps, semantics = _parse_frametime_log_sample(_read_frametime_input(frametime_log))
-        frametime_source = "frametime_log"
-    elif frametime_csv:
-        timestamps, semantics = _parse_frametime_csv_sample(_read_frametime_input(frametime_csv))
-        frametime_source = "csv"
+    import_path = frametime_log or frametime_csv
+    if import_path:
+        frametime_source = "frametime_log" if frametime_log else "csv"
+        parse_import = _parse_frametime_log_sample if frametime_log else _parse_frametime_csv_sample
+        timestamps, semantics = parse_import(_read_frametime_input(import_path))
     elif len(vblank_timestamps) >= 2 and vblank_source:
         timestamps = vblank_timestamps
         frametime_source = vblank_source
@@ -1242,7 +1315,34 @@ def collect_live_report(
         timestamps = fb_timestamps_ns
         frametime_source = "planes_fb_changes"
         semantics = _NATIVE_FRAME_SEMANTICS[frametime_source]
+    window = None
+    coverage = None
+    if import_path and frametime_coverage:
+        window = {
+            "clock": _CAPTURE_CLOCK,
+            "boot_id": _running_boot_id(),
+            "start_ns": start_mono_ns,
+            "end_ns": end_mono_ns,
+        }
+        for attempt in range(2):
+            if attempt:
+                # Give a concurrently running observer one heartbeat to flush
+                # post-window evidence. This never extends the measured window.
+                time.sleep(_MAX_CAPTURE_HEARTBEAT_NS / 1_000_000_000 + 0.05)
+                timestamps, semantics = parse_import(_read_frametime_input(import_path))
+            try:
+                capture = json.loads(_read_frametime_input(frametime_coverage))
+            except ValueError:
+                capture = None
+            candidate = {"capture": capture, "timestamps_ns": timestamps}
+            covered = _covered_import_timestamps(candidate, window, frametime_source, semantics)
+            if covered is not None:
+                coverage = candidate
+                timestamps = covered
+                break
     frametime_stats = compute_frametime_stats(timestamps, hz)
+    if coverage is not None:
+        frametime_stats["coverage"] = coverage
     frametime_stats["source"] = frametime_source
     frametime_stats["semantics"] = semantics
     if vblank_dev_used and frametime_source == vblank_source:
@@ -1274,6 +1374,7 @@ def collect_live_report(
         "scenario": scenario,
         "target_hz": float(hz),
         "duration_s": round(elapsed_s, 3),
+        **({"collection_window": window} if coverage is not None else {}),
         "scanout": {
             "total_samples": total_plane_samples,
             "hardware_direct_scanout": direct_count,
@@ -1458,8 +1559,8 @@ def _comparison_label(value: Any) -> str | None:
 def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
     """Validate the full A/B set before applying the rubric.
 
-    Matching observed spans are duration evidence, not wall-clock alignment
-    of imported traces or proof of a physical-screen A/B.
+    Imported traces additionally need checked, independent evidence of loss-free
+    capture for the same observation window. No offline report proves physical-screen A/B.
     """
     issues: list[str] = []
     scenarios: set[str] = set()
@@ -1521,6 +1622,25 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
             missing.append("unambiguous frametime.semantics")
         else:
             semantics_set.add(semantics)
+        if source in _IMPORTED_FRAME_SOURCES:
+            window = report.get("collection_window")
+            covered = _covered_import_timestamps(
+                frametime.get("coverage"), window, source, semantics,
+            )
+            coverage_matches = False
+            if covered is not None and hz is not None and hz > 0 and duration is not None:
+                window_s = (window["end_ns"] - window["start_ns"]) / 1_000_000_000
+                actual = compute_frametime_stats(covered, hz)
+                coverage_matches = (
+                    duration == round(window_s, 3)
+                    and all(
+                        _metric_float(frametime, key) == actual[key]
+                        for key in ("count", "span_s", "p50_ms", "p95_ms", "p99_ms")
+                    )
+                    and _frametime_metric(report, "drop_pct", "dropped_frame_pct") == actual["drop_pct"]
+                )
+            if not coverage_matches:
+                missing.append("verified continuous same-window frametime coverage")
         span = _metric_float(frametime, "span_s")
         if span is None or span <= 0:
             missing.append("positive frametime.span_s")
@@ -1533,7 +1653,7 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
                 issues.append(f"Report {index} has frametime.span_s {span:g} s outside "
                               f"duration_s {duration:g} s tolerance")
         count = frametime.get("count")
-        if not isinstance(count, int) or count < MIN_COMPARE_FRAME_INTERVALS:
+        if type(count) is not int or count < MIN_COMPARE_FRAME_INTERVALS:
             missing.append(f"at least {MIN_COMPARE_FRAME_INTERVALS} valid frame intervals")
         p50 = _frametime_metric(report, "p50_ms")
         p95 = _frametime_metric(report, "p95_ms")
@@ -1777,12 +1897,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval-ms", type=int, default=100, help="Polling interval in milliseconds.")
     parser.add_argument(
         "--frametime-csv", default=None,
-        help="Optional frametime CSV; use vblank_ns or presented_ns for ranking.",
+        help="Optional frametime CSV. Ranking requires absolute vblank_ns/presented_ns and coverage.",
     )
     parser.add_argument(
         "--frametime-log",
         default=None,
         help="Optional wp_presentation / compositor frame-event log input.",
+    )
+    parser.add_argument(
+        "--frametime-coverage",
+        default=None,
+        help=("Independent capture JSON (CLOCK_MONOTONIC, boot_id, source, semantics, heartbeats); "
+              "required for imported frametime ranking. See _covered_import_timestamps."),
     )
     parser.add_argument(
         "--vblank-device",
@@ -1821,6 +1947,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             interval_ms=args.interval_ms,
             frametime_csv=args.frametime_csv,
             frametime_log=args.frametime_log,
+            frametime_coverage=args.frametime_coverage,
             vblank_device=args.vblank_device,
             vblank_crtc=args.vblank_crtc,
             battery_uevent_path=args.battery_uevent,
