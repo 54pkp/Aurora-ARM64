@@ -90,11 +90,17 @@ fn disclose_warning(
         if projected {
             // Suppress the no-active assertion and complete-looking preview
             // count: the saved denominator cannot be established.
-            rows[0] = info(t!("Downloads"), if online { t!("Unknown") } else { t!("Offline") });
+            rows[0] = info(t!("Downloads"), uncertain_status(online));
         }
         rows.insert(1, info(t!("Status"), message));
     }
     rows
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn uncertain_status(online: bool) -> String {
+    if online { t!("Unknown").to_owned() }
+    else { format!("{} · {}", t!("Offline"), t!("Unknown")) }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -212,8 +218,22 @@ fn observed_amount(d: &DownloadStatus) -> Option<ObservedAmount> {
 impl ObservedAmount {
     fn label(self) -> String {
         let axis = match self.kind { AmountKind::Network => t!("Network"), AmountKind::Disk => t!("Disk") };
+        let done = ui::bytes(self.done);
+        let total = ui::bytes(self.total);
+        let amounts = if self.done < self.total && done == total {
+            // ui::bytes rounds to one decimal; unequal byte counts must not
+            // silently become a visually complete transfer.
+            format!("{} / {} {}", self.done, self.total, t!("B"))
+        } else {
+            format!("{done} / {total}")
+        };
+        if self.done == self.total {
+            // Even exact equality of one nonterminal axis is not a published
+            // install or successful verification. Retain bytes, not 100%.
+            return format!("{axis} {amounts}");
+        }
         let percent = u128::from(self.done) * 100 / u128::from(self.total);
-        format!("{axis} {percent}% · {} / {}", ui::bytes(self.done), ui::bytes(self.total))
+        format!("{axis} {percent}% · {amounts}")
     }
 
     fn eta_minutes(self, wire: u64) -> Option<u64> {
@@ -231,26 +251,39 @@ fn active_value(d: &DownloadStatus, online: bool, rate: &impl Fn(u64) -> String)
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &impl Fn(u64) -> String) -> String {
+    let amount = observed_amount(d);
+    // On a complete observed axis the sliding speed window can still contain
+    // earlier activity. Do not claim active I/O from those residual counters.
+    let no_wire_left = amount.is_some_and(|v| v.kind == AmountKind::Disk || v.done == v.total);
+    // Checking still accumulates disk totals, so equality there cannot
+    // suppress independently sampled real writes.
+    let no_disk_left = matches!(d.phase, Phase::Downloading | Phase::Verifying)
+        && d.disk_total > 0 && d.disk_done >= d.disk_total;
+    let (net, disk) = if hint == PauseHint::None && d.phase != Phase::Finishing {
+        crate::builtin::downloads::live_rates(d, online)
+    } else {
+        (0, 0)
+    };
+    let net = if no_wire_left { 0 } else { net };
+    let disk = if !online || no_disk_left { 0 } else { disk };
     let activity = if d.error.is_some() {
         t!("The last download did not finish.").to_owned()
     } else if d.phase == Phase::Finishing {
         t!("Finishing…").to_owned()
     } else if let Some(label) = hint.label() {
         label.to_owned()
-    } else if !online && d.phase == Phase::Downloading && !d.paused {
-        t!("Offline").to_owned()
+    } else if d.phase == Phase::Downloading && !d.paused {
+        // Match the existing phase activity policy, but use the same
+        // trustworthy rates as the readout instead of a stale raw window.
+        if !online { t!("Offline").to_owned() }
+        else if net > 50_000 { t!("Downloading").to_owned() }
+        else if disk > 0 { t!("Writing to disk").to_owned() }
+        else if no_wire_left { t!("Unknown").to_owned() }
+        else { t!("Waiting for content servers…").to_owned() }
     } else {
         i18n::tr_dyn(d.activity())
     };
-    let amount = observed_amount(d);
     let progress = amount.map_or_else(|| t!("Unknown").to_owned(), ObservedAmount::label);
-    // The worker's policy/storage pause can be published before its
-    // DownloadStatus counters drain. Never present old live rates or ETA.
-    let (net, disk) = if hint == PauseHint::None && d.phase != Phase::Finishing {
-        crate::builtin::downloads::live_rates(d, online)
-    } else {
-        (0, 0)
-    };
     let network = if net > 0 { rate(net) } else { t!("Unknown").to_owned() };
     let disk = if online && disk > 0 { format!("{}/s", ui::bytes(disk)) } else { t!("Unknown").to_owned() };
     let mut value = format!("{activity} · {progress}\n{} {network} · {} {disk}", t!("Network"), t!("Disk"));
@@ -331,13 +364,15 @@ fn project_details(
     }
     let unresolved = worker_conflict || state.downloads.values().any(|d| d.app_id == 0 || !visible.contains(&d.app_id))
         || state.download_queue.contains(&0) || held.contains_key(&0);
-    let status = if !state.online() { t!("Offline") }
-        else if unresolved { t!("Unknown") }
-        else if visible.len() == 1 { t!("No active downloads") }
-        else { t!("Read-only") };
+    let status = if unresolved { uncertain_status(state.online()) }
+        else if !state.online() { t!("Offline").to_owned() }
+        else if visible.len() == 1 { t!("No active downloads").to_owned() }
+        else { t!("Read-only").to_owned() };
     let shown = out.len() - 1;
     let total = visible.len() - 1;
-    let detail = if shown < total { format!("{status} · {shown}/{total}") } else { status.to_owned() };
+    // An orphan or contradictory record prevents a complete denominator.
+    // Retain known rows but do not advertise an apparently exhaustive count.
+    let detail = if !unresolved && shown < total { format!("{status} · {shown}/{total}") } else { status };
     out[0] = info(t!("Downloads"), detail);
     out
 }
@@ -630,6 +665,7 @@ mod tests {
         d.phase = Phase::Checking;
         let checking = active_with_hint(&d, true, PauseHint::None, &|_| panic!("checking wire"));
         assert!(checking.contains(t!("Checking existing files…")) && !checking.contains("100%"));
+        assert!(checking.contains(&format!("{}/s", ui::bytes(777)))); // planning total is not final
         d.phase = Phase::Downloading;
         d.downloaded = 101;
         let invalid = active_with_hint(&d, true, PauseHint::None, &|_| "observed-wire-rate".into());
@@ -665,10 +701,82 @@ mod tests {
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), (t!("Status"), warning), ("#71", t!("Queued"))]);
         state.apply(&client::Event::Link(client::Link::Offline));
         let rows = super::read(&downloads, &state, false);
-        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline")), (t!("Status"), warning), ("#71", t!("Queued"))]);
+        let status = uncertain_status(false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), status.as_str()), (t!("Status"), warning), ("#71", t!("Queued"))]);
         state.steam_id = 0;
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
+    }
+
+
+    #[test]
+    fn equal_nonterminal_axis_retains_bytes_without_completion_or_old_wire_rate() {
+        let mut d = DownloadStatus { app_id: 1, phase: Phase::Downloading,
+            downloaded: 100, download_total: 100, disk_done: 90, disk_total: 100,
+            speed: 63_000, disk_speed: 10, ..Default::default() };
+        let amount = observed_amount(&d).unwrap();
+        assert!(!amount.label().contains("100%"));
+        assert_eq!(amount.eta_minutes(1), None);
+        let active = active_with_hint(&d, true, PauseHint::None, &|_| panic!("old wire window"));
+        assert!(active.contains(t!("Writing to disk")) && active.contains(t!("Network")));
+        assert!(!active.contains("100%") && !active.contains(t!("Completed")));
+        d.phase = Phase::Verifying;
+        d.disk_done = d.disk_total;
+        let verify = active_with_hint(&d, true, PauseHint::None, &|_| panic!("verification wire"));
+        assert!(verify.contains(t!("Verifying files…")) && !verify.contains("100%"));
+        let mut state = session();
+        state.downloads.insert(1, DownloadStatus { app_id: 1, phase: Phase::Done, ..Default::default() });
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows)[1], ("#1", t!("Completed")));
+    }
+
+    #[test]
+    fn rounded_equal_bytes_stay_visibly_distinct_and_percent_is_floored() {
+        for total in [1_050_000, u64::MAX] {
+            let amount = ObservedAmount { kind: AmountKind::Network, done: total - 1, total };
+            assert_eq!(ui::bytes(amount.done), ui::bytes(amount.total)); // fixture exercises the rounding path
+            let label = amount.label();
+            assert!(label.contains("99%"));
+            assert!(label.contains(&format!("{} / {} {}", amount.done, amount.total, t!("B"))));
+            assert!(!label.contains("100%"));
+        }
+    }
+
+    #[test]
+    fn offline_uncertain_snapshot_keeps_known_rows_without_false_complete_count() {
+        let mut state = session();
+        state.link = client::Link::Offline;
+        state.download_queue = (1..=12).collect();
+        state.downloads.insert(99, DownloadStatus {
+            app_id: 99, phase: Phase::Downloading, speed: 63_000, ..Default::default()
+        });
+        let rows = project(&state, &BTreeSet::new(), None, |_| panic!("offline wire"));
+        assert_eq!(read(&rows)[0].1, uncertain_status(false));
+        assert_eq!(read(&rows)[1], ("#1", t!("Queued")));
+        assert_eq!(rows.len(), 9);
+        state.downloads.clear();
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows)[0].1, format!("{} · 8/12", t!("Offline")));
+        let rows = disclose_warning(rows, Some("partial fixture"), true, false);
+        assert_eq!(read(&rows)[0].1, uncertain_status(false));
+        assert_eq!(read(&rows)[1], (t!("Status"), "partial fixture"));
+    }
+
+    #[test]
+    fn genuine_remaining_wire_and_disk_stay_visible_but_disk_only_masks_old_wire() {
+        let mut d = DownloadStatus { phase: Phase::Downloading, downloaded: 25, download_total: 50,
+            disk_done: 40, disk_total: 100, speed: 63_000, disk_speed: 257, ..Default::default() };
+        let active = active_with_hint(&d, true, PauseHint::None, &|n| format!("sampled:{n}"));
+        assert!(active.contains("sampled:63000") && active.contains("50%"));
+        assert!(active.contains(&format!("{}/s", ui::bytes(257))));
+        d.downloaded = 0;
+        d.download_total = 0;
+        let active = active_with_hint(&d, true, PauseHint::None, &|_| panic!("disk-only wire"));
+        assert!(active.contains(t!("Writing to disk")) && active.contains("40%"));
+        assert!(active.contains(&format!("{}/s", ui::bytes(257))));
+        d.disk_done = d.disk_total;
+        let active = active_with_hint(&d, true, PauseHint::None, &|_| panic!("finished disk-only wire"));
+        assert!(!active.contains("100%") && !active.contains(&format!("{}/s", ui::bytes(257))));
     }
 
 }
