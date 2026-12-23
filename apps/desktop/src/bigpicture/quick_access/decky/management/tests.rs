@@ -321,10 +321,11 @@ struct D0411DiskEvidence {
 // The pre-confirm path must preserve both plugins and both saved grants.
 #[derive(Debug, PartialEq, Eq)]
 struct D0411PrewriteEvidence {
-    state: staging::StagingState,
+    state_bytes: Vec<u8>,
     target_sha256: String,
     sibling_sha256: String,
     grants: Vec<grants::Entry>,
+    backup_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -452,13 +453,24 @@ impl D0411Fixture {
         plan.commit_witnessed_for_test(owner, &self.grants)
     }
 
+    fn stage_entries(&self, dir: &str) -> Vec<PathBuf> {
+        let mut entries: Vec<_> = fs::read_dir(self.homebrew().join(".aurora-stage").join(dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort_unstable();
+        entries
+    }
+
     fn prewrite_evidence(&self) -> D0411PrewriteEvidence {
-        let plugins = self.homebrew().join("plugins");
+        let homebrew = self.homebrew();
+        let plugins = homebrew.join("plugins");
         D0411PrewriteEvidence {
-            state: self.lifecycle().load_state().unwrap(),
+            state_bytes: fs::read(homebrew.join(".aurora-stage").join("state.json")).unwrap(),
             target_sha256: staging::compute_package_digest(&plugins.join(D0411_DIR)).unwrap(),
             sibling_sha256: staging::compute_package_digest(&plugins.join(D0411_SIBLING_DIR)).unwrap(),
             grants: self.grants.0.lock().unwrap().clone(),
+            backup_paths: self.stage_entries("backups"),
         }
     }
 
@@ -684,15 +696,18 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     // A previous successful sync leaves synced=true; a terminal failed-upgrade
     // reply must not retain that stale success receipt.
     page.stage_receipt = StageReceipt { synced: true };
+    let before = fixture.prewrite_evidence();
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
     let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
     // The focus row cannot commit on the first paint or in a protected frame.
-    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
-    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
-    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
-    assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[name].active, fixture.previous);
-    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    for protected in [false, true] {
+        assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, protected, backend.clone()).is_none());
+        assert!(page.stage_review.is_some() && page.stage_pending.is_none() && page.stage_view.is_none());
+        assert_eq!(fixture.prewrite_evidence(), before, "blocked confirmation must leave disk and grants intact");
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    }
     assert!(matches!(
         d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
         Some(Navigation::Focus(target)) if target == BACK
@@ -760,6 +775,8 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
 async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     let fixture = D0411Fixture::new("D0411 Fixture Cancel", D0411Reply::Import);
     let before = fixture.prewrite_evidence();
+    let before_work = fixture.stage_entries("work");
+    assert!(before_work.is_empty(), "fixture must start without leftover work");
     assert_eq!(before.grants.len(), 2, "fixture must include target and sibling grants");
 
     let ctx = d0411_ui_context();
@@ -767,19 +784,24 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     let mut page = Management::default();
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
     assert_eq!(fixture.prewrite_evidence(), before, "ZIP review is not a commit");
+    let reviewed_work = fixture.stage_entries("work");
+    assert_eq!(reviewed_work.len(), 1, "review must own one staged package");
 
     let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(page.default_focus());
     assert_eq!(focus.current, Some(qa_id(CANCEL)));
     assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
-    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
+    assert!(page.stage_review.is_some() && page.stage_pending.is_none() && page.stage_view.is_none());
+    assert_eq!(fixture.stage_entries("work"), reviewed_work, "protected input must preserve the review");
+    assert_eq!(fixture.prewrite_evidence(), before);
     assert!(matches!(
         d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
         Some(Navigation::Focus(target)) if target == BACK
     ));
-    assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none());
+    assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none() && page.stage_view.is_none());
     assert!(page.suppress);
-    assert_eq!(fixture.prewrite_evidence(), before, "cancel must keep both packages and both grants");
+    assert_eq!(fixture.stage_entries("work"), before_work, "cancel must drop the staged package");
+    assert_eq!(fixture.prewrite_evidence(), before, "cancel must keep live packages, state, backups and grants");
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
 }
