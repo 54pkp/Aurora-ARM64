@@ -5,10 +5,20 @@ use super::system::{report_settings_save, save_settings_json};
 mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
-    let snapshot = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx)));
+    let read_queue = steam_launcher && client::STANDALONE_ARM;
+    let demo = f.app.demo;
+    let mut queue_rows = None;
+    let snapshot = with_downloads(f, |d, cx| {
+        // One typed extension + State snapshot for the readout. It has no
+        // access to the mutable Ctx, including the existing region probe.
+        if read_queue {
+            queue_rows = Some(queue_readout::read(d, cx.state, demo));
+        }
+        (d.tv_settings(), d.tv_regions(cx))
+    });
     let mut rows = download_settings_rows(flags.auto_updates, snapshot);
-    if steam_launcher {
-        queue_readout::append(f, &mut rows);
+    if read_queue {
+        rows.extend(queue_rows.unwrap_or_else(queue_readout::unavailable));
     }
     rows
 }

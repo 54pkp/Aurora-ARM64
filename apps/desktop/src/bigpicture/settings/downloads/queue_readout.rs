@@ -1,52 +1,45 @@
 //! Account-scoped, read-only snapshot for native Settings → Downloads.
-use super::{Frame, Row};
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use super::with_downloads;
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use super::{Downloads, Row};
 use i18n::t;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::BTreeSet;
 
-pub(super) fn append(f: &mut Frame, out: &mut Vec<Row>) {
+pub(super) fn unavailable() -> Vec<Row> {
+    summary(t!("Unavailable"))
+}
+
+pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> Vec<Row> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        // Only the handheld State reducer retires queue/history on a direct
-        // account replacement. Do not treat the desktop cache as owner-scoped.
-        let readout = if f.app.demo {
-            None
-        } else {
-            with_downloads(f, |downloads, cx| {
-                let state = cx.state;
-                let held = &state.held;
-                if let Err(status) = ready(state, held.catalog_ready,
-                    crate::builtin::downloads::held_ui::warning(held))
-                {
-                    return summary(status);
-                }
-                let held_ids = held.rows.iter().map(|row| row.request.app_id).collect();
-                project(state, &held_ids, held.worker().map(|(id, _)| id),
-                    |bytes| downloads.tv_rate(bytes))
-            })
-        };
-        out.extend(readout.unwrap_or_else(|| summary(t!("Unavailable"))));
+        // Only ARM retires queue/history on a direct account replacement.
+        // The projection receives no Ctx, actions, or command sender.
+        if demo { return unavailable(); }
+        let held = &state.held;
+        if let Err(status) = ready(state, held.catalog_ready,
+            crate::builtin::downloads::held_ui::warning(held))
+        {
+            return summary(status);
+        }
+        let held_ids = held.rows.iter().map(|row| row.request.app_id).collect();
+        project(state, &held_ids, held.worker().map(|(id, _)| id),
+            |bytes| downloads.tv_rate(bytes))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = (f, out);
+        let _ = (downloads, state, demo);
+        unavailable()
     }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const LIMIT: usize = 8;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row::Info { label: label.into(), value: value.into() }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn summary(value: &str) -> Vec<Row> {
     vec![info(t!("Downloads"), value)]
 }
@@ -66,8 +59,11 @@ fn ready(state: &client::State, catalog_ready: bool, warning: Option<&'static st
     if matches!(state.link, client::Link::Reconnecting { .. }) {
         return Err(t!("Reconnecting…"));
     }
-    if !catalog_ready {
-        return Err(if state.online() { t!("Loading…") } else { t!("Offline") });
+    // start_offline publishes owner-scoped held rows even though the
+    // online catalog is not ready. Show those observations, never an empty
+    // assertion or a live rate. Reconnecting is a distinct state above.
+    if state.online() && !catalog_ready {
+        return Err(t!("Loading…"));
     }
     Ok(())
 }
@@ -115,37 +111,40 @@ fn project(
 ) -> Vec<Row> {
     let worker = worker.filter(|id| *id != 0 && !held.contains(id));
     let mut visible = BTreeSet::from([0]);
-    let mut out = summary(if state.online() { t!("Read-only") } else { t!("Offline") });
+    let mut out = summary(t!("Read-only"));
 
     // A local verification is independent of the single transfer worker.
     // A stale nonterminal record alone does not prove an active download.
     let mut verifying: Vec<_> = state.downloads.values().filter(|d| d.verifying()).collect();
     verifying.sort_unstable_by_key(|d| d.app_id);
-    let current = worker.and_then(|id| state.downloads.get(&id))
-        .filter(|d| !matches!(d.phase, Phase::Queued | Phase::Done | Phase::Failed));
     if let Some(id) = worker {
         visible.insert(id);
+        let current = state.downloads.get(&id).filter(|d| d.app_id == id
+            && !matches!(d.phase, Phase::Queued | Phase::Done | Phase::Failed));
+        // The worker identity may precede the first progress event, or
+        // outlive its terminal event by a frame. Neither proves Preparing.
         let value = current.map_or_else(
-            || format!("{} · {}", t!("Preparing…"), t!("Unknown")),
+            || t!("Unknown").to_owned(),
             |d| active_value(d, state.online(), &rate));
         out.push(info(title(state, id), value));
     }
-    for d in verifying.into_iter().filter(|d| visible.insert(d.app_id)).take(LIMIT) {
+    // Reserve every id before truncating the display, so a ninth verifying
+    // item cannot reappear as a lower-priority queued/held/history item.
+    let verified: Vec<_> = verifying.into_iter().filter(|d| visible.insert(d.app_id)).collect();
+    for d in verified.into_iter().take(LIMIT) {
         out.push(info(title(state, d.app_id), active_value(d, state.online(), &rate)));
     }
-    let queued: BTreeSet<_> = state.download_queue.iter().copied().collect();
-    for &id in state.download_queue.iter().filter(|id| !held.contains(*id))
-        .filter(|&&id| visible.insert(id)).take(LIMIT)
-    {
+    let queued: Vec<_> = state.download_queue.iter().copied().filter(|id| !held.contains(id))
+        .filter(|&id| visible.insert(id)).collect();
+    for id in queued.into_iter().take(LIMIT) {
         out.push(info(title(state, id), t!("Queued")));
     }
-    for &id in held.iter().filter(|&&id| visible.insert(id)).take(LIMIT) {
+    let suspended: Vec<_> = held.iter().copied().filter(|&id| visible.insert(id)).collect();
+    for id in suspended.into_iter().take(LIMIT) {
         out.push(info(title(state, id), t!("On hold")));
     }
-    let mut results: Vec<_> = state.downloads.values().filter(|d| {
-        d.app_id != 0 && Some(d.app_id) != worker && !queued.contains(&d.app_id)
-            && !held.contains(&d.app_id) && matches!(d.phase, Phase::Done | Phase::Failed)
-    }).collect();
+    let mut results: Vec<_> = state.downloads.values()
+        .filter(|d| matches!(d.phase, Phase::Done | Phase::Failed) && visible.insert(d.app_id)).collect();
     results.sort_unstable_by_key(|d| d.app_id);
     for d in results.into_iter().take(LIMIT) {
         // Never echo a provider's raw error, URL, install path, or notes.
@@ -153,9 +152,16 @@ fn project(
             else { t!("The last download did not finish.") };
         out.push(info(title(state, d.app_id), value));
     }
-    if out.len() == 1 && state.online() {
-        return summary(t!("No active downloads"));
-    }
+    let unresolved = state.downloads.values().any(|d| d.app_id == 0 || !visible.contains(&d.app_id))
+        || state.download_queue.contains(&0) || held.contains(&0);
+    let status = if !state.online() { t!("Offline") }
+        else if unresolved { t!("Unknown") }
+        else if visible.len() == 1 { t!("No active downloads") }
+        else { t!("Read-only") };
+    let shown = out.len() - 1;
+    let total = visible.len() - 1;
+    let detail = if shown < total { format!("{status} · {shown}/{total}") } else { status.to_owned() };
+    out[0] = info(t!("Downloads"), detail);
     out
 }
 
@@ -189,7 +195,7 @@ mod tests {
         state.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
         assert_eq!(ready(&state, true, None), Err(t!("Reconnecting…")));
         state.link = client::Link::Offline;
-        assert_eq!(ready(&state, false, None), Err(t!("Offline")));
+        assert_eq!(ready(&state, false, None), Ok(()));
         assert_eq!(ready(&state, true, None), Ok(()));
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline"))]);
@@ -252,7 +258,81 @@ mod tests {
         assert!(paused.contains(t!("Paused")) && paused.contains(t!("Unknown")));
         let state = session();
         let rows = project(&state, &BTreeSet::new(), Some(41), |_| unreachable!());
-        assert_eq!(read(&rows)[1],
-            ("#41", format!("{} · {}", t!("Preparing…"), t!("Unknown")).as_str()));
+        assert_eq!(read(&rows)[1], ("#41", t!("Unknown")));
     }
+
+    #[test]
+    fn offline_published_hold_and_progress_do_not_require_online_catalog_or_invent_rate() {
+        let mut state = session();
+        state.link = client::Link::Offline;
+        state.download_queue = vec![41, 42];
+        state.downloads.insert(41, DownloadStatus {
+            app_id: 41, phase: Phase::Downloading, downloaded: 25, download_total: 100,
+            speed: 50_000, disk_speed: 30_000, ..Default::default()
+        });
+        assert!(ready(&state, false, None).is_ok());
+        let rows = project(&state, &BTreeSet::from([43]), Some(41), |_| panic!("offline rate"));
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Offline")));
+        assert_eq!(rows[1].0, "#41");
+        assert!(rows[1].1.contains("25%") && rows[1].1.contains(t!("Unknown")));
+        assert_eq!(rows[2], ("#42", t!("Queued")));
+        assert_eq!(rows[3], ("#43", t!("On hold")));
+    }
+
+    #[test]
+    fn unowned_nonterminal_snapshot_and_retired_worker_are_unknown_not_empty_or_preparing() {
+        let mut state = session();
+        state.downloads.insert(99, DownloadStatus {
+            app_id: 99, phase: Phase::Downloading, ..Default::default()
+        });
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown"))]);
+        state.downloads.insert(99, DownloadStatus {
+            app_id: 99, phase: Phase::Done, ..Default::default()
+        });
+        let rows = project(&state, &BTreeSet::new(), Some(99), |_| unreachable!());
+        assert_eq!(read(&rows)[1], ("#99", t!("Unknown")));
+    }
+
+    #[test]
+    fn display_limit_reserves_all_ids_and_reports_partial_count() {
+        let mut state = session();
+        for id in 1..=10 {
+            state.downloads.insert(id, DownloadStatus {
+                app_id: id, phase: Phase::Verifying, ..Default::default()
+            });
+        }
+        state.download_queue = vec![9, 10, 11, 12, 11];
+        let rows = project(&state, &BTreeSet::from([10, 13]), None, |_| unreachable!());
+        let rows = read(&rows);
+        assert_eq!(rows[0].1, format!("{} · 11/13", t!("Read-only")));
+        assert_eq!(rows.len(), 12);
+        assert!(!rows.iter().any(|(label, _)| matches!(*label, "#9" | "#10")));
+        assert_eq!(rows[9], ("#11", t!("Queued")));
+        assert_eq!(rows[10], ("#12", t!("Queued")));
+        assert_eq!(rows[11], ("#13", t!("On hold")));
+    }
+
+
+    #[test]
+    fn production_adapter_uses_event_state_and_never_claims_an_absent_provider() {
+        let downloads = Downloads::new(Default::default());
+        let mut state = session();
+        let rows = unavailable();
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.apply(&client::Event::DownloadQueue(vec![71, 72]));
+        let rows = super::read(&downloads, &state, false);
+        if client::STANDALONE_ARM {
+            assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline")),
+                ("#71", t!("Queued")), ("#72", t!("Queued"))]);
+        } else {
+            assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
+        }
+        let rows = super::read(&downloads, &state, true);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
+        assert_eq!(state.download_queue, vec![71, 72]);
+    }
+
 }
