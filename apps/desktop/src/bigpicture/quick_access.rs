@@ -361,9 +361,17 @@ struct PendingInput {
     dir: Option<Dir>,
     press: bool,
     block_activate: bool,
+    // Focus-only handoff after changing tabs; never carry the A press.
+    enter_decky_body: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancelled_output: bool,
     stick: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SteamRailActivation {
+    tab: SteamRailTab,
+    enter_decky_body: bool,
 }
 
 #[derive(Default)]
@@ -739,6 +747,18 @@ impl QuickAccess {
         }
     }
 
+    fn apply_steam_rail_selection(&mut self, action: SteamRailActivation) -> bool {
+        let tab = action.tab;
+        let changed = self.active_steam_tab() != tab || self.active_focus().current != Some(tab.tab_id());
+        self.select_steam_tab(tab);
+        self.pending.enter_decky_body = action.enter_decky_body;
+        let focus = self.active_focus_mut();
+        let pointer_changed = focus.by_pointer;
+        focus.current = Some(tab.tab_id());
+        focus.by_pointer = false;
+        changed || pointer_changed
+    }
+
     fn step_section(&mut self, delta: i32, wrap: bool) {
         if self.steam_mode {
             let previous = self.active_steam_tab();
@@ -777,6 +797,7 @@ impl QuickAccess {
     fn block_navigation_activation(&mut self) {
         self.pending.press = false;
         self.pending.block_activate = true;
+        self.pending.enter_decky_body = false;
         self.stop.0 = None;
     }
 
@@ -963,6 +984,33 @@ fn begin_quick_access_focus(
         }
     }, false);
     (previous, step, false)
+}
+
+/// Arm Decky entry only from an already focused, currently offered rail slot.
+fn decky_rail_entry_focus(
+    active: bool, subpage: bool, input: &PendingInput, tabs: &[SteamRailTab], current: Option<Id>,
+) -> Option<Id> {
+    #[cfg(target_os = "linux")]
+    {
+        let decky = SteamRailTab::Decky;
+        current.filter(|&id| active && !subpage && !input.block_activate && input.dir.is_none()
+            && id == decky.tab_id() && tabs.contains(&decky))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (active, subpage, input, tabs, current);
+        None
+    }
+}
+
+fn finish_decky_rail_entry(
+    focus: &mut Focus, tab: SteamRailTab, eligible: Option<Id>, queued: bool,
+    activation: Option<SteamRailActivation>,
+) -> Option<bool> {
+    let rail = tab.tab_id();
+    let confirmed = activation.is_some_and(|a| a.tab == tab && a.enter_decky_body);
+    (eligible == Some(rail) && focus.current == Some(rail) && (queued || confirmed))
+        .then(|| focus.end_drawer_entry(&[qa_id("decky-refresh")], rail))
 }
 
 fn initial_host_focus_candidates(
@@ -1233,6 +1281,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.by_pointer = false;
     }
     let playing = f.app.state.playing;
+    let decky_rail_focus = decky_rail_entry_focus(
+        steam_skin && active && bp.active && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
+        decky_subpage, &input, active_rail_tabs, section.focus.current,
+    );
     let preferred_entry = if steam_skin && active && !decky_subpage && input.dir == Some(Dir::Right)
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
@@ -1257,7 +1311,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
     let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let (header_close, tab_clicked, steam_tab_clicked) = if let Some(layout) = steam_layout {
+    let (header_close, tab_clicked, steam_rail_activation) = if let Some(layout) = steam_layout {
         let rail_click = draw_steam_header_and_rail_profile(
             active_rail_tabs,
             active_steam_tab,
@@ -1271,6 +1325,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             &palette,
             steam_rail_badges(&f.app.state),
             gap12,
+            decky_rail_focus,
         );
         (false, None, rail_click)
     } else {
@@ -1287,6 +1342,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         );
         (closed, top_click, None)
     };
+    let steam_tab_clicked = steam_rail_activation.filter(|a| a.tab != active_steam_tab);
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1570,6 +1626,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let fallback_focus: Option<Id> = None;
     let initial_assigned = if let Some(target) = fallback_focus {
         section.focus.end(&[target], target)
+    } else if let Some(assigned) = finish_decky_rail_entry(
+        &mut section.focus, active_steam_tab, decky_rail_focus.filter(|_| active && !close),
+        input.enter_decky_body, steam_rail_activation,
+    ) {
+        assigned
     } else {
         let fallback_tab = if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) };
         if entered_empty && !preferred_entry.is_empty() {
@@ -1624,17 +1685,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             play_sound(bp, f, cue);
         }
         ui.ctx().request_repaint();
-    } else if let Some(tab) = steam_tab_clicked {
-        let changed = drawer.active_steam_tab() != tab || drawer.active_focus().current != Some(tab.tab_id());
-        drawer.select_steam_tab(tab);
+    } else if let Some(action) = steam_tab_clicked {
+        let changed = drawer.apply_steam_rail_selection(action);
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
-        let focus = drawer.active_focus_mut();
-        let pointer_changed = focus.by_pointer;
-        focus.current = Some(tab.tab_id());
-        focus.by_pointer = false;
-        if changed || pointer_changed { ui.ctx().request_repaint(); }
+        if changed { ui.ctx().request_repaint(); }
     } else if let Some(tab) = tab_clicked {
         let changed = drawer.help_active || drawer.section != tab || drawer.sections[tab.index()].focus.current != Some(qa_tab_id(tab));
         drawer.select(tab);
@@ -1852,7 +1908,7 @@ fn draw_steam_header_and_rail(
     badges: (usize, usize),
 ) -> Option<SteamRailTab> {
     draw_steam_header_and_rail_profile(rail_tabs, active_tab, focus, ui, s, content_pane,
-        header_rect, rail_rect, active, palette, badges, None)
+        header_rect, rail_rect, active, palette, badges, None, None).map(|action| action.tab)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,7 +1925,8 @@ fn draw_steam_header_and_rail_profile(
     palette: &SteamSkinPalette,
     badges: (usize, usize),
     gap12: Option<Gap12>,
-) -> Option<SteamRailTab> {
+    decky_rail_focus: Option<Id>,
+) -> Option<SteamRailActivation> {
     let p = ui.painter().with_clip_rect(content_pane.union(rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let pad_x = gap12.map_or_else(|| steam_qam_content_pad(content_pane.width(), s), |g| g.px(32.0));
@@ -1909,12 +1966,17 @@ fn draw_steam_header_and_rail_profile(
         let slot = steam_skin_panels::QamLiveRailSlot { rect };
         // Short viewports shrink slots. Keep the hit rects disjoint rather
         // than acquiring the adjacent tab's pixels to force a larger target.
-        let hit = focus.item(ui, tab.tab_id(), slot.rect, clip, Place::Bar);
+        let id = tab.tab_id();
+        // Inspect before item() consumes the one-shot press. A pointer hit
+        // may select the tab as before, but never moves into the picker.
+        let enter_decky_body = decky_rail_focus == Some(id)
+            && slot.rect.intersect(clip).is_positive() && focus.controller_press_on(id);
+        let hit = focus.item(ui, id, slot.rect, clip, Place::Bar);
         if let Some(response) = hit.response {
             response.on_hover_text(tab.title());
         }
-        if hit.activated && tab != active_tab {
-            clicked = Some(tab);
+        if hit.activated && (tab != active_tab || enter_decky_body) {
+            clicked = Some(SteamRailActivation { tab, enter_decky_body });
         }
         let rail_palette = qam_selected_rail_palette(*palette, native_focus, tab == active_tab, hit.focused);
         steam_skin_panels::paint_qam_rail_slot(
@@ -5356,6 +5418,141 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
     assert!(clicked == selection);
     drawer.select_steam_tab(clicked);
     assert_eq!(drawer.section, Section::Friends);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn decky_rail_picker_frame(
+    drawer: &mut QuickAccess, ctx: &egui::Context, time: f64, active: bool, subpage: bool, row_id: Option<Id>,
+) -> bool {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let layout = rail::compute_qam_layout(screen, 1.0, 1.0, true);
+    let tabs = drawer.steam_rail_tabs();
+    let tab = drawer.active_steam_tab();
+    let tab_id = tab.tab_id();
+    let pending = std::mem::take(&mut drawer.pending);
+    let active = active && drawer.closing.is_none() && !drawer.protect_decky && !drawer.receipt_text_shield;
+    let focus = drawer.active_focus_mut();
+    let eligible = decky_rail_entry_focus(active, subpage, &pending, tabs, focus.current);
+    let mut action = None;
+    let mut plugin_activated = false;
+    let mut out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+        |ui| {
+            let mut clip = clipped_child(ui, layout.panel_rect, layout.bounds);
+            begin_quick_access_focus(&clip, focus, true, rail::RailInput {
+                preferred_entry: &[], visible_tabs: visible_rail_ids(tabs.len()), active_tab: tab_id,
+                decky_subpage: subpage, dir: pending.dir, pressed: pending.press, active,
+            });
+            action = draw_steam_header_and_rail_profile(
+                tabs, tab, focus, &mut clip, 1.0, layout.content_pane, layout.header_rect,
+                layout.rail_rect, active, &SteamSkinPalette::steam_deck_dark(), (0, 0), None, eligible,
+            );
+            if tab == SteamRailTab::Decky && let Some(row_id) = row_id {
+                // Use a real focusable row without starting Loader.
+                let row = Rect::from_min_size(layout.viewport.min + vec2(16.0, 16.0), vec2(256.0, 48.0));
+                plugin_activated = focus.item(&clip, row_id, row, layout.viewport, Place::Page).activated;
+            }
+            if finish_decky_rail_entry(focus, tab, eligible, pending.enter_decky_body, action).is_none() {
+                focus.end(&[tab_id], tab_id);
+            }
+        },
+    );
+    out.textures_delta.clear();
+    if let Some(action) = action.filter(|a| a.tab != tab) {
+        drawer.apply_steam_rail_selection(action);
+    }
+    plugin_activated
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn steam_decky_rail_a_enters_selected_or_unselected_picker_without_opening_a_plugin() {
+    let rail = SteamRailTab::Decky.tab_id();
+    let plugin = qa_id("test-decky-plugin");
+    for (start, row) in [(Section::System, plugin), (Section::Decky, plugin), (Section::Decky, qa_id("decky-refresh"))] {
+        let ctx = egui::Context::default();
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = true;
+        drawer.tabs = SECTIONS;
+        drawer.select(start);
+        drawer.active_focus_mut().current = Some(rail);
+        assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 1.0, true, false, Some(row)));
+        drawer.input(&[(Press::A, false)], 2.0);
+        assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 2.0, true, false, Some(row)));
+        assert_eq!(drawer.section, Section::Decky);
+        if start == Section::System {
+            assert_eq!(drawer.active_focus().current, Some(rail));
+            assert!(drawer.pending.enter_decky_body);
+            assert!(!drawer.pending.press);
+        }
+        assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 3.0, true, false, Some(row)));
+        assert_eq!(drawer.active_focus().current, Some(row));
+        assert!(!drawer.pending.enter_decky_body);
+        drawer.input(&[(Press::A, false)], 4.0);
+        assert!(decky_rail_picker_frame(&mut drawer, &ctx, 4.0, true, false, Some(row)));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn steam_decky_rail_a_respects_empty_hidden_and_protected_frames() {
+    let rail = SteamRailTab::Decky.tab_id();
+    let plugin = qa_id("test-decky-plugin");
+    for cause in ["empty", "hidden rail", "settle", "lost focus", "closing", "editor", "subpage", "move+a"] {
+        let ctx = egui::Context::default();
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = true;
+        drawer.tabs = if cause == "hidden rail" { &SECTIONS[..Section::Decky.index()] } else { SECTIONS };
+        if cause != "hidden rail" {
+            drawer.select(Section::Decky);
+        }
+        drawer.active_focus_mut().current = Some(rail);
+        assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 1.0, true, false, None));
+        if cause == "closing" {
+            drawer.close(1.5);
+        }
+        if cause == "editor" {
+            drawer.receipt_text_shield = true;
+        }
+        if cause == "move+a" {
+            drawer.input(&[(Press::Move(Dir::Down), false)], 2.0);
+        }
+        drawer.input(&[(Press::A, false)], 2.0);
+        let active = !matches!(cause, "settle" | "lost focus");
+        let row = (cause != "empty").then_some(plugin);
+        assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 2.0, active, cause == "subpage", row), "{cause}");
+        assert_ne!(drawer.active_focus().current, Some(plugin), "{cause}");
+        if cause == "empty" {
+            assert_eq!(drawer.active_focus().current, Some(rail));
+            assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 3.0, true, false, Some(plugin)));
+            assert_eq!(drawer.active_focus().current, Some(rail));
+        } else if cause == "hidden rail" {
+            assert_eq!(drawer.section, Section::System);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn steam_decky_rail_focus_handoff_does_not_survive_a_blocked_frame() {
+    let rail = SteamRailTab::Decky.tab_id();
+    let ctx = egui::Context::default();
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.tabs = SECTIONS;
+    drawer.active_focus_mut().current = Some(rail);
+    assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 1.0, true, false, None));
+    drawer.input(&[(Press::A, false)], 2.0);
+    assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 2.0, true, false, None));
+    assert_eq!(drawer.section, Section::Decky);
+    assert!(drawer.pending.enter_decky_body);
+    let plugin = Some(qa_id("test-decky-plugin"));
+    drawer.protect_decky = true;
+    assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 3.0, true, false, plugin));
+    assert!(!drawer.pending.enter_decky_body);
+    drawer.protect_decky = false;
+    assert!(!decky_rail_picker_frame(&mut drawer, &ctx, 4.0, true, false, plugin));
+    assert_eq!(drawer.active_focus().current, Some(rail));
 }
 
 #[cfg(test)]
