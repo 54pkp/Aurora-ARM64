@@ -12,8 +12,13 @@ overwrites an image, and refuses an existing batch directory.
 
 The headers/footers and Home recents use shared production painters/geometry.
 Without external fixtures the content is synthetic. With fixtures, Home uses
-the real staged covers, simplified Chinese font and avatar. Library and Detail
-exercise the artwork path with smoke-only body geometry, not full app layouts.
+the real staged covers, avatar and Simplified Chinese translations from Aurora's
+i18n catalog. The isolated fixture viewport uses the Home, Library and Detail
+1080p layout samples (1353 x 761 rounded CSS px at DPR 1.42). The 41.5 CSS px
+footer uses the shared 12-point bold painter and the verified SC face of the
+staged bold Noto collection when present. egui's logical coordinates become
+output pixels once, including the mesh clips. Library and Detail still exercise
+the artwork path with smoke-only body geometry, not full app layouts.
 The screen-independent CPU renderer does not emulate device hinting, GPU
 blending, interactive focus, animation, or real accounts.
 

@@ -23,6 +23,47 @@ use std::{error::Error, ffi::OsStr, io::Write};
 
 const WIDTH: usize = 1920;
 const HEIGHT: usize = 1080;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureCanvas {
+    pub(crate) dpr: f32,
+    pub(crate) chrome_scale: f32,
+    pub(crate) footer_css: Option<f32>,
+}
+
+impl CaptureCanvas {
+    fn new(reference: bool) -> Self {
+        if reference {
+            // The Home/Library/Detail 1080p layout captures agree on
+            // 1353 x 761 rounded CSS px, DPR 1.419999957, and a
+            // 41.5 CSS px footer. Treat 12pt chrome as 12 CSS px,
+            // not 12 * DPR in both the layout and the rasterizer.
+            Self {
+                dpr: 142.0 / 100.0,
+                chrome_scale: 1.0,
+                footer_css: Some(41.5),
+            }
+        } else {
+            // Keep the independent pre-reference smoke geometry.
+            Self {
+                dpr: 1.0,
+                chrome_scale: HEIGHT as f32 / 720.0,
+                footer_css: None,
+            }
+        }
+    }
+
+    pub(crate) fn logical(self, pixels: f32) -> f32 {
+        pixels / self.dpr
+    }
+
+    fn screen(self) -> Rect {
+        Rect::from_min_max(
+            Pos2::ZERO,
+            egui::pos2(self.logical(WIDTH as f32), self.logical(HEIGHT as f32)),
+        )
+    }
+}
 // An opaque fixture backdrop, not a claim about live Home background colors.
 const CLEAR: [u8; 4] = [14, 20, 27, 255];
 
@@ -71,7 +112,7 @@ impl RenderOnly {
     ) -> Result<Frame, &'static str> {
         self.capture_inner(
             scene,
-            Some(&fixtures.font),
+            Some(&fixtures.fonts),
             &fixtures.art,
             fixtures.home_focus,
         )
@@ -91,35 +132,47 @@ impl RenderOnly {
     fn capture_inner(
         &self,
         scene: Scene,
-        font: Option<&egui::FontData>,
+        fonts: Option<&fixture::FixtureFonts>,
         textures: &[FixtureTexture],
         home_focus: Option<usize>,
     ) -> Result<Frame, &'static str> {
         let synthetic = (scene == Scene::HomeRecentsTextured && textures.is_empty())
             .then(FixtureTexture::synthetic);
         let textures = synthetic.as_ref().map_or(textures, std::slice::from_ref);
+        let reference = fonts.is_some() && scene != Scene::HomeFooterWash;
+        let language = if reference {
+            i18n::Lang::SimplifiedChinese
+        } else {
+            i18n::Lang::English
+        };
+        let canvas = CaptureCanvas::new(reference);
         let ctx = egui::Context::default();
         if scene != Scene::HomeFooterWash {
-            ctx.set_fonts(scene::fixture_fonts(scene == Scene::HomeRecentsCjk, font));
+            ctx.set_fonts(scene::fixture_fonts(scene == Scene::HomeRecentsCjk, fonts));
         }
-        let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(0.0),
-                ..Default::default()
-            },
-            |ui| scene.paint(ui.painter(), screen, textures, home_focus),
-        );
+        let screen = canvas.screen();
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(canvas.dpr);
+        let mut out = ctx.run_ui(input, |ui| {
+            scene.paint(ui.painter(), screen, canvas, language, textures, home_focus);
+        });
         let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
-        if out.pixels_per_point != 1.0 {
-            return Err("smoke scene expects one pixel per logical point");
+        if out.pixels_per_point != canvas.dpr {
+            return Err("render-only viewport did not apply the requested DPR");
         }
         let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        Frame::from_primitives(&primitives, &atlas, textures)
+        Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)
     }
 }
 
@@ -134,7 +187,11 @@ impl Frame {
         primitives: &[ClippedPrimitive],
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
+        dpr: f32,
     ) -> Result<Self, &'static str> {
+        if !dpr.is_finite() || dpr <= 0.0 {
+            return Err("invalid pixel ratio");
+        }
         let mut rgba = CLEAR.repeat(WIDTH * HEIGHT);
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
         for ClippedPrimitive {
@@ -170,14 +227,22 @@ impl Frame {
             if mesh.indices.len() % 3 != 0 || !mesh.is_valid() {
                 return Err("invalid mesh triangle indices");
             }
-            let clip = clip_rect.intersect(screen);
+            // Tessellation uses points; the rasterizer takes physical pixels.
+            // Transform clipping and positions together, never art/atlas UVs.
+            let to_px = |point: Pos2| egui::pos2(point.x * dpr, point.y * dpr);
+            let clip =
+                Rect::from_min_max(to_px(clip_rect.min), to_px(clip_rect.max)).intersect(screen);
             if !clip.is_positive() {
                 continue;
             }
             for tri in mesh.triangles() {
                 raster_triangle(
                     &mut rgba,
-                    tri.map(|i| mesh.vertices[i as usize]),
+                    tri.map(|i| {
+                        let mut v = mesh.vertices[i as usize];
+                        v.pos = to_px(v.pos);
+                        v
+                    }),
                     clip,
                     texture,
                     atlas_mesh,
@@ -444,6 +509,7 @@ mod tests {
             }],
             &TexturePixels::white(),
             &[],
+            1.0,
         )
         .unwrap();
         assert_eq!(pixel(&frame.rgba, 1, 3), CLEAR);
@@ -480,6 +546,80 @@ mod tests {
     }
 
     #[test]
+    fn reference_canvas_matches_odin_css_extent_and_transforms_clip_once() {
+        let canvas = CaptureCanvas::new(true);
+        let screen = canvas.screen();
+        assert_eq!(
+            (screen.width().ceil(), screen.height().ceil()),
+            (1353.0, 761.0)
+        );
+        assert_eq!(canvas.footer_css, Some(41.5));
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(
+            Rect::from_min_max(Pos2::ZERO, egui::pos2(8.0, 8.0)),
+            Color32::RED,
+        );
+        let clip = Rect::from_min_max(egui::pos2(2.0, 2.0), egui::pos2(4.0, 4.0));
+        let frame = Frame::from_primitives(
+            &[ClippedPrimitive {
+                clip_rect: clip,
+                primitive: Primitive::Mesh(mesh),
+            }],
+            &TexturePixels::white(),
+            &[],
+            canvas.dpr,
+        )
+        .unwrap();
+        assert_eq!(pixel(&frame.rgba, 2, 3), CLEAR);
+        assert_eq!(pixel(&frame.rgba, 3, 3), Color32::RED.to_array());
+        assert_eq!(pixel(&frame.rgba, 5, 5), Color32::RED.to_array());
+        assert_eq!(pixel(&frame.rgba, 6, 5), CLEAR);
+    }
+
+    #[test]
+    fn reference_footer_uses_real_chinese_catalog_at_css_font_size() {
+        use i18n::{Lang, tr_for_language};
+        let canvas = CaptureCanvas::new(true);
+        let screen = canvas.screen();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(scene::fixture_fonts(true, None));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(canvas.dpr);
+        let mut out = ctx.run_ui(input, |ui| {
+            Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(out.pixels_per_point, canvas.dpr);
+        for key in scene::LOCALIZED_KEYS {
+            let label = tr_for_language(Lang::SimplifiedChinese, key);
+            assert!(label.chars().any(|ch| !ch.is_ascii()), "{key}: {label}");
+        }
+        // wave57 Home controller footer uses the measured 1.42/1.50 CSS unit
+        // (home_css_unit); the reference footer still draws 12 CSS px labels
+        // at 0.5 CSS px letter spacing in that unit.
+        let unit = 1.42 / 1.50;
+        for key in ["Menu", "Options", "Select", "Quick Access"] {
+            let label = tr_for_language(Lang::SimplifiedChinese, key);
+            assert!(
+                out.shapes.iter().any(|item| {
+                    matches!(&item.shape, egui::Shape::Text(text)
+                    if text.galley.job.text == label
+                    && (text.galley.job.sections[0].format.font_id.size - 12.0 * unit).abs() < 0.001
+                    && (text.galley.job.sections[0].format.extra_letter_spacing - 0.5 * unit).abs() < 0.001)
+                }),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn user_texture_zero_uv_samples_art_not_white_and_respects_clip() {
         let clip = Rect::from_min_max(Pos2::ZERO, egui::pos2(3.0, 4.0));
         let mut mesh = egui::Mesh::with_texture(fixture::id(0));
@@ -495,6 +635,7 @@ mod tests {
             }],
             &TexturePixels::white(),
             &[FixtureTexture::synthetic()],
+            1.0,
         )
         .unwrap();
         assert_eq!(pixel(&frame.rgba, 0, 0), [53, 114, 153, 255]);
@@ -515,7 +656,8 @@ mod tests {
                     primitive: Primitive::Callback(callback),
                 }],
                 &TexturePixels::white(),
-                &[]
+                &[],
+                1.0,
             )
             .is_err()
         );
@@ -526,7 +668,8 @@ mod tests {
                     primitive: Primitive::Mesh(egui::Mesh::with_texture(TextureId::User(1))),
                 }],
                 &TexturePixels::white(),
-                &[]
+                &[],
+                1.0,
             )
             .is_err()
         );

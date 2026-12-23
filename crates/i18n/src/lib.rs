@@ -144,7 +144,12 @@ fn strip_context(s: &str) -> &str {
 /// Translate a fixed English string. A trailing `|context` lets homographs
 /// keep distinct translation keys and is stripped when falling back to English.
 pub fn tr(english: &'static str) -> &'static str {
-    if let Some(hit) = table(language()).and_then(|t| t.get(english).copied()) {
+    tr_for_language(language(), english)
+}
+
+/// Translate using an explicit locale without changing the current application language.
+pub fn tr_for_language(lang: Lang, english: &'static str) -> &'static str {
+    if let Some(hit) = table(lang).and_then(|t| t.get(english).copied()) {
         // Locale entries are already rebranded at load time.
         return hit;
     }

@@ -10,6 +10,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
@@ -249,9 +250,14 @@ struct Entry {
     kind: String,
 }
 
+pub(crate) struct FixtureFonts {
+    pub(crate) regular: Arc<FontData>,
+    pub(crate) bold: Option<Arc<FontData>>,
+}
+
 pub struct FixtureSet {
     pub(crate) art: Vec<FixtureTexture>,
-    pub(crate) font: FontData,
+    pub(crate) fonts: FixtureFonts,
     pub(crate) home_focus: Option<usize>,
 }
 
@@ -380,23 +386,40 @@ impl FixtureSet {
         } else {
             ("fonts/DroidSansFallbackFull.ttf", 0)
         };
-        let bytes = get(font_path, "font", MAX_FONT)?;
-        let parsed = skrifa::FontRef::from_index(&bytes, index)?;
-        use skrifa::MetadataProvider as _;
-        if crate::scene::CJK_TITLES
-            .iter()
-            .flat_map(|s| s.chars())
-            .any(|ch| parsed.charmap().map(ch).is_none())
-        {
-            return Err("fixture font face lacks configured Han glyphs".into());
-        }
-        let mut font = FontData::from_owned(bytes);
-        font.index = index;
+        let read_font = |path, face| -> Result<Arc<FontData>, Box<dyn Error>> {
+            let bytes = get(path, "font", MAX_FONT)?;
+            let parsed = skrifa::FontRef::from_index(&bytes, face)?;
+            use skrifa::MetadataProvider as _;
+            let charmap = parsed.charmap();
+            let labels = crate::scene::LOCALIZED_KEYS
+                .iter()
+                .map(|key| i18n::tr_for_language(i18n::Lang::SimplifiedChinese, key));
+            if labels
+                .chain(crate::scene::CJK_TITLES)
+                .flat_map(str::chars)
+                .filter(|ch| !ch.is_ascii())
+                .any(|ch| charmap.map(ch).is_none())
+            {
+                return Err("fixture font face lacks configured Chinese UI glyphs".into());
+            }
+            let mut font = FontData::from_owned(bytes);
+            font.index = face;
+            Ok(Arc::new(font))
+        };
+        let bold_path = "fonts/NotoSansCJK-Bold.ttc";
+        let fonts = FixtureFonts {
+            regular: read_font(font_path, index)?,
+            bold: entries
+                .contains_key(bold_path)
+                .then(|| read_font(bold_path, 2))
+                .transpose()?,
+        };
         Ok(Self {
             art,
-            font,
+            fonts,
             home_focus: bindings.map(|(_, focused)| focused),
         })
+
     }
 }
 

@@ -1,11 +1,16 @@
 //! Fixed, non-interactive state for the real Steam shell chrome painters.
 
-use crate::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use crate::{
+    CaptureCanvas,
+    fixture::FixtureFonts,
+    steam_skin::{SpMetrics, SpPalette, SpTypography},
+};
 use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter,
     Pos2, Rect, Stroke, StrokeKind, pos2, vec2,
 };
 use glyphs::{GlyphStyle, SteamGlyph};
+use i18n::{Lang, tr_for_language};
 use paint::GlyphFamily;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,10 +76,15 @@ impl Scene {
         self,
         p: &Painter,
         screen: Rect,
+        canvas: CaptureCanvas,
+        language: Lang,
         textures: &[crate::FixtureTexture],
         home_focus: Option<usize>,
     ) {
-        let scale = 1.5;
+        let scale = canvas.chrome_scale;
+        let bottom_height = canvas
+            .footer_css
+            .unwrap_or_else(|| footer_height(screen, scale));
         if self == Self::HomeFooterWash {
             // Preserve the original non-Odin smoke test and the one-argument CLI.
             let footer = Rect::from_min_max(pos2(0.0, screen.bottom() - 40.0), screen.max);
@@ -100,15 +110,12 @@ impl Scene {
         ) {
             let body = Rect::from_min_max(
                 pos2(screen.left(), screen.top() + header_height(screen, scale)),
-                pos2(
-                    screen.right(),
-                    screen.bottom() - footer_height(screen, scale),
-                ),
+                pos2(screen.right(), screen.bottom() - bottom_height),
             );
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
                 paint_bound_home(p, screen, textures, focused);
             } else {
-                paint_recents_fixture(p, body, scale, self, textures);
+                paint_recents_fixture(p, body, scale, self, language, textures);
             }
         }
 
@@ -119,8 +126,10 @@ impl Scene {
                     paint_bound_library(p, screen, textures);
                 }
                 Self::LibraryChrome => {
-                    let cell = 256.0;
-                    let gap = 22.0;
+                    // These body stubs are still specified in physical pixels.
+                    // Keep their baseline dimensions while calibrating chrome.
+                    let cell = canvas.logical(256.0);
+                    let gap = canvas.logical(22.0);
                     let left = (screen.width() - (cell * 6.0 + gap * 5.0)) * 0.5;
                     for (i, texture) in textures
                         .iter()
@@ -128,8 +137,8 @@ impl Scene {
                         .enumerate()
                     {
                         let rect = Rect::from_min_size(
-                            pos2(left + (cell + gap) * i as f32, 185.0),
-                            vec2(cell, 384.0),
+                            pos2(left + (cell + gap) * i as f32, canvas.logical(185.0)),
+                            vec2(cell, canvas.logical(384.0)),
                         );
                         image_cover(p, rect, i, texture.size());
                     }
@@ -140,12 +149,18 @@ impl Scene {
                 Self::DetailChrome => {
                     let hero = crate::fixture::HERO_INDEX;
                     let logo = crate::fixture::LOGO_INDEX;
-                    let rect = Rect::from_min_max(pos2(0.0, 60.0), pos2(screen.right(), 640.0));
+                    let rect = Rect::from_min_max(
+                        pos2(0.0, canvas.logical(60.0)),
+                        pos2(screen.right(), canvas.logical(640.0)),
+                    );
                     image_cover(p, rect, hero, textures[hero].size());
                     let [w, h] = textures[logo].size();
-                    let factor = (420.0 / w as f32).min(144.0 / h as f32);
-                    let rect =
-                        Rect::from_min_size(pos2(72.0, 472.0), vec2(w as f32, h as f32) * factor);
+                    let factor =
+                        (canvas.logical(420.0) / w as f32).min(canvas.logical(144.0) / h as f32);
+                    let rect = Rect::from_min_size(
+                        pos2(canvas.logical(72.0), canvas.logical(472.0)),
+                        vec2(w as f32, h as f32) * factor,
+                    );
                     p.image(
                         crate::fixture::id(logo),
                         rect,
@@ -168,10 +183,10 @@ impl Scene {
                     0.4
                 },
                 opaque,
-                page_title: opaque.then_some("Settings"),
+                page_title: opaque.then_some(tr_for_language(language, "Settings")),
                 search_focused,
                 home_edge_search: home,
-                search_placeholder: "Search games",
+                search_placeholder: tr_for_language(language, "Search games"),
                 download_summary: rich_status.then_some((0.42, "42%")),
                 download_focused: false,
                 unread_notifications: if rich_status { 9 } else { 1 },
@@ -222,19 +237,16 @@ impl Scene {
         }
         if self != Self::HomeHeader {
             let bar = Rect::from_min_max(
-                pos2(
-                    screen.left(),
-                    screen.bottom() - footer_height(screen, scale),
-                ),
+                pos2(screen.left(), screen.bottom() - bottom_height),
                 screen.max,
             );
-            // Fixed English hints model the real per-page footer actions but never bind input.
+            // Production locale keys, painted without binding input.
             use SteamGlyph::*;
             let hints: &[(SteamGlyph, &str, bool)] = match (page, self) {
                 (PageChrome::Home, Self::HomeLowerTabs) => &[
                     (Steam, "Menu", true),
                     (Lb, "", false),
-                    (Rb, "Switch tabs", false),
+                    (Rb, "Switch tabs|home", false),
                     (FaceConfirm, "Select", false),
                     (FaceBack, "Back to top", false),
                 ],
@@ -269,7 +281,7 @@ impl Scene {
                 .enumerate()
                 .map(|(hint_index, &(glyph, label, align_left))| FooterPrompt {
                     glyph,
-                    label,
+                    label: tr_for_language(language, label),
                     align_left,
                     flashed: false,
                     hint_index,
@@ -292,7 +304,7 @@ impl Scene {
 
 use crate::footer_wash::paint_home_footer_wash;
 
-pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FontData>) -> FontDefinitions {
+pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontDefinitions {
     const REGULAR: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Regular.ttf");
     const MEDIUM: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Medium.ttf");
     const SEMIBOLD: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-SemiBold.ttf");
@@ -315,9 +327,9 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FontData>) -> FontDefin
             "../../../apps/desktop/src/bigpicture/steam_ui/sort_font_w52/DroidSansFallback-W52.ttf"
         );
         let data = external
-            .cloned()
-            .unwrap_or_else(|| FontData::from_static(CJK));
-        fonts.font_data.insert("fixture-cjk".into(), data.into());
+            .map(|fonts| fonts.regular.clone())
+            .unwrap_or_else(|| FontData::from_static(CJK).into());
+        fonts.font_data.insert("fixture-cjk".into(), data);
         fonts.families.insert(
             FontFamily::Name("fixture-cjk".into()),
             vec!["fixture-cjk".into()],
@@ -337,8 +349,16 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FontData>) -> FontDefin
         .entry(FontFamily::Monospace)
         .or_default()
         .push("fixture-regular".into());
+    let cjk_bold = external.and_then(|fonts| fonts.bold.clone());
+    let has_cjk_bold = cjk_bold.is_some();
+    if let Some(data) = cjk_bold {
+        fonts.font_data.insert("fixture-cjk-bold".into(), data);
+    }
     for name in ["medium", "semibold", "bold"] {
         let mut family = vec![name.to_owned()];
+        if name == "bold" && has_cjk_bold {
+            family.push("fixture-cjk-bold".into());
+        }
         family.extend(fallback.iter().cloned());
         fonts.families.insert(FontFamily::Name(name.into()), family);
     }
@@ -348,6 +368,24 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FontData>) -> FontDefin
 include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");
+
+// Validate the real localized labels as well as the synthetic Han smoke titles.
+pub(crate) const LOCALIZED_KEYS: &[&str] = &[
+    "Menu",
+    "Options",
+    "Select",
+    "Quick Access",
+    "Back",
+    "Back to top",
+    "Switch tabs|home",
+    "Sort",
+    "Filters",
+    "Search",
+    "Settings",
+    "Search games",
+    "Recent Games|home",
+    "View more in your Library",
+];
 
 pub(crate) const CJK_TITLES: [&str; 6] = [
     "\u{597d}\u{53cb}",
@@ -363,6 +401,7 @@ fn paint_recents_fixture(
     body: Rect,
     s: f32,
     scene: Scene,
+    language: Lang,
     textures: &[crate::FixtureTexture],
 ) {
     const TITLES: [&str; 6] = [
@@ -388,7 +427,7 @@ fn paint_recents_fixture(
         &p,
         layout.header_rect.left_center(),
         Align2::LEFT_CENTER,
-        "Recent Games",
+        tr_for_language(language, "Recent Games|home"),
         w::font_bold(20.0 * s),
         SpPalette::HIGH_EMPHASIS,
         layout.header_rect.width(),
@@ -402,7 +441,13 @@ fn paint_recents_fixture(
             continue;
         }
         if card.is_go_to_library {
-            paint_home_library_tail(&p, shown, false, s, "View more in your Library");
+            paint_home_library_tail(
+                &p,
+                shown,
+                false,
+                s,
+                tr_for_language(language, "View more in your Library"),
+            );
         } else {
             let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
             paint_capsule_resting_shadow(&p, shown, cr, s);
