@@ -634,22 +634,130 @@ fn dynamic_collection_readonly_toast(col: &crate::builtin::library::archive::Dyn
     )
 }
 
+// A reserved navigation value in this existing stack-backed route; never a device
+// archive position. Keep the account Hidden provider and the archive separate.
+const ACCOUNT_HIDDEN_DETAIL: usize = usize::MAX;
+
+fn account_hidden_entry(owner: SteamId) -> Id {
+    Id::unique(("bp-account-hidden-preview", owner))
+}
+
+fn hidden_preview_surface(bp: &BigPicture, f: &Frame) -> bool {
+    f.is_steam_skin() && bp.tab == super::Tab::Library && !bp.in_game()
+}
+
+fn hidden_preview_allowed(bp: &BigPicture, f: &Frame) -> bool {
+    hidden_preview_surface(bp, f) && !bp.pin_modal_open()
+        && !bp.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+}
+
+fn with_account_hidden<R>(
+    f: &mut Frame,
+    owner: SteamId,
+    read: impl FnOnce(&client::State, &BTreeSet<AppId>) -> R,
+) -> Option<R> {
+    if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
+        return None;
+    }
+    super::screens::with_library(f.app, f.actions, |lib, ctx| {
+        let hidden = lib.managed_hidden(owner, ctx.state.steam_id)?;
+        Some(read(ctx.state, hidden))
+    }).flatten()
+}
+
+fn account_hidden_rows(state: &client::State, hidden: &BTreeSet<AppId>) -> Vec<(AppId, String)> {
+    let mut rows = hidden.iter().copied().filter(|id| *id != 0).map(|id| {
+        // Membership comes only from the same-owner provider. Never use a
+        // device archive, local install/spoofed title, or a different account.
+        let name = state.apps.as_ref().and_then(|apps| apps.get(&id))
+            .filter(|app| app.app_id == id)
+            .map(|app| app.name.trim())
+            .filter(|name| usable_title(name) && !name.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| t!("App {id}", id = id));
+        (id, name)
+    }).collect::<Vec<_>>();
+    rows.sort_unstable_by(|(a, an), (b, bn)| an.cmp(bn).then_with(|| a.cmp(b)));
+    rows
+}
+
+fn hidden_preview_status(rows: Option<&[(AppId, String)]>) -> Option<&'static str> {
+    match rows {
+        None => Some(t!("Unavailable")),
+        Some([]) => Some(t!("No hidden games")),
+        Some(_) => None,
+    }
+}
+
+fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId) -> f32 {
+    use super::steam_ui::primitives::sp_row_info;
+
+    // Do not accept a stale or out-of-context detail as an account entry point.
+    if !hidden_preview_surface(bp, f)
+        || bp.stack.iter().rev().nth(1) != Some(&Page::DeviceCollections(owner, None))
+    {
+        bp.back(f.now);
+        return 0.0;
+    }
+    let rows = if hidden_preview_allowed(bp, f) {
+        with_account_hidden(f, owner, account_hidden_rows)
+    } else { None };
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let h = (58.0 * s).max(44.0);
+    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, h));
+    let back = Id::unique(("bp-hidden-preview-back", owner));
+    let mut y = top + 20.0 * s;
+    heading(ui, f, &mut y, t!("Hidden Games"));
+    bp.preferred = Some(back);
+    if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated {
+        bp.back(f.now);
+        return y - top + h + 24.0 * s;
+    }
+    y += h + 12.0 * s;
+    if let Some(status) = hidden_preview_status(rows.as_deref()) {
+        sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), status, s);
+        y += h;
+    } else if let Some(rows) = rows {
+        // Passive rows do not register an action, including launch or unhide.
+        for (id, name) in rows {
+            let row = rect(y);
+            if row.intersects(ui.clip_rect()) {
+                sp_row_info(ui.painter(), row, &name, &format!("#{id}"), s);
+            }
+            y += h;
+        }
+    }
+    y - top + 24.0 * s
+}
+
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
         return 0.0;
     }
-    let Some(((groups, summary), dynamic)) = super::screens::with_library(f.app, f.actions, |lib, ctx| {
+    if group == Some(ACCOUNT_HIDDEN_DETAIL) {
+        return account_hidden_page(bp, ui, f, top, owner);
+    }
+    let show_hidden = group.is_none() && hidden_preview_surface(bp, f);
+    let hidden_available = show_hidden && hidden_preview_allowed(bp, f)
+        && with_account_hidden(f, owner, |_, _| ()).is_some();
+    let archive = super::screens::with_library(f.app, f.actions, |lib, ctx| {
         let overview = lib.device_overview(ctx.state, group)?;
         let dynamic = lib.visible_dynamic_collections_for(ctx.state);
         Some((overview, dynamic))
-    }).flatten() else {
+    }).flatten();
+    if archive.is_none() && !show_hidden {
         bp.back(f.now);
         return 0.0;
-    };
+    }
     let parent = Page::DeviceCollections(owner, None).key();
+    let back = Id::unique(("device-back", owner, group));
+    let hidden_entry = account_hidden_entry(owner);
     if let Some(index) = group {
+        let Some(((groups, _), _)) = archive.as_ref() else { return 0.0 };
         let expected = bp.memory.get(&parent).copied();
         let rows = groups.iter().map(|row| Id::unique(("device-row", owner, row.ui_scope_id())));
         let Some(current) = device_position(expected, rows) else {
@@ -668,7 +776,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
-        bp.preferred = Some(id);
+        bp.preferred = Some(if id == hidden_entry && !hidden_available { back } else { id });
     }
     let s = f.s;
     let steam_skin = f.is_steam_skin();
@@ -682,24 +790,47 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     };
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
+    let row_h = if steam_skin { (70.0 * s).max(44.0) } else { 70.0 * s };
+    let row_step = if steam_skin { row_h + (10.0 * s).max(6.0) } else { 80.0 * s };
+    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let mut y = top + 20.0 * s;
-    heading(ui, f, &mut y, t!("Collections on this device"));
+    heading(ui, f, &mut y, if show_hidden { t!("Collections") } else { t!("Collections on this device") });
     if let Some(who) = super::identity::current(&f.app.state) {
         y = super::paint::wrapped(ui.painter(), pos2(left, y), &who, ui::widgets::font(20.0 * s),
             c_dim, width, usize::MAX).bottom() + 8.0 * s;
     }
+    if show_hidden {
+        if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
+            bp.back(f.now);
+            return y - top + row_step;
+        }
+        y += row_step;
+        if hidden_available {
+            if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
+                open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
+                return y - top + row_step;
+            }
+        } else {
+            super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Unavailable"), s);
+        }
+        y += row_step;
+        heading(ui, f, &mut y, t!("Collections on this device"));
+    }
+    let Some(((groups, summary), dynamic)) = archive else {
+        super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Collections on this device"), t!("Unavailable"), s);
+        return y - top + row_step + 24.0 * s;
+    };
     let note = t!("Recovered from this device. Read only, visible across accounts and never synced to Steam.");
     y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), c_dim, width, usize::MAX).bottom() + 20.0 * s;
     y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(19.0 * s),
         c_dim, width, usize::MAX).bottom() + 12.0 * s;
-    let row_h = if steam_skin { (70.0 * s).max(44.0) } else { 70.0 * s };
-    let row_step = if steam_skin { row_h + (10.0 * s).max(6.0) } else { 80.0 * s };
-    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-    if collection_row(bp, ui, f, Id::unique(("device-back", owner, group)), rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
-        bp.back(f.now);
-        return y - top + row_step;
+    if !show_hidden {
+        if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
+            bp.back(f.now);
+            return y - top + row_step;
+        }
+        y += if steam_skin { row_h + (18.0 * s).max(10.0) } else { 88.0 * s };
     }
-    y += if steam_skin { row_h + (18.0 * s).max(10.0) } else { 88.0 * s };
     if let Some(index) = group {
         let row = &groups[index];
         let title = numbered_title(index, &row.title());
@@ -904,6 +1035,41 @@ mod tests {
             local.refresh(0);
             assert!(local.reveal_group.is_none());
         }
+    }
+
+    #[test]
+    fn hidden_preview_uses_only_explicit_members_and_matching_app_metadata() {
+        let mut state = client::State::default();
+        state.apps = Some([
+            (7, model::OwnedApp { app_id: 7, name: "Visible title".into(), ..Default::default() }),
+            (8, model::OwnedApp { app_id: 8, name: "Not hidden".into(), ..Default::default() }),
+            (9, model::OwnedApp { app_id: 98, name: "Wrong app metadata".into(), ..Default::default() }),
+        ].into_iter().collect());
+        let hidden = BTreeSet::from([0, 7, 9]);
+        let rows = account_hidden_rows(&state, &hidden);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&(7, "Visible title".into())));
+        assert!(rows.contains(&(9, t!("App {id}", id = 9))));
+        assert_eq!(hidden, BTreeSet::from([0, 7, 9]));
+        assert_eq!(hidden_preview_status(Some(&rows)), None);
+        assert_eq!(hidden_preview_status(Some(&[])), Some(t!("No hidden games")));
+        assert_eq!(hidden_preview_status(None), Some(t!("Unavailable")));
+    }
+
+    #[test]
+    fn hidden_preview_back_restores_the_clicked_owner_scoped_entry() {
+        let mut bp = BigPicture::default();
+        let parent = Page::DeviceCollections(41, None);
+        let opener = account_hidden_entry(41);
+        bp.open(parent.clone(), 1.0);
+        bp.focus.current = Some(Id::unique("another row"));
+        open_device_group(&mut bp, 41, ACCOUNT_HIDDEN_DETAIL, opener, 2.0);
+        assert_eq!(bp.page(), Page::DeviceCollections(41, Some(ACCOUNT_HIDDEN_DETAIL)));
+        assert_ne!(bp.page(), Page::DeviceCollections(41, Some(0)));
+        assert_ne!(opener, account_hidden_entry(42));
+        bp.back(3.0);
+        assert_eq!(bp.page(), parent);
+        assert_eq!(bp.focus.current, Some(opener));
     }
 
     #[test]
