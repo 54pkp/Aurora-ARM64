@@ -8,6 +8,7 @@ use super::{ARMADA_PLUGIN, LSFG_PLUGIN, turnip_read_ingress::is_exact_read};
 use serde_json::Value;
 use std::{
     num::{NonZeroU32, NonZeroU64},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -64,8 +65,24 @@ struct PreparedRead<F> {
     read: F,
 }
 
+// This private in-process identity belongs to one reviewed attempt. Even
+// reused synthetic IDs, timestamps and scope values cannot alias another
+// live broker's sheet or content result. No numeric or serialized token is
+// exposed; it is defense in depth, not proof of a real host identity.
+#[derive(Clone)]
+struct AttemptSeal(Arc<()>);
+
+impl AttemptSeal {
+    fn new() -> Self { Self(Arc::new(())) }
+
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 struct AcquiredRead {
     key: Key,
+    seal: AttemptSeal,
     readback: Option<Readback>,
 }
 
@@ -105,7 +122,7 @@ enum NativeChoice {
     Deny,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Review {
     key: Key,
     scope: Scope,
@@ -117,6 +134,52 @@ impl Review {
     fn accepts(self, live: &Live<'_>, now: Instant) -> bool {
         self.issued <= now && now < self.deadline && live.scope() == Some(self.scope)
     }
+}
+
+// Native-only disclosure view for a future dedicated sheet. The visible
+// copy identifies only the parties, the exact host game, and the bounded
+// read. Internal identity/revision proofs are not renderer data.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadIntent {
+    CurrentGameSelectorAndApplicableDefault,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NativeDisclosure {
+    source: &'static str,
+    target: &'static str,
+    appid: NonZeroU32,
+    intent: ReadIntent,
+}
+
+// Neither sheet nor answer is clonable, serializable or a Loader grant.
+// The actual owner on the trusted native surface must select AllowOnce
+// or Deny; opening the sheet does not select either. The native owner
+// integration and non-reusable Key allocation remain prerequisites.
+struct NativeSheet {
+    binding: Review,
+    seal: AttemptSeal,
+}
+
+impl NativeSheet {
+    fn disclosure(&self) -> NativeDisclosure {
+        NativeDisclosure {
+            source: LSFG_PLUGIN,
+            target: ARMADA_PLUGIN,
+            appid: self.binding.scope.read.appid,
+            intent: ReadIntent::CurrentGameSelectorAndApplicableDefault,
+        }
+    }
+
+    fn answer(self, choice: NativeChoice) -> NativeAnswer {
+        NativeAnswer { binding: self.binding, seal: self.seal, choice }
+    }
+}
+
+struct NativeAnswer {
+    binding: Review,
+    seal: AttemptSeal,
+    choice: NativeChoice,
 }
 
 #[derive(Default)]
@@ -134,7 +197,7 @@ enum Phase {
 /// must serialize it with cancellation/invalidation and actual I/O admission.
 /// No bridge handle, capability token, file path, or Loader RPC is returned.
 #[derive(Default)]
-struct OptIn(Phase);
+struct OptIn(Phase, Option<AttemptSeal>);
 
 impl OptIn {
     fn review(&mut self, key: Key, live: &Live<'_>, envelope: &Value, now: Instant) -> Option<Scope> {
@@ -144,11 +207,36 @@ impl OptIn {
         let scope = live.scope()?;
         let deadline = now.checked_add(TTL)?;
         self.0 = Phase::Reviewed(Review { key, scope, issued: now, deadline });
+        self.1 = Some(AttemptSeal::new());
         Some(scope)
     }
 
-    // Called only for the corresponding native prompt's actual answer. Do not
-    // adapt a generic Confirmed, remembered grant, or auto-consent to this.
+    // Review-only integration seam, intentionally not called from runtime.rs.
+    // An exact request plus independently supplied live proof may create a
+    // sheet, not a permission or data receipt. No provider is used here.
+    fn open_native_review(
+        &mut self, key: Key, live: &Live<'_>, envelope: &Value, now: Instant,
+    ) -> Option<NativeSheet> {
+        self.review(key, live, envelope, now)?;
+        let Phase::Reviewed(binding) = self.0 else { return None; };
+        Some(NativeSheet { binding, seal: self.1.as_ref()?.clone() })
+    }
+
+    // A callback must carry the exact issued sheet's binding. A foreign or
+    // stale answer must not consume the still-current matching attempt.
+    fn accept_native_answer(&mut self, answer: NativeAnswer, live: &Live<'_>, now: Instant) -> bool {
+        let Phase::Reviewed(expected) = self.0 else { return false; };
+        if expected != answer.binding
+            || !self.1.as_ref().is_some_and(|seal| seal.matches(&answer.seal))
+        {
+            return false;
+        }
+        self.decide(expected.key, answer.choice, live, now)
+    }
+
+    // Internal phase transition, tested separately; production must use a
+    // dedicated native owner decision, not generic Confirmed, remembered
+    // grant, client payload or auto-consent.
     fn decide(&mut self, key: Key, choice: NativeChoice, live: &Live<'_>, now: Instant) -> bool {
         let Phase::Reviewed(review) = self.0 else { return false };
         if review.key != key {
@@ -156,6 +244,7 @@ impl OptIn {
         }
         self.0 = Phase::Spent;
         if !matches!(choice, NativeChoice::AllowOnce) || !review.accepts(live, now) {
+            self.1 = None;
             return false;
         }
         self.0 = Phase::Approved(review, now);
@@ -170,6 +259,7 @@ impl OptIn {
         }
         self.0 = Phase::Spent;
         if now < decided || !review.accepts(live, now) {
+            self.1 = None;
             return None;
         }
         self.0 = Phase::Preparing(review, now);
@@ -187,6 +277,7 @@ impl OptIn {
         }
         self.0 = Phase::Spent;
         if now < started || !review.accepts(live, now) || observed != review.scope.read {
+            self.1 = None;
             return false;
         }
         self.0 = Phase::Reading(review, now);
@@ -211,37 +302,50 @@ impl OptIn {
         if !self.admit_content_read(key, observed, &current, at_read) {
             return None;
         }
+        // Capture the same attempt's private identity before calling the
+        // prepared content closure. A worker cannot manufacture a result
+        // for a later review by supplying only colliding request/sheet IDs.
+        let seal = self.1.as_ref()?.clone();
         let readback = read().map(|(after, projected)| Readback {
             before: observed,
             after,
             projected,
         });
-        Some(AcquiredRead { key, readback })
+        Some(AcquiredRead { key, seal, readback })
     }
 
-    fn deliver(&mut self, acquired: AcquiredRead, live: &Live<'_>, now: Instant) -> Option<Value> {
+    fn deliver(&mut self, acquired: AcquiredRead, live: &Live<'_>, now: Instant) -> Option<SelectorReceipt> {
+        // A mismatched attempt must not consume the matching broker's
+        // result opportunity, even if IDs, app and observed revisions match.
+        if !self.1.as_ref().is_some_and(|seal| seal.matches(&acquired.seal)) {
+            return None;
+        }
         self.finish(acquired.key, live, now, acquired.readback)
     }
 
     // Call at delivery, not when the worker finishes. Never retry on failure.
     fn finish(
         &mut self, key: Key, live: &Live<'_>, now: Instant, readback: Option<Readback>,
-    ) -> Option<Value> {
+    ) -> Option<SelectorReceipt> {
         let Phase::Reading(review, taken) = self.0 else { return None };
         if review.key != key {
             return None;
         }
         self.0 = Phase::Spent;
+        self.1 = None;
         if now < taken || !review.accepts(live, now) {
             return None;
         }
         let Readback { before, after, projected } = readback?;
-        (before == review.scope.read && after == before
-            && is_selector_projection(before.appid, &projected)).then_some(projected)
+        if before != review.scope.read || after != before {
+            return None;
+        }
+        SelectorReceipt::from_projection(before.appid, &projected)
     }
 
     fn cancel(&mut self) {
         self.0 = Phase::Spent;
+        self.1 = None;
     }
 
     // For positive lifecycle cases with a known-good synthetic observation.
@@ -253,28 +357,90 @@ impl OptIn {
     }
 }
 
-// Validate the existing armada_selector output only; never accept a raw
-// response and do not reimplement selection/inheritance. One finite env leaf.
-fn is_selector_projection(appid: NonZeroU32, value: &Value) -> bool {
-    fn selector_env(v: &Value) -> bool {
-        let Some(env) = v.as_object() else { return false };
-        env.is_empty() || (env.len() == 1 && env.get("TU_DEBUG").is_some_and(|mode| {
-            mode.is_null() || matches!(mode.as_str(), Some("" | "sysmem" | "gmem"))
-        }))
+// Native observation, not permission to set a mode or proof that one was
+// applied. Preserve absent/null/empty as distinct wire states; choosing
+// inheritance or claiming effective GPU behavior is not this broker's job.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectorLeaf {
+    Missing,
+    Null,
+    Empty,
+    Sysmem,
+    Gmem,
+}
+
+impl SelectorLeaf {
+    fn from_env(value: &Value) -> Option<Self> {
+        let env = value.as_object()?;
+        if env.is_empty() {
+            return Some(Self::Missing);
+        }
+        if env.len() != 1 {
+            return None;
+        }
+        match env.get("TU_DEBUG")? {
+            Value::Null => Some(Self::Null),
+            Value::String(s) => match s.as_str() {
+                "" => Some(Self::Empty),
+                "sysmem" => Some(Self::Sysmem),
+                "gmem" => Some(Self::Gmem),
+                _ => None,
+            },
+            _ => None,
+        }
     }
-    let Some(obj) = value.as_object() else { return false };
-    let Some(tweaks) = obj.get("tweaks").and_then(Value::as_object) else { return false };
-    let Some(global) = tweaks.get("global").and_then(Value::as_object) else { return false };
-    let Some(games) = tweaks.get("games").and_then(Value::as_object) else { return false };
-    obj.len() == 3
-        && obj.get("read_only").and_then(Value::as_bool) == Some(true)
-        && obj.get("selector_only").and_then(Value::as_bool) == Some(true)
-        && tweaks.len() == 2 && global.len() == 1 && global.get("env").is_some_and(selector_env)
-        && (games.is_empty() || (games.len() == 1
-            && games.get(&appid.to_string()).and_then(Value::as_object).is_some_and(|game| {
-                game.len() == 2 && game.get("enabled").and_then(Value::as_bool).is_some()
-                    && game.get("env").is_some_and(selector_env)
-            })))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GameSelectorObservation {
+    enabled: bool,
+    leaf: SelectorLeaf,
+}
+
+// No proof epochs, account, raw JSON/env map, path or grant are returned.
+// Convert only an already reduced armada_selector projection after
+// matching both observed acquisition scopes and the reviewed host scope.
+#[derive(Debug, PartialEq, Eq)]
+struct SelectorReceipt {
+    appid: NonZeroU32,
+    global: SelectorLeaf,
+    game: Option<GameSelectorObservation>,
+}
+
+impl SelectorReceipt {
+    fn from_projection(appid: NonZeroU32, value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.len() != 3
+            || obj.get("read_only")?.as_bool() != Some(true)
+            || obj.get("selector_only")?.as_bool() != Some(true)
+        {
+            return None;
+        }
+        let tweaks = obj.get("tweaks")?.as_object()?;
+        let global = tweaks.get("global")?.as_object()?;
+        let games = tweaks.get("games")?.as_object()?;
+        if tweaks.len() != 2 || global.len() != 1 || games.len() > 1 {
+            return None;
+        }
+        let global = SelectorLeaf::from_env(global.get("env")?)?;
+        let game = if games.is_empty() {
+            None
+        } else {
+            let game = games.get(&appid.to_string())?.as_object()?;
+            if game.len() != 2 {
+                return None;
+            }
+            Some(GameSelectorObservation {
+                enabled: game.get("enabled")?.as_bool()?,
+                leaf: SelectorLeaf::from_env(game.get("env")?)?,
+            })
+        };
+        Some(Self { appid, global, game })
+    }
+}
+
+fn is_selector_projection(appid: NonZeroU32, value: &Value) -> bool {
+    SelectorReceipt::from_projection(appid, value).is_some()
 }
 
 use serde_json::json;
@@ -299,6 +465,13 @@ fn selector() -> Value {
         "enabled": true, "env": {"TU_DEBUG": "gmem", "OTHER": "private"}
     })).unwrap()
 }
+fn expected_receipt() -> SelectorReceipt {
+    SelectorReceipt {
+        appid: app(42),
+        global: SelectorLeaf::Sysmem,
+        game: Some(GameSelectorObservation { enabled: true, leaf: SelectorLeaf::Gmem }),
+    }
+}
 fn read_scope(appid: u32) -> ReadScope {
     ReadScope { appid: app(appid), target: id(6), config_revision: id(11) }
 }
@@ -312,9 +485,137 @@ fn reviewed(now: Instant) -> OptIn {
     broker
 }
 fn approved(now: Instant) -> OptIn {
-    let mut broker = reviewed(now);
-    assert!(broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
+    let mut broker = OptIn::default();
+    let sheet = broker.open_native_review(key(), &live(), &read(), now).expect("native test sheet");
+    assert!(broker.accept_native_answer(sheet.answer(NativeChoice::AllowOnce), &live(), now));
     broker
+}
+
+#[test]
+fn turnip_native_sheet_discloses_only_the_read_without_admitting_io() {
+    let now = Instant::now();
+    let mut broker = OptIn::default();
+    let no_preflight = |_| -> Option<PreparedRead<fn() -> Option<(ReadScope, Value)>>> {
+        panic!("native disclosure alone must not admit any preflight")
+    };
+    let no_sample = || panic!("native disclosure alone must not admit content");
+    let missing = Live { target: None, ..live() };
+    assert!(broker.open_native_review(key(), &missing, &read(), now).is_none());
+    let sheet = broker.open_native_review(key(), &live(), &read(), now).unwrap();
+    assert_eq!(sheet.disclosure(), NativeDisclosure {
+        source: LSFG_PLUGIN,
+        target: ARMADA_PLUGIN,
+        appid: app(42),
+        intent: ReadIntent::CurrentGameSelectorAndApplicableDefault,
+    });
+    assert!(broker.acquire(key(), &live(), now, no_preflight, no_sample).is_none());
+    assert!(!broker.accept_native_answer(sheet.answer(NativeChoice::Deny), &live(), now));
+    assert!(broker.acquire(key(), &live(), now, no_preflight, no_sample).is_none());
+    assert!(broker.open_native_review(key(), &live(), &read(), now).is_none());
+}
+
+#[test]
+fn turnip_native_answer_rejects_another_or_stale_sheet_and_live_change() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(1);
+    let mut older = OptIn::default();
+    let stale = older.open_native_review(key(), &live(), &read(), now).unwrap();
+    let mut other = OptIn::default();
+    let foreign = other.open_native_review(Key { sheet: id(99), ..key() }, &live(), &read(), later).unwrap();
+    let mut broker = OptIn::default();
+    let current = broker.open_native_review(key(), &live(), &read(), later).unwrap();
+    assert!(!broker.accept_native_answer(stale.answer(NativeChoice::AllowOnce), &live(), later));
+    assert!(!broker.accept_native_answer(foreign.answer(NativeChoice::AllowOnce), &live(), later));
+    assert!(broker.prepare_read(key(), &live(), later).is_none());
+    assert!(broker.accept_native_answer(current.answer(NativeChoice::AllowOnce), &live(), later));
+    assert_eq!(broker.prepare_read(key(), &live(), later), Some(app(42)));
+
+    for (scope, at) in [
+        (Live { context_gen: id(77), ..live() }, later),
+        (Live { source: Some((LSFG_PLUGIN, id(77))), ..live() }, later),
+        (Live { target: Some((ARMADA_PLUGIN, id(77))), ..live() }, later),
+        (live(), now + TTL),
+    ] {
+        let mut broker = OptIn::default();
+        let sheet = broker.open_native_review(key(), &live(), &read(), now).unwrap();
+        assert!(!broker.accept_native_answer(sheet.answer(NativeChoice::AllowOnce), &scope, at));
+        assert!(broker.prepare_read(key(), &live(), later).is_none());
+    }
+    let mut canceled = OptIn::default();
+    let sheet = canceled.open_native_review(key(), &live(), &read(), now).unwrap();
+    canceled.cancel();
+    assert!(!canceled.accept_native_answer(sheet.answer(NativeChoice::AllowOnce), &live(), now));
+    assert!(canceled.prepare_read(key(), &live(), now).is_none());
+}
+
+#[test]
+fn turnip_native_sheet_and_readback_do_not_cross_attempts_on_equal_fixture_ids_and_ticks() {
+    let now = Instant::now();
+    let mut first = OptIn::default();
+    let mut second = OptIn::default();
+    let first_sheet = first.open_native_review(key(), &live(), &read(), now).unwrap();
+    let second_sheet = second.open_native_review(key(), &live(), &read(), now).unwrap();
+
+    // This is deliberately the identical fixture key/scope/issued/deadline.
+    assert_eq!(first_sheet.binding, second_sheet.binding);
+    assert!(!first_sheet.seal.matches(&second_sheet.seal));
+    assert!(!second.accept_native_answer(first_sheet.answer(NativeChoice::AllowOnce), &live(), now));
+    assert!(second.prepare_read(key(), &live(), now).is_none());
+    assert!(second.accept_native_answer(second_sheet.answer(NativeChoice::AllowOnce), &live(), now));
+    second.cancel();
+
+    let prepare = |appid: NonZeroU32| {
+        let scope = read_scope(appid.get());
+        Some(PreparedRead { observed: scope, read: move || Some((scope, selector())) })
+    };
+    let mut first = approved(now);
+    let mut second = approved(now);
+    let foreign = first.acquire(key(), &live(), now, prepare, || (live(), now)).unwrap();
+    let current = second.acquire(key(), &live(), now, prepare, || (live(), now)).unwrap();
+    assert_eq!(foreign.key, current.key);
+    assert!(!foreign.seal.matches(&current.seal));
+    assert_eq!(second.deliver(foreign, &live(), now), None);
+    assert_eq!(second.deliver(current, &live(), now), Some(expected_receipt()));
+    assert!(second.1.is_none());
+    assert!(second.finish(key(), &live(), now, readback(42)).is_none());
+
+    let mut canceled = approved(now);
+    let late = canceled.acquire(key(), &live(), now, prepare, || (live(), now)).unwrap();
+    canceled.cancel();
+    assert_eq!(canceled.deliver(late, &live(), now), None);
+    assert!(canceled.1.is_none());
+}
+
+#[test]
+fn turnip_typed_receipt_preserves_each_read_state_without_grant_or_raw_env() {
+    for (raw, expected) in [
+        (None, SelectorLeaf::Missing),
+        (Some(Value::Null), SelectorLeaf::Null),
+        (Some(json!("")), SelectorLeaf::Empty),
+        (Some(json!("sysmem")), SelectorLeaf::Sysmem),
+        (Some(json!("gmem")), SelectorLeaf::Gmem),
+    ] {
+        let projection = super::armada_selector(42, raw.as_ref(), &Value::Null).unwrap();
+        let receipt = SelectorReceipt::from_projection(app(42), &projection).unwrap();
+        assert_eq!(receipt, SelectorReceipt { appid: app(42), global: expected, game: None });
+    }
+    let game = super::armada_selector(42, None,
+        &json!({"enabled": false, "env": {"TU_DEBUG": null, "OTHER": "private"}})).unwrap();
+    assert_eq!(SelectorReceipt::from_projection(app(42), &game),
+        Some(SelectorReceipt { appid: app(42), global: SelectorLeaf::Missing,
+            game: Some(GameSelectorObservation { enabled: false, leaf: SelectorLeaf::Null }) }));
+    let mut raw = selector();
+    raw["proof"] = json!("not display data");
+    assert!(SelectorReceipt::from_projection(app(42), &raw).is_none());
+    assert!(SelectorReceipt::from_projection(app(43), &selector()).is_none());
+    let now = Instant::now();
+    let mut broker = approved(now);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
+    let scope = read_scope(42);
+    assert!(broker.finish(key(), &live(), now, Some(Readback {
+        before: scope, after: scope, projected: raw
+    })).is_none());
+    assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
 }
 
 #[test]
@@ -404,7 +705,7 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
     let mut broker = approved(now);
     assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
     assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
-    assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), readback(42)), Some(selector()));
+    assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), readback(42)), Some(expected_receipt()));
     assert_eq!(broker.finish(key(), &live(), now, readback(42)), None);
     for (when, cancel, result) in [
         (deadline, false, readback(42)),
@@ -501,7 +802,7 @@ fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
         assert_eq!(broker.finish(foreign, &live(), now, readback(42)), None);
     }
 
-    assert_eq!(broker.finish(expected, &live(), now, readback(42)), Some(selector()));
+    assert_eq!(broker.finish(expected, &live(), now, readback(42)), Some(expected_receipt()));
     assert_eq!(broker.finish(expected, &live(), now, readback(42)), None);
 }
 
@@ -584,7 +885,7 @@ fn turnip_fixture_provider_admits_once_and_requires_coherent_acquisition() {
             key(), &live(), now, |_| panic!("replay"), || panic!("replay"),
         ).is_none());
         let scope = if context_changed { Live { view_gen: id(99), ..live() } } else { live() };
-        assert_eq!(broker.deliver(completed, &scope, now), ok.then(selector));
+        assert_eq!(broker.deliver(completed, &scope, now), ok.then(expected_receipt));
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
 }

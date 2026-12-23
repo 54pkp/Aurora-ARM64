@@ -140,3 +140,52 @@ read-only disclosure. A name/version/disabled tuple, standalone pathname
 metadata and generic native approval are not those proofs. Do not change
 the release latch, strict/default policy, or the renderer; P06b.02-.06
 remain BLOCKED. A projected read never proves sysmem/GMEM apply.
+
+## Wave52-AB: dedicated native consent specimen and typed observation, still disabled
+
+The test-only broker now has a separately modeled native sheet with an exact
+source, target, current host AppID and **read-only current-game selector plus
+applicable default** disclosure. Opening a sheet cannot admit preflight or
+content. Its non-clonable answer is tied to the issued Review (request and
+sheet, scope and monotonic lifetime); foreign/stale answers cannot consume
+the current attempt. Explicit AllowOnce or Deny must come from the trusted
+native owner, not a renderer, remembered consent or global setting.
+A matching denied/expired/revoked attempt is terminal.
+
+After existing independent preflight/readback checks, delivery now returns the
+finite native SelectorReceipt, not Value. It contains AppID, an observed
+global leaf and an optional current-game enabled/leaf pair; missing, null,
+empty, sysmem and gmem are separately represented, not effective-mode
+inference. Other keys, other games and raw/proof payloads fail closed. It
+does not serialize into a renderer response or mint a capability.
+
+No production hook, latch change, real confirmation UI, identity provider,
+file access, Loader call, write or device action is added. Both incarnations,
+the actual coherent descriptor revision and a real dedicated native owner
+answer remain unproven; this is a test-only integration seam, not permission
+to enable P06b or evidence of apply/refresh/rollback. Node's wire specimen and
+static checks are isolated tests, not the native Rust tests nor device QA.
+
+## Wave52-AC: attempt-local sheet/result identity (production remains off)
+
+The assigned base 71db70bc did not contain AB commit d2fb2b64: all three
+restricted Git blobs matched its parent 41000cb9 exactly. The AB test-only
+changes are restored in this worktree before adding the following regression,
+without altering the assigned base or any production ingress.
+
+A private, non-serialized process-local attempt seal is minted for a
+successful review in the test broker. It is carried by the issued native
+sheet/answer and the admitted acquisition result. A foreign sheet or
+receipt with coincident request/sheet IDs, scope, revisions and clock
+ticks cannot consume the matching attempt. Cancellation and terminal
+delivery discard the local seal. The test models two independent brokers
+with deliberately identical fixture values, rejects cross-attempt
+approval and delivery, then accepts the actual matching result.
+
+This does not authenticate a plugin, supply a real native user action,
+attest configuration descriptors, enable a switch, or constitute a
+production capability. The actual identity/consent provider and serialized
+native entrance remain unproven. Release latch stays false; no device,
+configuration, cross-plugin or write operation is opened. P06b.02-.06 stay
+BLOCKED. The Node tripwire is static; the Rust fixture requires separately
+authorized native testing.

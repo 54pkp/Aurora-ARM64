@@ -325,3 +325,85 @@ test("native Turnip proof broker stays test-only and the reservation exposes no 
   assert.equal((runtime.match(/\bturnip_read_opt_in\b/g) ?? []).length, 1);
   assert.doesNotMatch(gate, /\b(?:read_armada_selector|call_plugin|spawn_blocking|OptIn)\b/);
 });
+
+// Wire-shape specimen for the finite typed observation. This is not a
+// native identity provider, ingress, approval, effective-mode resolver, or
+// transport. It never accesses configuration other than these fixtures.
+function typedProjectionFixture(appid, projection) {
+  const exact = (obj, keys) => !!obj && typeof obj === "object" && !Array.isArray(obj)
+    && Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k));
+  const leaf = env => {
+    if (exact(env, [])) return "missing";
+    if (!exact(env, ["TU_DEBUG"])) return undefined;
+    const v = env.TU_DEBUG;
+    if (v === null) return "null";
+    if (v === "") return "empty";
+    return v === "sysmem" || v === "gmem" ? v : undefined;
+  };
+  if (!exact(projection, ["read_only", "selector_only", "tweaks"])
+      || projection.read_only !== true || projection.selector_only !== true
+      || !exact(projection.tweaks, ["global", "games"])
+      || !exact(projection.tweaks.global, ["env"])) return undefined;
+  const global = leaf(projection.tweaks.global.env);
+  const games = projection.tweaks.games;
+  if (global === undefined) return undefined;
+  if (exact(games, [])) return {appid, global, game: null};
+  if (!exact(games, [String(appid)])) return undefined;
+  const row = games[String(appid)];
+  if (!exact(row, ["enabled", "env"]) || typeof row.enabled !== "boolean") return undefined;
+  const mode = leaf(row.env);
+  if (mode === undefined) return undefined;
+  return {appid, global, game: {enabled: row.enabled, leaf: mode}};
+}
+
+test("typed selector specimen distinguishes missing, null and empty; rejects leakage and other games", () => {
+  const wire = (env, games = {}) => ({read_only: true, selector_only: true, tweaks: {global: {env}, games}});
+  for (const [env, global] of [
+    [{}, "missing"], [{TU_DEBUG: null}, "null"], [{TU_DEBUG: ""}, "empty"],
+    [{TU_DEBUG: "sysmem"}, "sysmem"], [{TU_DEBUG: "gmem"}, "gmem"],
+  ]) {
+    assert.deepEqual(typedProjectionFixture(42, wire(env)), {appid: 42, global, game: null});
+  }
+  assert.deepEqual(typedProjectionFixture(42, wire({}, {"42": {enabled: false, env: {TU_DEBUG: null}}})),
+    {appid: 42, global: "missing", game: {enabled: false, leaf: "null"}});
+  for (const invalid of [
+    {...wire({}), proof: "private"}, {...wire({}), read_only: false},
+    wire({OTHER: "private"}), wire({TU_DEBUG: "gmem", OTHER: "private"}),
+    wire({TU_DEBUG: "ambiguous"}), wire({TU_DEBUG: ["gmem"]}),
+    wire({}, {"43": {enabled: true, env: {}}}),
+    wire({}, {"42": {enabled: "true", env: {}}}),
+    wire({}, {"42": {enabled: true, env: {}, extra: "private"}}),
+  ]) assert.equal(typedProjectionFixture(42, invalid), undefined);
+});
+
+test("native sheet and typed receipt remain fixture-only, explicit answer and readback proof are separate", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const gate = readFileSync(new URL(base + "runtime/turnip_read_ingress.rs", import.meta.url), "utf8");
+  const broker = readFileSync(new URL(base + "runtime/turnip_read_opt_in.rs", import.meta.url), "utf8");
+  assert.match(runtime, /^#\[cfg\(test\)\]\r?\nmod turnip_read_opt_in;$/m);
+  assert.match(gate, /const RESERVE_TURNIP_READ_FOR_REVIEW: bool = false;/);
+  assert.doesNotMatch(runtime + gate, /\b(?:open_native_review|accept_native_answer|NativeSheet|SelectorReceipt)\b/);
+  assert.match(broker, /fn open_native_review\([\s\S]+?\) -> Option<NativeSheet>/);
+  assert.match(broker, /fn accept_native_answer\(&mut self, answer: NativeAnswer,[\s\S]+?if expected != answer\.binding/);
+  assert.match(broker, /fn deliver\([^\n]+Option<SelectorReceipt>/);
+  assert.match(broker, /if before != review\.scope\.read \|\| after != before[\s\S]+?SelectorReceipt::from_projection\(before\.appid, &projected\)/);
+  assert.doesNotMatch(broker, /#\[derive\([^\]]*(?:Serialize|Deserialize)|impl\s+(?:Serialize|Deserialize)\b/);
+});
+
+test("native attempt-local seal binds sheet and acquisition delivery without a production handle", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const gate = readFileSync(new URL(base + "runtime/turnip_read_ingress.rs", import.meta.url), "utf8");
+  const broker = readFileSync(new URL(base + "runtime/turnip_read_opt_in.rs", import.meta.url), "utf8");
+  assert.match(runtime, /^#\[cfg\(test\)\]\r?\nmod turnip_read_opt_in;$/m);
+  assert.match(gate, /const RESERVE_TURNIP_READ_FOR_REVIEW: bool = false;/);
+  assert.doesNotMatch(runtime + gate, /\b(?:AttemptSeal|NativeAnswer|AcquiredRead|SelectorReceipt)\b/);
+  assert.match(broker, /struct AttemptSeal\(Arc<\(\)>\)/);
+  assert.match(broker, /Arc::ptr_eq\(&self\.0, &other\.0\)/);
+  assert.match(broker, /if expected != answer\.binding\s+\|\| !self\.1\.as_ref\(\)\.is_some_and\(\|seal\| seal\.matches\(&answer\.seal\)\)/);
+  assert.match(broker, /Some\(AcquiredRead \{ key, seal, readback \}\)/);
+  assert.match(broker, /if !self\.1\.as_ref\(\)\.is_some_and\(\|seal\| seal\.matches\(&acquired\.seal\)\)/);
+  assert.match(broker, /fn cancel\(&mut self\) \{\s+self\.0 = Phase::Spent;\s+self\.1 = None;/);
+  assert.match(broker, /fn turnip_native_sheet_and_readback_do_not_cross_attempts_on_equal_fixture_ids_and_ticks\(\)/);
+});
