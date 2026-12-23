@@ -111,3 +111,9 @@ node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/
 ```
 
 使用单个进程的无色 aurora.log 文件，必须涵盖该视图从 seq=1 开始的完整前缀；不要拼接不同 PID 或重启前后的日志。当前 Rust 日志字段 generation=（旧归档 gen=），解析均兼容但同一 view 不得混用；查询 JSON 键仍为 gen。脚本只输出该请求的脱敏分类，拒绝缺序、重复、错代及未知结构。可选帧记录使用 {view,gen,id,afterSeq,device,hasDeviceConfig,row}；afterSeq 是独立采集帧之前同视图实际已观察到的最新日志序号，不能照抄目标回包序号补造。设备对象、配置加载门与界面刷新率行须独立观测，未知填 null；并发或更新的配置请求使帧归属不明。row-observed 仅是缺行排查的一项证据，不表明模式切换、Cancel 或 P02b.05 整体验收通过。
+
+### W52AD 首个实证分叉（离线）
+
+`finding` 保留原类别；`nextCheck` 只给出固定的下一检查类别，不识别实机根因、不自动执行。两端同次布尔 false 才建议 `verify-same-call-helper`，区分确实不支持与 helper 执行或返回形态异常；QA41 独立 helper 的 `supported=true` 不是同一回包。双缺失、错型或非对象先核对 getter 返回形态；两端确实观察到不同类别才报回复分歧。缺观察、失败和超时仍分别保留，先核自然请求和该阶段回执，不猜硬件或授权。
+
+双 true 时，仅有 WebView 行构造或布局提示仍需独立同视图帧。可归属帧明确无设备对象或未加载，才检查原装 ConfigSection 状态；已有对象、已加载但无行，才检查原装条件渲染、布局或焦点。旧帧、未知状态及相互矛盾的帧不做归因。上述均为下一次已授权只读 QA 的指导，不是验收 PASS；本脚本不直调 RPC、不执行 setter。

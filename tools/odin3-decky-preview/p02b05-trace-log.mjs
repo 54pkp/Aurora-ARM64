@@ -86,7 +86,7 @@ export function inspectPanelLog(log, key, frame) {
     }
   }
   const a = attempts.get(key.id);
-  if (!a || a.gen !== key.gen) return result("request-unobserved");
+  if (!a || a.gen !== key.gen) return result("request-unobserved", { nextCheck: "observe-natural-exact-request" });
   const receipts = {
     request: a.form,
     loader: a.native === "loader" ? a.nativeClass : null,
@@ -95,42 +95,52 @@ export function inspectPanelLog(log, key, frame) {
     settledSeq: a.renderSeq ?? null,
     ...(a.ui ? { uiObservations: [...a.ui] } : {}),
   };
-  const found = finding => result(finding, receipts);
-  if (a.form === "other") return found("wrong-request-form");
-  if (a.native === "host") return found("host-error");
-  if (a.native !== "loader") return found("loader-unobserved");
-  if (!a.renderer) return found("renderer-unobserved");
-  if (!support.includes(a.nativeClass) || !support.includes(a.renderer)) return found("reply-failure");
-  if (a.nativeClass !== a.renderer) return found("support-divergence");
-  if (a.renderer !== "true") return found("same-nontrue-support");
+  const found = (finding, nextCheck) => result(finding, nextCheck ? { ...receipts, nextCheck } : receipts);
+  // W52AD: recommend the earliest evidenced boundary to inspect; neither a
+  // standalone helper nor an absent renderer event establishes a device cause.
+  if (a.form === "other") return found("wrong-request-form", "observe-natural-exact-request");
+  if (a.native === "host") return found("host-error", "verify-host-outcome");
+  if (a.native !== "loader") return found("loader-unobserved", "collect-loader-receipt");
+  const loaderSettled = support.includes(a.nativeClass);
+  if (!a.renderer) return found("renderer-unobserved", loaderSettled ? "collect-renderer-receipt" : "verify-loader-outcome");
+  if (!loaderSettled) return found("reply-failure", "verify-loader-outcome");
+  if (!support.includes(a.renderer)) return found("reply-failure", "verify-renderer-settlement");
+  if (a.nativeClass !== a.renderer) return found("support-divergence", "inspect-first-reply-divergence");
+  if (a.renderer !== "true") {
+    return found("same-nontrue-support", a.renderer === "false" ? "verify-same-call-helper" : "verify-exact-getter-shape");
+  }
+
+  const awaitFrame = finding => found(finding, "observe-independent-frame");
 
   if (!frame) {
     // Positive renderer hints, not physical-screen verification. In particular,
     // no event never means a row is absent; a different locale or code shape
     // may prevent observation. Keep the older independent-frame path intact.
     const ui = a.ui ?? [];
-    if (ui.includes("row-layout-present")) return found("row-layout-observed");
-    if (ui.includes("row-built")) return found("row-built-layout-unobserved");
-    if (ui.includes("panel-true")) return found("panel-gate-passed-row-unobserved");
-    if (ui.includes("panel-false") || ui.includes("panel-other")) return found("panel-prop-nontrue-observed");
-    if (ui.includes("loaded-true")) return found("config-loaded-panel-unobserved");
-    if (ui.includes("loaded-false")) return found("config-loaded-false-observed");
-    if (ui.length) return found("ui-state-unobserved");
-    return found("ui-unobserved");
+    if (ui.includes("row-layout-present")) return awaitFrame("row-layout-observed");
+    if (ui.includes("row-built")) return awaitFrame("row-built-layout-unobserved");
+    if (ui.includes("panel-true")) return awaitFrame("panel-gate-passed-row-unobserved");
+    if (ui.includes("panel-false") || ui.includes("panel-other")) return awaitFrame("panel-prop-nontrue-observed");
+    if (ui.includes("loaded-true")) return awaitFrame("config-loaded-panel-unobserved");
+    if (ui.includes("loaded-false")) return awaitFrame("config-loaded-false-observed");
+    if (ui.length) return awaitFrame("ui-state-unobserved");
+    return awaitFrame("ui-unobserved");
   }
   if (!same(frame, key) || !positive(frame.afterSeq) || frame.afterSeq < a.renderSeq ||
-      frame.afterSeq > seq) return found("ui-frame-not-linked");
+      frame.afterSeq > seq) return awaitFrame("ui-frame-not-linked");
   for (const [id, b] of attempts) {
     if (id !== key.id && b.requestSeq <= frame.afterSeq &&
         (b.requestSeq > a.requestSeq || (b.gen === a.gen && (!b.renderSeq || b.renderSeq > a.requestSeq)))) {
-      return found("ui-frame-not-linked");
+      return awaitFrame("ui-frame-not-linked");
     }
   }
   if (![frame.device, frame.hasDeviceConfig, frame.row].every(value => typeof value === "boolean")) {
-    return found("ui-state-unobserved");
+    return awaitFrame("ui-state-unobserved");
   }
-  if (!frame.device || !frame.hasDeviceConfig) return found(frame.row ? "row-vs-gate-conflict" : "ui-gate-closed");
-  return found(frame.row ? "row-observed" : "inspect-row-render");
+  if (!frame.device || !frame.hasDeviceConfig) {
+    return frame.row ? awaitFrame("row-vs-gate-conflict") : found("ui-gate-closed", "inspect-stock-config-state");
+  }
+  return frame.row ? found("row-observed") : found("inspect-row-render", "inspect-stock-row-render-focus");
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

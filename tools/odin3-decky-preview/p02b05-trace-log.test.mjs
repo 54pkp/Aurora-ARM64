@@ -105,3 +105,40 @@ test("a racing or superseding config request leaves the frame unlinked", () => {
     record(5, "loader", "true"), record(6, "renderer", "true"));
   assert.equal(inspectPanelLog(previous, key, { ...frame, afterSeq: 6 }).finding, "row-observed");
 });
+
+test("W52AD routes by the first observed getter boundary, never by a standalone helper", () => {
+  const route = (...lines) => inspectPanelLog(run(...lines), key).nextCheck;
+  assert.equal(route("standalone status supported=true, no same-call trace"), "observe-natural-exact-request");
+  assert.equal(route(record(1, "request", "other"), loader, renderer), "observe-natural-exact-request");
+  assert.equal(route(request), "collect-loader-receipt");
+  assert.equal(route(request, record(2, "host", "error")), "verify-host-outcome");
+  assert.equal(route(request, loader), "collect-renderer-receipt");
+  assert.equal(route(request, record(2, "loader", "timeout"), record(3, "renderer", "error")), "verify-loader-outcome");
+  for (const rendererClass of ["error", "invalid", "timeout"]) {
+    assert.equal(route(request, loader, record(3, "renderer", rendererClass)), "verify-renderer-settlement");
+  }
+  assert.equal(route(request, loader, record(3, "renderer", "false")), "inspect-first-reply-divergence");
+  const nativeFalse = record(2, "loader", "false");
+  const rendererFalse = record(3, "renderer", "false");
+  assert.equal(route(request, nativeFalse, rendererFalse), "verify-same-call-helper");
+  assert.equal(route(request, nativeFalse, record(3, "renderer", "false", { ...key, id: 94 })), undefined);
+  for (const kind of ["missing", "wrong-type", "not-object"]) {
+    assert.equal(route(request, record(2, "loader", kind), record(3, "renderer", kind)), "verify-exact-getter-shape");
+  }
+});
+
+test("W52AD routes stock UI only after independent same-view state and row evidence", () => {
+  const whole = run(trace, record(4, "ui", "loaded-true"), record(5, "ui", "panel-true"),
+    record(6, "ui", "row-built"), record(7, "ui", "row-layout-present"));
+  const layout = inspectPanelLog(whole, key);
+  assert.equal(layout.finding, "row-layout-observed");
+  assert.equal(layout.nextCheck, "observe-independent-frame");
+  const classify = partial => inspectPanelLog(whole, key, { ...frame, afterSeq: 7, ...partial }).nextCheck;
+  assert.equal(classify({ id: 94, row: false }), "observe-independent-frame");
+  assert.equal(classify({ hasDeviceConfig: null, row: false }), "observe-independent-frame");
+  assert.equal(classify({ device: false, row: true }), "observe-independent-frame");
+  assert.equal(classify({ device: false, row: false }), "inspect-stock-config-state");
+  assert.equal(classify({ hasDeviceConfig: false, row: false }), "inspect-stock-config-state");
+  assert.equal(classify({ row: false }), "inspect-stock-row-render-focus");
+  assert.equal(classify({}), undefined);
+});
