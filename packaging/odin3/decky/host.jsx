@@ -825,8 +825,11 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,storage,...config}=data;
+  const {source,storage,qaArmadaDeviceTrace,...config}=data;
   context=Object.freeze(config);
+  if(hostToken && qaArmadaDeviceTrace===true)rpc.setDeviceConfigObserver((id,kind)=>{
+    send({type:"warning",code:"qa_armada_device_result",id,class:kind});
+  });
   qaFocusEnabled=config.qaFocusExport===true;
   if (qaFocusEnabled) setQaFocusReporter(({activeText,activeTab})=>{
     if (alive && !failed) send({type:"warning",code:"qa_focus",activeText,activeTab});

@@ -12,7 +12,20 @@ export function requests(send,clock=globalThis){
   prior?.dispose();
   const stream={seq:prior?.seq??0,dispose};
   streams.set(send,stream);
-  let live=true;
+  let live=true, deviceConfigObserver=null, observedDeviceCalls=0;
+  function observeDevice(id,kind,result){
+    try{
+      if(kind==="result"){
+        if(!result||typeof result!=="object"||Array.isArray(result))kind="not-object";
+        else if(!Object.hasOwn(result,"panelCalibrationSupported"))kind="missing";
+        else{
+          const bit=result.panelCalibrationSupported;
+          kind=bit===true?"true":bit===false?"false":"wrong-type";
+        }
+      }
+      deviceConfigObserver?.(id,kind);
+    }catch{/* Optional diagnostics must not change the request outcome. */}
+  }
   function request(method,args,type="call"){
     if(!live || pending.size>=LIMIT || stream.seq>=Number.MAX_SAFE_INTEGER ||
       typeof method!=="string" || !/^[a-zA-Z][a-zA-Z0-9_]{0,95}$/.test(method) ||
@@ -20,6 +33,9 @@ export function requests(send,clock=globalThis){
       return Promise.reject(new Error("Decky method unavailable"));
     }
     const id=++stream.seq;
+    const observe=!!deviceConfigObserver && method==="get_device_config" &&
+      type==="call" && observedDeviceCalls<16;
+    if(observe)observedDeviceCalls++;
     return new Promise((resolve,reject)=>{
       const timer=clock.setTimeout(()=>{
         if(!pending.delete(id))return;
@@ -29,8 +45,9 @@ export function requests(send,clock=globalThis){
           try{send({type:"cancel",id})}catch{/* The bridge may be gone. */}
           reject(new Error("Decky request timed out. Check the result before retrying."));
         }else reject(new Error("Service request timed out"));
+        if(observe)observeDevice(id,"timeout");
       },type==="call"?CALL_TIMEOUT:SERVICE_TIMEOUT);
-      pending.set(id,{resolve,reject,timer});
+      pending.set(id,{resolve,reject,timer,observe});
       try{send({type,id,method,args})}catch(e){
         clock.clearTimeout(timer);pending.delete(id);reject(e);
       }
@@ -45,11 +62,18 @@ export function requests(send,clock=globalThis){
     const hasError=Object.hasOwn(data,"error");
     if(hasError===Object.hasOwn(data,"result") || (hasError && (typeof error!=="string" || !error))){
       target.reject(new Error("Invalid Decky reply. Check the result before retrying."));
-    }else if(hasError)target.reject(new Error(error));
-    else target.resolve(result);
+      if(target.observe)observeDevice(id,"invalid");
+    }else if(hasError){
+      target.reject(new Error(error));
+      if(target.observe)observeDevice(id,"error");
+    }else{
+      target.resolve(result);
+      if(target.observe)observeDevice(id,"result",result);
+    }
   }
   function dispose(){
     live=false;
+    deviceConfigObserver=null;
     // The native session owns cancellation. Never post into a replacement.
     for(const entry of pending.values()){
       clock.clearTimeout(entry.timer);
@@ -57,5 +81,7 @@ export function requests(send,clock=globalThis){
     }
     pending.clear();
   }
-  return {request,reply,dispose};
+  return {request,reply,dispose,setDeviceConfigObserver(observer){
+    if(live)deviceConfigObserver=typeof observer==="function"?observer:null;
+  }};
 }

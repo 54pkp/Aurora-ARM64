@@ -14,6 +14,37 @@ function testBridge(){
   return {api,messages,jobs,expire,clock};
 }
 
+test("P02b.05 observer keeps exact settlements and copies no payload or error",async()=>{
+  const {api,expire}=testBridge(), records=[];
+  const off=api.request("get_device_config",[]);
+  api.setDeviceConfigObserver((...record)=>records.push(record));
+  api.reply({id:1,result:7});assert.equal(await off,7);assert.deepEqual(records,[]);
+  const other=api.request("get_initial_config",[]);
+  const rows=[{result:{panelCalibrationSupported:true,secret:"synthetic-private"}},
+    {result:{panelCalibrationSupported:false}},{result:{device:{panelCalibrationSupported:true}}},
+    {result:{panelCalibrationSupported:"false"}},{result:{},error:"bad"},
+    {error:"secret-error"},{result:7}];
+  const results=Promise.allSettled([other,...rows.map(()=>api.request("get_device_config",[])),
+    api.request("get_device_config",[]),api.request("get_device_config",[],"service")]);
+  for(let i=0;i<rows.length;i++)api.reply({id:i+3,...rows[i]});
+  api.reply({id:2,result:{}});expire(10);
+  api.reply({id:10,result:{}});api.reply({id:3,result:{}});
+  api.reply({id:11,result:{}});
+  assert.deepEqual(records,[[3,"true"],[4,"false"],[5,"missing"],[6,"wrong-type"],
+    [7,"invalid"],[8,"error"],[9,"not-object"],[10,"timeout"]]);
+  assert.equal((await results)[1].value.secret,"synthetic-private");
+});
+
+test("P02b.05 observer is capped per stream and failures do not change results",async()=>{
+  const {api}=testBridge(), records=[];
+  api.setDeviceConfigObserver((...record)=>{records.push(record);throw new Error("observe");});
+  for(let id=1;id<=17;id++){
+    const task=api.request("get_device_config",[]);
+    api.reply({id,result:7});assert.equal(await task,7);
+  }
+  assert.deepEqual(records,Array.from({length:16},(_,i)=>[i+1,"not-object"]));
+});
+
 test("only a timed-out plugin request cancels its own id, never resubmits",async()=>{
   const {api,messages,jobs,expire}=testBridge();
   const a=api.request("work",[1]),b=api.request("work",[2]);

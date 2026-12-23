@@ -2141,6 +2141,85 @@ async fn send(tx: &mpsc::Sender<Value>, msg: Value) -> R<()> {
         .map_err(|_| Fault::Renderer)
 }
 
+// Opt-in evidence only. Never copy or log a payload, plugin string or error.
+struct ArmadaQaTrace {
+    view: u64,
+    count: u8,
+    seq: u64,
+    pending: BTreeMap<u64, (u64, bool)>,
+}
+
+impl ArmadaQaTrace {
+    fn record(&mut self, id: u64, gen: u64, stage: &'static str, class: &'static str) {
+        self.seq += 1;
+        tracing::info!(target: "aurora::qa::p02b05",
+            view = self.view, gen, id, seq = self.seq, stage, class,
+            "get_device_config");
+    }
+
+    fn request(&mut self, req: &Request, gen: u64) {
+        if req.method != "get_device_config" || self.count >= 16 {
+            return;
+        }
+        self.count += 1;
+        self.pending.insert(req.id, (gen, false));
+        let class = match (&req.target, req.args.is_empty()) {
+            (RequestTarget::LoaderLegacy, true) => "legacy-noargs",
+            (RequestTarget::Loader, true) => "positional-noargs",
+            _ => "other",
+        };
+        self.record(req.id, gen, "request", class);
+    }
+
+    fn native_result(&mut self, id: u64, gen: u64, result: &Result<Value, CallError>) {
+        let Some((issued, saw_loader)) = self.pending.get_mut(&id) else { return; };
+        if *issued != gen {
+            return;
+        }
+        let (stage, class) = match result {
+            Ok(v) => {
+                *saw_loader = true;
+                ("loader", armada_support_class(v))
+            }
+            Err(CallError::Loader(loader::Failure::Timeout)) => ("loader", "timeout"),
+            Err(CallError::Loader(_)) => ("loader", "error"),
+            Err(CallError::Service(_)) => ("host", "error"),
+        };
+        self.record(id, gen, stage, class);
+    }
+
+    fn renderer_result(&mut self, msg: &Value, gen: u64) {
+        let Some(id) = msg["id"].as_u64() else { return; };
+        let Some(&(issued, saw_loader)) = self.pending.get(&id) else { return; };
+        if issued != gen {
+            return;
+        }
+        let class = match msg["class"].as_str() {
+            Some("true") if saw_loader => "true",
+            Some("false") if saw_loader => "false",
+            Some("missing") if saw_loader => "missing",
+            Some("wrong-type") if saw_loader => "wrong-type",
+            Some("not-object") if saw_loader => "not-object",
+            Some("error") => "error",
+            Some("invalid") => "invalid",
+            Some("timeout") => "timeout",
+            _ => return,
+        };
+        self.pending.remove(&id);
+        self.record(id, gen, "renderer", class);
+    }
+}
+
+fn armada_support_class(value: &Value) -> &'static str {
+    let Some(object) = value.as_object() else { return "not-object"; };
+    match object.get("panelCalibrationSupported") {
+        Some(Value::Bool(true)) => "true",
+        Some(Value::Bool(false)) => "false",
+        Some(_) => "wrong-type",
+        None => "missing",
+    }
+}
+
 async fn reply(tx: &mpsc::Sender<Value>, id: u64, result: Result<Value, &'static str>) -> R<()> {
     let data = match result {
         Ok(v) => json!({"id":id,"result":v}),
@@ -3384,10 +3463,20 @@ async fn run_inner(
         if !info.get("lockScreenActive").is_some_and(Value::is_boolean) {
             info["lockScreenActive"] = Value::Bool(boot_lock_screen);
         }
+        let armada_qa = plugin.name == ARMADA_PLUGIN
+            && plugin.version.as_deref() == Some("0.1.0")
+            && plugin.api_version == Some(1)
+            && !fixture && session.is_some() && info["syntheticOnly"] != true
+            && std::env::var_os("AURORA_QA_ARMADA_DEVICE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && crate::bigpicture::qa_state::qa_state_target().is_some();
         let mut data = info.clone();
         // Only native opt-in may enable reporting; never inherit an untrusted plugin option.
         if let Some(obj) = data.as_object_mut() {
             obj.remove("qaFocusExport");
+            obj.remove("qaArmadaDeviceTrace");
+            if armada_qa {
+                obj.insert("qaArmadaDeviceTrace".into(), Value::Bool(true));
+            }
             if crate::bigpicture::qa_state::qa_state_target().is_some() {
                 obj.insert("qaFocusExport".into(), Value::Bool(true));
             }
@@ -3442,6 +3531,7 @@ async fn run_inner(
                 shortcut_ctx,
                 hooks,
                 projection,
+                armada_qa,
             )=>result,
         };
         drop(write);
@@ -3524,6 +3614,7 @@ async fn serve<'a>(
     shortcut_ctx: Option<shortcuts::Context>,
     hooks: RuntimeHooks,
     projection: services::tech::ViewLease,
+    armada_qa: bool,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
     // Default (non-strict) full local allow. The runtime set
@@ -3581,6 +3672,9 @@ async fn serve<'a>(
     let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
     let _modal_lease = ModalLease(client.ctx.clone(), view_token);
     let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
+    let mut armada_trace = armada_qa.then(|| ArmadaQaTrace {
+        view: view_token, count: 0, seq: 0, pending: BTreeMap::new(),
+    });
     let mut http_streams = LoopbackHttpStreams::new();
     let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
     let mut last_theme_css = info["themeCss"].as_str().unwrap_or_default().to_owned();
@@ -3752,6 +3846,7 @@ async fn serve<'a>(
                         if let Some(transition) = projection.native_context_transition(|| fence.apply_page_transition(&value)) {
                             report_since_ms = clock_ms();
                             if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
+                            if let Some(trace) = armada_trace.as_mut() { trace.pending.clear(); }
                             // D03: running game, detail-page game, or signed-in
                             // account changed. Immediately drop stale
                             // subscriptions, pending reviews, queued approvals,
@@ -4168,6 +4263,12 @@ async fn serve<'a>(
                                 lease.publish_qa_decky_focus_update(msg.get("activeText").and_then(Value::as_str),
                                     msg.get("activeTab").and_then(Value::as_str));
                                 client.ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        if msg["code"] == "qa_armada_device_result" {
+                            if let Some(trace) = armada_trace.as_mut() {
+                                trace.renderer_result(&msg, fence.generation());
                             }
                             continue;
                         }
@@ -5258,6 +5359,10 @@ async fn serve<'a>(
                             };
                             (args, RequestTarget::Loader)
                         };
+                        let mut req=Request{id,method,args,target};
+                        if let Some(trace) = armada_trace.as_mut() {
+                            trace.request(&req, fence.generation());
+                        }
                         let Some(s)=session else{
                             reply(write,id,Err(t!("Isolated preview"))).await?;
                             continue;
@@ -5266,7 +5371,6 @@ async fn serve<'a>(
                             reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                             continue;
                         }
-                        let mut req=Request{id,method,args,target};
                         if allow_all {
                             // Default (non-strict) full local allow: the verified
                             // document-token bridge view dispatches every method
@@ -5834,6 +5938,11 @@ async fn serve<'a>(
                     if native_collection { projection.cancel_native(Some(id)); }
                     continue;
                 };
+                if let Some(trace) = armada_trace.as_mut() {
+                    // This exact own getter uses the unprojected Session result
+                    // in both consent modes. An error does not prove a backend reply.
+                    trace.native_result(id, issued, &answer);
+                }
                 let result=match answer{
                     Ok(v)=>Ok(v),
                     Err(CallError::Loader(loader::Failure::Timeout))=>{
@@ -5915,6 +6024,47 @@ mod tests {
         assert!(session.is_none());
         assert_eq!(calls.get(), 1);
         close_owned_session(&mut session, (), |_| async { panic!("double close") }).await;
+    }
+
+    #[test]
+    fn p02b05_qa_support_classes_never_coerce_or_unwrap_a_result() {
+        for (value, expected) in [
+            (json!({"panelCalibrationSupported":true}), "true"),
+            (json!({"panelCalibrationSupported":false}), "false"),
+            (json!({"device":{"panelCalibrationSupported":true}}), "missing"),
+            (json!({"panelCalibrationSupported":"false"}), "wrong-type"),
+            (json!(null), "not-object"),
+        ] {
+            assert_eq!(armada_support_class(&value), expected);
+        }
+    }
+
+    #[test]
+    fn p02b05_qa_drops_foreign_stale_and_duplicate_receipts() {
+        let mut trace = ArmadaQaTrace { view: 1, count: 0, seq: 0, pending: BTreeMap::new() };
+        let mut req = Request {
+            id: 1, method: "get_device_config".into(), args: Vec::new(), target: RequestTarget::Loader,
+        };
+        let receipt = json!({"id":1,"class":"true","unused":"synthetic secret"});
+        trace.request(&req, 2);
+        trace.renderer_result(&receipt, 2); // No successful native result yet.
+        trace.native_result(1, 3, &Ok(json!({})));
+        trace.renderer_result(&json!({"id":99,"class":"timeout"}), 2);
+        assert_eq!(trace.seq, 1);
+        trace.native_result(1, 2, &Ok(json!({"panelCalibrationSupported":true})));
+        trace.renderer_result(&receipt, 3);
+        trace.renderer_result(&json!({"id":1,"class":"untrusted value"}), 2);
+        assert_eq!(trace.seq, 2);
+        trace.renderer_result(&receipt, 2);
+        trace.renderer_result(&receipt, 2);
+        assert_eq!(trace.seq, 3);
+        assert!(trace.pending.is_empty());
+        for id in 2..=20 {
+            req.id = id;
+            trace.request(&req, 2);
+        }
+        assert_eq!(trace.count, 16);
+        assert_eq!(trace.pending.len(), 15);
     }
 
     #[test]

@@ -81,3 +81,12 @@ qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件�
 5. 若需证明可逆临时微调，须独立批准、保存原值且已预检恢复方案后，只在一档单独运行原装 Modal 的已审预览动作；待其结束、独立读到变化，再走 Cancel，观察仅必要还原动作、无 save。回读两档 live、原模式、持久文件字节及服务会话；任何告警、失焦/断线、快照缺失或不相等均 BLOCKED，不反复点、不宣称恢复。
 
 下一步修复按证据分流：两边都 false 时查同次插件 helper 的真实退出/分类；只有边界间首次出现不一致才修桥；均 true 且状态门开启但无行才修原装布局/焦点。归档已证原装 JS 真值门接受错型 truthy；若正式插件源码可用，可窄改为仅 `device.panelCalibrationSupported === true`（内层同样），并验证后端真实布尔来源，这不能修复本次尚未归因的缺行。不改通用 host/default 权限或生产 SSoT；当前仍 BLOCKED。
+
+
+### P02b.05 默认关闭的生产取证候选
+
+仅在另行授权的 QA 构建（Rust 与 Web host 同一版本）使用：沿用有效的 AURORA_QA_STATE_FILE，由 QA 进程启动环境设置 AURORA_QA_ARMADA_DEVICE_TRACE=1，保留本次进程的 aurora::qa::p02b05 INFO 日志。默认关；仅真实 Loader 会话中的 Armada Control 0.1.0/API 1 自身 get_device_config。通过原装设置页自然读取，不变更 strict、授权或版本，不调用 RPC、不点保存。结束后撤掉本次环境开关。未部署或运行实机。
+
+只比较同一进程、view、gen、id 下严格递增的 seq：request 分类仅无参/其他及旧调用形态；loader 是宿主拿到的 Session 结果分类（失败/超时不证明后端实际回包）；renderer 是正常队列接受并结算该 ID 时的脱敏分类。两侧成功结果分别区分顶层布尔真/假、缺失、错型、非对象；不会存储原始参数、结果、错误文字或账号。每视图最多 16 个，视图/上下文变更、重复/不相关回执不能拼接。取证不参与授权、路由、超时或 UI 控件决策。
+
+按同一视图、结算之后的新帧独立核查刷新率行；若原装插件内部 device 或 hasDeviceConfig 未观测，仍记未知，不能由结算分类推导。缺阶段、无调用、异常、复用进程 PID 或超出视图上限均不足以归因。双方 false 回查同次插件 helper；Loader 成功分类与 renderer 不同回查桥；双方 true 但无行，仍需同次 UI 状态。P02b.05 保持 BLOCKED。
