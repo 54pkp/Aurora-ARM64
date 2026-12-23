@@ -624,7 +624,9 @@ jobs:
             cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change \
             definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
             verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
-            move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_)
+            move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_ \
+            vela_launch_token_is_a_single_checked_assignment vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
+            vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
