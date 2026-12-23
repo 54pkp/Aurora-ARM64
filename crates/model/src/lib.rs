@@ -3402,6 +3402,11 @@ pub mod art {
         paths_by_locale(id, PORTRAIT, locale, prefer_2x)
     }
 
+    /// Header paths from the same locale/density policy as the remote request.
+    pub fn header_paths_by_locale(id: AppId, locale: &str, prefer_2x: bool) -> [Vec<String>; 3] {
+        paths_by_locale(id, "header.jpg", locale, prefer_2x)
+    }
+
     fn paths_by_locale(id: AppId, file: &'static str, locale: &str, prefer_2x: bool) -> [Vec<String>; 3] {
         PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some([Vec::new(), Vec::new(), vec![path.clone()]]),
@@ -3504,6 +3509,10 @@ pub mod art {
     pub fn header(id: AppId) -> String {
         url(id, "header.jpg")
     }
+    pub fn header_for_locale(id: AppId, locale: &str, prefer_2x: bool) -> String {
+        url_with_locale(id, "header.jpg", Some(locale), prefer_2x)
+    }
+
     fn capsule_request(id: AppId, locale: Option<&str>, prefer_2x: bool) -> String {
         let selected = url_with_locale(id, PORTRAIT, locale, prefer_2x);
         if id != 0 && selected.starts_with(CDN) {
