@@ -10,6 +10,7 @@ import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import * as transportMod from "./transport.js";
 import {requests} from "./requests.js";
+import {armadaPanelTrace} from "./armada-panel-trace.js";
 import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
@@ -34,14 +35,20 @@ const sendRpc=message=>{
 const rpc=requests(sendRpc), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let qaFocusEnabled=false;
+let qaFocusEnabled=false,qaPanelProbe=null;
 let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
   dirty=true;
   // A virtual display does not continuously acknowledge animation frames.
   // Queue once per mutation batch. GTK coalesces changed pages before painting.
-  queueMicrotask(()=>{dirty=false; if(alive&&ready)send({type:"dirty"})});
+  queueMicrotask(()=>{
+    dirty=false;
+    if(alive&&ready){
+      if(viewVisible)qaPanelProbe?.observeDom(document.getElementById("root")?.querySelector(".plugin-content-body"),node=>window.getComputedStyle(node));
+      send({type:"dirty"});
+    }
+  });
 };
 function fault(error,kind="error"){
   if(!alive||failed)return;
@@ -436,6 +443,7 @@ function closeSoon(){
 function showRoute(path,focus){
   cancelWebKeyboard();
   prepareRouteFocus(focus);
+  if(openRoute!==path)qaPanelProbe?.invalidate();
   openRoute=path;
   openVersion=routes.get(matchRoute(path))?.version;
   // A module may navigate in its factory before it supplies panel content.
@@ -761,8 +769,10 @@ function bind(){
     activePlugin:context.name,
     setActivePlugin:()=>{},
   });
-  const SP_JSX_DEV=Object.freeze({...jsx,jsxDEV:jsx.jsx});
-  Object.assign(window,{SP_REACT:React,SP_JSX:jsx,SP_JSX_DEV,SP_REACTDOM:compatReactDOM,DFL,
+  // Preserve the untouched JSX runtime unless the native host opted in.
+  const pluginJsx=qaPanelProbe?qaPanelProbe.wrap(jsx):jsx;
+  const SP_JSX_DEV=Object.freeze({...pluginJsx,jsxDEV:pluginJsx.jsx});
+  Object.assign(window,{SP_REACT:React,SP_JSX:pluginJsx,SP_JSX_DEV,SP_REACTDOM:compatReactDOM,DFL,
     React,ReactDOM:compatReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
     DeckyPluginLoader:{
       routerHook,toaster,plugins,deckyState,
@@ -825,12 +835,18 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,storage,qaArmadaDeviceTrace,armadaPanelSupportGuard,...config}=data;
+  const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,...config}=data;
   context=Object.freeze(config);
   if(hostToken && armadaPanelSupportGuard===true)rpc.requireTypedArmadaPanelSupport();
-  if(hostToken && qaArmadaDeviceTrace===true)rpc.setDeviceConfigObserver((id,kind)=>{
-    send({type:"warning",code:"qa_armada_device_result",id,class:kind});
-  });
+  if(hostToken && qaArmadaDeviceTrace===true){
+    if(qaArmadaPanelUiTrace===true&&armadaPanelSupportGuard===true)qaPanelProbe=armadaPanelTrace((id,kind)=>{
+      send({type:"warning",code:"qa_armada_panel_ui",id,class:kind});
+    });
+    rpc.setDeviceConfigObserver((id,kind)=>{
+      send({type:"warning",code:"qa_armada_device_result",id,class:kind});
+      qaPanelProbe?.settle(id,kind);
+    },(id,exact,tracked)=>qaPanelProbe?.begin(id,exact,tracked));
+  }
   qaFocusEnabled=config.qaFocusExport===true;
   if (qaFocusEnabled) setQaFocusReporter(({activeText,activeTab})=>{
     if (alive && !failed) send({type:"warning",code:"qa_focus",activeText,activeTab});
@@ -880,6 +896,7 @@ function release(){
   if(released)return releasedReceipt;
   released=true;
   if (qaFocusEnabled) {qaFocusEnabled=false;setQaFocusReporter(null);}
+  qaPanelProbe?.dispose();qaPanelProbe=null;
   clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastQueue.length=0;toastListeners.clear();
   for(const entry of injectedCss.values())entry.el?.parentNode?.removeChild?.(entry.el);
   injectedCss.clear();
@@ -934,7 +951,11 @@ window.AuroraDecky=Object.freeze({
     transport?.receive(data);
   },
   key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
-  visible(visible){if(!alive||failed)return;if(!visible)cancelWebKeyboard();setView(visible)},
+  visible(visible){
+    if(!alive||failed)return;
+    if(!visible){cancelWebKeyboard();qaPanelProbe?.invalidate()}
+    setView(visible)
+  },
   input(data){if(alive&&!failed&&ready)finishWebKeyboard(data,change)}
 });
 window.addEventListener("error",e=>fault(e.error??e.message,"warning"));

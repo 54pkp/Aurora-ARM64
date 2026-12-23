@@ -40,7 +40,7 @@ export function requests(send,clock=globalThis){
   prior?.dispose();
   const stream={seq:prior?.seq??0,dispose};
   streams.set(send,stream);
-  let live=true, guardArmadaPanel=false, deviceConfigObserver=null, observedDeviceCalls=0;
+  let live=true, guardArmadaPanel=false, deviceConfigObserver=null, deviceConfigStartObserver=null, observedDeviceCalls=0;
   let panelReadCount=0, latestPanelRead=null, panelReadback=null;
   function finishPanelRead(id,entry,result){
     if(!entry.panelRead)return;
@@ -91,6 +91,10 @@ export function requests(send,clock=globalThis){
     const checkPanelBit=guardArmadaPanel && deviceConfigCall && noLoaderArgs(args);
     const observe=!!deviceConfigObserver && deviceConfigCall && observedDeviceCalls<16;
     if(observe)observedDeviceCalls++;
+    if(deviceConfigCall){
+      // Include untracked starts to invalidate an old QA attempt at the cap.
+      try{deviceConfigStartObserver?.(id,checkPanelBit,observe)}catch{/* QA only */}
+    }
     return new Promise((resolve,reject)=>{
       const timer=clock.setTimeout(()=>{
         const entry=pending.get(id);
@@ -140,6 +144,7 @@ export function requests(send,clock=globalThis){
     panelReadback=null;
     panelReadCount=0;
     deviceConfigObserver=null;
+    deviceConfigStartObserver=null;
     // The native session owns cancellation. Never post into a replacement.
     for(const entry of pending.values()){
       clock.clearTimeout(entry.timer);
@@ -149,7 +154,10 @@ export function requests(send,clock=globalThis){
   }
   return {request,reply,dispose,requireTypedArmadaPanelSupport(){
     if(live)guardArmadaPanel=true;
-  },setDeviceConfigObserver(observer){
-    if(live)deviceConfigObserver=typeof observer==="function"?observer:null;
+  },setDeviceConfigObserver(observer,startObserver){
+    if(live){
+      deviceConfigObserver=typeof observer==="function"?observer:null;
+      deviceConfigStartObserver=typeof startObserver==="function"?startObserver:null;
+    }
   }};
 }

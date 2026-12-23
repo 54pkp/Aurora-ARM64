@@ -2146,7 +2146,16 @@ struct ArmadaQaTrace {
     view: u64,
     count: u8,
     seq: u64,
-    pending: BTreeMap<u64, (u64, bool)>,
+    pending: BTreeMap<u64, (u64, Option<&'static str>)>,
+    ui: Option<ArmadaQaUi>,
+    ui_enabled: bool,
+}
+
+struct ArmadaQaUi {
+    id: u64,
+    generation: u64,
+    settled: bool,
+    seen: u8,
 }
 
 impl ArmadaQaTrace {
@@ -2158,28 +2167,36 @@ impl ArmadaQaTrace {
     }
 
     fn request(&mut self, req: &Request, generation: u64) {
-        if req.method != "get_device_config" || self.count >= 16 {
+        if req.method != "get_device_config" {
             return;
         }
+        // Superseding/overlapping (including untracked over-cap) requests
+        // invalidate the UI witness. Never attribute a prior render to a new ID.
+        self.ui = None;
+        if self.count >= 16 { return; }
         self.count += 1;
-        self.pending.insert(req.id, (generation, false));
         let class = match (&req.target, req.args.is_empty()) {
             (RequestTarget::LoaderLegacy, true) => "legacy-noargs",
             (RequestTarget::Loader, true) => "positional-noargs",
             _ => "other",
         };
+        if self.ui_enabled && class != "other" && !self.pending.values().any(|(issued, _)| *issued == generation) {
+            self.ui = Some(ArmadaQaUi { id: req.id, generation, settled: false, seen: 0 });
+        }
+        self.pending.insert(req.id, (generation, None));
         self.record(req.id, generation, "request", class);
     }
 
     fn native_result(&mut self, id: u64, generation: u64, result: &Result<Value, CallError>) {
-        let Some((issued, saw_loader)) = self.pending.get_mut(&id) else { return; };
+        let Some((issued, native_class)) = self.pending.get_mut(&id) else { return; };
         if *issued != generation {
             return;
         }
         let (stage, class) = match result {
             Ok(v) => {
-                *saw_loader = true;
-                ("loader", armada_support_class(v))
+                let class = armada_support_class(v);
+                *native_class = Some(class);
+                ("loader", class)
             }
             Err(CallError::Loader(loader::Failure::Timeout)) => ("loader", "timeout"),
             Err(CallError::Loader(_)) => ("loader", "error"),
@@ -2190,7 +2207,8 @@ impl ArmadaQaTrace {
 
     fn renderer_result(&mut self, msg: &Value, generation: u64) {
         let Some(id) = msg["id"].as_u64() else { return; };
-        let Some(&(issued, saw_loader)) = self.pending.get(&id) else { return; };
+        let Some(&(issued, native_class)) = self.pending.get(&id) else { return; };
+        let saw_loader = native_class.is_some();
         if issued != generation {
             return;
         }
@@ -2206,7 +2224,41 @@ impl ArmadaQaTrace {
             _ => return,
         };
         self.pending.remove(&id);
+        if self.ui.as_ref().is_some_and(|ui| ui.id == id && ui.generation == generation) {
+            if native_class == Some("true") && class == "true" {
+                if let Some(ui) = self.ui.as_mut() { ui.settled = true; }
+            } else {
+                self.ui = None;
+            }
+        }
         self.record(id, generation, "renderer", class);
+    }
+
+    fn ui_result(&mut self, msg: &Value, generation: u64) {
+        let Some(id) = msg["id"].as_u64() else { return; };
+        let Some(ui) = self.ui.as_mut() else { return; };
+        if ui.id != id || ui.generation != generation || !ui.settled { return; }
+        let (class, bit) = match msg["class"].as_str() {
+            Some("loaded-true") => ("loaded-true", 1),
+            Some("loaded-false") => ("loaded-false", 2),
+            Some("loaded-other") => ("loaded-other", 4),
+            Some("panel-true") if ui.seen & 1 != 0 => ("panel-true", 8),
+            Some("panel-false") if ui.seen & 1 != 0 => ("panel-false", 16),
+            Some("panel-other") if ui.seen & 1 != 0 => ("panel-other", 32),
+            Some("row-built") if ui.seen & 8 != 0 => ("row-built", 64),
+            Some("row-layout-present") if ui.seen & 64 != 0 => ("row-layout-present", 128),
+            _ => return,
+        };
+        if ui.seen & bit != 0 { return; }
+        ui.seen |= bit;
+        // Fixed vocabulary only. A renderer hint is not device capability or
+        // a physical-screen receipt and may never authorize any work.
+        self.record(id, generation, "ui", class);
+    }
+
+    fn clear_context(&mut self) {
+        self.pending.clear();
+        self.ui = None;
     }
 }
 
@@ -3477,17 +3529,24 @@ async fn run_inner(
             && plugin.name == ARMADA_PLUGIN
             && plugin.version.as_deref() == Some("0.1.0")
             && plugin.api_version == Some(1);
+        let armada_ui_qa = armada_qa && armada_panel_support_guard
+            && plugin.loaded_version == plugin.version
+            && plugin.status == super::super::inventory::Status::Loaded;
         let mut data = info.clone();
         // Never inherit these host-owned options from the plugin context.
         if let Some(obj) = data.as_object_mut() {
             obj.remove("qaFocusExport");
             obj.remove("qaArmadaDeviceTrace");
+            obj.remove("qaArmadaPanelUiTrace");
             obj.remove("armadaPanelSupportGuard");
             if armada_panel_support_guard {
                 obj.insert("armadaPanelSupportGuard".into(), Value::Bool(true));
             }
             if armada_qa {
                 obj.insert("qaArmadaDeviceTrace".into(), Value::Bool(true));
+            }
+            if armada_ui_qa {
+                obj.insert("qaArmadaPanelUiTrace".into(), Value::Bool(true));
             }
             if crate::bigpicture::qa_state::qa_state_target().is_some() {
                 obj.insert("qaFocusExport".into(), Value::Bool(true));
@@ -3544,6 +3603,7 @@ async fn run_inner(
                 hooks,
                 projection,
                 armada_qa,
+                armada_ui_qa,
             )=>result,
         };
         drop(write);
@@ -3627,6 +3687,7 @@ async fn serve<'a>(
     hooks: RuntimeHooks,
     projection: services::tech::ViewLease,
     armada_qa: bool,
+    armada_ui_qa: bool,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
     // Default (non-strict) full local allow. The runtime set
@@ -3685,7 +3746,8 @@ async fn serve<'a>(
     let _modal_lease = ModalLease(client.ctx.clone(), view_token);
     let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
     let mut armada_trace = armada_qa.then(|| ArmadaQaTrace {
-        view: view_token, count: 0, seq: 0, pending: BTreeMap::new(),
+        view: view_token, count: 0, seq: 0, pending: BTreeMap::new(), ui: None,
+        ui_enabled: armada_ui_qa,
     });
     let mut http_streams = LoopbackHttpStreams::new();
     let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
@@ -3858,7 +3920,7 @@ async fn serve<'a>(
                         if let Some(transition) = projection.native_context_transition(|| fence.apply_page_transition(&value)) {
                             report_since_ms = clock_ms();
                             if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
-                            if let Some(trace) = armada_trace.as_mut() { trace.pending.clear(); }
+                            if let Some(trace) = armada_trace.as_mut() { trace.clear_context(); }
                             // D03: running game, detail-page game, or signed-in
                             // account changed. Immediately drop stale
                             // subscriptions, pending reviews, queued approvals,
@@ -4281,6 +4343,12 @@ async fn serve<'a>(
                         if msg["code"] == "qa_armada_device_result" {
                             if let Some(trace) = armada_trace.as_mut() {
                                 trace.renderer_result(&msg, fence.generation());
+                            }
+                            continue;
+                        }
+                        if msg["code"] == "qa_armada_panel_ui" {
+                            if let Some(trace) = armada_trace.as_mut() {
+                                trace.ui_result(&msg, fence.generation());
                             }
                             continue;
                         }
@@ -6053,7 +6121,7 @@ mod tests {
 
     #[test]
     fn p02b05_qa_drops_foreign_stale_and_duplicate_receipts() {
-        let mut trace = ArmadaQaTrace { view: 1, count: 0, seq: 0, pending: BTreeMap::new() };
+        let mut trace = ArmadaQaTrace { view: 1, count: 0, seq: 0, pending: BTreeMap::new(), ui: None, ui_enabled: true };
         let mut req = Request {
             id: 1, method: "get_device_config".into(), args: Vec::new(), target: RequestTarget::Loader,
         };
@@ -6077,6 +6145,43 @@ mod tests {
         }
         assert_eq!(trace.count, 16);
         assert_eq!(trace.pending.len(), 15);
+    }
+
+    #[test]
+    fn p02b05_ui_trace_requires_same_exact_settled_attempt_and_ordered_fixed_classes() {
+        let mut trace = ArmadaQaTrace { view: 1, count: 0, seq: 0, pending: BTreeMap::new(), ui: None, ui_enabled: true };
+        let mut req = Request { id: 1, method: "get_device_config".into(),
+            args: Vec::new(), target: RequestTarget::Loader };
+        let note = |id, class| json!({"id":id,"class":class,"raw":"never copied"});
+        trace.request(&req, 2);
+        trace.ui_result(&note(1,"loaded-true"), 2);
+        assert_eq!(trace.seq, 1);
+        trace.native_result(1, 2, &Ok(json!({"panelCalibrationSupported":true})));
+        trace.renderer_result(&note(1,"true"), 2);
+        trace.ui_result(&note(1,"row-layout-present"), 2);
+        trace.ui_result(&note(1,"loaded-true"), 3);
+        trace.ui_result(&note(2,"loaded-true"), 2);
+        assert_eq!(trace.seq, 3);
+        for class in ["loaded-false", "loaded-true", "panel-true", "row-built", "row-layout-present"] {
+            trace.ui_result(&note(1,class), 2);
+            trace.ui_result(&note(1,class), 2);
+        }
+        assert_eq!(trace.seq, 8);
+        req.id = 2;
+        trace.request(&req, 2);
+        trace.ui_result(&note(1,"panel-other"), 2);
+        assert_eq!(trace.seq, 9);
+        trace.clear_context();
+        trace.renderer_result(&note(2,"true"), 3);
+        assert!(trace.ui.is_none());
+        assert_eq!(trace.seq, 9);
+        trace.ui_enabled = false;
+        trace.request(&req, 3);
+        trace.native_result(2, 3, &Ok(json!({"panelCalibrationSupported":true})));
+        trace.renderer_result(&note(2,"true"), 3);
+        trace.ui_result(&note(2,"loaded-true"), 3);
+        assert!(trace.ui.is_none());
+        assert_eq!(trace.seq, 12);
     }
 
     #[test]

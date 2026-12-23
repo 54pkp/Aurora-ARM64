@@ -101,11 +101,13 @@ qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件�
 
 按同一视图、结算之后的新帧独立核查刷新率行；若原装插件内部 device 或 hasDeviceConfig 未观测，仍记未知，不能由结算分类推导。缺阶段、无调用、异常、复用进程 PID 或超出视图上限均不足以归因。双方 false 回查同次插件 helper；Loader 成功分类与 renderer 不同回查桥；双方 true 但无行，仍需同次 UI 状态。P02b.05 保持 BLOCKED。
 
+当 native Loader 的已加载版本一致、状态 Loaded、既有窄门成立时，同一 QA 开关额外启用 host-owned UI 观察；开关关闭或身份不足时不包装 JSX。仅在同一 exact own 无参请求 Loader 与 renderer 均 true 后，记录审阅过的 ConfigSection loaded-true/false/other、PanelCalibration supported 类、ButtonRow 构造及 zh-CN「刷新率」/未翻译键的 DFL Field 布局存在正证。不调用组件、children 或 onClick，不更改 props、回复、门控和按钮，不抄出 DOM 文本、配置、账号。事件只含固定类、数字 view/generation/id/seq；切页、隐藏、竞争、超限和旧代拒绝借证。没有事件不能证明缺行；row-layout-observed 只是 WebView 布局正证，不是物理屏截图、模式切换或 PASS。
+
 在仓库根可离线检查上述真实日志格式，不连接 Loader 或设备：
 
 ```powershell
 node tools/odin3-decky-preview/p02b05-trace-log.mjs <单进程日志> <view> <gen> <id> [独立帧观测.json]
-node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs
+node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/decky/armada-panel-trace.test.mjs
 ```
 
-使用单个进程的无色 aurora.log 文件，必须涵盖该视图从 seq=1 开始的完整前缀；不要拼接不同 PID 或重启前后的日志。脚本只输出该请求的脱敏分类，拒绝缺序、重复、错代及未知结构。可选帧记录使用 {view,gen,id,afterSeq,device,hasDeviceConfig,row}；afterSeq 是独立采集帧之前同视图实际已观察到的最新日志序号，不能照抄目标回包序号补造。设备对象、配置加载门与界面刷新率行须独立观测，未知填 null；并发或更新的配置请求使帧归属不明。row-observed 仅是缺行排查的一项证据，不表明模式切换、Cancel 或 P02b.05 整体验收通过。
+使用单个进程的无色 aurora.log 文件，必须涵盖该视图从 seq=1 开始的完整前缀；不要拼接不同 PID 或重启前后的日志。当前 Rust 日志字段 generation=（旧归档 gen=），解析均兼容但同一 view 不得混用；查询 JSON 键仍为 gen。脚本只输出该请求的脱敏分类，拒绝缺序、重复、错代及未知结构。可选帧记录使用 {view,gen,id,afterSeq,device,hasDeviceConfig,row}；afterSeq 是独立采集帧之前同视图实际已观察到的最新日志序号，不能照抄目标回包序号补造。设备对象、配置加载门与界面刷新率行须独立观测，未知填 null；并发或更新的配置请求使帧归属不明。row-observed 仅是缺行排查的一项证据，不表明模式切换、Cancel 或 P02b.05 整体验收通过。

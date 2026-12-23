@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 // Use the uncoloured Rust file logger, not journal snippets or messages
 // containing a copy of the trace target in arbitrary log payloads.
 const logTag = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\s+INFO\s+aurora::qa::p02b05:\s+/;
-const event = /^get_device_config view=(\d+) gen=(\d+) id=(\d+) seq=(\d+) stage=(?:"([a-z]+)"|([a-z]+)) class=(?:"([a-z-]+)"|([a-z-]+))$/;
+// The current Rust 2024 code emits generation=; older archives used gen=.
+const event = /^get_device_config view=(\d+) (gen|generation)=(\d+) id=(\d+) seq=(\d+) stage=(?:"([a-z]+)"|([a-z]+)) class=(?:"([a-z-]+)"|([a-z-]+))$/;
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const support = ["true", "false", "missing", "wrong-type", "not-object"];
 const classes = {
@@ -13,6 +14,8 @@ const classes = {
   loader: [...support, "error", "timeout"],
   host: ["error"],
   renderer: [...support, "error", "invalid", "timeout"],
+  ui: ["loaded-true", "loaded-false", "loaded-other", "panel-true", "panel-false",
+    "panel-other", "row-built", "row-layout-present"],
 };
 const same = (a, b) => a?.view === b.view && a.gen === b.gen && a.id === b.id;
 
@@ -24,16 +27,23 @@ export function inspectPanelLog(log, key, frame) {
   const attempts = new Map();
   let seq = 0;
   let generation = 0;
+  let generationField = null;
   for (const line of log.split(/\r?\n/)) {
     const tag = logTag.exec(line);
     if (!tag) continue;
     const match = event.exec(line.slice(tag.index + tag[0].length).trimEnd());
     if (!match) return result("malformed-trace");
-    const [view, gen, id, n] = match.slice(1, 5).map(Number);
+    const view = Number(match[1]);
+    const generationName = match[2];
+    const [gen, id, n] = match.slice(3, 6).map(Number);
     if (![view, gen, id, n].every(positive)) return result("malformed-trace");
     if (view !== key.view) continue;
-    const stage = match[5] ?? match[6];
-    const kind = match[7] ?? match[8];
+    // A single process/view cannot change its statically named trace field.
+    // Do not let backwards compatibility bless a splice of two builds.
+    if (generationField !== null && generationField !== generationName) return result("ambiguous-view");
+    generationField = generationName;
+    const stage = match[6] ?? match[7];
+    const kind = match[8] ?? match[9];
     // Log seq is contiguous within a view. A duplicate, gap, or generation
     // reversal means we cannot safely associate data from this view.
     if (n !== ++seq || gen < generation || !Object.hasOwn(classes, stage) || !classes[stage].includes(kind)) {
@@ -44,6 +54,25 @@ export function inspectPanelLog(log, key, frame) {
     if (stage === "request") {
       if (current) return result("ambiguous-view");
       attempts.set(id, { gen, requestSeq: n, form: kind });
+    } else if (stage === "ui") {
+      if (!current || current.gen !== gen || current.form === "other" ||
+          current.native !== "loader" || current.nativeClass !== "true" || current.renderer !== "true") {
+        return result("ambiguous-view");
+      }
+      for (const [otherId, other] of attempts) {
+        if (otherId !== id && (other.requestSeq > current.requestSeq ||
+            (other.gen === gen && (!other.renderSeq || other.renderSeq > current.requestSeq)))) {
+          return result("ambiguous-view");
+        }
+      }
+      const observed = current.ui ?? (current.ui = []);
+      if (observed.includes(kind) ||
+          (kind.startsWith("panel-") && !observed.includes("loaded-true")) ||
+          (kind === "row-built" && !observed.includes("panel-true")) ||
+          (kind === "row-layout-present" && !observed.includes("row-built"))) {
+        return result("ambiguous-view");
+      }
+      observed.push(kind);
     } else {
       if (!current || current.gen !== gen || current.renderer) return result("ambiguous-view");
       if (stage === "renderer") {
@@ -64,6 +93,7 @@ export function inspectPanelLog(log, key, frame) {
     host: a.native === "host" ? a.nativeClass : null,
     renderer: a.renderer ?? null,
     settledSeq: a.renderSeq ?? null,
+    ...(a.ui ? { uiObservations: [...a.ui] } : {}),
   };
   const found = finding => result(finding, receipts);
   if (a.form === "other") return found("wrong-request-form");
@@ -74,7 +104,20 @@ export function inspectPanelLog(log, key, frame) {
   if (a.nativeClass !== a.renderer) return found("support-divergence");
   if (a.renderer !== "true") return found("same-nontrue-support");
 
-  if (!frame) return found("ui-unobserved");
+  if (!frame) {
+    // Positive renderer hints, not physical-screen verification. In particular,
+    // no event never means a row is absent; a different locale or code shape
+    // may prevent observation. Keep the older independent-frame path intact.
+    const ui = a.ui ?? [];
+    if (ui.includes("row-layout-present")) return found("row-layout-observed");
+    if (ui.includes("row-built")) return found("row-built-layout-unobserved");
+    if (ui.includes("panel-true")) return found("panel-gate-passed-row-unobserved");
+    if (ui.includes("panel-false") || ui.includes("panel-other")) return found("panel-prop-nontrue-observed");
+    if (ui.includes("loaded-true")) return found("config-loaded-panel-unobserved");
+    if (ui.includes("loaded-false")) return found("config-loaded-false-observed");
+    if (ui.length) return found("ui-state-unobserved");
+    return found("ui-unobserved");
+  }
   if (!same(frame, key) || !positive(frame.afterSeq) || frame.afterSeq < a.renderSeq ||
       frame.afterSeq > seq) return found("ui-frame-not-linked");
   for (const [id, b] of attempts) {

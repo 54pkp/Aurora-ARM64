@@ -58,6 +58,42 @@ test("does not infer UI state from a successful renderer receipt", () => {
   assert.equal(inspectPanelLog(trace, key, frame).finding, "row-observed");
 });
 
+test("current Rust generation= logger and older gen= archives are both parsed; never mix formats", () => {
+  const current = trace.replaceAll(" gen=", " generation=");
+  assert.equal(inspectPanelLog(current, key).finding, "ui-unobserved");
+  assert.equal(inspectPanelLog(current, key, frame).finding, "row-observed");
+  const ui = run(trace, record(4,"ui","loaded-true"), record(5,"ui","panel-true"),
+    record(6,"ui","row-built"), record(7,"ui","row-layout-present"));
+  assert.equal(inspectPanelLog(ui.replaceAll(" gen=", " generation="),key).finding,"row-layout-observed");
+  assert.equal(inspectPanelLog(run(request,loader.replace(" gen=", " generation="),renderer),key).finding,"ambiguous-view");
+  assert.equal(inspectPanelLog(current.replaceAll("generation=", "generation_other="),key).finding,"malformed-trace");
+  assert.equal(inspectPanelLog(current.replaceAll("generation=", "generation=0x"),key).finding,"malformed-trace");
+});
+
+test("P02b.05 exact opt-in UI breadcrumbs do not claim a physical frame", () => {
+  const loadedFalse = record(4, "ui", "loaded-false");
+  assert.equal(inspectPanelLog(run(trace, loadedFalse), key).finding, "config-loaded-false-observed");
+  const loaded = record(5, "ui", "loaded-true");
+  assert.equal(inspectPanelLog(run(trace, loadedFalse, loaded), key).finding, "config-loaded-panel-unobserved");
+  const panel = record(6, "ui", "panel-true");
+  const row = record(7, "ui", "row-built");
+  const dom = record(8, "ui", "row-layout-present");
+  assert.equal(inspectPanelLog(run(trace, loadedFalse, loaded, panel), key).finding, "panel-gate-passed-row-unobserved");
+  assert.equal(inspectPanelLog(run(trace, loadedFalse, loaded, panel, row), key).finding, "row-built-layout-unobserved");
+  const whole = run(trace, loadedFalse, loaded, panel, row, dom);
+  const diagnosis = inspectPanelLog(whole, key);
+  assert.equal(diagnosis.finding, "row-layout-observed");
+  assert.deepEqual(diagnosis.uiObservations, ["loaded-false","loaded-true","panel-true","row-built","row-layout-present"]);
+  assert.equal(inspectPanelLog(whole, key, {...frame, afterSeq: 8}).finding, "row-observed");
+});
+
+test("P02b.05 rejects out-of-order, raced and nontrue UI receipts", () => {
+  assert.equal(inspectPanelLog(run(trace, record(4,"ui","row-layout-present")),key).finding,"ambiguous-view");
+  assert.equal(inspectPanelLog(run(trace, record(4,"ui","loaded-true"), record(5,"ui","loaded-true")),key).finding,"ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, record(2,"loader","false"),record(3,"renderer","false"),record(4,"ui","loaded-true")),key).finding,"ambiguous-view");
+  assert.equal(inspectPanelLog(run(trace, record(4,"request","legacy-noargs",{...key,id:94}),record(5,"ui","loaded-true")),key).finding,"ambiguous-view");
+});
+
 test("a racing or superseding config request leaves the frame unlinked", () => {
   const other = { ...key, id: 94 };
   const racing = run(request, record(2, "request", "positional-noargs", other), record(3, "loader", "true"), record(4, "renderer", "true"));
