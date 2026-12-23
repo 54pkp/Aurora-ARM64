@@ -1,0 +1,231 @@
+//! State for one native Search visit. Queries are not cached with provider rows.
+//! The Store adapter must replace its old response slot on a fresh request.
+
+pub(super) type AppId = u32;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub(super) enum Scope {
+    #[default]
+    All,
+    Library,
+    Store,
+    Friends,
+}
+
+impl Scope {
+    pub(super) const ALL: [Self; 4] = [Self::All, Self::Library, Self::Store, Self::Friends];
+
+    pub(super) fn shows(self, source: Source) -> bool {
+        matches!((self, source),
+            (Self::All, _) | (Self::Library, Source::Library) | (Self::Store, Source::Store))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum Source {
+    Library,
+    Store,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) struct RowKey {
+    pub(super) generation: u64,
+    pub(super) source: Source,
+    pub(super) app: AppId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Owner {
+    pub(super) account: u64,
+    pub(super) language: &'static str,
+    pub(super) country: Option<String>,
+    pub(super) online: bool,
+    pub(super) demo: bool,
+    pub(super) store_allowed: bool,
+}
+
+impl Owner {
+    pub(super) fn can_read_store(&self) -> bool {
+        self.online && self.store_allowed && !self.demo
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Visit {
+    owner: Option<Owner>,
+    query: String,
+    edit_epoch: u64,
+    arrival: Option<u64>,
+    generation: u64,
+    store_issued: bool,
+    pub(super) scope: Scope,
+}
+
+impl Visit {
+    /// Returns (invalidated rows, same-view Back). A re-open is not a Back,
+    /// even if the retained Search field happens to contain identical text.
+    pub(super) fn sync(
+        &mut self, owner: Owner, query: &str, edit_epoch: u64, arrival: u64, back: bool,
+    ) -> (bool, bool) {
+        let arrival_changed = self.arrival != Some(arrival);
+        let owner_changed = self.owner.as_ref() != Some(&owner);
+        let changed = owner_changed || self.query != query || self.edit_epoch != edit_epoch
+            || (arrival_changed && !back);
+        if owner_changed || (arrival_changed && !back) {
+            self.scope = Scope::All;
+        }
+        self.owner = Some(owner);
+        self.arrival = Some(arrival);
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.store_issued = false;
+            self.query.clear();
+            self.query.push_str(query);
+            self.edit_epoch = edit_epoch;
+        }
+        (changed, arrival_changed && back && !changed)
+    }
+
+    pub(super) fn fresh_store_slot(&self) -> bool {
+        !self.store_issued
+    }
+
+    pub(super) fn store_polled(&mut self) {
+        self.store_issued = true;
+    }
+
+    pub(super) fn key(&self, source: Source, app: AppId) -> RowKey {
+        RowKey { generation: self.generation, source, app }
+    }
+
+    /// Check again immediately before opening a native destination, not just
+    /// when the tile was painted or when its previous-frame focus was stored.
+    pub(super) fn current(
+        &self, key: RowKey, owner: &Owner, query: &str, edit_epoch: u64,
+    ) -> bool {
+        let eligible = match key.source {
+            Source::Library => owner.account != 0 || owner.demo,
+            Source::Store => owner.can_read_store(),
+        };
+        eligible && key.app != 0 && key.generation == self.generation && self.scope.shows(key.source)
+            && self.owner.as_ref() == Some(owner) && self.query == query
+            && self.edit_epoch == edit_epoch
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Projection<T> {
+    Unavailable,
+    Loading,
+    Error(String),
+    Empty,
+    Ready(T),
+}
+
+/// Only a fully classified, current provider result may become a hit. A
+/// pending classification is not an empty result, and a denied one is never
+/// shown as an interactive placeholder.
+pub(super) fn confirmed_rows<T>(
+    rows: Vec<T>, mut visible: impl FnMut(&T) -> Option<bool>,
+) -> Projection<Vec<T>> {
+    let mut pending = false;
+    let items: Vec<_> = rows.into_iter().filter(|item| match visible(item) {
+        Some(visible) => visible,
+        None => {
+            pending = true;
+            false
+        }
+    }).collect();
+    if items.is_empty() {
+        if pending { Projection::Loading } else { Projection::Empty }
+    } else {
+        Projection::Ready(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(account: u64, language: &'static str) -> Owner {
+        Owner { account, language, country: Some("us".into()), online: true,
+            demo: false, store_allowed: true }
+    }
+
+    #[test]
+    fn query_a_b_a_retires_the_first_store_slot_even_without_a_b_request() {
+        let mut view = Visit::default();
+        view.sync(owner(7, "english"), "a", 1, 1, false);
+        assert!(view.fresh_store_slot());
+        view.store_polled();
+        let old = view.key(Source::Store, 42);
+        view.sync(owner(7, "english"), "b", 2, 1, false);
+        view.sync(owner(7, "english"), "a", 3, 1, false);
+        assert!(view.fresh_store_slot());
+        assert!(!view.current(old, &owner(7, "english"), "a", 3));
+        assert!(view.current(view.key(Source::Store, 42), &owner(7, "english"), "a", 3));
+    }
+
+    #[test]
+    fn language_account_and_region_changes_retire_same_query_hits() {
+        for change in [owner(8, "english"), owner(7, "schinese"), Owner { country: None,
+            ..owner(7, "english") }, Owner { online: false, ..owner(7, "english") },
+            Owner { store_allowed: false, ..owner(7, "english") }] {
+            let mut view = Visit::default();
+            view.sync(owner(7, "english"), "星河", 1, 1, false);
+            let old = view.key(Source::Store, 42);
+            view.store_polled();
+            assert_eq!(view.sync(change.clone(), "星河", 1, 1, false), (true, false));
+            assert!(view.fresh_store_slot());
+            assert!(!view.current(old, &change, "星河", 1));
+            assert_eq!(
+                view.current(view.key(Source::Store, 42), &change, "星河", 1),
+                change.can_read_store(),
+            );
+        }
+    }
+
+    #[test]
+    fn categories_share_query_but_store_and_library_keep_separate_keys() {
+        let scope_owner = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(scope_owner.clone(), "Portal", 1, 1, false);
+        let local = view.key(Source::Library, 42);
+        let store = view.key(Source::Store, 42);
+        assert_ne!(local, store);
+        assert!(view.current(local, &scope_owner, "Portal", 1));
+        assert!(view.current(store, &scope_owner, "Portal", 1));
+        view.scope = Scope::Library;
+        assert!(view.current(local, &scope_owner, "Portal", 1));
+        assert!(!view.current(store, &scope_owner, "Portal", 1));
+        view.scope = Scope::Friends;
+        assert!(!view.current(local, &scope_owner, "Portal", 1));
+        assert!(!view.current(store, &scope_owner, "Portal", 1));
+    }
+
+    #[test]
+    fn back_preserves_category_and_anchors_but_forward_reopen_does_not() {
+        let scope_owner = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(scope_owner.clone(), "Portal", 1, 1, false);
+        view.scope = Scope::Store;
+        view.store_polled();
+        let old = view.key(Source::Store, 42);
+        assert_eq!(view.sync(scope_owner.clone(), "Portal", 1, 2, true), (false, true));
+        assert_eq!(view.scope, Scope::Store);
+        assert!(view.current(old, &scope_owner, "Portal", 1));
+        assert!(!view.fresh_store_slot());
+        assert_eq!(view.sync(scope_owner.clone(), "Portal", 1, 3, false), (true, false));
+        assert_eq!(view.scope, Scope::All);
+        assert!(!view.current(old, &scope_owner, "Portal", 1));
+    }
+
+    #[test]
+    fn hidden_rows_are_not_visible_and_unknown_is_not_empty() {
+        assert_eq!(confirmed_rows(vec![1], |_| Some(false)), Projection::Empty);
+        assert_eq!(confirmed_rows(vec![1], |_| None), Projection::Loading);
+        assert_eq!(confirmed_rows(vec![1, 2, 3], |x| match x {
+            1 => Some(false), 2 => None, _ => Some(true),
+        }), Projection::Ready(vec![3]));
+    }
+}
