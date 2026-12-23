@@ -842,11 +842,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02c.08 | Armada Control · 游戏缓存取消清理 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `启用休眠日志` 开关写入 `/etc/armada/sleep-debug-hook` 及 drop-in 后关闭清空 `systemd-suspend.service.d/` 100% 还原 |
 | P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
 | P03a.02 | Armada Emulation · 安装状态 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 工具页准确呈现已安装状态（`Steam ROM Manager ✓`）且零改动 |
-| P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
 | P03a.04 | Armada Emulation · 替换 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03a.05 | Armada Emulation · 更新 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03a.06 | Armada Emulation · 任务取消 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻 |
-| P03a.07 | Armada Emulation · 卸载 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.06 | Armada Emulation · 任务取消 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
+| P03a.07 | Armada Emulation · 卸载 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
 | P03a.08 | Armada Emulation · 配置重置 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03b.01 | Armada Emulation · 创建模拟器快捷方式 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03b.02 | Armada Emulation · 启动模拟器 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
