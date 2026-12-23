@@ -165,6 +165,23 @@ pub(crate) struct DetailActivityItem {
 pub(crate) struct DetailFriendPlaying {
     pub name: String,
     pub in_game_now: bool,
+    pub avatar: Option<String>,
+}
+
+pub(crate) fn valid_avatar_hash(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+        && hash.bytes().any(|c| c != b'0')
+}
+
+impl DetailFriendPlaying {
+    pub(crate) fn from_cached(p: &model::Persona) -> Self {
+        Self {
+            name: p.name.clone(),
+            in_game_now: p.in_game(),
+            avatar: p.avatar_hash.as_deref().filter(|hash| valid_avatar_hash(hash))
+                .map(|hash| art::avatar(Some(hash))),
+        }
+    }
 }
 
 /// Compact achievement entry rendered inside `DetailTab::YourStuff`.
@@ -172,6 +189,53 @@ pub(crate) struct DetailFriendPlaying {
 pub(crate) struct DetailAchievementItem {
     pub name: String,
     pub unlocked: bool,
+    pub icon: Option<String>,
+}
+
+impl DetailAchievementItem {
+    pub(crate) fn from_cached(app: AppId, a: &model::Achievement, online: bool) -> Self {
+        let hidden = a.hidden && !a.unlocked;
+        let asset = |url: &str| -> Option<String> {
+            // Player.GetGameAchievements supplies filenames. Only load this
+            // app's public image; never load an arbitrary/credentialed URL.
+            let stem = format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app}/");
+            let file = url.strip_prefix(&stem)?;
+            let (name, ext) = file.rsplit_once('.')?;
+            if name.is_empty() || name.len() > 128
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                || !["png", "jpg", "jpeg", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+            {
+                return None;
+            }
+            Some(if online { url.to_owned() } else {
+                format!("{}{url}", crate::image_cache::CACHED_ART_PREFIX)
+            })
+        };
+        let icon = if hidden || app == 0 {
+            None
+        } else if a.unlocked {
+            asset(&a.icon).or_else(|| asset(&a.icon_gray))
+        } else {
+            asset(&a.icon_gray)
+        };
+        Self {
+            name: if hidden { t!("Hidden achievement").to_string() } else { a.name.clone() },
+            unlocked: a.unlocked,
+            icon,
+        }
+    }
+}
+
+// Use only known PICS category values, not the existence of a launch action,
+// a local install, or a template image. An unknown category adds no badge.
+pub(crate) fn detail_category_badges(categories: &[u32]) -> Vec<&'static str> {
+    [
+        (2, t!("Single-player")), (1, t!("Multi-player")), (9, t!("Co-op")),
+        (24, t!("Shared/split screen")), (28, t!("Full controller support")),
+        (18, t!("Partial controller support")), (22, t!("Achievements")),
+        (23, t!("Steam Cloud")), (29, t!("Steam Trading Cards")), (30, t!("Workshop")),
+        (44, t!("Remote Play Together")),
+    ].into_iter().filter_map(|(id, label)| categories.contains(&id).then_some(label)).collect()
 }
 
 /// Complete read-only presentation model built by `screens::build_game_detail_model`.
@@ -201,6 +265,7 @@ pub(crate) struct GameDetailModel {
     pub achievements: Vec<DetailAchievementItem>,
     pub dlc_count: usize,
     pub collections: Vec<String>,
+    pub category_badges: Vec<&'static str>,
     pub friends_playing: Vec<DetailFriendPlaying>,
     pub activities: Vec<DetailActivityItem>,
     pub has_media_page: bool,
@@ -2093,6 +2158,36 @@ fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title
     hit.activated
 }
 
+fn draw_photo_meta_row(
+    ui: &Ui, row: Rect, clip: Rect, label: &str, value: &str, asset: Option<&str>, s: f32,
+) {
+    let p = ui.painter().with_clip_rect(clip.intersect(row));
+    let Some(url) = asset.filter(|_| row.width() >= 136.0 * s) else {
+        primitives::sp_row_info(&p, row, label, value, s);
+        return;
+    };
+    let side = (28.0 * s).min(row.height() - 4.0 * s);
+    if side <= 0.0 {
+        primitives::sp_row_info(&p, row, label, value, s);
+        return;
+    }
+    let art = Rect::from_center_size(
+        pos2(row.left() + 14.0 * s + side * 0.5, row.center().y),
+        vec2(side, side),
+    );
+    if clip.contains_rect(art) {
+        // The ordinary cache keeps the asset key bound to the hash/URL. A
+        // missing or evicted image never gets another user's art.
+        w::paint_cover(ui, art, url, primitives::corner_radius(3.0 * s));
+    }
+    let text = Rect::from_min_max(pos2(row.left() + side + 8.0 * s, row.top()), row.max);
+    p.line_segment(
+        [row.left_bottom(), text.left_bottom()],
+        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+    primitives::sp_row_info(&p, text, label, value, s);
+}
+
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -2147,12 +2242,9 @@ fn draw_activity_tab(
             } else {
                 t!("Playing now")
             };
-            primitives::sp_row_info(
-                ui.painter(),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                &friend.name,
-                status,
-                s,
+            draw_photo_meta_row(
+                ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip, &friend.name, status, friend.avatar.as_deref(), s,
             );
             y += row_h;
         }
@@ -2368,12 +2460,9 @@ fn draw_your_stuff_tab(
             } else {
                 t!("Locked")
             };
-            primitives::sp_row_info(
-                ui.painter(),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                &item.name,
-                state,
-                s,
+            draw_photo_meta_row(
+                ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip, &item.name, state, item.icon.as_deref(), s,
             );
             y += row_h;
         }
@@ -2655,6 +2744,32 @@ fn draw_game_info_tab(
             s,
         );
         y += row_h;
+    }
+
+    if !model.is_soundtrack && !model.category_badges.is_empty() {
+        let right = area.right() - 14.0 * s;
+        let start_x = left + 14.0 * s;
+        let p = ui.painter().with_clip_rect(clip);
+        let mut x = start_x;
+        let mut painted = false;
+        for label in &model.category_badges {
+            let ink = SpPalette::HIGH_EMPHASIS;
+            let badge_w = (paint::text_width(&p, label, w::font_bold(15.0 * s)) + 18.0 * s).max(28.0 * s);
+            if badge_w > right - start_x {
+                continue;
+            }
+            if x + badge_w > right {
+                y += 34.0 * s;
+                x = start_x;
+            }
+            let r = paint::badge(&p, pos2(x, y + 3.0 * s), Align2::LEFT_TOP, label, s,
+                SpPalette::GREYNEUTRAL_6, ink);
+            x = r.right() + 6.0 * s;
+            painted = true;
+        }
+        if painted {
+            y += 34.0 * s;
+        }
     }
 
     // Quick links (`Store Page`, `Support`, and `Properties` for non-soundtracks only).
@@ -3075,7 +3190,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let strip = Rect::from_min_size(pos2(54.0, 696.0), vec2(1812.0, 79.2));
         let mut model = sample_game_model(DetailTab::Activity);
-        model.friends_playing = vec![DetailFriendPlaying { name: "Fixture".into(), in_game_now: true }];
+        model.friends_playing = vec![DetailFriendPlaying { name: "Fixture".into(), in_game_now: true, avatar: None }];
         model.achievements_unlocked = 1;
         model.achievements_total = 2;
         model.activities = vec![DetailActivityItem {
@@ -3859,6 +3974,56 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    #[test]
+    fn cached_detail_achievement_art_matches_game_lock_and_visibility() {
+        let base = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/12/";
+        let color = format!("{base}color.jpg");
+        let gray = format!("{base}gray.jpg");
+        let mut a = model::Achievement {
+            icon: color.clone(), icon_gray: gray.clone(), name: "real unlock".into(),
+            ..Default::default()
+        };
+        assert_eq!(DetailAchievementItem::from_cached(12, &a, true).icon, Some(gray.clone()));
+        a.hidden = true;
+        let item = DetailAchievementItem::from_cached(12, &a, true);
+        assert!(item.icon.is_none());
+        assert_ne!(item.name, a.name);
+        a.unlocked = true;
+        assert_eq!(DetailAchievementItem::from_cached(12, &a, true).icon, Some(color.clone()));
+        assert_eq!(
+            DetailAchievementItem::from_cached(12, &a, false).icon,
+            Some(format!("{}{color}", crate::image_cache::CACHED_ART_PREFIX)),
+        );
+        assert!(DetailAchievementItem::from_cached(13, &a, true).icon.is_none());
+        a.icon = format!("{base}color.jpg?credential=fixture");
+        assert_eq!(DetailAchievementItem::from_cached(12, &a, true).icon, Some(gray));
+        a.icon_gray = "https://example.invalid/gray.jpg".into();
+        assert!(DetailAchievementItem::from_cached(12, &a, true).icon.is_none());
+    }
+
+    #[test]
+    fn cached_detail_avatar_replaces_only_its_own_valid_hash() {
+        let mut p = model::Persona {
+            avatar_hash: Some("1234567890abcdef1234567890abcdef12345678".into()),
+            ..Default::default()
+        };
+        let first = DetailFriendPlaying::from_cached(&p).avatar.unwrap();
+        p.avatar_hash = Some("ffffffffffffffffffffffffffffffffffffffff".into());
+        assert_ne!(DetailFriendPlaying::from_cached(&p).avatar.as_deref(), Some(first.as_str()));
+        for bad in ["", "https://example.invalid/img", "0000000000000000000000000000000000000000"] {
+            p.avatar_hash = Some(bad.into());
+            assert!(DetailFriendPlaying::from_cached(&p).avatar.is_none());
+        }
+        p.avatar_hash = None;
+        assert!(DetailFriendPlaying::from_cached(&p).avatar.is_none());
+    }
+
+    #[test]
+    fn detail_category_badges_only_include_known_present_metadata() {
+        assert!(detail_category_badges(&[0, 9999]).is_empty());
+        assert_eq!(detail_category_badges(&[30, 2, 2, 9999]), vec![t!("Single-player"), t!("Workshop")]);
+    }
+
     fn sample_game_model(active_tab: DetailTab) -> GameDetailModel {
         GameDetailModel {
             app_id: 1145360,
@@ -3881,17 +4046,21 @@ mod tests {
                 DetailAchievementItem {
                     name: "Escaped Tartarus".into(),
                     unlocked: true,
+                    icon: None,
                 },
                 DetailAchievementItem {
                     name: "Godlike".into(),
                     unlocked: false,
+                    icon: None,
                 },
             ],
             dlc_count: 1,
             collections: vec!["Favorites".into(), "Roguelikes".into()],
+            category_badges: Vec::new(),
             friends_playing: vec![DetailFriendPlaying {
                 name: "Alex".into(),
                 in_game_now: true,
+                avatar: None,
             }],
             activities: vec![DetailActivityItem {
                 title: "Balance Update 1.38".into(),
@@ -3928,6 +4097,7 @@ mod tests {
             achievements: Vec::new(),
             dlc_count: 0,
             collections: vec!["Audio".into()],
+            category_badges: Vec::new(),
             friends_playing: Vec::new(),
             activities: Vec::new(),
             has_media_page: false,

@@ -837,7 +837,7 @@ struct RecentGamesCache {
 fn recent_games_fingerprint(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    app.state.steam_id.hash(&mut h);
+    crate::offline_ui::session_owner(&app.state).hash(&mut h);
     // Replacements of an equally long catalog/history can change displayed names.
     (app.local_rev, app.apps_rev, app.player_games_rev).hash(&mut h);
     crate::offline_ui::owns_local_history(&app.state, &app.local.accounts).hash(&mut h);
@@ -873,7 +873,7 @@ fn cached_recent_games(
     {
         return cached.entries;
     }
-    let entries = std::sync::Arc::new(recent_games(app, hidden));
+    let entries = std::sync::Arc::new(recent_games(&app.state, &app.local, hidden));
     ui.ctx().data_mut(|d| {
         d.insert_temp(key, RecentGamesCache { fingerprint: fp, entries: entries.clone() });
     });
@@ -959,19 +959,65 @@ fn toggle_favorite_with_feedback(bp: &mut BigPicture, f: &mut Frame, id: AppId, 
 }
 
 /// Recently played games merged across account history and local installs, newest first.
-fn recent_games(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> Vec<(AppId, String, u64)> {
-    let account = app
-        .state
+fn recent_games(
+    state: &client::State,
+    local: &local::LocalState,
+    hidden: &std::collections::BTreeSet<AppId>,
+) -> Vec<(AppId, String, u64)> {
+    let Some(owner) = crate::offline_ui::session_owner(state) else {
+        return Vec::new();
+    };
+    let account = state
         .player_games
-        .get(&app.state.steam_id)
+        .get(&owner)
         .and_then(|r| r.as_ref().ok())
         .into_iter()
         .flatten()
         .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
-    let local = crate::offline_ui::personal_games(&app.state, &app.local)
+    let local = crate::offline_ui::personal_games(state, local)
         .iter()
         .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
     crate::builtin::library::sort::select_recently_played(account, local, Some(hidden))
+}
+
+#[test]
+fn recent_home_history_requires_the_active_owner_and_respects_hidden_apps() {
+    let mut state = client::State::default();
+    let mut local = local::LocalState::default();
+    let mut hidden = std::collections::BTreeSet::new();
+    let login = |owner| client::Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+    let snapshot = |owner| client::Event::PlayerGames {
+        steam_id: owner,
+        result: Ok(vec![model::PlayerGame {
+            app_id: 12, name: "cached game".into(), last_played: Some(25),
+            ..Default::default()
+        }]),
+    };
+    state.apply(&login(7));
+    state.apply(&snapshot(7));
+    assert_eq!(recent_games(&state, &local, &hidden), vec![(12, "cached game".into(), 25)]);
+    hidden.insert(12);
+    assert!(recent_games(&state, &local, &hidden).is_empty());
+    hidden.clear();
+    state.phase = client::state::Phase::Connecting;
+    assert!(recent_games(&state, &local, &hidden).is_empty());
+    state.apply(&login(8));
+    state.apply(&snapshot(7));
+    assert!(recent_games(&state, &local, &hidden).is_empty());
+    let local_account = |steam_id| model::LocalAccount {
+        steam_id, most_recent: true, account_name: String::new(),
+        persona_name: String::new(), last_login: None,
+    };
+    local.games.push(model::InstalledGame {
+        app_id: 14, name: "same-account local fallback".into(), install_dir: Default::default(),
+        library: Default::default(), size_on_disk: 0, last_updated: None, last_update_bytes: None,
+        last_played: Some(30), playtime_minutes: Some(2), state: model::InstallState::Installed,
+    });
+    local.accounts = vec![local_account(7)];
+    assert!(recent_games(&state, &local, &hidden).is_empty());
+    local.accounts = vec![local_account(8)];
+    assert_eq!(recent_games(&state, &local, &hidden),
+        vec![(14, "same-account local fallback".into(), 30)]);
 }
 
 // ---------- Home ----------
@@ -1160,7 +1206,11 @@ fn build_home_model(
     };
 
     let playing = f.app.state.playing;
-    let friend_list = f.app.state.friend_list();
+    let friend_list = if !f.app.demo && live_social_snapshot(&f.app.state) {
+        f.app.state.friend_list().into_iter().filter(visible_friend).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
 
     // Count friends currently playing each AppId for the focused-card metadata band.
     let mut friends_playing_by_app: std::collections::HashMap<AppId, usize> =
@@ -1287,10 +1337,7 @@ fn build_home_model(
     };
 
     // Tab 2: Online & in-game friends.
-    let mut online_friends: Vec<&model::Persona> = friend_list
-        .iter()
-        .filter(|p| p.in_game() || !matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
-        .collect();
+    let mut online_friends: Vec<&model::Persona> = friend_list.iter().collect();
     let online_friends_count = online_friends.len();
     online_friends.sort_by(|a, b| {
         b.in_game()
@@ -1320,7 +1367,9 @@ fn build_home_model(
                 status_text,
                 game_app_id,
                 owns_game,
-                avatar_hash: p.avatar_hash.clone(),
+                avatar_hash: p.avatar_hash.as_deref()
+                    .filter(|hash| super::steam_ui::detail::valid_avatar_hash(hash))
+                    .map(str::to_owned),
                 in_game: p.in_game(),
             }
         })
@@ -3849,6 +3898,31 @@ fn soundtrack_primary_action(has_music_dir: bool) -> SoundtrackAction {
     }
 }
 
+fn live_social_snapshot(state: &client::State) -> bool {
+    state.online() && crate::offline_ui::session_owner(state).is_some()
+}
+
+fn visible_friend(persona: &model::Persona) -> bool {
+    persona.steam_id != 0 && !matches!(persona.state, PersonaState::Offline | PersonaState::Invisible)
+}
+
+#[test]
+fn social_presence_does_not_use_hidden_or_reconnecting_personas() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    assert!(live_social_snapshot(&state));
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(!live_social_snapshot(&state));
+    let mut p = model::Persona { steam_id: 2, state: PersonaState::Invisible,
+        game_app_id: Some(12), ..Default::default() };
+    assert!(!visible_friend(&p));
+    p.state = PersonaState::Online;
+    assert!(visible_friend(&p));
+    p.steam_id = 0;
+    assert!(!visible_friend(&p));
+}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     _ui: &Ui,
@@ -3857,7 +3931,7 @@ pub(crate) fn build_game_detail_model(
 ) -> super::steam_ui::detail::GameDetailModel {
     use super::steam_ui::detail::{
         DetailAchievementItem, DetailActivityItem, DetailFriendPlaying, GameDetailModel,
-        PrimaryCtaKind, detail_cloud_needs_attention,
+        PrimaryCtaKind, detail_category_badges, detail_cloud_needs_attention,
     };
 
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
@@ -3979,10 +4053,12 @@ pub(crate) fn build_game_detail_model(
         crate::builtin::library::compat_label::odin3_compatibility_disclaimer().to_string()
     };
 
-    // Request achievements once when online if not yet cached.
-    let cached_ach = f.app.state.achievement_list.get(&id);
-    let can_load_ach =
-        !soundtrack && id != 0 && f.app.state.steam_id != 0 && !f.app.demo && f.app.state.online();
+    // Achievement rows and progress are personal even when the same app is
+    // shown on another login. The account cache is cleared by State on switch.
+    let personal = !f.app.demo && !soundtrack && id != 0
+        && crate::offline_ui::session_owner(&f.app.state).is_some();
+    let cached_ach = personal.then(|| f.app.state.achievement_list.get(&id)).flatten();
+    let can_load_ach = personal && online;
     if cached_ach.is_none() && can_load_ach && bp.asked.insert(id) {
         f.app.client.send(Command::LoadAchievements {
             app_id: id,
@@ -4014,14 +4090,7 @@ pub(crate) fn build_game_detail_model(
             sorted
                 .into_iter()
                 .take(12)
-                .map(|a| DetailAchievementItem {
-                    name: if a.hidden && !a.unlocked {
-                        t!("Hidden achievement").to_string()
-                    } else {
-                        a.name.clone()
-                    },
-                    unlocked: a.unlocked,
-                })
+                .map(|a| DetailAchievementItem::from_cached(id, a, online))
                 .collect()
         }
         _ => Vec::new(),
@@ -4036,10 +4105,7 @@ pub(crate) fn build_game_detail_model(
     let (achievements_unlocked, achievements_total) = if ach_summary.total_count > 0 {
         (ach_summary.unlocked_count, ach_summary.total_count)
     } else {
-        f.app
-            .state
-            .achievements
-            .get(&id)
+        personal.then(|| f.app.state.achievements.get(&id)).flatten()
             .map(|&(g, tot)| (g as usize, tot as usize))
             .unwrap_or((0, 0))
     };
@@ -4083,17 +4149,20 @@ pub(crate) fn build_game_detail_model(
         }
     }
 
-    let friends_playing: Vec<DetailFriendPlaying> = f
-        .app
-        .state
-        .friends_playing(id)
-        .into_iter()
-        .take(12)
-        .map(|p| DetailFriendPlaying {
-            name: p.name.clone(),
-            in_game_now: p.in_game(),
-        })
-        .collect();
+    let friends_playing: Vec<DetailFriendPlaying> = if personal && live_social_snapshot(&f.app.state) {
+        f.app.state.friends_playing(id).into_iter()
+            .filter(|p| visible_friend(p))
+            .take(12)
+            .map(DetailFriendPlaying::from_cached)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let category_badges = if personal {
+        detail_category_badges(owned_app.map(|app| app.categories.as_slice()).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
 
     let mut activities: Vec<DetailActivityItem> = ach_activity_highlights;
     activities.extend(news_posts.into_iter().take(8).map(|(_, post_idx, e)| DetailActivityItem {
@@ -4165,6 +4234,7 @@ pub(crate) fn build_game_detail_model(
         achievements: ach_list,
         dlc_count,
         collections,
+        category_badges,
         friends_playing,
         activities,
         has_media_page,
