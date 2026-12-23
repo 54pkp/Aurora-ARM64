@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum Action {
     Review,
     Confirm,
+    /// Issued only by a real disconnect's sealed, account-local retry batch.
+    Reconnect { generation: u64 },
     AskRemove,
     AskEnable,
     Enable,
@@ -74,7 +76,22 @@ pub struct Row {
     pub commit_failed: bool,
     prompt: u64,
     // Distinct from the human review ticket. Never persist a process ticket.
-    network_ticket: Option<u64>,
+    network_ticket: Option<NetworkTicket>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NetworkTicket {
+    key: u64,
+    // Restored capabilities can be snapshotted, but never impersonate a late worker.
+    source_job: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct ReconnectBatch {
+    generation: u64,
+    online: bool,
+    worker: Option<(AppId, u64)>,
+    keys: std::collections::BTreeSet<u64>,
 }
 
 pub(crate) fn ticket() -> u64 {
@@ -90,8 +107,13 @@ impl Row {
     pub fn reconnect_ticket(&self) -> Option<u64> {
         if matches!((&self.reason, &self.step), (Reason::Transfer(_), Step::Idle))
             && !self.commit_failed && frozen(&self.request).is_some() {
-            self.network_ticket
+            self.network_ticket.map(|t| t.key)
         } else { None }
+    }
+
+    pub fn reconnect_ticket_for_job(&self, (app, job): (AppId, u64)) -> Option<u64> {
+        if self.request.app_id != app || self.network_ticket?.source_job != Some(job) { return None; }
+        self.reconnect_ticket()
     }
 
     pub fn step(&self, visit: u64) -> &Step {
@@ -201,6 +223,9 @@ pub struct Queue {
     queue_revision: u64,
     // Only this transient counter is shared between session and UI snapshots.
     visit: Arc<AtomicU64>,
+    // Copied with each UI snapshot, never shared or serialized. Unlike visit,
+    // an old published snapshot cannot start referring to a later connection.
+    reconnect: Option<ReconnectBatch>,
     pub catalog_ready: bool,
     unknown: Vec<Value>,
 }
@@ -214,6 +239,39 @@ impl Queue {
             *restored = false;
         }
         std::mem::take(&mut self.catalog_ready)
+    }
+
+    pub(crate) fn disconnected(&mut self, real_loss: bool) {
+        self.reconnect = real_loss.then(|| ReconnectBatch {
+            generation: ticket(), online: false, worker: self.worker(), keys: Default::default(),
+        });
+    }
+
+    pub(crate) fn recovered(&mut self) {
+        if let Some(batch) = &mut self.reconnect && !batch.online {
+            batch.keys.extend(self.rows.iter().filter_map(Row::reconnect_ticket));
+            batch.online = true;
+        }
+    }
+
+    pub fn reconnect_generation(&self) -> Option<u64> {
+        self.reconnect.as_ref().filter(|b| b.online).map(|b| b.generation)
+    }
+
+    pub fn admits_reconnect(&self, generation: u64, key: u64) -> bool {
+        self.reconnect.as_ref().is_some_and(|b| b.online && b.generation == generation && b.keys.contains(&key))
+            && self.rows.iter().any(|row| row.reconnect_ticket() == Some(key))
+    }
+
+    pub(crate) fn has_reconnect_wake(&self) -> bool {
+        self.reconnect.as_ref().is_some_and(|b| b.online && !b.keys.is_empty())
+    }
+
+    pub(crate) fn prune_reconnect(&mut self) {
+        if let Some(batch) = &mut self.reconnect {
+            let current: std::collections::BTreeSet<_> = self.rows.iter().filter_map(Row::reconnect_ticket).collect();
+            batch.keys.retain(|key| current.contains(key));
+        }
     }
 
     pub fn has(&self, id: AppId) -> bool {
@@ -319,6 +377,7 @@ impl Queue {
         if self.allowed(req, now.as_ref(), false) { return true; }
         let row = &mut self.rows[index];
         row.reason = Reason::ReleaseChanged;
+        row.network_ticket = None;
         row.step = Step::Idle;
         row.ticket = ticket();
         row.commit_failed = false;
@@ -377,7 +436,7 @@ impl Queue {
     /// tick). Manual intent survives failures even if Progress was reset.
     pub(crate) fn complete(&mut self, id: AppId, req: Option<&InstallRequest>,
         result: Result<(), &super::Failure>) {
-        if !self.worker.as_ref().is_some_and(|w| w.app_id == id) { return; }
+        let Some((_, source_job)) = self.worker().filter(|(app, _)| *app == id) else { return };
         let paused = self.manually_paused(id);
         let previous = if self.paused.is_some_and(|(app, _)| app == id) {
             self.paused.take().map(|(_, e)| e)
@@ -399,11 +458,21 @@ impl Queue {
                 self.hold(req.clone(), Reason::Storage(storage.map_or_else(|| failure.message.clone(), |e| e.to_string())));
             } else if failure.is_resumable_hold() {
                 self.hold(req.clone(), Reason::Transfer(failure.message.clone()));
-                if failure.is_transient_network() {
-                    if let Some(row) = self.rows.last_mut() { row.network_ticket = Some(ticket()); }
+                // A manual cancel may beat the terminal network report. Its
+                // existing frozen-release hold must not mint a new capability.
+                if failure.is_transient_network() && self.allowed(req, frozen(req), false) {
+                    if let Some(row) = self.rows.last_mut() {
+                        row.network_ticket = Some(NetworkTicket { key: ticket(), source_job: Some(source_job) });
+                    }
                 }
             } else {
                 self.failed.insert(id, frozen(req).cloned());
+            }
+        }
+        if let Some(batch) = &mut self.reconnect && batch.worker == Some((id, source_job)) {
+            batch.worker = None;
+            if batch.online && let Some(key) = self.rows.last().and_then(|r| r.reconnect_ticket_for_job((id, source_job))) {
+                batch.keys.insert(key);
             }
         }
     }
@@ -554,7 +623,7 @@ impl Queue {
                 && item.get("retry_on_reconnect").and_then(Value::as_bool) == Some(true);
             state.hold(req, reason);
             if resumable_network {
-                state.rows.last_mut()?.network_ticket = Some(ticket());
+                state.rows.last_mut()?.network_ticket = Some(NetworkTicket { key: ticket(), source_job: None });
             }
         }
         for mark in state.dismissed.values_mut() {
@@ -636,7 +705,7 @@ impl Queue {
             skip.ticket = ticket();
             skip.commit_failed = true;
         }
-        if let Some(row) = self.rows.iter_mut().find(|row| row.ticket == key || row.network_ticket == Some(key)) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.ticket == key || row.network_ticket.is_some_and(|t| t.key == key)) {
             row.network_ticket = None;
             row.ticket = ticket();
             row.commit_failed = true;
