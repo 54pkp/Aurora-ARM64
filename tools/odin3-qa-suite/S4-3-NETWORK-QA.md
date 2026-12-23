@@ -1,0 +1,141 @@
+# S4-3 — isolated network-cut rehearsal and next QA gates
+
+This is a **synthetic transport rehearsal**, not an Aurora binary, a runnable
+Steam/CDN/Workshop/Cloud emulator, or device acceptance. It never changes a
+network interface, firewall, DNS, proxy, sshd, Wi-Fi, real account, official
+VDF, real save, or an installed title. All responses are generated fixed bytes.
+The default action is a read-free plan; the only socket action is explicit.
+
+From this repository's tools/odin3-qa-suite/fixtures directory (Python 3.9+):
+
+    python -B s4_3_network_rehearsal.py plan
+    python -B s4_3_network_rehearsal.py rehearse
+    python -B -m unittest -v test_s4_3_network_rehearsal test_fixtures
+
+The rehearsal uses two simultaneous IPv4 127.0.0.1:0 listeners with separate
+random fixture-only request markers. Direct socket connections to the
+literal loopback address ignore proxy environment and perform no name
+resolution. Each listener accepts only its exact generated GET routes; no
+upstream, arbitrary host/port/path, write endpoint, executable, or command
+is configurable. Fault state is owned in-memory, limited to one route and
+restored in a finally block. Download/update cut after half a body with a
+declared complete Content-Length. Cloud closes its own connection before
+headers. Management traffic and other listeners are not interfered with
+(the content health GET is only a synthetic independence control; it does
+not probe SSH). Closing the context closes its private listener and bounded
+worker. FixtureGate creates a fresh sibling fixture directory and restores
+its known JSON bytes with digest verification; installed/save bytes here
+are just inert hex values. No input paths or existing data roots accepted.
+Unexpected entries/links/marker substitutions block cleanup; inspect a
+leftover synthetic run rather than recursively deleting it. Hard process
+termination can leave that synthetic directory, but cannot leave network
+rules or external service changes: none are created.
+
+Output: stdout JSON, exit 0 for a plan or verified fixture rehearsal, exit
+2 for a blocked/failed rehearsal. Device QA and every product row remain
+not_run even when fixture_result=passed. Do not update SSoT from this output.
+
+## Mapping to the real QA task
+
+| ID | What the executable fixture checks | Required before production QA |
+| --- | --- | --- |
+| L08.11 | Actual short TCP body, full verified chunk preserved, retry at incomplete chunk, final combined hash, independent cloud control reachable. | A positively identified disposable download worker, private library/account and true scoped fault on its transport. There is currently no proven endpoint override for the full Aurora login+CDN path. |
+| L11.08 | Complete v1 fixture bytes/identity remain on interrupted v2 transfer, one verified fresh v2 replaces only after complete receipt; local-save fixture unchanged. | A real private Workshop item with a fully installed old version, an independently verified newer version and actual update receipt. A first install, metadata refresh, Sync-now or copied old ACF is not an update. |
+| G01c.06 | Separate cloud connection drop while content health remains reachable; exact pending identity and unchanged local-save bytes; explicit readback after restoration. | A dedicated disposable AppID/save root/account with separate Cloud transport, known old and new versions, and actual Cloud-specific failure/retry or conflict evidence. |
+
+### Next QA — stop conditions and evidence (not implemented as live actions)
+
+1. Record the deployed candidate binary hash/build, exact disposable fixture
+   identity, process instance/connection generation, and previous private
+   state hashes. Keep a separate independently working management channel.
+   No device-side privileged network cutoff: qa-dsh21 L08.11 failed the
+   CAP_NET_ADMIN and independent rollback preflight. A product integration
+   needs an explicitly opted-in **test transport** (such as a child-only
+   loopback adapter with fixed endpoints, not a global proxy or protocol
+   impersonation); first prove only the intended connection can fail and
+   independently recover. If the product has no such injection seam, leave
+   the physical/real case BLOCKED. Do not apply interface/firewall changes.
+2. For L08.11 correlate a nonzero verified transfer and typed Link Offline /
+   Reconnecting / Online with the same owner, AppID, original job and retry
+   generation, exact reconnect ticket/confirmation and acknowledged resume.
+   The actual local acceptance code uses HeldDownload and
+   crates/client/src/session.rs tests
+   late_same_job_is_spent_once_and_only_after_persist,
+   replacement_job_other_account_and_old_generation_never_relabel and
+   disk_ticket_is_snapshot_only_and_manual_offline_revokes_it.
+   Record committed chunk counts/hashes before/after and final manifest;
+   do not infer no repeated verified bytes from a progress percentage.
+3. For L11.08 inspect the private record returned by
+   client::workshop::workshop_record_path/read_workshop_inventory in
+   crates/client/src/workshop.rs (not official Steam content). Record same
+   item/AppID/volume, complete pre-update old content hash/revision and
+   genuinely newer candidate. Confirm product staging/commit and exact
+   final item revision/hash/receipt; failure must preserve prior intact
+   published content and other private items. No real subscription/ACF,
+   real game saves, unrelated library, or account write is authorized by
+   this rehearsal. If no disposable older complete item and real newer
+   candidate, leave BLOCKED.
+4. For G01c.06 the existing product mock uses MockCloudSession +
+   sync_reviewed_inner(CloudTransport::MockLocal) and the test
+   mock_cloud_session_mixed_conflict_keep_cloud_preserves_local_only.
+   It is a local disk transport, **not independent live Cloud reconnect**;
+   demo mode alone may include real installed games. Do not launch it
+   against an existing account/library: require a new disposable root and
+   prove every install_dir, Steam root, local/remote save, backup and
+   pending-marker destination is confined. For the real acceptance trace
+   cloud-specific loss with content/CM unaffected, exact pending identity,
+   no writes during failure, explicit conflict review or completed verified
+   retry, and byte-for-byte restore. No importing, syncing, or altering
+   any real save to exercise this plan.
+5. Capture before/after fixture and private-state snapshots, independent
+   management health, typed event receipts (with credentials/paths redacted)
+   and the existing redline audit for the authorised QA scope before
+   judging a real case. Missing identity, stale ticket, replay, unexpected
+   state change, other account/service affected, or no verified restore
+   means stop and report failed/blocked. The script never clears these
+   gates by itself and never runs a live QA scenario.
+
+## Optional next executable gate: native product libtest fixtures
+
+The new s4_3_product_fixtures.py plan lists seven precise prebuilt ARM64
+libtest cases (not a live Steam run). It covers the real depot verified
+partial installation and held-resume handler, private Workshop legacy
+publication and private record, and MockCloudSession failure/recovery
+read-only check. Use an independently reviewed build containing the new
+Rust tests. Do not compile or invoke Cargo from this helper.
+
+    python -B s4_3_product_fixtures.py plan
+    python -B -m unittest -v test_s4_3_product_fixtures
+
+On a dedicated Linux ARM64 QA host, stage two independently verified
+read-only, executable, canonical ELF artifacts outside target/ and pass
+their exact build SHA256 (replace placeholder paths and digest strings):
+
+    python3 -B s4_3_product_fixtures.py run --client /qa-staged/client-test --client-sha256 CLIENT_SHA256 --depot /qa-staged/depot-test --depot-sha256 DEPOT_SHA256
+
+The run requires /usr/bin/bwrap. The only allowed tests are the exact
+listed names; there is no shell, arbitrary command, external URL, or
+fallback mode. Binaries are checked for regular nonlinked read-only
+ARM64 ELF, byte digest and identity before/after, and passed as read-only
+open-FD bindings. Use a single trusted QA staging owner; the hash is
+identity evidence, not provenance of a caller-supplied binary. The
+operator must establish the build provenance separately. A new sandbox
+per test has isolated network and PID namespaces and no host home/profile,
+network service or real game library; /tmp and /s4qa (including private
+HOME, XDG config/data/cache) are tmpfs. Only allowed read-only system
+runtime directories and that precise artifact are mounted, no host /run
+or account credentials. The timeout and namespace process lifetime own
+cleanup; no firewall, Wi-Fi or SSH change. An unavailable namespace,
+unsupported unique mount ID, missing libs/test, missing matching hash,
+zero tests, failed fixture or ambiguous receipt returns BLOCKED/2,
+never a non-isolated execution. The test artifact and bwrap itself must
+be reviewed/trusted before use. Actual namespace execution has not been
+run by this Windows coding lane.
+
+Even seven successful native tests only establish product-code fixture
+coverage (including the mock Cloud list check, not live Cloud
+reconnect; Workshop legacy complete-body publication, not a real UGC
+server transfer). The separate TCP rehearsal above proves a local fault
+and recovery mechanism, not the product's real external-service path.
+All three SSoT product_status values remain not_run. No automated
+product operation is authorized by this route.

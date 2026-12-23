@@ -1,0 +1,361 @@
+"""S4-3 loopback fault rehearsal. Not a Steam/Workshop/Cloud implementation."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler
+import json
+import secrets
+import socket
+import socketserver
+import threading
+
+from fixture_gate import FixtureGate
+
+HOST = "127.0.0.1"
+TIMEOUT = 2
+MAX_REQUESTS = 64
+CHUNKS = {
+    "/chunks/a": b"agy-s4-first-verified-chunk" * 31,
+    "/chunks/b": b"agy-s4-interrupted-chunk" * 47,
+    "/chunks/c": b"agy-s4-last-chunk" * 25,
+}
+OLD = b"agy-s4-workshop-complete-revision-one"
+NEW = b"agy-s4-workshop-complete-revision-two"
+LOCAL_SAVE = b"agy-s4-local-synthetic-save"
+CLOUD_SAVE = b"agy-s4-remote-synthetic-save"
+OWNER = "agy-test-owner"
+ITEM = "agy-test-workshop-item"
+ROUTES = {
+    "content": {**CHUNKS, "/update/v2": NEW, "/control": b"content-alive"},
+    "cloud": {"/cloud/save": CLOUD_SAVE, "/status": b"cloud-alive"},
+}
+ROWS = {
+    "L08.11": {
+        "fixture": "verified chunk prefix; cut body; resume from last committed chunk",
+        "required": ["owned isolated download worker and disposable library",
+                     "scoped transport fault and independent recovery proved",
+                     "typed link/generation/ticket receipts and final content hashes"],
+    },
+    "L11.08": {
+        "fixture": "existing v1 survives failed v2 fetch; complete v2 replaces only after verification",
+        "required": ["complete old private Workshop revision and genuine newer revision",
+                     "actual update receipt, installed revision/content readback and rollback",
+                     "no official VDF writes, no subscription changes"],
+    },
+    "G01c.06": {
+        "fixture": "cloud socket disconnect while content service stays reachable; exact pending save witness",
+        "required": ["disposable account/AppID/save root and independent Cloud transport",
+                     "cloud-only fault, no CM/download interruption or save edits during loss",
+                     "current pending identity, verified retry or conflict, and rollback of fixture saves"],
+    },
+}
+
+
+class FixtureError(RuntimeError):
+    pass
+
+
+class TransportLost(FixtureError):
+    def __init__(self, partial_size=0):
+        super().__init__("fixture transport interrupted")
+        self.partial_size = partial_size
+
+
+def ensure(condition, reason):
+    if not condition:
+        raise FixtureError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class _LocalHTTP(http.client.HTTPConnection):
+    """Literal IPv4 connect; never call DNS or honor proxy environment."""
+    def connect(self):
+        ensure(self.host == HOST, "non-loopback client")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(TIMEOUT)
+            sock.connect((HOST, self.port))
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(TIMEOUT)
+        super().setup()
+
+    def log_message(self, *args):
+        pass
+
+    def _empty(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_GET(self):
+        fixture = self.server.fixture
+        route = self.path
+        if (self.client_address[0] != HOST
+                or self.headers.get("X-AGY-Fixture") != fixture.token
+                or route not in fixture.routes):
+            self._empty(404)
+            return
+        with fixture.lock:
+            if len(fixture.history) >= MAX_REQUESTS:
+                self._empty(429)
+                return
+            fault = fixture.faults.get(route)
+            fixture.history.append((route, fault or "full"))
+            body = fixture.routes[route]
+        if fault == "disconnect":
+            self.close_connection = True
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if fault == "cut":
+            # Advertise the exact complete size, then close only this socket
+            # after a controlled short body. No host or interface action.
+            self.wfile.write(body[:len(body) // 2])
+        else:
+            self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
+
+class _TCPServer(socketserver.TCPServer):
+    address_family = socket.AF_INET
+    allow_reuse_address = False
+
+    def handle_error(self, request, client_address):
+        # Do not emit addresses or arbitrary client input in evidence.
+        pass
+
+
+class LocalService:
+    """Owned, ephemeral listener. Only fixed fixture routes, GET, no upstream."""
+    def __init__(self, name):
+        ensure(name in ROUTES, "unknown fixture service")
+        self.routes = ROUTES[name].copy()
+        self.token = secrets.token_hex(16)
+        self.lock = threading.Lock()
+        self.faults = {}
+        self.history = []
+        self.server = None
+        self.thread = None
+
+    def __enter__(self):
+        ensure(self.server is None, "service already started")
+        # TCPServer.server_bind does not call HTTPServer's getfqdn/reverse DNS.
+        self.server = _TCPServer((HOST, 0), _Handler)
+        try:
+            ensure(self.server.server_address[0] == HOST, "wrong listener")
+            self.server.fixture = self
+            self.thread = threading.Thread(
+                target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            )
+            self.thread.start()
+        except BaseException:
+            self.server.server_close()
+            self.server = None
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(TIMEOUT)
+        ensure(not self.thread.is_alive(), "listener did not stop")
+        self.server = None
+
+    @contextmanager
+    def fault(self, route, mode):
+        ensure(self.server is not None and route in self.routes and mode in ("cut", "disconnect"),
+               "invalid local fault")
+        with self.lock:
+            ensure(route not in self.faults, "nested fault refused")
+            self.faults[route] = mode
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.faults.pop(route)
+
+    def fetch(self, route):
+        ensure(self.server is not None and route in self.routes, "unknown fixture route")
+        expected = self.routes[route]
+        conn = _LocalHTTP(HOST, self.server.server_address[1], timeout=TIMEOUT)
+        try:
+            conn.request("GET", route, headers={"X-AGY-Fixture": self.token})
+            response = conn.getresponse()
+            ensure(response.status == 200 and response.getheader("Content-Length") == str(len(expected)),
+                   "unexpected fixture response")
+            # Length is fixed and verified before read. A short body must raise
+            # IncompleteRead, never be treated as a committed chunk/update/save.
+            got = response.read()
+            ensure(got == expected, "fixture content mismatch")
+            return got
+        except http.client.IncompleteRead as error:
+            raise TransportLost(len(error.partial)) from None
+        except (http.client.RemoteDisconnected, OSError):
+            raise TransportLost() from None
+        finally:
+            conn.close()
+
+    def count(self, route, result):
+        with self.lock:
+            return self.history.count((route, result))
+
+
+def write_state(run, **values):
+    state = run.read_json("state.json")
+    state["network_rehearsal"].update(values)
+    # FixtureGate owns the fresh synthetic directory and atomically replaces
+    # only its known state.json; no caller path, actual ACF or actual save file.
+    run.write_json("state.json", state)
+
+
+def read_state(run):
+    return run.read_json("state.json")["network_rehearsal"]
+
+
+def expect_loss(service, route, partial_size):
+    try:
+        service.fetch(route)
+    except TransportLost as error:
+        ensure(error.partial_size == partial_size, "wrong cut boundary")
+    else:
+        raise FixtureError("expected interruption was not observed")
+
+
+def resume_download(run, content, cloud):
+    routes = list(CHUNKS)
+    a, b, c = routes
+    first = content.fetch(a)
+    write_state(run, chunks=[sha(first)])
+    before = read_state(run)
+    with content.fault(b, "cut"):
+        expect_loss(content, b, len(CHUNKS[b]) // 2)
+        ensure(cloud.fetch("/status") == b"cloud-alive", "cloud control was disrupted")
+        ensure(read_state(run) == before, "partial chunk changed verified state")
+    second = content.fetch(b)
+    write_state(run, chunks=[sha(first), sha(second)])
+    third = content.fetch(c)
+    write_state(run, chunks=[sha(first), sha(second), sha(third)])
+    ensure(content.count(a, "full") == 1 and content.count(b, "cut") == 1
+           and content.count(b, "full") == 1 and content.count(c, "full") == 1,
+           "wrong resumed requests")
+    ensure(read_state(run)["chunks"] == [sha(CHUNKS[r]) for r in routes], "bad verified chunks")
+    return {"committed_before_fault": 1, "resumed_chunks": 2,
+            "verified_prefix_requested_once": True,
+            "whole_sha256": sha(first + second + third)}
+
+
+def update_workshop(run, content):
+    before = read_state(run)
+    ensure(before["installed"] == {"item": ITEM, "revision": 1, "sha256": sha(OLD)}
+           and sha(bytes.fromhex(before["installed_bytes"])) == sha(OLD),
+           "no verified old revision")
+    with content.fault("/update/v2", "cut"):
+        expect_loss(content, "/update/v2", len(NEW) // 2)
+        ensure(read_state(run) == before, "failed update altered prior version")
+    candidate = content.fetch("/update/v2")
+    ensure(sha(candidate) == sha(NEW) and sha(candidate) != sha(OLD), "not a genuine fixture replacement")
+    write_state(run, installed={"item": ITEM, "revision": 2, "sha256": sha(candidate)},
+                installed_bytes=candidate.hex())
+    after = read_state(run)
+    ensure(bytes.fromhex(after["installed_bytes"]) == NEW
+           and after["installed"]["revision"] == 2 and after["local_save"] == before["local_save"],
+           "fixture publication or local-save isolation failed")
+    ensure(content.count("/update/v2", "cut") == 1 and content.count("/update/v2", "full") == 1,
+           "update replay")
+    return {"before_revision": 1, "after_revision": 2,
+            "old_sha256": sha(OLD), "new_sha256": sha(candidate),
+            "old_retained_on_failure": True}
+
+
+def cloud_reconnect(run, content, cloud):
+    baseline = read_state(run)
+    ensure(baseline["local_save"] == LOCAL_SAVE.hex(), "unexpected local fixture")
+    pending = {"owner": OWNER, "app": ITEM, "generation": 1, "local_sha256": sha(LOCAL_SAVE)}
+    write_state(run, pending=pending)
+    before = read_state(run)
+    with cloud.fault("/cloud/save", "disconnect"):
+        expect_loss(cloud, "/cloud/save", 0)
+        ensure(content.fetch("/control") == b"content-alive", "cloud fault affected content")
+        ensure(read_state(run) == before, "cloud failure changed local or pending state")
+    # A fixture-only explicit review of this exact witness. No real upload,
+    # real saves, automatic conflict choice, or production reconnect claim.
+    ensure(read_state(run)["pending"] == pending and
+           sha(bytes.fromhex(read_state(run)["local_save"])) == pending["local_sha256"],
+           "pending identity changed")
+    remote = cloud.fetch("/cloud/save")
+    ensure(remote == CLOUD_SAVE, "different fixture remote")
+    write_state(run, pending=None, observed_remote_sha256=sha(remote))
+    after = read_state(run)
+    ensure(after["local_save"] == baseline["local_save"] and after["pending"] is None,
+           "fixture observation changed local save")
+    ensure(cloud.count("/cloud/save", "disconnect") == 1
+           and cloud.count("/cloud/save", "full") == 1, "cloud retry replay")
+    return {"content_service_alive_during_cloud_fault": True,
+            "local_save_sha256": sha(LOCAL_SAVE), "remote_save_sha256": sha(remote),
+            "local_save_unchanged": True}
+
+
+def plan():
+    return {"schema": "agy.s4-3.loopback.v1", "scope": "synthetic_fixture_only",
+            "device_qa": "not_run", "fixture_result": "not_run",
+            "rows": {row: {"product_status": "not_run", **details} for row, details in ROWS.items()}}
+
+
+def rehearse():
+    report = plan()
+    with FixtureGate() as run:
+        root = run.root
+        baseline = run.verify()
+        state = run.read_json("state.json")
+        state["network_rehearsal"] = {
+            "chunks": [], "installed": {"item": ITEM, "revision": 1, "sha256": sha(OLD)},
+            "installed_bytes": OLD.hex(), "local_save": LOCAL_SAVE.hex(), "pending": None,
+        }
+        run.write_json("state.json", state)
+        # Independent loopback listeners, independent in-memory transient faults.
+        with LocalService("content") as content, LocalService("cloud") as cloud:
+            ensure(content.server.server_address != cloud.server.server_address, "services not independent")
+            report["rows"]["L08.11"]["fixture_evidence"] = resume_download(run, content, cloud)
+            report["rows"]["L11.08"]["fixture_evidence"] = update_workshop(run, content)
+            report["rows"]["G01c.06"]["fixture_evidence"] = cloud_reconnect(run, content, cloud)
+        ensure(content.server is None and cloud.server is None, "listeners not closed")
+        ensure(run.restore() == baseline, "baseline restore mismatch")
+    ensure(not root.exists(), "fixture root not cleaned")
+    report["fixture_result"] = "passed"
+    report["fixture_cleanup"] = "baseline_verified_and_root_removed"
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", choices=("plan", "rehearse"), default="plan")
+    args = parser.parse_args(argv)
+    try:
+        result = plan() if args.action == "plan" else rehearse()
+        rc = 0
+    except Exception as exc:
+        result = plan()
+        result["fixture_result"] = "blocked"
+        result["error_type"] = type(exc).__name__
+        rc = 2
+    print(json.dumps(result, ensure_ascii=True, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

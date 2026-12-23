@@ -358,10 +358,7 @@ where
                 tracing::info!("workshop {app}/{id} ({title}): {size} bytes");
                 // Merge only the completed item against the latest private
                 // record; a simultaneous sync must not revert a sibling item.
-                Record::update(&owned, app, |record| {
-                    record.installed.insert(id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me });
-                    Ok(true)
-                }).map_err(|e| e.to_string())?;
+                record_completed_item(&owned, app, id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me })?;
                 report.downloaded.push((id, title));
             }
             Err(e) => {
@@ -385,6 +382,15 @@ where
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
     }
     Ok(report)
+}
+
+/// Persist only the completed item without clobbering sibling records.
+fn record_completed_item(path: &Path, app: AppId, id: u64, item: Installed) -> Result<(), String> {
+    Record::update(path, app, |record| {
+        record.installed.insert(id, item);
+        Ok(true)
+    }).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn workshop_progress(concurrency: u32, limit_kbps: u64) -> Arc<depot::Progress> {
@@ -589,21 +595,30 @@ async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> 
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         append_capped(&mut bytes, &chunk, MAX_LEGACY_ITEM_BYTES)?;
     }
-    verify_legacy_sha1(&bytes, file_sha)?;
+    publish_legacy_item_bytes(dir, &name, &bytes, file_sha)
+}
+
+/// The complete-body publication seam; never reached on a failed fetch.
+/// Keep the real checksum and private-write guards in this shared path.
+fn publish_legacy_item_bytes(dir: &Path, name: &str, bytes: &[u8], file_sha: &[u8]) -> Result<u64, String> {
+    if !is_safe_filename(name) || bytes.len() > MAX_LEGACY_ITEM_BYTES {
+        return Err("invalid Workshop item payload".into());
+    }
+    verify_legacy_sha1(bytes, file_sha)?;
 
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
     if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
         return Err("refusing symlink Workshop directory".into());
     }
-    let target = dir.join(&name);
+    let target = dir.join(name);
     if let Ok(tm) = std::fs::symlink_metadata(&target)
         && is_symlink_or_reparse(&tm)
     {
         return Err("refusing symlink Workshop file".into());
     }
     // Publish a new private inode; do not mutate a pre-existing linked file.
-    crate::store::write_private(&target, &bytes).map_err(|e| e.to_string())?;
+    crate::store::write_private(&target, bytes).map_err(|e| e.to_string())?;
     Ok(bytes.len() as u64)
 }
 
@@ -636,6 +651,48 @@ mod legacy_tests {
             assert!(res.is_err(), "legacy_item accepted plaintext HTTP URL!");
             assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "legacy_item connected over plaintext HTTP!");
         });
+    }
+
+    #[test]
+    fn s4_3_verified_legacy_update_preserves_old_item_and_private_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap();
+        let app: AppId = 990_901;
+        let item = 990_902;
+        let peer = 990_903;
+        let owner = 76561197960265729;
+        let owned = workshop_record_path(&library, app).unwrap();
+        assert!(owned.starts_with(&library));
+        let ws = owned.parent().unwrap().join("workshop/content").join(app.to_string());
+        let dir = ws.join(item.to_string());
+        let sibling = ws.join(peer.to_string());
+        let old = b"complete synthetic revision one";
+        let new = b"complete synthetic revision two";
+        let digest: [u8; 20] = Sha1::digest(new).into();
+        let sibling_bytes = b"unchanged synthetic sibling";
+        let name = "content.bin";
+        let size = publish_legacy_item_bytes(&dir, name, old, &[]).unwrap();
+        record_completed_item(&owned, app, item, Installed { size, updated: 1, manifest: 0, subscribed_by: owner }).unwrap();
+        let size = publish_legacy_item_bytes(&sibling, name, sibling_bytes, &[]).unwrap();
+        record_completed_item(&owned, app, peer, Installed { size, updated: 1, manifest: 0, subscribed_by: owner }).unwrap();
+        let record_before = std::fs::read(&owned).unwrap();
+
+        // A short/corrupt complete-body candidate cannot publish bytes or a
+        // new private record; the success-only record seam is never entered.
+        assert!(publish_legacy_item_bytes(&dir, name, &new[..new.len() / 2], &digest).is_err());
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), old);
+        assert_eq!(std::fs::read(&owned).unwrap(), record_before);
+
+        let size = publish_legacy_item_bytes(&dir, name, new, &digest).unwrap();
+        record_completed_item(&owned, app, item, Installed { size, updated: 2, manifest: 0, subscribed_by: owner }).unwrap();
+        let after = Record::read(&owned, app).unwrap();
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), new);
+        assert_eq!(after.installed[&item].updated, 2);
+        assert_eq!(after.installed[&item].size, new.len() as u64);
+        assert_eq!(after.installed[&peer].updated, 1);
+        assert_eq!(after.installed[&peer].subscribed_by, owner);
+        assert_eq!(std::fs::read(sibling.join(name)).unwrap(), sibling_bytes);
+        assert!(!library.join("steamapps").exists());
     }
 
     #[test]

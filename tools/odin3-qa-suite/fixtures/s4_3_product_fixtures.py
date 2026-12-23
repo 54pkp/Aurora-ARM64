@@ -1,0 +1,192 @@
+"""S4-3: exact, hash-pinned prebuilt ARM64 libtest fixtures in a fresh bwrap sandbox."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import subprocess
+
+BWRAP = "/usr/bin/bwrap"
+LIMIT = 1024 * 1024 * 1024
+TIMEOUT = 120
+TESTS = {
+    "L08.11": [
+        ("depot", "install::security_tests::resume_reuses_sha1_verified_chunks_from_existing_sirpart", False),
+        ("depot", "install::security_tests::corrupt_resume_keeps_good_chunk_and_requires_replacement_without_a_server", False),
+        ("client", "session::w44_held_entry_tests::late_same_job_is_spent_once_and_only_after_persist", False),
+        ("client", "session::w44_held_entry_tests::replacement_job_other_account_and_old_generation_never_relabel", False),
+        ("client", "session::w44_held_entry_tests::disk_ticket_is_snapshot_only_and_manual_offline_revokes_it", False),
+    ],
+    "L11.08": [
+        ("client", "workshop::legacy_tests::s4_3_verified_legacy_update_preserves_old_item_and_private_siblings", False),
+    ],
+    "G01c.06": [
+        ("client", "cloud::tests::s4_3_mock_cloud_list_failure_and_recovery_preserve_fixture_save", True),
+    ],
+}
+SYSTEM_RUNTIME = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32")
+
+
+class Blocked(RuntimeError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Blocked(reason)
+
+
+def plan():
+    return {
+        "schema": "agy.s4-3.libtest.v1", "scope": "isolated_prebuilt_product_fixtures",
+        "device_qa": "not_run", "fixture_status": "not_run",
+        "rows": {row: {"product_status": "not_run",
+                       "tests": [name for _, name, _ in tests]}
+                 for row, tests in TESTS.items()},
+    }
+
+
+def command(package, test, ignored, fd, system_runtime):
+    require(any((package, test, ignored) in tests for tests in TESTS.values()), "unknown test")
+    require(isinstance(fd, int) and fd > 2, "invalid file handle")
+    require(set(system_runtime) <= set(SYSTEM_RUNTIME) and "/usr" in system_runtime,
+            "unexpected system runtime")
+    result = [BWRAP, "--unshare-all", "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session",
+              "--cap-drop", "ALL", "--clearenv"]
+    for path in system_runtime:
+        result += ["--ro-bind", path, path]
+    # No home, host /etc, target tree, SSH agent, device sockets or /run bind.
+    # Namespace-private /proc and minimal /dev; only tmpfs is writable.
+    result += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+               "--tmpfs", "/s4qa", "--dir", "/s4qa/home", "--dir", "/s4qa/config",
+               "--dir", "/s4qa/data", "--dir", "/s4qa/cache", "--dir", "/run",
+               "--dir", "/runner",
+               "--ro-bind", f"/proc/self/fd/{fd}", "/runner/test",
+               "--setenv", "HOME", "/s4qa/home",
+               "--setenv", "XDG_CONFIG_HOME", "/s4qa/config",
+               "--setenv", "XDG_DATA_HOME", "/s4qa/data",
+               "--setenv", "XDG_CACHE_HOME", "/s4qa/cache",
+               "--setenv", "TMPDIR", "/tmp",
+               "--setenv", "AURORA_S4_QA_ISOLATED", "1",
+               "--chdir", "/s4qa", "--",
+               "/runner/test", "--exact", test, "--test-threads", "1",
+               "--format", "pretty", "--color", "never"]
+    if ignored:
+        result.append("--ignored")
+    return result
+
+
+def exact_pass(data, test):
+    # Zero selected tests, an ignored/missing test, extra tests, panic,
+    # incomplete output, duplicate terminal markers all fail closed.
+    if len(data) > 256 * 1024:
+        return False
+    lines = [line for line in data.decode("utf-8", "replace").splitlines() if line]
+    if len(lines) != 3:
+        return False
+    return (lines[0] == "running 1 test" and lines[1] == f"test {test} ... ok"
+            and bool(re.fullmatch(r"test result: ok\. 1 passed; 0 failed; 0 ignored; "
+                                  r"0 measured; \d+ filtered out; finished in .+", lines[2])))
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+
+def verify_fd(fd, digest):
+    before = os.fstat(fd)
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+            and 64 <= before.st_size <= LIMIT, "invalid artifact file")
+    require(before.st_mode & 0o222 == 0 and before.st_mode & 0o111 != 0,
+            "stage a read-only executable artifact first")
+    os.lseek(fd, 0, os.SEEK_SET)
+    header = os.read(fd, 64)
+    require(header[:6] == b"\x7fELF\x02\x01" and
+            int.from_bytes(header[18:20], "little") == 183, "not little-endian ARM64 ELF")
+    hasher = hashlib.sha256(header)
+    size = len(header)
+    while True:
+        data = os.read(fd, 1024 * 1024)
+        if not data:
+            break
+        size += len(data)
+        require(size <= LIMIT, "artifact grew")
+        hasher.update(data)
+    require(size == before.st_size and identity(os.fstat(fd)) == identity(before)
+            and hasher.hexdigest() == digest, "artifact hash/identity mismatch")
+    os.lseek(fd, 0, os.SEEK_SET)
+    return identity(before)
+
+
+@contextlib.contextmanager
+def pinned_artifact(path, digest):
+    require(re.fullmatch(r"[0-9a-f]{64}", digest or "") is not None, "artifact SHA-256 required")
+    source = Path(path)
+    require(source.is_absolute() and source.resolve(strict=True) == source
+            and "target" not in source.parts, "provide canonical prebuilt staged file, not target/")
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        before = verify_fd(fd, digest)
+        yield fd
+        require(verify_fd(fd, digest) == before, "artifact changed during fixture run")
+    finally:
+        os.close(fd)
+
+
+def run(client, client_sha, depot, depot_sha):
+    require(platform.system() == "Linux" and platform.machine().lower() in ("aarch64", "arm64"),
+            "requires Linux ARM64 QA runtime")
+    require(Path(BWRAP).is_file() and os.access(BWRAP, os.X_OK), "bubblewrap unavailable; no fallback")
+    report = plan()
+    runtime = [path for path in SYSTEM_RUNTIME if Path(path).is_dir()]
+    # Read/hash exact approved artifacts only. FD binds pin the opened inode
+    # instead of reopening a potentially replaced caller path.
+    with pinned_artifact(client, client_sha) as c, pinned_artifact(depot, depot_sha) as d:
+        for row, cases in TESTS.items():
+            results = []
+            for package, name, ignored in cases:
+                fd = c if package == "client" else d
+                result = subprocess.run(command(package, name, ignored, fd, runtime),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, pass_fds=(fd,), timeout=TIMEOUT,
+                                        env={"PATH": "/usr/bin:/bin", "LANG": "C"}, check=False)
+                require(result.returncode == 0 and exact_pass(result.stdout, name),
+                        "isolated fixture test failed, absent or unavailable")
+                results.append({"test": name, "fixture_status": "passed", "exit": result.returncode})
+            report["rows"][row]["fixture_results"] = results
+    report["fixture_status"] = "passed"
+    report["artifacts"] = {"client_sha256": client_sha, "depot_sha256": depot_sha}
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", choices=("plan", "run"), default="plan")
+    for arg in ("client", "client-sha256", "depot", "depot-sha256"):
+        parser.add_argument("--" + arg)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "run":
+            require(all((args.client, args.client_sha256, args.depot, args.depot_sha256)),
+                    "both staged artifacts and SHA-256 pins required")
+            result = run(args.client, args.client_sha256, args.depot, args.depot_sha256)
+        else:
+            require(not any((args.client, args.client_sha256, args.depot, args.depot_sha256)),
+                    "plan does not accept artifact paths")
+            result = plan()
+        code = 0
+    except (Blocked, OSError, subprocess.SubprocessError, ValueError) as error:
+        result = plan()
+        result["fixture_status"] = "blocked"
+        result["reason"] = str(error) if isinstance(error, Blocked) else type(error).__name__
+        code = 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3953,6 +3953,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&backup_base);
     }
 
+    // This uses the real MockLocal -> sync_reviewed_inner listing/check
+    // path. It must run in the separately isolated S4 QA libtest mount,
+    // never a real account or profile. This is not a live Cloud reconnect.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[tokio::test]
+    #[ignore = "requires S4-3 private tmpfs libtest runner"]
+    async fn s4_3_mock_cloud_list_failure_and_recovery_preserve_fixture_save() {
+        assert_eq!(std::env::var("AURORA_S4_QA_ISOLATED").as_deref(), Ok("1"));
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(mounts.lines().any(|line| {
+            line.split_once(" - ").is_some_and(|(before, after)|
+                before.split_whitespace().nth(4) == Some("/s4qa")
+                && after.split_whitespace().next() == Some("tmpfs"))
+        }), "missing private fixture tmpfs");
+        let config = crate::store::config_dir_for_read();
+        assert!(config.starts_with("/s4qa/config"), "real profile path refused");
+
+        let tmp = tempfile::Builder::new().prefix("agy-s4-cloud-").tempdir_in("/tmp").unwrap();
+        let root = tmp.path().join("mock");
+        let game = tmp.path().join("game");
+        let steam = tmp.path().join("steam");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir(&steam).unwrap();
+        let app_id = 990_905;
+        let save = game.join("saves/slot.sav");
+        let bytes = b"only the disposable S4-3 save";
+        std::fs::write(&save, bytes).unwrap();
+        let t = Target {
+            app_id,
+            steam_id: 76561197960265729,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 8,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let mut session = MockCloudSession::new(&root).unwrap();
+        let entry = MockRemoteEntry { raw: "%GameInstall%saves/slot.sav".into(),
+            sha: hex(&sha1(bytes)), time: 1_767_225_600, size: bytes.len() as u64 };
+        mock_save_remote(session.root(), app_id, &[entry]).unwrap();
+        let index = mock_app_dir(session.root(), app_id).join("index.json");
+        let before = std::fs::read(&index).unwrap();
+        // Malformed listing is a failed mock read, not an empty cloud or
+        // permission to upload. All paths are under this newly owned root.
+        std::fs::write(&index, b"{interrupted").unwrap();
+        let blocked = session.sync(&t, Mode::Check, &[], &[], None).await;
+        assert!(!blocked.errors.is_empty());
+        assert_eq!((blocked.uploaded, blocked.downloaded), (0, 0));
+        assert_eq!(std::fs::read(&save).unwrap(), bytes);
+
+        std::fs::write(&index, &before).unwrap();
+        let recovered = session.sync(&t, Mode::Check, &[], &[], None).await;
+        assert!(recovered.errors.is_empty());
+        assert_eq!(recovered.up_to_date, 1);
+        assert_eq!((recovered.uploaded, recovered.downloaded), (0, 0));
+        assert_eq!(std::fs::read(&save).unwrap(), bytes);
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert!(!snapshot_path(&t).exists(), "read-only Check must not publish a snapshot");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn mock_cloud_session_mixed_conflict_keep_cloud_preserves_local_only() {
