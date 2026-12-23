@@ -56,8 +56,19 @@ impl Gap12 {
         };
         p.rect_filled(rect, 0.0, bg);
         if hit.focused { rows.focus.hide_ring(); }
+        // dsh45 Soundtrack and Help: the 268x40 CSS-px direct actions
+        // use centered 16px regular captions. The existing reference-width
+        // scale maps that to ~30px, with zero layout or target changes.
+        let high_contrast = rows.ui.ctx().data(|d| {
+            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        let font = if hit.focused || high_contrast {
+            w::font_medium(self.px(30.0))
+        } else {
+            w::font(self.px(30.0))
+        };
         paint::line(&p, rect.center(), Align2::CENTER_CENTER, title,
-            w::font_medium(self.px(30.0)), fg, (rect.width() - self.px(24.0)).max(1.0));
+            font, fg, (rect.width() - self.px(24.0)).max(1.0));
         rows.active && hit.activated
     }
 }
@@ -89,6 +100,46 @@ mod w194_gap12_tests {
                 assert!(rows.focus.exists(id));
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn tb2_qam_stock_direct_action_unfocused_caption_is_regular_and_keeps_hit_geometry() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin::SpPalette};
+        use ui::{Theme, widgets as w};
+        let full = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let gap = Gap12::for_surface(full, full, 1.0, 1.495, true).unwrap();
+        let id = egui::Id::unique(("bp-qa", "browse-soundtracks"));
+        let other = egui::Id::unique("other-focus");
+        let row = Rect::from_min_max(pos2(1382.0, 213.0), pos2(1891.0, 289.0));
+        for (focused, contrast) in [(false, false), (false, true), (true, false)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), contrast));
+            let mut focus = Focus::default();
+            let theme = Theme::daylight();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(full), ..Default::default()
+            }, |ui| {
+                focus.current = Some(if focused { id } else { other });
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: full,
+                    span: egui::Rangef::new(row.left(), row.right()), y: row.top(), s: 1.495,
+                    active: true, place: Place::Page, open_style: true };
+                assert!(!gap.action(&mut rows, id, "Browse"));
+                assert_eq!(rows.y, 327.0);
+                assert!(rows.focus.exists(id));
+            });
+            output.textures_delta.clear();
+            let (text, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Browse" => Some((t, shape.clip_rect)),
+                _ => None,
+            }).expect("painted stock action");
+            let format = &text.galley.job.sections[0].format;
+            assert_eq!(format.font_id, if focused || contrast { w::font_medium(30.0) } else { w::font(30.0) });
+            assert_eq!(format.color, if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL });
+            assert_eq!(clip, row);
+            assert!(row.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
         }
     }
 

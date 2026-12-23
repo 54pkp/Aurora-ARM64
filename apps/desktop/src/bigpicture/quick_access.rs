@@ -2877,6 +2877,17 @@ fn paint_steam_sp_slider_row(
         let width = (step * 0.85).min(48.0 * s).max(1.0);
         let label_s = if full_rail { slider_s } else { s };
         let font = if overlay { w::font_bold(10.0 * label_s) } else { w::font_medium(10.0 * label_s) };
+        // dsh45 qam.performance.{default,basic-view}: all five inactive
+        // overlay markers have computed #969696, independent of their values.
+        // Do not alter focus or high-contrast colors or the track geometry.
+        let high_contrast = p.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        let notch_ink = if overlay && !focused && !high_contrast {
+            Color32::from_rgb(150, 150, 150)
+        } else {
+            palette.text_secondary
+        };
         let label_y = if full_rail {
             let line_h = p.fonts_mut(|fonts| fonts.row_height(&font));
             (track.bottom() + 9.0 * slider_s).min(rect.bottom() - s - line_h)
@@ -2888,7 +2899,7 @@ fn paint_steam_sp_slider_row(
                 &p,
                 pos2(track.left() + i as f32 * step, label_y),
                 Align2::CENTER_TOP,
-                text, font.clone(), palette.text_secondary, width,
+                text, font.clone(), notch_ink, width,
             );
         }
     }
@@ -2948,16 +2959,22 @@ fn tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers() {
     let palette = SteamSkinPalette::steam_deck_dark();
     let names = ["Off", "1", "2", "3", "4"];
     let title = "Performance overlay level";
-    for rail in [QamSliderRail::Overlay, QamSliderRail::Standard] {
+    for (rail, focused, contrast) in [
+        (QamSliderRail::Overlay, false, false),
+        (QamSliderRail::Overlay, true, false),
+        (QamSliderRail::Overlay, false, true),
+        (QamSliderRail::Standard, false, false),
+    ] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), contrast));
         let mut track = Rect::NOTHING;
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 track = paint_steam_sp_slider_row(
                     ui.painter(), row, None, Some(&names), title, "Medium",
-                    0.5, false, s, &palette, rail,
+                    0.5, focused, s, &palette, rail,
                 );
             },
         );
@@ -2975,7 +2992,11 @@ fn tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers() {
         assert!(caption.pos.x + caption.galley.size().x + 7.0 <= value.pos.x);
         for (i, label) in names.into_iter().enumerate() {
             let notch = text(label);
-            assert_eq!(notch.galley.job.sections[0].format.font_id, wanted_notch);
+            let format = &notch.galley.job.sections[0].format;
+            assert_eq!(format.font_id, wanted_notch);
+            assert_eq!(format.color, if stock && !focused && !contrast {
+                Color32::from_rgb(150, 150, 150)
+            } else { palette.text_secondary });
             let center = notch.pos.x + notch.galley.size().x * 0.5;
             assert!((center - (track.left() + track.width() * i as f32 / 4.0)).abs() < 0.02);
         }

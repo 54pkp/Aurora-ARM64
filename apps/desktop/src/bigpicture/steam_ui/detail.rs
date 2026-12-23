@@ -869,7 +869,10 @@ fn draw_inner(
     });
     let content_ui = body_ui.as_ref().unwrap_or(ui);
     let (panel_h, panel_action) = match model.active_tab {
-        DetailTab::Activity => draw_activity_tab(bp, content_ui, panel_area, body_clip, model, s, gap2),
+        DetailTab::Activity => draw_activity_tab(
+            bp, content_ui, panel_area, body_clip, model, s, gap2,
+            style.native_rail && !style.high_contrast,
+        ),
         DetailTab::YourStuff => draw_your_stuff_tab(bp, ui, panel_area, clip, model, s),
         DetailTab::Community => draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots),
         DetailTab::GameInfo => draw_game_info_tab(bp, ui, panel_area, clip, model, s),
@@ -2228,6 +2231,19 @@ fn draw_photo_meta_row(
     primitives::sp_row_info(&p, text, label, value, s);
 }
 
+// dsh44 library.detail.default and scrolled1: the Friends block uses
+// a normal-case 18px medium white heading, not the generic 12px small
+// uppercase section label. Preserve the existing row/scroll extent.
+fn paint_detail_friends_heading(p: &Painter, rect: Rect, title: &str, s: f32, stock: bool) {
+    if stock && primitives::rect_is_finite(rect) && rect.is_positive() {
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, title,
+            w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, rect.width());
+    } else {
+        primitives::sp_section_header(p, rect, title, s);
+    }
+}
+
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -2236,6 +2252,7 @@ fn draw_activity_tab(
     model: &GameDetailModel,
     s: f32,
     gap2: bool,
+    stock_friends_heading: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -2269,11 +2286,12 @@ fn draw_activity_tab(
 
     // Friends playing section.
     if !model.friends_playing.is_empty() {
-        primitives::sp_section_header(
+        paint_detail_friends_heading(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
             t!("Friends"),
             s,
+            stock_friends_heading,
         );
         y += header_h + 4.0 * s;
         for friend in model.friends_playing.iter().take(6) {
@@ -3109,7 +3127,7 @@ mod tests {
             let mut actual = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() }, |ui| {
                 bp.focus.current=Some(id);bp.focus.begin(ui,None,true);
-                actual=draw_activity_tab(&mut bp,ui,area,Rect::NOTHING,&model,1.8,true).1;
+                actual=draw_activity_tab(&mut bp,ui,area,Rect::NOTHING,&model,1.8,true,false).1;
             });
             out.textures_delta.clear();
             assert_eq!(actual,Some(action));
@@ -3131,7 +3149,7 @@ mod tests {
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() },|ui|{
             bp.focus.current = Some(id);
             bp.focus.begin(ui,None,true);
-            let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true);
+            let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true,false);
             assert_eq!(action,Some(GameDetailAction::OpenNewsPost(13)));
             assert!(bp.focus.focused().is_some_and(|(r,_)| !r.intersects(view)));
         });
@@ -3159,7 +3177,7 @@ mod tests {
                 let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     bp.focus.current = Some(id);
                     bp.focus.begin(ui, None, true);
-                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts);
+                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts, false);
                     assert_eq!(action.as_ref(), Some(&expected));
                     position = bp.focus.focused().map(|(rect, _)| rect);
                 });
@@ -3214,7 +3232,7 @@ mod tests {
                 bp.focus.current = Some(source);
                 bp.focus.begin(ui, None, true);
                 result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[]).1 }
-                    else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true).1 };
+                    else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false).1 };
             });
             out.textures_delta.clear();
             assert_eq!(result, Some(wanted));
@@ -3392,6 +3410,35 @@ mod tests {
         ].into_iter().enumerate() {
             assert!(frame(2.0 + i as f64, false, mode, odin, supplied).is_empty(),
                 "protected, other-platform and no-source frames must retain their old surface");
+        }
+    }
+
+    #[test]
+    fn tb2_detail_friends_heading_uses_golden_type_only_for_stock_presentation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0));
+        let s = 1.5;
+        let row = Rect::from_min_size(pos2(40.0, 70.0), vec2(300.0, 28.0 * s));
+        for stock in [false, true] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| paint_detail_friends_heading(ui.painter(), row, "Friends", s, stock));
+            frame.textures_delta.clear();
+            let expected = if stock { "Friends" } else { "FRIENDS" };
+            let shape = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == expected => Some(text),
+                _ => None,
+            }).expect("painted friends heading");
+            let format = &shape.galley.job.sections[0].format;
+            let (font, color) = if stock {
+                (w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS)
+            } else {
+                (w::font_bold(SpTypography::FIELD_DESC * s), SpPalette::LABEL_SUBTEXT)
+            };
+            assert_eq!(format.font_id, font);
+            assert_eq!(format.color, color);
+            assert!(row.expand(0.02).contains_rect(Rect::from_min_size(shape.pos, shape.galley.size())));
         }
     }
 
