@@ -85,8 +85,8 @@ REQUIRED = {
         "bigpicture::steam_ui::detail::tests::cached_detail_achievement_art_matches_game_lock_and_visibility",
         "bigpicture::steam_ui::detail::tests::cached_detail_avatar_replaces_only_its_own_valid_hash",
         "bigpicture::steam_ui::detail::tests::detail_category_badges_only_include_known_present_metadata",
-        "bigpicture::steam_ui::gap15::tests::local_portrait_requires_portrait_art_for_the_same_app",
-        "bigpicture::steam_ui::gap15::tests::portrait_prefers_owner_then_exact_and_localized_disk_cache",
+        "bigpicture::steam_ui::library::gap15::tests::local_portrait_requires_portrait_art_for_the_same_app",
+        "bigpicture::steam_ui::library::gap15::tests::portrait_prefers_owner_then_exact_and_localized_disk_cache",
         "image_cache::tests::localized_art_waits_for_preferred_then_falls_back_using_real_url_keys",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_back_after_disk_publish_retires_the_old_view",
         "image_cache::tests::localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks"
