@@ -105,8 +105,14 @@ class Results(unittest.TestCase):
             ),
         }
         sources = {"client": "crates/client/src", "aurora": "apps/desktop/src"}
+        # `library.rs` mounts gap15 with #[path = "gap15.rs"], so its source
+        # lives one directory above the module path implied by its test names.
+        path_overrides = {
+            "bigpicture::steam_ui::library::gap15::tests": "bigpicture/steam_ui/gap15.rs",
+        }
         for (suite, module), names in cases.items():
-            path = module.removesuffix("::tests").replace("::", "/") + ".rs"
+            path = path_overrides.get(
+                module, module.removesuffix("::tests").replace("::", "/") + ".rs")
             source = (root / sources[suite] / path).read_text(encoding="utf-8")
             for name in names:
                 exact = f"{module}::{name}"
