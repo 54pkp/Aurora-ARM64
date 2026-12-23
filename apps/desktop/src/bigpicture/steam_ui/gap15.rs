@@ -249,7 +249,20 @@ fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) ->
 }
 
 fn valid_game_art(path: std::path::PathBuf, kind: CachedArtwork) -> Option<String> {
+    valid_game_art_with_pixel_gain(path, kind, None)
+}
+
+// The suffix alone cannot prove a denser source. When a valid standard
+// same-locale card is present, a named high-density alternative must have
+// more source pixels on both axes. This is a lower-bound check, not proof
+// of an independently authored 2x image; provenance is a separate concern.
+fn valid_game_art_with_pixel_gain(
+    path: std::path::PathBuf, kind: CachedArtwork, baseline: Option<(u32, u32)>,
+) -> Option<String> {
     let (w, h) = dimensions(&path)?;
+    if baseline.is_some_and(|(bw, bh)| w <= bw || h <= bh) {
+        return None;
+    }
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return None;
     }
@@ -261,6 +274,12 @@ fn valid_game_art(path: std::path::PathBuf, kind: CachedArtwork) -> Option<Strin
     };
     if !valid { return None; }
     file_url(path)
+}
+
+fn local_art_dimensions(uri: &str) -> Option<(u32, u32)> {
+    // Only called for a resolved app-owned local file URL, not a remote URI.
+    let path = reqwest::Url::parse(uri).ok()?.to_file_path().ok()?;
+    dimensions(&path)
 }
 
 fn exact_cached_game_art(dir: &Path, relative: &str, kind: CachedArtwork) -> Option<String> {
@@ -379,26 +398,37 @@ fn cached_game_file_ordered(
     }
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let named = |language: &str, density: Option<bool>| {
-        named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density)
+    let named = |language: &str, density: Option<bool>, baseline: Option<(u32, u32)>| {
+        named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline)
     };
     let selected = match catalog {
         CachedCatalog::Ordered(groups) => {
             // Preserve the independent Hero/legacy resolver's previous order.
             if localized && !lang.eq_ignore_ascii_case("english") {
-                if let Some(value) = named(lang, None) { return Some(value); }
+                if let Some(value) = named(lang, None, None) { return Some(value); }
             }
             exact(&groups[1])
-                .or_else(|| named("english", None))
+                .or_else(|| named("english", None, None))
                 .or_else(|| exact(&groups[2]))
-                .or_else(|| named("", None))
+                .or_else(|| named("", None, None))
         }
         CachedCatalog::Tiered(groups) => {
             let locale = |tiers: &[Vec<String>; 2], language: Option<&str>| {
-                exact(&tiers[0])
-                    .or_else(|| language.and_then(|name| named(name, Some(prefer_2x))))
-                    .or_else(|| exact(&tiers[1]))
-                    .or_else(|| language.and_then(|name| named(name, Some(!prefer_2x))))
+                if let Some(value) = exact(&tiers[0]) { return Some(value); }
+                let alternate = || {
+                    exact(&tiers[1]).or_else(|| language.and_then(|name| named(name, Some(!prefer_2x), None)))
+                };
+                if prefer_2x {
+                    // PICS offered no usable preferred path. A filename-only
+                    // dense claim cannot override a genuine standard card at
+                    // equal or lower pixel resolution. Without a local standard
+                    // source, keep the existing named-cache fallback.
+                    let standard = alternate();
+                    let baseline = standard.as_deref().and_then(local_art_dimensions);
+                    language.and_then(|name| named(name, Some(true), baseline)).or(standard)
+                } else {
+                    language.and_then(|name| named(name, Some(false), None)).or_else(alternate)
+                }
             };
             // Finish both densities of the current locale before English or
             // default. Exact PICS wins within its tier, but a genuine named
@@ -426,6 +456,7 @@ fn cached_game_file_ordered(
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
     app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool, only_density: Option<bool>,
+    baseline: Option<(u32, u32)>,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
     // Preserve the exact PICS candidates checked by the caller. For the
@@ -452,7 +483,7 @@ fn named_cached_game_art(
         if safe_dir {
             for name in &filenames {
                 for folder in std::iter::once(dir).chain(hashes.iter().map(|path| path.as_path())) {
-                    if let Some(value) = valid_game_art(folder.join(name), kind) {
+                    if let Some(value) = valid_game_art_with_pixel_gain(folder.join(name), kind, baseline) {
                         return Some(value);
                     }
                 }
@@ -461,13 +492,13 @@ fn named_cached_game_art(
         if matches!(kind, CachedArtwork::Hero) {
             deferred_flat.extend(filenames);
         } else if let Some(value) = filenames.iter().find_map(|name| {
-            valid_game_art(cache.join(format!("{app}_{name}")), kind)
+            valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline)
         }) {
             return Some(value);
         }
     }
     deferred_flat.into_iter().find_map(|name| {
-        valid_game_art(cache.join(format!("{app}_{name}")), kind)
+        valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline)
     })
 }
 
@@ -985,6 +1016,22 @@ mod tests {
             assert_eq!(card_file_with_tiers(root, 7, app, kind, "schinese", &prefer_high, true),
                 file_url(custom));
             std::fs::remove_file(modern.join(&high)).unwrap();
+            // A plausible _2x filename with the exact same source pixel
+            // dimensions is not a valid improvement over declared 1x.
+            image.save(&named).unwrap();
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(modern.join(&low)));
+            // Increasing just one axis is not the expected density gain.
+            image::RgbImage::new(size.0 * 2, size.1).save(&named).unwrap();
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(modern.join(&low)));
+            // Do not stop at the mislabeled hashed candidate: a later real
+            // dense legacy candidate for this same locale can still win.
+            let flat = cache.join(format!("{app}_{stem}_2x_schinese.png"));
+            dense.save(&flat).unwrap();
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(flat.clone()));
+            std::fs::remove_file(flat).unwrap();
             image::RgbImage::new(size.1, size.0).save(&named).unwrap();
             // Wrong-shape named 2x is not a substitute; keep Chinese 1x
             // before the genuine English 2x.
