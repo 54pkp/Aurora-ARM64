@@ -324,20 +324,31 @@ pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> 
 }
 
 pub(super) fn interface_rows(bp: &BigPicture, f: &Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
-    let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
-        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
+    interface_rows_for_surface(
+        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll),
+        steam_launcher,
+        client::STANDALONE_ARM,
+        || startup_big_picture_row(bp, f),
+    )
+}
+
+fn interface_rows_for_surface(
+    [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling]: [Row; 6],
+    steam_launcher: bool,
+    fixed_handheld: bool,
+    desktop_startup: impl FnOnce() -> Row,
+) -> Vec<Row> {
     if !steam_launcher {
         return vec![scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling];
     }
-    // The existing startup preference has the same action as General. On the
-    // handheld launcher the startup mode is fixed, so there is no fake toggle.
-    let startup = if client::STANDALONE_ARM {
+    // Keep the same keyed local controls when the layout reorders them.
+    let startup = if fixed_handheld {
         Row::Info {
             label: t!("Start Aurora in Big Picture").into(),
             value: t!("The handheld launcher always starts in Big Picture.").into(),
         }
     } else {
-        startup_big_picture_row(bp, f)
+        desktop_startup()
     };
     vec![language, startup, scale, animations, navigation_sounds, scroll_speed, smooth_scrolling]
 }
@@ -349,33 +360,31 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
             act(|bp, _, _| { bp.gate_pin_surface(family_pin::RestrictedSurface::Store); }))];
     }
     let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_descriptor_rows());
-    match entries {
-        Some(entries) => {
-            let mut rows: Vec<Row> = entries.into_iter().map(|(id, label, on)| toggle(
-                format!("store-content-{id}"), &i18n::tr_dyn(label),
-                t!("Allow this kind of content in the Aurora store."), on,
-                act(move |bp, f, _| {
-                    if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
-                        crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
-                    }
-                }))).collect();
-            if steam_launcher {
-                // Read the native Home preference separately from content descriptors.
-                // Its existing editor remains on Home; never open a Web route here.
-                rows.push(Row::Info {
-                    label: t!("Personalized store content on Home").into(),
-                    value: if f.app.prefs.bp_home_store_recommendations {
-                        t!("On").into()
-                    } else {
-                        t!("Off").into()
-                    },
-                });
+    let descriptors = entries.map(|entries| entries.into_iter().map(|(id, label, on)| toggle(
+        format!("store-content-{id}"), &i18n::tr_dyn(label),
+        t!("Allow this kind of content in the Aurora store."), on,
+        act(move |bp, f, _| {
+            if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
             }
-            rows
-        }
-        None => vec![Row::Info { label: t!("Store preferences").into(),
-            value: t!("Store extension unavailable").into() }],
+        }))).collect());
+    project_store_rows(descriptors, steam_launcher.then_some(f.app.prefs.bp_home_store_recommendations))
+}
+
+fn project_store_rows(descriptors: Option<Vec<Row>>, home_readout: Option<bool>) -> Vec<Row> {
+    let mut rows = descriptors.unwrap_or_else(|| vec![Row::Info {
+        label: t!("Store preferences").into(),
+        value: t!("Store extension unavailable").into(),
+    }]);
+    // Provider availability does not change a local Home preference. The PIN
+    // gate stays outside this projection, and the editor remains on Home.
+    if let Some(enabled) = home_readout {
+        rows.push(Row::Info {
+            label: t!("Personalized store content on Home").into(),
+            value: if enabled { t!("On") } else { t!("Off") }.into(),
+        });
     }
+    rows
 }
 
 fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Option<&model::Persona> {
@@ -441,7 +450,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     if steam_launcher {
         // Connection status is not persona presence. Nothing personal or stale
         // is inferred from an offline cache without a current authenticated owner.
-        out.insert(0, account_connection_row(owner, online));
+        out.insert(0, account_connection_row(owner, f.app.state.link));
     }
     if !f.app.demo && let Some(expected_owner) = owner {
         out.push(Row::Button {
@@ -547,12 +556,13 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     out
 }
 
-fn account_connection_row(owner: Option<model::SteamId>, online: bool) -> Row {
+fn account_connection_row(owner: Option<model::SteamId>, link: client::Link) -> Row {
     Row::Info {
         label: t!("Account").into(),
-        value: match (owner, online) {
-            (Some(_), true) => t!("Online"),
-            (Some(_), false) => t!("Offline"),
+        value: match (owner, link) {
+            (Some(_), client::Link::Online) => t!("Online"),
+            (Some(_), client::Link::Offline) => t!("Offline"),
+            (Some(_), client::Link::Reconnecting { .. }) => t!("Reconnecting…"),
             (None, _) => t!("Unavailable"),
         }.into(),
     }
@@ -560,15 +570,49 @@ fn account_connection_row(owner: Option<model::SteamId>, online: bool) -> Row {
 
 #[cfg(test)]
 #[test]
-fn launcher_account_connection_is_actionless_and_has_no_value_without_an_owner() {
-    for (owner, online, expected) in [
-        (None, false, t!("Unavailable")),
-        (None, true, t!("Unavailable")),
-        (Some(7), false, t!("Offline")),
-        (Some(7), true, t!("Online")),
+fn launcher_account_connection_distinguishes_reconnecting_and_hides_unauthenticated_state() {
+    for (link, expected) in [
+        (client::Link::Offline, t!("Offline")),
+        (client::Link::Online, t!("Online")),
+        (client::Link::Reconnecting { attempt: 1, retry_in: 3 }, t!("Reconnecting…")),
     ] {
-        assert!(matches!(account_connection_row(owner, online), Row::Info { value, .. } if value == expected));
+        assert!(matches!(account_connection_row(Some(7), link), Row::Info { value, .. } if value == expected));
+        assert!(matches!(account_connection_row(None, link), Row::Info { value, .. } if value == t!("Unavailable")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_interface_reorders_existing_keys_without_building_a_handheld_startup_toggle() {
+    let local = || ["gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-lang", "gen-scroll", "gen-smooth-scroll"]
+        .map(|key| toggle(key, "", "", false, act(|_, _, _| {})));
+    let keys = |rows: &[Row]| rows.iter().filter_map(|row| match row {
+        Row::Toggle { key, .. } => Some(key.clone()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let forbidden = || -> Row { panic!("only the supported desktop launcher builds the startup toggle") };
+    let legacy = interface_rows_for_surface(local(), false, false, forbidden);
+    assert_eq!(keys(&legacy), ["gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-lang", "gen-scroll", "gen-smooth-scroll"]);
+    let handheld = interface_rows_for_surface(local(), true, true, forbidden);
+    assert!(matches!(&handheld[1], Row::Info { .. }));
+    assert_eq!(keys(&handheld), ["gen-lang", "gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-scroll", "gen-smooth-scroll"]);
+    let desktop = interface_rows_for_surface(local(), true, false, || {
+        toggle("gen-start-bp", "", "", false, act(|_, _, _| {}))
+    });
+    assert_eq!(keys(&desktop), ["gen-lang", "gen-start-bp", "gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-scroll", "gen-smooth-scroll"]);
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_store_keeps_home_readout_independent_of_descriptor_availability() {
+    let unavailable = project_store_rows(None, Some(false));
+    assert_eq!(unavailable.len(), 2);
+    assert!(matches!(&unavailable[0], Row::Info { value, .. } if value == t!("Store extension unavailable")));
+    assert!(matches!(&unavailable[1], Row::Info { value, .. } if value == t!("Off")));
+    let ready = project_store_rows(Some(vec![toggle("fixture", "", "", true, act(|_, _, _| {}))]), Some(true));
+    assert!(matches!(&ready[0], Row::Toggle { key, on: true, .. } if key == "fixture"));
+    assert!(matches!(&ready[1], Row::Info { value, .. } if value == t!("On")));
+    assert_eq!(project_store_rows(None, None).len(), 1);
 }
 
 #[cfg(test)]

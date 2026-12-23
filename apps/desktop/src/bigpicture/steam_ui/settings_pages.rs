@@ -1746,13 +1746,31 @@ mod readout {
         }
     }
 
+    fn retire_display_color_navigation(settings: &mut SettingsState, visible: bool) {
+        if !visible {
+            settings.display_color_readout_parent = None;
+            settings.display_color_readout_focus_pending = false;
+        }
+    }
+
+    pub(super) fn sync_display_color_scope(bp: &mut BigPicture) {
+        let visible = color_scope_for(bp);
+        retire_display_color_navigation(&mut bp.settings, visible);
+    }
+
+    fn take_display_color_focus(settings: &mut SettingsState, visible: bool) -> Option<&'static str> {
+        retire_display_color_navigation(settings, visible);
+        if !std::mem::take(&mut settings.display_color_readout_focus_pending) {
+            return None;
+        }
+        Some(if settings.display_color_readout_parent.is_some() { COLOR_BACK } else { COLOR_ENTRY })
+    }
+
     pub(super) fn apply_display_color_transition(bp: &mut BigPicture) -> bool {
         // Focus::end may discard an ID not registered in the old frame, so
         // apply the new semantic target during the new frame's registration.
-        if !std::mem::take(&mut bp.settings.display_color_readout_focus_pending) || !color_scope_for(bp) {
-            return false;
-        }
-        let key = if display_color_open(bp) { COLOR_BACK } else { COLOR_ENTRY };
+        let visible = color_scope_for(bp);
+        let Some(key) = take_display_color_focus(&mut bp.settings, visible) else { return false; };
         focus_color_row(bp, key);
         true
     }
@@ -1803,6 +1821,24 @@ mod readout {
             assert!(matches!(&rows[2], Row::Info { value, .. } if value == "1.37×"));
             assert!(matches!(&color_values(None)[2], Row::Info { value, .. } if value == t!("Unknown")));
             assert!(voice_rows().iter().all(|row| matches!(row, Row::Info { .. })));
+        }
+
+        #[test]
+        fn display_color_focus_is_one_shot_and_scope_loss_retires_both_directions() {
+            for (parent, key) in [(Some((20.0, 30.0)), COLOR_BACK), (None, COLOR_ENTRY)] {
+                let mut settings = SettingsState {
+                    display_color_readout_parent: parent,
+                    display_color_readout_focus_pending: true,
+                    ..Default::default()
+                };
+                assert_eq!(take_display_color_focus(&mut settings, true), Some(key));
+                assert_eq!(take_display_color_focus(&mut settings, true), None);
+                assert_eq!(settings.display_color_readout_parent, parent);
+                settings.display_color_readout_focus_pending = true;
+                retire_display_color_navigation(&mut settings, false);
+                assert_eq!(settings.display_color_readout_parent, None);
+                assert_eq!(take_display_color_focus(&mut settings, true), None);
+            }
         }
 
         #[test]
@@ -2273,6 +2309,7 @@ mod page_session {
             if bp.settings.initialize_section(steam_skin) {
                 bp.focus.current = None;
             }
+            super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {
                 return f.view.height();
             }
@@ -2325,9 +2362,6 @@ mod page_session {
                 }
             } else {
                 bp.settings.reset_themes_navigation();
-            }
-            if bp.settings.display_color_readout_parent.is_some() && !super::readout::display_color_open(bp) {
-                bp.settings.display_color_readout_parent = None;
             }
             if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
                 bp.settings.bt_scan = None;
