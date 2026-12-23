@@ -786,7 +786,7 @@ fn d0411_draw_stage_route_for_owner(
     navigation
 }
 
-async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
+async fn d0411_select_upgrade_zip(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
     let mut section = SectionState::default();
     page.open(&mut section);
     // The initial list is an independent loopback Loader reply. No fixture
@@ -826,8 +826,12 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
         Some(Navigation::Focus(target)) if target == BACK
     ));
     assert!(page.stage_pending.as_ref().is_some_and(|job| !job.writing));
-    assert_eq!(d0411_collect(page, ctx.cumulative_frame_nr()).await, CANCEL);
     assert!(page.zip_picker.is_none());
+}
+
+async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
+    d0411_select_upgrade_zip(page, ctx, fixture).await;
+    assert_eq!(d0411_collect(page, ctx.cumulative_frame_nr()).await, CANCEL);
     let preview = page.stage_review.as_ref().unwrap().plan.preview();
     assert_eq!(preview.operation, staging::Operation::Upgrade);
     assert_eq!(preview.current.as_ref().unwrap().version, "1.0.0");
@@ -1110,6 +1114,67 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_back_drops_queued_zip_review_before_return_to_catalog() {
+    let fixture = D0411Fixture::new("D0411 Fixture Back Before Review", D0411Reply::Import);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    let before = fixture.prewrite_evidence();
+    let before_work = fixture.stage_entries("work");
+    d0411_select_upgrade_zip(&mut page, &ctx, &fixture).await;
+    assert!(matches!(page.selected, Some(Selection::Loader(_))));
+    // A ZIP prepare can complete just before Back while the detail has not
+    // collected its result yet. Do not take the reply (that would show review).
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !page.stage_pending.as_ref().unwrap().task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("isolated ZIP preparation did not finish");
+    assert_eq!(fixture.stage_entries("work").len(), before_work.len() + 1);
+
+    // Hardware B and the native Back row both route through Management::back.
+    let mut section = SectionState::default();
+    assert!(page.back(&mut section));
+    assert!(page.is_open() && page.selected.is_none());
+    assert!(page.stage_pending.is_none() && page.stage_review.is_none());
+    assert!(!page.has_in_flight());
+    assert!(page.collect_stage(ctx.cumulative_frame_nr()).is_none());
+    assert_eq!(fixture.stage_entries("work"), before_work);
+
+    // The cancelled reply cannot show a confirmation or accept a stray A
+    // after returning to the catalog.
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id("decky-manage-stage-confirm").with(ctx.cumulative_frame_nr()));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend).is_none());
+    assert!(page.stage_review.is_none() && page.stage_pending.is_none());
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_back_retires_pending_preview_receiver_before_worker_returns() {
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.selected = Some(Selection::Loader(0));
+    // The real ZIP worker publishes into this kind of channel after the
+    // blocking preview returns. Model a late reply without touching packages.
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(std::future::pending::<()>()), rx, writing: false, downloading: false,
+    });
+    assert!(page.back(&mut section));
+    assert!(page.is_open() && page.selected.is_none() && page.stage_pending.is_none());
+    assert!(tx.send(StageReply::Prepared(Err(staging::StageError::PreconditionChanged))).is_err());
+    assert!(!page.has_in_flight());
+    assert!(page.collect_stage(1).is_none());
+    assert!(page.stage_review.is_none());
 }
 
 #[tokio::test]

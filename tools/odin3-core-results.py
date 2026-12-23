@@ -71,6 +71,8 @@ REQUIRED = {
         "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_snapshot_revalidates_after_await",
         "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_telemetry_is_field_whitelisted",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_review_cancel_preserves_disk_and_saved_grants",
+        "bigpicture::quick_access::decky::management::tests::d0411_back_drops_queued_zip_review_before_return_to_catalog",
+        "bigpicture::quick_access::decky::management::tests::d0411_back_retires_pending_preview_receiver_before_worker_returns",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_ack_only_restores_the_witnessed_disk_backup_without_replay",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_stale_generation_and_wrong_backup_do_not_restore_disk",

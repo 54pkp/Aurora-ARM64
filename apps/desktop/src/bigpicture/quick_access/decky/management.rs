@@ -1373,6 +1373,18 @@ impl Management {
             return false;
         }
         self.suppress = true;
+        // Going Back from a ZIP's verification screen also cancels the
+        // unconfirmed preview. In a selected detail, navigation below returns
+        // to the catalog without calling leave()/abort(); otherwise its late
+        // Prepared reply could open a review on the wrong page.
+        if self.stage_pending.as_ref().is_some_and(|job| !job.writing)
+            && let Some(pending) = self.stage_pending.take()
+        {
+            // No live transaction has begun. Drop the reply receiver even if
+            // spawn_blocking has finished and queued a StagedPlan; its Drop
+            // owns temporary staging cleanup. Never abandon a confirmed write.
+            pending.task.abort();
+        }
         if self.review.take().is_some() || self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
