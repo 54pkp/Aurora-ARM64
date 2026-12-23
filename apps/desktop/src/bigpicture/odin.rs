@@ -3609,6 +3609,56 @@ mod tests {
     }
 
     #[test]
+    fn g11_game_back_cancels_exact_name_or_chat_request_before_frame() {
+        use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
+
+        for floating in [false, true] {
+            for mapped in [false, true] {
+                let original = "Name-原文";
+                let req = SteamworksTextInputRequest {
+                    app_id: 77, token: "g11-synthetic-launch".into(), pid: 67,
+                    request_id: 615, floating, password: false, multiline: false,
+                    description: String::new(), char_max: 32,
+                    existing_text: original.into(), rect: None,
+                };
+                let exact = req.key();
+                let mut drawer = test_steamworks_drawer(req); // no host or OS input
+                drawer.mapped = mapped;
+                let foreign = [
+                    TextRequestKey { app_id: exact.app_id + 1, ..exact.clone() },
+                    TextRequestKey { token: "another-launch".into(), ..exact.clone() },
+                    TextRequestKey { pid: exact.pid + 1, ..exact.clone() },
+                    TextRequestKey { request_id: exact.request_id - 1, ..exact.clone() },
+                ];
+                assert!(drawer.has_open_text_request(&exact));
+                assert!(foreign.iter().all(|key| !drawer.has_open_text_request(key)));
+                let mut root = BigPicture::default();
+                root.apply_focus_event(FocusEvent::GameStarted { app_id: exact.app_id });
+                root.apply_focus_event(FocusEvent::OpenOsk);
+                if mapped {
+                    drawer.keys.push(Press::Rt); // submit is queued, not delivered
+                } else {
+                    assert!(matches!(drawer.route_edge(Press::Rt), DrawerEdge::Consumed));
+                }
+                let DrawerEdge::Retired(Some(reply)) = drawer.route_edge(Press::B) else {
+                    panic!("Back did not retire the game-owned keyboard");
+                };
+                assert_eq!(reply.key, exact);
+                assert_eq!((reply.floating, reply.submitted), (floating, false));
+                assert_eq!(reply.text, if floating { "" } else { original });
+                assert!(drawer.keys.is_empty() && drawer.editor.is_none());
+                assert!(!drawer.commit_waiting && drawer.pending_commit_draft.is_none());
+                assert!(matches!(drawer.route_edge(Press::B), DrawerEdge::Consumed));
+                assert!(matches!(drawer.route_edge(Press::Rt), DrawerEdge::Consumed));
+                assert!(drawer.close(None).is_none());
+                assert!(drawer.finish(&mut root, true, |_, _| panic!("Back reopened the OSK")).unwrap().is_none());
+                assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(exact.app_id));
+                assert_eq!(root.focus_arbitrator.routing_target(), InputRoutingTarget::RunningGame);
+            }
+        }
+    }
+
+    #[test]
     fn premap_back_rolls_back_and_merged_sources_debounce_by_semantic_key() {
         let mut drawer = test_drawer(Some(game_keyboard::Editor::new()));
         for key in [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::A, Press::X, Press::Rt] {

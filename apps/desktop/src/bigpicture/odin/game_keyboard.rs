@@ -1431,6 +1431,75 @@ mod tests {
         }
     }
 
+    // These are the production editor frames with a private egui context.
+    // The fixture never constructs the layer host or sends the returned payload.
+    #[test]
+    fn g11_name_and_chat_confirm_english_or_pinyin_once() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for floating in [false, true] {
+            for language in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|data| data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                    enabled_languages: vec![language],
+                    key_hover_haptics: false,
+                    ..Default::default()
+                }));
+                let original = "Player-";
+                let req = SteamworksTextInputRequest {
+                    app_id: 25, token: "g11-synthetic-launch".into(), pid: 67,
+                    request_id: 614, floating, password: false, multiline: false,
+                    description: "Synthetic game field".into(), char_max: 32,
+                    existing_text: original.into(), rect: None,
+                };
+                let key = req.key();
+                let mut editor = Editor::for_steamworks(req);
+                editor.osk.instant_menus = true;
+                editor.osk.nav_sounds = false;
+                if floating {
+                    editor.change(Status::Active); // target activation supplied by the fixture
+                }
+                w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
+                assert!(editor.matches_steamworks_request(&key));
+                assert_eq!(editor.label(), Some("text-ready"));
+                let prefix = if floating { "" } else { original };
+                assert_eq!(editor.draft, prefix);
+                let keys: &[(usize, usize)] = if language == OskInputLanguage::ZhCnPinyin {
+                    &[(2, 2), (2, 6), (1, 8)] // s, h, i
+                } else {
+                    &[(2, 6)] // h
+                };
+                for (i, &(row, col)) in keys.iter().enumerate() {
+                    editor.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                    w07_g11_draw(&ctx, &mut editor, screen, 1.2 + i as f64 * 0.2, vec![Press::A]);
+                }
+                if language == OskInputLanguage::ZhCnPinyin {
+                    assert_eq!(editor.osk.demo_composition(), Some(("shi", 1)));
+                    assert_eq!(editor.draft, prefix);
+                    w07_g11_draw(&ctx, &mut editor, screen, 2.0, vec![Press::Rt]);
+                    let suffix = editor.draft.strip_prefix(prefix).unwrap();
+                    assert!(!suffix.is_empty());
+                    assert!(suffix.chars().all(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)));
+                } else {
+                    assert_eq!(editor.draft, format!("{prefix}h"));
+                }
+                // Editing/candidate selection is not a confirmation.
+                assert!(!editor.closed && !editor.osk.composing());
+                assert!(editor.take_submission().is_none());
+                let expected = editor.draft.clone();
+                w07_g11_draw(&ctx, &mut editor, screen, 2.4, vec![Press::Rt]);
+                let result = editor.take_submission().expect("one confirmed draft");
+                assert!(result.virtual_keyboard_commit.is_none(), "no fallback is used");
+                assert_eq!(result.wayland_commit.as_deref(), floating.then_some(expected.as_str()));
+                let reply = result.steamworks_reply.unwrap();
+                assert_eq!(reply.key, key);
+                assert_eq!((reply.floating, reply.submitted), (floating, !floating));
+                assert_eq!(reply.text, if floating { "" } else { expected.as_str() });
+                w07_g11_draw(&ctx, &mut editor, screen, 2.8, vec![Press::Rt, Press::B]);
+                assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+            }
+        }
+    }
+
     #[test]
     fn w28b_steamworks_b_during_preedit_retracts_modal_and_floating_once() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));

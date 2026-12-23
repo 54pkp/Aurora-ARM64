@@ -42,6 +42,8 @@ REQUIRED = {
         "builtin::settings_controller::layout_requests_and_editor_do_not_cross_login_boundaries",
         "builtin::settings_account::family_access_tests::family_switch_clears_confirmations_and_late_notices",
         "builtin::store::more::cart_review_tests::browser_review_is_explicit_current_cancelable_and_single_use",
+        "bigpicture::odin::game_keyboard::tests::g11_name_and_chat_confirm_english_or_pinyin_once",
+        "bigpicture::odin::tests::g11_game_back_cancels_exact_name_or_chat_request_before_frame",
         "bigpicture::handoff::tests::out_of_order_and_duplicate_releases_do_not_authorize_steam",
         "builtin::library::themed_library_tests::shortcut_prefix_choice_is_bound_to_the_selected_entry_and_session",
         "builtin::inventory::market::write_tests::exact_review_only_once",
