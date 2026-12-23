@@ -1,5 +1,6 @@
 // Offline policy specimen only. No host import, request dispatch, or export.
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {test} from "node:test";
 
 const SOURCE = "LSFG-VK + SGSR";
@@ -242,4 +243,19 @@ test("failed fixture read cannot restore or replay the native receipt", async ()
   assert.equal(await f.read(request), undefined);
   assert.equal(await f.read(request), undefined);
   assert.equal(calls, 1);
+});
+
+
+test("production ingress stays hard-disabled and reserved attempts stop before Loader", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const gate = readFileSync(new URL(base + "runtime/turnip_read_ingress.rs", import.meta.url), "utf8");
+  assert.match(gate, /const RESERVE_TURNIP_READ_FOR_REVIEW: bool = false;/);
+  assert.match(runtime, /mod turnip_read_ingress;/);
+  const start = runtime.indexOf('if method == "call_plugin_method" {');
+  const normalize = runtime.indexOf('let Some(obj) = msg["args"].as_object()', start);
+  const genericRpc = runtime.indexOf('rpc(s, req, Approval::Allow, plugin, &info)', start);
+  const reserve = runtime.indexOf('turnip_read_ingress::ingress(allow_all, plugin_name, &msg["args"], &fence)', start);
+  assert.ok(start >= 0 && start < reserve && reserve < normalize && normalize < genericRpc);
+  assert.match(runtime.slice(reserve, normalize), /Ingress::Unchanged => \{\},\s+turnip_read_ingress::Ingress::Denied\s+\| turnip_read_ingress::Ingress::AwaitingVerifiedNativeProof => \{\s+reply\(write, id, Err\(t!\("Permission denied"\)\)\)\.await\?;\s+continue;/);
 });

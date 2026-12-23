@@ -4,7 +4,7 @@
 //! renderer payload, saved/session grant or generic Loader approval cannot
 //! construct that proof. Do not wire this until both live incarnation sources
 //! and the native acknowledgement/dispatch/delivery lifecycle are reviewed.
-use super::{ARMADA_PLUGIN, LSFG_PLUGIN};
+use super::{ARMADA_PLUGIN, LSFG_PLUGIN, turnip_read_ingress::is_exact_read};
 use serde_json::Value;
 use std::{
     num::{NonZeroU32, NonZeroU64},
@@ -60,20 +60,6 @@ impl Live<'_> {
             target: target_epoch,
         })
     }
-}
-
-// Validate the unnormalized envelope: omission of args is not an empty edit
-// list, and no AppID, identity, or scope is accepted from the page.
-fn is_exact_read(envelope: &Value) -> bool {
-    let Some(obj) = envelope.as_object() else { return false };
-    obj.len() == 4
-        && obj.get("plugin").and_then(Value::as_str) == Some(ARMADA_PLUGIN)
-        && obj.get("method").and_then(Value::as_str) == Some("patch_tweaks")
-        && obj.get("legacy").and_then(Value::as_bool) == Some(false)
-        && matches!(
-            obj.get("args").and_then(Value::as_array).map(Vec::as_slice),
-            Some([Value::Array(ops)]) if ops.is_empty()
-        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,4 +335,24 @@ fn turnip_opt_in_accepts_only_current_game_finite_existing_projection() {
     assert!(is_selector_projection(app(42), &selector()));
     let default = super::armada_selector(42, None, &Value::Null).unwrap();
     assert!(is_selector_projection(app(42), &default));
+}
+
+
+#[test]
+fn turnip_opt_in_rejects_clock_reversals_without_restoring_used_review() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(10);
+    let mut broker = reviewed(later);
+    assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
+    assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), later));
+
+    let mut broker = reviewed(now);
+    assert!(broker.decide(key(), NativeChoice::AllowOnce, &live(), later));
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.take_read(key(), &live(), later), None);
+
+    let mut broker = approved(now);
+    assert_eq!(broker.take_read(key(), &live(), later), Some(app(42)));
+    assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
+    assert!(broker.finish(key(), &live(), later, app(42), Some(selector())).is_none());
 }

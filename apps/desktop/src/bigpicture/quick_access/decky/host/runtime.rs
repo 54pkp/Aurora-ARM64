@@ -28,6 +28,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+mod turnip_read_ingress;
 #[cfg(test)]
 mod turnip_read_opt_in;
 
@@ -4921,6 +4922,16 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "call_plugin_method" {
+                            // This inert reservation is before normalization and generic
+                            // Loader dispatch. Neither outcome can fall through to it.
+                            match turnip_read_ingress::ingress(allow_all, plugin_name, &msg["args"], &fence) {
+                                turnip_read_ingress::Ingress::Unchanged => {},
+                                turnip_read_ingress::Ingress::Denied
+                                | turnip_read_ingress::Ingress::AwaitingVerifiedNativeProof => {
+                                    reply(write, id, Err(t!("Permission denied"))).await?;
+                                    continue;
+                                }
+                            }
                             if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
