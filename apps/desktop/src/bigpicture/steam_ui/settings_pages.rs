@@ -941,7 +941,7 @@ mod row_renderer {
                         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                         // Read-only status rows must be reachable with a controller too.
                         if section == SYSTEM
-                            || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(section, LIBRARY | STORAGE))
+                            || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && (matches!(section, LIBRARY | STORAGE) || (section == DOWNLOADS && steam_launcher)))
                         {
                             let storage_info = section == STORAGE;
                             let pad = if steam_skin {
@@ -1425,7 +1425,7 @@ mod categories {
             let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
             let steam_launcher = steam_skin && !bp.in_game();
             match bp.settings.section {
-                DOWNLOADS => downloads::downloads_rows(f, flags),
+                DOWNLOADS => downloads::downloads_rows(f, flags, steam_launcher),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
                 LIBRARY => account::library_rows(bp, f, flags),
                 FRIENDS_CHAT => account::friends_chat_rows(flags),

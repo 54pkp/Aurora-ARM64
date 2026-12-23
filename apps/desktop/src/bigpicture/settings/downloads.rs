@@ -2,9 +2,15 @@
 use super::*;
 use super::system::{report_settings_save, save_settings_json};
 
-pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+mod queue_readout;
+
+pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let snapshot = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx)));
-    download_settings_rows(flags.auto_updates, snapshot)
+    let mut rows = download_settings_rows(flags.auto_updates, snapshot);
+    if steam_launcher {
+        queue_readout::append(f, &mut rows);
+    }
+    rows
 }
 
 type DownloadSnapshot = (DownloadSettings, Vec<(String, String)>);
