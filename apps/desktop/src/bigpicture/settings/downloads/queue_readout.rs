@@ -19,9 +19,10 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         if let Err(status) = owner_ready(state) { return summary(status); }
         let held = &state.held;
         let warning = crate::builtin::downloads::held_ui::warning(held);
-        if let Err(status) = ready(state, held.catalog_ready) {
-            return disclose_warning(summary(status), warning, false, state.online());
-        }
+        let mode = match snapshot_mode(state, held.catalog_ready) {
+            Ok(mode) => mode,
+            Err(status) => return disclose_warning(summary(status), warning, false, state.online()),
+        };
         let held_rows = fold_holds(held.rows.iter().map(|row| {
             (row.request.app_id, hold_tag(&row.reason))
         }));
@@ -30,8 +31,8 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
-        let rows = project_details(state, &held_rows, worker, |bytes| downloads.tv_rate(bytes));
-        disclose_warning(rows, warning, true, state.online())
+        let rows = project_with_mode(state, &held_rows, worker, mode, |bytes| downloads.tv_rate(bytes));
+        disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
@@ -64,18 +65,25 @@ fn owner_ready(state: &client::State) -> Result<(), &'static str> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn ready(state: &client::State, catalog_ready: bool) -> Result<(), &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotMode { Ready, CatalogPending }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn snapshot_mode(state: &client::State, catalog_ready: bool) -> Result<SnapshotMode, &'static str> {
     owner_ready(state)?;
     if matches!(state.link, client::Link::Reconnecting { .. }) {
         return Err(t!("Reconnecting…"));
     }
-    // start_offline publishes owner-scoped held rows even though the
-    // online catalog is not ready. Show those observations, never an empty
-    // assertion or a live rate. Reconnecting is a distinct state above.
+    // An online catalog refresh pauses dispatch/recovery, not necessarily
+    // the already-running worker or verification. Retain only the observed
+    // partial projection: no live rates, history result, or complete count.
+    // A disconnect also publishes held before Link; the same policy covers
+    // that transitional frame without pretending the transport is offline.
     if state.online() && !catalog_ready {
-        return Err(t!("Loading…"));
+        return Ok(SnapshotMode::CatalogPending);
     }
-    Ok(())
+    // Offline start publishes the current owner's held even without catalog.
+    Ok(SnapshotMode::Ready)
 }
 
 // Persistence health and live observations are different evidence. A real
@@ -249,8 +257,16 @@ fn active_value(d: &DownloadStatus, online: bool, rate: &impl Fn(u64) -> String)
     active_with_hint(d, online, PauseHint::None, rate)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &impl Fn(u64) -> String) -> String {
+    active_observation(d, online, hint, SnapshotMode::Ready, rate)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn active_observation(
+    d: &DownloadStatus, online: bool, hint: PauseHint, mode: SnapshotMode,
+    rate: &impl Fn(u64) -> String,
+) -> String {
     let amount = observed_amount(d);
     // On a complete observed axis the sliding speed window can still contain
     // earlier activity. Do not claim active I/O from those residual counters.
@@ -259,7 +275,7 @@ fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &im
     // suppress independently sampled real writes.
     let no_disk_left = matches!(d.phase, Phase::Downloading | Phase::Verifying)
         && d.disk_total > 0 && d.disk_done >= d.disk_total;
-    let (net, disk) = if hint == PauseHint::None && d.phase != Phase::Finishing {
+    let (net, disk) = if mode == SnapshotMode::Ready && hint == PauseHint::None && d.phase != Phase::Finishing {
         crate::builtin::downloads::live_rates(d, online)
     } else {
         (0, 0)
@@ -276,6 +292,7 @@ fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &im
         // Match the existing phase activity policy, but use the same
         // trustworthy rates as the readout instead of a stale raw window.
         if !online { t!("Offline").to_owned() }
+        else if mode == SnapshotMode::CatalogPending { t!("Unknown").to_owned() }
         else if net > 50_000 { t!("Downloading").to_owned() }
         else if disk > 0 { t!("Writing to disk").to_owned() }
         else if no_wire_left { t!("Unknown").to_owned() }
@@ -302,10 +319,18 @@ fn project(
     project_details(state, &held, worker.map(|id| WorkerView { id, pause: PauseHint::None }), rate)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn project_details(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     rate: impl Fn(u64) -> String,
+) -> Vec<Row> {
+    project_with_mode(state, held, worker, SnapshotMode::Ready, rate)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_with_mode(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, rate: impl Fn(u64) -> String,
 ) -> Vec<Row> {
     let mut worker_conflict = worker.is_some_and(|worker| worker.id == 0);
     let worker = worker.filter(|worker| worker.id != 0);
@@ -333,7 +358,7 @@ fn project_details(
             status.map_or_else(
                 || pause.label().map_or_else(|| t!("Unknown").to_owned(),
                     |reason| format!("{reason} · {}", t!("Unknown"))),
-                |d| active_with_hint(d, state.online(), pause, &rate))
+                |d| active_observation(d, state.online(), pause, mode, &rate))
         };
         out.push(info(title(state, id), value));
     }
@@ -341,7 +366,7 @@ fn project_details(
     // item cannot reappear as a lower-priority queued/held/history item.
     let verified: Vec<_> = verifying.into_iter().filter(|d| visible.insert(d.app_id)).collect();
     for d in verified.into_iter().take(LIMIT) {
-        out.push(info(title(state, d.app_id), active_with_hint(d, state.online(), PauseHint::None, &rate)));
+        out.push(info(title(state, d.app_id), active_observation(d, state.online(), PauseHint::None, mode, &rate)));
     }
     let queued: Vec<_> = state.download_queue.iter().copied().filter(|id| !held.contains_key(id))
         .filter(|&id| visible.insert(id)).collect();
@@ -356,15 +381,23 @@ fn project_details(
     let mut results: Vec<_> = state.downloads.values()
         .filter(|d| matches!(d.phase, Phase::Done | Phase::Failed) && visible.insert(d.app_id)).collect();
     results.sort_unstable_by_key(|d| d.app_id);
-    for d in results.into_iter().take(LIMIT) {
-        // Never echo a provider's raw error, URL, install path, or notes.
-        let value = if d.phase == Phase::Done && d.error.is_none() { t!("Completed") }
-            else { t!("The last download did not finish.") };
-        out.push(info(title(state, d.app_id), value));
+    // A history result is not needed to describe a pending catalog and
+    // could look like a new success before current-session readiness.
+    if mode == SnapshotMode::Ready {
+        for d in results.into_iter().take(LIMIT) {
+            // Never echo a provider's raw error, URL, install path, or notes.
+            let value = if d.phase == Phase::Done && d.error.is_none() { t!("Completed") }
+                else { t!("The last download did not finish.") };
+            out.push(info(title(state, d.app_id), value));
+        }
     }
     let unresolved = worker_conflict || state.downloads.values().any(|d| d.app_id == 0 || !visible.contains(&d.app_id))
         || state.download_queue.contains(&0) || held.contains_key(&0);
-    let status = if unresolved { uncertain_status(state.online()) }
+    let status = if mode == SnapshotMode::CatalogPending {
+            if unresolved { format!("{} · {}", t!("Loading…"), t!("Unknown")) }
+            else { t!("Loading…").to_owned() }
+        }
+        else if unresolved { uncertain_status(state.online()) }
         else if !state.online() { t!("Offline").to_owned() }
         else if visible.len() == 1 { t!("No active downloads").to_owned() }
         else { t!("Read-only").to_owned() };
@@ -372,7 +405,9 @@ fn project_details(
     let total = visible.len() - 1;
     // An orphan or contradictory record prevents a complete denominator.
     // Retain known rows but do not advertise an apparently exhaustive count.
-    let detail = if !unresolved && shown < total { format!("{status} · {shown}/{total}") } else { status };
+    let detail = if mode == SnapshotMode::Ready && !unresolved && shown < total {
+        format!("{status} · {shown}/{total}")
+    } else { status };
     out[0] = info(t!("Downloads"), detail);
     out
 }
@@ -395,21 +430,21 @@ mod tests {
     fn unavailable_loading_reconnecting_and_persistence_warning_are_not_empty() {
         let mut state = session();
         state.steam_id = 0;
-        assert_eq!(ready(&state, true), Err(t!("Unavailable")));
+        assert_eq!(snapshot_mode(&state, true), Err(t!("Unavailable")));
         state.phase = client::state::Phase::Connecting;
-        assert_eq!(ready(&state, true), Err(t!("Loading…")));
+        assert_eq!(snapshot_mode(&state, true), Err(t!("Loading…")));
         state = session();
-        assert_eq!(ready(&state, false), Err(t!("Loading…")));
+        assert_eq!(snapshot_mode(&state, false), Ok(SnapshotMode::CatalogPending));
         let rows = disclose_warning(summary(t!("No active downloads")), Some("fixture warning"), true, true);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), (t!("Status"), "fixture warning")]);
         state.account = "demo".to_owned();
-        assert_eq!(ready(&state, true), Err(t!("Unavailable")));
+        assert_eq!(snapshot_mode(&state, true), Err(t!("Unavailable")));
         state = session();
         state.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
-        assert_eq!(ready(&state, true), Err(t!("Reconnecting…")));
+        assert_eq!(snapshot_mode(&state, true), Err(t!("Reconnecting…")));
         state.link = client::Link::Offline;
-        assert_eq!(ready(&state, false), Ok(()));
-        assert_eq!(ready(&state, true), Ok(()));
+        assert_eq!(snapshot_mode(&state, false), Ok(SnapshotMode::Ready));
+        assert_eq!(snapshot_mode(&state, true), Ok(SnapshotMode::Ready));
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline"))]);
         state.link = client::Link::Online;
@@ -454,10 +489,11 @@ mod tests {
         let old_rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&old_rows).len(), 3);
         state.apply(&client::Event::LoggedIn { steam_id: 6, account: "fixture".into() });
-        assert_eq!(ready(&state, state.held.catalog_ready), Err(t!("Loading…")));
+        assert_eq!(snapshot_mode(&state, state.held.catalog_ready), Ok(SnapshotMode::CatalogPending));
         assert!(state.download_queue.is_empty() && state.downloads.is_empty());
-        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
-        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("No active downloads"))]);
+        let mode = snapshot_mode(&state, state.held.catalog_ready).unwrap();
+        let rows = project_with_mode(&state, &BTreeMap::new(), None, mode, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
     }
 
     #[test]
@@ -483,7 +519,7 @@ mod tests {
             app_id: 41, phase: Phase::Downloading, downloaded: 25, download_total: 100,
             speed: 50_000, disk_speed: 30_000, ..Default::default()
         });
-        assert!(ready(&state, false).is_ok());
+        assert!(snapshot_mode(&state, false).is_ok());
         let rows = project(&state, &BTreeSet::from([43]), Some(41), |_| panic!("offline rate"));
         let rows = read(&rows);
         assert_eq!(rows[0], (t!("Downloads"), t!("Offline")));
@@ -777,6 +813,83 @@ mod tests {
         d.disk_done = d.disk_total;
         let active = active_with_hint(&d, true, PauseHint::None, &|_| panic!("finished disk-only wire"));
         assert!(!active.contains("100%") && !active.contains(&format!("{}/s", ui::bytes(257))));
+    }
+
+
+    #[test]
+    fn catalog_pending_preserves_observations_but_not_live_rate_history_or_count() {
+        let mut state = session();
+        state.download_queue = (20..=32).collect();
+        state.downloads.insert(7, DownloadStatus { app_id: 7, phase: Phase::Downloading,
+            downloaded: 20, download_total: 100, speed: 80_000, disk_speed: 500, ..Default::default() });
+        state.downloads.insert(8, DownloadStatus { app_id: 8, phase: Phase::Verifying,
+            disk_done: 30, disk_total: 100, disk_speed: 400, ..Default::default() });
+        state.downloads.insert(9, DownloadStatus { app_id: 9, phase: Phase::Done, ..Default::default() });
+        let mode = snapshot_mode(&state, false).unwrap();
+        let held = fold_holds([(40, HoldTag::Paused)]);
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::None });
+        let rows = project_with_mode(&state, &held, worker, mode, |_| panic!("pending catalog rate"));
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Loading…")));
+        assert_eq!(rows[1].0, "#7");
+        assert!(rows[1].1.contains("20%") && rows[1].1.contains(t!("Unknown")));
+        assert_eq!(rows[2].0, "#8");
+        assert!(rows[2].1.contains("30%"));
+        assert!(rows.iter().any(|(label, _)| *label == "#40"));
+        assert!(!rows.iter().any(|(label, value)| *label == "#9" || *value == t!("Completed")));
+        assert_eq!(rows.len(), 12); // 1 summary, 1 worker, 1 verify, 8 queued, 1 hold
+    }
+
+    #[test]
+    fn pending_catalog_never_claims_empty_and_cross_event_conflict_stays_unknown() {
+        let mut state = session();
+        let mode = snapshot_mode(&state, false).unwrap();
+        let rows = project_with_mode(&state, &BTreeMap::new(), None, mode, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
+        state.download_queue = vec![7];
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::None });
+        let rows = project_with_mode(&state, &BTreeMap::new(), worker, mode, |_| unreachable!());
+        let status = format!("{} · {}", t!("Loading…"), t!("Unknown"));
+        assert_eq!(read(&rows), vec![(t!("Downloads"), status.as_str()), ("#7", t!("Unknown"))]);
+    }
+
+    #[test]
+    fn pending_snapshot_can_show_known_warning_and_paused_amount_without_rate() {
+        let mut state = session();
+        state.downloads.insert(7, DownloadStatus { app_id: 7, phase: Phase::Downloading,
+            downloaded: 50, download_total: 100, speed: 80_000, ..Default::default() });
+        let mode = snapshot_mode(&state, false).unwrap();
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::Gameplay });
+        let rows = project_with_mode(&state, &BTreeMap::new(), worker, mode, |_| panic!("paused stale rate"));
+        let rows = disclose_warning(rows, Some("fixture warning"), false, true);
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Loading…")));
+        assert_eq!(rows[1], (t!("Status"), "fixture warning"));
+        assert!(rows[2].1.contains("50%") && rows[2].1.contains(t!("Downloads paused while you play")));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn production_catalog_refresh_reconnect_and_account_gate_are_distinct() {
+        let downloads = Downloads::new(Default::default());
+        let mut state = session();
+        state.apply(&client::Event::DownloadQueue(vec![71]));
+        state.held.catalog_ready = true;
+        let online = super::read(&downloads, &state, false);
+        assert_eq!(read(&online), vec![(t!("Downloads"), t!("Read-only")), ("#71", t!("Queued"))]);
+        // This is the catalog_ready=false publication before a new Apps event.
+        state.held.catalog_ready = false;
+        state.held.unsaved = true;
+        let warning = crate::builtin::downloads::held_ui::warning(&state.held).unwrap();
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…")), (t!("Status"), warning), ("#71", t!("Queued"))]);
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Reconnecting…")), (t!("Status"), warning)]);
+        state.apply(&client::Event::LoggedIn { steam_id: 6, account: "other".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
     }
 
 }
