@@ -64,8 +64,20 @@ python3 -B tools/odin3-decky-preview.py --root "$ESM_ROOT" --manifest "$INVENTOR
 node tools/odin3-decky-preview/p02b05-native-gate.mjs D:\Aurora-Tools\qa-evidence\qa-dsh41\01b-plugin-ui-insights.txt
 ```
 
-Node.js 20+。输入只认 qa-dsh41 `SHA256SUMS.txt` 登记的原字节，拒绝替换件；不复制插件源码进仓。只在无外部能力的 VM 执行已审的现场 `dist/index.js:6845–6849` 原装 `PanelCalibration` 及 `:7117` 原装设置 `return` 中的子回调。JS 使用产品 `requests.js`；Rust 只按源码核对成功回包包络，未编译执行。原档无完整模块、`ConfigSection` 内部或异步设置状态，VM 把 `loaded`、传给子回调的对象独立指定，不模拟点击、React、焦点、可见帧或设备状态。
+Node.js 20+。输入只认 qa-dsh41 `SHA256SUMS.txt` 登记的原字节，拒绝替换件；不复制插件源码进仓。只在无外部能力的 VM 执行已审的现场 `dist/index.js:6845–6849` 原装 `PanelCalibration` 及 `:7117` 原装设置 `return` 中的子回调。JS 使用产品 `requests.js`；Rust 只按源码核对成功回包包络，未编译执行。原档无完整模块、`ConfigSection` 内部或异步设置状态，VM 把 `loaded`、传给子回调的对象独立指定，只验证原装行 onClick 的纯内存分派及归档 cancel 回调，不模拟真正的 React、焦点、可见帧或设备状态。
 
 本分支 `loader/standard.rs` 的 Loader 通用结果拆包及 `host/runtime.rs` 的通用回包不删改顶层 `panelCalibrationSupported`；Armada 特殊投影只针对 `get_initial_config`。合成 true 会让原装子回调构建 `display.label`，false（包括本仓预览假设备值）、缺失、嵌套 true、0 都不构建；错误和超时无成功设备对象。原装用 JS 真值判断，错误类型字符串 `"false"` 反而会构建，不能当布尔证据。显式 `loaded=false` 和非对象分支不调用子回调，不能从成功 RPC 推导页面已加载。
 
 qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件源码读取；`get_device_config` 的同次结果缺失。插件 `get_device_config` 通过 `build_device_config`，捕获的 `panel_calibration` 失败路径可退回 false，独立读数不能排除这条路径。宿主降级提示也不能替代设备回包证据。**P02b.05 仍 BLOCKED，无产品补丁。** 下次授权 QA 固定同一构建/插件、后端进程和同一视图代际：自然触发无参读取，记录匿名 ID/顺序、Loader 与渲染器分类（仅 true/false/缺失/错型/失败/超时）、回包后的 `device` 存在及 `hasDeviceConfig` 与行结果。Loader false 再查该次 helper 退出/支持类别；两侧 true 则查原装状态交接及实际行。不要记录原回包、直调 RPC、强造条目或点保存。
+
+### 授权实机 QA：原装行 → 弹窗 → 两档分别取消与恢复
+
+此流程未执行，不把离线 `modalRouted`、模拟 restore 或 QA 高亮当作验收。归档 replay 在同次布尔 true + loaded + device 对象时调用原装行的 onClick，只记录路由到 Modal 占位符；另在纯内存复用归档 cancel 回调验证等待未完成动作、重复取消、无改动零写与 60/120 单项恢复；恢复失败即使弹窗关闭也不算还原。均无实际 React、Loader 或设备。
+
+1. 首轮获准后只读。固定 Aurora/host/原装插件及后端代次，准备串行、可恢复的本地 QA 会话；记录 DSI-1 的当前/枚举模式和测量 attr/Hz，`panel_refresh.json`、`panel.conf`、panel defaults 的存在性/字节哈希，以及两档 live/saved/default 原值。live 与 saved 必须分别记，旧档 live 120、saved baseline 60；恢复方案若不能分别核对两者，停止有写阶段。
+2. Home → QAM → Decky → Armada Control → 设置，以实际焦点/新帧读到原装「刷新率」行。记录同代次同 ID 的自然 `get_device_config` 无参请求、Loader 与 renderer 分类、`device`/`hasDeviceConfig` 及结算后画面。缺失、错误、过期/错型或任一侧不为 boolean true，不点击、不造行；generic banner 独立记录。只在同次两侧 true、状态已加载且行实际出现时继续。
+3. 从该行按确认，取 Modal 标题、稳定测量帧及其当前 `frame_len_60` 或 `frame_len_120`/Hz，按原装「取消」退出；不点 OK、自动校准、重置或保存。退出后检查本次无 set/save、两档 live 值与快照一致、持久化存在性/哈希不变；关闭本身不是恢复证据。以同样路径单独复跑一个已获准游戏的 QAM，不能混用不同 view 的 id/帧。
+4. Modal 读取的是当前档，并非 60/120 选择器。要覆盖两档，另获准后在独占可回滚会话用现有受支持显示 UI 切换（不要用 RPC、sysfs、猜模式或把原生行代替 Decky 行）。第二档必须有 DSI-1 live 复读和匹配 `frame_len_*`/Hz，不认只改 saved 值。每档各自完成上一步，退回原始 live/持久值；90Hz 未枚举则 N/A。游戏占有模式或 live readback 不符即停，不发补偿切换。
+5. 若需证明可逆临时微调，须独立批准、保存原值且已预检恢复方案后，只在一档单独运行原装 Modal 的已审预览动作；待其结束、独立读到变化，再走 Cancel，观察仅必要还原动作、无 save。回读两档 live、原模式、持久文件字节及服务会话；任何告警、失焦/断线、快照缺失或不相等均 BLOCKED，不反复点、不宣称恢复。
+
+下一步修复按证据分流：两边都 false 时查同次插件 helper 的真实退出/分类；只有边界间首次出现不一致才修桥；均 true 且状态门开启但无行才修原装布局/焦点。归档已证原装 JS 真值门接受错型 truthy；若正式插件源码可用，可窄改为仅 `device.panelCalibrationSupported === true`（内层同样），并验证后端真实布尔来源，这不能修复本次尚未归因的缺行。不改通用 host/default 权限或生产 SSoT；当前仍 BLOCKED。

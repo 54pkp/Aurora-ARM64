@@ -27,12 +27,14 @@ function sourceSections(path) {
     line.includes("loaded: hasDeviceConfig") && line.includes("SP_JSX.jsx(PanelCalibration,"));
   assert.equal(panel.length, 1, "missing or ambiguous original PanelCalibration function");
   assert.equal(settings.length, 1, "missing or ambiguous original settings return");
-  return { panel: panel[0], settings: settings[0] };
+  const cancel = [...new Set([...text.matchAll(/^    const cancel = async \(\) => \{\n[\s\S]*?^    \};[ \t]*$/gm)].map(m => m[0]))];
+  assert.equal(cancel.length, 1, "missing or ambiguous original cancel callback");
+  return { panel: panel[0], settings: settings[0], cancel: cancel[0] };
 }
 
 function renderOriginal({ panel, settings }, result, loaded) {
   // Inject only serialized fixture data. All stubs live in the VM, with no
-  // linked imports, host objects, timers, RPC, React effects or modal clicks.
+  // linked imports, host objects, timers, RPC, or React effects.
   const input = JSON.stringify(JSON.stringify({ result, loaded }));
   const context = createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false }, microtaskMode: "afterEvaluate",
@@ -46,8 +48,12 @@ function renderOriginal({ panel, settings }, result, loaded) {
     'const ToggleRow = "toggle-row", SliderEdit = "slider-edit";',
     'const config = {cpuDeviceClass:"synthetic"}, deviceState = {unmodelled:true};',
     "const t = key => key, hasExperimentalConfig = () => false;",
-    'const PanelCalibrationModal = "never-invoked";',
-    'const showArmadaModal = () => { throw new Error("no modal actions"); };',
+    'const PanelCalibrationModal = Symbol("opaque original modal");',
+    'let modalCount = 0;',
+    'const showArmadaModal = node => {',
+    '  if (node?.type !== PanelCalibrationModal) throw new Error("unexpected modal route");',
+    '  modalCount++;',
+    '};',
     panel,
     // This is just the captured return expression, not a recreation of the
     // async Settings component. ConfigSection's internals were not archived.
@@ -59,12 +65,13 @@ function renderOriginal({ panel, settings }, result, loaded) {
     "  if (section.type !== ConfigSection || section.props.config !== config ||",
     "      section.props.state !== deviceState || section.props.loaded !== loaded)",
     '    throw new Error("unexpected original ConfigSection input");',
-    '  if (!loaded) return "loaded-false:child-not-evaluated";',
+    '  const observe = row => ({ row, modalRouted: modalCount === 1 });',
+    '  if (!loaded) return observe("loaded-false:child-not-evaluated");',
     '  if (!result || typeof result !== "object" || Array.isArray(result))',
-    '    return "no-device-object:child-not-evaluated";',
+    '    return observe("no-device-object:child-not-evaluated");',
     // Ask exactly the original child callback what it builds for this object.
     "  const display = section.props.children(result).props.children[0];",
-    '  if (!display) return "child-no-row";',
+    '  if (!display) return observe("child-no-row");',
     "  const child = display.props.children;",
     '  if (display.type !== DFL.PanelSection || display.props.title !== "settings.display" ||',
     "      child.type !== PanelCalibration || child.props.supported !== result.panelCalibrationSupported)",
@@ -72,10 +79,46 @@ function renderOriginal({ panel, settings }, result, loaded) {
     "  const row = child.type(child.props);",
     '  if (row?.type !== ButtonRow || row.props.label !== "display.label" ||',
     '      typeof row.props.onClick !== "function") throw new Error("unexpected original row");',
-    '  return "child-builds-refresh-row";',
+    // Report the original truthiness bug, but do not simulate a click unless
+    // this exact reply supplied a boolean true. The guards are QA, not product.
+    '  const supported = Object.hasOwn(result, "panelCalibrationSupported") && result.panelCalibrationSupported === true;',
+    '  if (supported) row.props.onClick();',
+    '  if (modalCount !== Number(supported)) throw new Error("unexpected modal dispatch count");',
+    '  return observe("child-builds-refresh-row");',
     "})();",
   ].join("\n"), { filename: "qa-dsh41-captured-components.vm.js" });
   return script.runInContext(context, { timeout: 250 });
+}
+
+function replayOriginalCancel(cancel, scenario) {
+  // The original callback runs on in-memory state and mocked I/O only. The
+  // rest of the modal, including mount, calibration and save, is not executed.
+  const input = JSON.stringify(JSON.stringify(scenario));
+  const context = createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false }, microtaskMode: "afterEvaluate",
+  });
+  new Script([
+    "const { baseline, live, reject } = JSON.parse(" + input + ");",
+    "const openedWith = { current: baseline }, closing = { current: false };",
+    "let resume, reads = 0, closed = 0;",
+    "const pending = { current: new Promise(resolve => { resume = resolve; }) };",
+    "const writes = [], warnings = [];",
+    "const getPanelCalibration = async () => { reads++; return { live }; };",
+    "const setPanel = async (name, value) => {",
+    "  writes.push([name, value]);",
+    '  if (name === reject) throw new Error("synthetic refusal");',
+    "  live[name] = value;",
+    "};",
+    "const t = key => key;",
+    "const toaster = { toast: msg => warnings.push(msg.body) };",
+    "const closeModal = () => { closed++; };",
+    cancel,
+    "void cancel(); void cancel();",
+    'if (reads || writes.length || closed) throw new Error("cancel ignored pending action");',
+    "resume();",
+  ].join("\n"), { filename: "qa-dsh41-captured-cancel.vm.js" }).runInContext(context, { timeout: 250 });
+  return JSON.parse(new Script("JSON.stringify({ live, reads, writes, warnings, closed })")
+    .runInContext(context, { timeout: 250 }));
 }
 
 async function rendererReply(scenario) {
@@ -140,18 +183,35 @@ async function run(path) {
     const reply = await rendererReply(scenario);
     assert.equal(reply.status, scenario.status ?? "ok", scenario.name);
     if (reply.status !== "ok") {
-      observations.push({ case: scenario.name, reply: reply.status, row: "child-not-evaluated" });
+      observations.push({ case: scenario.name, reply: reply.status, row: "child-not-evaluated", modalRouted: false });
       continue;
     }
     assert.deepEqual(reply.result, scenario.result, scenario.name);
     const bit = support(reply.result);
     assert.equal(bit, scenario.bit, scenario.name);
-    const row = renderOriginal(original, reply.result, scenario.loaded);
-    assert.equal(row, scenario.row, scenario.name);
-    observations.push({ case: scenario.name, bit, row });
+    const outcome = renderOriginal(original, reply.result, scenario.loaded);
+    assert.equal(outcome.row, scenario.row, scenario.name);
+    assert.equal(outcome.modalRouted, scenario.name === "boolean-true", scenario.name);
+    observations.push({ case: scenario.name, bit, ...outcome });
   }
+  const baseline = { frame_len_60: 2006, frame_len_120: 56 };
+  const cancelCases = [
+    { name: "unchanged", live: { ...baseline }, writes: [] },
+    { name: "restore-60", live: { ...baseline, frame_len_60: 2007 }, writes: [["frame_len_60", 2006]] },
+    { name: "restore-120", live: { ...baseline, frame_len_120: 57 }, writes: [["frame_len_120", 56]] },
+    { name: "restore-refused", live: { ...baseline, frame_len_120: 57 }, writes: [["frame_len_120", 56]], reject: "frame_len_120" },
+  ];
+  const cancellation = cancelCases.map(({ name, live, writes, reject }) => {
+    const got = replayOriginalCancel(original.cancel, { baseline, live, reject });
+    assert.deepEqual(got, {
+      live: reject ? live : baseline, reads: 1, writes,
+      warnings: reject ? ["display.errorRestore"] : [], closed: 1,
+    }, name);
+    const restored = Object.entries(baseline).every(([key, value]) => got.live[key] === value);
+    return { case: name, simulatedRestoreWrites: got.writes.length, restored, closed: got.closed === 1 };
+  });
   console.log(JSON.stringify({ evidence: "archived-original-excerpts+synthetic-replies",
-    archiveSha256: expectedSha, cases: observations, uiAcceptance: "BLOCKED" }, null, 2));
+    archiveSha256: expectedSha, cases: observations, cancellation, uiAcceptance: "BLOCKED" }, null, 2));
 }
 
 try {
