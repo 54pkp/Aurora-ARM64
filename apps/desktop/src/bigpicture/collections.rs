@@ -60,6 +60,7 @@ pub(super) struct Local {
     shelf: Option<Shelf>,
     preview_input: PreviewInput,
     preview_visit: Option<PreviewVisit>,
+    preview_return: Option<PreviewReturn>,
     pub(super) draft: String,
 }
 
@@ -67,7 +68,9 @@ impl Local {
     pub(super) fn discard_editor(&mut self) {
         self.draft.clear();
         self.preview_input = PreviewInput::default();
-        self.preview_visit = None;
+        // Only the page transition retiring a real visit gets a one-shot
+        // return marker. Any later navigation discards an unconsumed marker.
+        self.preview_return = self.preview_visit.take().map(PreviewReturn::from_visit);
         self.reveal_group = None;
         self.mode = Mode::Browse;
         self.revision = 0; // Re-read once on page transitions, including changes from another process.
@@ -185,12 +188,18 @@ impl Local {
 pub(super) fn reset(bp: &mut BigPicture) {
     // A canceled/retired login must not leave the private preview's opener
     // or child highlight behind. Ordinary collection/game focus is unrelated.
-    if let Some(visit) = bp.local_groups.preview_visit {
-        let parent_key = visit.parent_page().key();
-        if bp.memory.get(&parent_key) == Some(&visit.opener()) {
+    let active = bp.local_groups.preview_visit;
+    let pending = bp.local_groups.preview_return;
+    for marker in [active.map(PreviewReturn::from_visit), pending].into_iter().flatten() {
+        let parent_key = marker.parent_page().key();
+        if bp.memory.get(&parent_key) == Some(&marker.target()) {
             bp.memory.remove(&parent_key);
         }
+    }
+    if let Some(visit) = active {
         bp.memory.remove(&visit.child_page().key());
+    }
+    if active.is_some() || pending.is_some() {
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
@@ -758,6 +767,80 @@ impl PreviewVisit {
     }
 }
 
+// The host can finish the retired child paint after back()/arrive() and
+// replace current focus with Cancel. Carry only the exact scoped return
+// decision across that boundary, never collection members or draft data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewReturn {
+    owner: SteamId,
+    parent: PreviewParent,
+    opener_kind: Option<usize>,
+}
+
+impl PreviewReturn {
+    fn from_visit(visit: PreviewVisit) -> Self {
+        Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind) }
+    }
+
+    fn safe(owner: SteamId, parent: PreviewParent) -> Self {
+        Self { owner, parent, opener_kind: None }
+    }
+
+    fn parent_page(self) -> Page {
+        match self.parent {
+            PreviewParent::Manager => Page::DeviceCollections(self.owner, None),
+            PreviewParent::LibraryRoot => Page::Tab(super::Tab::Library),
+        }
+    }
+
+    fn fallback(self) -> Id {
+        match self.parent {
+            PreviewParent::Manager => Id::unique(("device-back", self.owner, None::<usize>)),
+            PreviewParent::LibraryRoot => super::steam_ui::library::LibraryTab::Collections.id(),
+        }
+    }
+
+    fn target(self) -> Id {
+        self.opener_kind.and_then(|kind| PreviewVisit::new(self.owner, kind, self.parent))
+            .map(PreviewVisit::opener).unwrap_or_else(|| self.fallback())
+    }
+}
+
+fn remove_preview_return_anchor(bp: &mut BigPicture, marker: PreviewReturn) {
+    let key = marker.parent_page().key();
+    if bp.memory.get(&key) == Some(&marker.target()) {
+        bp.memory.remove(&key);
+    }
+}
+
+fn discard_preview_return(bp: &mut BigPicture) {
+    if let Some(marker) = bp.local_groups.preview_return.take() {
+        remove_preview_return_anchor(bp, marker);
+    }
+}
+
+fn take_preview_return(bp: &mut BigPicture, owner: SteamId, parent: PreviewParent) -> Option<Id> {
+    let marker = bp.local_groups.preview_return.take()?;
+    if marker.owner != owner || marker.parent != parent || bp.page() != marker.parent_page()
+        || (parent == PreviewParent::LibraryRoot && !collection_root(bp))
+    {
+        remove_preview_return_anchor(bp, marker);
+        return None;
+    }
+    let remembered = bp.memory.remove(&marker.parent_page().key());
+    Some(if remembered == Some(marker.target()) { marker.target() } else { marker.fallback() })
+}
+
+fn restore_preview_focus(bp: &mut BigPicture, target: Id) {
+    // Consume any edge left by the child. Set current as well as preferred;
+    // the ordinary Library painter may prefer its first card later this frame.
+    bp.focus.pause_frame();
+    bp.focus.current = Some(target);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(target);
+}
+
 fn open_bound_preview(bp: &mut BigPicture, visit: PreviewVisit, now: f64) -> bool {
     if bp.page() != visit.parent_page()
         || (visit.parent == PreviewParent::LibraryRoot && !collection_root(bp))
@@ -792,14 +875,21 @@ fn preview_has_parent(bp: &BigPicture, owner: SteamId, kind: usize) -> bool {
 // safe control in the actual parent, not whichever ID survived in memory.
 fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64) {
     let parent = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
-    if parent == Page::DeviceCollections(owner, None) {
-        bp.memory.insert(parent.key(), Id::unique(("device-back", owner, None::<usize>)));
+    let marker = if parent == Page::DeviceCollections(owner, None) {
+        Some(PreviewReturn::safe(owner, PreviewParent::Manager))
     } else if parent == Page::Tab(super::Tab::Library) && collection_root(bp) {
-        bp.memory.insert(parent.key(), super::steam_ui::library::LibraryTab::Collections.id());
+        Some(PreviewReturn::safe(owner, PreviewParent::LibraryRoot))
+    } else { None };
+    if let Some(marker) = marker {
+        bp.memory.insert(parent.key(), marker.target());
     }
     bp.local_groups.preview_visit = None;
     bp.focus.pause_frame();
     bp.back(now);
+    if let Some(marker) = marker.filter(|marker| bp.page() == marker.parent_page()) {
+        // arrive() reset any previous visit; retain only the safe parent return.
+        bp.local_groups.preview_return = Some(marker);
+    }
 }
 
 // Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
@@ -818,6 +908,46 @@ pub(super) fn open_hidden_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
 
 pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
     open_library_preview(bp, f, ACCOUNT_CREATE_PREVIEW)
+}
+
+// #3 calls before building/drawing the Library root, then validates the
+// registered row after drawing. No new dependency on the shared painter here.
+pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, f: &Frame) -> Option<Id> {
+    let Some(owner) = super::identity::viewer(&f.app.state) else {
+        discard_preview_return(bp);
+        return None;
+    };
+    if f.app.demo || !hidden_preview_surface(bp, f) || !collection_root(bp)
+        || bp.page() != Page::Tab(super::Tab::Library)
+    {
+        discard_preview_return(bp);
+        return None;
+    }
+    let target = take_preview_return(bp, owner, PreviewParent::LibraryRoot)?;
+    let target = if hidden_preview_allowed(bp, f) {
+        target
+    } else {
+        super::steam_ui::library::LibraryTab::Collections.id()
+    };
+    restore_preview_focus(bp, target);
+    Some(target)
+}
+
+pub(super) fn finish_library_preview_focus(bp: &mut BigPicture, target: Id) {
+    if !collection_root(bp) || bp.page() != Page::Tab(super::Tab::Library) {
+        return;
+    }
+    // Draw may prefer the first collection or omit the preview control after
+    // provider/context drift. Recover only to a control on the current rail.
+    let target = if bp.focus.exists(target) {
+        target
+    } else {
+        super::steam_ui::library::LibraryTab::Collections.id()
+    };
+    bp.focus.current = Some(target);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(target);
 }
 
 fn hidden_preview_surface(bp: &BigPicture, f: &Frame) -> bool {
@@ -1033,9 +1163,17 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             ui.ctx().request_repaint();
             return 0.0;
         }
+    } else if let Some(id) = take_preview_return(bp, owner, PreviewParent::Manager) {
+        let target = if (id == hidden_entry && !hidden_available)
+            || (id == create_entry && !create_available) { back } else { id };
+        restore_preview_focus(bp, target);
+        // The retiring child's pointer release/A must not activate a parent
+        // row (including reopening this preview) during the recovery paint.
+        ui.disable();
+        ui.ctx().request_repaint();
     } else if let Some(id) = bp.memory.remove(&parent) {
-        // A tap on Back finishes drawing the child first, so its focus
-        // pass can replace the remembered parent row. Reveal it once here.
+        // An ordinary archive detail still uses the existing stable row
+        // memory path. Preview returns were consumed above.
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
@@ -1452,6 +1590,114 @@ mod tests {
         assert!(bp.local_groups.draft.is_empty());
         assert_ne!(ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW);
         assert_ne!(opener, account_create_entry(42));
+    }
+
+    #[test]
+    fn collection_return_survives_retired_child_focus_and_consumes_once() {
+        let mut bp = BigPicture::default();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        bp.open(visit.parent_page(), 1.0);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        let snapshot = serde_json::to_string(&bp.local_groups.shelf).unwrap();
+        bp.back(3.0);
+        assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
+        assert!(bp.local_groups.preview_visit.is_none());
+        // Reproduce the host's actual late Focus::end on the retired paint.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
+        let retired = Id::unique("retired-cancel");
+        let rect = Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0, 58.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(3.0), ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, None, false);
+            bp.focus.item(ui, retired, rect, screen, super::super::focus::Place::Page);
+            bp.focus.end(&[retired], retired);
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.focus.current, Some(retired));
+        // Parent recovery consumes an inherited A and wins even if the
+        // ordinary painter prefers the first unrelated card.
+        let unrelated = Id::unique("other-parent-row");
+        let mut restored = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(4.0), ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, None, true);
+            // A repeated headless paint of this frame reuses the observed
+            // result; the first pass must actually consume the marker.
+            let target = *restored.get_or_insert_with(|| take_preview_return(&mut bp, 41, PreviewParent::Manager)
+                .expect("one-shot marker survives retired paint"));
+            assert_eq!(target, visit.opener());
+            restore_preview_focus(&mut bp, target);
+            let hit = bp.focus.item(ui, target, rect, screen, super::super::focus::Place::Page);
+            assert!(!hit.activated, "stale A must not reopen preview");
+            bp.focus.item(ui, unrelated, rect.translate(vec2(0.0, 68.0)), screen,
+                super::super::focus::Place::Page);
+            bp.focus.end(&[unrelated], unrelated);
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.focus.current, Some(visit.opener()));
+        assert!(bp.focus.moved);
+        assert_eq!(restored, Some(visit.opener()));
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager), None);
+        assert_eq!(serde_json::to_string(&bp.local_groups.shelf).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn collection_root_return_falls_back_only_when_exact_anchor_is_lost() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot).unwrap();
+        let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
+        // A painted/registered fallback remains real, not merely an ID.
+        for (n, registered) in [tab, visit.opener()].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(n as f64 + 0.1), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                bp.focus.item(ui, registered, Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0, 58.0)),
+                    screen, super::super::focus::Place::Page);
+                finish_library_preview_focus(&mut bp, visit.opener());
+                assert_eq!(bp.focus.current, Some(registered));
+            });
+            out.textures_delta.clear();
+        }
+        assert!(open_bound_preview(&mut bp, visit, 1.0));
+        bp.back(2.0);
+        bp.memory.insert(visit.parent_page().key(), Id::unique("unrelated-card"));
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), Some(tab));
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), None);
+        assert!(open_bound_preview(&mut bp, visit, 3.0));
+        bp.back(4.0);
+        assert_eq!(take_preview_return(&mut bp, 42, PreviewParent::LibraryRoot), None);
+        assert!(!bp.memory.contains_key(&visit.parent_page().key()));
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), None,
+            "another account must not retain the old return");
+    }
+
+    #[test]
+    fn collection_return_is_retired_by_later_navigation_and_reset() {
+        let mut bp = BigPicture::default();
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager).unwrap();
+        bp.open(visit.parent_page(), 1.0);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        bp.back(3.0);
+        assert!(bp.local_groups.preview_return.is_some());
+        bp.open(Page::Notifications, 4.0);
+        assert!(bp.local_groups.preview_return.is_none());
+        bp.back(5.0);
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager), None);
+        assert!(open_bound_preview(&mut bp, visit, 6.0));
+        bp.back(7.0);
+        assert!(bp.local_groups.preview_return.is_some());
+        reset(&mut bp);
+        assert!(bp.local_groups.preview_return.is_none());
+        assert!(!bp.memory.contains_key(&visit.parent_page().key()));
+        assert!(bp.focus.current.is_none());
     }
 
     #[test]
