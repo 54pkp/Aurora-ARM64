@@ -224,6 +224,7 @@ mod tests {
         let unknown = tr_for_language(lang, "State unverified|capture-settings");
         assert_eq!(labels.iter().filter(|&&s| s == hidden).count(), 2);
         assert!(labels.contains(&unknown));
+        assert!(!labels.contains(&tr_for_language(lang, "Settings")));
         assert!(!labels.contains(&"82%"));
         assert!(!labels.contains(&"10:09"));
         assert!(!labels.contains(&"A"));
@@ -274,6 +275,20 @@ mod tests {
         };
         // Compare independently selected blank regions inside the body, not
         // the chrome: both panes must be painted at the alternate real DPR.
+        // The independently laid-out pane materials also continue under
+        // the transparent global header, with no fabricated duplicate title.
+        assert_eq!(
+            pixel(5, 20),
+            crate::steam_skin::SpPalette::PROPERTIES_NAV_BG
+                .to_array()
+                .as_slice()
+        );
+        assert_eq!(
+            pixel(1915, 20),
+            crate::steam_skin::SpPalette::PROPERTIES_CONTENT_BG
+                .to_array()
+                .as_slice()
+        );
         assert_eq!(
             pixel(5, 500),
             crate::steam_skin::SpPalette::PROPERTIES_NAV_BG

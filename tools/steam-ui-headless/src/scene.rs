@@ -224,6 +224,13 @@ impl Scene {
             // radio, account, battery or clock state in the measured Settings
             // capture. Keep the precomputed chrome cells but withhold their ink.
             if measured_settings {
+                // PagedSettings retains its two full-height materials under
+                // the transparent global search/status header. The measured
+                // header has a search glyph, not a duplicate page title.
+                settings_capture::paint_header_backdrop(&p.with_clip_rect(layout.bar_rect), layout.bar_rect);
+                state.opaque = false;
+                state.bg_opacity = 0.0;
+                state.page_title = None;
                 withhold_unverified_settings_status(&mut state, &mut layout);
             }
             paint_top_bar_chrome(

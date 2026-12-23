@@ -396,7 +396,7 @@ impl SettingsCapture {
     // components exist and their intrinsic CSS sizes, not absolute paint
     // coordinates. Calculate columns, insets and sequential rows anew.
     fn flow(&self, body: Rect) -> Self {
-        let rail_width = (body.width() * 0.20).max(240.0).min(body.width() * 0.65);
+        let rail_width = rail_width_for(body.width());
         let rail = Rect::from_min_max(body.min, pos2(body.left() + rail_width, body.bottom()));
         let panel = Rect::from_min_max(pos2(rail.right(), body.top()), body.max);
         let pad = (body.width() * 0.028).min(panel.width() * 0.20);
@@ -654,6 +654,26 @@ impl SettingsCapture {
         // SSIDs and signal/security/connection fields remain absent. The
         // repeated labels are deliberate redaction text, not invented names.
     }
+}
+
+fn rail_width_for(width: f32) -> f32 {
+    (width * 0.20).max(240.0).min(width * 0.65)
+}
+
+/// TC-3 PagedSettings panes extend under the transparent global header.
+/// This is the same independent column rule as the body, not a gold texture.
+pub(crate) fn paint_header_backdrop(p: &Painter, bar: Rect) {
+    let split = bar.left() + rail_width_for(bar.width());
+    p.rect_filled(
+        Rect::from_min_max(bar.min, pos2(split, bar.bottom())),
+        CornerRadius::ZERO,
+        SpPalette::PROPERTIES_NAV_BG,
+    );
+    p.rect_filled(
+        Rect::from_min_max(pos2(split, bar.top()), bar.max),
+        CornerRadius::ZERO,
+        SpPalette::PROPERTIES_CONTENT_BG,
+    );
 }
 
 fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
