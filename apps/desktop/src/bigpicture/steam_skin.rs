@@ -352,6 +352,12 @@ impl SpOskPalette {
     pub const MODIFIER_KEY: Color32 = SpPalette::OSK_MODIFIER_BG;
     /// One-shot shift/modifier key cap (`rgba(10, 70, 73, 0.439)`).
     pub const ONESHOT_KEY: Color32 = SpPalette::OSK_ONESHOT_BG;
+    /// Default one-shot Shift ink (--key-toggleoneshot-color).
+    pub const ONESHOT_KEY_INK: Color32 = SpPalette::BLUE_8;
+    /// Default secondary shift-symbol ink on ordinary key caps.
+    pub const SHIFT_LABEL_INK: Color32 = Color32::WHITE;
+    /// Default secondary shift-symbol ink on focused key caps.
+    pub const FOCUSED_SHIFT_LABEL_INK: Color32 = Color32::BLACK;
     /// Focused key cap background (`#ffffff`).
     pub const FOCUSED_KEY: Color32 = SpPalette::FOCUS_BG;
     /// Ink color on focused key cap (`#0e141b`).

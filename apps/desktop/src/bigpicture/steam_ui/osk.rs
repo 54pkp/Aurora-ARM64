@@ -62,10 +62,25 @@ fn cap_colors(
     let (fill, ink, secondary) = match kind {
         SteamOskKeyKind::Character => (colors.key_idle, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::Modifier => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
-        SteamOskKeyKind::OneShotShift => (colors.key_oneshot_shift, colors.key_text, colors.key_secondary_text),
+        SteamOskKeyKind::OneShotShift => (
+            colors.key_oneshot_shift,
+            colors.oneshot_shift_ink.unwrap_or(colors.key_text),
+            colors.key_secondary_text,
+        ),
         SteamOskKeyKind::ToggleOn => (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT),
     };
     (fill, ink, secondary, GlyphStyle::TabFlank)
+}
+
+fn cap_legend_ink(
+    shifted_symbol: bool, focused: bool, touched: bool,
+    colors: &OskSkinColors, fallback: Color32,
+) -> Color32 {
+    match colors.shift_label_ink {
+        Some((_, focused_ink)) if shifted_symbol && focused => focused_ink,
+        Some((idle_ink, _)) if shifted_symbol && !touched => idle_ink,
+        _ => fallback,
+    }
 }
 
 /// Paint within the exact host rectangle and clip. Never registers a widget
@@ -113,6 +128,7 @@ pub(crate) fn paint_host_cap(
             (rect.left() + 6.0 * s, Align2::LEFT_TOP, (11.0 * s).clamp(9.0, 14.0))
         };
         let y = if legend > 0.0 { rect.center().y } else { rect.top() + 4.0*s };
+        let secondary_ink = cap_legend_ink(shifted_symbol, focused, touched, colors, secondary_ink);
         if legend > 0.0 {
             paint::line(&p, pos2(x, y), align, label, w::font_medium(size), secondary_ink, legend);
         } else {
@@ -313,6 +329,35 @@ mod tests {
                 palette(SteamOskKeyKind::Character, false, true, &colors),
                 (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT),
             );
+        }
+    }
+
+    #[test]
+    fn reference_shift_ink_distinguishes_one_shot_symbols_and_auxiliary_hints() {
+        use super::super::super::osk_prefs::OskThemePreset;
+
+        let colors = OskSkinColors::default();
+        let (fill, ink, _, _) = cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors);
+        assert_eq!(fill, colors.key_oneshot_shift);
+        assert_eq!(ink, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, true, &colors).1, Color32::BLACK);
+        assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, true, false, &colors).1, colors.key_focus_text);
+
+        let legend = |shifted, focused, touched, colors: &OskSkinColors| {
+            let fallback = cap_colors(SteamOskKeyKind::Character, focused, touched, colors).2;
+            cap_legend_ink(shifted, focused, touched, colors, fallback)
+        };
+        assert_eq!(legend(true, false, false, &colors), Color32::WHITE);
+        assert_eq!(legend(true, true, false, &colors), Color32::BLACK);
+        assert_eq!(legend(true, false, true, &colors), Color32::BLACK);
+        assert_eq!(legend(false, false, false, &colors), colors.key_secondary_text);
+        assert_eq!(legend(false, true, false, &colors), colors.key_focus_text);
+
+        for preset in [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark] {
+            let colors = OskSkinColors::for_preset(preset);
+            assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors).1, colors.key_text);
+            assert_eq!(legend(true, false, false, &colors), colors.key_secondary_text);
+            assert_eq!(legend(true, true, false, &colors), colors.key_focus_text);
         }
     }
 
