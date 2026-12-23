@@ -957,6 +957,22 @@ impl PluginLifecycle {
         })
     }
 
+    /// Verify the catalog's stage generation still owns the exact local package.
+    /// This readback does not grant permissions or check Loader health.
+    pub(super) fn verify_active_record(&self, expected: &PluginRecord) -> Result<(), StageError> {
+        if !valid_dir_name(&expected.dir_name) {
+            return Err(StageError::PreconditionChanged);
+        }
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, false, false)?
+            .ok_or(StageError::PreconditionChanged)?;
+        let state = load_state_locked(&locked.dir)?;
+        if state.plugins.get(&expected.plugin_name) != Some(expected) {
+            return Err(StageError::PreconditionChanged);
+        }
+        self.verify_active_package(&expected.dir_name, &expected.active)
+    }
+
     /// Read back the same transaction's code and generation; no writes or Loader calls.
     pub(super) fn verify_published_reload(
         &self, expected: &CommitOutcome, generation: DiskGeneration,
@@ -973,9 +989,13 @@ impl PluginLifecycle {
         if !generation.matches_published(&state, expected) {
             return Err(StageError::PreconditionChanged);
         }
+        self.verify_active_package(&expected.dir_name, &expected.active)
+    }
+
+    fn verify_active_package(&self, dir_name: &str, expected: &PackageIdentity) -> Result<(), StageError> {
         verify_plugins_root(&self.plugins_root)?;
-        let live = inspect_package_dir(&self.plugins_root.join(&expected.dir_name))?;
-        if live != expected.active {
+        let live = inspect_package_dir(&self.plugins_root.join(dir_name))?;
+        if &live != expected {
             return Err(StageError::DigestMismatch);
         }
         Ok(())

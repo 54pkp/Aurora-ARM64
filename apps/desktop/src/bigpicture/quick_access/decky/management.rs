@@ -699,8 +699,8 @@ pub(super) struct Management {
     grants: Grants,
     notice: Notice,
     stage_receipt: StageReceipt,
-    // Retain the upgrade target through view retirement until a later
-    // read-only refresh reconciles its Loader, disk, and ledger metadata.
+    // Reconcile a target after a write attempt; keep checking it on every
+    // read-only refresh while a disk-only receipt is shown.
     upgrade_refresh_target: Option<String>,
     readback_mismatch: Option<manage::LiveMismatch>,
     verified_entry: Option<manage::Entry>,
@@ -843,6 +843,26 @@ impl StageBackend {
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?.upgrade_source().await,
         }
+    }
+
+    async fn refresh_catalog(
+        &self, active_app: Option<model::AppId>, saved_order: &[String], target: Option<&str>,
+    ) -> Result<(Catalog, bool), Failure> {
+        let (catalog, tweaks) = self.catalog(active_app, saved_order).await?;
+        let expected = target.and_then(|name| catalog.staging.as_ref()?.plugins.get(name));
+        if let Some(record) = expected {
+            let lifecycle = match self {
+                Self::Live => staging::PluginLifecycle::default_local(),
+                #[cfg(test)]
+                Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
+            }.ok_or(Failure::Unavailable)?;
+            let record = record.clone();
+            let check = tokio::task::spawn_blocking(move || lifecycle.verify_active_record(&record));
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), check).await, Ok(Ok(Ok(())))) {
+                return Err(Failure::Unavailable);
+            }
+        }
+        Ok((catalog, tweaks))
     }
 
     async fn catalog(
@@ -1325,12 +1345,14 @@ impl Management {
         self.catalog = None;
         self.stage_review = None;
         self.suppress = true;
-        if !matches!(self.notice, Notice::Unknown | Notice::Queued)
-            && !(self.upgrade_refresh_target.is_some()
-                && matches!(self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown))
-        {
+        if !matches!(self.notice, Notice::Unknown | Notice::Queued) && !self.has_upgrade_disk_receipt() {
             self.notice = Notice::Start;
         }
+    }
+
+    fn has_upgrade_disk_receipt(&self) -> bool {
+        self.upgrade_refresh_target.is_some()
+            && matches!(self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown)
     }
 
     // Called by Panel::navigate before it resets the drawer for a detail.
@@ -1413,6 +1435,7 @@ impl Management {
         if (self.pending.as_ref().is_some_and(|p| !p.writing)
             || self.stage_pending.as_ref().is_some_and(|p| !p.writing))
             && !matches!(self.notice, Notice::Unknown | Notice::Queued)
+            && !self.has_upgrade_disk_receipt()
         {
             self.notice = Notice::Expired;
         }
@@ -1552,9 +1575,10 @@ impl Management {
         self.armada_tweaks_active = false;
         self.list = None;
         let (rt, active_app, saved_order) = inputs(&ctx);
+        let target = self.upgrade_refresh_target.clone();
         let (tx, rx) = mpsc::channel();
         let task = rt.spawn(async move {
-            let reply = backend.catalog(active_app, &saved_order).await
+            let reply = backend.refresh_catalog(active_app, &saved_order, target.as_deref()).await
                 .map(|(catalog, tweaks)| Reply::Read(catalog, tweaks));
             if tx.send(reply).is_ok() {
                 ctx.request_repaint();
@@ -2137,17 +2161,15 @@ impl Management {
         self.pending = None;
         self.verified_entry = None;
         if !writing && let Some(name) = self.upgrade_refresh_target.as_deref() {
-            let disk_receipt = matches!(
-                self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown
-            );
+            let disk_receipt = self.has_upgrade_disk_receipt();
             match result {
                 Ok(Reply::Read(catalog, tweaks)) if catalog.confirms_upgrade_refresh(name, disk_receipt) => {
                     self.catalog = Some(catalog);
                     self.armada_tweaks_active = tweaks;
                     self.readback_mismatch = None;
                     self.refresh_error = None;
-                    self.upgrade_refresh_target = None;
                     if !disk_receipt {
+                        self.upgrade_refresh_target = None;
                         self.notice = Notice::Ready;
                     }
                 }
@@ -2160,8 +2182,8 @@ impl Management {
                     }
                 }
             }
-            // A reconciled catalog is not permission to replace a frozen
-            // upgrade/recovery notice with a successful health receipt.
+            // Reconciliation only publishes this catalog. Keep checking its
+            // target on subsequent reads while a disk-only receipt is shown.
             return true;
         }
         self.notice = match result {

@@ -810,7 +810,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert!(!preview.target.root && preview.will_create_backup);
 }
 
-async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
+fn d0411_begin_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
     let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(qa_id("decky-manage-refresh"));
     if page.suppress {
@@ -824,6 +824,10 @@ async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, bac
         Some(Navigation::Focus(target)) if target == BACK
     ));
     assert!(page.pending.as_ref().is_some_and(|job| !job.writing));
+}
+
+async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
+    d0411_begin_refresh_from_list(page, ctx, backend);
     tokio::time::timeout(Duration::from_secs(12), async {
         while !page.collect() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -967,11 +971,14 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     }
     if reply == D0411Reply::Import {
         let before_refresh = fixture.prewrite_evidence();
-        d0411_refresh_from_list(&mut page, &ctx, &StageBackend::Isolated(Some(fixture.clone()))).await;
-        assert!(page.catalog.is_some(), "a corroborated read-only catalog is usable");
-        assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
-        assert!(!page.stage_receipt.synced && plugin_is_quarantined(name));
-        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 2);
+        let backend = StageBackend::Isolated(Some(fixture.clone()));
+        for _ in 0..2 {
+            d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+            assert!(page.catalog.is_some(), "a corroborated read-only catalog is usable");
+            assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
+            assert!(!page.stage_receipt.synced && plugin_is_quarantined(name));
+        }
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 3);
         assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.prewrite_evidence(), before_refresh);
@@ -1072,9 +1079,37 @@ async fn d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying()
     d0411_refresh_from_list(&mut page, &ctx, &backend).await;
     assert_eq!(page.notice, recovered);
     assert_eq!(page.refresh_error, None);
-    assert!(page.upgrade_refresh_target.is_none());
+    assert_eq!(page.upgrade_refresh_target.as_deref(), Some(fixture.name.as_str()));
     assert!(page.catalog.as_ref().unwrap().state.lists_enabled_version(&fixture.name, "1.0.0"));
     assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 3);
+
+    d0411_begin_refresh_from_list(&mut page, &ctx, &backend);
+    page.blur();
+    assert!(page.pending.is_none() && page.catalog.is_none());
+    assert_eq!(page.notice, recovered, "aborting a read must not expire the disk receipt");
+    assert_d0411_back_discards_picker_snapshot(&mut page, &fixture);
+    page.open(&mut SectionState::default());
+    assert_eq!(page.notice, recovered);
+
+    fixture.catalog_report_active.store(false, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, recovered);
+    assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+    assert!(page.catalog.is_none(), "a later refresh must also reject a stale listing");
+    fixture.catalog_report_active.store(true, Ordering::Release);
+
+    let entrypoint = fixture.homebrew().join("plugins").join(D0411_DIR).join("dist/index.js");
+    let original = fs::read(&entrypoint).unwrap();
+    fs::write(&entrypoint, b"export default 0;").unwrap();
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, recovered);
+    assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+    assert!(page.catalog.is_none(), "matching metadata is not proof of identical code");
+
+    fs::write(&entrypoint, original).unwrap();
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, recovered);
+    assert_eq!(page.refresh_error, None);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.prewrite_evidence(), before, "Refresh is read-only, including the isolated grants and backup");
