@@ -2011,19 +2011,36 @@ fn paint_inline_metadata(
 }
 
 fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], style: DetailPaintStyle) {
-    let DetailPaintStyle { scale: s, native_rail, .. } = style;
+    let DetailPaintStyle { scale: s, native_rail, high_contrast, .. } = style;
     if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
         return;
     }
     if !stats_rect.intersect(p.clip_rect()).is_positive() { return; }
     if entries.is_empty() { return; }
 
-    // The reference uses a separate 24px caption and ~30px fact value on
-    // the 1080p Odin rail. Keep existing compact widths/hit-testing behavior.
-    let label_font = w::font_bold(if native_rail { 13.5 } else { SpTypography::FIELD_DESC } * s);
-    let value_font = w::font_semibold(if native_rail { 17.0 } else { SpTypography::ACTIVITY_META } * s);
-    let label_ink = if native_rail { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_11 };
-    let value_ink = if native_rail { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+    // dsh44 detail.{default,manage-focus}: real history labels are
+    // 12px/700 at 70% white; values are 16px/500 white. Use local UI
+    // scale, not the capture DPR, and preserve high-contrast/legacy styles.
+    let (label_font, value_font, label_ink, value_ink) = match (native_rail, high_contrast) {
+        (true, false) => (
+            w::font_bold(SpTypography::FIELD_DESC * s),
+            w::font_medium(SpTypography::FIELD_LABEL * s),
+            Color32::from_rgba_unmultiplied_const(255, 255, 255, 179),
+            SpPalette::HIGH_EMPHASIS,
+        ),
+        (true, true) => (
+            w::font_bold(13.5 * s),
+            w::font_semibold(17.0 * s),
+            SpPalette::GREYNEUTRAL_12,
+            SpPalette::HIGH_EMPHASIS,
+        ),
+        (false, _) => (
+            w::font_bold(SpTypography::FIELD_DESC * s),
+            w::font_semibold(SpTypography::ACTIVITY_META * s),
+            SpPalette::GREYNEUTRAL_11,
+            SpPalette::FIELD_LABEL,
+        ),
+    };
     let col_gap = STATS_GAP_PX * s;
     let label_y = stats_rect.center().y - (if native_rail { 13.0 } else { 9.0 }) * s;
     let value_y = stats_rect.center().y + 10.0 * s;
@@ -3443,6 +3460,55 @@ mod tests {
     }
 
     #[test]
+    fn tb2_detail_fact_type_matches_golden_without_affecting_high_contrast_or_legacy() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 520.0));
+        let facts = [
+            ("LAST PLAYED".into(), "Today".into(), None),
+            ("PLAY TIME".into(), "15.7 hours".into(), None),
+        ];
+        for s in [1.0, 1.8] {
+            let stats = Rect::from_min_size(pos2(180.0, 96.0), vec2(520.0, 60.0 * s));
+            for (native_rail, high_contrast) in [(true, false), (true, true), (false, false), (false, true)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| paint_detail_facts(ui.painter(), stats, &facts, DetailPaintStyle {
+                    scale: s, native_rail, high_contrast, native_ambient: false,
+                }));
+                frame.textures_delta.clear();
+                let find = |label: &str| frame.shapes.iter().find_map(|item| match &item.shape {
+                    Shape::Text(t) if t.galley.text() == label => Some((t, item.clip_rect)),
+                    _ => None,
+                }).expect("painted fact");
+                let (caption, clip) = find("LAST PLAYED");
+                let (value, value_clip) = find("Today");
+                let (other, other_clip) = find("PLAY TIME");
+                let (label_font, value_font, label_ink, value_ink) = match (native_rail, high_contrast) {
+                    (true, false) => (w::font_bold(12.0 * s), w::font_medium(16.0 * s),
+                       Color32::from_rgba_unmultiplied_const(255, 255, 255, 179), Color32::WHITE),
+                    (true, true) => (w::font_bold(13.5 * s), w::font_semibold(17.0 * s),
+                        SpPalette::GREYNEUTRAL_12, Color32::WHITE),
+                    _ => (w::font_bold(12.0 * s), w::font_semibold(SpTypography::ACTIVITY_META * s),
+                        SpPalette::GREYNEUTRAL_11, SpPalette::FIELD_LABEL),
+                };
+                let label_format = &caption.galley.job.sections[0].format;
+                let value_format = &value.galley.job.sections[0].format;
+                assert_eq!(label_format.font_id, label_font);
+                assert_eq!(value_format.font_id, value_font);
+                assert_eq!(label_format.color, label_ink);
+                assert_eq!(value_format.color, value_ink);
+                assert_eq!(caption.pos.x, stats.left());
+                assert_eq!(value.pos.x, stats.left());
+                assert_eq!(clip, value_clip);
+                assert!(stats.contains_rect(clip) && stats.contains_rect(other_clip));
+                assert!(clip.right() <= other.pos.x);
+                assert!(caption.pos.y + caption.galley.size().y <= value.pos.y);
+            }
+        }
+    }
+
+    #[test]
     fn w24_odin_detail_facts_hide_idle_cloud_and_show_only_account_history() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -3480,7 +3546,7 @@ mod tests {
         let date = normal.iter().find(|r| r.0 == ui::date(then)).expect("account's real last-played date");
         let played = normal.iter().find(|r| r.0 == model.play_time).expect("real play time");
         assert!((date.1.x - stats.left()).abs() < 0.001 && date.1.x < played.1.x);
-        assert!(date.2 > 30.0 && date.2 < 31.0);
+        assert!((date.2 - SpTypography::FIELD_LABEL * 1.8).abs() < 0.001);
         for (time, use_relative) in [(None, true), (Some(0), true), (Some(now + 1), true)] {
             model.last_played_unix = time;
             assert_eq!(paint(&model, true).iter().any(|r| r.0 == model.last_played), use_relative);

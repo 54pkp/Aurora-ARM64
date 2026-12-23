@@ -7,7 +7,7 @@ use super::menu::{
     game_name, paint_vertical_scroll_fades, running_game, scroll_body,
 };
 use super::nav_sound::{self, Cue};
-use super::steam_skin::SpMetrics;
+use super::steam_skin::{SpMetrics, SpPalette};
 use super::steam_skin_panels::{self, SteamSkinPalette};
 use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
@@ -2787,14 +2787,17 @@ fn paint_steam_sp_slider_row(
     palette: &SteamSkinPalette,
     rail: QamSliderRail,
 ) -> Rect {
-    let fg = palette.text_primary;
     let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
     let pad = 16.0 * s;
     let header_y = rect.top() + 20.0 * s;
-    // dsh45 Performance: the overlay title is regular 16px and the
-    // notch labels are bold 10px. Other slider rows retain their styling.
+    // dsh45 performance.{default,basic-view}: the idle overlay title
+    // uses 16px regular #dcdedf and its five notches use 10px bold #969696.
     let overlay = matches!(rail, QamSliderRail::Overlay);
+    let idle_stock_overlay = overlay && !focused && !p.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let fg = if idle_stock_overlay { SpPalette::FIELD_LABEL } else { palette.text_primary };
     let value_font = w::font_medium(15.0 * s);
     let (label_font, aside, min_label) = if overlay {
         let aside = if value_text.is_empty() { 0.0 }
@@ -2877,13 +2880,7 @@ fn paint_steam_sp_slider_row(
         let width = (step * 0.85).min(48.0 * s).max(1.0);
         let label_s = if full_rail { slider_s } else { s };
         let font = if overlay { w::font_bold(10.0 * label_s) } else { w::font_medium(10.0 * label_s) };
-        // dsh45 qam.performance.{default,basic-view}: all five inactive
-        // overlay markers have computed #969696, independent of their values.
-        // Do not alter focus or high-contrast colors or the track geometry.
-        let high_contrast = p.ctx().data(|d| {
-            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        let notch_ink = if overlay && !focused && !high_contrast {
+        let notch_ink = if idle_stock_overlay {
             Color32::from_rgb(150, 150, 150)
         } else {
             palette.text_secondary
@@ -2988,7 +2985,11 @@ fn tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers() {
         let value = text("Medium");
         let wanted_title = if stock { w::font(16.0) } else { w::font_semibold(16.0) };
         let wanted_notch = if stock { w::font_bold(10.0) } else { w::font_medium(10.0) };
-        assert_eq!(caption.galley.job.sections[0].format.font_id, wanted_title);
+        let caption_format = &caption.galley.job.sections[0].format;
+        assert_eq!(caption_format.font_id, wanted_title);
+        assert_eq!(caption_format.color, if stock && !focused && !contrast {
+            SpPalette::FIELD_LABEL
+        } else { palette.text_primary });
         assert!(caption.pos.x + caption.galley.size().x + 7.0 <= value.pos.x);
         for (i, label) in names.into_iter().enumerate() {
             let notch = text(label);
