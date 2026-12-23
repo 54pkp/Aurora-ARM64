@@ -377,8 +377,13 @@ fn named_cached_game_art(
     app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
-    let mut filenames = Vec::new();
+    // Preserve the exact PICS candidates checked by the caller. For the
+    // named card fallback, finish each density tier across all same-app
+    // layouts before accepting another density. Never fall to English for 2x.
+    // The independently resolved wallpaper retains its existing layout order.
+    let mut deferred_flat = Vec::new();
     for dense in [prefer_2x, !prefer_2x] {
+        let mut filenames = Vec::new();
         for base in kind.names() {
             for ext in ART_EXTS {
                 if dense {
@@ -389,20 +394,27 @@ fn named_cached_game_art(
                 }
             }
         }
-    }
 
-    // Within each locale, finish the modern app directory (including its
-    // hashed folders) before falling back to a legacy flat cache entry.
-    if safe_dir {
-        for name in &filenames {
-            for folder in std::iter::once(dir).chain(hashes.iter().map(|path| path.as_path())) {
-                if let Some(value) = valid_game_art(folder.join(name), kind) {
-                    return Some(value);
+        // Within a density tier, prefer the modern app-owned directory
+        // (including bounded hashed folders) over a legacy flat filename.
+        if safe_dir {
+            for name in &filenames {
+                for folder in std::iter::once(dir).chain(hashes.iter().map(|path| path.as_path())) {
+                    if let Some(value) = valid_game_art(folder.join(name), kind) {
+                        return Some(value);
+                    }
                 }
             }
         }
+        if matches!(kind, CachedArtwork::Hero) {
+            deferred_flat.extend(filenames);
+        } else if let Some(value) = filenames.iter().find_map(|name| {
+            valid_game_art(cache.join(format!("{app}_{name}")), kind)
+        }) {
+            return Some(value);
+        }
     }
-    filenames.into_iter().find_map(|name| {
+    deferred_flat.into_iter().find_map(|name| {
         valid_game_art(cache.join(format!("{app}_{name}")), kind)
     })
 }
@@ -676,12 +688,14 @@ mod tests {
         assert!(portrait_file(root, 7, 42, "schinese", &catalog, false).unwrap().ends_with("/userdata/7/config/grid/42p.png"));
         // A missing first catalog path must not hide the second real portrait.
         assert!(portrait_file(root, 8, 42, "schinese", &catalog, false).unwrap().ends_with("/locale-exact/library_capsule_schinese_2x.jpg"));
-        // A named modern portrait wins over a flat legacy candidate for the
-        // same language; either still outranks the specified English version.
+        // Named candidates use the current language, then the requested
+        // density across layouts, with modern-before-flat within the tier.
         assert!(portrait_file(root, 8, 42, "schinese", &only_english, false).unwrap()
+            .ends_with("/42_library_600x900_schinese.jpg"));
+        assert!(portrait_file(root, 8, 42, "schinese", &only_english, true).unwrap()
             .ends_with(&format!("/{hash}/library_capsule_schinese_2x.jpg")));
         std::fs::remove_file(modern).unwrap();
-        assert!(portrait_file(root, 8, 42, "schinese", &only_english, false).unwrap()
+        assert!(portrait_file(root, 8, 42, "schinese", &only_english, true).unwrap()
             .ends_with("/42_library_600x900_schinese.jpg"));
         assert!(portrait_file(root, 8, 42, "french", &only_english, false).unwrap().ends_with("/library_600x900_english.jpg"));
         assert!(portrait_file(root, 7, 43, "schinese", &catalog, false).is_none());
@@ -800,6 +814,76 @@ mod tests {
         wide.save(&custom).unwrap();
         assert_eq!(header_file(root, 7, 81, "schinese", &none, true), file_url(custom));
         assert_eq!(header_file(root, 8, 81, "schinese", &none, true), file_url(standard));
+    }
+
+    #[test]
+    fn invalid_owner_grid_never_selects_another_accounts_valid_card() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = root.join("appcache/librarycache/86");
+        let owner = root.join("userdata/7/config/grid");
+        let other = root.join("userdata/8/config/grid");
+        for dir in [&cache, &owner, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let header = image::RgbImage::new(46, 21);
+        let portrait = image::RgbImage::new(21, 46);
+        let local_header = cache.join("header_schinese.png");
+        let local_portrait = cache.join("library_capsule_schinese.png");
+        header.save(&local_header).unwrap();
+        portrait.save(&local_portrait).unwrap();
+        // Only the unrelated owner's custom cards have the right shape.
+        portrait.save(owner.join("86.png")).unwrap();
+        header.save(owner.join("86p.png")).unwrap();
+        header.save(other.join("86.png")).unwrap();
+        portrait.save(other.join("86p.png")).unwrap();
+        let none = [Vec::new(), Vec::new(), Vec::new()];
+        assert_eq!(header_file(root, 7, 86, "schinese", &none, true), file_url(local_header.clone()));
+        assert_eq!(portrait_file(root, 7, 86, "schinese", &none, true), file_url(local_portrait.clone()));
+        assert_eq!(header_file(root, 8, 86, "schinese", &none, true), file_url(other.join("86.png")));
+        assert_eq!(portrait_file(root, 8, 86, "schinese", &none, true), file_url(other.join("86p.png")));
+        std::fs::remove_file(local_header).unwrap();
+        std::fs::remove_file(local_portrait).unwrap();
+        assert!(header_file(root, 7, 86, "schinese", &none, true).is_none());
+        assert!(portrait_file(root, 7, 86, "schinese", &none, true).is_none());
+    }
+
+    #[test]
+    fn named_density_fallback_checks_flat_and_hash_before_alternate_density() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = root.join("appcache/librarycache");
+        let nested = cache.join("85").join("b".repeat(40));
+        std::fs::create_dir_all(&nested).unwrap();
+        let none = [Vec::new(), Vec::new(), Vec::new()];
+        for (kind, stem, size) in [
+            (CachedArtwork::Header, "header", (46, 21)),
+            (CachedArtwork::Portrait, "library_600x900", (21, 46)),
+        ] {
+            let low = nested.join(format!("{stem}_schinese.png"));
+            let high = cache.join(format!("85_{stem}_schinese_2x.png"));
+            let english_high = nested.join(format!("{stem}_2x_english.png"));
+            let image = image::RgbImage::new(size.0, size.1);
+            let dense = image::RgbImage::new(size.0 * 2, size.1 * 2);
+            image.save(&low).unwrap();
+            dense.save(&high).unwrap();
+            dense.save(&english_high).unwrap();
+
+            assert_eq!(cached_game_file_with_density(root, 85, kind, "schinese", &none, false),
+                file_url(low.clone()));
+            assert_eq!(cached_game_file_with_density(root, 85, kind, "schinese", &none, true),
+                file_url(high.clone()));
+
+            // When both dense candidates exist, the same-size modern one wins.
+            let modern_high = nested.join(format!("{stem}_2x_schinese.png"));
+            dense.save(&modern_high).unwrap();
+            assert_eq!(cached_game_file_with_density(root, 85, kind, "schinese", &none, true),
+                file_url(modern_high.clone()));
+            std::fs::remove_file(modern_high).unwrap();
+            std::fs::remove_file(high).unwrap();
+            assert_eq!(cached_game_file_with_density(root, 85, kind, "schinese", &none, true),
+                file_url(low));
+        }
     }
 
     #[test]

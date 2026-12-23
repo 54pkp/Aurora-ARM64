@@ -307,7 +307,7 @@ async fn app_info(
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
 ) -> Result<Vec<OwnedApp>> {
-    app_info_status(conn, ids, tokens, i18n::language().steam_name()).await.map(|(apps, _)| apps)
+    app_info_status(conn, ids, tokens, artwork_language()).await.map(|(apps, _)| apps)
 }
 
 async fn app_info_status(
@@ -1085,6 +1085,26 @@ mod tests {
         assert_eq!(no_catalog.len(), 4);
         assert!(no_catalog[0].ends_with("/store_item_assets/steam/apps/4001770012/library_600x900.jpg"));
         assert_eq!(no_catalog[2], model::art::portrait_fallback(4_001_770_012));
+    }
+
+    #[test]
+    fn header_card_without_pics_uses_same_app_modern_then_classic_header() {
+        let id = 4_012_052_101;
+        let request = model::art::header_for_locale(id, "schinese", true);
+        let (slot, urls) = model::art::candidate_urls_with_slot(&request).unwrap();
+        assert_eq!(slot, "header.jpg");
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].contains("/store_item_assets/steam/apps/"));
+        assert!(urls[1].contains("/steam/apps/"));
+        assert!(urls.iter().all(|url| url.ends_with(&format!("/{id}/header.jpg"))));
+
+        model::art::remember(id, "exact-source/header_schinese_2x.png");
+        let direct = model::art::header_for_locale(id, "schinese", true);
+        let (slot, urls) = model::art::candidate_urls_with_slot(&direct).unwrap();
+        model::art::replace_catalog(std::iter::once((id, &[][..])), || "schinese");
+        assert_eq!(slot, "header.jpg");
+        assert!(urls[0].ends_with(&format!("/{id}/exact-source/header_schinese_2x.png")));
+        assert!(urls.iter().all(|url| !url.contains("library_hero") && !url.contains("library_capsule")));
     }
 
     #[test]

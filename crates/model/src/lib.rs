@@ -3510,7 +3510,18 @@ pub mod art {
         url(id, "header.jpg")
     }
     pub fn header_for_locale(id: AppId, locale: &str, prefer_2x: bool) -> String {
-        url_with_locale(id, "header.jpg", Some(locale), prefer_2x)
+        let selected = url_with_locale(id, "header.jpg", Some(locale), prefer_2x);
+        if id != 0 && selected.starts_with(CDN) {
+            // The modern and classic header are distinct real sources.
+            // Route both through the same-slot artwork decoder, even without PICS.
+            format!("{ASSETS}/{id}/header.jpg{ART_QUERY}default")
+        } else if id != 0 && selected.starts_with(ASSETS) && !selected.contains(ART_QUERY) {
+            // A direct, validated catalog path still needs header shape checking
+            // and a default same-slot fallback if that version is unavailable.
+            format!("{selected}{ART_QUERY}default")
+        } else {
+            selected
+        }
     }
 
     fn capsule_request(id: AppId, locale: Option<&str>, prefer_2x: bool) -> String {

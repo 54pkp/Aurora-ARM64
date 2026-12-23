@@ -302,14 +302,18 @@ fn localized_art_sources(uri: &str) -> Option<(&'static str, Vec<String>)> {
 
 fn accepts_artwork(slot: &str, bytes: &[u8]) -> bool {
     let Ok(format) = image::guess_format(bytes) else { return false };
-    if slot != "library_600x900.jpg" {
+    if !matches!(slot, "library_600x900.jpg" | "header.jpg") {
         return true;
     }
     // Check the source dimensions, not the texture after the cover resize.
-    // A valid JPEG/PNG with a misleading portrait filename is still a miss.
+    // Real card art with a misleading slot filename is still a miss.
     image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
         .into_dimensions()
-        .is_ok_and(|(w, h)| w != 0 && w < h && h <= 8192)
+        .is_ok_and(|(w, h)| w != 0 && h != 0 && w <= 8192 && h <= 8192
+            && match slot {
+                "header.jpg" => w > h && h <= 4096,
+                _ => w < h,
+            })
 }
 
 fn load_first_art(slot: &str, sources: &[String], mut load: impl FnMut(&str) -> BytesLoadResult) -> BytesLoadResult {
@@ -318,7 +322,7 @@ fn load_first_art(slot: &str, sources: &[String], mut load: impl FnMut(&str) -> 
     for url in sources {
         match load(url) {
             Ok(BytesPoll::Ready { ref bytes, .. }) if !accepts_artwork(slot, &bytes[..]) => {
-                // An error document or a non-portrait body in a portrait slot is a miss.
+                // An error document or wrong-shaped card body is a miss.
                 retryable.get_or_insert_with(|| LoadError::Loading("invalid artwork bytes".into()));
             }
             // Wait for a preferred in-flight candidate before trying lower priority.
@@ -1278,8 +1282,10 @@ mod tests {
         }).unwrap();
         assert!(matches!(pending, BytesPoll::Pending { .. }));
         assert_eq!(tried, sources[..1]);
-        let fixture_png = || BytesPoll::Ready {
-            bytes: Bytes::from(b"\x89PNG\r\n\x1a\n".to_vec()), mime: None, size: None,
+        let fixture_png = || {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(3, 2).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            BytesPoll::Ready { bytes: Bytes::from(out.into_inner()), mime: None, size: None }
         };
         for winner in [1, 3] {
             tried.clear();
@@ -1308,6 +1314,30 @@ mod tests {
         for bad in ["en/header.jpg", "../../library_hero.jpg", "//unknown.test/library_hero.jpg", "https://unknown.test/library_hero.jpg", "a/library_hero.jpg,b/library_hero.jpg,c/library_hero.jpg,d/library_hero.jpg,e/library_hero.jpg,f/library_hero.jpg"] {
             assert!(localized_art_sources(&format!("{primary}?aurora_art=schinese,{bad}")).is_none());
         }
+    }
+
+    #[test]
+    fn localized_header_skips_vertical_square_and_false_signature() {
+        let request = model::art::header_for_locale(4_012_052_102, "schinese", true);
+        let (slot, sources) = localized_art_sources(&request).unwrap();
+        assert_eq!(slot, "header.jpg");
+        assert_eq!(sources.len(), 2);
+        fn fixture(width: u32, height: u32) -> BytesPoll {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(width, height).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            BytesPoll::Ready { bytes: Bytes::from(out.into_inner()), mime: None, size: None }
+        }
+        let mut tried = Vec::new();
+        let result = load_first_art(slot, &sources, |url| {
+            tried.push(url.to_owned());
+            Ok(if url == sources[0] { fixture(2, 3) } else { fixture(3, 2) })
+        }).unwrap();
+        assert_eq!(tried, sources);
+        assert!(matches!(result, BytesPoll::Ready { bytes, .. } if accepts_artwork(slot, &bytes[..])));
+        for (width, height) in [(2, 3), (3, 3)] {
+            assert!(load_first_art(slot, &sources, |_| Ok(fixture(width, height))).is_err());
+        }
+        assert!(!accepts_artwork(slot, b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]
