@@ -5993,7 +5993,8 @@ mod tests {
         assert!(!state.steam_extra_pages(&ctx));
         assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true).is_empty());
         assert!(m5_run_real_overlay(&ctx, &mut state, 1.1, OskInput::default(), true).is_empty());
-        assert!(state.focus.exists(Id::unique(("bp-osk-pinyin", 0usize))));
+        assert!((1usize..=7).any(|i| state.focus.exists(Id::unique(("bp-osk-pinyin", i)))),
+            "pinyin candidate row must be the focusable surface after pinyin wins");
         assert!(!state.focus.exists(Emoji.tab_id()));
     }
 

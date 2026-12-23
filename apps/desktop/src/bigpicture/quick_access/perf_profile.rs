@@ -1899,8 +1899,10 @@ mod tests {
         let theme = ui::Theme::daylight();
         let preferred = qa::initial_focus_candidates(qa::Section::Performance, false, game);
         focus.current = Some(tab);
+        // Steam-skin A opens the read-only preset preview without a cycle; a
+        // stepper delta still performs the actual controller edit.
         for (i, (press, expected)) in [(None, tab), (Some(qa::Press::Move(Dir::Right)), toggle),
-            (Some(qa::Press::A), toggle), (Some(qa::Press::Move(Dir::Down)), power), (Some(qa::Press::A), power)]
+            (Some(qa::Press::A), toggle), (Some(qa::Press::Move(Dir::Down)), power), (Some(qa::Press::Move(Dir::Right)), power)]
             .into_iter().enumerate() {
             let time = i as f64 + 1.0;
             if let Some(press) = press { drawer.input(&[(press, false)], time); }
