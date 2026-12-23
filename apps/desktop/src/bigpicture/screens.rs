@@ -77,6 +77,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::DeviceCollections(owner, group) => super::collections::device_page(bp, ui, f, top, owner, group),
         Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
+        Page::ControllerCalibration(owner, id) => controller_calibration_readback(bp, ui, f, top, owner, id),
         Page::Notifications => notifications(bp, ui, f, top),
         #[cfg(target_os = "linux")]
         Page::Compatibility(id) => compatibility_page(bp, ui, f, top, id),
@@ -5623,12 +5624,40 @@ fn controller_overview_from_snapshot(
         app_id: id, game_title: name,
         steam_input_preference: ControllerInputPreference::from_override(override_mode),
         virtual_target_label, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed, layout_name: t!("Unavailable"),
-        can_edit: false, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
+        can_edit: false, can_view: false, can_open_input: false, can_open_calibration: false,
+        rumble_enabled: false, quick: None,
     })
 }
 
 fn controller_settings_navigation(bp: &mut BigPicture, now: f64) {
     bp.open_settings_at(super::settings::CONTROLLER, now);
+}
+
+fn controller_calibration_owner(bp: &BigPicture, app: &SteamApp, id: AppId) -> Option<model::SteamId> {
+    let owner = app.state.steam_id;
+    (bp.is_steam_skin() && !bp.in_game() && bp.playback == super::Playback::Idle
+        && !app.demo && !app.exiting && app.state.account != "demo"
+        && app.state.phase == client::state::Phase::LoggedIn
+        && owner != 0 && model::account_id(owner) != 0 && id != 0).then_some(owner)
+}
+
+fn controller_calibration_readback(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, owner: model::SteamId, id: AppId,
+) -> f32 {
+    use super::steam_ui::controller;
+    use super::system::family_pin::RestrictedSurface;
+    let values = (controller_calibration_owner(bp, f.app, id) == Some(owner)
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
+        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings))
+        .then(|| client::controller_settings().calibration);
+    // Do not request an input snapshot, grab the pad, or enter the existing
+    // mutable calibration/test wizard. This page only reads the cached settings.
+    bp.preferred = Some(controller::calibration_back_id(id));
+    let (height, back) = controller::draw_calibration_readback(ui, &mut bp.focus, f.view, top, f.s, id, values);
+    if back && super::handoff::focused(ui.ctx()) {
+        bp.back(f.now);
+    }
+    height
 }
 
 fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
@@ -5663,6 +5692,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let (can_edit, can_view, target, quick) = (false, false, None::<(String, &str, &str)>, None);
     bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
     let can_open_input = !f.app.demo && id != 0;
+    let calibration_owner = controller_calibration_owner(bp, f.app, id);
 
     let layout_name = if can_edit || can_view {
         match client::app_binding(id) {
@@ -5702,11 +5732,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         virtual_face_label: target.as_ref().map(|t| t.1),
         virtual_target_hint: target.as_ref().map(|t| t.2), device_preset_label,
         observed, layout_name, can_edit, can_view, can_open_input,
+        can_open_calibration: calibration_owner.is_some(),
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
     let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        Some(Intent::OpenCalibrationReadback) if super::handoff::focused(ui.ctx()) => {
+            if let Some(owner) = calibration_owner {
+                bp.open(Page::ControllerCalibration(owner, id), f.now);
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(Intent::CycleVirtualTarget | Intent::CycleFaceLayout) if can_edit && !bp.focus.moved
             && controller_layout::overview_interactive(bp, ui, f, id) => {
@@ -5857,6 +5893,32 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     y - top + 96.0 * s
 }
 
+
+#[test]
+fn calibration_readback_uses_the_native_back_stack_and_existing_pin_gate() {
+    use super::steam_ui::controller::{calibration_back_id, calibration_entry_id};
+    use super::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+
+    let mut bp = BigPicture::default();
+    let game = 42;
+    let owner = 76561198000000000;
+    let page = Page::ControllerCalibration(owner, game);
+    bp.stack.push(Page::Controller(game));
+    bp.focus.current = Some(calibration_entry_id(game));
+    bp.open(page.clone(), 1.0);
+    assert_eq!(bp.page(), page);
+    bp.focus.current = Some(calibration_back_id(game));
+    bp.back(2.0);
+    assert_eq!(bp.page(), Page::Controller(game));
+    assert_eq!(bp.focus.current, Some(calibration_entry_id(game)));
+
+    let code = PinCode::from_digits("1234").expect("fixture PIN");
+    let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", LockScreenPolicy::default());
+    bp.pin_controller = Some(PinLockController::from_record(rec));
+    bp.open(page, 3.0);
+    assert_eq!(bp.page(), Page::Controller(game));
+    assert!(bp.pin_modal_open());
+}
 
 #[test]
 fn m5_controller_host_only_navigates_to_the_original_controller_section_when_visible() {

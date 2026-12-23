@@ -16,6 +16,7 @@ use super::primitives::{self, SpButtonKind};
 
 const TOP_BACKGROUND: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x13);
 const MAX_VISIBLE_PADS: usize = 4;
+const CALIBRATION_READBACK: &str = "calibration-readback";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerInputPreference {
@@ -58,6 +59,7 @@ pub(crate) struct ControllerOverviewModel<'a> {
     pub can_edit: bool,
     pub can_view: bool,
     pub can_open_input: bool,
+    pub can_open_calibration: bool,
     pub rumble_enabled: bool,
     pub quick: Option<ControllerQuickSummary>,
 }
@@ -65,6 +67,7 @@ pub(crate) struct ControllerOverviewModel<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
+    OpenCalibrationReadback,
     OpenSteamInput,
     OpenDevicePreferences,
     CycleVirtualTarget,
@@ -154,6 +157,15 @@ pub(crate) fn quick_section_id(app_id: AppId, section: ControllerBindingSection)
         ControllerBindingSection::ActionSets => "action-sets",
         _ => return edit_layout_id(app_id),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn calibration_entry_id(app_id: AppId) -> Id {
+    quick_id(app_id, CALIBRATION_READBACK)
+}
+
+pub(crate) fn calibration_back_id(app_id: AppId) -> Id {
+    Id::unique(("bp-controller-calibration-back", app_id))
 }
 
 pub(crate) fn choose_layout_id(app_id: AppId) -> Id {
@@ -285,7 +297,8 @@ pub(crate) fn draw_controller_overview(
         Observation::Detected(count) => count.min(MAX_VISIBLE_PADS),
         Observation::NotObserved | Observation::NoDevices => 0,
     };
-    let quick_rows = 1 + model.can_open_input as usize + model.device_preset_label.is_some() as usize + if model.quick.is_some() { 3 } else { 0 };
+    let quick_rows = 1 + model.can_open_input as usize + model.can_open_calibration as usize
+        + model.device_preset_label.is_some() as usize + if model.quick.is_some() { 3 } else { 0 };
     // sp_row_action expands the hit target to 44 physical points. Space the
     // actual rows by that amount too, so adjacent targets never cover one another.
     let quick_h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
@@ -367,6 +380,10 @@ pub(crate) fn draw_controller_overview(
         if let Some(quick) = &model.quick {
             quick_row("action-sets", t!("Action Sets"), quick.action_set, Action::EditSection(ControllerBindingSection::ActionSets));
         }
+        if model.can_open_calibration {
+            quick_row(CALIBRATION_READBACK, t!("Calibration and advanced settings"), t!("Read-only"),
+                Action::OpenCalibrationReadback);
+        }
         if edit_target && let Some(target) = model.virtual_target_label {
             quick_row("virtual-target", t!("Virtual controller target"), target, Action::CycleVirtualTarget);
             if let Some(face) = model.virtual_face_label {
@@ -428,6 +445,78 @@ pub(crate) fn draw_controller_overview(
     (layout.top_h + bottom_layout_h, intent)
 }
 
+// The client exposes normalized global defaults, not a live per-controller
+// calibration result. Do not fabricate a value if a future source is invalid.
+fn calibration_percent(value: f32) -> String {
+    if (0.0..=0.50).contains(&value) {
+        format!("{:.1}%", value * 100.0)
+    } else {
+        t!("Unknown").into()
+    }
+}
+
+fn calibration_rows(values: Option<client::PadCalibration>) -> [(&'static str, String); 5] {
+    let toggle = |on| if on { t!("On").to_owned() } else { t!("Off").to_owned() };
+    let unavailable = || t!("Unavailable").to_owned();
+    [
+        (t!("Left stick deadzone"), values.map_or_else(unavailable, |v| calibration_percent(v.left_deadzone))),
+        (t!("Right stick deadzone"), values.map_or_else(unavailable, |v| calibration_percent(v.right_deadzone))),
+        (t!("Trigger threshold"), values.map_or_else(unavailable, |v| calibration_percent(v.trigger_threshold))),
+        (t!("Gyro"), values.map_or_else(unavailable, |v| toggle(v.gyro_enabled))),
+        (t!("Game rumble"), values.map_or_else(unavailable, |v| toggle(v.rumble_enabled))),
+    ]
+}
+
+/// Native Steam-skin view of the current global settings. The only emitted
+/// intent is Back. There are no sliders, edit handles, or device callbacks.
+pub(crate) fn draw_calibration_readback(
+    ui: &Ui, focus: &mut Focus, view: Rect, top: f32, scale: f32, app_id: AppId,
+    values: Option<client::PadCalibration>,
+) -> (f32, bool) {
+    if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
+        return (0.0, false);
+    }
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(clip);
+    let width = (view.width() * 0.90).min(800.0 * s);
+    let left = view.center().x - width * 0.5;
+    let right = left + width;
+    let compact = width < 300.0 * s;
+    let row_h = if compact { 50.0 } else { 42.0 } * s;
+
+    p.rect_filled(view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    paint::line(&p, pos2(left, top + 16.0 * s), Align2::LEFT_TOP,
+        t!("Calibration and advanced settings"), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS, width);
+    let scope = format!("{} ({})", t!("Global settings"), t!("Read-only"));
+    paint::line(&p, pos2(left, top + 48.0 * s), Align2::LEFT_TOP, &scope,
+        w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, width);
+
+    let back = Rect::from_min_size(pos2(left, top + 78.0 * s),
+        vec2(width.min(220.0 * s), (40.0 * s).max(paint::MIN_HIT_TARGET_PX)));
+    let close = overview_button(ui, focus, clip, calibration_back_id(app_id), back,
+        Some(icons::CARET_LEFT), t!("Back"), SpButtonKind::Neutral, true, s);
+    let rows_top = back.bottom() + 10.0 * s;
+    for (i, (name, value)) in calibration_rows(values).into_iter().enumerate() {
+        let y = rows_top + i as f32 * row_h;
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let row = p.with_clip_rect(rect.intersect(clip));
+        row.line_segment([pos2(left, rect.bottom()), pos2(right, rect.bottom())],
+            egui::Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+        let (name_pos, value_pos, name_width, value_width) = if compact {
+            (pos2(left, y + 4.0 * s), pos2(right, y + 28.0 * s), width, width)
+        } else {
+            (pos2(left, y + 12.0 * s), pos2(right, y + 12.0 * s), width * 0.60, width * 0.37)
+        };
+        paint::line(&row, name_pos, Align2::LEFT_TOP, name,
+            w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, name_width);
+        paint::line(&row, value_pos, Align2::RIGHT_TOP, &value,
+            w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, value_width);
+    }
+
+    (rows_top + 5.0 * row_h - top + 18.0 * s, close)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,7 +569,7 @@ mod tests {
         let fixture = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: None, layout_name: "Fixture layout",
-            can_edit: true, can_view: true, can_open_input: true, rumble_enabled: true,
+            can_edit: true, can_view: true, can_open_input: true, can_open_calibration: true, rumble_enabled: true,
             quick: Some(ControllerQuickSummary { rear_bound: 2, gyro_mode: "Off", action_set: "Menu" }),
         };
         let section_width = layout.width;
@@ -490,6 +579,7 @@ mod tests {
             (layout.inspect.center(), Action::ViewLayout),
             (layout.settings.center(), Action::OpenControllerSettings),
             (pos2(layout.left + section_width * 0.5, layout.top_h + 60.0), Action::EditSection(ControllerBindingSection::BackPaddles)),
+            (pos2(layout.left + section_width * 0.5, layout.top_h + 280.0), Action::OpenCalibrationReadback),
         ] {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
@@ -525,13 +615,64 @@ mod tests {
     }
 
     #[test]
+    fn calibration_readback_keeps_distinct_global_axes_and_refuses_invalid_values() {
+        let mut values = client::PadCalibration::default();
+        values.left_deadzone = 0.125;
+        values.right_deadzone = 0.35;
+        values.trigger_threshold = f32::NAN;
+        values.gyro_enabled = false;
+        values.rumble_enabled = true;
+        let rows = calibration_rows(Some(values));
+        assert_eq!(rows[0].1, "12.5%");
+        assert_eq!(rows[1].1, "35.0%");
+        assert_eq!(rows[2].1, t!("Unknown"));
+        assert_eq!(rows[3].1, t!("Off"));
+        assert_eq!(rows[4].1, t!("On"));
+        assert!(calibration_rows(None).iter().all(|(_, value)| value == t!("Unavailable")));
+        assert_eq!(calibration_percent(-0.01), t!("Unknown"));
+        assert_eq!(calibration_percent(0.51), t!("Unknown"));
+        assert_eq!(calibration_percent(f32::INFINITY), t!("Unknown"));
+    }
+
+    #[test]
+    fn calibration_readback_only_registers_back_and_one_app_cannot_close_another() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
+        let mut focus = Focus::default();
+        for (selected, press, expected) in [
+            (calibration_entry_id(42), true, false),
+            (calibration_back_id(7), true, false),
+            (calibration_back_id(42), false, false),
+            (calibration_back_id(42), true, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                focus.current = Some(selected);
+                focus.begin(ui, None, press);
+                let (height, close) = draw_calibration_readback(ui, &mut focus, view, 0.0, 1.0, 42,
+                    Some(client::PadCalibration::default()));
+                assert!(height <= view.height());
+                assert_eq!(close, expected);
+                assert!(focus.exists(calibration_back_id(42)));
+                assert!(!focus.exists(calibration_entry_id(42)));
+                assert!(!focus.exists(calibration_back_id(7)));
+            });
+            out.textures_delta.clear();
+            let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect();
+            assert!(labels.iter().any(|label| label.contains(t!("Read-only"))));
+        }
+    }
+
+    #[test]
     fn view_only_overview_focuses_view_and_does_not_register_unavailable_actions() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Unknown,
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: None, layout_name: "Fixture layout",
-            can_edit: false, can_view: true, can_open_input: false, rumble_enabled: false, quick: None,
+            can_edit: false, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false, quick: None,
         };
         let mut focus = Focus::default();
         let first = overview_entry_focus(42, false, true);
@@ -544,7 +685,7 @@ mod tests {
             focus.begin(ui, None, true);
             assert_eq!(draw_controller_overview(ui, &mut focus, screen, 0.0, 1.0, &model).1,
                 Some(ControllerOverviewAction::ViewLayout));
-            for id in [choose_layout_id(42), edit_layout_id(42), quick_id(42, "steaminput")] {
+            for id in [choose_layout_id(42), edit_layout_id(42), quick_id(42, "steaminput"), calibration_entry_id(42)] {
                 assert!(ui.ctx().read_response(id).is_none());
             }
         });
@@ -566,7 +707,7 @@ mod tests {
             app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: Some("deck-uhid"), virtual_face_label: Some("Xbox (ABXY)"),
             virtual_target_hint: Some("test"), device_preset_label: Some("Steam Deck OLED"), observed: None, layout_name: "Local",
-            can_edit: true, can_view: false, can_open_input: false, rumble_enabled: false, quick: None,
+            can_edit: true, can_view: false, can_open_input: false, can_open_calibration: false, rumble_enabled: false, quick: None,
         };
         for (key, expected) in [("virtual-target", ControllerOverviewAction::CycleVirtualTarget),
                                 ("face-layout", ControllerOverviewAction::CycleFaceLayout),
@@ -593,7 +734,7 @@ mod tests {
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: Some("Configured virtual pad"), virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: Some(&empty),
-            layout_name: t!("Unavailable"), can_edit: false, can_view: false, can_open_input: false,
+            layout_name: t!("Unavailable"), can_edit: false, can_view: false, can_open_input: false, can_open_calibration: false,
             rumble_enabled: false, quick: None,
         };
         for press in [false, true] {

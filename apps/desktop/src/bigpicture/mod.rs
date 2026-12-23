@@ -159,6 +159,7 @@ pub(crate) enum Page {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CancelDownload(screens::download_queue::Review),
     Controller(AppId),
+    ControllerCalibration(SteamId, AppId),
     Notifications,
     #[cfg(target_os = "linux")]
     Compatibility(AppId),
@@ -1647,7 +1648,7 @@ impl BigPicture {
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
         let gated_surface = match &page {
-            Page::Settings => Some(system::family_pin::RestrictedSurface::Settings),
+            Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
             Page::StoreApp(_)
             | Page::Cart
@@ -7517,6 +7518,7 @@ mod qa_state {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::CancelDownload(..) => "CancelDownload",
             Page::Controller(..) => "Controller",
+            Page::ControllerCalibration(..) => "ControllerCalibration",
             Page::Notifications => "Notifications",
             #[cfg(target_os = "linux")]
             Page::Compatibility(..) => "Compatibility",
