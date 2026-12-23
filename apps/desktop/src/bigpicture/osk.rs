@@ -222,6 +222,9 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
     pointer_hold: Option<HoldState>,
+    // A valid game Cancel capture remains exclusive through its release
+    // frame, even if the finger drifts away from the cap without clicking.
+    game_cancel_pointer_pending: bool,
     ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
@@ -282,6 +285,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            game_cancel_pointer_pending: false,
             ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
@@ -339,6 +343,7 @@ impl OskState {
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
+        self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
         self.extended_popup = None;
         self.key_pop = None;
@@ -2913,8 +2918,16 @@ fn draw_panel(
 
     // A pointer can stay down across a field change or a cancellation. Ignore
     // both the old hold and the click egui generates on its release.
+    let (pressed, down, released) = ui.input(|i| (
+        i.pointer.button_pressed(egui::PointerButton::Primary),
+        i.pointer.primary_down(),
+        i.pointer.button_released(egui::PointerButton::Primary),
+    ));
+    // A retired touch can no longer click its old cap, but a simultaneous
+    // RT must not confirm a replacement draft under that same stale gesture.
+    let retired_game_touch = state.game_layer_back_cancels() && state.ignore_pointer_release
+        && !pressed && (down || released);
     if state.ignore_pointer_release {
-        let (pressed, down) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.primary_down()));
         state.ignore_pointer_release = down && !pressed;
         if !pressed {
             pointer_down_cap = None;
@@ -2923,6 +2936,16 @@ fn draw_panel(
             }
         }
     }
+    // Remember only an actual current, armed Cancel capture, after the
+    // stale-pointer fence above. If a drag ends outside the cap, suppress
+    // competing actions through that release without inventing a Cancel click.
+    let game_cancel_down = state.game_layer_back_cancels() && pointer_down_cap.is_some_and(|id| {
+        caps.iter().any(|cap| cap.id == id && matches!(cap.op,
+            KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)))
+    });
+    let game_cancel_gesture = state.game_layer_back_cancels() && (game_cancel_down
+        || (!pressed && state.game_cancel_pointer_pending && (down || released)));
+    state.game_cancel_pointer_pending = game_cancel_gesture && down && !released;
 
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = false;
@@ -3275,14 +3298,10 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
-    // The cap activates on release. While a valid Cancel touch is held,
-    // neither RT nor a concurrently activated Done/edit may leave the game
-    // draft. Do not discard the pointer here: its release owns cancellation.
-    // pointer_down_cap has already passed the stale-pointer release fence.
-    if state.game_layer_back_cancels() && pointer_down_cap.is_some_and(|id| {
-        caps.iter().any(|cap| cap.id == id && matches!(cap.op,
-            KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)))
-    }) {
+    // A valid Cancel capture (including a drag-off release), or a retired
+    // touch after reactivation, cannot share its frame with Done/edit/RT.
+    // A real Cancel operation above already won; a fresh later RT is allowed.
+    if game_cancel_gesture || retired_game_touch {
         return actions;
     }
     if let Some(ch) = extended_chosen {

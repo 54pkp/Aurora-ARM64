@@ -1878,16 +1878,24 @@ mod tests {
             g11_frame_with_events(&ctx, &mut ed, screen, 1.4, vec![], g11_touch(cancel, true));
             assert!(ctx.read_response(id).unwrap().is_pointer_button_down_on());
             ed.change(Status::Waiting);
+            assert!(ed.draft.is_empty());
             ed.change(Status::Active);
+            // Put a nonempty synthetic draft at risk, so an escaped RT
+            // would actually generate a commit. No target is ever contacted.
+            assert!(ed.apply_actions(&[osk::OverlayAction::Char('n')]));
             ed.osk.instant_menus = true;
             ed.osk.nav_sounds = false;
-            g11_frame_with_events(&ctx, &mut ed, screen, 1.6, vec![], g11_touch(cancel, false));
-            assert!(ed.draft.is_empty() && ed.label() == Some("text-ready"));
+            w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![Press::Rt]);
+            assert_eq!(ed.draft, "n");
+            assert!(ed.take_submission().is_none());
+            g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], g11_touch(cancel, false));
+            assert_eq!(ed.draft, "n");
+            assert_eq!(ed.label(), Some("text-ready"));
             if let Some(key) = &key {
                 assert!(ed.matches_steamworks_request(key));
             }
             assert!(ed.take_submission().is_none());
-            w07_g11_draw(&ctx, &mut ed, screen, 1.8, vec![Press::B, Press::Rt]);
+            w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![Press::B, Press::Rt]);
             let result = ed.take_submission();
             if let Some(key) = key {
                 let res = result.expect("one explicit Back after reactivation");
@@ -1899,6 +1907,74 @@ mod tests {
                 assert!(result.is_none());
             }
             assert!(ed.label().is_none() && ed.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn g11_game_layer_cancel_drag_release_blocks_only_competing_submit() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for skin in ActiveSkin::ALL {
+            for kind in [None, Some(false), Some(true)] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                    d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    });
+                });
+                let (mut ed, key) = if let Some(floating) = kind {
+                    let req = SteamworksTextInputRequest {
+                        app_id: 25, token: "g11-fixture-only".into(), pid: 67,
+                        request_id: 904, floating, password: false, multiline: false,
+                        description: String::new(), char_max: 32, existing_text: "name".into(), rect: None,
+                    };
+                    let key = req.key();
+                    (Editor::for_steamworks(req), Some((key, floating)))
+                } else {
+                    (Editor::for_game_layer(), None)
+                };
+                ed.change(Status::Active);
+                assert!(ed.apply_actions(&[osk::OverlayAction::Char('h')]));
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![]);
+                let id = Id::unique(("bp-osk-k", 4usize, 6usize));
+                let rect = ctx.read_response(id).unwrap().rect;
+                let cancel = rect.center();
+                let outside = pos2(2.0, 2.0);
+                assert!(!rect.contains(outside));
+                let draft = ed.draft.clone();
+                g11_frame_with_events(&ctx, &mut ed, screen, 1.4, vec![Press::Rt], g11_touch(cancel, true));
+                assert!(ctx.read_response(id).unwrap().is_pointer_button_down_on());
+                assert!(!ed.closed && ed.take_submission().is_none());
+                g11_frame_with_events(&ctx, &mut ed, screen, 1.6, vec![Press::Rt], vec![egui::Event::PointerMoved(outside)]);
+                assert!(!ed.closed && ed.take_submission().is_none());
+                assert_eq!(ed.draft, draft);
+                g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], g11_touch(outside, false));
+                assert!(!ed.closed && ed.take_submission().is_none());
+                assert_eq!(ed.draft, draft);
+                // The drag exited the cap; there was no Cancel click.
+                // A new turn of RT can still make an explicit confirmation.
+                w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![]);
+                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::Rt]);
+                let res = ed.take_submission().expect("fresh RT can confirm the unchanged draft");
+                assert!(res.virtual_keyboard_commit.is_none());
+                assert_eq!(res.wayland_commit.as_deref(), (kind != Some(false)).then_some(draft.as_str()));
+                if let Some((key, floating)) = key {
+                    let reply = res.steamworks_reply.unwrap();
+                    assert_eq!(reply.key, key);
+                    assert_eq!((reply.floating, reply.submitted), (floating, !floating));
+                    assert_eq!(reply.text, if floating { "" } else { draft.as_str() });
+                } else {
+                    assert!(res.steamworks_reply.is_none());
+                }
+                assert!(ed.take_submission().is_none());
+            }
         }
     }
 
