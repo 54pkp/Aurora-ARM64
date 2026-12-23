@@ -166,6 +166,28 @@ fn take_gear_destination(ctx: &egui::Context, owner: model::SteamId, id: AppId) 
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PropertyLanguageAccess {
+    Hidden,
+    ReadOnly,
+    Select,
+}
+
+fn property_language_access(
+    app: Option<&model::OwnedApp>, has_snapshot: bool, saved: &str, has_installed_language: bool,
+) -> PropertyLanguageAccess {
+    let Some(app) = app else { return PropertyLanguageAccess::Hidden };
+    // The native selector can clear an existing preference even after the
+    // catalog removes its option. An installed language alone is only a readout.
+    if has_snapshot && (!saved.is_empty() || !client::game_language::choices(app).is_empty()) {
+        PropertyLanguageAccess::Select
+    } else if has_installed_language {
+        PropertyLanguageAccess::ReadOnly
+    } else {
+        PropertyLanguageAccess::Hidden
+    }
+}
+
 fn property_language_label(saved: &str) -> String {
     if saved.is_empty() {
         return t!("Keep game language").into();
@@ -1761,6 +1783,22 @@ fn paint_property_language(
     hit.activated
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_property_language_entry(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
+    access: PropertyLanguageAccess,
+) -> bool {
+    match access {
+        PropertyLanguageAccess::Select => paint_property_language(ui, focus, id, rect, clip, value, s),
+        PropertyLanguageAccess::ReadOnly => {
+            primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
+                t!("Installed"), value, s);
+            false
+        }
+        PropertyLanguageAccess::Hidden => false,
+    }
+}
+
 /// Strictly read-only Soundtrack Properties surface (ZERO Play/Install/Verify/Move/Compat/Controller/Uninstall).
 #[allow(clippy::too_many_arguments)]
 fn paint_soundtrack_readonly_properties(
@@ -2520,10 +2558,12 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
     });
     let language_app = owned.as_ref().filter(|_| properties_owner.is_some());
-    let show_language = language_app.is_some_and(|app| {
-        bp.manage.installed_language.is_some() || !snap.language.is_empty()
-            || !app.supported_languages.is_empty() || !client::game_language::choices(app).is_empty()
-    });
+    let installed_language = bp.manage.installed_language.as_deref()
+        .and_then(client::game_language::canonical_token);
+    let language_access = property_language_access(language_app, has_manage_snapshot,
+        &snap.language, installed_language.is_some());
+    let show_language = language_access != PropertyLanguageAccess::Hidden;
+    let language_row = Id::unique(("bp-manage-language", id));
     let perf_scope = properties_owner.filter(|_| {
         cfg!(target_os = "linux") && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
     }).map(|owner| (owner, id, bp.page_since.to_bits()));
@@ -2535,6 +2575,11 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     }
     if GamePropertiesTab::ROUTES.iter().any(|tab| !tabs.contains(tab) && Some(tab.id()) == bp.focus.current) {
         bp.focus.current = Some(bp.manage.property_tab.id());
+    }
+
+    if language_access != PropertyLanguageAccess::Select && bp.focus.current == Some(language_row) {
+        bp.focus.current = Some(bp.manage.property_tab.id());
+        bp.focus.take_press();
     }
 
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
@@ -2688,20 +2733,18 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             }
             y += tile_h + 6.0 * s;
 
-            if !compact {
-                let target = if snap.language.is_empty() {
-                    bp.manage.installed_language.as_deref()
+            if !compact && show_language {
+                let status = if language_access == PropertyLanguageAccess::Select && !snap.language.is_empty() {
+                    property_language_label(&snap.language)
                 } else {
-                    Some(snap.language.as_str())
+                    installed_language.as_deref().map(game_language::label)
+                        .unwrap_or_else(|| t!("Keep game language")).to_owned()
                 };
-                let status = target
-                    .map(game_language::label)
-                    .unwrap_or_else(|| t!("Keep game language"))
-                    .to_owned();
                 let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
-                if paint_property_language(
-                    ui, &mut bp.focus, Id::unique(("bp-manage-language", id)),
+                if paint_property_language_entry(
+                    ui, &mut bp.focus, language_row,
                     Rect::from_min_size(pos2(left, y), vec2(width, lang_h)), clip, &status, s,
+                    language_access,
                 ) {
                     bp.open(Page::GameLanguage(id), f.now);
                 }
@@ -4663,27 +4706,24 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             }
         }
         GamePropertiesTab::Language => {
-            let status = property_language_label(&snap.language);
             let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
-            let can_choose = has_manage_snapshot && language_app.is_some_and(|app| {
-                !snap.language.is_empty() || !client::game_language::choices(app).is_empty()
-            });
-            if can_choose {
-                let row = Id::unique(("bp-manage-language", id));
-                bp.preferred = Some(row);
-                if paint_property_language(ui, &mut bp.focus, row, rect, clip, &status, s) {
-                    // Reuse the existing owner/install-bound native selector and review.
-                    bp.open(Page::GameLanguage(id), f.now);
-                }
+            let can_choose = language_access == PropertyLanguageAccess::Select;
+            let status = if can_choose {
+                bp.preferred = Some(language_row);
+                property_language_label(&snap.language)
             } else {
-                primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
-                    t!("Game language"), t!("Unavailable"), s);
+                installed_language.as_deref().map(game_language::label)
+                    .unwrap_or_else(|| t!("Unavailable")).to_owned()
+            };
+            if paint_property_language_entry(
+                ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access,
+            ) {
+                // Reuse the existing owner/install-bound native selector and review.
+                bp.open(Page::GameLanguage(id), f.now);
             }
             y += lang_h;
-            let installed_language = bp.manage.installed_language.as_deref()
-                .and_then(client::game_language::canonical_token);
-            if let Some(code) = installed_language.as_deref() {
+            if can_choose && let Some(code) = installed_language.as_deref() {
                 primitives::sp_row_info(&ui.painter().with_clip_rect(clip),
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                     t!("Installed"), game_language::label(code), s);
@@ -6812,6 +6852,49 @@ mod tests {
         }
         assert_eq!(property_language_label(""), t!("Keep game language"));
         assert_eq!(property_language_label("zh-CN"), t!("Simplified Chinese"));
+    }
+
+    #[test]
+    fn w52ac_properties_language_requires_real_chooser_or_installed_readout() {
+        use PropertyLanguageAccess::{Hidden, ReadOnly, Select};
+        let unsupported = model::OwnedApp {
+            app_id: 42, supported_languages: vec!["not_a_steam_language".into()],
+            ..Default::default()
+        };
+        let supported = model::OwnedApp {
+            supported_languages: vec!["schinese".into()], ..unsupported.clone()
+        };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(480.0, 64.0));
+        let row = Id::unique(("bp-manage-language", 42_u32));
+        for (app, snapshot, saved, installed, expected) in [
+            (None, true, "english", true, Hidden), // no verified owner
+            (Some(&unsupported), true, "", false, Hidden),
+            (Some(&supported), false, "english", false, Hidden), // no preference snapshot
+            (Some(&supported), false, "", true, ReadOnly),
+            (Some(&unsupported), true, "", true, ReadOnly),
+            (Some(&unsupported), true, "english", false, Select), // allow real clear
+            (Some(&supported), true, "", false, Select),
+        ] {
+            let access = property_language_access(app, snapshot, saved, installed);
+            assert_eq!(access, expected);
+            let tabs = capability_property_tabs(false, false, access != Hidden, false);
+            assert_eq!(tabs.contains(&GamePropertiesTab::Language), expected != Hidden);
+            assert!(!tabs.contains(&GamePropertiesTab::Shortcut));
+            assert!(!tabs.contains(&GamePropertiesTab::Feedback));
+            let mut focus = Focus::default();
+            focus.current = Some(row); // stale remembered focus after capability loss
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
+                    "fixture", 1.0, access);
+                assert_eq!(focus.exists(row), expected == Select);
+                if expected != Select {
+                    assert!(!action, "an unavailable or read-only row cannot open the native selector");
+                }
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
