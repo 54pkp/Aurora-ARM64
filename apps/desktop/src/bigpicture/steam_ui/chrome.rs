@@ -46,6 +46,13 @@ pub(crate) fn top_avatar_id() -> Id {
     Id::unique("bp-top-avatar")
 }
 
+// Convert the measured Home CSS intervals into the existing logical scale.
+// Reference: 1.42 capture px/CSS px at the 1.50 Home-scale sample. The
+// ratio is applied once; the live layout scale still owns text zoom/DPI.
+pub(super) fn home_css_unit(scale: f32) -> f32 {
+    scale * (1.42 / 1.50)
+}
+
 // ---------- Bar Height Helpers (used by `mod.rs::frame`, `mod.rs::toast_metrics`, `chrome.rs`) ----------
 
 /// Scaled logical height of the `40px` SteamOS Top Bar, clamped to `25%` of `screen.height()`.
@@ -295,7 +302,11 @@ fn compute_top_bar_layout(
     );
     let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,odin.is_some());
     let cy = bar_rect.center().y;
-    let pad_right = if odin.is_some() {
+    let pad_right = if odin == Some(PageChrome::Home) {
+        // Home capture: 20 CSS px after the live account chip; its actual
+        // glyph and the optional cells still use the normal layout budget.
+        20.0 * home_css_unit(s)
+    } else if odin.is_some() {
         (bar_rect.width() * 0.018).clamp(12.0 * s, 24.0 * s)
     } else {
         (10.0 * s).min(bar_rect.width() * 0.04)
@@ -534,9 +545,8 @@ fn paint_top_bar_chrome(
         };
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, fill);
     } else {
-        if odin_home {
-            paint_odin_home_header_wash(p, layout.bar_rect);
-        }
+        // The uncovered Home header lets the hero show through and uses
+        // the same scroll/focus opacity input, not a coloured scene wash.
         let op = if state.bg_opacity.is_finite() {
             state.bg_opacity.clamp(0.0, 1.0)
         } else {
@@ -629,7 +639,9 @@ fn paint_top_bar_chrome(
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
         let mut font = if odin_home {
-            w::font_bold(SpTypography::HEADER_STATUS * s)
+            // Computed Home style: 16 CSS px, weight 500 rather than
+            // bold. Use the built-in medium face and retain the fit guard.
+            w::font_medium(16.0 * home_css_unit(s))
         } else {
             tabular_status_font(s)
         };
@@ -659,23 +671,6 @@ fn paint_top_bar_chrome(
             paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s, odin.is_some());
         }
     }
-}
-
-fn paint_odin_home_header_wash(p: &Painter, bar: Rect) {
-    // The stable Home header continues the blue-grey scene, it is not its
-    // own black strip. Fade into the live game backdrop; never copy a capture.
-    let mut mesh = egui::Mesh::default();
-    for (position, color) in [
-        (bar.left_top(), Color32::from_rgba_unmultiplied(21, 34, 47, 228)),
-        (bar.right_top(), Color32::from_rgba_unmultiplied(15, 23, 32, 228)),
-        (bar.left_bottom(), Color32::TRANSPARENT),
-        (bar.right_bottom(), Color32::TRANSPARENT),
-    ] {
-        mesh.colored_vertex(position, color);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    p.add(mesh);
 }
 
 // The focused field on the uncovered Steam Home touches the top and left
@@ -1556,32 +1551,6 @@ fn paint_home_footer_wash(p: &Painter, rect: Rect) {
     p.add(mesh);
 }
 
-fn paint_odin_home_footer_wash(p: &Painter, bar: Rect) -> Rect {
-    // Only the paint band bleeds above the existing layout. Input and space
-    // reservations still begin at the original 40-point footer boundary.
-    let paint_band = Rect::from_min_max(
-        bar.left_top() - vec2(0.0, bar.height() * 0.28),
-        bar.right_bottom(),
-    );
-    let mut mesh = egui::Mesh::default();
-    for (fraction, top, bottom) in [
-        (0.0, [15, 22, 29], [17, 25, 31]),
-        (0.35, [30, 38, 45], [37, 47, 55]),
-        (0.66, [41, 55, 62], [53, 71, 79]),
-        (1.0, [16, 24, 30], [18, 29, 35]),
-    ] {
-        let x = paint_band.left() + paint_band.width() * fraction;
-        mesh.colored_vertex(pos2(x, paint_band.top()), Color32::from_rgb(top[0], top[1], top[2]));
-        mesh.colored_vertex(pos2(x, paint_band.bottom()), Color32::from_rgb(bottom[0], bottom[1], bottom[2]));
-    }
-    for i in [0, 2, 4] {
-        mesh.add_triangle(i, i + 2, i + 1);
-        mesh.add_triangle(i + 2, i + 3, i + 1);
-    }
-    p.add(mesh);
-    paint_band
-}
-
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
 /// translucent `rgba(0,0,0,0.5)` (or `#000000` when `opaque`) + `sp_gradient_divider` top hairline,
 /// left prompts (`STEAM Menu`) and right contextual prompts rendered exclusively via
@@ -1620,12 +1589,10 @@ fn paint_footer_chrome_for_home(
         SpPalette::BAR_TRANSLUCENT_BG
     };
     let odin_home = home && !opaque && odin == Some(PageChrome::Home);
-    let paint_band = if odin_home {
-        paint_odin_home_footer_wash(p, bar_rect)
-    } else {
-        p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
-        bar_rect
-    };
+    // BasicFooter in the Home sample has a black 50% fill over the live
+    // scene. Do not bake the colour of the previous reference or bleed
+    // above the reserved bar into the last row of content.
+    p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
     if home && !opaque {
         if !odin_home {
             paint_home_footer_wash(p, bar_rect);
@@ -1633,7 +1600,7 @@ fn paint_footer_chrome_for_home(
     } else if odin.is_some() {
         // The recorded uncovered Library/Detail/Settings bars are charcoal,
         // not the flat black used by a modal. Keep the scene's own frame
-        // below and preserve the original Home wash exactly.
+        // below; Home is already composited above.
         let (top, bottom) = if odin == Some(PageChrome::Settings) {
             (Color32::from_rgb(25, 27, 31), Color32::from_rgb(20, 22, 25))
         } else {
@@ -1644,9 +1611,14 @@ fn paint_footer_chrome_for_home(
     }
 
     // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
+    let hairline_h = if odin_home {
+        1.0 / p.ctx().pixels_per_point().max(f32::EPSILON)
+    } else {
+        1.0
+    };
     let hairline_rect = Rect::from_min_max(
-        paint_band.min,
-        pos2(paint_band.right(), (paint_band.top() + 1.0).min(paint_band.bottom())),
+        bar_rect.min,
+        pos2(bar_rect.right(), (bar_rect.top() + hairline_h).min(bar_rect.bottom())),
     );
     primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
 
@@ -2397,7 +2369,7 @@ mod tests {
     }
 
     #[test]
-    fn w20_odin_home_header_wash_moves_ink_without_changing_reserved_band() {
+    fn w52t_home_header_composites_only_scroll_opacity_inside_reserved_band() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -2414,11 +2386,16 @@ mod tests {
         state.wifi_strength = Some(2);
         state.battery_percent = None;
         state.clock_text = "07:58";
-        for (focus, opaque, route) in [
-            (false, false, odin), (true, false, odin), (false, true, None), (false, false, None),
+        for (focus, opaque, route, opacity, expected_fill) in [
+            (false, false, odin, 0.0, None),
+            (false, false, odin, 0.5, Some(Color32::from_black_alpha(64))),
+            (true, false, odin, 1.0, Some(SpPalette::BAR_TRANSLUCENT_BG)),
+            (false, true, None, 0.0, Some(SpPalette::FOOTER_QAM_BG)),
+            (false, false, None, 0.0, None),
         ] {
             state.search_focused = focus;
             state.opaque = opaque;
+            state.bg_opacity = opacity;
             state.unread_notifications = usize::from(focus);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -2426,9 +2403,22 @@ mod tests {
             );
             out.textures_delta.clear();
             let shapes = collect_shapes(&out.shapes);
-            assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
+            let bar_fill = shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Rect(r) if r.rect == layout.bar_rect => Some(r.fill),
+                _ => None,
+            });
+            assert_eq!(bar_fill, expected_fill);
+            assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
                 if m.vertices.len() == 4 && m.vertices[0].pos == layout.bar_rect.left_top()
-                    && m.vertices[2].color == Color32::TRANSPARENT)), route.is_some());
+                    && m.vertices[2].color == Color32::TRANSPARENT)));
+            if route == odin {
+                let font = shapes.iter().find_map(|shape| match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == state.clock_text =>
+                        Some(&t.galley.job.sections[0].format.font_id),
+                    _ => None,
+                }).expect("live clock");
+                assert_eq!(*font, w::font_medium(16.0 * home_css_unit(1.5)));
+            }
             assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
                 if r.rect == layout.search_rect && r.fill == SpPalette::FOCUS_BG)), focus);
             assert_eq!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(circle)
@@ -2512,6 +2502,7 @@ mod tests {
         assert_eq!(home.bar_rect, legacy.bar_rect);
         assert_eq!(home.avatar_rect.width(), SpMetrics::AVATAR_SIZE * 1.5);
         assert_eq!(home.avatar_rect.width(), home.avatar_rect.height());
+        assert!((screen.right() - home.avatar_rect.right() - 28.4).abs() < 0.01);
         assert!(home.clock_rect.right() <= home.avatar_rect.left());
         let search = home_search_area(home.bar_rect, home.search_rect, true);
         assert_eq!(search.min, screen.min);
@@ -2604,11 +2595,10 @@ mod tests {
             if x.fill == SpPalette::PLAY_GREEN && (x.rect.center().y - bar.center().y).abs() < 1.0)));
         assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
             if t.galley.job.text == "STEAM")));
-        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
-            if m.vertices.len() == 8
-                && (m.vertices[0].pos.y - 1003.2).abs() < 0.01
-                && m.vertices[1].pos.y == bar.bottom()
-                && m.vertices[5].color == Color32::from_rgb(53, 71, 79))));
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.rect == bar && r.fill == SpPalette::BAR_TRANSLUCENT_BG)));
+        assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
+            if m.vertices.iter().any(|v| v.pos.y < bar.top()))));
     }
 
     #[test]

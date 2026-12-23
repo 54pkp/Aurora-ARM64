@@ -1121,6 +1121,7 @@ fn overflow_home_tabs(
     active: usize,
     s: f32,
     flank: f32,
+    minimum_widths: Option<&[f32]>,
 ) -> Option<Option<usize>> {
     // Reserve shoulder controls in the wide painter when present. On overflow
     // the rail uses the whole row; shoulder input still selects the same tabs.
@@ -1139,11 +1140,13 @@ fn overflow_home_tabs(
     let widths: Vec<_> = tabs
         .iter()
         .zip(&labels)
-        .map(|(tab, label)| {
+        .enumerate()
+        .map(|(idx, (tab, label))| {
             (paint::text_width(p, label, font.clone())
                 + 32.0 * s
                 + if tab.unread_dot { 12.0 * s } else { 0.0 })
             .max(paint::MIN_HIT_TARGET_PX)
+            .max(minimum_widths.and_then(|w| w.get(idx)).copied().unwrap_or(0.0))
         })
         .collect();
     let gap = 10.0 * s;
@@ -1261,21 +1264,28 @@ fn draw_odin_home_tab_row(
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(row.intersect(clip));
     let p = &p;
-    let tab_gap = 31.0 * s;
-    let addon_gap = 10.0 * s;
-    let dot_d = 12.5 * s;
-    let badge_pad = 8.0 * s;
-    let badge_icon_w = 18.0 * s;
-    let badge_gap = 5.0 * s;
-    let badge_h = (27.0 * s).min(row.height());
-    let label_font = w::font_bold(16.0 * s);
-    let count_font = w::font_bold(14.0 * s);
+    // The first-screen legend and the pinned pane are different states.
+    // Only the pane uses the measured pills from home.tab.* and
+    // home.newsinfo.scrolled (12px bold, 34px pill, 2px between pills).
+    let news = style == HomeTabRowStyle::NewsPane;
+    let css = super::chrome::home_css_unit(s);
+    let metric = |golden, legacy| if news { golden * css } else { legacy * s };
+    let tab_gap = metric(2.0, 31.0);
+    let addon_gap = metric(8.0, 10.0);
+    let dot_d = metric(10.0, 12.5);
+    let badge_pad = metric(5.5, 8.0);
+    let badge_icon_w = metric(16.0, 18.0);
+    let badge_gap = metric(2.5, 5.0);
+    let badge_h = metric(22.0, 27.0).min(row.height());
+    let label_font = w::font_bold(metric(12.0, 16.0));
+    let count_font = w::font_bold(metric(12.0, 14.0));
 
     struct TabRun {
         label: std::sync::Arc<egui::Galley>,
         count: Option<std::sync::Arc<egui::Galley>>,
         badge_w: f32,
         content_w: f32,
+        pill_w: f32,
     }
     let runs: Vec<_> = tabs.iter().map(|tab| {
         let label = p.layout_no_wrap(tab.label.to_string(), label_font.clone(), Color32::PLACEHOLDER);
@@ -1287,17 +1297,21 @@ fn draw_odin_home_tab_row(
         });
         let content_w = label.size().x + if tab.unread_dot { addon_gap + dot_d } else { 0.0 }
             + if badge_w > 0.0 { addon_gap + badge_w } else { 0.0 };
-        TabRun { label, count, badge_w, content_w }
+        let pad_css = if tab.unread_dot || badge_w > 0.0 { 24.0 } else { 32.0 };
+        let pill_w = content_w + pad_css * css;
+        TabRun { label, count, badge_w, content_w, pill_w }
     }).collect();
-    let total_w = runs.iter().map(|r| r.content_w).sum::<f32>()
+    let widths: Vec<_> = runs.iter()
+        .map(|r| if news { r.pill_w.max(paint::MIN_HIT_TARGET_PX) } else { r.content_w })
+        .collect();
+    let total_w = widths.iter().sum::<f32>()
         + tab_gap * (tabs.len().saturating_sub(1) as f32);
-    let news = style == HomeTabRowStyle::NewsPane;
     if let Some(action) = overflow_home_tabs(ui, focus, row, clip, tabs, active, s,
-        if news { 96.0*s } else { 0.0 }) { return action; }
+        if news { 96.0*s } else { 0.0 }, news.then_some(widths.as_slice())) { return action; }
     let cy = row.center().y + if news { 0.0 } else { 3.0 * s };
     if news {
         use super::glyphs::{self, GlyphStyle, SteamGlyph};
-        let h = (25.0*s).min(row.height()*0.72);
+        let h = (20.5 * css).min(row.height() * 0.72);
         for (left, pad, key) in [(true, SteamGlyph::Lb, "F6"), (false, SteamGlyph::Rb, "F7")] {
             let glyph = if matches!(family, GlyphFamily::Keyboard) { SteamGlyph::KeyCap(key) } else { pad };
             let width = glyphs::measure_glyph(p, glyph, family, h, s);
@@ -1306,14 +1320,17 @@ fn draw_odin_home_tab_row(
                 glyph, family, GlyphStyle::FooterLight, s);
         }
     }
-    let mut x = row.center().x - total_w * 0.5;
+    let mut slot_x = row.center().x - total_w * 0.5;
     let mut activated = None;
     for (idx, (tab, run)) in tabs.iter().zip(runs).enumerate() {
-        let width = (run.content_w + if news { 24.0*s } else { 12.0*s }).max(paint::MIN_HIT_TARGET_PX);
+        let slot_w = widths[idx];
+        let width = if news { slot_w } else { (run.content_w + 12.0 * s).max(paint::MIN_HIT_TARGET_PX) };
         let height = (44.0 * s).max(paint::MIN_HIT_TARGET_PX).min(row.height());
-        let target = Rect::from_center_size(
-            pos2(x + run.content_w * 0.5, cy), vec2(width, height),
-        ).intersect(row);
+        let center = pos2(slot_x + slot_w * 0.5, cy);
+        let target = Rect::from_center_size(center, vec2(width, height)).intersect(row);
+        let pill = Rect::from_center_size(center, vec2(run.pill_w, (34.0 * css).min(height)))
+            .intersect(target);
+        let x = if news { pill.left() + 16.0 * css } else { slot_x };
         let hit = focus.item(ui, tab.id, target, clip.intersect(row), Place::Page);
         if hit.activated {
             activated = Some(idx);
@@ -1323,10 +1340,16 @@ fn draw_odin_home_tab_row(
         }
         let ink = if hit.focused {
             focus.hide_ring();
-            p.rect_filled(target, primitives::corner_radius(if news { target.height()*0.5 } else { 3.0*s }), SpPalette::FOCUS_BG);
-            SpPalette::FOCUS_INK
+            let (shape, radius) = if news { (pill, pill.height() * 0.5) } else { (target, 3.0 * s) };
+            p.rect_filled(shape, primitives::corner_radius(radius), SpPalette::FOCUS_BG);
+            if news { Color32::from_rgb(35, 38, 46) } else { SpPalette::FOCUS_INK }
+        } else if news {
+            if idx == active {
+                p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5),
+                    Color32::from_white_alpha(38));
+            }
+            Color32::from_rgb(220, 222, 223)
         } else if idx == active {
-            if news { p.rect_filled(target, primitives::corner_radius(target.height()*0.5), SpPalette::GREYNEUTRAL_6); }
             SpPalette::GREYNEUTRAL_12
         } else {
             Color32::from_rgb(173, 181, 185)
@@ -1347,7 +1370,8 @@ fn draw_odin_home_tab_row(
         if tab.unread_dot {
             right += addon_gap;
             p.circle_filled(
-                pos2(right + dot_d * 0.5, cy),dot_d * 0.5, Color32::from_rgb(23, 125, 198),
+                pos2(right + dot_d * 0.5, cy), dot_d * 0.5,
+                if news { Color32::from_rgb(26, 159, 255) } else { Color32::from_rgb(23, 125, 198) },
             );
             right += dot_d;
         }
@@ -1358,27 +1382,30 @@ fn draw_odin_home_tab_row(
             let reference = style != HomeTabRowStyle::Legacy && !hit.focused;
             // Match the official idle icon's neutral ink. The real numeric
             // count stays a little lighter for 4.62:1 contrast on the pill.
-            let badge_ink = if reference {
+            let badge_ink = if news {
+                Color32::from_rgb(220, 222, 223)
+            } else if reference {
                 Color32::from_rgb(187, 190, 193)
             } else {
                 Color32::from_rgb(183, 208, 190)
             };
             p.rect_filled(
-                badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(30, 86, 50),
+                badge, primitives::corner_radius(badge_h * 0.5),
+                if news { Color32::from_rgb(35, 108, 57) } else { Color32::from_rgb(30, 86, 50) },
             );
             let icon_center = pos2(badge.left() + badge_pad + 0.5 * badge_icon_w, cy);
             if reference {
                 let icon = Rect::from_center_size(icon_center, vec2(badge_icon_w, badge_icon_w));
                 paint_odin_home_friend_silhouettes(p, icon, Color32::from_rgb(169, 171, 174));
             } else {
-                p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(18.0 * s), badge_ink);
+                p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(badge_icon_w), badge_ink);
             }
             let count_x = badge.left() + badge_pad + badge_icon_w + badge_gap;
             let count_pos =
                 Align2::LEFT_CENTER.anchor_size(pos2(count_x, cy), count.size()).min;
             p.galley(count_pos, count, badge_ink);
         }
-        x += run.content_w + tab_gap;
+        slot_x += slot_w + tab_gap;
     }
     activated
 }
@@ -1452,7 +1479,7 @@ fn draw_lower_tabs(
             input.glyph_family, s, row_style,
         )
     } else if let Some(action) = overflow_home_tabs(ui, &mut bp.focus, visible_tabs, clip,
-        &tab_items, model.active_tab.index(), s, 96.0*s) { action
+        &tab_items, model.active_tab.index(), s, 96.0*s, None) { action
     } else {
         primitives::sp_tab_bar(
             ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
@@ -5064,6 +5091,45 @@ mod tests {
     }
 
     #[test]
+    fn w52t_news_pill_focus_and_active_fill_are_distinct_inside_stable_hit_cells() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let row = Rect::from_min_size(pos2(54.0, 76.0), vec2(1812.0, 90.0));
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(12), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let ctx = egui::Context::default();
+        let mut previous = None;
+        for owned in [false, true] {
+            let mut focus = Focus::default();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = owned.then_some(tabs[0].id);
+                focus.begin(ui, None, false);
+                assert_eq!(draw_odin_home_tab_row(ui, &mut focus, row, row, &tabs, 0,
+                    GlyphFamily::Xbox, 1.5, HomeTabRowStyle::NewsPane), None);
+            });
+            let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
+            assert_eq!(*previous.get_or_insert(hits), hits);
+            assert!((hits[1].left() - hits[0].right() - 2.84).abs() < 0.01);
+            let fill = if owned { Color32::WHITE } else { Color32::from_white_alpha(38) };
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let pill = shapes.iter().find_map(|c| match c {
+                Shape::Rect(r) if r.fill == fill && r.rect.center().distance(hits[0].center()) < 0.01 => Some(r),
+                _ => None,
+            }).expect("active pane pill");
+            assert!((pill.rect.height() - 48.28).abs() < 0.01);
+            assert!(hits[0].contains_rect(pill.rect) && hits[0].height() > pill.rect.height());
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c)
+                if c.fill == Color32::from_rgb(26, 159, 255)
+                    && (c.radius * 2.0 - 14.2).abs() < 0.01)));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == Color32::from_rgb(35, 108, 57)
+                    && (r.rect.height() - 31.24).abs() < 0.01)));
+        }
+    }
+
+    #[test]
     fn w197_news_preview_paints_only_the_visible_art_with_real_nonempty_text() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let clip = Rect::from_min_max(pos2(0.0, 166.0), pos2(1920.0, 1004.0));
@@ -5356,7 +5422,7 @@ mod tests {
             let mut f=Focus::default();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(row.expand(20.)),..Default::default()},|ui|{
                 f.current=Some(tabs[idx].id);f.begin(ui,None,true);
-                assert_eq!(overflow_home_tabs(ui,&mut f,row,row,&tabs,0,1.5,0.),Some(Some(idx)));
+                assert_eq!(overflow_home_tabs(ui,&mut f,row,row,&tabs,0,1.5,0.,None),Some(Some(idx)));
                 assert!(tabs.iter().all(|tab|f.exists(tab.id)));
             });
             out.textures_delta.clear();
