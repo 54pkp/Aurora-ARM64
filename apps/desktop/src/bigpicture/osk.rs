@@ -186,6 +186,8 @@ pub struct OskState {
     local_draft: bool,
     // OS-owned game/Web fields are transactions: Back cancels the entire draft.
     cancel_owner: bool,
+    // Steamworks routes B to the whole request, including on extra pages.
+    steamworks_back: bool,
     pinyin: super::pinyin::Pinyin,
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
@@ -250,6 +252,7 @@ impl Default for OskState {
             pinyin_enabled: false,
             local_draft: false,
             cancel_owner: false,
+            steamworks_back: false,
             pinyin: Default::default(),
             preedit_edit_frame: None,
             shift: false,
@@ -317,6 +320,10 @@ impl OskState {
 
     pub(super) fn game_draft() -> Self {
         Self { cancel_owner: true, ..Self::local_draft() }
+    }
+
+    pub(super) fn steamworks_draft() -> Self {
+        Self { steamworks_back: true, ..Self::game_draft() }
     }
 
     /// A key can be committed on release. A release from the previous field,
@@ -2166,6 +2173,12 @@ pub fn draw_overlay(
     }
     if input.back {
         super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
+        if state.steamworks_back {
+            state.reset_focus();
+            state.discard_presses();
+            state.cancel_confirm();
+            return vec![OverlayAction::Hide];
+        }
         if state.extended_popup_cancel() {
             ui.ctx().request_repaint();
             return Vec::new();
@@ -2510,6 +2523,7 @@ fn draw_panel(
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
     let cancel_owner = state.cancel_owner;
+    let back_to_keyboard = in_steam_extra && !state.steamworks_back;
     let composing = pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing {
         None
@@ -2829,11 +2843,11 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
         x4[7],
-        if in_steam_extra { t!("Back") } else if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
+        if back_to_keyboard { t!("Back") } else if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
         CapStyle::Modifier,
-        if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) } else { KeyOp::Action(OverlayAction::Hide) },
+        if back_to_keyboard { KeyOp::SteamPage(SteamExtraPage::Keyboard) } else { KeyOp::Action(OverlayAction::Hide) },
         None,
         None,
     );
@@ -6087,6 +6101,44 @@ mod tests {
         assert!(render(&mut state, 1.6, OskInput::default()).is_empty());
         assert_eq!(state.focus.current, Some(Symbols.entry_id()));
         assert_eq!((state.active_target, state.caret), (Some(owner), 5));
+    }
+
+    #[test]
+    fn g11_steamworks_extra_pages_cancel_but_abc_keeps_the_draft() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+
+        for page in [Emoji, Symbols] {
+            let ctx = m5_steam_context();
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                theme: OskThemePreset::SteamDeckDefault,
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                key_hover_haptics: false,
+                ..Default::default()
+            }));
+            let mut state = OskState {
+                instant_menus: true, nav_sounds: false, hover_haptics: false, ..OskState::steamworks_draft()
+            };
+            let owner = Id::unique("steamworks-extra-page-owner");
+            state.sync_target(owner, "original");
+            state.set_steam_extra_page(page);
+            let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+            let a_with_rt = OskInput { confirm: true, rt: true, ..Default::default() };
+            assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
+            // ABC changes pages but cannot accept or cancel the field.
+            state.focus.current = Some(Emoji.entry_id());
+            assert!(render(&mut state, 1.2, a_with_rt).is_empty());
+            assert_eq!(state.steam_extra_page, Keyboard);
+            assert_eq!((state.active_target, state.caret), (Some(owner), 8));
+
+            state.set_steam_extra_page(page);
+            assert!(render(&mut state, 1.4, OskInput::default()).is_empty());
+            // Activating the painted B/Cancel cap agrees with hardware Back.
+            state.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 6usize)));
+            assert_eq!(render(&mut state, 1.6, a_with_rt), [OverlayAction::Hide]);
+            state.set_steam_extra_page(page);
+            assert_eq!(render(&mut state, 1.8, OskInput { back: true, rt: true, ..Default::default() }),
+                [OverlayAction::Hide]);
+        }
     }
 
     #[test]

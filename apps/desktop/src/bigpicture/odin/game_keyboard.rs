@@ -426,7 +426,7 @@ impl Editor {
             max_chars,
             original_text: req.existing_text,
         });
-        let mut osk = OskState::game_draft();
+        let mut osk = OskState::steamworks_draft();
         let draft = if !req.floating {
             let text = session.draft().to_string();
             osk.caret = text.chars().count();

@@ -774,11 +774,18 @@ impl Drawer {
         if owner.is_none() {
             super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
         }
-        // A callback-only modal can have no layer keyboard target but its
-        // original text and reply still belong to this exact account/launch.
-        drawer.keyboard_owner = Some(Self::keyboard_epoch(app));
-        drawer.editor = Some(game_keyboard::Editor::for_steamworks(req));
+        drawer.bind_steamworks_editor(req, Self::keyboard_epoch(app));
         Ok(drawer)
+    }
+
+    fn bind_steamworks_editor(&mut self, req: SteamworksTextInputRequest, owner: KeyboardOwner) {
+        // The ordinary warm drawer queues its own opening key when there is
+        // no layer keyboard target. In a callback-only modal (e.g. KWin
+        // without SWAYSOCK), that ToggleOsk would cancel the new editor on
+        // its first frame. The authenticated request is the opening action.
+        self.keys.clear();
+        self.keyboard_owner = Some(owner);
+        self.editor = Some(game_keyboard::Editor::for_steamworks(req));
     }
 
     fn open(
@@ -3622,8 +3629,37 @@ mod tests {
                     existing_text: original.into(), rect: None,
                 };
                 let exact = req.key();
-                let mut drawer = test_steamworks_drawer(req); // no host or OS input
+                let mut drawer = test_drawer(None); // no host or OS input
                 drawer.mapped = mapped;
+                // Model the constructor's callback-only modal with no
+                // SWAYSOCK. The production bind must consume its startup
+                // key, not a later Back edge delivered by the controller.
+                if steamworks_keyboard_owner(&req, false).is_none() {
+                    drawer.warm = true;
+                    drawer.keys.push(Press::ToggleOsk);
+                }
+                let owner = (77, true, 2);
+                drawer.bind_steamworks_editor(req, owner);
+                assert_eq!(drawer.keyboard_owner, Some(owner));
+                assert!(drawer.keys.is_empty());
+                if !floating {
+                    let ctx = Context::default();
+                    ctx.data_mut(|data| data.insert_temp(
+                        egui::Id::unique("aurora_osk_prefs"),
+                        super::super::osk_prefs::OskPreferences::default(),
+                    ));
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(1.0), focused: true, ..Default::default()
+                    };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+                    ctx.run_ui(raw, |ui| {
+                        drawer.editor.as_mut().unwrap().frame(
+                            ui, screen, 1.0, &ui::Theme::default(), 1.0, &mut drawer.keys,
+                        );
+                    }).textures_delta.clear();
+                    assert_eq!(drawer.editor.as_ref().unwrap().label(), Some("text-ready"));
+                }
                 let foreign = [
                     TextRequestKey { app_id: exact.app_id + 1, ..exact.clone() },
                     TextRequestKey { token: "another-launch".into(), ..exact.clone() },
@@ -3646,6 +3682,22 @@ mod tests {
                 assert_eq!(reply.key, exact);
                 assert_eq!((reply.floating, reply.submitted), (floating, false));
                 assert_eq!(reply.text, if floating { "" } else { original });
+                // The production IPC encoder must emit only dismissal, never
+                // the private draft or a replacement value on cancellation.
+                let event = client::ingame::TextInputResult {
+                    app_id: reply.key.app_id, floating: reply.floating, submitted: reply.submitted, text: reply.text,
+                }.into_ipc_event(reply.key.request_id);
+                use client::ipc::protocol::GameEvent;
+                match (floating, event) {
+                    (true, GameEvent::FloatingGamepadTextInputDismissed { request_id }) => {
+                        assert_eq!(request_id, exact.request_id);
+                    }
+                    (false, GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text }) => {
+                        assert_eq!((request_id, app_id), (exact.request_id, exact.app_id));
+                        assert!(!submitted && text.is_empty());
+                    }
+                    _ => panic!("wrong dismissal event"),
+                }
                 assert!(drawer.keys.is_empty() && drawer.editor.is_none());
                 assert!(!drawer.commit_waiting && drawer.pending_commit_draft.is_none());
                 assert!(matches!(drawer.route_edge(Press::B), DrawerEdge::Consumed));
