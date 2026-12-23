@@ -704,3 +704,34 @@ async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() 
         assert_eq!(result, Err(Failure::Timeout));
     }).await;
 }
+
+// D04.11's native staging harness uses the same wire parser as these tests.
+// The private peer validates one actual reload, then expects closure, not a replay.
+pub(in super::super::super) async fn d0411_reload_on_loopback(
+    name: &str, dir: &str, version: &str, values: &Value, emit_import: bool,
+    before_ack: impl FnOnce(), view_active: impl FnOnce() -> bool,
+) -> Result<ReloadWriteReceipt, Failure> {
+    let (mut socket, mut peer) = sockets().await;
+    let server = async {
+        let id = peer.expect("loader/reload_plugin", json!([name])).await;
+        before_ack();
+        peer.answer(id, &Value::Null).await;
+        if emit_import {
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":[name,version]})).await;
+            peer.snapshot(values).await;
+        }
+        peer.closed().await;
+    };
+    let client = async move {
+        let limit = if emit_import { LIMIT_TEST } else { Duration::from_secs(1) };
+        staged_reload_write_on(&mut socket, name, dir, version, limit, view_active).await
+    };
+    let (receipt, ()) = timeout(LIMIT_TEST + Duration::from_secs(2), async {
+        tokio::join!(client, server)
+    }).await.expect("D04.11 isolated Loader exchange stalled");
+    receipt
+}
+
+pub(in super::super::super) async fn d0411_inspect_on_loopback(values: &Value) -> Result<Snapshot, Failure> {
+    timeout(LIMIT_TEST, read(values)).await.map_err(|_| Failure::Timeout)
+}

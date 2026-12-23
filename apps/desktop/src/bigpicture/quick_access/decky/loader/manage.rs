@@ -975,7 +975,7 @@ impl Wire<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in super::super) mod tests;
 
 #[cfg(test)]
 mod stage_inventory_receipt_tests {

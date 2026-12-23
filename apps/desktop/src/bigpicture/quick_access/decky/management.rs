@@ -396,15 +396,25 @@ fn zip_picker_request() -> FilePickerRequest {
 
 impl ZipPicker {
     fn open(mode: ZipPickerMode) -> Option<Self> {
-        let home_root = resolve_home_root()?;
+        Some(Self::open_at(mode, resolve_home_root()?))
+    }
+
+    fn open_at(mode: ZipPickerMode, home_root: PathBuf) -> Self {
         let req = zip_picker_request();
         let entries = list_scoped_entries(&home_root, &home_root, &req);
-        Some(Self {
+        Self {
             mode,
             current_dir: home_root.clone(),
             home_root,
             entries,
-        })
+        }
+    }
+
+    fn select_file(&self, entry: &PickerEntry) -> Option<(PathBuf, ZipPickerMode)> {
+        if entry.is_dir {
+            return None;
+        }
+        validate_scoped_path(&self.home_root, &entry.path).map(|path| (path, self.mode.clone()))
     }
 
     fn navigate_to(&mut self, dir: PathBuf) {
@@ -722,6 +732,104 @@ fn active_app_for(f: &mut Frame<'_>, ctx: &egui::Context) -> Option<model::AppId
                 ))
             })
             .and_then(|(app, _)| app.filter(|&id| id != 0)),
+    }
+}
+
+// Production callers can only construct Live; the isolated source cannot
+// reach a real Home, owner grant store, or Loader socket (even if misconfigured).
+#[derive(Clone)]
+enum StageBackend {
+    Live,
+    #[cfg(test)]
+    Isolated(Option<Arc<tests::D0411Fixture>>),
+}
+
+impl StageBackend {
+    fn available(&self) -> bool {
+        match self {
+            Self::Live => available(),
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.is_some(),
+        }
+    }
+
+    fn zip_lifecycle(&self, _zip: &std::path::Path) -> Option<staging::PluginLifecycle> {
+        match self {
+            Self::Live => staging::PluginLifecycle::default_local(),
+            #[cfg(test)]
+            Self::Isolated(fixture) => {
+                let fixture = fixture.as_ref()?;
+                fixture.accepts_zip(_zip).then(|| fixture.lifecycle())
+            }
+        }
+    }
+
+    fn commit(
+        &self, plan: staging::StagedPlan, owner: Option<u64>,
+    ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
+        match self {
+            Self::Live => plan.commit_witnessed(owner),
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.as_ref()
+                .ok_or(staging::StageError::PreconditionChanged)?.commit(plan, owner),
+        }
+    }
+
+    async fn reload(
+        &self, receipt: &staging::CommitOutcome, _generation: Option<staging::DiskGeneration>,
+        view_active: impl FnOnce() -> bool,
+    ) -> Result<manage::ReloadWriteReceipt, Failure> {
+        match self {
+            Self::Live => manage::staged_reload_write(
+                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, view_active,
+            ).await,
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
+                .reload(receipt, _generation.ok_or(Failure::Session)?, view_active).await,
+        }
+    }
+
+    async fn sync_membership(
+        &self, op: manage::PostCommitSync, receipt: &staging::CommitOutcome,
+    ) -> Result<(), Failure> {
+        match self {
+            Self::Live => manage::sync_after_stage_commit(op, &receipt.plugin_name, &receipt.dir_name).await,
+            // The test seeds its initial package in the same fixture before exercising Upgrade.
+            #[cfg(test)]
+            Self::Isolated(_) => Err(Failure::Session),
+        }
+    }
+
+    fn restore(
+        &self, lifecycle: &staging::PluginLifecycle, receipt: &staging::CommitOutcome,
+        witness: staging::DiskGeneration, owner: Option<u64>,
+    ) -> Result<staging::DiskRecovery, staging::StageError> {
+        match self {
+            Self::Live => lifecycle.restore_failed_disk(receipt, witness, owner),
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.as_ref()
+                .ok_or(staging::StageError::PreconditionChanged)?
+                .restore(lifecycle, receipt, witness, owner),
+        }
+    }
+
+    async fn catalog(
+        &self, active_app: Option<model::AppId>, saved_order: &[String],
+    ) -> (Option<Catalog>, bool) {
+        match self {
+            Self::Live => match (scan_local().await, manage::inspect().await) {
+                (Ok(local), Ok(state)) => (
+                    Some(Catalog::new(local, state, scan_staging().await, saved_order)),
+                    scan_armada_tweaks_active(active_app).await,
+                ),
+                _ => (None, false),
+            },
+            #[cfg(test)]
+            Self::Isolated(fixture) => match fixture {
+                Some(fixture) => (fixture.catalog(saved_order).await, false),
+                None => (None, false),
+            },
+        }
     }
 }
 
@@ -1508,8 +1616,11 @@ impl Management {
         });
     }
 
-    fn launch_stage_zip(&mut self, f: &Frame<'_>, ctx: egui::Context, zip_path: PathBuf, mode: ZipPickerMode) {
-        if self.has_in_flight() || !self.is_open() || !available() {
+    fn launch_stage_zip(
+        &mut self, rt: &tokio::runtime::Handle, ctx: egui::Context,
+        zip_path: PathBuf, mode: ZipPickerMode, backend: StageBackend,
+    ) {
+        if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
         if let ZipPickerMode::Upgrade { plugin_name } = &mode
@@ -1525,12 +1636,12 @@ impl Management {
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
-        let task = f.app._rt.spawn(async move {
-            let reply = if !available() {
+        let task = rt.spawn(async move {
+            let reply = if !backend.available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
                 let res = tokio::task::spawn_blocking(move || {
-                    let lifecycle = staging::PluginLifecycle::default_local()
+                    let lifecycle = backend.zip_lifecycle(&zip_path)
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     match mode {
                         ZipPickerMode::Install => lifecycle.preview_install_zip(&zip_path),
@@ -1669,12 +1780,13 @@ impl Management {
 
     fn launch_stage_commit(
         &mut self,
-        f: &mut Frame<'_>,
         ctx: egui::Context,
         owner: Option<u64>,
         plan: staging::StagedPlan,
+        backend: StageBackend,
+        inputs: impl FnOnce(&egui::Context) -> (tokio::runtime::Handle, Option<model::AppId>, Vec<String>),
     ) {
-        if self.has_in_flight() || !self.is_open() || !available() {
+        if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
         let (locked, operation) = {
@@ -1693,13 +1805,12 @@ impl Management {
         self.suppress = true;
         self.catalog = None;
         self.list = None;
-        let active_app = active_app_for(f, &ctx);
-        let saved_order = f.app.prefs.decky_plugin_order.clone();
+        let (rt, active_app, saved_order) = inputs(&ctx);
         let (tx, rx) = mpsc::channel();
         let stage_view = Arc::new(AtomicBool::new(true));
         self.stage_view = Some(stage_view.clone());
-        let task = f.app._rt.spawn(async move {
-            let reply = if !available() || !stage_view.load(Ordering::Acquire) {
+        let task = rt.spawn(async move {
+            let reply = if !backend.available() || !stage_view.load(Ordering::Acquire) {
                 StageReply::Committed {
                     operation,
                     result: Err(staging::StageError::PreconditionChanged),
@@ -1711,7 +1822,8 @@ impl Management {
                 let lifecycle = plan.lifecycle();
                 // Never detach a blocking rename on timeout: retain its receipt so
                 // failed activation can be compensated without replaying any RPC.
-                let commit = tokio::task::spawn_blocking(move || plan.commit_witnessed(owner));
+                let commit_backend = backend.clone();
+                let commit = tokio::task::spawn_blocking(move || commit_backend.commit(plan, owner));
                 match commit.await {
                     Ok(committed) => {
                         let (result, generation) = match committed {
@@ -1720,7 +1832,7 @@ impl Management {
                         };
                         let mut reload_receipt = None;
                         let sync_error = if let Ok(outcome) = &result {
-                            if !available() || !stage_view.load(Ordering::Acquire) {
+                            if !backend.available() || !stage_view.load(Ordering::Acquire) {
                                 Some(Failure::Session)
                             } else if operation != staging::Operation::Uninstall
                                 && (outcome.active.root || plugin_is_quarantined(&outcome.plugin_name))
@@ -1733,9 +1845,8 @@ impl Management {
                             } else {
                                 let sync = match operation {
                                     staging::Operation::Upgrade | staging::Operation::Rollback =>
-                                        manage::staged_reload_write(
-                                            &outcome.plugin_name, &outcome.dir_name, &outcome.active.version,
-                                            || available() && stage_view.load(Ordering::Acquire),
+                                        backend.reload(outcome, generation, ||
+                                            backend.available() && stage_view.load(Ordering::Acquire),
                                         ).await.map(|receipt| reload_receipt = Some(receipt)),
                                     staging::Operation::Install | staging::Operation::Uninstall => {
                                         let op = if operation == staging::Operation::Install {
@@ -1743,7 +1854,7 @@ impl Management {
                                         } else {
                                             manage::PostCommitSync::Uninstall
                                         };
-                                        manage::sync_after_stage_commit(op, &outcome.plugin_name, &outcome.dir_name).await
+                                        backend.sync_membership(op, outcome).await
                                     }
                                 };
                                 sync.err()
@@ -1755,21 +1866,16 @@ impl Management {
                             let receipt = outcome.clone();
                             // Preserve disk-only compensation on errors. A timeout or an
                             // ambiguous readback is not evidence of a dead backend.
+                            let restore_backend = backend.clone();
                             let disk = tokio::task::spawn_blocking(move ||
-                                lifecycle.restore_failed_disk(&receipt, witness, owner)
+                                restore_backend.restore(&lifecycle, &receipt, witness, owner)
                             ).await.ok().and_then(Result::ok).unwrap_or(staging::DiskRecovery::Unconfirmed);
                             Some((disk, failure))
                         } else { None };
-                        let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !available() {
+                        let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !backend.available() {
                             (None, false)
                         } else {
-                            match (scan_local().await, manage::inspect().await) {
-                                (Ok(local), Ok(state)) => (
-                                    Some(Catalog::new(local, state, scan_staging().await, &saved_order)),
-                                    scan_armada_tweaks_active(active_app).await,
-                                ),
-                                _ => (None, false),
-                            }
+                            backend.catalog(active_app, &saved_order).await
                         };
                         match (recovery, reload_receipt) {
                             (Some((disk, failure)), _) => StageReply::UpgradeRecovery {
@@ -2121,7 +2227,10 @@ impl Management {
                 }
                 controls::Decision::Confirm => {
                     let review = self.stage_review.take()?;
-                    self.launch_stage_commit(f, ctx, owner, review.plan);
+                    self.launch_stage_commit(ctx, owner, review.plan, StageBackend::Live, |ctx| {
+                        let active_app = active_app_for(f, ctx);
+                        (f.app._rt.handle().clone(), active_app, f.app.prefs.decky_plugin_order.clone())
+                    });
                     Some(Navigation::Focus(BACK))
                 }
             };
@@ -2205,8 +2314,8 @@ impl Management {
                     {
                         if entry.is_dir {
                             next_dir = Some(entry.path.clone());
-                        } else if let Some(canonical) = validate_scoped_path(&picker.home_root, &entry.path) {
-                            picked = Some((canonical, picker.mode.clone()));
+                        } else if let Some(selection) = picker.select_file(entry) {
+                            picked = Some(selection);
                         }
                     }
                 }
@@ -2220,7 +2329,7 @@ impl Management {
                 return Some(Navigation::Focus(BACK));
             }
             if let Some((zip_path, mode)) = picked {
-                self.launch_stage_zip(f, ctx, zip_path, mode);
+                self.launch_stage_zip(f.app._rt.handle(), ctx, zip_path, mode, StageBackend::Live);
                 return Some(Navigation::Focus(BACK));
             }
             return None;
