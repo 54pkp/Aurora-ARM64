@@ -117,3 +117,26 @@ configuration read, renderer switch, or new production prompt is wired;
 existing behavior and the false release latch are unchanged. P06b remains
 blocked on the trusted provider, dedicated native decision and isolated
 entry-point evidence.
+
+
+## Wave52-AA: verify prepared inputs before reading content
+
+The cfg(test) contract now models **preflight -> content admission ->
+delivery**. An approved one-shot starts only one preflight. The isolated
+provider receives only AppID, then returns its independently observed scope
+and a closure bound to that prepared input. If the scope is missing or
+wrong, or the live owner/game/view/incarnations or monotonic TTL no longer
+match after preflight, the closure is not called. A lost or failed attempt
+cannot be replayed. After reading, require independently observed continuity
+and check the live context and deadline again before delivery.
+
+This proves zero fixture preflights without approval and zero fixture
+content reads on bad preparation. It does not prove real descriptor
+provenance, serialization, or that a production denial causes zero I/O.
+The production prerequisites remain a verified local target incarnation,
+one coherent trusted factory/override generation bound to the actual opened
+descriptors (including authoritative absence), and the dedicated native
+read-only disclosure. A name/version/disabled tuple, standalone pathname
+metadata and generic native approval are not those proofs. Do not change
+the release latch, strict/default policy, or the renderer; P06b.02-.06
+remain BLOCKED. A projected read never proves sysmem/GMEM apply.

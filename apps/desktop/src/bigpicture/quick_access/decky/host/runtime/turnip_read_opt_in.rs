@@ -57,6 +57,13 @@ struct Readback {
     projected: Value,
 }
 
+// The preflight must establish its own scope without reading config content.
+// The closure represents the exact prepared inputs, not a second path lookup.
+struct PreparedRead<F> {
+    observed: ReadScope,
+    read: F,
+}
+
 struct AcquiredRead {
     key: Key,
     readback: Option<Readback>,
@@ -118,6 +125,7 @@ enum Phase {
     Idle,
     Reviewed(Review),
     Approved(Review, Instant),
+    Preparing(Review, Instant),
     Reading(Review, Instant),
     Spent,
 }
@@ -154,8 +162,8 @@ impl OptIn {
         true
     }
 
-    // Call immediately before the local selector read, not when enqueuing it.
-    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<NonZeroU32> {
+    // One-shot preflight; output only the vetted AppID, never its expected proof.
+    fn prepare_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<NonZeroU32> {
         let Phase::Approved(review, decided) = self.0 else { return None };
         if review.key != key {
             return None;
@@ -164,19 +172,51 @@ impl OptIn {
         if now < decided || !review.accepts(live, now) {
             return None;
         }
-        self.0 = Phase::Reading(review, now);
+        self.0 = Phase::Preparing(review, now);
         Some(review.scope.read.appid)
     }
 
-    // Reference wiring for an isolated provider fixture, not a worker or a
-    // real reader. Only the game goes to acquisition; it must supply its own
-    // evidence rather than being handed the expected target and revision.
-    fn acquire(
+    // Independently prepared scope must match *before* consuming config bytes.
+    // Re-sample the host and clock after preflight, not just at enqueue/delivery.
+    fn admit_content_read(
+        &mut self, key: Key, observed: ReadScope, live: &Live<'_>, now: Instant,
+    ) -> bool {
+        let Phase::Preparing(review, started) = self.0 else { return false };
+        if review.key != key {
+            return false;
+        }
+        self.0 = Phase::Spent;
+        if now < started || !review.accepts(live, now) || observed != review.scope.read {
+            return false;
+        }
+        self.0 = Phase::Reading(review, now);
+        true
+    }
+
+    // Test wiring only; this does not create a trusted metadata provider or
+    // serialize real descriptor acquisition with the production host lock.
+    fn acquire<'a, F>(
         &mut self, key: Key, live: &Live<'_>, now: Instant,
-        read: impl FnOnce(NonZeroU32) -> Option<Readback>,
-    ) -> Option<AcquiredRead> {
-        let appid = self.take_read(key, live, now)?;
-        Some(AcquiredRead { key, readback: read(appid) })
+        prepare: impl FnOnce(NonZeroU32) -> Option<PreparedRead<F>>,
+        live_at_read: impl FnOnce() -> (Live<'a>, Instant),
+    ) -> Option<AcquiredRead>
+    where F: FnOnce() -> Option<(ReadScope, Value)>,
+    {
+        let appid = self.prepare_read(key, live, now)?;
+        let Some(PreparedRead { observed, read }) = prepare(appid) else {
+            self.cancel();
+            return None;
+        };
+        let (current, at_read) = live_at_read();
+        if !self.admit_content_read(key, observed, &current, at_read) {
+            return None;
+        }
+        let readback = read().map(|(after, projected)| Readback {
+            before: observed,
+            after,
+            projected,
+        });
+        Some(AcquiredRead { key, readback })
     }
 
     fn deliver(&mut self, acquired: AcquiredRead, live: &Live<'_>, now: Instant) -> Option<Value> {
@@ -202,6 +242,14 @@ impl OptIn {
 
     fn cancel(&mut self) {
         self.0 = Phase::Spent;
+    }
+
+    // For positive lifecycle cases with a known-good synthetic observation.
+    fn admit_fixture_read(
+        &mut self, key: Key, live: &Live<'_>, now: Instant,
+    ) -> Option<NonZeroU32> {
+        let appid = self.prepare_read(key, live, now)?;
+        self.admit_content_read(key, read_scope(appid.get()), live, now).then_some(appid)
     }
 }
 
@@ -274,15 +322,15 @@ fn turnip_opt_in_default_no_native_proof_and_wrong_sheet_do_not_admit_io() {
     let now = Instant::now();
     let mut broker = OptIn::default();
     assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
-    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
 
     let mut broker = reviewed(now);
-    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
     let wrong_sheet = Key { sheet: id(9), ..key() };
     assert!(!broker.decide(wrong_sheet, NativeChoice::AllowOnce, &live(), now));
     assert!(!broker.decide(key(), NativeChoice::Deny, &live(), now));
     assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
-    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
     assert_eq!(broker.review(key(), &live(), &read(), now), None);
 }
 
@@ -304,7 +352,7 @@ fn turnip_opt_in_rejects_write_legacy_wrong_target_and_client_scope() {
     let mut missing = read();
     missing.as_object_mut().unwrap().remove("legacy");
     assert!(broker.review(key(), &live(), &missing, now).is_none());
-    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
 }
 
 #[test]
@@ -330,12 +378,12 @@ fn turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases() {
         }
         let mut pending = reviewed(now);
         assert!(!pending.decide(key(), NativeChoice::AllowOnce, &changed, now));
-        assert_eq!(pending.take_read(key(), &live(), now), None);
+        assert_eq!(pending.admit_fixture_read(key(), &live(), now), None);
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &changed, now), None);
-        assert_eq!(broker.take_read(key(), &live(), now), None);
+        assert_eq!(broker.admit_fixture_read(key(), &changed, now), None);
+        assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
         assert!(broker.finish(key(), &changed, now, readback(42)).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
@@ -347,15 +395,15 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
     let deadline = now + TTL;
     let mut broker = reviewed(now);
     assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), deadline));
-    assert_eq!(approved(now).take_read(key(), &live(), deadline), None);
+    assert_eq!(approved(now).admit_fixture_read(key(), &live(), deadline), None);
 
     let mut not_started = approved(now);
     not_started.cancel();
-    assert_eq!(not_started.take_read(key(), &live(), now), None);
+    assert_eq!(not_started.admit_fixture_read(key(), &live(), now), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
-    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
     assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), readback(42)), Some(selector()));
     assert_eq!(broker.finish(key(), &live(), now, readback(42)), None);
     for (when, cancel, result) in [
@@ -365,7 +413,7 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
         (now, false, None),
     ] {
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
         if cancel { broker.cancel(); }
         assert!(broker.finish(key(), &live(), when, result).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
@@ -380,7 +428,7 @@ fn turnip_opt_in_rejects_wrong_read_provenance_even_if_live_scope_and_app_match(
         ReadScope { target: id(13), ..read_scope(42) },
     ] {
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        assert_eq!(broker.admit_fixture_read(key(), &live(), now), Some(app(42)));
         let wrong = Readback { before: observed, after: observed, projected: selector() };
         assert!(broker.finish(key(), &live(), now, Some(wrong)).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
@@ -414,11 +462,11 @@ fn turnip_opt_in_rejects_clock_reversals_without_restoring_used_review() {
 
     let mut broker = reviewed(now);
     assert!(broker.decide(key(), NativeChoice::AllowOnce, &live(), later));
-    assert_eq!(broker.take_read(key(), &live(), now), None);
-    assert_eq!(broker.take_read(key(), &live(), later), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(key(), &live(), later), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), later), Some(app(42)));
+    assert_eq!(broker.admit_fixture_read(key(), &live(), later), Some(app(42)));
     assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     assert!(broker.finish(key(), &live(), later, readback(42)).is_none());
 }
@@ -436,13 +484,19 @@ fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
     for foreign in foreign_keys {
         assert!(!broker.decide(foreign, NativeChoice::AllowOnce, &live(), now));
     }
-    assert_eq!(broker.take_read(expected, &live(), now), None);
+    assert_eq!(broker.admit_fixture_read(expected, &live(), now), None);
     assert!(broker.decide(expected, NativeChoice::AllowOnce, &live(), now));
 
     for foreign in foreign_keys {
-        assert_eq!(broker.take_read(foreign, &live(), now), None);
+        assert_eq!(broker.admit_fixture_read(foreign, &live(), now), None);
     }
-    assert_eq!(broker.take_read(expected, &live(), now), Some(app(42)));
+    assert_eq!(broker.prepare_read(expected, &live(), now), Some(app(42)));
+    assert_eq!(broker.prepare_read(expected, &live(), now), None);
+    for foreign in foreign_keys {
+        assert!(!broker.admit_content_read(foreign, read_scope(42), &live(), now));
+    }
+    assert!(broker.admit_content_read(expected, read_scope(42), &live(), now));
+    assert!(!broker.admit_content_read(expected, read_scope(42), &live(), now));
     for foreign in foreign_keys {
         assert_eq!(broker.finish(foreign, &live(), now, readback(42)), None);
     }
@@ -454,39 +508,83 @@ fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
 #[test]
 fn turnip_fixture_provider_is_not_called_before_review_or_after_revocation() {
     let now = Instant::now();
-    let no_io = |_| panic!("unapproved fixture acquisition");
-    assert!(OptIn::default().acquire(key(), &live(), now, no_io).is_none());
+    let no_io = |_| -> Option<PreparedRead<fn() -> Option<(ReadScope, Value)>>> {
+        panic!("unapproved fixture preflight")
+    };
+    let sample = || panic!("unapproved fixture read admission");
+    assert!(OptIn::default().acquire(key(), &live(), now, no_io, sample).is_none());
     let mut denied = reviewed(now);
     assert!(!denied.decide(key(), NativeChoice::Deny, &live(), now));
-    assert!(denied.acquire(key(), &live(), now, no_io).is_none());
+    assert!(denied.acquire(key(), &live(), now, no_io, sample).is_none());
     let changed = Live { owner: Some(id(99)), ..live() };
-    assert!(approved(now).acquire(key(), &changed, now, no_io).is_none());
-    assert!(approved(now).acquire(key(), &live(), now + TTL, no_io).is_none());
+    assert!(approved(now).acquire(key(), &changed, now, no_io, sample).is_none());
+    assert!(approved(now).acquire(key(), &live(), now + TTL, no_io, sample).is_none());
     let mut canceled = approved(now);
     canceled.cancel();
-    assert!(canceled.acquire(key(), &live(), now, no_io).is_none());
+    assert!(canceled.acquire(key(), &live(), now, no_io, sample).is_none());
+}
+
+#[test]
+fn turnip_fixture_rejects_unbound_inputs_before_content_read() {
+    let now = Instant::now();
+    let expected = read_scope(42);
+    let no_read = || -> Option<(ReadScope, Value)> { panic!("unbound content read") };
+    for (observed, current, at_read) in [
+        (read_scope(43), live(), now),
+        (ReadScope { target: id(19), ..expected }, live(), now),
+        (ReadScope { config_revision: id(12), ..expected }, live(), now),
+        (expected, Live { context_gen: id(99), ..live() }, now),
+        (expected, live(), now + TTL),
+        (expected, live(), now.checked_sub(Duration::from_millis(1)).unwrap()),
+    ] {
+        let mut broker = approved(now);
+        assert!(broker.acquire(
+            key(), &live(), now,
+            |appid| {
+                assert_eq!(appid, app(42));
+                Some(PreparedRead { observed, read: no_read })
+            },
+            || (current, at_read),
+        ).is_none());
+        assert!(broker.admit_fixture_read(key(), &live(), now).is_none());
+    }
+    let mut broker = approved(now);
+    assert!(broker.acquire::<fn() -> Option<(ReadScope, Value)>>(
+        key(), &live(), now, |_| None, || panic!("no prepared source"),
+    ).is_none());
+    assert!(broker.admit_fixture_read(key(), &live(), now).is_none());
+
+    let mut broker = approved(now);
+    assert_eq!(broker.prepare_read(key(), &live(), now), Some(app(42)));
+    broker.cancel();
+    assert!(!broker.admit_content_read(key(), expected, &live(), now));
+    assert!(broker.admit_fixture_read(key(), &live(), now).is_none());
 }
 
 #[test]
 fn turnip_fixture_provider_admits_once_and_requires_coherent_acquisition() {
     let now = Instant::now();
     let expected = read_scope(42);
-    let shifted = ReadScope { config_revision: id(12), ..expected };
-    for (readback, context_changed, ok) in [
-        (readback(42), false, true),
-        (readback(42), true, false),
+    let changed = ReadScope { config_revision: id(12), ..expected };
+    for (after, context_changed, ok) in [
+        (Some(expected), false, true),
+        (Some(expected), true, false),
         (None, false, false),
-        (Some(Readback { before: expected, after: shifted, projected: selector() }), false, false),
-        (Some(Readback { before: shifted, after: expected, projected: selector() }), false, false),
+        (Some(changed), false, false),
     ] {
         let mut broker = approved(now);
         let completed = broker.acquire(key(), &live(), now, |appid| {
             assert_eq!(appid, app(42));
-            readback
-        }).expect("exact native review admits one fixture read");
-        assert!(broker.acquire(key(), &live(), now, |_| panic!("replay")).is_none());
+            Some(PreparedRead {
+                observed: expected,
+                read: move || after.map(|observed| (observed, selector())),
+            })
+        }, || (live(), now)).expect("exact native review admits one fixture read");
+        assert!(broker.acquire::<fn() -> Option<(ReadScope, Value)>>(
+            key(), &live(), now, |_| panic!("replay"), || panic!("replay"),
+        ).is_none());
         let scope = if context_changed { Live { view_gen: id(99), ..live() } } else { live() };
         assert_eq!(broker.deliver(completed, &scope, now), ok.then(selector));
-        assert!(broker.finish(key(), &live(), now, self::readback(42)).is_none());
+        assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
 }
