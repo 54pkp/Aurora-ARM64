@@ -91,7 +91,7 @@ const LAUNCHER_REMAINING: &[RailEntry] = &[
     Live(host::INTERFACE),
     Unavailable("Music"),
     Unavailable("Broadcast"),
-    Unavailable("Voice"),
+    Live(host::VOICE_READOUT),
 ];
 
 impl RailEntry {
@@ -323,7 +323,7 @@ mod tests {
         ]);
         let mut live: Vec<_> = entries.iter().filter_map(|e| e.section()).collect();
         live.sort_unstable();
-        assert_eq!(live, (0..host::sections().len()).collect::<Vec<_>>());
+        assert_eq!(live, (0..host::sections().len()).chain([host::VOICE_READOUT]).collect::<Vec<_>>());
 
         for scale in [1.0, 1.25, 1.5] {
             // Normalized CSS geometry; the production input floor remains
@@ -1383,6 +1383,7 @@ mod categories {
                 FAMILY_READOUT => C::Family,
                 REMOTE_READOUT => C::RemotePlay,
                 STORE_SETTINGS => C::Store,
+                VOICE_READOUT => C::Voice,
                 _ => C::General,
             }
         }
@@ -1422,22 +1423,24 @@ mod categories {
 
         pub(in crate::bigpicture::settings) fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
             let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
+            let steam_launcher = steam_skin && !bp.in_game();
             match bp.settings.section {
                 DOWNLOADS => downloads::downloads_rows(f, flags),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
                 LIBRARY => account::library_rows(bp, f, flags),
                 FRIENDS_CHAT => account::friends_chat_rows(flags),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
-                INTERFACE => account::interface_rows(f, flags),
+                INTERFACE => account::interface_rows(bp, f, flags, steam_launcher),
                 CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
-                STORE_SETTINGS => account::store_rows(bp, f),
+                STORE_SETTINGS => account::store_rows(bp, f, steam_launcher),
+                VOICE_READOUT if steam_launcher => super::readout::voice_rows(),
                 NOTIFICATIONS => notifications::notification_rows(bp, flags),
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),
                 APPEARANCE => notifications::appearance_rows(bp, f, ctx),
-                ACCOUNT => account::account_rows(bp, f, flags),
+                ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
@@ -1474,6 +1477,10 @@ mod categories {
                     inventory.insert(at + 1 + offset, panel_button(panel_entry(panel), icon, panel_title(panel), Act::OpenControllerPanel(panel)));
                 }
                 return inventory;
+            }
+            if bp.settings.section == DISPLAY && !bp.in_game() {
+                super::readout::insert_display_color_entry(&mut rows);
+                return rows;
             }
             if bp.settings.section == BLUETOOTH {
                 rows.insert(0, Row::Button {
@@ -1592,9 +1599,9 @@ mod categories {
             let mut list = sections();
             if semantic_rows {
                 list.push((icons::MONITOR, t!("Remote Play")));
-            } else if bp.settings.section == REMOTE_READOUT {
-                // The notice was visible, then the launcher/skin scope changed: don't
-                // leave a hidden remote slot or a stale detail ID owning input.
+                list.push((icons::SPEAKER_HIGH, t!("Voice")));
+            } else if matches!(bp.settings.section, REMOTE_READOUT | VOICE_READOUT) {
+                // A launcher-only notice was visible; clear its stale focus on scope loss.
                 bp.settings.section = if steam_skin { FAMILY_READOUT } else { GENERAL };
                 bp.focus.current = Some(nav_id(bp.settings.section));
                 bp.settings.last_focus = None;
@@ -1672,6 +1679,142 @@ mod categories {
     }
 }
 
+// Local projections for unrecorded routes; no official geometry is inferred.
+mod readout {
+    use super::host::*;
+
+    const COLOR_ENTRY: &str = "disp-color-readout";
+    const COLOR_BACK: &str = "disp-color-readout-back";
+
+    pub(super) fn voice_rows() -> Vec<Row> {
+        // TC-7 bucket 3: device mixer presence does not prove a voice backend.
+        vec![Row::Info { label: t!("Voice").into(), value: t!("Unavailable").into() }]
+    }
+
+    fn color_scope(settings: bool, steam: bool, launcher: bool, section: usize) -> bool {
+        settings && steam && launcher && section == DISPLAY
+    }
+
+    fn color_scope_for(bp: &BigPicture) -> bool {
+        color_scope(bp.page() == Page::Settings, bp.is_steam_skin(), !bp.in_game(), bp.settings.section)
+    }
+
+    pub(super) fn display_color_open(bp: &BigPicture) -> bool {
+        bp.settings.display_color_readout_parent.is_some() && color_scope_for(bp)
+    }
+
+    fn focus_color_row(bp: &mut BigPicture, key: &'static str) {
+        let id = Id::unique(("bp-set-row", DISPLAY, key));
+        bp.focus.redirect_direction(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = None;
+        bp.settings.root_row_ids.clear();
+        bp.settings.root_rendered = false;
+        bp.settings.pending_step = None;
+        bp.settings.choice_ids.clear();
+        bp.settings.choice_can_step_left.clear();
+        bp.settings.rows_paused = None;
+    }
+
+    pub(super) fn insert_display_color_entry(rows: &mut Vec<Row>) {
+        // Preserve the existing color disclosure/actions and their relative order.
+        let pos = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE))
+            .map_or_else(|| rows.iter().position(display_color_group_member).unwrap_or(rows.len()), |i| i + 1);
+        rows.insert(pos, action_row(COLOR_ENTRY, icons::PAINT,
+            &format!("{} · {}", t!("Display colors"), t!("Read-only")), act(|bp, _, ctx| {
+            if color_scope_for(bp) && !display_color_open(bp) && !settings_dropdown_open(bp) {
+                let sc = bp.scroller("rows");
+                let parent = (sc.pos, sc.target);
+                sc.pos = 0.0;
+                sc.target = 0.0;
+                bp.settings.display_color_readout_parent = Some(parent);
+                bp.settings.display_color_readout_focus_pending = true;
+                ctx.request_repaint();
+            }
+        })));
+    }
+
+    impl SettingsPageLayout {
+        pub(in crate::bigpicture::settings) fn close_display_color_readout(bp: &mut BigPicture) -> bool {
+            if !display_color_open(bp) { return false; }
+            let (pos, target) = bp.settings.display_color_readout_parent.take().unwrap();
+            let sc = bp.scroller("rows");
+            sc.pos = pos;
+            sc.target = target;
+            bp.settings.display_color_readout_focus_pending = true;
+            true
+        }
+    }
+
+    pub(super) fn apply_display_color_transition(bp: &mut BigPicture) -> bool {
+        // Focus::end may discard an ID not registered in the old frame, so
+        // apply the new semantic target during the new frame's registration.
+        if !std::mem::take(&mut bp.settings.display_color_readout_focus_pending) || !color_scope_for(bp) {
+            return false;
+        }
+        let key = if display_color_open(bp) { COLOR_BACK } else { COLOR_ENTRY };
+        focus_color_row(bp, key);
+        true
+    }
+
+    fn color_values(settings: Option<color_pass::DisplayColorSettings>) -> Vec<Row> {
+        let info = |label: &str, value: String| Row::Info { label: label.into(), value };
+        let temp = settings.map_or_else(|| t!("Unknown").into(), |s| format!("{}K", s.temperature_k));
+        let vibrancy = settings.map_or_else(|| t!("Unknown").into(), |s| format!("{:.2}×", s.vibrancy));
+        vec![
+            info(t!("Display colors"), t!("Read-only").into()),
+            info(t!("Color temperature"), temp),
+            // This is Aurora's configured Rec.709 multiplier, not a Steam
+            // notch, measured panel saturation, or claim it is applied in HDR.
+            info(t!("Color vibrancy"), vibrancy),
+        ]
+    }
+
+    pub(super) fn display_color_view(settings: &SettingsState) -> Vec<Row> {
+        let mut rows = vec![action_row(COLOR_BACK, icons::CARET_LEFT, t!("Back"), act(|bp, _, ctx| {
+            if SettingsPageLayout::close_display_color_readout(bp) {
+                ctx.request_repaint();
+            }
+        }))];
+        // Read the existing provider's in-memory configuration only. No load,
+        // edit, compositor/device probe, reset, preview transform or persistence.
+        rows.extend(color_values(settings.color_loaded.then(|| settings.color_settings().sanitized())));
+        rows
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn display_color_readout_only_routes_in_launcher_display_and_echoes_real_values() {
+            assert!(color_scope(true, true, true, DISPLAY));
+            for (page, steam, launcher, section) in [
+                (false, true, true, DISPLAY), (true, false, true, DISPLAY),
+                (true, true, false, DISPLAY), (true, true, true, AUDIO),
+            ] {
+                assert!(!color_scope(page, steam, launcher, section));
+            }
+            let mut colors = color_pass::DisplayColorSettings::default();
+            colors.set_temperature_k(4200);
+            colors.set_vibrancy(1.37);
+            let rows = color_values(Some(colors));
+            assert!(matches!(&rows[1], Row::Info { value, .. } if value == "4200K"));
+            assert!(matches!(&rows[2], Row::Info { value, .. } if value == "1.37×"));
+            assert!(matches!(&color_values(None)[2], Row::Info { value, .. } if value == t!("Unknown")));
+            assert!(voice_rows().iter().all(|row| matches!(row, Row::Info { .. })));
+        }
+
+        #[test]
+        fn default_readout_has_only_a_navigation_back_action_and_voice_has_no_action() {
+            let rows = display_color_view(&SettingsState::default());
+            assert!(matches!(&rows[0], Row::Button { key, .. } if key == COLOR_BACK));
+            assert!(rows[1..].iter().all(|row| matches!(row, Row::Info { .. })));
+            assert!(matches!(&voice_rows()[0], Row::Info { value, .. } if value == t!("Unavailable")));
+        }
+    }
+}
+
 // Both skins share focus, title, activation and scroll orchestration after modal dispatch.
 mod columns {
     use super::host::*;
@@ -1699,15 +1842,16 @@ mod columns {
                 gap3::restore_legacy_focus(bp);
                 gap18_inventory::restore_flat(bp);
             }
+            let restoring_color_focus = steam_skin && super::readout::apply_display_color_transition(bp);
             let semantic_rows = gap1a::has_semantic_rows(steam_skin, steam_launcher);
             let list = SettingsPageLayout::active_sections(bp, semantic_rows, steam_skin);
             let cur = bp.focus.current;
             // begin() has already taken its geometric step. Use the registered
             // pre-step item, not a tentative top-bar/same-column neighbour.
-            let source = bp.focus.direction_source().map(|(id, _)| id);
+            let source = if restoring_color_focus { None } else { bp.focus.direction_source().map(|(id, _)| id) };
             let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
-            let dir = bp.focus.last_dir;
+            let dir = if restoring_color_focus { None } else { bp.focus.last_dir };
             let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx());
 
             let root_owns_input = steam_skin && !skin_overlay
@@ -1763,6 +1907,7 @@ mod columns {
                 gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay);
 
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
+            let color_readout = steam_skin && super::readout::display_color_open(bp);
             let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
             let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
             let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
@@ -1789,6 +1934,7 @@ mod columns {
                     CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
                     CONTROLLER if controller_calibration_active(bp) => panel_title(current_controller_panel(bp).unwrap()),
                     CONTROLLER if bp.settings.gap18_advanced_parent.is_some() => gap18_inventory::title(),
+                    DISPLAY if color_readout => t!("Display colors"),
                     OVERLAY => t!("In Game"),
                     SECURITY if gap19_security => t!("Security|gap19-title"),
                     APPEARANCE => t!("Customization"),
@@ -1827,15 +1973,23 @@ mod columns {
             };
             let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
                 && reference.is_some();
-            let mut list_rows = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
-            if display_pane {
-                gap4_display_order(&mut list_rows);
-            }
+            // Never execute the ordinary Display builder (dock/panel probes and
+            // actionable edits) while the read-only color view owns the pane.
+            let mut list_rows = if color_readout {
+                super::readout::display_color_view(&bp.settings)
+            } else {
+                let mut root = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
+                if display_pane {
+                    gap4_display_order(&mut root);
+                }
+                root
+            };
             let security_more_id = Id::unique("bp-w201-security-local-options");
             let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
             let security_grouped = gap19_security && security::project(&mut list_rows, security_more_open, w201_security_role);
             let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, steam_skin, steam_launcher, gap7_screen, gap2, reference);
-            let mut list_rows = Self::settings_rows_for_skin(bp, list_rows, steam_skin);
+            let mut list_rows = if color_readout { list_rows }
+                else { Self::settings_rows_for_skin(bp, list_rows, steam_skin) };
             if order_downloads {
                 list_rows.sort_by_key(|r| crate::bigpicture::gap8::download_rank(gap8_download_key(r)));
             }
@@ -2048,6 +2202,8 @@ mod page_session {
             self.storage_return_expected = None;
             self.bluetooth_overview_parent = None;
             self.bluetooth_transition_focus = None;
+            self.display_color_readout_parent = None;
+            self.display_color_readout_focus_pending = false;
             self.controller_hub = None;
             self.gap18_advanced_parent = None;
             self.controller_calibration_parent = None;
@@ -2092,7 +2248,7 @@ mod page_session {
             let Some(id) = bp.focus.current.or(bp.settings.last_focus) else {
                 return false;
             };
-            if crate::bigpicture::is_bar_id(id) || (0..=REMOTE_READOUT).any(|i| id == nav_id(i)) {
+            if crate::bigpicture::is_bar_id(id) || (0..=VOICE_READOUT).any(|i| id == nav_id(i)) {
                 return false;
             }
             Self::focus_current_section_rail(bp);
@@ -2169,6 +2325,9 @@ mod page_session {
                 }
             } else {
                 bp.settings.reset_themes_navigation();
+            }
+            if bp.settings.display_color_readout_parent.is_some() && !super::readout::display_color_open(bp) {
+                bp.settings.display_color_readout_parent = None;
             }
             if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
                 bp.settings.bt_scan = None;

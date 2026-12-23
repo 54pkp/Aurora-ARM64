@@ -323,11 +323,26 @@ pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> 
     ]
 }
 
-pub(super) fn interface_rows(f: &mut Frame, flags: AppFlags) -> Vec<Row> {
-    local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll).into()
+pub(super) fn interface_rows(bp: &BigPicture, f: &Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
+    let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
+        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
+    if !steam_launcher {
+        return vec![scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling];
+    }
+    // The existing startup preference has the same action as General. On the
+    // handheld launcher the startup mode is fixed, so there is no fake toggle.
+    let startup = if client::STANDALONE_ARM {
+        Row::Info {
+            label: t!("Start Aurora in Big Picture").into(),
+            value: t!("The handheld launcher always starts in Big Picture.").into(),
+        }
+    } else {
+        startup_big_picture_row(bp, f)
+    };
+    vec![language, startup, scale, animations, navigation_sounds, scroll_speed, smooth_scrolling]
 }
 
-pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
+pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: bool) -> Vec<Row> {
     let restricted = family_pin::RestrictedSurface::Store;
     if bp.is_surface_pin_restricted(restricted) {
         return vec![action_row("store-settings-unlock", icons::SHIELD, t!("Restricted by Family View PIN"),
@@ -335,14 +350,29 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
     }
     let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_descriptor_rows());
     match entries {
-        Some(entries) => entries.into_iter().map(|(id, label, on)| toggle(
-            format!("store-content-{id}"), &i18n::tr_dyn(label),
-            t!("Allow this kind of content in the Aurora store."), on,
-            act(move |bp, f, _| {
-                if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
-                    crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
-                }
-            }))).collect(),
+        Some(entries) => {
+            let mut rows: Vec<Row> = entries.into_iter().map(|(id, label, on)| toggle(
+                format!("store-content-{id}"), &i18n::tr_dyn(label),
+                t!("Allow this kind of content in the Aurora store."), on,
+                act(move |bp, f, _| {
+                    if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                        crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
+                    }
+                }))).collect();
+            if steam_launcher {
+                // Read the native Home preference separately from content descriptors.
+                // Its existing editor remains on Home; never open a Web route here.
+                rows.push(Row::Info {
+                    label: t!("Personalized store content on Home").into(),
+                    value: if f.app.prefs.bp_home_store_recommendations {
+                        t!("On").into()
+                    } else {
+                        t!("Off").into()
+                    },
+                });
+            }
+            rows
+        }
         None => vec![Row::Info { label: t!("Store preferences").into(),
             value: t!("Store extension unavailable").into() }],
     }
@@ -353,7 +383,7 @@ fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Opti
     state.me().filter(|m| Some(m.steam_id) == owner)
 }
 
-pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
+pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let demo = f.app.demo;
     let owner = crate::offline_ui::session_owner(&f.app.state);
     let persona = account_persona(&f.app.state, owner);
@@ -408,6 +438,11 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
             }),
         ),
     ];
+    if steam_launcher {
+        // Connection status is not persona presence. Nothing personal or stale
+        // is inferred from an offline cache without a current authenticated owner.
+        out.insert(0, account_connection_row(owner, online));
+    }
     if !f.app.demo && let Some(expected_owner) = owner {
         out.push(Row::Button {
             key: "acct-support".into(),
@@ -512,6 +547,30 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
     out
 }
 
+fn account_connection_row(owner: Option<model::SteamId>, online: bool) -> Row {
+    Row::Info {
+        label: t!("Account").into(),
+        value: match (owner, online) {
+            (Some(_), true) => t!("Online"),
+            (Some(_), false) => t!("Offline"),
+            (None, _) => t!("Unavailable"),
+        }.into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_account_connection_is_actionless_and_has_no_value_without_an_owner() {
+    for (owner, online, expected) in [
+        (None, false, t!("Unavailable")),
+        (None, true, t!("Unavailable")),
+        (Some(7), false, t!("Offline")),
+        (Some(7), true, t!("Online")),
+    ] {
+        assert!(matches!(account_connection_row(owner, online), Row::Info { value, .. } if value == expected));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn account_readback_rejects_stale_row_and_mismatched_payload_owner() {
@@ -528,6 +587,23 @@ fn account_readback_rejects_stale_row_and_mismatched_payload_owner() {
     assert!(!crate::offline_ui::matches_session(&state, Some(8)));
 }
 
+fn startup_big_picture_row(bp: &BigPicture, f: &Frame) -> Row {
+    toggle(
+        "gen-start-bp",
+        t!("Start Aurora in Big Picture"),
+        if client::STANDALONE_ARM { t!("The handheld launcher always starts in Big Picture.") } else { "" },
+        // The handheld launcher always opens Big Picture, so the
+        // switch must not read "off" next to that statement.
+        client::STANDALONE_ARM || f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
+        act(|bp, f, _| {
+            let prefs = &mut f.app.prefs;
+            let current = prefs.bigpicture_start || (bp.system.is_steam_deck() && !prefs.bigpicture_start_explicit);
+            prefs.bigpicture_start = !current;
+            prefs.bigpicture_start_explicit = true;
+        }),
+    )
+}
+
 pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
         local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
@@ -542,20 +618,7 @@ pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
             !bp.is_windowed(),
             act(|bp, _, ctx| bp.toggle_fullscreen(ctx)),
         ),
-        toggle(
-            "gen-start-bp",
-            t!("Start Aurora in Big Picture"),
-            if client::STANDALONE_ARM { t!("The handheld launcher always starts in Big Picture.") } else { "" },
-            // The handheld launcher always opens Big Picture, so the
-            // switch must not read "off" next to that statement.
-            client::STANDALONE_ARM || f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
-            act(|bp, f, _| {
-                let prefs = &mut f.app.prefs;
-                let current = prefs.bigpicture_start || (bp.system.is_steam_deck() && !prefs.bigpicture_start_explicit);
-                prefs.bigpicture_start = !current;
-                prefs.bigpicture_start_explicit = true;
-            }),
-        ),
+        startup_big_picture_row(bp, f),
         language,
         scroll_speed,
         smooth_scrolling,

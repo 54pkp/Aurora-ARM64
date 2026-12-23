@@ -368,6 +368,9 @@ pub struct SettingsState {
     controller_calibration_transition: Option<(Id, Option<usize>)>,
     /// Local display-page disclosure only, not a persisted color setting.
     display_color_expanded: bool,
+    /// Launcher-only color readout; restores the Display parent's scroll on Back.
+    display_color_readout_parent: Option<(f32, f32)>,
+    display_color_readout_focus_pending: bool,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -536,6 +539,7 @@ pub(super) const FAMILY_READOUT: usize = CLOUD_READOUT + 1;
 pub(super) const STORE_SETTINGS: usize = FAMILY_READOUT + 1;
 // Appended to the reference rail only; the legacy section table stays unchanged.
 const REMOTE_READOUT: usize = STORE_SETTINGS + 1;
+const VOICE_READOUT: usize = REMOTE_READOUT + 1;
 
 /// These local projections are specific to the Steam-style category rail.
 fn is_new_local_steam_category(section: usize) -> bool {
@@ -724,6 +728,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     (listed_dropdown_root(bp) && consume_listed_back(bp)) || consume_skin_dropdown_back(bp)
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
+        || SettingsPageLayout::close_display_color_readout(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
         || back_from_root_body(bp)

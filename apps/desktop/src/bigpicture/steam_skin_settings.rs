@@ -132,6 +132,7 @@ pub enum SteamSettingsCategory {
     Family,
     RemotePlay,
     Store,
+    Voice,
 }
 
 // Mark a literal for the t! coverage scanner without translating it into the
@@ -171,6 +172,7 @@ impl SteamSettingsCategory {
             Self::Family => catalog_key!(t!("Family")),
             Self::RemotePlay => catalog_key!(t!("Remote Play")),
             Self::Store => catalog_key!(t!("Store")),
+            Self::Voice => catalog_key!(t!("Voice")),
         }
     }
 
@@ -217,6 +219,7 @@ impl SteamSettingsCategory {
             Self::Family => icons::USERS,
             Self::RemotePlay => icons::MONITOR,
             Self::Store => icons::STORE,
+            Self::Voice => icons::SPEAKER_HIGH,
         }
     }
 }
