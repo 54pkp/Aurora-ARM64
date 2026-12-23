@@ -378,6 +378,7 @@ pub(super) struct D0411Fixture {
     catalog_reads: AtomicUsize,
     catalog_report_active: AtomicBool,
     catalog_saved_disabled: AtomicBool,
+    catalog_hide_local_target: AtomicBool,
     commit_pause: Mutex<Option<D0411CommitPause>>,
     restore_evidence: Mutex<Option<D0411RestoreEvidence>>,
 }
@@ -438,6 +439,7 @@ impl D0411Fixture {
             catalog_reads: AtomicUsize::new(0),
             catalog_report_active: AtomicBool::new(false),
             catalog_saved_disabled: AtomicBool::new(false),
+            catalog_hide_local_target: AtomicBool::new(false),
             commit_pause: Mutex::new(None),
             restore_evidence: Mutex::new(None),
         })
@@ -665,7 +667,12 @@ impl D0411Fixture {
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
         self.catalog_reads.fetch_add(1, Ordering::SeqCst);
         let state = self.lifecycle().load_state().ok()?;
-        let local = Inventory::scan_at(self.home.path());
+        let mut local = Inventory::scan_at(self.home.path());
+        if self.catalog_hide_local_target.load(Ordering::Acquire) {
+            // A separate inventory observation missed the candidate. Neither
+            // the persisted package nor the independent Loader reply changed.
+            local.plugins.retain(|plugin| plugin.name != self.name);
+        }
         // Model a separate read-only Loader snapshot, not an echo of the disk.
         // Loader may still list the candidate after disk compensation, even
         // though neither its process nor a restored backend was verified.
@@ -1005,6 +1012,45 @@ async fn d0411_zip_late_loader_readback_is_not_published_or_replayed() {
 }
 
 #[tokio::test]
+async fn d0411_zip_post_confirm_readback_requires_matching_local_catalog() {
+    let name = "D0411 Fixture Local Catalog Miss";
+    let fixture = D0411Fixture::new(name, D0411Reply::Import);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    fixture.catalog_hide_local_target.store(true, Ordering::Release);
+
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    assert_eq!(page.notice, Notice::Unknown);
+    assert!(page.catalog.is_none() && !page.stage_receipt.synced);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 1);
+    let after_write = fixture.prewrite_evidence();
+    let state = fixture.lifecycle().load_state().unwrap();
+    assert_eq!(state.plugins[name].active.version, D0411_NEXT_VERSION);
+
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, Notice::Unknown);
+    assert!(page.catalog.is_none(), "refresh must also reject an uncorroborated entry");
+
+    fixture.catalog_hide_local_target.store(false, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert!(page.catalog.is_some(), "publish only a freshly corroborated catalog");
+    assert!(!page.stage_receipt.synced && plugin_is_quarantined(name) && !plugin_can_load(name));
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.prewrite_evidence(), after_write, "refresh must not change disk or grants");
+}
+
+#[tokio::test]
 async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     let fixture = D0411Fixture::new("D0411 Fixture Cancel", D0411Reply::Import);
     let before = fixture.prewrite_evidence();
@@ -1019,6 +1065,7 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     assert_eq!(fixture.prewrite_evidence(), before, "ZIP review is not a commit");
     let reviewed_work = fixture.stage_entries("work");
     assert_eq!(reviewed_work.len(), 1, "review must own one staged package");
+    let cancelled_confirm = page.stage_review.as_ref().unwrap().confirm_id;
 
     let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(page.default_focus());
@@ -1028,11 +1075,18 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     assert_eq!(fixture.stage_entries("work"), reviewed_work, "protected input must preserve the review");
     assert_eq!(fixture.prewrite_evidence(), before);
     assert!(matches!(
-        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
         Some(Navigation::Focus(target)) if target == BACK
     ));
     assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none() && page.stage_view.is_none());
     assert!(page.suppress && page.upgrade_refresh_target.is_none());
+
+    focus.current = Some(cancelled_confirm);
+    // Exercise the old confirmation both during and after input suppression.
+    for _ in 0..2 {
+        assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    }
+    assert!(page.stage_review.is_none() && page.stage_pending.is_none() && page.stage_view.is_none());
     assert_eq!(fixture.stage_entries("work"), before_work, "cancel must drop the staged package");
     assert_eq!(fixture.prewrite_evidence(), before, "cancel must keep live packages, state, backups and grants");
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);

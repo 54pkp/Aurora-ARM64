@@ -63,11 +63,10 @@ impl Catalog {
         &self.entries
     }
 
-    // A manual refresh after an upgrade may read an apparently valid
-    // Loader row for the failed candidate, even after disk was restored.
-    // Require agreement with the current local inventory and stage ledger
-    // before publishing this catalog. This does not verify backend startup.
-    fn confirms_upgrade_refresh(&self, name: &str, require_stage_record: bool) -> bool {
+    // An apparently valid Loader row can outlive a failed upgrade or a
+    // changed local package. Require agreement with the current inventory
+    // and stage ledger before publishing; this does not prove backend health.
+    fn confirms_upgrade_catalog(&self, name: &str, require_stage_record: bool) -> bool {
         if !self.complete() {
             return false;
         }
@@ -2007,7 +2006,8 @@ impl Management {
                                 // Publish no catalog if versions or on-disk code/generation
                                 // disagree. Even agreement is not backend readiness.
                                 let matches = catalog.as_ref().is_some_and(|current| {
-                                    current.state.lists_enabled_version(&outcome.plugin_name, &outcome.active.version)
+                                    current.confirms_upgrade_catalog(&outcome.plugin_name, true)
+                                        && current.state.lists_enabled_version(&outcome.plugin_name, &outcome.active.version)
                                         && current.staging.as_ref()
                                             .is_some_and(|state| witness.matches_published(state, outcome))
                                 });
@@ -2163,7 +2163,7 @@ impl Management {
         if !writing && let Some(name) = self.upgrade_refresh_target.as_deref() {
             let disk_receipt = self.has_upgrade_disk_receipt();
             match result {
-                Ok(Reply::Read(catalog, tweaks)) if catalog.confirms_upgrade_refresh(name, disk_receipt) => {
+                Ok(Reply::Read(catalog, tweaks)) if catalog.confirms_upgrade_catalog(name, disk_receipt) => {
                     self.catalog = Some(catalog);
                     self.armada_tweaks_active = tweaks;
                     self.readback_mismatch = None;
