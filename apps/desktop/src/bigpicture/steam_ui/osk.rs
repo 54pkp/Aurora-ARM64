@@ -101,6 +101,29 @@ fn cap_primary_style(kind: SteamOskKeyKind, single: bool, default_skin: bool, s:
     (size, medium)
 }
 
+fn reference_symbol_stack(
+    rect: Rect,
+    shift: &egui::Galley,
+    primary: &egui::Galley,
+) -> Option<(egui::Pos2, egui::Pos2)> {
+    // qa-dsh46 Latin and zh-Pinyin: a 44px face centers the 14px
+    // shifted legend at 10.5px and the 16px key at 29.75px. These
+    // are CSS line-box centers relative to the cap, not ink bounds.
+    let at = |g: &egui::Galley, y: f32| {
+        pos2(rect.center().x, rect.top() + rect.height() * (y / 44.0)) - g.size() * 0.5
+    };
+    let a = at(shift, 10.5);
+    let b = at(primary, 29.75);
+    let upper = shift.mesh_bounds.translate(a.to_vec2());
+    let lower = primary.mesh_bounds.translate(b.to_vec2());
+    // Our installed fonts may have larger glyphs than the reference.
+    // Fall back to the previous layout if stacking would clip or overlap.
+    (upper.is_positive() && lower.is_positive()
+        && rect.contains_rect(upper) && rect.contains_rect(lower)
+        && upper.bottom() <= lower.top())
+        .then_some((a, b))
+}
+
 /// Paint within the exact host rectangle and clip. Never registers a widget
 /// or handles input; the existing renderer supplies focus and touch visuals.
 #[allow(clippy::too_many_arguments)]
@@ -134,14 +157,24 @@ pub(crate) fn paint_host_cap(
     if focused {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
     }
+    let single = cap.label.chars().count() == 1;
     let legend = inline_legend_gutter(rect.width(), rect.height(), s, cap.secondary_label.is_some());
     if let Some(label) = cap.secondary_label {
         // Only a dual-legend character key has a shifted symbol. Auxiliary
         // captions (IME/action hints, for example) keep their own styling.
         let shifted_symbol = matches!(cap.kind, SteamOskKeyKind::Character)
-            && cap.label.chars().count() == 1
-            && label.chars().count() == 1
-            && label != cap.label;
+            && single && label.chars().count() == 1 && label != cap.label;
+        let secondary_ink = cap_legend_ink(shifted_symbol, focused, touched, colors, secondary_ink);
+        if ordinary_reference && shifted_symbol && legend == 0.0 && cap.badge.is_none() {
+            let shift = p.layout_no_wrap(label.to_owned(), w::font(14.0 * s), secondary_ink);
+            let (size, _) = cap_primary_style(cap.kind, true, true, s);
+            let primary = p.layout_no_wrap(cap.label.to_owned(), w::font(size), ink);
+            if let Some((shift_pos, primary_pos)) = reference_symbol_stack(rect, &shift, &primary) {
+                p.galley(shift_pos, shift, secondary_ink);
+                p.galley(primary_pos, primary, ink);
+                return;
+            }
+        }
         let (x, align, size) = if legend > 0.0 {
             (rect.left() + legend * 0.5, Align2::CENTER_CENTER, (11.0*s).min(legend))
         } else if shifted_symbol {
@@ -150,7 +183,6 @@ pub(crate) fn paint_host_cap(
             (rect.left() + 6.0 * s, Align2::LEFT_TOP, (11.0 * s).clamp(9.0, 14.0))
         };
         let y = if legend > 0.0 { rect.center().y } else { rect.top() + 4.0*s };
-        let secondary_ink = cap_legend_ink(shifted_symbol, focused, touched, colors, secondary_ink);
         if legend > 0.0 {
             paint::line(&p, pos2(x, y), align, label, w::font_medium(size), secondary_ink, legend);
         } else {
@@ -168,7 +200,6 @@ pub(crate) fn paint_host_cap(
         );
         paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
     }
-    let single = cap.label.chars().count() == 1;
     let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
     // The 28px compact IME strip is not evidence for the ordinary cap's font.
     let reference_font = colors.reference_action_label && (!single
@@ -481,12 +512,13 @@ mod tests {
     }
 
     #[test]
-    fn w09_steam_osk_shift_legend_is_upper_right_at_14pt_and_action_hint_stays_left() {
-        fn painted_text(shape: &egui::Shape, target: &str) -> Option<(Rect, f32)> {
+    fn w52x_steam_osk_dual_legend_matches_golden_and_preserves_alternate_layouts() {
+        fn painted_text(shape: &egui::Shape, target: &str) -> Option<(Rect, Rect, egui::FontId)> {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == target => Some((
                     Rect::from_min_size(t.pos, t.galley.size()),
-                    t.galley.job.sections.first()?.format.font_id.size,
+                    t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                    t.galley.job.sections.first()?.format.font_id.clone(),
                 )),
                 egui::Shape::Vec(children) => children.iter().find_map(|s| painted_text(s, target)),
                 _ => None,
@@ -505,6 +537,8 @@ mod tests {
         for (s, focused) in [(1.0, false), (1.0, true), (1.25, false), (1.5, true)] {
             let key = Rect::from_min_size(pos2(100.0, 200.0), vec2(64.0 * s, 44.0 * s));
             let action = key.translate(vec2(120.0, 0.0));
+            let other_key = key.translate(vec2(360.0, 0.0));
+            let ime = Rect::from_min_size(pos2(540.0, 200.0), vec2(64.0 * s, 28.0 * s));
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
                 |ui| {
@@ -524,25 +558,43 @@ mod tests {
                         label: "Legacy", secondary_label: None, badge: None,
                         kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
                     }, &other_colors, focused, false, None, false, s);
+                    paint_host_cap(ui.painter(), other_key, SteamOskHostKey {
+                        label: "2", secondary_label: Some("@"), badge: None,
+                        kind: SteamOskKeyKind::Character, compact_ime_face: false,
+                    }, &other_colors, focused, false, None, false, s);
+                    paint_host_cap(ui.painter(), ime, SteamOskHostKey {
+                        label: "3", secondary_label: Some("#"), badge: None,
+                        kind: SteamOskKeyKind::Character, compact_ime_face: true,
+                    }, &colors, focused, false, None, false, s);
                 },
             );
             out.textures_delta.clear();
             let painted = |name: &str| {
                 out.shapes.iter().find_map(|v| painted_text(&v.shape, name)).expect("painted legend")
             };
-            let (main, main_size) = painted("1");
-            let (label, label_size) = painted("Go");
-            let (_, other_size) = painted("Legacy");
-            assert_eq!(main_size, (16.0 * s).clamp(12.0, 24.0));
-            assert_eq!(label_size, 12.0 * s);
-            assert_eq!(other_size, (14.0 * s).clamp(10.0, 18.0));
+            let (main, main_ink, main_font) = painted("1");
+            let (label, _, label_font) = painted("Go");
+            let (_, _, other_font) = painted("Legacy");
+            assert_eq!(main_font, w::font((16.0 * s).clamp(12.0, 24.0)));
+            assert_eq!(label_font.size, 12.0 * s);
+            assert_eq!(other_font.size, (14.0 * s).clamp(10.0, 18.0));
             assert!(action.contains_rect(label));
-            let (shift, shift_size) = painted("!");
-            let (hint, hint_size) = painted("Hint");
-            assert_eq!(shift_size, 14.0 * s);
-            assert!((shift.right() - (key.right() - 6.0 * s)).abs() <= 1.0);
-            assert!(key.contains_rect(shift) && shift.left() > main.right() && shift.top() < main.top());
-            assert_eq!(hint_size, (11.0 * s).clamp(9.0, 14.0));
+            let (shift, shift_ink, shift_font) = painted("!");
+            let (hint, _, hint_font) = painted("Hint");
+            assert_eq!(shift_font, w::font(14.0 * s));
+            for (text, dy) in [(shift, 10.5), (main, 29.75)] {
+                assert!((text.center().x - key.center().x).abs() <= 1.0);
+                assert!((text.center().y - (key.top() + dy * s)).abs() <= 1.0);
+            }
+            assert!(key.contains_rect(shift_ink) && key.contains_rect(main_ink));
+            assert!(shift_ink.bottom() <= main_ink.top());
+            let (other_shift, _, other_shift_font) = painted("@");
+            assert_eq!(other_shift_font, w::font_medium(14.0 * s));
+            assert!((other_shift.right() - (other_key.right() - 6.0 * s)).abs() <= 1.0);
+            let (ime_legend, _, ime_font) = painted("#");
+            assert_eq!(ime_font, w::font_medium(11.0 * s));
+            assert!(ime_legend.right() <= ime.left() + 16.0 * s + 1.0);
+            assert_eq!(hint_font.size, (11.0 * s).clamp(9.0, 14.0));
             assert!((hint.left() - (action.left() + 6.0 * s)).abs() <= 1.0 && action.contains_rect(hint));
         }
     }
