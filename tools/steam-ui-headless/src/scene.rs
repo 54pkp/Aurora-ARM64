@@ -464,11 +464,59 @@ fn paint_recents_fixture(
     }
 }
 
-// Only the three documented snapshot bodies use these measured CSS
-// rectangles. Keep the production chrome/painters independent of fixture IDs.
+// The bound Steam captures report DPR 1.42. Their fractional DOM width
+// (1353.5 CSS px) is not the physical window width divided by DPR; deriving a
+// ratio from it drifts by up to two pixels across the 1080p row.
+fn snapshot_scale(screen: Rect) -> f32 {
+    const ODIN_CAPTURE_DPR: f32 = 1.42;
+    screen.width() / 1920.0 * ODIN_CAPTURE_DPR
+}
+
 fn snapshot_rect(screen: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
-    let s = screen.width() / 1353.5;
+    let s = snapshot_scale(screen);
     Rect::from_min_size(screen.min + vec2(x * s, y * s), vec2(w * s, h * s))
+}
+
+// BasicUI's rest state uses brightness(0.9); focused art is unfiltered.
+// Multiply RGB without changing texture coverage. This is a captured CSS
+// state, not a per-game correction or a change to production themes.
+fn bound_capsule_tint(focused: bool) -> Color32 {
+    if focused {
+        Color32::WHITE
+    } else {
+        Color32::from_gray((0.9_f32 * 255.0).round() as u8)
+    }
+}
+
+fn paint_snapshot_radial(
+    p: &Painter,
+    screen: Rect,
+    center: [f32; 2],
+    radii: [f32; 2],
+    inner: Color32,
+    outer: Color32,
+) {
+    const N: u32 = 16;
+    let mut mesh = Mesh::default();
+    for row in 0..=N {
+        for col in 0..=N {
+            let u = col as f32 / N as f32;
+            let v = row as f32 / N as f32;
+            let t = ((u - center[0]) / radii[0])
+                .hypot((v - center[1]) / radii[1])
+                .min(1.0);
+            mesh.colored_vertex(
+                screen.min + vec2(screen.width() * u, screen.height() * v),
+                w::mix(inner, outer, t),
+            );
+            if row < N && col < N {
+                let a = row * (N + 1) + col;
+                mesh.add_triangle(a, a + 1, a + N + 2);
+                mesh.add_triangle(a, a + N + 2, a + N + 1);
+            }
+        }
+    }
+    p.add(mesh);
 }
 
 fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture], focused: usize) {
@@ -506,8 +554,8 @@ fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture
         } else {
             (snapshot_rect(screen, [x, 408.5, 146.0, 219.5]), index)
         };
-        paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, screen.width() / 1353.5);
-        image_cover(
+        paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(screen));
+        image_cover_tinted(
             p,
             rect,
             slot,
@@ -516,6 +564,7 @@ fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture
             } else {
                 texture.size()
             },
+            bound_capsule_tint(selected),
         );
         if selected {
             p.rect_stroke(
@@ -532,6 +581,15 @@ fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture
 fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
+    // BasicUI's captured 155.42% × 100% top-left radial material.
+    paint_snapshot_radial(
+        p,
+        screen,
+        [0.0, 0.0],
+        [1.5542, 1.0],
+        SpPalette::GREYNEUTRAL_1,
+        SpPalette::GREYNEUTRAL_2,
+    );
     for index in 0..LIBRARY_COUNT {
         let slot = LIBRARY_FIRST_INDEX + index;
         let rect = if index == 0 {
@@ -547,7 +605,13 @@ fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureText
                 ],
             )
         };
-        image_cover(p, rect, slot, textures[slot].size());
+        image_cover_tinted(
+            p,
+            rect,
+            slot,
+            textures[slot].size(),
+            bound_capsule_tint(index == 0),
+        );
         if index == 0 {
             p.rect_stroke(
                 rect,
@@ -562,6 +626,22 @@ fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureText
 fn paint_bound_detail(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
     use crate::fixture::{HERO_INDEX, LOGO_INDEX};
     let hero = snapshot_rect(screen, [0.0, 0.0, 1353.5, 350.5]);
+    // The captured Detail canvas uses the shared glass colors and a centered
+    // elliptical base, then adds the BasicUI body surface below the hero.
+    // The separate, same-game hero_blur asset is not staged. Do not paint a
+    // guessed substitute from the clear hero or from reference pixels.
+    paint_snapshot_radial(
+        p,
+        screen,
+        [0.45, 0.35],
+        [1.0, 1.0],
+        SpPalette::GLASS_RADIAL_CENTER,
+        SpPalette::GLASS_RADIAL_EDGE,
+    );
+    let body = Rect::from_min_max(pos2(screen.left(), hero.bottom()), screen.max);
+    if body.is_positive() {
+        p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
+    }
     image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
     let logo = snapshot_rect(screen, [26.0, 89.5, 436.0, 245.5]);
     let [w, h] = textures[LOGO_INDEX].size();
@@ -574,12 +654,16 @@ fn paint_bound_detail(p: &Painter, screen: Rect, textures: &[crate::FixtureTextu
     );
 }
 
-fn image_cover(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2]) {
+fn image_cover(p: &Painter, shown: Rect, index: usize, size: [usize; 2]) {
+    image_cover_tinted(p, shown, index, size, Color32::WHITE);
+}
+
+fn image_cover_tinted(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2], tint: Color32) {
     let source = w as f32 / h as f32;
     let dest = shown.width() / shown.height();
     let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
     let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
-    p.image(crate::fixture::id(index), shown, uv, Color32::WHITE);
+    p.image(crate::fixture::id(index), shown, uv, tint);
 }
 
 mod primitives {

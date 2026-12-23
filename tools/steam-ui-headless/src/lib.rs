@@ -643,6 +643,68 @@ mod tests {
     }
 
     #[test]
+    fn bound_art_preserves_focus_brightness_and_projects_capture_dpr() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let textures: Vec<_> = (0..=fixture::HOME_FOCUS_HEADER_INDEX)
+            .map(|_| {
+                FixtureTexture(TexturePixels {
+                    size: [1, 1],
+                    pixels: vec![Color32::from_rgb(160, 100, 60)],
+                })
+            })
+            .collect();
+        let art = [160, 100, 60, 255];
+        let dim = [144, 90, 54, 255];
+        let library = gate
+            .capture_inner(Scene::LibraryChrome, None, &textures, Some(0))
+            .unwrap();
+        assert_eq!(pixel(&library.rgba, 100, 250), art);
+        assert_eq!(pixel(&library.rgba, 1620, 250), dim);
+        // 1135.5 CSS * 1.42 = 1612.41; width-ratio projection began at x=1611.
+        assert_ne!(pixel(&library.rgba, 1611, 250), dim);
+        assert_eq!(pixel(&library.rgba, 1612, 250), dim);
+        assert_ne!(pixel(&library.rgba, 6, 100), pixel(&library.rgba, 6, 920));
+        let home = gate
+            .capture_inner(Scene::HomeRecentsTextured, None, &textures, Some(0))
+            .unwrap();
+        assert_eq!(pixel(&home.rgba, 100, 650), art);
+        assert_eq!(pixel(&home.rgba, 780, 650), dim);
+        assert_ne!(
+            pixel(&home.rgba, 1240, 650),
+            dim,
+            "unstaged slot stays empty"
+        );
+    }
+
+    #[test]
+    fn bound_detail_paints_body_material_without_a_substitute_hero() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let textures: Vec<_> = (0..=fixture::HOME_FOCUS_HEADER_INDEX)
+            .map(|_| {
+                FixtureTexture(TexturePixels {
+                    size: [1, 1],
+                    pixels: vec![Color32::from_rgb(160, 100, 60)],
+                })
+            })
+            .collect();
+        let frame = gate
+            .capture_inner(Scene::DetailChrome, None, &textures, Some(0))
+            .unwrap();
+        assert_eq!(pixel(&frame.rgba, 890, 400), [160, 100, 60, 255]);
+        let body = pixel(&frame.rgba, 890, 600);
+        let corner = pixel(&frame.rgba, 1910, 980);
+        assert!(body[0] > corner[0] && body[1] > corner[1]);
+        assert!(
+            body[0] < 44 && body[1] < 50,
+            "body tint stays below glass center"
+        );
+        assert_eq!(
+            pixel(&gate.capture(Scene::DetailChrome).unwrap().rgba, 890, 600),
+            CLEAR
+        );
+    }
+
+    #[test]
     fn native_callbacks_and_external_textures_fail_closed() {
         let clip_rect = Rect::from_min_max(Pos2::ZERO, egui::pos2(8.0, 8.0));
         let callback = egui::PaintCallback {
