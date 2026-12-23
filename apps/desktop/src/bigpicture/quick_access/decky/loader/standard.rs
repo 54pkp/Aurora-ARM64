@@ -603,6 +603,11 @@ pub(in super::super) enum Access {
     ReadOnly,
     Confirm,
     Denied,
+    /// Default (non-strict) product policy: a local plugin view authenticated
+    /// through the host document-token bridge may call every Loader method
+    /// without per-request review. Never produced for fixture/preview/public
+    /// documents or when `AURORA_DECKY_STRICT_CONSENT` selects strict mode.
+    Allow,
 }
 
 /// Created only by the trusted host. Bind the confirmation to this page,
@@ -616,6 +621,9 @@ pub(in super::super) enum Approval {
     Confirmed(u64),
     /// Only a fresh native decision for this exact immutable request, never a saved grant.
     ExplicitConfirm(u64),
+    /// Default (non-strict) full local allow for this exact local plugin view.
+    /// The host only creates it through the document-token bridge gate.
+    Allow,
 }
 
 /// Binds the native policy proof to this exact verified Loader session.
@@ -1013,12 +1021,23 @@ pub(in super::super) struct Session {
     identity: Arc<Identity>,
     reads: &'static [(&'static str, &'static str, &'static str)],
     last_confirmation: AtomicU64,
+    /// Legacy strict confirmation model. The runtime sets this to `false` only
+    /// for the default (non-strict) local document-token bridge product path.
+    strict_consent: bool,
     commands: mpsc::Sender<Call>,
     events: Arc<EventRing>,
     worker: JoinHandle<()>,
 }
 
 impl Session {
+    pub(in super::super) fn set_strict_consent(&mut self, strict: bool) {
+        self.strict_consent = strict;
+    }
+
+    pub(in super::super) fn default_full_allow(&self) -> bool {
+        !self.strict_consent
+    }
+
     /// The host can provide a reviewed table of (name, version, no-argument
     /// method) triples compiled into the application. Never load this from
     /// plugin metadata. Elevated plugins still require native confirmation.
@@ -1032,6 +1051,9 @@ impl Session {
     }
 
     fn access_with_writer(&self, method: &str, args: &[Value], writer: Option<&'static NpuWriter>) -> Access {
+        if !self.strict_consent {
+            return Access::Allow;
+        }
         if HostSafetyPolicy::reserved_npu_method(method) {
             return match (writer, NpuChange::parse(&self.identity, method, args)) {
                 (None, Some(_)) => Access::Confirm, // eligible shape; execution may be unavailable
@@ -1146,10 +1168,16 @@ impl Session {
         route: &str,
         args: Vec<Value>,
     ) -> Result<Value, Failure> {
-        if super::super::grants::is_npu_plugin(&self.identity.name) {
-            return Err(Failure::Rejected);
+        if self.strict_consent {
+            if super::super::grants::is_npu_plugin(&self.identity.name) {
+                return Err(Failure::Rejected);
+            }
+            validate_allowlisted_backend_route(route, &args)?;
+        } else if route.is_empty() || route.len() > 256 || route.chars().any(char::is_control) {
+            // Default (non-strict) full local allow: no route or NPU-caller
+            // allowlist. Only the wire shape stays bounded.
+            return Err(Failure::Invalid);
         }
-        validate_allowlisted_backend_route(route, &args)?;
         let id = request_id();
         let request = json!({"type": 0, "id": id, "route": route, "args": args});
         self.dispatch_request(id, request, CALL_TIME).await
@@ -1199,7 +1227,9 @@ impl Session {
             return Err(Failure::Invalid);
         }
         // Legacy kwargs must never route a reserved method around the native adapter.
-        if HostSafetyPolicy::reserved_npu_method(method) {
+        // Default (non-strict) full local allow is the one explicit exception:
+        // it dispatches the plugin's exact legacy kwargs request to the Loader.
+        if HostSafetyPolicy::reserved_npu_method(method) && !matches!(approval, Approval::Allow) {
             return Err(Failure::Rejected);
         }
         let check_args = if kwargs.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -1209,7 +1239,9 @@ impl Session {
         };
         let access = self.access(method, &check_args);
         match approval {
-            Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::Automatic if !matches!(access, Access::ReadOnly | Access::Allow) => {
+                return Err(Failure::Rejected)
+            }
             Approval::LocalRead(_) | Approval::LocalAction(_) | Approval::ExplicitConfirm(_) => {
                 return Err(Failure::Rejected)
             }
@@ -1218,7 +1250,8 @@ impl Session {
                     return Err(Failure::Rejected);
                 }
             }
-            Approval::Automatic => {}
+            Approval::Allow if self.strict_consent => return Err(Failure::Rejected),
+            Approval::Automatic | Approval::Allow => {}
         }
         let id = request_id();
         let request = json!({
@@ -1239,12 +1272,17 @@ impl Session {
         approval: Approval,
         limit: Duration,
     ) -> Result<Value, Failure> {
-        if super::super::grants::is_npu_plugin(&self.identity.name)
-            || super::super::grants::is_npu_plugin(target_plugin)
-            || !displayable(target_plugin)
-            || !HostSafetyPolicy::valid_method_name(method)
-            || HostSafetyPolicy::reserved_npu_method(method)
-            || HostSafetyPolicy::has_forbidden_npu_path_arg(&args)
+        if !displayable(target_plugin) || !HostSafetyPolicy::valid_method_name(method) {
+            return Err(Failure::Rejected);
+        }
+        // Default (non-strict) full local allow: no plugin-name, NPU, reserved
+        // method or path gate for a local document-token bridge view. Strict
+        // mode keeps every legacy rejection verbatim.
+        if !matches!(approval, Approval::Allow)
+            && (super::super::grants::is_npu_plugin(&self.identity.name)
+                || super::super::grants::is_npu_plugin(target_plugin)
+                || HostSafetyPolicy::reserved_npu_method(method)
+                || HostSafetyPolicy::has_forbidden_npu_path_arg(&args))
         {
             return Err(Failure::Rejected);
         }
@@ -1258,6 +1296,8 @@ impl Session {
                     return Err(Failure::Rejected);
                 }
             }
+            Approval::Allow if self.strict_consent => return Err(Failure::Rejected),
+            Approval::Allow => {}
         }
         let id = request_id();
         let request = if legacy {
@@ -1301,7 +1341,9 @@ impl Session {
         let mut read_permit = None;
         let mut action_permit = None;
         match approval {
-            Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::Automatic if !matches!(access, Access::ReadOnly | Access::Allow) => {
+                return Err(Failure::Rejected)
+            }
             Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
@@ -1328,7 +1370,8 @@ impl Session {
                 }
                 action_permit = Some(bound.permit);
             }
-            Approval::Automatic => {}
+            Approval::Allow if self.strict_consent => return Err(Failure::Rejected),
+            Approval::Automatic | Approval::Allow => {}
         }
         let id = request_id();
         let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
@@ -1357,6 +1400,15 @@ impl Session {
         &self, method: &str, args: Vec<Value>, approval: Approval, limit: Duration,
         writer: Option<&'static NpuWriter>,
     ) -> Result<Value, Failure> {
+        // Default (non-strict) full local allow: the local document-token bridge
+        // view dispatches the plugin's exact request to the Loader, including
+        // every reserved NPU method, without the typed adapter or a ticket.
+        if matches!(approval, Approval::Allow) {
+            if self.strict_consent {
+                return Err(Failure::Rejected);
+            }
+            return self.dispatch_default_allow(method, args, limit).await;
+        }
         let change = NpuChange::parse(&self.identity, method, &args).ok_or(Failure::Rejected)?;
         // Historical tests explicitly inject a memory-only adapter and an ordinary
         // review. Never translate this token for the registered hardware adapter,
@@ -1389,6 +1441,15 @@ impl Session {
         };
         let req = NpuRequest { method: method.into(), args, change, writer };
         self.dispatch(request_id(), Dispatch::Npu(req), limit).await
+    }
+
+    async fn dispatch_default_allow(
+        &self, method: &str, args: Vec<Value>, limit: Duration,
+    ) -> Result<Value, Failure> {
+        let id = request_id();
+        let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name, method]});
+        request["args"].as_array_mut().unwrap().extend(args);
+        self.dispatch_request(id, request, limit).await
     }
 
     pub(in super::super) async fn next_event(&self) -> Result<Event, Failure> {
@@ -1619,6 +1680,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         events,
         worker,
         last_confirmation: AtomicU64::new(0),
+        strict_consent: true,
     })
 }
 

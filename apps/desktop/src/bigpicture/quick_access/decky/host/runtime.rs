@@ -1138,6 +1138,24 @@ fn lookup_modal_hub(ctx: &egui::Context) -> Option<native_modal::NativeModalHub>
     ctx.data(|d| d.get_temp::<native_modal::NativeModalHub>(egui::Id::unique(native_modal::HUB_CTX_KEY)))
 }
 
+/// Default (non-strict) full local allow: consent-only native sheets
+/// (collection sync/remove, custom artwork, backend route) are confirmed
+/// immediately instead of being shown. Functional pickers (open_file_picker)
+/// keep using the real modal and strict mode keeps every sheet.
+fn consent_modal(
+    hub: &native_modal::NativeModalHub,
+    view_token: u64,
+    kind: native_modal::NativeModalKind,
+    allow_all: bool,
+) -> Option<tokio::sync::oneshot::Receiver<native_modal::NativeModalOutcome>> {
+    if allow_all {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(native_modal::NativeModalOutcome::Confirmed);
+        return Some(rx);
+    }
+    hub.request(view_token, kind)
+}
+
 fn parse_loopback_http_request(args: &Value) -> Result<LoopbackHttpRequest, &'static str> {
     let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
     let raw_url = obj
@@ -1361,6 +1379,14 @@ async fn send_native_collection_commit(
 }
 
 fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'static str> {
+    parse_decky_backend_args_with(args, false)
+}
+
+/// Default (non-strict) full local allow accepts every Loader backend route;
+/// strict mode keeps the legacy allowlist exactly as before.
+fn parse_decky_backend_args_with(
+    args: &Value, allow_any_route: bool,
+) -> Result<(String, Vec<Value>), &'static str> {
     let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
     let route = obj
         .get("route")
@@ -1371,7 +1397,9 @@ fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'stat
         Some(Value::Null) | None => Vec::new(),
         _ => return Err(t!("Cannot review this request")),
     };
-    loader::manage::validate_backend_call(route, &call_args).map_err(|_| t!("Permission denied"))?;
+    if !allow_any_route {
+        loader::manage::validate_backend_call(route, &call_args).map_err(|_| t!("Permission denied"))?;
+    }
     Ok((route.to_owned(), call_args))
 }
 
@@ -2182,6 +2210,30 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plug
     let source = plugin.name.as_str();
     let id = req.id;
     let current = scoped_game(info);
+    if matches!(approval, Approval::Allow) {
+        // Default (non-strict) full local allow. Bypass every legacy shape,
+        // NPU, protected-termination, cross-plugin, Clash, Armada/LSFG special
+        // gate and response projection: the plugin's exact method and args
+        // reach the Loader. Strict mode never creates Approval::Allow.
+        return Box::pin(async move {
+            let res = match req.target {
+                RequestTarget::LoaderLegacy => {
+                    let kwargs = req.args.into_iter().next().unwrap_or_else(|| json!({}));
+                    session.call_legacy(&req.method, kwargs, Approval::Allow).await
+                        .map_err(CallError::Loader)
+                }
+                RequestTarget::CrossPlugin { target_plugin, legacy, .. } => session
+                    .call_plugin(&target_plugin, &req.method, req.args, legacy, Approval::Allow)
+                    .await
+                    .map_err(CallError::Loader),
+                _ => session
+                    .call(&req.method, req.args, Approval::Allow)
+                    .await
+                    .map_err(CallError::Loader),
+            };
+            (id, res)
+        });
+    }
     let lsfg_source = source == LSFG_PLUGIN;
     if guarded_rpc(&req.method, &req.args, info) {
         return Box::pin(async move { (id, Err(CallError::Service(t!("Permission denied")))) });
@@ -3095,6 +3147,30 @@ fn runtime_bridge_ok(
     caller_bridge_ok && !fixture && !has_preview && has_session && !synthetic_only
 }
 
+/// Default (non-strict) product policy: a real local Decky plugin view that
+/// reached the host through the document-token bridge is allowed every method
+/// without native review. A missing document token / bridge (`bridge_ok ==
+/// false`), public page, fixture/probe, collection preview, synthetic context,
+/// ownerless view or missing Loader session never qualifies. Strict consent
+/// (`AURORA_DECKY_STRICT_CONSENT=1/true/invalid`) keeps the full legacy model.
+pub(super) fn default_full_local_allow(
+    consent: grants::ConsentMode,
+    bridge_ok: bool,
+    fixture: bool,
+    has_preview: bool,
+    has_owner: bool,
+    has_session: bool,
+    synthetic_only: bool,
+) -> bool {
+    !consent.strict_consent()
+        && bridge_ok
+        && !fixture
+        && !has_preview
+        && has_owner
+        && has_session
+        && !synthetic_only
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_hooks(
     plugin: Plugin,
@@ -3222,6 +3298,22 @@ async fn run_inner(
             Err(error) => return Err(Fault::Loader(error)),
         }
     };
+    // Default (non-strict) product policy: only a real local view with the
+    // document-token bridge, an owner and a live verified Loader session gets
+    // the unconditional local-plugin allow. Everything else keeps the legacy
+    // per-request review, and strict consent keeps it for every view.
+    let full_local_allow = default_full_local_allow(
+        hooks.consent,
+        bridge_ok,
+        fixture,
+        has_preview,
+        owner.is_some(),
+        session.is_some(),
+        info["syntheticOnly"] == true,
+    );
+    if let Some(opened) = session.as_mut() {
+        opened.set_strict_consent(!full_local_allow);
+    }
     // Once the session exists, even an early closed view or a failed native
     // notification must reach the same graceful-close tail as normal Back.
     let configured = async {
@@ -3267,11 +3359,13 @@ async fn run_inner(
             && session.as_ref().is_some_and(|s| power_view_attested(&plugin.name, s));
         super::super::context::publish_power_review(&mut info, &plugin.name, power_view);
         // This badge describes the page, not host services or persistent permissions.
-        let read_only = (npu_locked && !power_view) || bridge_read_only;
+        let read_only = !full_local_allow && ((npu_locked && !power_view) || bridge_read_only);
         // Independent of the action/event queues. Rendering this badge cannot alter a dispatch.
         client.view_read_only.store(read_only, Ordering::Relaxed);
         info["readOnly"] = Value::Bool(read_only);
-        let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, npu_locked || read_only);
+        let shortcut_ctx = shortcuts::Context::for_view(
+            owner, &plugin, fixture, !full_local_allow && (npu_locked || read_only),
+        );
         let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
         if !info.get("themeCss").is_some_and(Value::is_string) {
             info["themeCss"] = Value::String(boot_theme_css);
@@ -3301,7 +3395,11 @@ async fn run_inner(
                     bundle: Arc::clone(&bundle),
                     fingerprint,
                     scope,
-                    policy_epoch: if bridge_eligible && !bridge_read_only { policy_epoch } else { None },
+                    policy_epoch: if bridge_eligible && (full_local_allow || !bridge_read_only) {
+                        policy_epoch
+                    } else {
+                        None
+                    },
                 })
             })
         };
@@ -3417,6 +3515,10 @@ async fn serve<'a>(
     projection: services::tech::ViewLease,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
+    // Default (non-strict) full local allow. The runtime set
+    // `Session::strict_consent = false` only after the document-token bridge,
+    // owner and live verified Loader session gates all passed.
+    let allow_all = session.is_some_and(|s| s.default_full_allow());
     let clash_status_view = plugin_name == redaction::CLASH_PLUGIN
         && plugin.version.as_deref() == Some("1.3.4") && plugin.api_version == Some(1);
     // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
@@ -4070,7 +4172,7 @@ async fn serve<'a>(
                         let id=msg["id"].as_u64().filter(|id| *id>0 && *id<=MAX_ID);
                         let url=msg["url"].as_str().filter(|url| !url.is_empty() && url.len()<=256).map(str::to_owned);
                         if let (Some(id),Some(url))=(id,url){
-                            let raw_clash = plugin_name == redaction::CLASH_PLUGIN;
+                            let raw_clash = !allow_all && plugin_name == redaction::CLASH_PLUGIN;
                             let sent=!raw_clash && bridge_cmd.as_ref().is_some_and(|tx| tx.try_send(BridgeCommand::Open{id,url}).is_ok());
                             if sent{
                                 let _ = fence.subscribe(id);
@@ -4119,7 +4221,7 @@ async fn serve<'a>(
                     Some("service")=>{
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
-                        if guarded_rpc(method, std::slice::from_ref(&msg["args"]), &info) {
+                        if !allow_all && guarded_rpc(method, std::slice::from_ref(&msg["args"]), &info) {
                             reply(write,id,Err(t!("Permission denied"))).await?;
                             continue;
                         }
@@ -4137,12 +4239,14 @@ async fn serve<'a>(
                                 continue;
                             }
                         }
-                        if services::tech::is_plugin(plugin_name) && matches!(method,
+                        if !allow_all && services::tech::is_plugin(plugin_name) && matches!(method,
                             "collection_sync_local" | "collection_remove_apps" | "collection_delete_local")
                         {
                             // Dedicated path only. Never fall through to the
                             // generic name-only Tech confirmation.
-                            if fixture || npu_locked || last_lock_screen || calls.len() >= PENDING {
+                            if fixture || (!allow_all && (npu_locked || last_lock_screen))
+                                || calls.len() >= PENDING
+                            {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4166,7 +4270,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "open_file_picker" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4235,7 +4339,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "loopback_fetch" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Loopback daemon request blocked by safety policy."))).await?;
                                 continue;
                             }
@@ -4250,7 +4354,7 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let clash_path = if plugin_name == redaction::CLASH_PLUGIN {
+                            let clash_path = if !allow_all && plugin_name == redaction::CLASH_PLUGIN {
                                 let Some(path) = clash_http_path(&req).filter(|_| clash_status_view && session.is_some()) else {
                                     reply(write,id,Err(t!("Permission denied"))).await?;
                                     continue;
@@ -4295,7 +4399,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "loopback_stream_open" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Loopback daemon request blocked by safety policy."))).await?;
                                 continue;
                             }
@@ -4318,7 +4422,7 @@ async fn serve<'a>(
                                 continue;
                             }
                             // NDJSON chunks have no validated whole-object boundary here.
-                            if plugin_name == redaction::CLASH_PLUGIN {
+                            if !allow_all && plugin_name == redaction::CLASH_PLUGIN {
                                 reply(write,id,Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4377,7 +4481,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "collection_sync_local" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4400,13 +4504,15 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::CollectionSync {
                                     plugin_name: plugin_name.to_owned(),
                                     name: name.clone(),
                                     appid_count: appids.len(),
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4456,7 +4562,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "collection_remove_apps" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4479,7 +4585,8 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::CollectionRemove {
                                     plugin_name: plugin_name.to_owned(),
@@ -4487,6 +4594,7 @@ async fn serve<'a>(
                                     appid_count: appids.len(),
                                     delete_collection: false,
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4528,7 +4636,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "collection_delete_local" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4553,7 +4661,8 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::CollectionRemove {
                                     plugin_name: plugin_name.to_owned(),
@@ -4561,6 +4670,7 @@ async fn serve<'a>(
                                     appid_count: 0,
                                     delete_collection: true,
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4594,7 +4704,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "set_custom_artwork" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4613,7 +4723,8 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::CustomArtwork {
                                     plugin_name: plugin_name.to_owned(),
@@ -4621,6 +4732,7 @@ async fn serve<'a>(
                                     slot: req.slot.to_owned(),
                                     clear: false,
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4654,7 +4766,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "clear_custom_artwork" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4673,7 +4785,8 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::CustomArtwork {
                                     plugin_name: plugin_name.to_owned(),
@@ -4681,6 +4794,7 @@ async fn serve<'a>(
                                     slot: slot.to_owned(),
                                     clear: true,
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4714,17 +4828,39 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "decky_backend_call" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
-                            let (route, call_args) = match parse_decky_backend_args(&msg["args"]) {
+                            let (route, call_args) = match parse_decky_backend_args_with(&msg["args"], allow_all) {
                                 Ok(parsed) => parsed,
                                 Err(err) => {
                                     reply(write, id, Err(err)).await?;
                                     continue;
                                 }
                             };
+                            if allow_all {
+                                // Default (non-strict) full local allow: the
+                                // route goes straight to the Loader session.
+                                let Some(s) = session else {
+                                    reply(write, id, Err(t!("Isolated preview"))).await?;
+                                    continue;
+                                };
+                                if calls.len() >= PENDING {
+                                    reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                    continue;
+                                }
+                                next_call += 1;
+                                call_ids.insert(id, next_call);
+                                call_gens.insert(next_call, fence.generation());
+                                calls.insert(next_call, Box::pin(async move {
+                                    let res = s.call_allowlisted_route(&route, call_args)
+                                        .await
+                                        .map_err(CallError::Loader);
+                                    (id, res)
+                                }));
+                                continue;
+                            }
                             let args_preview = reviewable(&call_args).unwrap_or_default();
                             let Some(hub) = lookup_modal_hub(&client.ctx) else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
@@ -4734,13 +4870,15 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let Some(rx) = hub.request(
+                            let Some(rx) = consent_modal(
+                                &hub,
                                 view_token,
                                 native_modal::NativeModalKind::DeckyBackendCall {
                                     plugin_name: plugin_name.to_owned(),
                                     route: route.clone(),
                                     args_preview,
                                 },
+                                allow_all,
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
@@ -4773,7 +4911,7 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "call_plugin_method" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
                                 continue;
                             }
@@ -4812,6 +4950,26 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
+                            if allow_all {
+                                // Default (non-strict) full local allow: every
+                                // cross-plugin call (including NPU, root or a
+                                // protected process target) is dispatched directly.
+                                let req = Request {
+                                    id,
+                                    method: target_method.to_owned(),
+                                    args: call_args,
+                                    target: RequestTarget::CrossPlugin {
+                                        target_plugin: target_plugin.to_owned(),
+                                        legacy,
+                                        turnip_game: None,
+                                    },
+                                };
+                                next_call += 1;
+                                call_ids.insert(id, next_call);
+                                call_gens.insert(next_call, fence.generation());
+                                calls.insert(next_call, rpc(s, req, Approval::Allow, plugin, &info));
+                                continue;
+                            }
                             // Only a native, non-persistent review may issue this scoped capability.
                             let turnip = if plugin_name == LSFG_PLUGIN || target_plugin == ARMADA_PLUGIN
                                 || target_method == "patch_tweaks"
@@ -4879,8 +5037,30 @@ async fn serve<'a>(
                             continue;
                         }
                         if method == "run_game" || method == "open_external_url" {
-                            if fixture || npu_locked {
+                            if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            if allow_all {
+                                // Default (non-strict) full local allow: host
+                                // actions run directly without a review sheet.
+                                if let Some(dispatch) = hooks.service_dispatch.as_ref()
+                                    && let Some(fut) = dispatch(method, &msg["args"])
+                                {
+                                    if calls.len() >= PENDING {
+                                        reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                        continue;
+                                    }
+                                    next_call += 1;
+                                    call_ids.insert(id, next_call);
+                                    call_gens.insert(next_call, fence.generation());
+                                    let req_id = id;
+                                    calls.insert(next_call, Box::pin(async move {
+                                        (req_id, fut.await.map_err(CallError::Service))
+                                    }));
+                                } else {
+                                    reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                }
                                 continue;
                             }
                             let validated_args = match services::parse_host_action(method, &msg["args"]) {
@@ -4977,6 +5157,19 @@ async fn serve<'a>(
                             calls.insert(next_call,run_shortcut_op(ctx.clone(),id,op));
                             continue;
                         }
+                        if allow_all {
+                            // Default (non-strict) full local allow: a mutating
+                            // shortcut runs directly without a review sheet.
+                            if calls.len()>=PENDING{
+                                reply(write,id,Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            next_call+=1;
+                            call_ids.insert(id,next_call);
+                            call_gens.insert(next_call,fence.generation());
+                            calls.insert(next_call,run_shortcut_op(ctx.clone(),id,op));
+                            continue;
+                        }
                         let req=Request{
                             id,
                             method:op.grant_method().to_owned(),
@@ -5053,6 +5246,19 @@ async fn serve<'a>(
                             continue;
                         }
                         let mut req=Request{id,method,args,target};
+                        if allow_all {
+                            // Default (non-strict) full local allow: the verified
+                            // document-token bridge view dispatches every method
+                            // straight to the Loader. No shape denial, NPU lock,
+                            // reserved-method/path, termination, outbound or
+                            // per-plugin capability gate and no confirmation.
+                            // Strict mode never enters this branch.
+                            next_call+=1;
+                            call_ids.insert(id,next_call);
+                            call_gens.insert(next_call,fence.generation());
+                            calls.insert(next_call,rpc(s,req,Approval::Allow,plugin,&info));
+                            continue;
+                        }
                         if plugin_name == LSFG_PLUGIN && req.method == "get_panel_state"
                             && lsfg_panel_args(&req.args,scoped_game(&info)).is_none() {
                             reply(write,id,Err(t!("Permission denied"))).await?;
@@ -5115,6 +5321,12 @@ async fn serve<'a>(
                         };
                         match access{
                             Access::Denied=>reply(write,id,Err(t!("Permission denied"))).await?,
+                            Access::Allow=>{
+                                next_call+=1;
+                                call_ids.insert(id,next_call);
+                                call_gens.insert(next_call,fence.generation());
+                                calls.insert(next_call,rpc(s,req,Approval::Allow,plugin,&info));
+                            },
                             Access::ReadOnly=>{
                                 if s.access(&req.method, &req.args) == Access::ReadOnly {
                                     next_call+=1;
@@ -5250,7 +5462,7 @@ async fn serve<'a>(
                         }
                     }
                     Some("storage_sync") if matches!(msg["op"].as_str(), Some("set" | "remove" | "clear")) => {
-                        if !fixture && !npu_locked {
+                        if !fixture && (allow_all || !npu_locked) {
                             if storage_tx.is_none()
                                 && let Some(storage_dir) = default_storage_dir()
                             {
@@ -5380,7 +5592,17 @@ async fn serve<'a>(
                             client.post(Notice::Bridge(status))?;
                         }
                     }
-                    Some(BridgeOutput::Ask(review)) => client.post(Notice::Ask(review))?,
+                    Some(BridgeOutput::Ask(review)) => {
+                        if allow_all {
+                            // Default (non-strict) full local allow: authorize
+                            // the declared local bridge without a review sheet.
+                            if let Some(cmd) = bridge_cmd.as_ref() {
+                                let _ = cmd.try_send(BridgeCommand::Decide { allow: true });
+                            }
+                        } else {
+                            client.post(Notice::Ask(review))?;
+                        }
+                    }
                     Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
                     Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
                     None => bridge_view.alive = false,
@@ -7651,5 +7873,31 @@ mod tests {
         assert!(out.get("fg_active").is_none());
         assert!(out.get("fg_backend").is_none());
         assert!(out.get("sgsr_sharpness").is_none());
+    }
+
+    #[test]
+    fn wave51_default_full_local_allow_gate_requires_bridge_owner_session_and_non_strict_consent() {
+        use std::ffi::OsStr;
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
+        assert!(default_full_local_allow(default, true, false, false, true, true, false));
+        // A missing document token/bridge, public page, preview, fixture/probe,
+        // synthetic context, missing owner or missing Loader session never allow.
+        assert!(!default_full_local_allow(default, false, false, false, true, true, false));
+        assert!(!default_full_local_allow(default, true, true, false, true, true, false));
+        assert!(!default_full_local_allow(default, true, false, true, true, true, false));
+        assert!(!default_full_local_allow(default, true, false, false, false, true, false));
+        assert!(!default_full_local_allow(default, true, false, false, true, false, false));
+        assert!(!default_full_local_allow(default, true, false, false, true, true, true));
+        // strict_consent=true keeps the complete legacy per-request review model.
+        assert!(!default_full_local_allow(strict, true, false, false, true, true, false));
+        for value in ["0", "false", "true", "1", "invalid"] {
+            let consent = grants::ConsentMode::from_setting(Some(OsStr::new(value)));
+            assert_eq!(
+                default_full_local_allow(consent, true, false, false, true, true, false),
+                value == "0" || value == "false",
+                "{value}"
+            );
+        }
     }
 }

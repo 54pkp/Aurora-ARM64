@@ -365,6 +365,12 @@ mod grants {
         pub(crate) fn policy_reads(self) -> bool {
             false
         }
+
+        /// This standalone fixture has no owner, no Loader session and no
+        /// document-token bridge: it always stays on the strict legacy model.
+        pub(crate) fn strict_consent(self) -> bool {
+            true
+        }
     }
 
     pub(crate) struct LocalReadPermit;

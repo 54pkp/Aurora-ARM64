@@ -323,7 +323,20 @@ impl Host {
             std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")),
         );
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
-        let read_only = super::context::is_strictly_read_only_plugin(&plugin.name);
+        let consent = super::grants::ConsentMode::native();
+        // Default (non-strict) product policy: the host-service dispatch closure
+        // must not impose a read-only per-plugin gate for a real local
+        // document-token bridge view. Strict mode keeps it.
+        let full_local_allow = runtime::default_full_local_allow(
+            consent,
+            bridge_ok,
+            isolated,
+            preview.is_some(),
+            owner.is_some(),
+            true,
+            info["syntheticOnly"] == true,
+        );
+        let read_only = !full_local_allow && super::context::is_strictly_read_only_plugin(&plugin.name);
         let mut info = info;
         super::context::enforce_plugin_policy(&mut info, &plugin.name);
         let initial_telemetry = info.clone();
@@ -344,7 +357,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         let hooks = runtime::RuntimeHooks {
-            consent: super::grants::ConsentMode::native(),
+            consent,
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
                     Ok(super::services::HostServiceAction::FetchNoCors(req)) => {

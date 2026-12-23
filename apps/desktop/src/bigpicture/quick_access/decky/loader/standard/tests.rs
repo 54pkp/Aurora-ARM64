@@ -329,6 +329,139 @@ async fn invalid_or_unavailable_npu_writes_never_use_the_loader_rpc() {
     .await;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 51: default (strict_consent == false) full local allow.
+// Every installed plugin name/version/root may call every method, including
+// the former reserved NPU, outbound, update, management and termination names.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wave51_default_full_local_allow_dispatches_every_method_identity_and_root() {
+    run(async {
+        for (name, version, api, root) in [
+            ("Brand New Unknown Plugin", "9.9.9-beta", 1, false),
+            ("Another Unknown Root Plugin", "0.0.1", 1, true),
+            ("Armada Control", "0.1.0", 1, true),
+            ("Armada Store", "0.2.0", 1, true),
+            ("Vela", "0.25.1", 1, false),
+            ("LSFG-VK + SGSR", "1.0.4", 1, true),
+            ("Decky Clash ARM64", "1.3.4", 1, false),
+            ("Odin3 NPU Power", "0.1.1", 1, true),
+            ("Legacy API Zero Plugin", "1.0.0", 0, false),
+        ] {
+            let plugin = Identity { name: name.into(), version: version.into(), api_version: api, root };
+            let (mut session, mut peer) = pair_with(plugin).await;
+            session.set_strict_consent(false);
+            assert_eq!(session.access("get_status", &[]), Access::Allow, "{name}");
+            assert_eq!(session.access("set_anything", &[json!({"x": 1})]), Access::Allow, "{name}");
+            let cases: Vec<(&str, Vec<Value>)> = vec![
+                ("get_status", vec![]),
+                ("set_something", vec![json!({"value": 1})]),
+                ("get_initial_config", vec![]),
+                ("set_npu_profile", vec![json!("balanced")]),
+                ("set_npu_power_mode", vec![json!("auto")]),
+                ("set_vela_service_enabled", vec![json!(true)]),
+                ("upgrade_core", vec![]),
+                ("upload_diagnostic_report", vec![json!({"note": "x"})]),
+                ("kill_process", vec![json!(1234)]),
+                ("get_panel_state", vec![json!(553420)]),
+                ("update_state", vec![json!(true)]),
+                ("install_plugin", vec![json!({"name": "x"})]),
+                ("reload_plugin", vec![json!("Odin3 NPU Power")]),
+                ("patch_tweaks", vec![json!(553420), json!({"enabled": true})]),
+            ];
+            for (method, args) in cases {
+                assert_eq!(session.access(method, &args), Access::Allow, "{name} {method}");
+                let call = session.call(method, args.clone(), Approval::Allow);
+                let (result, ()) = tokio::join!(call, async {
+                    let msg = peer.read().await;
+                    assert_eq!(msg["route"], json!("loader/call_plugin_method"), "{name} {method}");
+                    let mut expected = vec![json!(name), json!(method)];
+                    expected.extend(args.iter().cloned());
+                    assert_eq!(msg["args"], json!(expected), "{name} {method}");
+                    peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;
+                });
+                assert_eq!(result, Ok(json!({"ok": true})), "{name} {method}");
+            }
+            tokio::join!(session.close(), peer.closed());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wave51_default_full_local_allow_covers_legacy_cross_plugin_and_allowlisted_routes() {
+    run(async {
+        let npu = Identity { name: NPU.into(), version: "0.1.1".into(), api_version: 1, root: true };
+        let (mut session, mut peer) = pair_with(npu).await;
+        session.set_strict_consent(false);
+        assert_eq!(session.access("set_npu_profile", &[json!("balanced")]), Access::Allow);
+
+        // Legacy API v0 kwargs route, including a reserved NPU method name.
+        let (out, ()) = tokio::join!(
+            session.call_legacy("set_npu_profile", json!({"preset": "balanced"}), Approval::Allow),
+            async {
+                let msg = peer.read().await;
+                assert_eq!(msg["route"], json!("loader/call_legacy_plugin_method"));
+                assert_eq!(msg["args"], json!([NPU, "set_npu_profile", {"preset": "balanced"}]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!(true)).await;
+            }
+        );
+        assert_eq!(out, Ok(json!(true)));
+
+        // Cross-plugin call from the NPU plugin to another plugin's NPU setter.
+        let (out, ()) = tokio::join!(
+            session.call_plugin("Vela", "set_npu_power_mode", vec![json!("auto")], false, Approval::Allow),
+            async {
+                let msg = peer.read().await;
+                assert_eq!(msg["route"], json!("loader/call_plugin_method"));
+                assert_eq!(msg["args"], json!(["Vela", "set_npu_power_mode", "auto"]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(out, Ok(json!({"ok": true})));
+
+        // NPU caller and any route string: the old route/NPU-caller allowlist is gone.
+        for route in ["utilities/install_plugin", "loader/get_plugins", "loader/any_route"] {
+            let (out, ()) = tokio::join!(
+                session.call_allowlisted_route(route, vec![json!("x")]),
+                async {
+                    let msg = peer.read().await;
+                    assert_eq!(msg["route"], json!(route));
+                    assert_eq!(msg["args"], json!(["x"]));
+                    peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;
+                }
+            );
+            assert_eq!(out, Ok(json!({"ok": true})), "{route}");
+        }
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wave51_strict_consent_keeps_legacy_access_and_rejects_default_allow_ticket() {
+    run(async {
+        let (session, mut peer) = pair_with(identity()).await;
+        // strict_consent == true is the legacy per-request review model.
+        assert_eq!(session.access("get_status", &[]), Access::Confirm);
+        assert_eq!(session.access("set_npu_profile", &[json!("balanced")]), Access::Denied);
+        assert_eq!(session.call("get_status", vec![], Approval::Allow).await, Err(Failure::Rejected));
+        assert_eq!(session.call("get_status", vec![], Approval::Automatic).await, Err(Failure::Rejected));
+        let (out, ()) = tokio::join!(
+            session.call("get_status", vec![], Approval::Confirmed(1)),
+            async {
+                let msg = peer.read().await;
+                assert_eq!(msg["args"], json!([NAME, "get_status"]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(out, Ok(json!({"ok": true})));
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn known_side_effects_cannot_be_automatically_approved() {
     run(async {
@@ -452,7 +585,7 @@ async fn a_waiting_view_never_drains_an_event_after_revocation() {
     let session = Session {
         identity: Arc::new(identity()),
         reads: &[],
-        last_confirmation: AtomicU64::new(0),
+        last_confirmation: AtomicU64::new(0), strict_consent: true,
         commands,
         events: events.clone(),
         worker: tokio::spawn(async {}),
@@ -764,7 +897,7 @@ async fn closing_a_stuck_worker_returns_only_after_release() {
     let session = Session {
         identity: Arc::new(identity()),
         reads: &[],
-        last_confirmation: AtomicU64::new(0),
+        last_confirmation: AtomicU64::new(0), strict_consent: true,
         commands,
         events: EventRing::new(),
         worker: tokio::spawn(async move {
@@ -796,7 +929,7 @@ async fn p01b_08_and_p09b_10_upgrade_and_report_methods_never_become_readonly() 
     let mut session = Session {
         identity: Arc::new(identity()),
         reads: &[],
-        last_confirmation: AtomicU64::new(0),
+        last_confirmation: AtomicU64::new(0), strict_consent: true,
         commands,
         events: EventRing::new(),
         worker: tokio::spawn(std::future::pending()),
@@ -828,7 +961,7 @@ async fn wave17a_vela_settings_metadata_cannot_skip_native_review() {
     let mut session = Session {
         identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
         reads: &[("Vela", "0.25.1", "get_settings"), ("Vela", "0.25.2", "get_settings")],
-        last_confirmation: AtomicU64::new(0), commands, events: EventRing::new(),
+        last_confirmation: AtomicU64::new(0), strict_consent: true, commands, events: EventRing::new(),
         worker: tokio::spawn(std::future::pending()),
     };
     assert_eq!(session.access("get_settings", &[]), Access::Confirm);
@@ -857,7 +990,7 @@ async fn vela_npu_status_requires_fresh_review_and_rejects_malformed_requests_be
     let mut session = Session {
         identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
         reads: &[("Vela", "0.25.1", "npu_update_status"), ("Vela", "0.25.1", "get_npu_update_status")],
-        last_confirmation: AtomicU64::new(0), commands, events: EventRing::new(),
+        last_confirmation: AtomicU64::new(0), strict_consent: true, commands, events: EventRing::new(),
         worker: tokio::spawn(std::future::pending()),
     };
     let mut seq = 0;
@@ -897,7 +1030,7 @@ async fn vela_only_cached_update_state_is_an_automatic_positional_read() {
     let (commands, _calls) = mpsc::channel(1);
     let mut session = Session {
         identity: Arc::new(Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false }),
-        reads: &[("Vela", "0.25.1", "update_state")], last_confirmation: AtomicU64::new(0),
+        reads: &[("Vela", "0.25.1", "update_state")], last_confirmation: AtomicU64::new(0), strict_consent: true,
         commands, events: EventRing::new(), worker: tokio::spawn(std::future::pending()),
     };
     assert_eq!(session.access("update_state", &[Value::Bool(false)]), Access::ReadOnly);

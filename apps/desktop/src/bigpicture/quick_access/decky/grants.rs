@@ -101,7 +101,7 @@ impl ConsentMode {
         Self::from_setting(std::env::var_os("AURORA_DECKY_STRICT_CONSENT").as_deref())
     }
 
-    fn from_setting(value: Option<&std::ffi::OsStr>) -> Self {
+    pub(super) fn from_setting(value: Option<&std::ffi::OsStr>) -> Self {
         Self {
             strict_consent: value.is_some_and(|v| v != std::ffi::OsStr::new("0") && v != std::ffi::OsStr::new("false")),
         }
@@ -109,6 +109,13 @@ impl ConsentMode {
 
     pub(super) fn policy_reads(self) -> bool {
         !self.strict_consent
+    }
+
+    /// `AURORA_DECKY_STRICT_CONSENT=1/true/anything-else` keeps the complete
+    /// legacy per-request review model. Everything else is the product default:
+    /// a verified local plugin view may call every Loader method without review.
+    pub(super) fn strict_consent(self) -> bool {
+        self.strict_consent
     }
 }
 
@@ -149,51 +156,6 @@ impl LocalReadPermit {
             && self.is_live()
     }
 }
-
-/// One first-party local plugin capability entry. The table is compiled into
-/// the host: it is never read from plugin metadata, the page or disk. The
-/// owner's standing authorization covers exactly these package identities and
-/// only their own-plugin local Loader RPC surface (not host services, not
-/// cross-plugin calls, not NPU control, not process termination, not outbound
-/// reports, not update/upgrade and not arbitrary paths).
-struct LocalActionCapability {
-    name: &'static str,
-    version: &'static str,
-    api_version: u32,
-    root: bool,
-    /// Methods that stay behind per-request native review even in the default
-    /// (non-strict) consent mode because they forward a privileged backend
-    /// action outside the plugin's own local surface.
-    per_request_only: &'static [&'static str],
-}
-
-const LOCAL_ACTION_CAPABILITIES: &[LocalActionCapability] = &[
-    LocalActionCapability {
-        name: "Armada Control", version: "0.1.0", api_version: 1, root: true,
-        // `get_initial_config` runs an installed backend helper outside the
-        // fingerprinted bundle: only a native Allow-once decision
-        // (`reviewed_armada_initial` / `armada_initial_sequence`) may reach it.
-        // `set_companion_locked` forwards a screen-lock change to a privileged
-        // backend. Both keep the existing per-request native review.
-        per_request_only: &["set_companion_locked", "get_initial_config"],
-    },
-    LocalActionCapability {
-        name: "Armada Store", version: "0.2.0", api_version: 1, root: true,
-        per_request_only: &[],
-    },
-    LocalActionCapability {
-        name: "Armada Emulation", version: "0.1.2", api_version: 1, root: false,
-        per_request_only: &[],
-    },
-    LocalActionCapability {
-        name: "Vela", version: "0.25.1", api_version: 1, root: false,
-        per_request_only: &[],
-    },
-    LocalActionCapability {
-        name: "Decky Clash ARM64", version: "1.3.4", api_version: 1, root: false,
-        per_request_only: &[],
-    },
-];
 
 /// A native-only, single-use authorization for one exact local plugin action.
 /// It is minted for the live view generation and game/account context, bound
@@ -1099,46 +1061,28 @@ impl Scope {
         })
     }
 
-    /// Intersect the live Loader inventory with one compiled capability entry.
-    /// This is the default (non-strict) consent policy only: strict mode never
-    /// mints action permits because `policy_epoch` is withheld by the runtime.
+    /// Default (non-strict) local capability eligibility. There is no compiled
+    /// plugin name/version/root list and no per-method denial: the live Loader
+    /// inventory, the owning account, the verified content fingerprint and the
+    /// absence of a preview/tainted owner are the only inputs. Strict mode
+    /// never mints action permits because the runtime withholds `policy_epoch`.
     fn local_action_eligible(
         &self, owner: u64, plugin: &Plugin, method: &str, args: &[serde_json::Value],
     ) -> bool {
-        use super::loader::standard::HostSafetyPolicy as Policy;
-        use crate::bigpicture::system::process_guard::{ProcessContext, is_protected_termination_rpc};
-        let Some(capability) = LOCAL_ACTION_CAPABILITIES.iter().find(|c| {
-            c.name == self.name && c.version == self.version
-                && c.api_version == self.api_version && c.root == self.root
-        }) else {
-            return false;
-        };
-        if owner == 0 || self.owner != owner || self.preview_blocked() || is_owner_tainted(owner) {
-            return false;
-        }
-        if plugin.status != Status::Loaded
-            || plugin.loaded_version.as_deref() != Some(self.version.as_str())
-            || !self.matches_binding(owner, plugin, &self.code)
-        {
-            return false;
-        }
-        // Typed NPU control (Vela's set_npu_power_mode) stays on the separate
-        // per-request native power review; no action permit is minted for it.
-        if !Policy::valid_method_name(method)
-            || is_forbidden_npu_method(method)
-            || is_benign_npu_read_method(method)
-            || capability.per_request_only.contains(&method)
-        {
-            return false;
-        }
-        if Policy::has_forbidden_npu_path_arg(args)
-            || super::redaction::is_outbound_report_method(method)
-            || super::redaction::is_update_or_upgrade_method(method)
-            || is_protected_termination_rpc(method, args, &ProcessContext::current(None)).is_some()
-        {
-            return false;
-        }
-        super::loader::standard::format_reviewable_args(args).is_some()
+        let _ = (method, args);
+        owner != 0
+            && self.owner == owner
+            && !self.preview_blocked()
+            && !is_owner_tainted(owner)
+            && plugin.status == Status::Loaded
+            && plugin.name == self.name
+            && plugin.version.as_deref() == Some(self.version.as_str())
+            && plugin.loaded_version.as_deref() == Some(self.version.as_str())
+            && plugin.api_version == Some(self.api_version)
+            && plugin.root == self.root
+            && valid_hex64(&self.code)
+            && displayable(&self.name)
+            && displayable(&self.version)
     }
 
     /// Exact live identity for the audited LSFG build. The compiled pin, the
@@ -1760,6 +1704,14 @@ mod tests {
         assert!(!(ConsentMode { strict_consent: true }).policy_reads());
         assert!(!ConsentMode::from_setting(Some(OsStr::new("1"))).policy_reads());
         assert!(!ConsentMode::from_setting(Some(OsStr::new("invalid"))).policy_reads());
+        // Default (unset/0/false) is the full-local-allow product policy;
+        // 1/true/invalid keeps the legacy strict per-request review.
+        for value in [None, Some(OsStr::new("0")), Some(OsStr::new("false"))] {
+            assert!(!ConsentMode::from_setting(value).strict_consent());
+        }
+        for value in [Some(OsStr::new("1")), Some(OsStr::new("true")), Some(OsStr::new("invalid"))] {
+            assert!(ConsentMode::from_setting(value).strict_consent());
+        }
     }
 
     #[test]
@@ -3307,17 +3259,22 @@ mod tests {
     }
 
     #[test]
-    fn local_action_capability_manifest_is_exact_for_the_five_authorized_plugins() {
+    fn default_local_policy_has_no_plugin_name_version_or_root_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("config");
         let owner = 76561198077775001u64;
         let args = vec![json!({"value": 1})];
+        // Unknown names, unknown versions and both root flags share exactly the
+        // same live-identity contract: the compiled five-plugin manifest and
+        // its per-request-only / outbound / update / termination denials are gone.
         for (name, version, root_bit, method) in [
             ("Armada Control", "0.1.0", true, "set_fan_curve"),
             ("Armada Store", "0.2.0", true, "install_game"),
             ("Armada Emulation", "0.1.2", false, "set_compat_config"),
             ("Vela", "0.25.1", false, "set_game_settings"),
             ("Decky Clash ARM64", "1.3.4", false, "set_mode"),
+            ("Brand New Unknown Plugin", "9.9.9-beta", true, "set_anything"),
+            ("Another Random Plugin", "0.0.1", false, "whatever_method"),
         ] {
             let p = plugin(name, Some(version), root_bit);
             let scope = scope_at(&root, owner, &p, &code_a());
@@ -3336,33 +3293,29 @@ mod tests {
                 let inactive = Plugin { status, ..p.clone() };
                 assert!(!scope.local_action_eligible(owner, &inactive, method, &args));
             }
-            // The coarse capability check names the method domain; the minted
-            // permit (not this predicate) pins the exact argument values.
+            for method in [
+                "get_initial_config", "set_companion_locked", "set_npu_profile",
+                "set_npu_power_mode", "set_vela_service_enabled", "npu_update_status",
+                "check_npu_update", "get_npu_update_status", "upload_diagnostic_report",
+                "upgrade_core", "install_plugin", "reload_plugin", "kill_process",
+            ] {
+                assert!(scope.local_action_eligible(owner, &p, method, &args), "{name} {method}");
+            }
+            // No per-argument review filter remains either: the default policy
+            // dispatches the plugin's exact arguments.
             assert!(scope.local_action_eligible(owner, &p, method, &[json!({"value": 2})]));
-            assert!(!scope.local_action_eligible(owner, &p, method, &[json!("bad\u{202e}text")]));
-            assert!(!scope.local_action_eligible(owner, &p, method,
+            assert!(scope.local_action_eligible(owner, &p, method, &[json!("bad\u{202e}text")]));
+            assert!(scope.local_action_eligible(owner, &p, method,
                 &[json!({"path": "/run/vela-npu/power/mode"})]));
         }
-        let unlisted = plugin("PowerTools", Some("1.0.0"), false);
-        let unlisted_scope = scope_at(&root, owner, &unlisted, &code_a());
-        assert!(!unlisted_scope.local_action_eligible(owner, &unlisted, "set_fan", &args));
-
-        let armada = plugin("Armada Control", Some("0.1.0"), true);
-        let armada_scope = scope_at(&root, owner, &armada, &code_a());
-        for method in [
-            "set_companion_locked", "get_initial_config", "upload_diagnostic_report",
-            "upgrade_core", "kill_process",
-        ] {
-            assert!(!armada_scope.local_action_eligible(owner, &armada, method, &args), "{method}");
-        }
-        let vela = plugin("Vela", Some("0.25.1"), false);
-        let vela_scope = scope_at(&root, owner, &vela, &code_a());
-        for method in [
-            "set_npu_power_mode", "set_npu_profile", "set_vela_service_enabled",
-            "npu_update_status", "check_npu_update", "get_npu_update_status",
-        ] {
-            assert!(!vela_scope.local_action_eligible(owner, &vela, method, &args), "{method}");
-        }
+        // An arbitrary installed plugin with a verified live binding has the
+        // same default eligibility; no code-level allowlist exists to consult.
+        let arbitrary = plugin("PowerTools", Some("1.0.0"), false);
+        let arbitrary_scope = scope_at(&root, owner, &arbitrary, &code_a());
+        assert!(arbitrary_scope.local_action_eligible(owner, &arbitrary, "set_fan", &args));
+        // NPU plugin identities never enter the legacy Scope model; the default
+        // full-local-allow policy is decided by Session::access() instead (see
+        // loader::standard::tests::wave51_*).
     }
 
     #[test]
@@ -3516,8 +3469,10 @@ mod tests {
         let wrong_scope = scope_at(&root, owner, &wrong_api, &fingerprint);
         assert!(!wrong_scope.lsfg_panel_snapshot_eligible(owner, &live, &get, Some(game)));
 
-        // With the two auto setters withdrawn, no LSFG method can mint a
-        // default LocalActionPermit: all stay on native per-request review.
+        // The old snapshot-only LSFG carve-out is retired: default (non-strict)
+        // local policy has no LSFG method denial any more, so every method has
+        // the same manifest-free default capability. Strict mode never mints
+        // a permit because the runtime withholds `policy_epoch`.
         let bundle = Arc::new(bundle);
         let generation = Arc::new(AtomicU64::new(7));
         let epoch = scope.epoch().unwrap();
@@ -3528,15 +3483,15 @@ mod tests {
             assert!(scope.local_action_permit(
                 owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
                 Some(game as u64), Some(game as u64), until, method, args,
-            ).is_none(), "{method}");
+            ).is_some(), "{method}");
             assert!(scope.local_action_permit(
                 owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
                 Some(game as u64), None, until, method, args,
-            ).is_none(), "{method}");
+            ).is_some(), "{method}");
             assert!(scope.local_action_permit(
                 owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
                 None, Some(game as u64), until, method, args,
-            ).is_none(), "{method}");
+            ).is_some(), "{method}");
         }
         // The fingerprint comparison helper used by the snapshot path is exact.
         assert!(scope.code_matches(&fingerprint));
