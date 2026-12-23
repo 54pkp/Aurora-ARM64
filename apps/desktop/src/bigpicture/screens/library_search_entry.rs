@@ -184,9 +184,7 @@ impl Entry {
                         (true, store_projection(result, |item| item.app_id, |id| st.shown(id)))
                     })
                 });
-                if polled {
-                    self.visit.store_polled();
-                }
+                self.visit.observe_store(polled, &rows);
                 let partial = rows.partial_status();
                 match rows {
                     Projection::Ready(items) | Projection::Partial(items, _) => {
@@ -204,6 +202,34 @@ impl Entry {
                         y += 90.0 * s;
                         if let Some(status) = partial {
                             partial_notice(ui, f, &mut y, status, true);
+                        }
+                    }
+                    Projection::Error(_) => {
+                        notice(ui, f, &mut y, t!("The store didn't load"), true);
+                        // Retry is an explicit native action on the current
+                        // response slot, never an automatic request loop.
+                        if let Some(retry_key) = self.visit.store_retry_key() {
+                            let label = t!("Try again");
+                            let rect = Rect::from_min_size(pos2(left, y),
+                                vec2(paint::pill_width(ui, false, label, s).min(content), 72.0 * s));
+                            let hit = shelf_hit(browse, || bp.focus.item(ui,
+                                Id::unique(("bp-search-store-retry", retry_key)),
+                                rect, ui.clip_rect(), Place::Page));
+                            paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, s, None);
+                            if activate && hit.activated && bp.page() == Page::Search
+                                && !bp.search_osk_open
+                                && self.visit.retry_store(retry_key, &owner(bp, f),
+                                    bp.query.trim(), bp.query_changed.to_bits(),
+                                    bp.submitted == bp.query.trim())
+                            {
+                                // Scope/query and Library scroll stay intact;
+                                // the next Store poll retires only its slot.
+                                *bp.scroller("global-store-hits") = Default::default();
+                                bp.focus.current = Some(Id::unique(("bp-search-source", self.visit.scope)));
+                                bp.focus.moved = true;
+                                ui.ctx().request_repaint();
+                            }
+                            y += 84.0 * s;
                         }
                     }
                     status => status_notice(ui, f, &mut y, status, true),

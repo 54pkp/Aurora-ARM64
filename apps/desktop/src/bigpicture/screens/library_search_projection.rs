@@ -32,6 +32,14 @@ pub(super) struct RowKey {
     pub(super) generation: u64,
     pub(super) source: Source,
     pub(super) app: AppId,
+    // Independent Store attempt. Library identity survives a Store retry.
+    attempt: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) struct StoreRetryKey {
+    generation: u64,
+    attempt: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +66,8 @@ pub(super) struct Visit {
     arrival: Option<u64>,
     generation: u64,
     store_issued: bool,
+    store_failed: bool,
+    store_attempt: u64,
     pub(super) scope: Scope,
 }
 
@@ -79,6 +89,8 @@ impl Visit {
         if changed {
             self.generation = self.generation.wrapping_add(1);
             self.store_issued = false;
+            self.store_failed = false;
+            self.store_attempt = 0;
             self.query.clear();
             self.query.push_str(query);
             self.edit_epoch = edit_epoch;
@@ -94,8 +106,48 @@ impl Visit {
         self.store_issued = true;
     }
 
+    /// Accept only the current polled error as a retry basis. A missing
+    /// provider retires its prior attempt so a reinstalled extension cannot
+    /// resume an old response or accept its stale error button.
+    pub(super) fn observe_store<T>(&mut self, polled: bool, result: &Projection<T>) {
+        if matches!(result, Projection::Unavailable) && self.store_issued {
+            self.retire_store_slot();
+        } else if polled {
+            self.store_polled();
+        }
+        self.store_failed = polled && matches!(result, Projection::Error(_));
+    }
+
+    pub(super) fn store_retry_key(&self) -> Option<StoreRetryKey> {
+        (self.store_issued && self.store_failed && self.scope.shows(Source::Store))
+            .then_some(StoreRetryKey { generation: self.generation, attempt: self.store_attempt })
+    }
+
+    fn retire_store_slot(&mut self) {
+        self.store_issued = false;
+        self.store_failed = false;
+        self.store_attempt = self.store_attempt.wrapping_add(1);
+    }
+
+    /// One explicit retry of the exact submitted query on a live, eligible
+    /// provider. Only the next normal read gets a fresh slot; no read here.
+    pub(super) fn retry_store(
+        &mut self, key: StoreRetryKey, owner: &Owner, query: &str,
+        edit_epoch: u64, submitted: bool,
+    ) -> bool {
+        if self.store_retry_key() != Some(key) || !submitted || !owner.can_read_store()
+            || query.is_empty() || self.owner.as_ref() != Some(owner)
+            || self.query != query || self.edit_epoch != edit_epoch
+        {
+            return false;
+        }
+        self.retire_store_slot();
+        true
+    }
+
     pub(super) fn key(&self, source: Source, app: AppId) -> RowKey {
-        RowKey { generation: self.generation, source, app }
+        RowKey { generation: self.generation, source, app,
+            attempt: if source == Source::Store { self.store_attempt } else { 0 } }
     }
 
     /// Check again immediately before opening a native destination, not just
@@ -108,6 +160,7 @@ impl Visit {
             Source::Store => owner.can_read_store(),
         };
         eligible && !query.is_empty() && key.app != 0 && key.generation == self.generation
+            && key.attempt == self.key(key.source, key.app).attempt
             && self.scope.shows(key.source)
             && self.owner.as_ref() == Some(owner) && self.query == query
             && self.edit_epoch == edit_epoch
@@ -402,5 +455,71 @@ mod tests {
             (true, Projection::Error("fixture".into())));
         assert_eq!(confirmed_rows(vec![2u32, 9, 3], |id| Some(*id != 9)),
             Projection::Ready(vec![2, 3]));
+    }
+
+    #[test]
+    fn explicit_same_query_retry_retires_only_failed_store_attempt_once() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("fixture".into()));
+        let retry = view.store_retry_key().unwrap();
+        let store = view.key(Source::Store, 42);
+        let library = view.key(Source::Library, 42);
+        assert!(!view.fresh_store_slot());
+        assert!(view.retry_store(retry, &who, "Portal", 1, true));
+        assert!(view.fresh_store_slot());
+        assert!(view.store_retry_key().is_none());
+        assert!(!view.retry_store(retry, &who, "Portal", 1, true));
+        assert!(!view.current(store, &who, "Portal", 1));
+        assert!(view.current(library, &who, "Portal", 1));
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("second failure".into()));
+        let next = view.store_retry_key().unwrap();
+        assert_ne!(retry, next);
+        assert!(!view.retry_store(retry, &who, "Portal", 1, true));
+        assert!(view.retry_store(next, &who, "Portal", 1, true));
+    }
+
+    #[test]
+    fn retry_rejects_wrong_scope_owner_edit_submission_and_nonerror_states() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("fixture".into()));
+        let retry = view.store_retry_key().unwrap();
+        assert!(!view.retry_store(retry, &who, "Portal", 1, false));
+        assert!(!view.retry_store(retry, &owner(8, "english"), "Portal", 1, true));
+        assert!(!view.retry_store(retry, &who, "Portal", 2, true));
+        assert!(!view.retry_store(retry, &who, "Other", 1, true));
+        view.scope = Scope::Library;
+        assert!(!view.retry_store(retry, &who, "Portal", 1, true));
+        view.scope = Scope::Store;
+        for result in [Projection::<Vec<u32>>::Loading, Projection::Empty,
+            Projection::Ready(vec![42]), Projection::Partial(vec![42], PartialStatus::Loading)] {
+            view.observe_store(true, &result);
+            assert!(view.store_retry_key().is_none());
+            assert!(!view.retry_store(retry, &who, "Portal", 1, true));
+        }
+    }
+
+    #[test]
+    fn missing_store_provider_retires_its_attempt_and_never_issues_a_read() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("fixture".into()));
+        let old = view.store_retry_key().unwrap();
+        let row = view.key(Source::Store, 42);
+        let library = view.key(Source::Library, 42);
+        view.observe_store(false, &Projection::<Vec<u32>>::Unavailable);
+        assert!(view.fresh_store_slot());
+        assert!(view.store_retry_key().is_none());
+        assert!(!view.current(row, &who, "Portal", 1));
+        let next = view.key(Source::Store, 42);
+        view.observe_store(false, &Projection::<Vec<u32>>::Unavailable);
+        assert_eq!(view.key(Source::Store, 42), next);
+        assert!(view.current(library, &who, "Portal", 1));
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("new provider".into()));
+        assert!(!view.retry_store(old, &who, "Portal", 1, true));
     }
 }

@@ -81,7 +81,7 @@ class SearchWiringPreflight(unittest.TestCase):
         keys = ("All", "Library", "Store", "Friends", "Unavailable", "Store unavailable",
                 "Loading…", "No games found", "No matching games", "Offline",
                 "Type a game's name", "Loading your library…", "The store didn't load",
-                "Could not load library")
+                "Could not load library", "Try again")
         for lang in ("zh-CN", "es", "fr", "ru"):
             locale = read(ROOT / "crates/i18n/locales" / (lang + ".toml"))
             for key in keys:
@@ -96,7 +96,7 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_regression_fixtures_present_not_executed_by_this_script(self):
         names = re.findall(r"#\[test\]\s*fn (\w+)\(", self.projection)
-        self.assertEqual(len(set(names)), 12)
+        self.assertEqual(len(set(names)), 15)
         self.assertIn("fn search_route_stack_restores_query_scroll_and_result_focus()", self.patch)
 
     def test_partial_library_uses_real_catalog_completion_and_visibility_gate(self):
@@ -114,7 +114,8 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("if !submitted", self.entry)
         self.assertIn("return (false, Projection::Loading)", self.entry)
         self.assertIn("with_provider().unwrap_or((false, Projection::Unavailable))", self.projection)
-        self.assertIn("if polled", self.entry)
+        self.assertIn("self.visit.observe_store(polled, &rows)", self.entry)
+        self.assertIn("else if polled", self.projection)
         self.assertIn("Projection::Partial(items, PartialStatus::Loading)", self.projection)
 
     def test_idle_and_error_have_explicit_labels_without_raw_provider_diagnostics(self):
@@ -123,6 +124,24 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("Projection::Error(_) => notice", self.entry)
         self.assertIn('t!("The store didn\'t load")', self.entry)
         self.assertNotIn("i18n::tr_dyn(&error)", self.entry)
+
+    def test_retry_is_explicit_current_error_only_and_uses_existing_slot(self):
+        self.assertIn("Projection::Error(_) => {", self.entry)
+        self.assertIn('Id::unique(("bp-search-store-retry", retry_key))', self.entry)
+        self.assertIn("activate && hit.activated && bp.page() == Page::Search", self.entry)
+        self.assertIn("bp.submitted == bp.query.trim()", self.entry)
+        self.assertIn("self.store_retry_key() != Some(key) || !submitted || !owner.can_read_store()", self.projection)
+        self.assertIn("self.store_failed = polled && matches!(result, Projection::Error(_))", self.projection)
+        self.assertEqual(self.entry.count("search_store(st, cx, &query, fresh)"), 1)
+        retry = self.projection.split("fn retry_store(", 1)[1].split("fn key(", 1)[0]
+        self.assertIn("self.retire_store_slot();", retry)
+        self.assertNotIn("search_store", retry)
+
+    def test_store_retry_attempt_is_distinct_from_library_identity(self):
+        self.assertIn("key.attempt == self.key(key.source, key.app).attempt", self.projection)
+        self.assertIn("attempt: if source == Source::Store { self.store_attempt } else { 0 }", self.projection)
+        self.assertIn("self.store_attempt = self.store_attempt.wrapping_add(1)", self.projection)
+        self.assertIn("matches!(result, Projection::Unavailable) && self.store_issued", self.projection)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
