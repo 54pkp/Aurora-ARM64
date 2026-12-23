@@ -326,6 +326,255 @@ async fn workshop_commands_and_replies_explicit_local_delete_requires_a_current_
     fixture.assert_siblings_preserved();
 }
 
+// The session and integration tests enter through the same command handler.
+// Its only dispatch signal is a successful durable enqueue: neither a rejected
+// ticket nor a persisted storage error can inadvertently pump a waiting job.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn handle_held_command(
+    cmd: Command, held: &mut crate::download::held::Queue,
+    queue: &mut std::collections::VecDeque<crate::download::InstallRequest>,
+    apps: &HashMap<AppId, OwnedApp>, link: Link, fresh: bool, auto_downloads: bool, any_active: bool,
+    occupied: impl Fn(AppId) -> bool,
+    persist: impl FnOnce(&crate::download::held::Queue,
+        &std::collections::VecDeque<crate::download::InstallRequest>) -> std::io::Result<()>,
+) -> bool {
+    use crate::download::held::Action;
+    let Command::HeldDownload { ticket, visit, action } = cmd else { return false };
+    if held.visit() != visit { return false; }
+    let network = matches!(action, Action::Reconnect { .. });
+    let action = match action {
+        Action::Reconnect { generation } if auto_downloads && !any_active && held.admits_reconnect(generation, ticket) => Action::Confirm,
+        Action::Reconnect { .. } => return false,
+        // A raw/manual Confirm cannot spend another kind of capability.
+        Action::Confirm if held.rows.iter().any(|r| r.reconnect_ticket() == Some(ticket)) => return false,
+        other => other,
+    };
+    let ready = held.rows.iter().find(|r| if network {
+        action == Action::Confirm && r.reconnect_ticket() == Some(ticket)
+    } else { r.ticket == ticket }).is_some_and(|row| {
+        let id = row.request.app_id;
+        link == Link::Online && fresh && held.catalog_ready && apps.contains_key(&id)
+            && !occupied(id) && !queue.iter().any(|r| r.app_id == id)
+    });
+    if ready && matches!(action, Action::Review | Action::Confirm) && !held.review_current(ticket, apps) { return false; }
+    let old = (held.clone(), queue.clone());
+    let before = queue.len();
+    if !held.resolve(ticket, visit, action, ready, queue) { return false; }
+    if held.visit() != visit {
+        (*held, *queue) = old;
+        return false;
+    }
+    if persist(held, queue).is_err() {
+        (*held, *queue) = old;
+        held.reject_commit(ticket);
+        return false;
+    }
+    held.unsaved = false;
+    action == Action::Confirm && queue.len() > before
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod w44_held_entry_tests {
+    use super::*;
+    use crate::download::{Failure, InstallRequest, held::{Action, Queue, Reason, Step}, odin::Target};
+    use std::{collections::VecDeque, path::PathBuf};
+
+    struct Fixture {
+        _dir: tempfile::TempDir, path: PathBuf,
+        held: Queue, pending: VecDeque<InstallRequest>, req: InstallRequest, apps: HashMap<AppId, OwnedApp>,
+        link: Link, fresh: bool, enabled: bool, active: bool, storage: SharedStorageJobs, pumps: usize,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            // Real storage identity and real private persistence, never a game library.
+            // CI needs a writable supported mount with STATX_MNT_ID_UNIQUE.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("steamapps/common")).unwrap();
+            let (library, _) = local::odin_storage::preview(&root, None).expect("local fixture mount");
+            assert!(library.can_restore(), "fixture mount must support unique mount IDs");
+            let app = OwnedApp { app_id: 17, name: "Fixture".into(), install_dir: "Fixture".into(),
+                branches: vec![model::Branch { name: "public".into(), build_id: 7, ..Default::default() }],
+                ..Default::default() };
+            let req = InstallRequest { app_id: 17, library: root.clone(), steam_root: root.clone(), branch: "public".into(),
+                language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new(),
+                target: Some(Target::new(library, &app).expect("unoccupied fixture target")) };
+            let mut held = Queue::default();
+            held.catalog_ready = true;
+            Self { _dir: dir, path: root.join("held.json"), held, pending: VecDeque::new(), req, apps: HashMap::from([(17, app)]),
+                link: Link::Online, fresh: true, enabled: true, active: false, storage: Default::default(), pumps: 0 }
+        }
+        fn dispatch(&mut self) -> (AppId, u64) {
+            assert!(self.held.dispatch(&mut self.req, &self.apps[&17]));
+            self.held.worker().unwrap()
+        }
+        fn recover(&mut self) -> u64 {
+            self.held.leave();
+            self.held.disconnected(true);
+            self.held.recovered();
+            self.held.reconnect_generation().unwrap()
+        }
+        fn fail(&mut self) {
+            let error = Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+            self.held.complete(17, Some(&self.req), Err(&error));
+        }
+        fn late(&mut self) -> (u64, u64) {
+            let worker = self.dispatch();
+            let generation = self.recover();
+            self.fail();
+            (generation, self.held.rows[0].reconnect_ticket_for_job(worker).unwrap())
+        }
+        fn submit(&mut self, ticket: u64, visit: u64, action: Action) -> bool {
+            let cmd = Command::HeldDownload { ticket, visit, action };
+            let pump = handle_held_command(cmd, &mut self.held, &mut self.pending, &self.apps, self.link, self.fresh,
+                self.enabled, self.active, |id| storage_busy(&self.storage, id),
+                |held, queue| store::write_private(&self.path, &held.encode(None, false, queue)?));
+            if pump { self.pumps += 1; }
+            pump
+        }
+        fn retry(&mut self, key: u64, generation: u64) -> bool {
+            self.submit(key, self.held.visit(), Action::Reconnect { generation })
+        }
+    }
+
+    #[test]
+    fn late_same_job_is_spent_once_and_only_after_persist() {
+        let mut f = Fixture::new();
+        let (generation, key) = f.late();
+        assert!(!f.submit(key, f.held.visit(), Action::Confirm)); // no manual fallback
+        assert!(!f.submit(key, f.held.visit().wrapping_sub(1), Action::Reconnect { generation }));
+        assert!(f.retry(key, generation));
+        assert!(!f.retry(key, generation));
+        assert_eq!((f.pumps, f.pending.len()), (1, 1));
+        let bytes = std::fs::read(&f.path).unwrap();
+        let saved: Vec<InstallRequest> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((saved[0].library.as_path(), saved[0].branch.as_str()), (f.req.library.as_path(), "public"));
+        assert_eq!(saved[0].target.as_ref().unwrap().folder(), "Fixture");
+    }
+
+    #[test]
+    fn replacement_job_other_account_and_old_generation_never_relabel() {
+        let mut f = Fixture::new();
+        let old_job = f.dispatch();
+        let g1 = f.recover();
+        f.held.complete(17, Some(&f.req), Ok(()));
+        let new_job = f.dispatch();
+        assert_ne!(old_job, new_job);
+        f.fail();
+        assert!(f.held.rows[0].reconnect_ticket_for_job(old_job).is_none());
+        let key = f.held.rows[0].reconnect_ticket_for_job(new_job).unwrap();
+        assert!(!f.retry(key, g1)); // same app, new job after snapshot
+        let g2 = f.recover();
+        assert_ne!(g1, g2);
+        assert!(!f.retry(key, g1)); // even when paired with today's visit
+        let mut other = Fixture::new();
+        let (other_g, other_key) = other.late();
+        assert!(!other.retry(key, other_g) && !other.retry(other_key, g2));
+        assert!(f.retry(key, g2) && other.retry(other_key, other_g));
+    }
+
+    #[test]
+    fn disk_ticket_is_snapshot_only_and_manual_offline_revokes_it() {
+        let mut f = Fixture::new();
+        let worker = f.dispatch();
+        f.fail();
+        let old = f.held.rows[0].reconnect_ticket().unwrap();
+        let bytes = f.held.encode(None, false, &f.pending).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json[0]["retry_on_reconnect"], true);
+        assert!(json[0].get("source_job").is_none() && json[0].get("generation").is_none());
+        f.held = Queue::load(Ok(bytes));
+        f.held.catalog_ready = true;
+        let key = f.held.rows[0].reconnect_ticket().unwrap();
+        assert_ne!(key, old);
+        assert!(f.held.rows[0].reconnect_ticket_for_job(worker).is_none());
+        let g1 = f.recover();
+        f.held.disconnected(false); // GoOffline during reconnect or after success
+        f.held.recovered(); // merely GoOnline
+        assert!(f.held.reconnect_generation().is_none() && !f.retry(key, g1));
+        let g2 = f.recover();
+        assert!(f.retry(key, g2));
+    }
+
+    #[test]
+    fn gated_held_command_cannot_enqueue_or_pump() {
+        let mut f = Fixture::new();
+        let (g, key) = f.late();
+        f.link = Link::Offline;
+        assert!(!f.retry(key, g));
+        f.link = Link::Online;
+        f.fresh = false;
+        assert!(!f.retry(key, g));
+        f.fresh = true;
+        f.held.catalog_ready = false;
+        assert!(!f.retry(key, g));
+        f.held.catalog_ready = true;
+        let app = f.apps.remove(&17).unwrap();
+        assert!(!f.retry(key, g));
+        f.apps.insert(17, app);
+        f.enabled = false;
+        assert!(!f.retry(key, g));
+        f.enabled = true;
+        f.active = true;
+        assert!(!f.retry(key, g));
+        f.active = false;
+        f.pending.push_back(f.req.clone());
+        assert!(!f.retry(key, g) && f.pending.len() == 1);
+        f.pending.clear();
+        f.storage.lock().unwrap().moving.insert(17, Default::default());
+        assert!(!f.retry(key, g));
+        f.storage.lock().unwrap().moving.clear();
+        f.apps.get_mut(&17).unwrap().branches[0].build_id += 1;
+        assert!(!f.retry(key, g));
+        assert!(matches!(f.held.rows[0].reason, Reason::ReleaseChanged));
+        assert!(f.held.rows[0].reconnect_ticket().is_none() && f.pending.is_empty() && f.pumps == 0);
+    }
+
+    #[test]
+    fn replaced_directory_and_persist_failure_never_pump() {
+        let mut changed = Fixture::new();
+        let (g, key) = changed.late();
+        std::fs::create_dir(changed.req.library.join("steamapps/common/Fixture")).unwrap();
+        assert!(!changed.retry(key, g));
+        assert!(matches!(changed.held.rows[0].reason, Reason::Storage(_)));
+        assert!(changed.pending.is_empty() && changed.pumps == 0);
+        let mut f = Fixture::new();
+        let (g, key) = f.late();
+        std::fs::write(&f.path, b"not a directory").unwrap();
+        f.path = f.path.join("impossible.json");
+        assert!(!f.retry(key, g));
+        assert!(f.pending.is_empty() && f.pumps == 0 && f.held.rows[0].commit_failed);
+        assert!(f.held.rows[0].reconnect_ticket().is_none() && !f.retry(key, g));
+    }
+
+    #[test]
+    fn pause_cancel_and_manual_review_keep_distinct_authority() {
+        for cancel in [false, true] {
+            let mut f = Fixture::new();
+            let worker = f.dispatch();
+            let g = f.recover();
+            if cancel { f.held.dismiss(&f.req); } else { f.held.manual_control(17, true); }
+            f.fail();
+            assert!(f.held.rows[0].reconnect_ticket_for_job(worker).is_none());
+            let manual = f.held.rows[0].ticket;
+            assert!(!f.retry(manual, g) && f.pending.is_empty() && f.pumps == 0);
+        }
+        let mut f = Fixture::new();
+        let (g, key) = f.late();
+        f.enabled = false; // user confirmation remains independent of automatic policy
+        let visit = f.held.visit();
+        let manual = f.held.rows[0].ticket;
+        assert!(!f.submit(manual, visit, Action::Confirm)); // no Step::Review
+        assert!(!f.submit(manual, visit, Action::Review));
+        assert!(matches!(f.held.rows[0].step(visit), Step::Review(_)));
+        assert!(!f.retry(key, g));
+        let reviewed = f.held.rows[0].ticket;
+        assert!(f.submit(reviewed, visit, Action::Confirm));
+        assert_eq!((f.pumps, f.pending.len()), (1, 1));
+    }
+}
+
 // Untagged queue actions can wait behind a saved login. A command issued
 // by the preceding session must not operate on the new user's queue.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3283,6 +3532,9 @@ async fn online(
     // Session serializes policy changes with pause/resume, disconnect and storage checks.
     let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
     throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Polled only while an approved batch has pending capabilities (never a new sweep).
+    let mut reconnect_tick = tokio::time::interval(Duration::from_secs(5));
+    reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     if !offline_start {
         sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
@@ -4720,35 +4972,16 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::RetryQueueSave) => st.save_downloads(sink),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::HeldDownload { ticket, visit, action }) => {
-                    if st.held.visit() != visit { continue; }
-                    let ready = st.held.rows.iter().find(|row| row.ticket == ticket).is_some_and(|row| {
-                        let id = row.request.app_id;
-                        st.link == Link::Online && st.apps_fresh && st.held.catalog_ready && st.apps.contains_key(&id)
-                            && !storage_busy(storage, id) && !st.running.contains_key(&id)
-                            && !st.verifying.contains_key(&id) && !st.active.as_ref().is_some_and(|a| a.0 == id)
-                            && !st.queue.iter().any(|r| r.app_id == id)
-                    });
-                    if ready && matches!(action, crate::download::held::Action::Review | crate::download::held::Action::Confirm)
-                        && !st.held.review_current(ticket, &st.apps)
-                    {
-                        st.publish_held(sink);
-                        continue;
-                    }
-                    let old = (st.held.clone(), st.queue.clone());
-                    if st.held.resolve(ticket, visit, action, ready, &mut st.queue) {
-                        if st.held.visit() != visit {
-                            (st.held, st.queue) = old;
-                        } else if st.persist_held().is_err() {
-                            (st.held, st.queue) = old;
-                            st.held.reject_commit(ticket);
-                        } else {
-                            st.held.unsaved = false;
-                            if action == crate::download::held::Action::Confirm {
-                                st.pump(sink, &dl_tx);
-                            }
-                        }
-                    }
+                Some(cmd @ Command::HeldDownload { .. }) => {
+                    let path = st.downloads_path();
+                    let paused = st.held_persisted_pause();
+                    let active_req = st.active_req.as_ref();
+                    let pump = handle_held_command(cmd, &mut st.held, &mut st.queue, &st.apps,
+                        st.link, st.apps_fresh, st.auto_downloads, st.active.is_some() || active_req.is_some(),
+                        |id| storage_busy(storage, id) || st.running.contains_key(&id) || st.verifying.contains_key(&id)
+                            || st.active.as_ref().is_some_and(|a| a.0 == id),
+                        |held, queue| store::write_private(&path, &held.encode(active_req, paused, queue)?));
+                    if pump { st.pump(sink, &dl_tx); }
                     st.publish_held(sink);
                 }
                 Some(Command::Install(req)) => {
@@ -5015,6 +5248,13 @@ async fn online(
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let _ = tx.send(());
                 });
+            }
+            _ = reconnect_tick.tick(), if st.reconnect_wake_enabled() => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    st.held.prune_reconnect();
+                    if st.held.has_reconnect_wake() { st.publish_held(sink); }
+                }
             }
             _ = throttle_tick.tick(), if st.active.is_some() => st.refresh_active_throttle(sink),
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
@@ -6289,6 +6529,15 @@ impl Online {
         });
     }
 
+    fn reconnect_wake_enabled(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.link == Link::Online && self.auto_downloads && self.apps_fresh && self.held.catalog_ready
+            && !self.held.unsaved && !self.held.damaged && !self.held.unreadable
+            && self.active.is_none() && self.queue.is_empty() && self.held.has_reconnect_wake() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    }
+
     /// Unfinished downloads (running first, then the queue), per account.
     fn downloads_path(&self) -> std::path::PathBuf {
         store::config_dir().join(format!("downloads-{}.json", self.me))
@@ -6300,11 +6549,15 @@ impl Online {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn persist_held(&self) -> std::io::Result<()> {
-        let paused = self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
+    fn held_persisted_pause(&self) -> bool {
+        self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
             || (!self.auto_paused && !self.throttle.owns_pause && !self.throttle.owns_sleep() && !self.held.paused_for_game(*id)
-                && p.paused.load(std::sync::atomic::Ordering::Relaxed)));
-        let bytes = self.held.encode(self.active_req.as_ref(), paused, &self.queue)?;
+                && p.paused.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn persist_held(&self) -> std::io::Result<()> {
+        let bytes = self.held.encode(self.active_req.as_ref(), self.held_persisted_pause(), &self.queue)?;
         store::write_private(&self.downloads_path(), &bytes)
     }
 
@@ -8189,6 +8442,9 @@ impl Online {
 impl Online {
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
+            // GoOffline while a reconnect is pending does not call drop_connection.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if link == Link::Offline { self.held.disconnected(false); }
             self.link = link;
             sink(Event::Link(link));
         }
@@ -8226,6 +8482,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.held.leave();
+            self.held.disconnected(self.link == Link::Online && matches!(next_link, Link::Reconnecting { .. }));
             self.held.catalog_ready = false;
             self.apps_fresh = false;
             self.downloads_restored = false;
@@ -8281,6 +8538,9 @@ impl Online {
         {
             self.family_since = crate::download::held::ticket();
             self.workshop_since = crate::download::held::ticket();
+            self.held.recovered();
+            // The immutable generation + membership must reach the UI before Online.
+            self.publish_held(sink);
         }
         // Retire any reads issued while disconnected before announcing the new transport.
         self.profile_read = None;

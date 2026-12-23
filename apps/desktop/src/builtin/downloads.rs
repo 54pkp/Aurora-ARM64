@@ -105,9 +105,10 @@ struct PageListCache {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct ReconnectSweep {
+    last: Option<(u64, client::Link)>,
     offline: Option<u64>,
     online: Option<u64>,
-    collect: bool,
+    generation: Option<u64>,
     in_flight: Option<(model::AppId, u64)>,
     pending: std::collections::VecDeque<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -116,17 +117,37 @@ struct ReconnectSweep {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl ReconnectSweep {
-    fn link(&mut self, owner: u64, online: bool, worker: Option<(model::AppId, u64)>) {
-        if owner == 0 { return; }
-        if !online {
-            if self.offline != Some(owner) {
-                *self = Self { offline: Some(owner), in_flight: worker, ..Default::default() };
+    fn link(&mut self, owner: u64, link: client::Link, worker: Option<(model::AppId, u64)>,
+        generation: Option<u64>, snapshot: impl IntoIterator<Item = u64>) {
+        use client::Link;
+        let previous = self.last.filter(|(id, _)| *id == owner).map(|(_, link)| link);
+        match (previous, link) {
+            (Some(Link::Online), Link::Reconnecting { .. }) if owner != 0 => {
+                *self = Self { offline: Some(owner), in_flight: worker, ..Self::default() };
             }
-        } else if self.offline.take() == Some(owner) {
-            self.online = Some(owner);
-            self.collect = true;
-        } else if self.online != Some(owner) {
-            *self = Self::default();
+            (Some(Link::Reconnecting { .. }), Link::Online)
+                if owner != 0 && self.offline == Some(owner) && generation.is_some() => {
+                self.offline = None;
+                self.online = Some(owner);
+                self.generation = generation;
+                for key in snapshot { self.remember(key); }
+            }
+            (Some(Link::Reconnecting { .. }), Link::Reconnecting { .. })
+            | (Some(Link::Online), Link::Online) if owner != 0 => {}
+            _ => *self = Self::default(),
+        }
+        self.last = (owner != 0).then_some((owner, link));
+    }
+
+    fn late(&mut self, worker: Option<(model::AppId, u64)>,
+        lookup: impl FnOnce((model::AppId, u64)) -> Option<u64>) {
+        if let Some(original) = self.in_flight {
+            if let Some(key) = lookup(original) {
+                self.remember(key);
+                self.in_flight = None;
+            } else if worker != Some(original) {
+                self.in_flight = None;
+            }
         }
     }
 
@@ -751,11 +772,23 @@ impl Extension for Downloads {
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        match event {
-            client::Event::Link(link) => self.reconnect.link(
-                ctx.state.steam_id, *link == client::Link::Online, ctx.state.held.worker()),
-            client::Event::LoggedOut { .. } => self.reconnect = Default::default(),
-            _ => {}
+        {
+            let owner = ctx.state.steam_id;
+            if self.reconnect.last.is_some_and(|(id, _)| id != owner) {
+                self.reconnect = Default::default();
+            }
+            match event {
+                client::Event::Link(link) => {
+                    let held = &ctx.state.held;
+                    self.reconnect.link(owner, *link, held.worker(), held.reconnect_generation(),
+                        held.rows.iter().filter_map(|r| r.reconnect_ticket()));
+                }
+                client::Event::LoggedOut { .. } => self.reconnect = Default::default(),
+                _ => {}
+            }
+            // State broadcasts run without paint. A bounded session wake also
+            // supplies a fresh HeldDownloads when everything else is quiet.
+            self.retry_after_reconnect(ctx);
         }
         if self.cancel_review.is_some_and(|r| match event {
             client::Event::DownloadQueue(_) => r.row == CancelRow::Queued,
@@ -965,31 +998,22 @@ impl Downloads {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn retry_after_reconnect(&mut self, ctx: &Ctx) {
-        if self.reconnect.online.is_none() { return; }
-        if self.reconnect.online != Some(ctx.state.steam_id) {
-            self.reconnect = Default::default();
-            return;
-        }
-        if !region_online(ctx.state) || !ctx.state.held.catalog_ready { return; }
+        let Some(generation) = self.reconnect.generation else { return };
+        if self.reconnect.online != Some(ctx.state.steam_id) || !ctx.state.online() { return; }
         let held = &ctx.state.held;
-        if std::mem::take(&mut self.reconnect.collect) {
-            for key in held.rows.iter().filter_map(|r| r.reconnect_ticket()) {
-                self.reconnect.remember(key);
-            }
-        }
-        // A worker may finish reporting its network failure after the link
-        // already recovered. Follow just that worker, never a replacement.
-        if let Some(job) = self.reconnect.in_flight {
-            if let Some(row) = held.rows.iter().find(|r| r.request.app_id == job.0) {
-                if let Some(key) = row.reconnect_ticket() { self.reconnect.remember(key); }
-                self.reconnect.in_flight = None;
-            } else if held.worker() != Some(job) { self.reconnect.in_flight = None; }
-        }
+        if held.reconnect_generation() != Some(generation) { return; }
+        self.reconnect.late(held.worker(), |job| {
+            held.rows.iter().find_map(|row| row.reconnect_ticket_for_job(job))
+        });
         if self.reconnect.pending.is_empty() {
-            if self.reconnect.in_flight.is_none() { self.reconnect.online = None; }
+            if self.reconnect.in_flight.is_none() {
+                self.reconnect.online = None;
+                self.reconnect.generation = None;
+            }
             return;
         }
-        if held.unsaved || held.unreadable || held.damaged || held.worker().is_some() || !ctx.state.download_queue.is_empty()
+        if !region_online(ctx.state) || !held.catalog_ready || held.unsaved || held.unreadable || held.damaged
+            || held.worker().is_some() || !ctx.state.download_queue.is_empty()
             || self.reconnect.last_check.is_some_and(|t| t.elapsed().as_secs() < 5) { return; }
         self.reconnect.last_check = Some(std::time::Instant::now());
         if !self.flags.lock().is_ok_and(|f| f.auto_updates) { return; }
@@ -1001,10 +1025,10 @@ impl Downloads {
         // Do not replay a new failure from this attempt or a human review
         // ticket. Busy rows may be retried; one cannot starve another.
         while let Some(key) = self.reconnect.pending.pop_front() {
-            if held.rows.iter().any(|r| r.reconnect_ticket() == Some(key)) {
+            if held.admits_reconnect(generation, key) {
                 self.reconnect.pending.push_back(key);
                 ctx.send(client::Command::HeldDownload { ticket: key, visit: held.visit(),
-                    action: client::download::held::Action::Confirm });
+                    action: client::download::held::Action::Reconnect { generation } });
                 break;
             }
         }
@@ -2092,18 +2116,45 @@ mod download_policy_tests {
     #[test]
     fn wave33_network_sweep_requires_an_observed_same_account_edge_and_deduplicates() {
         let mut sweep = ReconnectSweep::default();
-        sweep.link(9, true, None);
+        use client::Link;
+        let loss = Link::Reconnecting { attempt: 1, retry_in: 2 };
+        sweep.link(9, Link::Online, None, None, []);
         assert_eq!(sweep.online, None); // Ordinary startup must not resume held content.
-        sweep.link(9, false, Some((17, 31)));
-        sweep.link(9, false, None); // Duplicate offline event keeps the original worker.
-        sweep.link(8, true, None);
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, loss, None, None, []); // Keep the original worker.
+        sweep.link(8, Link::Online, None, Some(51), [13]);
         assert_eq!(sweep.online, None);
-        sweep.link(9, false, Some((17, 31)));
-        sweep.link(9, true, None);
-        assert!(sweep.collect);
+        sweep.link(9, Link::Online, None, None, []);
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, Link::Online, None, Some(52), [7, 7]);
+        sweep.link(9, Link::Online, None, Some(52), [99]); // No second snapshot.
+        assert_eq!(sweep.generation, Some(52));
         assert_eq!(sweep.in_flight, Some((17, 31)));
         sweep.remember(7); sweep.remember(9); sweep.remember(7);
         assert_eq!(sweep.pending.into_iter().collect::<Vec<_>>(), vec![7, 9]);
+    }
+
+    #[test]
+    fn wave44_manual_offline_clears_batch_and_late_worker_admission_is_once_only() {
+        use client::Link;
+        let loss = Link::Reconnecting { attempt: 1, retry_in: 2 };
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(9, Link::Online, None, None, []);
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, Link::Offline, None, None, []);
+        sweep.link(9, loss, None, None, []);
+        sweep.link(9, Link::Online, None, Some(71), [5]);
+        assert!(sweep.pending.is_empty() && sweep.generation.is_none());
+        sweep.link(9, loss, Some((17, 32)), None, []);
+        sweep.link(9, Link::Online, None, Some(72), [5]);
+        sweep.late(Some((17, 32)), |_| None);
+        sweep.late(None, |original| (original == (17, 32)).then_some(6));
+        sweep.late(None, |_| panic!("a late capability is admitted once"));
+        assert_eq!(sweep.pending.iter().copied().collect::<Vec<_>>(), [5, 6]);
+        sweep.link(9, loss, Some((17, 33)), None, []);
+        sweep.link(9, Link::Online, None, Some(73), []);
+        sweep.late(Some((17, 34)), |original| (original == (17, 34)).then_some(9));
+        assert!(sweep.pending.is_empty() && sweep.in_flight.is_none());
     }
 
     #[test]
