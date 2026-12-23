@@ -3371,11 +3371,11 @@ pub mod art {
         }
     }
 
-    fn grouped_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> [Vec<&'a str>; 3] {
+    fn grouped_density_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> [[Vec<&'a str>; 2]; 3] {
         let mut seen = Vec::new();
         [language, "english", ""].map(|locale| {
-            let mut group = Vec::new();
-            for density in [prefer_2x, !prefer_2x] {
+            [prefer_2x, !prefer_2x].map(|density| {
+                let mut group = Vec::new();
                 for entry in paths.iter().filter(|p| p.language == locale && p.double_density == density) {
                     let path = entry.path.as_str();
                     if !seen.contains(&path) {
@@ -3383,9 +3383,13 @@ pub mod art {
                         group.push(path);
                     }
                 }
-            }
-            group
+                group
+            })
         })
+    }
+
+    fn grouped_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> [Vec<&'a str>; 3] {
+        grouped_density_paths(language, paths, prefer_2x).map(|tiers| tiers.into_iter().flatten().collect())
     }
 
     fn preferred_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> Vec<&'a str> {
@@ -3412,6 +3416,27 @@ pub mod art {
             SlotPaths::Direct(path) => Some([Vec::new(), Vec::new(), vec![path.clone()]]),
             SlotPaths::Localized { paths, .. } => {
                 Some(grouped_paths(locale, paths, prefer_2x).map(|group| group.into_iter().map(str::to_owned).collect()))
+            }
+        }).unwrap_or_default()
+    }
+
+    /// Current, English, default; each with preferred density then alternate.
+    /// Keep explicit PICS image2x metadata, even when its basename has no 2x suffix.
+    pub type LocaleDensityPaths = [[Vec<String>; 2]; 3];
+
+    pub fn catalog_paths_by_locale_and_density(
+        id: AppId, file: &'static str, locale: &str, prefer_2x: bool,
+    ) -> LocaleDensityPaths {
+        PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
+            SlotPaths::Direct(path) => {
+                let mut groups: LocaleDensityPaths = Default::default();
+                let (_, density) = catalog_variant(path)?;
+                groups[2][if density == prefer_2x { 0 } else { 1 }].push(path.clone());
+                Some(groups)
+            }
+            SlotPaths::Localized { paths, .. } => {
+                Some(grouped_density_paths(locale, paths, prefer_2x)
+                    .map(|tiers| tiers.map(|group| group.into_iter().map(str::to_owned).collect())))
             }
         }).unwrap_or_default()
     }

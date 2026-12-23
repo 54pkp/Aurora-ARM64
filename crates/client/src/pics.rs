@@ -1193,6 +1193,14 @@ mod tests {
         assert_eq!(contract("hash/library_hero_blur_schinese.jpg"), None);
         assert_eq!(contract("hash/library_hero_schinese.jpg"), Some("library_hero.jpg"));
         model::art::replace_catalog(std::iter::once((id, art.as_slice())), || "english");
+        // A PICS image_2x declaration with an ordinary basename stays in
+        // the high-density local-cache tier rather than being inferred from its name.
+        let tiers = model::art::catalog_paths_by_locale_and_density(
+            id, "library_600x900.jpg", "schinese", true,
+        );
+        assert_eq!(tiers[0][0], vec!["dense/library_capsule.jpg".to_owned()]);
+        assert_eq!(tiers[0][1], vec!["zh/library_capsule_schinese.jpg".to_owned()]);
+        assert_eq!(tiers[1][0], vec!["en/library_capsule_2x.jpg".to_owned()]);
         let normal = model::art::capsule_for_locale(id, "schinese", false);
         let hi = model::art::capsule_for_locale(id, "schinese", true);
         assert_ne!(normal, hi);

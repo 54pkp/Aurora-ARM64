@@ -299,6 +299,7 @@ fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedAr
     ART_EXTS.into_iter().find_map(|ext| valid_game_art(grid.join(format!("{app}{suffix}.{ext}")), kind))
 }
 
+#[cfg(test)]
 fn portrait_file(
     root: &Path, account: u32, app: model::AppId, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
@@ -306,11 +307,28 @@ fn portrait_file(
         .or_else(|| cached_game_file_with_density(root, app, CachedArtwork::Portrait, lang, catalog, prefer_2x))
 }
 
+#[cfg(test)]
 fn header_file(
     root: &Path, account: u32, app: model::AppId, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
     custom_card_file(root, account, app, CachedArtwork::Header)
         .or_else(|| cached_game_file_with_density(root, app, CachedArtwork::Header, lang, catalog, prefer_2x))
+}
+
+// A card's PICS catalog retains density metadata instead of flattening the
+// tiers before the local named-cache fallback has a chance to find that tier.
+fn card_file_with_tiers(
+    root: &Path, account: u32, app: model::AppId, kind: CachedArtwork, lang: &str,
+    catalog: &model::art::LocaleDensityPaths, prefer_2x: bool,
+) -> Option<String> {
+    custom_card_file(root, account, app, kind)
+        .or_else(|| cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Tiered(catalog), prefer_2x))
+}
+
+#[derive(Clone, Copy)]
+enum CachedCatalog<'a> {
+    Ordered(&'a [Vec<String>; 3]),
+    Tiered(&'a model::art::LocaleDensityPaths),
 }
 
 /// Resolve only this app's exact or bounded named cache entries, in locale order.
@@ -323,6 +341,12 @@ fn cached_game_file(
 fn cached_game_file_with_density(
     root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
+    cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Ordered(catalog), prefer_2x)
+}
+
+fn cached_game_file_ordered(
+    root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: CachedCatalog<'_>, prefer_2x: bool,
+) -> Option<String> {
     if app == 0 || !root.is_absolute() { return None; }
     let cache = library_cache(root)?;
     let dir = cache.join(app.to_string());
@@ -332,7 +356,11 @@ fn cached_game_file_with_density(
         if !safe_dir { return None; }
         paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, kind))
     };
-    if let Some(value) = exact(&catalog[0]) { return Some(value); }
+    let preferred_current = match catalog {
+        CachedCatalog::Ordered(groups) => &groups[0],
+        CachedCatalog::Tiered(groups) => &groups[0][0],
+    };
+    if let Some(value) = exact(preferred_current) { return Some(value); }
     // Probe only bounded, ordinary app-owned folders. Flat and nested files
     // use the same locale order; never roam other app or userdata directories.
     let mut hashes = Vec::new();
@@ -351,15 +379,38 @@ fn cached_game_file_with_density(
     }
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if localized && !lang.eq_ignore_ascii_case("english") {
-        if let Some(value) = named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, lang, prefer_2x) {
-            return Some(value);
+    let named = |language: &str, density: Option<bool>| {
+        named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density)
+    };
+    let selected = match catalog {
+        CachedCatalog::Ordered(groups) => {
+            // Preserve the independent Hero/legacy resolver's previous order.
+            if localized && !lang.eq_ignore_ascii_case("english") {
+                if let Some(value) = named(lang, None) { return Some(value); }
+            }
+            exact(&groups[1])
+                .or_else(|| named("english", None))
+                .or_else(|| exact(&groups[2]))
+                .or_else(|| named("", None))
         }
-    }
-    exact(&catalog[1])
-        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, "english", prefer_2x))
-        .or_else(|| exact(&catalog[2]))
-        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, "", prefer_2x))
+        CachedCatalog::Tiered(groups) => {
+            let locale = |tiers: &[Vec<String>; 2], language: Option<&str>| {
+                exact(&tiers[0])
+                    .or_else(|| language.and_then(|name| named(name, Some(prefer_2x))))
+                    .or_else(|| exact(&tiers[1]))
+                    .or_else(|| language.and_then(|name| named(name, Some(!prefer_2x))))
+            };
+            // Finish both densities of the current locale before English or
+            // default. Exact PICS wins within its tier, but a genuine named
+            // preferred-density file must not lose to an alternate-density exact one.
+            locale(&groups[0], localized.then_some(lang))
+                .or_else(|| if !lang.eq_ignore_ascii_case("english") {
+                    locale(&groups[1], Some("english"))
+                } else { None })
+                .or_else(|| locale(&groups[2], Some("")))
+        }
+    };
+    selected
         .or_else(|| {
             // The pregenerated portrait is a separate, known asset, not a cropped header.
             // Accept it only by its exact name, in this app's cache, after capsule variants.
@@ -374,7 +425,7 @@ fn cached_game_file_with_density(
 #[allow(clippy::too_many_arguments)]
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
-    app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool,
+    app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool, only_density: Option<bool>,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
     // Preserve the exact PICS candidates checked by the caller. For the
@@ -383,6 +434,7 @@ fn named_cached_game_art(
     // The independently resolved wallpaper retains its existing layout order.
     let mut deferred_flat = Vec::new();
     for dense in [prefer_2x, !prefer_2x] {
+        if only_density.is_some_and(|requested| requested != dense) { continue; }
         let mut filenames = Vec::new();
         for base in kind.names() {
             for ext in ART_EXTS {
@@ -473,17 +525,8 @@ fn card_art_urls(
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let local = match kind {
-            CachedArtwork::Header => {
-                let catalog = model::art::header_paths_by_locale(app, lang, prefer_2x);
-                header_file(&root, account, app, lang, &catalog, prefer_2x)
-            }
-            CachedArtwork::Portrait => {
-                let catalog = model::art::portrait_paths_by_locale(app, lang, prefer_2x);
-                portrait_file(&root, account, app, lang, &catalog, prefer_2x)
-            }
-            CachedArtwork::Hero => None,
-        };
+        let catalog = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), lang, prefer_2x);
+        let local = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x);
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
         drop(permit);
         ctx.request_repaint();
@@ -883,6 +926,70 @@ mod tests {
             std::fs::remove_file(high).unwrap();
             assert_eq!(cached_game_file_with_density(root, 85, kind, "schinese", &none, true),
                 file_url(low));
+        }
+    }
+
+    #[test]
+    fn named_high_density_card_beats_exact_low_density_for_same_locale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = 4_012_052_201;
+        let cache = root.join("appcache/librarycache");
+        let modern = cache.join(app.to_string());
+        let hashed = modern.join("c".repeat(40));
+        let owner = root.join("userdata/7/config/grid");
+        std::fs::create_dir_all(&hashed).unwrap();
+        std::fs::create_dir_all(&owner).unwrap();
+
+        for (kind, stem, size, custom_name) in [
+            (CachedArtwork::Header, "header", (46, 21), format!("{app}.png")),
+            (CachedArtwork::Portrait, "library_capsule", (21, 46), format!("{app}p.png")),
+        ] {
+            let low = format!("current/{stem}.png");
+            let high = format!("current2x/{stem}.png");
+            let english = format!("english/{stem}.png");
+            let named = hashed.join(format!("{stem}_schinese_2x.png"));
+            let paths = [(&low, "schinese", false), (&high, "schinese", true), (&english, "english", true)]
+                .map(|(path, language, double_density)| model::art::CatalogPath {
+                    language: language.into(), path: (*path).clone(), double_density, store_asset_mtime: Some(123),
+                });
+            model::art::replace_catalog(std::iter::once((app, paths.as_slice())), || "schinese");
+            let prefer_high = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), "schinese", true);
+            let prefer_low = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), "schinese", false);
+            model::art::replace_catalog(std::iter::once((app, &[][..])), || "schinese");
+            assert_eq!(prefer_high[0][0], vec![high.clone()]);
+            assert_eq!(prefer_high[0][1], vec![low.clone()]);
+            assert_eq!(prefer_low[0][0], vec![low.clone()]);
+            assert_eq!(prefer_high[1][0], vec![english.clone()]);
+
+            let image = image::RgbImage::new(size.0, size.1);
+            let dense = image::RgbImage::new(size.0 * 2, size.1 * 2);
+            for relative in [&low, &high, &english] {
+                std::fs::create_dir_all(modern.join(relative).parent().unwrap()).unwrap();
+            }
+            image.save(modern.join(&low)).unwrap();
+            dense.save(modern.join(&english)).unwrap();
+            dense.save(&named).unwrap();
+            // The declared dense path is missing; the genuine named one
+            // keeps the requested language and density before the exact 1x.
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(named.clone()));
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_low, false),
+                file_url(modern.join(&low)));
+            dense.save(modern.join(&high)).unwrap();
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(modern.join(&high)));
+            // A valid same-owner custom file still precedes both density tiers.
+            let custom = owner.join(custom_name);
+            image.save(&custom).unwrap();
+            assert_eq!(card_file_with_tiers(root, 7, app, kind, "schinese", &prefer_high, true),
+                file_url(custom));
+            std::fs::remove_file(modern.join(&high)).unwrap();
+            image::RgbImage::new(size.1, size.0).save(&named).unwrap();
+            // Wrong-shape named 2x is not a substitute; keep Chinese 1x
+            // before the genuine English 2x.
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+                file_url(modern.join(&low)));
         }
     }
 
