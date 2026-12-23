@@ -592,7 +592,14 @@ impl Editor {
     fn discard_draft(&mut self) {
         wipe_draft(&mut self.draft);
         self.recovered = false;
-        self.osk = OskState::game_draft();
+        // Reset the draft and physical state, not the cancellation contract.
+        // A floating request can briefly lose its field and then reactivate
+        // while the exact Steamworks request still owns this editor.
+        self.osk = if self.steamworks.is_some() {
+            OskState::steamworks_draft()
+        } else {
+            OskState::game_draft()
+        };
         self.osk.discard_presses();
         self.prefs_cache.last_applied = None;
         self.fallback = false;
@@ -1435,15 +1442,24 @@ mod tests {
     // The fixture never constructs the layer host or sends the returned payload.
     #[test]
     fn g11_name_and_chat_confirm_english_or_pinyin_once() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use client::ipc::protocol::GameEvent;
+
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for floating in [false, true] {
+        for (skin, floating, cancel) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
+            [false, true].into_iter().flat_map(move |floating| [false, true].map(|cancel| (skin, floating, cancel)))
+        }) {
             for language in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin] {
                 let ctx = egui::Context::default();
-                ctx.data_mut(|data| data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
-                    enabled_languages: vec![language],
-                    key_hover_haptics: false,
-                    ..Default::default()
-                }));
+                ctx.data_mut(|data| {
+                    data.insert_temp(Id::unique("aurora_active_skin"), skin);
+                    data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        enabled_languages: vec![language],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    });
+                });
                 let original = "Player-";
                 let req = SteamworksTextInputRequest {
                     app_id: 25, token: "g11-synthetic-launch".into(), pid: 67,
@@ -1486,14 +1502,32 @@ mod tests {
                 assert!(!editor.closed && !editor.osk.composing());
                 assert!(editor.take_submission().is_none());
                 let expected = editor.draft.clone();
-                w07_g11_draw(&ctx, &mut editor, screen, 2.4, vec![Press::Rt]);
-                let result = editor.take_submission().expect("one confirmed draft");
+                // Exercise the actual Editor on each skin. Back wins over RT
+                // even after a complete word has been put in the private draft.
+                let presses = if cancel { vec![Press::Rt, Press::B] } else { vec![Press::Rt] };
+                w07_g11_draw(&ctx, &mut editor, screen, 2.4, presses);
+                let result = editor.take_submission().expect("one terminal request");
                 assert!(result.virtual_keyboard_commit.is_none(), "no fallback is used");
-                assert_eq!(result.wayland_commit.as_deref(), floating.then_some(expected.as_str()));
+                assert_eq!(result.wayland_commit.as_deref(), (floating && !cancel).then_some(expected.as_str()));
                 let reply = result.steamworks_reply.unwrap();
                 assert_eq!(reply.key, key);
-                assert_eq!((reply.floating, reply.submitted), (floating, !floating));
-                assert_eq!(reply.text, if floating { "" } else { expected.as_str() });
+                assert_eq!((reply.floating, reply.submitted), (floating, !floating && !cancel));
+                assert_eq!(reply.text, if floating { "" } else if cancel { original } else { expected.as_str() });
+                let event = client::ingame::TextInputResult {
+                    app_id: reply.key.app_id, floating, submitted: reply.submitted, text: reply.text,
+                }.into_ipc_event(reply.key.request_id);
+                match (floating, event) {
+                    (true, GameEvent::FloatingGamepadTextInputDismissed { request_id }) => {
+                        assert_eq!(request_id, key.request_id);
+                    }
+                    (false, GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text }) => {
+                        assert_eq!((request_id, app_id), (key.request_id, key.app_id));
+                        assert_eq!(submitted, !cancel);
+                        assert_eq!(text, if cancel { "" } else { expected.as_str() });
+                    }
+                    _ => panic!("incorrect terminal IPC event"),
+                }
+                assert!(editor.draft.is_empty() && editor.label().is_none());
                 w07_g11_draw(&ctx, &mut editor, screen, 2.8, vec![Press::Rt, Press::B]);
                 assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
             }
@@ -1502,13 +1536,19 @@ mod tests {
 
     #[test]
     fn w28b_steamworks_b_during_preedit_retracts_modal_and_floating_once() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for floating in [false, true] {
+        for (skin, floating) in ActiveSkin::ALL.into_iter().flat_map(|skin| [false, true].map(|floating| (skin, floating))) {
             let ctx = egui::Context::default();
-            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
-                enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
-                ..Default::default()
-            }));
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                    enabled_languages: vec![OskInputLanguage::ZhCnPinyin],
+                    theme: OskThemePreset::SteamDeckDefault,
+                    key_hover_haptics: false,
+                    ..Default::default()
+                });
+            });
             let original = "original-\u{539f}\u{6587}";
             let req = SteamworksTextInputRequest { app_id: 25, token: "fixture".into(), pid: 67,
                 request_id: 128, floating, password: false, multiline: false, description: String::new(),
@@ -1541,6 +1581,77 @@ mod tests {
             assert_eq!((reply.floating, reply.submitted), (floating, false));
             assert_eq!(reply.text, if floating { "" } else { original });
             assert!(e.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn g11_floating_field_reactivation_preserves_extra_page_cancel() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for (entry, transient) in ["bp-steam-osk-symbols-entry", "bp-osk-emoji-tab"].into_iter().flat_map(|entry| {
+            [Status::Waiting, Status::Busy, Status::Protected].map(|status| (entry, status))
+        }) {
+            for hardware_back in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                    d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    });
+                });
+                let req = SteamworksTextInputRequest {
+                    app_id: 25, token: "g11-fixture-only".into(), pid: 67,
+                    request_id: 901, floating: true, password: false, multiline: false,
+                    description: String::new(), char_max: 32,
+                    existing_text: String::new(), rect: None,
+                };
+                let key = req.key();
+                let mut ed = Editor::for_steamworks(req);
+                ed.change(Status::Active);
+                assert!(ed.apply_actions(&[osk::OverlayAction::Char('x')]));
+                assert_eq!(ed.draft, "x");
+                ed.change(transient);
+                assert!(ed.draft.is_empty() && ed.matches_steamworks_request(&key));
+                assert!(ed.take_submission().is_none());
+                ed.change(Status::Active);
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 6usize)));
+                w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![Press::A]);
+                assert_eq!(ed.draft, "h");
+                let page = Id::unique(entry);
+                assert!(ed.osk.focus.exists(page));
+                ed.osk.focus.current = Some(page);
+                w07_g11_draw(&ctx, &mut ed, screen, 1.4, vec![Press::A]);
+                w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![]);
+                // ABC must only navigate, never submit or discard this draft.
+                let abc = Id::unique("bp-osk-emoji-tab");
+                assert!(ed.osk.focus.exists(abc));
+                ed.osk.focus.current = Some(abc);
+                w07_g11_draw(&ctx, &mut ed, screen, 1.8, vec![Press::A, Press::Rt]);
+                assert_eq!(ed.draft, "h");
+                assert!(ed.take_submission().is_none() && ed.label().is_some());
+                w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![]);
+                ed.osk.focus.current = Some(page);
+                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::A]);
+                w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![]);
+                let cancel = Id::unique(("bp-osk-k", 4usize, 6usize));
+                assert!(ed.osk.focus.exists(cancel));
+                ed.osk.focus.current = Some(cancel);
+                let presses = if hardware_back { vec![Press::Rt, Press::B] } else { vec![Press::Rt, Press::A] };
+                w07_g11_draw(&ctx, &mut ed, screen, 2.6, presses);
+                let res = ed.take_submission().expect("extra-page Cancel retires the owner");
+                assert!(res.wayland_commit.is_none() && res.virtual_keyboard_commit.is_none());
+                let reply = res.steamworks_reply.unwrap();
+                assert_eq!(reply.key, key);
+                assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                assert!(ed.draft.is_empty() && ed.label().is_none());
+                assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
+            }
         }
     }
 

@@ -3618,8 +3618,12 @@ mod tests {
     #[test]
     fn g11_game_back_cancels_exact_name_or_chat_request_before_frame() {
         use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
+        use super::super::osk_prefs::{OskInputLanguage, OskPreferences, OskThemePreset};
+        use super::super::steam_skin_switch::ActiveSkin;
 
-        for floating in [false, true] {
+        for (skin, floating, has_swaysock) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
+            [false, true].into_iter().flat_map(move |floating| [false, true].map(|sway| (skin, floating, sway)))
+        }) {
             for mapped in [false, true] {
                 let original = "Name-原文";
                 let req = SteamworksTextInputRequest {
@@ -3634,7 +3638,7 @@ mod tests {
                 // Model the constructor's callback-only modal with no
                 // SWAYSOCK. The production bind must consume its startup
                 // key, not a later Back edge delivered by the controller.
-                if steamworks_keyboard_owner(&req, false).is_none() {
+                if steamworks_keyboard_owner(&req, has_swaysock).is_none() {
                     drawer.warm = true;
                     drawer.keys.push(Press::ToggleOsk);
                 }
@@ -3644,10 +3648,15 @@ mod tests {
                 assert!(drawer.keys.is_empty());
                 if !floating {
                     let ctx = Context::default();
-                    ctx.data_mut(|data| data.insert_temp(
-                        egui::Id::unique("aurora_osk_prefs"),
-                        super::super::osk_prefs::OskPreferences::default(),
-                    ));
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::unique("aurora_active_skin"), skin);
+                        data.insert_temp(egui::Id::unique("aurora_osk_prefs"), OskPreferences {
+                            enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                            theme: OskThemePreset::SteamDeckDefault,
+                            key_hover_haptics: false,
+                            ..Default::default()
+                        });
+                    });
                     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
                     let mut raw = egui::RawInput {
                         screen_rect: Some(screen), time: Some(1.0), focused: true, ..Default::default()
