@@ -2609,6 +2609,54 @@ mod tests {
     }
 
     #[test]
+    fn n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable() {
+        use reqwest::cookie::CookieStore;
+        use super::{
+            WalletExtractStage::NoCandidate, WalletFeeReject::*,
+            WalletHttpEvidence::Response, WalletQuoteSource::MarketHome, WalletQuoteTrace,
+        };
+
+        // Inspect a fake jar only. No HTTP request, account or live cookie is used.
+        let jar = super::build_cookie_jar(42, "fixture-access", "fixture-session");
+        let listing = super::listing_url(440, "fixture-item");
+        let home = format!("{}/market/", super::COMMUNITY);
+        for url in [listing, home] {
+            let url = reqwest::Url::parse(&url).unwrap();
+            let header = jar.cookies(&url).expect("fixture cookies on Community");
+            let names: Vec<_> = header.to_str().unwrap().split(';')
+                .filter_map(|pair| pair.trim().split_once('=').map(|(name, _)| name))
+                .collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&"steamLoginSecure"));
+            assert!(names.contains(&"sessionid"));
+        }
+
+        // A web context and two successful, non-login responses aren't fee evidence.
+        let http_ok = Some(Response { http_status: 200, login_redirect: false });
+        let mut quote = WalletQuoteTrace::new(true);
+        quote.listing.evidence.http[0] = http_ok;
+        assert!(quote.listing.read_rates("<script>const listing = {eCurrency: 23};</script>").is_none());
+        assert_eq!(quote.listing.evidence.extraction, Some(NoCandidate));
+        quote.market_home.evidence.http[0] = http_ok;
+        let rates = quote.market_home.read_rates("<script>const marketReady = true;</script>")
+            .unwrap_or(Err(WalletAssignmentUnavailable));
+        assert_eq!(quote.market_home.evidence.extraction, Some(NoCandidate));
+        assert_eq!(rates.as_ref().err(), Some(&WalletAssignmentUnavailable));
+        assert!(quote.finish(MarketHome, rates, 23).is_none());
+
+        // A complete assignment is a positive control, but never crosses the quote currency.
+        let mut wallet = w42d_wallet_fixture();
+        wallet["currencyid"] = serde_json::json!("2023");
+        let valid = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+        assert!(super::quote_wallet_rules(super::checked_wallet_rates(&valid), 23, true).is_ok());
+        assert_eq!(super::quote_wallet_rules(super::checked_wallet_rates(&valid), 1, true).err(),
+            Some(QuoteCurrencyMismatch));
+        wallet["currencyid"] = serde_json::json!("2001");
+        let conflict = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+        assert_eq!(super::checked_wallet_rates(&conflict).err(), Some(ConflictingCurrency));
+    }
+
+    #[test]
     fn w42d_fee_diagnostic_preserves_quote_gates_and_wallet_rejection() {
         use super::WalletFeeReject::*;
         use serde_json::json;
