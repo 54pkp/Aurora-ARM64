@@ -3247,6 +3247,9 @@ pub mod art {
         /// Steam language token, or empty for an explicit default.
         pub language: String,
         pub path: String,
+        /// Steam's version for store asset URLs, not a local-cache path segment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub store_asset_mtime: Option<u64>,
     }
 
     enum SlotPaths {
@@ -3254,6 +3257,7 @@ pub mod art {
         Localized {
             language: fn() -> &'static str,
             paths: Vec<(String, String)>,
+            store_asset_mtime: Option<u64>,
         },
     }
 
@@ -3314,13 +3318,15 @@ pub mod art {
                     map.remove(&(id, file));
                 }
                 for entry in paths {
-                    let CatalogPath { language: locale, path } = entry;
+                    let CatalogPath { language: locale, path, store_asset_mtime } = entry;
                     if (!locale.is_empty() && !valid_language(locale)) || path.is_empty() {
                         continue;
                     }
                     let Some(file) = catalog_slot(path) else { continue };
                     let entry = map.entry((id, file)).or_insert_with(|| SlotPaths::Localized {
-                        language, paths: Vec::new(),
+                        language,
+                        paths: Vec::new(),
+                        store_asset_mtime: (*store_asset_mtime).filter(|mtime| *mtime != 0),
                     });
                     if let SlotPaths::Localized { paths, .. } = entry
                         && !paths.iter().any(|(key, existing)| key == locale && existing == path)
@@ -3368,13 +3374,15 @@ pub mod art {
     pub fn catalog_paths(id: AppId, file: &'static str) -> Vec<String> {
         PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some(vec![path.clone()]),
-            SlotPaths::Localized { language, paths } => {
+            SlotPaths::Localized { language, paths, .. } => {
                 Some(preferred_paths(language(), paths).into_iter().map(str::to_owned).collect())
             }
         }).unwrap_or_default()
     }
 
-    fn localized_request(id: AppId, language: &str, paths: &[(String, String)]) -> Option<String> {
+    fn localized_request(
+        id: AppId, language: &str, paths: &[(String, String)], store_asset_mtime: Option<u64>,
+    ) -> Option<String> {
         if id == 0 || !valid_language(language) { return None; }
         let candidates = preferred_paths(language, paths);
         let (first, fallbacks) = candidates.split_first()?;
@@ -3382,6 +3390,11 @@ pub mod art {
         for path in fallbacks {
             url.push(',');
             url.push_str(path);
+        }
+        // Carry the version through the internal alias so even unchanged
+        // filenames get a fresh texture and disk cache key after a PICS update.
+        if let Some(mtime) = store_asset_mtime {
+            url.push_str(&format!("&t={mtime}"));
         }
         Some(url)
     }
@@ -3399,7 +3412,15 @@ pub mod art {
         let id = app.parse::<AppId>().ok()?;
         if app != id.to_string() || id == 0 { return None; }
         let file = catalog_slot(first)?;
-        let mut parts = query.split(',');
+        let (chain, store_asset_mtime) = match query.split_once("&t=") {
+            Some((chain, raw)) => {
+                let mtime = raw.parse::<u64>().ok()?;
+                if mtime == 0 || raw != mtime.to_string() { return None; }
+                (chain, Some(mtime))
+            }
+            None => (query, None),
+        };
+        let mut parts = chain.split(',');
         if !valid_language(parts.next()?) { return None; }
 
         let mut urls = vec![primary.to_owned()];
@@ -3410,6 +3431,12 @@ pub mod art {
         }
         let default = format!("{ASSETS}/{id}/{file}");
         if !urls.contains(&default) { urls.push(default); }
+        if let Some(mtime) = store_asset_mtime {
+            // Only store-item assets use the PICS version. Legacy and
+            // pregenerated candidates retain their own URL/cache semantics.
+            let version = format!("?t={mtime}");
+            for url in &mut urls { url.push_str(&version); }
+        }
         urls.push(format!("{CDN}/{id}/{file}"));
         if file == "library_600x900.jpg" {
             // These pregenerated assets are vertical, never a cropped header.
@@ -3422,7 +3449,9 @@ pub mod art {
     fn url(id: AppId, file: &'static str) -> String {
         let known = PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some(format!("{ASSETS}/{id}/{path}")),
-            SlotPaths::Localized { language, paths } => localized_request(id, language(), paths),
+            SlotPaths::Localized { language, paths, store_asset_mtime } => {
+                localized_request(id, language(), paths, *store_asset_mtime)
+            },
         });
         known.unwrap_or_else(|| format!("{CDN}/{id}/{file}"))
     }

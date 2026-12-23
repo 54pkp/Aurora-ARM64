@@ -22,7 +22,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 10;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 12;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -93,7 +93,8 @@ impl Gaps {
 // platform-specific entries and the PICS change number for incrementals.
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
     if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4,
-        PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8].contains(&cache.parse_version) {
+        PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8, PREVIOUS_PARSE_VERSION + 10]
+        .contains(&cache.parse_version) {
         // Reuse known packages, but refresh older app-info projections (such
         // as single-language artwork) once for this account.
         cache.apps.clear();
@@ -612,10 +613,10 @@ fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnch
 /// whichever translation happened to appear first in PICS.
 fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
     use model::art::{CatalogPath, catalog_slot};
-    fn collect(image: &vdf::Value, file: &str, out: &mut Vec<CatalogPath>) {
+    fn collect(image: &vdf::Value, file: &str, store_asset_mtime: Option<u64>, out: &mut Vec<CatalogPath>) {
         let mut add = |language: &str, path: &str| {
             if catalog_slot(path) == Some(file) {
-                out.push(CatalogPath { language: language.into(), path: path.into() });
+                out.push(CatalogPath { language: language.into(), path: path.into(), store_asset_mtime });
             }
         };
         if let Some(path) = image.as_str() {
@@ -633,8 +634,9 @@ fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
         }
     }
     let mut paths = Vec::new();
+    let store_asset_mtime = common.u64("store_asset_mtime").filter(|mtime| *mtime != 0);
     if let Some(header) = common.get("header_image") {
-        collect(header, "header.jpg", &mut paths);
+        collect(header, "header.jpg", store_asset_mtime, &mut paths);
     }
     for key in ["library_assets_full", "library_assets"] {
         let Some(assets) = common.obj(key) else { continue };
@@ -648,10 +650,10 @@ fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
                 let low = value.get("image");
                 let high = value.get("image2x");
                 if low.is_none() && high.is_none() {
-                    collect(value, file, &mut paths);
+                    collect(value, file, store_asset_mtime, &mut paths);
                 } else {
                     for image in [low, high].into_iter().flatten() {
-                        collect(image, file, &mut paths);
+                        collect(image, file, store_asset_mtime, &mut paths);
                     }
                 }
             }
@@ -1114,6 +1116,37 @@ mod tests {
         assert_eq!(migrated.change_number, 42);
         assert!(migrated.matches_language("english"));
         assert!(!migrated.matches_language("schinese"));
+    }
+
+    #[test]
+    fn artwork_version_changes_cache_keys_without_changing_locale_or_fallback_order() {
+        let id = 4_001_770_014;
+        let base = W177_PICS.replace("\"name\" \"Might", "\"store_asset_mtime\" \"1700000000\" \"name\" \"Might");
+        let request = |text: &str| {
+            let app = super::parse_localized_app(id, text, "schinese").unwrap();
+            let round_trip: model::OwnedApp =
+                serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
+            model::art::replace_catalog(std::iter::once((id, round_trip.artwork.as_slice())), || "schinese");
+            model::art::capsule(id)
+        };
+        let old = request(&base);
+        let new = request(&base.replace("1700000000", "1700000001"));
+        assert_ne!(old, new);
+        let old_urls = model::art::candidate_urls(&old).unwrap();
+        let new_urls = model::art::candidate_urls(&new).unwrap();
+        assert_eq!(old_urls.len(), 6);
+        assert!(old_urls[0].ends_with("/bb/library_capsule_schinese.jpg?t=1700000000"));
+        assert!(old_urls[1].ends_with("/aa/library_600x900.jpg?t=1700000000"));
+        assert!(old_urls[2].ends_with("/library_600x900.jpg?t=1700000000"));
+        assert_eq!(old_urls, new_urls.iter().map(|url| url.replace("1700000001", "1700000000")).collect::<Vec<_>>());
+        assert_eq!(old_urls[3..], new_urls[3..]);
+        assert!(new_urls[4..].iter().all(|url| url.ends_with("/portrait.png?v=2")));
+        for invalid in ["0", "01700000001", "-1", "1700000001&t=2"] {
+            assert!(model::art::candidate_urls(&new.replace("1700000001", invalid)).is_none());
+        }
+        let legacy = request(W177_PICS);
+        assert_eq!(model::art::candidate_urls(&legacy).unwrap()[0],
+            old_urls[0].trim_end_matches("?t=1700000000"));
     }
 
     #[test]
