@@ -356,3 +356,31 @@ fn turnip_opt_in_rejects_clock_reversals_without_restoring_used_review() {
     assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
     assert!(broker.finish(key(), &live(), later, app(42), Some(selector())).is_none());
 }
+
+#[test]
+fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
+    let now = Instant::now();
+    let expected = key();
+    let mut broker = reviewed(now);
+    let foreign_keys = [
+        Key { request: id(9), ..expected },
+        Key { sheet: id(10), ..expected },
+    ];
+
+    for foreign in foreign_keys {
+        assert!(!broker.decide(foreign, NativeChoice::AllowOnce, &live(), now));
+    }
+    assert_eq!(broker.take_read(expected, &live(), now), None);
+    assert!(broker.decide(expected, NativeChoice::AllowOnce, &live(), now));
+
+    for foreign in foreign_keys {
+        assert_eq!(broker.take_read(foreign, &live(), now), None);
+    }
+    assert_eq!(broker.take_read(expected, &live(), now), Some(app(42)));
+    for foreign in foreign_keys {
+        assert_eq!(broker.finish(foreign, &live(), now, app(42), Some(selector())), None);
+    }
+
+    assert_eq!(broker.finish(expected, &live(), now, app(42), Some(selector())), Some(selector()));
+    assert_eq!(broker.finish(expected, &live(), now, app(42), Some(selector())), None);
+}

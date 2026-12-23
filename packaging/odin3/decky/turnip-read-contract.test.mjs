@@ -259,3 +259,12 @@ test("production ingress stays hard-disabled and reserved attempts stop before L
   assert.ok(start >= 0 && start < reserve && reserve < normalize && normalize < genericRpc);
   assert.match(runtime.slice(reserve, normalize), /Ingress::Unchanged => \{\},\s+turnip_read_ingress::Ingress::Denied\s+\| turnip_read_ingress::Ingress::AwaitingVerifiedNativeProof => \{\s+reply\(write, id, Err\(t!\("Permission denied"\)\)\)\.await\?;\s+continue;/);
 });
+
+test("native Turnip proof broker stays test-only and the reservation exposes no data", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const gate = readFileSync(new URL(base + "runtime/turnip_read_ingress.rs", import.meta.url), "utf8");
+  assert.match(runtime, /^#\[cfg\(test\)\]\r?\nmod turnip_read_opt_in;$/m);
+  assert.equal((runtime.match(/\bturnip_read_opt_in\b/g) ?? []).length, 1);
+  assert.doesNotMatch(gate, /\b(?:read_armada_selector|call_plugin|spawn_blocking|OptIn)\b/);
+});

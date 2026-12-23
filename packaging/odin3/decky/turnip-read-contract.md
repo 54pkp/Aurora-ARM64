@@ -44,3 +44,27 @@ The existing one-shot broker stays test-only. Promotion needs #3 review of three
 3. **Race and scope:** only a serialized take may admit I/O, and delivery must re-verify the deadline/identity and drop canceled or stale replies; enforce single consumption, zero calls/reads/writes for a rejected request, and projection to the current game's finite selector. Prove this at the actual native entrance before any separately authorized same-build device QA.
 
 Node contract includes a static tripwire for the hard-disabled reservation and placement. Native Rust admission/clock regressions are not offline Node tests, and a missing Cargo run does not qualify P06b for PASS.
+
+## Wave52-W enablement decision: NO-GO
+
+There is still no supported opt-in switch, and this patch does not add one.
+A read-only helper returning a narrow projection is not, by itself, an
+authorized selector. The existing local reader checks a pathname and opened
+file metadata, but does not prove that an independently reviewed Armada
+configuration incarnation is the one read. The current authenticated view
+and a displayed target name do not together attest two live incarnations.
+The generic confirmation mechanism is not proof of the dedicated native
+one-shot for this disclosure. Do not enable a review latch, return a foreign
+bridge handle, or synthesize a successful selector reply while any of these
+proofs is missing.
+
+Before reconsidering, verify both identities including what the opened
+configuration descriptors actually represent, show the scoped native
+read-only decision, and serialize admission and reply with cancellation.
+The same request **and** sheet identifier must match at decision, admission
+and delivery; an unrelated callback must neither start a read nor consume
+the matching attempt. Collect zero I/O on denial and no late delivery from
+the real ingress in an isolated test before device QA. The Rust fixture
+covers matching attempt keys only; the Node tripwire checks the broker is
+test-only and that the inert reservation contains no read or dispatch hook.
+These are not deployed UI, write, refresh-rate or calibration evidence.
