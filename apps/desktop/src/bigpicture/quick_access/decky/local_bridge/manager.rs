@@ -2064,6 +2064,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wine_cellar_connection_review_never_forwards_a_valid_install_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let compat = steam_root.join("compatibilitytools.d");
+        fs::create_dir_all(&compat).unwrap();
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(steam_root),
+            installed: vec![],
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let request = json!({
+            "type": "Task",
+            "task": {
+                "type": "InstallCompatibilityTool",
+                "install": {
+                    "flavor": "ProtonGE",
+                    "release": {
+                        "url": "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35",
+                        "tag_name": "GE-Proton10-35"
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // Control: the static release and confined target are valid for planning.
+        // Neither passing this check nor having a verified connection binds the
+        // archive bytes which the backend would actually use.
+        let plan = wine_cellar::validate_task(&ctx, &request).expect("valid install plan");
+        assert!(matches!(plan.action, client::compat::CompatWriteAction::InstallTool { .. }));
+
+        for policy in [WritePolicy::ReadOnly, WritePolicy::PermissionGated] {
+            let (mut manager, mut out) = test_manager(policy, Some(ctx.clone()));
+            manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+            let (peer, mut forwarded) = mpsc::channel(1);
+            manager.senders.insert(1, peer);
+
+            manager.command(super::BridgeCommand::Send { id: 1, data: request.clone() }).await;
+
+            if policy == WritePolicy::PermissionGated {
+                assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(notice))
+                    if notice["id"] == 1
+                        && notice["data"].as_str().is_some_and(|data|
+                            data.contains("Explicit per-operation permission required"))));
+            }
+            assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+            assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            assert!(matches!(forwarded.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            assert!(fs::read_dir(&compat).unwrap().next().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn permission_gated_writes_reject_ungranted_active_missing_and_traversal_tasks() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("steam");
