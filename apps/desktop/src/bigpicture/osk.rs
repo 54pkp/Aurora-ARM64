@@ -186,8 +186,9 @@ pub struct OskState {
     local_draft: bool,
     // OS-owned game/Web fields are transactions: Back cancels the entire draft.
     cancel_owner: bool,
-    // Steamworks routes B to the whole request, including on extra pages.
-    steamworks_back: bool,
+    // The native game layer routes B to the whole draft/request, including
+    // on extra pages. Standalone launcher/Web keyboards keep their own policy.
+    game_layer_back: bool,
     pinyin: super::pinyin::Pinyin,
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
@@ -252,7 +253,7 @@ impl Default for OskState {
             pinyin_enabled: false,
             local_draft: false,
             cancel_owner: false,
-            steamworks_back: false,
+            game_layer_back: false,
             pinyin: Default::default(),
             preedit_edit_frame: None,
             shift: false,
@@ -322,8 +323,12 @@ impl OskState {
         Self { cancel_owner: true, ..Self::local_draft() }
     }
 
-    pub(super) fn steamworks_draft() -> Self {
-        Self { steamworks_back: true, ..Self::game_draft() }
+    pub(super) fn owned_game_layer_draft() -> Self {
+        Self { game_layer_back: true, ..Self::game_draft() }
+    }
+
+    pub(super) fn game_layer_back_cancels(&self) -> bool {
+        self.game_layer_back
     }
 
     /// A key can be committed on release. A release from the previous field,
@@ -2173,7 +2178,7 @@ pub fn draw_overlay(
     }
     if input.back {
         super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
-        if state.steamworks_back {
+        if state.game_layer_back_cancels() {
             state.reset_focus();
             state.discard_presses();
             state.cancel_confirm();
@@ -2523,7 +2528,7 @@ fn draw_panel(
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
     let cancel_owner = state.cancel_owner;
-    let back_to_keyboard = in_steam_extra && !state.steamworks_back;
+    let back_to_keyboard = in_steam_extra && !state.game_layer_back_cancels();
     let composing = pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing {
         None
@@ -6116,7 +6121,7 @@ mod tests {
                 ..Default::default()
             }));
             let mut state = OskState {
-                instant_menus: true, nav_sounds: false, hover_haptics: false, ..OskState::steamworks_draft()
+                instant_menus: true, nav_sounds: false, hover_haptics: false, ..OskState::owned_game_layer_draft()
             };
             let owner = Id::unique("steamworks-extra-page-owner");
             state.sync_target(owner, "original");

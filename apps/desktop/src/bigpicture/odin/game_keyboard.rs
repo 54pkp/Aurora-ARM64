@@ -366,7 +366,6 @@ pub(super) struct Editor {
     submit: bool,
     too_long: bool,
     delivery_rejected: bool,
-    recovered: bool,
     steamworks: Option<SteamworksSession>,
     // Only advanced by the fixed demo destination in a virtual session.
     exercise: Option<u8>,
@@ -397,20 +396,26 @@ impl Editor {
             submit: false,
             too_long: false,
             delivery_rejected: false,
-            recovered: false,
             steamworks: None,
             exercise: None,
             budget: 0,
         }
     }
 
+    /// The real game drawer owns Back, even when no Steamworks API requested
+    /// the keyboard. Leave the unbound editor's isolated preedit behavior alone.
+    pub(super) fn for_game_layer() -> Self {
+        let mut editor = Self::new();
+        editor.osk = OskState::owned_game_layer_draft();
+        editor
+    }
+
     /// Only a fresh Guide+X can present a failed submission for manual review.
     pub(super) fn with_recovered_draft(draft: String) -> Self {
-        let mut editor = Self::new();
+        let mut editor = Self::for_game_layer();
         editor.osk.caret = draft.chars().count();
         editor.draft = draft;
         editor.delivery_rejected = true;
-        editor.recovered = true;
         editor
     }
 
@@ -426,7 +431,7 @@ impl Editor {
             max_chars,
             original_text: req.existing_text,
         });
-        let mut osk = OskState::steamworks_draft();
+        let mut osk = OskState::owned_game_layer_draft();
         let draft = if !req.floating {
             let text = session.draft().to_string();
             osk.caret = text.chars().count();
@@ -445,7 +450,6 @@ impl Editor {
             submit: false,
             too_long: false,
             delivery_rejected: false,
-            recovered: false,
             steamworks: Some(SteamworksSession {
                 key,
                 rect: req.rect,
@@ -591,12 +595,11 @@ impl Editor {
 
     fn discard_draft(&mut self) {
         wipe_draft(&mut self.draft);
-        self.recovered = false;
-        // Reset the draft and physical state, not the cancellation contract.
-        // A floating request can briefly lose its field and then reactivate
-        // while the exact Steamworks request still owns this editor.
-        self.osk = if self.steamworks.is_some() {
-            OskState::steamworks_draft()
+        // Reset the draft and physical state, not the layer's cancellation
+        // contract. A manual or Steamworks field can reactivate without
+        // becoming a standalone editor.
+        self.osk = if self.osk.game_layer_back_cancels() {
+            OskState::owned_game_layer_draft()
         } else {
             OskState::game_draft()
         };
@@ -927,8 +930,9 @@ impl Editor {
         // B dismisses the game-owned request, even during preedit, opening
         // animation or a transient empty layer configure. Do this before
         // candidate selection (RT may arrive in the same controller batch).
-        // Recovered drafts also discard on B. Fresh local drafts keep their preedit policy.
-        if (self.steamworks.is_some() || self.recovered) && keys.iter().any(|key| matches!(key, Press::B)) {
+        // Manual Guide+X and recovered drafts use the same real game-layer
+        // policy. Only an unbound editor keeps the local preedit behavior.
+        if self.osk.game_layer_back_cancels() && keys.iter().any(|key| matches!(key, Press::B)) {
             keys.clear();
             self.cancel();
             return;
@@ -1587,11 +1591,15 @@ mod tests {
     #[test]
     fn g11_floating_field_reactivation_preserves_extra_page_cancel() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        enum Origin { Callback, Hotkey, Recovered }
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         for (entry, transient) in ["bp-steam-osk-symbols-entry", "bp-osk-emoji-tab"].into_iter().flat_map(|entry| {
             [Status::Waiting, Status::Busy, Status::Protected].map(|status| (entry, status))
         }) {
-            for hardware_back in [false, true] {
+            for (hardware_back, origin) in [
+                (false, Origin::Callback), (true, Origin::Callback),
+                (false, Origin::Hotkey), (false, Origin::Recovered),
+            ] {
                 let ctx = egui::Context::default();
                 ctx.data_mut(|d| {
                     d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
@@ -1608,13 +1616,23 @@ mod tests {
                     description: String::new(), char_max: 32,
                     existing_text: String::new(), rect: None,
                 };
-                let key = req.key();
-                let mut ed = Editor::for_steamworks(req);
+                let (mut ed, key) = match origin {
+                    Origin::Callback => {
+                        let key = req.key();
+                        (Editor::for_steamworks(req), Some(key))
+                    }
+                    Origin::Hotkey => (Editor::for_game_layer(), None),
+                    Origin::Recovered => (Editor::with_recovered_draft("reviewed".into()), None),
+                };
                 ed.change(Status::Active);
+                let prefix = ed.draft.clone();
                 assert!(ed.apply_actions(&[osk::OverlayAction::Char('x')]));
-                assert_eq!(ed.draft, "x");
+                assert_eq!(ed.draft, format!("{prefix}x"));
                 ed.change(transient);
-                assert!(ed.draft.is_empty() && ed.matches_steamworks_request(&key));
+                assert!(ed.draft.is_empty());
+                if let Some(key) = &key {
+                    assert!(ed.matches_steamworks_request(key));
+                }
                 assert!(ed.take_submission().is_none());
                 ed.change(Status::Active);
                 ed.osk.instant_menus = true;
@@ -1644,13 +1662,75 @@ mod tests {
                 ed.osk.focus.current = Some(cancel);
                 let presses = if hardware_back { vec![Press::Rt, Press::B] } else { vec![Press::Rt, Press::A] };
                 w07_g11_draw(&ctx, &mut ed, screen, 2.6, presses);
-                let res = ed.take_submission().expect("extra-page Cancel retires the owner");
-                assert!(res.wayland_commit.is_none() && res.virtual_keyboard_commit.is_none());
-                let reply = res.steamworks_reply.unwrap();
-                assert_eq!(reply.key, key);
-                assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                let result = ed.take_submission();
+                if let Some(key) = key {
+                    let res = result.expect("extra-page Cancel retires the callback");
+                    assert!(res.wayland_commit.is_none() && res.virtual_keyboard_commit.is_none());
+                    let reply = res.steamworks_reply.unwrap();
+                    assert_eq!(reply.key, key);
+                    assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                } else {
+                    assert!(result.is_none(), "manual Cancel cannot queue a Wayland or fallback commit");
+                }
                 assert!(ed.draft.is_empty() && ed.label().is_none());
                 assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn g11_manual_and_recovered_game_layer_back_cancels_on_both_skins() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for (skin, recovered, (opening, fallback)) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
+            [false, true].into_iter().flat_map(move |recovered| {
+                [(true, false), (false, false), (false, true)].map(|stage| (skin, recovered, stage))
+            })
+        }) {
+            for language in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                    d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        enabled_languages: vec![language],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    });
+                });
+                let mut ed = if recovered {
+                    Editor::with_recovered_draft("reviewed".into())
+                } else {
+                    Editor::for_game_layer()
+                };
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                if !opening {
+                    // Inert local fallback state: no real compositor, host
+                    // or virtual keyboard is constructed by this fixture.
+                    if fallback {
+                        assert!(ed.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+                    } else {
+                        ed.change(Status::Active);
+                    }
+                    let prefix = ed.draft.clone();
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 6usize)));
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![Press::A]);
+                    if language == OskInputLanguage::ZhCnPinyin {
+                        assert!(ed.osk.composing() && ed.draft == prefix);
+                    } else {
+                        assert_eq!(ed.draft, format!("{prefix}h"));
+                    }
+                    assert!(ed.take_submission().is_none());
+                }
+                // The same controller batch cannot confirm a draft before
+                // Back cancels it, including the very first waiting frame.
+                w07_g11_draw(&ctx, &mut ed, screen, 1.4, vec![Press::Rt, Press::B]);
+                assert!(ed.draft.is_empty() && ed.label().is_none());
+                assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
+                w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![Press::Rt]);
+                assert!(ed.take_submission().is_none());
             }
         }
     }

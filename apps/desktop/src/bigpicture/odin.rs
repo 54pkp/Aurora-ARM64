@@ -912,7 +912,7 @@ impl Drawer {
             unbridged_presses: Vec::new(),
             levels_primed_on_open: false,
             pending_since: None,
-            editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
+            editor: keyboard.as_ref().map(|_| game_keyboard::Editor::for_game_layer()),
             sheet: Box::new(BigPicture::game_drawer()),
             qa_qam: Default::default(),
             keyboard_focus: None,
