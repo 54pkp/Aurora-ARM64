@@ -100,3 +100,12 @@ qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件�
 只比较同一进程、view、gen、id 下严格递增的 seq：request 分类仅无参/其他及旧调用形态；loader 是宿主拿到的 Session 结果分类（失败/超时不证明后端实际回包）；renderer 是正常队列接受并结算该 ID 时的脱敏分类。两侧成功结果分别区分顶层布尔真/假、缺失、错型、非对象；不会存储原始参数、结果、错误文字或账号。每视图最多 16 个，视图/上下文变更、重复/不相关回执不能拼接。取证不参与授权、路由、超时或 UI 控件决策。
 
 按同一视图、结算之后的新帧独立核查刷新率行；若原装插件内部 device 或 hasDeviceConfig 未观测，仍记未知，不能由结算分类推导。缺阶段、无调用、异常、复用进程 PID 或超出视图上限均不足以归因。双方 false 回查同次插件 helper；Loader 成功分类与 renderer 不同回查桥；双方 true 但无行，仍需同次 UI 状态。P02b.05 保持 BLOCKED。
+
+在仓库根可离线检查上述真实日志格式，不连接 Loader 或设备：
+
+```powershell
+node tools/odin3-decky-preview/p02b05-trace-log.mjs <单进程日志> <view> <gen> <id> [独立帧观测.json]
+node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs
+```
+
+使用单个进程的无色 aurora.log 文件，必须涵盖该视图从 seq=1 开始的完整前缀；不要拼接不同 PID 或重启前后的日志。脚本只输出该请求的脱敏分类，拒绝缺序、重复、错代及未知结构。可选帧记录使用 {view,gen,id,afterSeq,device,hasDeviceConfig,row}；afterSeq 是独立采集帧之前同视图实际已观察到的最新日志序号，不能照抄目标回包序号补造。设备对象、配置加载门与界面刷新率行须独立观测，未知填 null；并发或更新的配置请求使帧归属不明。row-observed 仅是缺行排查的一项证据，不表明模式切换、Cancel 或 P02b.05 整体验收通过。

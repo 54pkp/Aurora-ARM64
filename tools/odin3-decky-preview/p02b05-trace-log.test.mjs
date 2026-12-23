@@ -1,0 +1,71 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { inspectPanelLog } from "./p02b05-trace-log.mjs";
+
+const key = { view: 12, gen: 2, id: 93 };
+const record = (seq, stage, kind, { view, gen, id } = key) =>
+  ["2026-01-01T00:00:00.000000Z  INFO aurora::qa::p02b05: get_device_config",
+   "view=" + view, "gen=" + gen, "id=" + id, "seq=" + seq,
+   "stage=" + JSON.stringify(stage), "class=" + JSON.stringify(kind)].join(" ");
+const request = record(1, "request", "legacy-noargs");
+const loader = record(2, "loader", "true");
+const renderer = record(3, "renderer", "true");
+const run = (...lines) => lines.join("\r\n");
+const trace = run(request, loader, renderer);
+const frame = { ...key, afterSeq: 3, device: true, hasDeviceConfig: true, row: true };
+
+test("actual-format trace separates transport, shape and gate outcomes", () => {
+  assert.equal(inspectPanelLog(request, key).finding, "loader-unobserved");
+  assert.equal(inspectPanelLog(run(request, loader), key).finding, "renderer-unobserved");
+  assert.equal(inspectPanelLog(run(request, record(2, "host", "error")), key).finding, "host-error");
+  assert.equal(inspectPanelLog(run(request, record(2, "loader", "timeout"), record(3, "renderer", "error")), key).finding, "reply-failure");
+  for (const kind of ["false", "missing", "wrong-type", "not-object"]) {
+    const reply = record(3, "renderer", kind);
+    assert.equal(inspectPanelLog(run(request, loader, reply), key).finding, "support-divergence");
+    const paired = inspectPanelLog(run(request, record(2, "loader", kind), reply), key, frame);
+    assert.equal(paired.finding, "same-nontrue-support");
+    assert.equal(paired.loader, kind);
+    assert.equal(paired.renderer, kind);
+  }
+  assert.equal(inspectPanelLog(run(record(1, "request", "other"), loader, renderer), key).finding, "wrong-request-form");
+});
+
+test("rejects repeated or missing data, unrelated generations, and unrecognized formats", () => {
+  assert.equal(inspectPanelLog(run(trace, trace), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, renderer), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, loader, record(3, "renderer", "true", { ...key, gen: 3 })), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, loader, record(3, "renderer", "true", { ...key, id: 7 })), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, loader, renderer, record(4, "renderer", "true")), key).finding, "ambiguous-view");
+  const escaped = record(2, "loader", "not a category");
+  assert.deepEqual(inspectPanelLog(run(request, escaped), key), { ...key, finding: "malformed-trace" });
+  assert.equal(inspectPanelLog("2026-01-01T00:00:01Z  INFO aurora::other: " + request, key).finding, "request-unobserved");
+  assert.equal(inspectPanelLog(run(request, loader, renderer.replace('class="true"', 'class=true"')), key).finding, "malformed-trace");
+  assert.equal(inspectPanelLog(trace.replaceAll('"', ""), key).finding, "ui-unobserved");
+  const secondView = { ...key, view: 42 };
+  assert.equal(inspectPanelLog(run(trace, record(1, "request", "legacy-noargs", secondView)), key, frame).finding, "row-observed");
+  assert.equal(inspectPanelLog(trace, secondView, frame).finding, "request-unobserved");
+});
+
+test("does not infer UI state from a successful renderer receipt", () => {
+  assert.equal(inspectPanelLog(trace, key).finding, "ui-unobserved");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, afterSeq: 2 }).finding, "ui-frame-not-linked");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, afterSeq: 4 }).finding, "ui-frame-not-linked");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, gen: 1 }).finding, "ui-frame-not-linked");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, hasDeviceConfig: null }).finding, "ui-state-unobserved");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, device: false }).finding, "row-vs-gate-conflict");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, hasDeviceConfig: false, row: false }).finding, "ui-gate-closed");
+  assert.equal(inspectPanelLog(trace, key, { ...frame, row: false }).finding, "inspect-row-render");
+  assert.equal(inspectPanelLog(trace, key, frame).finding, "row-observed");
+});
+
+test("a racing or superseding config request leaves the frame unlinked", () => {
+  const other = { ...key, id: 94 };
+  const racing = run(request, record(2, "request", "positional-noargs", other), record(3, "loader", "true"), record(4, "renderer", "true"));
+  assert.equal(inspectPanelLog(racing, key, { ...frame, afterSeq: 4 }).finding, "ui-frame-not-linked");
+  const superseded = run(trace, record(4, "request", "legacy-noargs", { ...other, gen: 3 }));
+  assert.equal(inspectPanelLog(superseded, key, { ...frame, afterSeq: 4 }).finding, "ui-frame-not-linked");
+  const previous = run(record(1, "request", "legacy-noargs", other), record(2, "loader", "false", other),
+    record(3, "renderer", "false", other), record(4, "request", "legacy-noargs"),
+    record(5, "loader", "true"), record(6, "renderer", "true"));
+  assert.equal(inspectPanelLog(previous, key, { ...frame, afterSeq: 6 }).finding, "row-observed");
+});
