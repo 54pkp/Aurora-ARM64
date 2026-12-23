@@ -26,6 +26,10 @@ use egui::{
 };
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, art};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use ui::{icons, widgets as w};
 
 use super::super::paint::{self, GlyphFamily};
@@ -35,7 +39,7 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
-    STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
+    detail_blur_reflection_rect, paint_detail_blur_reflection, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
 };
 #[cfg(test)]
 use super::detail_body_paint::DETAIL_PLAY_IDLE_FACE;
@@ -352,7 +356,9 @@ fn detail_favorite_id(id: AppId) -> Id {
 
 // ---------- Authoritative SteamOS Game Detail Renderer ----------
 
-struct DetailDrawInput {
+type DetailArtRoot<'a> = (&'a Path, &'a tokio::runtime::Handle);
+
+struct DetailDrawInput<'a> {
     view: Rect,
     top: f32,
     scale: f32,
@@ -363,6 +369,7 @@ struct DetailDrawInput {
     logo_anchor: Option<LibraryLogoAnchor>,
     interface_high_contrast: Option<bool>,
     steam_launcher: bool,
+    steam_art: Option<DetailArtRoot<'a>>,
     store_shots: Vec<(usize, String)>,
 }
 
@@ -493,6 +500,10 @@ pub(crate) fn draw(
             logo_anchor,
             interface_high_contrast,
             steam_launcher,
+            steam_art: (!f.app.demo).then_some((
+                f.app.local.steam_root.as_path(),
+                f.app._rt.handle(),
+            )),
             store_shots,
         },
         model,
@@ -512,7 +523,7 @@ fn detail_hero_ui(ui: &mut Ui, view: Rect, hero: Rect, header_h: f32) -> Ui {
 fn draw_inner(
     bp: &mut BigPicture,
     ui: &mut Ui,
-    input: DetailDrawInput,
+    input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
     // A disabled background still draws egui controls. Keep its logical opener
@@ -573,7 +584,9 @@ fn draw_inner(
     let hero_ui = detail_hero_ui(ui, view, layout.hero_rect, header_h);
     let behind_gear = !model.is_soundtrack
         && bp.game_gear_menu.as_ref().is_some_and(|gear| gear.app_id == model.app_id);
-    let body = paint_hero_banner(&hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style);
+    let body = paint_hero_banner(
+        &hero_ui, &layout, model, input.logo_anchor, behind_gear, clip, style, input.steam_art,
+    );
     let caption_below_cover = body.caption_below_cover;
     paint_detail_body_material(ui.painter(), layout.hero_rect, clip, body, style);
 
@@ -664,15 +677,17 @@ fn draw_inner(
     }
     let flow_strip = super::tab_band_paint::detail_tab_flow(content_left, strip_top, content_w, s);
 
-    let gap2 = style.native_ambient && super::gap2_wide(view, s)
-        && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
-    let (mut tab_bar_rect, mut body_clip) = gap2_strip_and_clip(flow_strip, clip, view, gap2);
+    // The sticky strip belongs to the scroll pane, not to one tab's data.
+    // Keep gap2 card/timeline rules scoped to the two tabs that use them.
+    let sticky_tabs = style.native_ambient && super::gap2_wide(view, s);
+    let gap2 = sticky_tabs && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
+    let (mut tab_bar_rect, mut body_clip) = gap2_strip_and_clip(flow_strip, clip, view, sticky_tabs);
     if gap2 && model.active_tab == DetailTab::Activity && model.full_game.is_some() && flow_strip.top() < view.top() {
         // The pinned band occupies a bounded part of the live viewport.
         tab_bar_rect.max.y = tab_bar_rect.top() + (60.0*s).min(view.height()*0.25);
         body_clip = clip.intersect(Rect::from_min_max(pos2(view.left(),tab_bar_rect.bottom()),view.max));
     }
-    if gap2 && tab_bar_rect.top() > flow_strip.top() {
+    if sticky_tabs && tab_bar_rect.top() > flow_strip.top() {
         let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
         ui.painter().rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     }
@@ -699,7 +714,7 @@ fn draw_inner(
         pos2(content_left, flow_strip.bottom() + 18.0 * s),
         vec2(content_w, 1.0),
     );
-    let body_ui = gap2.then(|| {
+    let body_ui = sticky_tabs.then(|| {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
         body.set_clip_rect(body_clip);
         body
@@ -710,9 +725,9 @@ fn draw_inner(
             bp, content_ui, panel_area, body_clip, model, s, gap2,
             style.native_rail && !style.high_contrast,
         ),
-        DetailTab::YourStuff => draw_your_stuff_tab(bp, ui, panel_area, clip, model, s),
+        DetailTab::YourStuff => draw_your_stuff_tab(bp, content_ui, panel_area, body_clip, model, s),
         DetailTab::Community => draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots),
-        DetailTab::GameInfo => draw_game_info_tab(bp, ui, panel_area, clip, model, s),
+        DetailTab::GameInfo => draw_game_info_tab(bp, content_ui, panel_area, body_clip, model, s),
     };
     if action.is_none() {
         action = panel_action;
@@ -1054,12 +1069,14 @@ fn detail_logo_slot(
 struct DetailBodyMaterial {
     caption_below_cover: bool,
     texture: Option<egui::load::SizedTexture>,
+    reflection: Option<egui::load::SizedTexture>,
     wash: Option<DetailWash>,
 }
 
 fn paint_hero_banner(
     ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
     logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, style: DetailPaintStyle,
+    steam_art: Option<DetailArtRoot<'_>>,
 ) -> DetailBodyMaterial {
     let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     let hero_rect = layout.hero_rect;
@@ -1081,10 +1098,19 @@ fn paint_hero_banner(
     };
     let hero_visible = hero_rect.intersect(ui.clip_rect()).is_positive();
     let body_visible = detail_ambient_band(hero_rect, style).intersect(page_clip).is_positive();
+    let reflection = if style.native_ambient && hero_ready && !behind_gear && !high_contrast
+        && detail_blur_reflection_rect(hero_rect).is_some_and(|r| r.intersect(page_clip).is_positive())
+    {
+        steam_art.and_then(|(root, runtime)| {
+            detail_real_blur_texture(ui.ctx(), root, runtime, model.app_id, &hero_url)
+        })
+    } else {
+        None
+    };
     let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
-    // The detail page and its Gear overlay share one bounded async variant of
-    // the artwork that actually drew. Use the real soft texture when ready.
-    let soft_hero = (wants_underlay || (behind_gear && hero_visible))
+    // Only the separately sourced publisher image can be the native reflection.
+    // Pending, missing and unsupported pairs keep the original soft fallback.
+    let soft_hero = ((wants_underlay && reflection.is_none()) || (behind_gear && hero_visible))
         .then(|| backdrop.and_then(|url| detail_soft_art_texture(ui, hero_rect, url, false)))
         .flatten();
     if behind_gear && let Some(art) = soft_hero {
@@ -1104,7 +1130,7 @@ fn paint_hero_banner(
     paint_detail_top_veil(ui.painter(), layout, style, &hero_url, hero_ready, behind_gear);
 
     let underlay = if wants_underlay { soft_hero } else { None };
-    let wash = if style.native_ambient && body_visible && !behind_gear && !high_contrast {
+    let wash = if style.native_ambient && reflection.is_none() && body_visible && !behind_gear && !high_contrast {
         if !hero_ready {
             // A previously drawn page/artwork cannot color a pending or missing Hero.
             ui.ctx().data_mut(|data| data.remove::<DetailWashCache>(detail_wash_cache_id()));
@@ -1135,7 +1161,7 @@ fn paint_hero_banner(
     if missing_logo && show_detail_title_fallback(backdrop.is_some(), &model.name) {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
-    DetailBodyMaterial { texture: underlay, wash,
+    DetailBodyMaterial { texture: underlay, reflection, wash,
         caption_below_cover: missing_logo && backdrop.is_some() && !model.name.trim().is_empty() }
 }
 
@@ -1211,6 +1237,10 @@ fn detail_cached_wash(
 fn paint_detail_body_material(
     p: &Painter, hero: Rect, page_clip: Rect, body: DetailBodyMaterial, style: DetailPaintStyle,
 ) {
+    if style.native_ambient && !style.high_contrast && let Some(blur) = body.reflection {
+        paint_detail_blur_reflection(p, hero, page_clip, blur.id);
+        return;
+    }
     if let Some(art) = body.texture {
         paint_detail_art_underlay(p, hero, page_clip, art, style);
         return;
@@ -1252,6 +1282,88 @@ fn paint_detail_art_underlay(
         mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     p.with_clip_rect(clipped).add(egui::Shape::mesh(mesh));
+}
+
+// The exact default Hero is the only verified pairing here. A custom Hero,
+// a fallback header, or a catalog/locale candidate chain does not attest
+// which publisher/project image drew. Never guess a blur for those sources.
+fn detail_is_default_hero(app: AppId, uri: &str) -> bool {
+    app != 0 && uri.strip_prefix("https://cdn.akamai.steamstatic.com/steam/apps/")
+        .or_else(|| uri.strip_prefix("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"))
+        .is_some_and(|path| path == format!("{app}/library_hero.jpg"))
+}
+
+fn detail_real_blur_image(root: &Path, app: AppId) -> Option<egui::ColorImage> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let plain_dir = |path: &Path| path.symlink_metadata().is_ok_and(|meta| {
+        meta.is_dir() && !local::is_symlink_or_reparse(&meta)
+    });
+    let appcache = root.join("appcache");
+    let cache = appcache.join("librarycache");
+    if !plain_dir(&appcache) || !plain_dir(&cache) { return None; }
+    let app_dir = cache.join(app.to_string());
+    let decode = |path: &Path| {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > MAX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_BYTES { return None; }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(1024);
+        limits.max_image_height = Some(512);
+        limits.max_alloc = Some(16 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().ok()?.into_rgba8();
+        let (w, h) = image.dimensions();
+        (w > h && h > 0).then(|| {
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw())
+        })
+    };
+    plain_dir(&app_dir).then(|| decode(&app_dir.join("library_hero_blur.jpg"))).flatten()
+        .or_else(|| decode(&cache.join(format!("{app}_library_hero_blur.jpg"))))
+}
+
+fn detail_real_blur_texture(
+    ctx: &egui::Context, root: &Path, runtime: &tokio::runtime::Handle, app: AppId, hero: &str,
+) -> Option<egui::load::SizedTexture> {
+    if !root.is_absolute() || !detail_is_default_hero(app, hero) { return None; }
+    // One checked/pending asset and one bounded worker; never retain a page
+    // of textures or display a previous game's result after a page switch.
+    type Lookup = (Id, Instant, Option<egui::TextureHandle>);
+    let slot = Id::new("sp-detail-native-hero-blur");
+    let key = Id::new((root, app, hero));
+    if let Some((_, _, texture)) = ctx.data(|d| d.get_temp::<Lookup>(slot))
+        .filter(|(saved, started, _)| *saved == key && started.elapsed() < Duration::from_secs(180))
+    {
+        return texture.as_ref().map(egui::load::SizedTexture::from_handle);
+    }
+    let worker = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(Id::new("sp-detail-native-hero-blur-worker"), || {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+        }).clone()
+    });
+    let Ok(permit) = worker.try_acquire_owned() else { return None; };
+    let started = Instant::now();
+    ctx.data_mut(|d| d.insert_temp::<Lookup>(slot, (key, started, None)));
+    let root = root.to_owned();
+    let ctx = ctx.clone();
+    runtime.spawn_blocking(move || {
+        let texture = detail_real_blur_image(&root, app).map(|image| {
+            ctx.load_texture(format!("detail-hero-blur-{app}"), image, egui::TextureOptions::LINEAR)
+        });
+        ctx.data_mut(|d| {
+            if d.get_temp::<Lookup>(slot).is_some_and(|(saved, at, _)| saved == key && at == started) {
+                d.insert_temp::<Lookup>(slot, (key, Instant::now(), texture));
+            }
+        });
+        drop(permit);
+        ctx.request_repaint();
+    });
+    None
 }
 
 fn detail_gear_art_uri(url: &str, size: egui::Vec2, pixels_per_point: f32) -> Option<String> {
@@ -2795,6 +2907,50 @@ mod tests {
     }
 
     #[test]
+    fn w52ae_detail_reflection_uses_only_the_same_app_default_hero() {
+        let legacy = "https://cdn.akamai.steamstatic.com/steam/apps/553420/library_hero.jpg";
+        let modern = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/553420/library_hero.jpg";
+        assert!(detail_is_default_hero(553420, legacy));
+        assert!(detail_is_default_hero(553420, modern));
+        assert!(!detail_is_default_hero(553421, legacy));
+        assert!(!detail_is_default_hero(0, legacy));
+        for wrong in [
+            "file:///custom/library_hero.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/553420/header.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/553420/library_hero_blur.jpg",
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/553420/library_hero.jpg?aurora_art=schinese",
+        ] {
+            assert!(!detail_is_default_hero(553420, wrong), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn w52ae_detail_reflection_scrolls_from_hero_seam_without_escaping_ancestor() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let ancestor = Rect::from_min_max(pos2(22.0, 58.0), pos2(1870.0, 1020.0));
+        let id = egui::TextureId::User(52);
+        for offset in [0.0, 240.0, 530.0] {
+            let hero = Rect::from_min_size(pos2(0.0, -offset), vec2(1920.0, 498.0));
+            let reflection = detail_blur_reflection_rect(hero).unwrap();
+            assert_eq!(reflection.top(), hero.bottom());
+            assert_eq!(reflection.center().x, hero.center().x);
+            assert_eq!(reflection.size(), hero.size() * 2.0);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_detail_blur_reflection(ui.painter(), hero, ancestor, id);
+            });
+            let (clip, mesh) = out.shapes.iter().find_map(|row| match &row.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == id => Some((row.clip_rect, mesh)),
+                _ => None,
+            }).expect("same reflection survives ancestor clipping while visible");
+            assert_eq!(clip, ancestor.intersect(reflection));
+            assert_eq!(mesh.vertices[0].uv, pos2(0.0, 1.0));
+            assert_eq!(mesh.vertices[2].uv, pos2(0.0, 0.0));
+            assert!(mesh.vertices.iter().all(|v| v.color.a() == 51));
+        }
+    }
+
+    #[test]
     fn w25_detail_body_material_uses_real_wash_only_until_soft_texture_is_ready() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -2809,7 +2965,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 let style = DetailPaintStyle::for_frame(ui, 1.8, contrast)
                     .with_odin_rail(os, false, view, contrast);
-                let material = DetailBodyMaterial { caption_below_cover: false, texture: loaded.then_some(soft), wash: supplied.then_some(wash).flatten() };
+                let material = DetailBodyMaterial { caption_below_cover: false, texture: loaded.then_some(soft), reflection: None, wash: supplied.then_some(wash).flatten() };
                 paint_detail_body_material(ui.painter(), hero, clip, material, style);
             });
             out.textures_delta.clear();
@@ -3400,7 +3556,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let child = super::super::super::menu::clipped_child(ui, layout.hero_rect, screen);
                 let style = DetailPaintStyle::for_frame(&child, 1.8, interface_high_contrast);
-                let body = paint_hero_banner(&child, &layout, &model, None, false, view, style);
+                let body = paint_hero_banner(&child, &layout, &model, None, false, view, style, None);
                 assert!(body.texture.is_none() && body.wash.is_none(),
                     "there is no soft texture in the fixture");
             });
@@ -3770,7 +3926,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        steam_launcher: false, store_shots: Vec::new(),
+                        steam_launcher: false, steam_art: None, store_shots: Vec::new(),
                     },
                     model,
                 );
@@ -4328,7 +4484,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    steam_launcher: false, store_shots: Vec::new(),
+                    steam_launcher: false, steam_art: None, store_shots: Vec::new(),
                 }, &model).1;
             });
             out.textures_delta.clear();

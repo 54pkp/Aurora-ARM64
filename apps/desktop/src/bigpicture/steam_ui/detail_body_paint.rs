@@ -220,6 +220,40 @@ pub(super) fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Co
     )
 }
 
+/// TC-6 C02: an independent 200% background centered on the sharp Hero's
+/// lower seam. Its position follows the scrolling Hero, not the sticky tabs.
+pub(super) fn detail_blur_reflection_rect(hero: Rect) -> Option<Rect> {
+    if !hero.is_positive() || !primitives::rect_is_finite(hero) { return None; }
+    let rect = Rect::from_min_size(
+        pos2(hero.center().x - hero.width(), hero.bottom()),
+        hero.size() * 2.0,
+    );
+    primitives::rect_is_finite(rect).then_some(rect)
+}
+
+pub(super) fn paint_detail_blur_reflection(
+    p: &Painter, hero: Rect, ancestor_clip: Rect, texture: egui::TextureId,
+) {
+    let Some(rect) = detail_blur_reflection_rect(hero) else { return; };
+    let clip = rect.intersect(ancestor_clip).intersect(p.clip_rect())
+        .intersect(Rect::from_min_max(pos2(hero.left(), rect.top()), pos2(hero.right(), rect.bottom())));
+    if !clip.is_positive() { return; }
+
+    let tint = Color32::WHITE.gamma_multiply(0.20);
+    let mut mesh = egui::Mesh::with_texture(texture);
+    for (pos, uv) in [
+        (rect.left_top(), pos2(0.0, 1.0)),
+        (rect.right_top(), pos2(1.0, 1.0)),
+        (rect.left_bottom(), pos2(0.0, 0.0)),
+        (rect.right_bottom(), pos2(1.0, 0.0)),
+    ] {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: tint });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
 pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
     if !primitives::rect_is_finite(rect)
         || !image.x.is_finite()
