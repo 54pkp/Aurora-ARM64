@@ -59,6 +59,7 @@ pub(super) struct Local {
     reveal_group: Option<u64>,
     shelf: Option<Shelf>,
     preview_input: PreviewInput,
+    preview_visit: Option<PreviewVisit>,
     pub(super) draft: String,
 }
 
@@ -66,6 +67,7 @@ impl Local {
     pub(super) fn discard_editor(&mut self) {
         self.draft.clear();
         self.preview_input = PreviewInput::default();
+        self.preview_visit = None;
         self.reveal_group = None;
         self.mode = Mode::Browse;
         self.revision = 0; // Re-read once on page transitions, including changes from another process.
@@ -181,6 +183,19 @@ impl Local {
 }
 
 pub(super) fn reset(bp: &mut BigPicture) {
+    // A canceled/retired login must not leave the private preview's opener
+    // or child highlight behind. Ordinary collection/game focus is unrelated.
+    if let Some(visit) = bp.local_groups.preview_visit {
+        let parent_key = visit.parent_page().key();
+        if bp.memory.get(&parent_key) == Some(&visit.opener()) {
+            bp.memory.remove(&parent_key);
+        }
+        bp.memory.remove(&visit.child_page().key());
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.preferred = None;
+    }
     bp.local_groups = Local::default();
     bp.osk.reset_focus();
     bp.library_filter = None;
@@ -644,6 +659,14 @@ fn device_position(expected: Option<Id>, rows: impl Iterator<Item = Id>) -> Opti
 }
 
 fn open_device_group(bp: &mut BigPicture, owner: SteamId, index: usize, row: Id, now: f64) {
+    if matches!(index, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW) {
+        if let Some(visit) = PreviewVisit::new(owner, index, PreviewParent::Manager)
+            && row == visit.opener()
+        {
+            open_bound_preview(bp, visit, now);
+        }
+        return;
+    }
     bp.open(Page::DeviceCollections(owner, Some(index)), now);
     // Record the activated row even if the pointer and the focus ring disagree.
     bp.memory.insert(Page::DeviceCollections(owner, None).key(), row);
@@ -696,32 +719,97 @@ fn root_preview_entry(kind: usize) -> Id {
     }
 }
 
-// The direct entry has a dedicated focus identity in the real Library root.
-// The existing Local collections parent also remains a valid, separate opener.
-fn preview_has_parent(bp: &BigPicture, owner: SteamId, kind: usize) -> bool {
-    if bp.page() != Page::DeviceCollections(owner, Some(kind)) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewParent { Manager, LibraryRoot }
+
+// A remembered focus coordinate by itself does not prove that this visit
+// opened the corresponding preview. Bind the exact owner, route, and source
+// after Stack::open's arrive/discard pass; Back and account reset retire it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewVisit {
+    owner: SteamId,
+    kind: usize,
+    parent: PreviewParent,
+}
+
+impl PreviewVisit {
+    fn new(owner: SteamId, kind: usize, parent: PreviewParent) -> Option<Self> {
+        (owner != 0 && matches!(kind, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW))
+            .then_some(Self { owner, kind, parent })
+    }
+
+    fn parent_page(self) -> Page {
+        match self.parent {
+            PreviewParent::Manager => Page::DeviceCollections(self.owner, None),
+            PreviewParent::LibraryRoot => Page::Tab(super::Tab::Library),
+        }
+    }
+
+    fn child_page(self) -> Page {
+        Page::DeviceCollections(self.owner, Some(self.kind))
+    }
+
+    fn opener(self) -> Id {
+        match (self.parent, self.kind) {
+            (PreviewParent::Manager, ACCOUNT_HIDDEN_DETAIL) => account_hidden_entry(self.owner),
+            (PreviewParent::Manager, _) => account_create_entry(self.owner),
+            (PreviewParent::LibraryRoot, kind) => root_preview_entry(kind),
+        }
+    }
+}
+
+fn open_bound_preview(bp: &mut BigPicture, visit: PreviewVisit, now: f64) -> bool {
+    if bp.page() != visit.parent_page()
+        || (visit.parent == PreviewParent::LibraryRoot && !collection_root(bp))
+    {
         return false;
     }
-    if bp.stack.iter().rev().nth(1) == Some(&Page::DeviceCollections(owner, None)) {
-        return true;
+    bp.open(visit.child_page(), now);
+    if bp.page() != visit.child_page() {
+        return false;
     }
-    bp.stack.as_slice() == [Page::DeviceCollections(owner, Some(kind))]
-        && collection_root(bp)
-        && bp.memory.get(&Page::Tab(super::Tab::Library).key()) == Some(&root_preview_entry(kind))
+    // open() calls arrive()/discard_editor; install the visit only afterward.
+    bp.local_groups.preview_visit = Some(visit);
+    bp.memory.insert(visit.parent_page().key(), visit.opener());
+    bp.focus.pause_frame();
+    true
+}
+
+fn preview_has_parent(bp: &BigPicture, owner: SteamId, kind: usize) -> bool {
+    let Some(visit) = bp.local_groups.preview_visit else { return false; };
+    if visit.owner != owner || visit.kind != kind || bp.page() != visit.child_page()
+        || bp.memory.get(&visit.parent_page().key()) != Some(&visit.opener())
+    {
+        return false;
+    }
+    match visit.parent {
+        PreviewParent::Manager => bp.stack.iter().rev().nth(1) == Some(&visit.parent_page()),
+        PreviewParent::LibraryRoot => bp.stack.as_slice() == [visit.child_page()] && collection_root(bp),
+    }
+}
+
+// A stale route should not reveal an unrelated remembered row. Use a real
+// safe control in the actual parent, not whichever ID survived in memory.
+fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64) {
+    let parent = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
+    if parent == Page::DeviceCollections(owner, None) {
+        bp.memory.insert(parent.key(), Id::unique(("device-back", owner, None::<usize>)));
+    } else if parent == Page::Tab(super::Tab::Library) && collection_root(bp) {
+        bp.memory.insert(parent.key(), super::steam_ui::library::LibraryTab::Collections.id());
+    }
+    bp.local_groups.preview_visit = None;
+    bp.focus.pause_frame();
+    bp.back(now);
 }
 
 // Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
 fn open_library_preview(bp: &mut BigPicture, f: &Frame, kind: usize) -> bool {
     let Some(owner) = super::identity::viewer(&f.app.state) else { return false; };
-    if f.app.demo || !hidden_preview_allowed(bp, f) || !collection_root(bp)
-        || bp.page() != Page::Tab(super::Tab::Library)
-    {
+    let Some(visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot) else { return false; };
+    if f.app.demo || !hidden_preview_allowed(bp, f) {
         return false;
     }
-    bp.open(Page::DeviceCollections(owner, Some(kind)), f.now);
-    bp.memory.insert(Page::Tab(super::Tab::Library).key(), root_preview_entry(kind));
-    bp.focus.pause_frame();
-    true
+    open_bound_preview(bp, visit, f.now)
 }
 
 pub(super) fn open_hidden_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
@@ -783,7 +871,7 @@ fn hidden_preview_status(rows: Option<&[(AppId, String)]>) -> Option<&'static st
 fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId) -> f32 {
     // Do not accept a stale or out-of-context detail as an account entry point.
     if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL) {
-        bp.back(f.now);
+        invalid_preview_back(bp, owner, f.now);
         return 0.0;
     }
     let rows = if hidden_preview_allowed(bp, f) {
@@ -879,7 +967,12 @@ fn draw_create_preview(ui: &Ui, focus: &mut super::focus::Focus, input: &mut Pre
 }
 
 fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: SteamId) -> f32 {
-    if !hidden_preview_allowed(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW) {
+    if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW) {
+        invalid_preview_back(bp, owner, f.now);
+        return 0.0;
+    }
+    if !hidden_preview_allowed(bp, f) {
+        bp.focus.pause_frame();
         bp.back(f.now);
         return 0.0;
     }
@@ -1362,21 +1455,87 @@ mod tests {
     }
 
     #[test]
+    fn nested_preview_requires_bound_source_and_exact_opener() {
+        let mut bp = BigPicture::default();
+        let parent = Page::DeviceCollections(41, None);
+        let fallback = Id::unique(("device-back", 41u64, None::<usize>));
+        bp.open(parent.clone(), 1.0);
+        for kind in [ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW] {
+            let visit = PreviewVisit::new(41, kind, PreviewParent::Manager).unwrap();
+            let wrong = PreviewVisit::new(42, kind, PreviewParent::Manager).unwrap();
+            assert!(!open_bound_preview(&mut bp, wrong, 2.0));
+            open_device_group(&mut bp, 41, kind, wrong.opener(), 2.0);
+            assert_eq!(bp.page(), parent, "another account's opener cannot navigate");
+            open_device_group(&mut bp, 41, kind, visit.opener(), 3.0);
+            assert!(preview_has_parent(&bp, 41, kind));
+            bp.memory.insert(parent.key(), wrong.opener());
+            assert!(!preview_has_parent(&bp, 41, kind));
+            invalid_preview_back(&mut bp, 41, 4.0);
+            assert_eq!(bp.page(), parent);
+            assert_eq!(bp.focus.current, Some(fallback));
+            assert!(bp.local_groups.preview_visit.is_none());
+            bp.open(visit.child_page(), 5.0);
+            bp.memory.insert(parent.key(), visit.opener());
+            assert!(!preview_has_parent(&bp, 41, kind), "no bound visit after return");
+            invalid_preview_back(&mut bp, 41, 6.0);
+            assert_eq!(bp.focus.current, Some(fallback));
+        }
+        assert!(PreviewVisit::new(0, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager).is_none());
+        open_device_group(&mut bp, 0, ACCOUNT_CREATE_PREVIEW, account_create_entry(0), 7.0);
+        assert_eq!(bp.page(), parent, "reserved invalid owner must not fall through to archive");
+        assert!(PreviewVisit::new(41, 0, PreviewParent::Manager).is_none());
+    }
+
+    #[test]
+    fn collection_preview_reset_removes_only_the_active_visit_openers() {
+        let mut bp = BigPicture::default();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        let parent = visit.parent_page();
+        let child = visit.child_page();
+        let other = Page::Tab(super::super::Tab::Home).key();
+        let other_id = Id::unique("ordinary-home-focus");
+        bp.open(parent.clone(), 1.0);
+        bp.memory.insert(other.clone(), other_id);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        bp.memory.insert(child.key(), Id::unique("old-cancel"));
+        assert!(!bp.local_groups.preview_input.begin(1, false));
+        bp.focus.current = Some(visit.opener());
+        bp.preferred = Some(visit.opener());
+        reset(&mut bp);
+        assert!(bp.local_groups.preview_visit.is_none());
+        assert!(!bp.local_groups.preview_input.begin(1, false));
+        assert!(!bp.memory.contains_key(&parent.key()));
+        assert!(!bp.memory.contains_key(&child.key()));
+        assert_eq!(bp.memory.get(&other), Some(&other_id));
+        assert!(bp.focus.current.is_none() && bp.preferred.is_none());
+        assert!(bp.stack.is_empty());
+    }
+
+    #[test]
     fn direct_collection_preview_requires_root_and_its_exact_opening_anchor() {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
         let root = Page::Tab(super::super::Tab::Library);
         for kind in [ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW] {
-            bp.open(Page::DeviceCollections(41, Some(kind)), 1.0);
-            assert!(!preview_has_parent(&bp, 41, kind));
-            let opener = root_preview_entry(kind);
+            let visit = PreviewVisit::new(41, kind, PreviewParent::LibraryRoot).unwrap();
+            let opener = visit.opener();
+            bp.open(visit.child_page(), 1.0);
             bp.memory.insert(root.key(), opener);
+            assert!(!preview_has_parent(&bp, 41, kind), "memory alone cannot start a visit");
+            invalid_preview_back(&mut bp, 41, 2.0);
+            assert_eq!(bp.page(), root);
+            assert_eq!(bp.focus.current, Some(super::super::steam_ui::library::LibraryTab::Collections.id()));
+            assert!(open_bound_preview(&mut bp, visit, 3.0));
             assert!(preview_has_parent(&bp, 41, kind));
             assert!(!preview_has_parent(&bp, 42, kind));
-            bp.back(2.0);
+            bp.back(4.0);
             assert_eq!(bp.page(), root);
             assert_eq!(bp.focus.current, Some(opener));
+            assert!(bp.local_groups.preview_visit.is_none(), "Back retires visit");
+            bp.open(visit.child_page(), 5.0);
+            assert!(!preview_has_parent(&bp, 41, kind), "replay cannot borrow the earlier opener");
+            invalid_preview_back(&mut bp, 41, 6.0);
             bp.memory.remove(&root.key());
             bp.focus.current = None;
         }
