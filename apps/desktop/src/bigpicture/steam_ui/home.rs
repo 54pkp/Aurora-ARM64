@@ -1243,6 +1243,49 @@ fn overflow_home_tabs(
     Some(activated)
 }
 
+#[derive(Clone, Copy)]
+struct HomeTabAddonMetrics {
+    gap: f32,
+    dot_diameter: f32,
+    badge_height: f32,
+    badge_pad: f32,
+    badge_icon: f32,
+    badge_icon_gap: f32,
+    count_size: f32,
+}
+
+impl HomeTabAddonMetrics {
+    fn measured(css: f32) -> Self {
+        // Home goldens: 8 CSS px after the label, a 10 px dot, and
+        // a 22 px badge with a 16 px icon and a 12 px bold live count.
+        Self {
+            gap: 8.0 * css,
+            dot_diameter: 10.0 * css,
+            badge_height: 22.0 * css,
+            badge_pad: 5.5 * css,
+            badge_icon: 16.0 * css,
+            badge_icon_gap: 2.5 * css,
+            count_size: 12.0 * css,
+        }
+    }
+
+    fn legacy(s: f32) -> Self {
+        Self {
+            gap: 10.0 * s,
+            dot_diameter: 12.5 * s,
+            badge_height: 27.0 * s,
+            badge_pad: 8.0 * s,
+            badge_icon: 18.0 * s,
+            badge_icon_gap: 5.0 * s,
+            count_size: 14.0 * s,
+        }
+    }
+
+    fn badge_width(self, count_width: f32) -> f32 {
+        2.0 * self.badge_pad + self.badge_icon + self.badge_icon_gap + count_width
+    }
+}
+
 // Odin's normal populated Home has a quiet three-item legend. Stick to the
 // existing tab IDs, focus host and actions; the lower footer still advertises
 // shoulder switching when it applies.
@@ -1271,19 +1314,19 @@ fn draw_odin_home_tab_row(
     let css = super::chrome::home_css_unit(s);
     let metric = |golden, legacy| if news { golden * css } else { legacy * s };
     let tab_gap = metric(2.0, 31.0);
-    let addon_gap = metric(8.0, 10.0);
-    let dot_d = metric(10.0, 12.5);
-    let badge_pad = metric(5.5, 8.0);
-    let badge_icon_w = metric(16.0, 18.0);
-    let badge_gap = metric(2.5, 5.0);
-    let badge_h = metric(22.0, 27.0).min(row.height());
+    let measured = HomeTabAddonMetrics::measured(css);
+    let slot_addon = if news { measured } else { HomeTabAddonMetrics::legacy(s) };
+    let resting = matches!(style, HomeTabRowStyle::Resting | HomeTabRowStyle::RestingSimplifiedChinese);
+    // Match the first-screen marker boxes without resizing the established
+    // localized focus slots or changing the painter for the pinned pane.
+    let ink_addon = if resting { measured } else { slot_addon };
+    let badge_h = ink_addon.badge_height.min(row.height());
     let label_font = w::font_bold(metric(12.0, 16.0));
-    let count_font = w::font_bold(metric(12.0, 14.0));
+    let count_font = w::font_bold(slot_addon.count_size);
 
     struct TabRun {
         label: std::sync::Arc<egui::Galley>,
         count: Option<std::sync::Arc<egui::Galley>>,
-        badge_w: f32,
         content_w: f32,
         pill_w: f32,
     }
@@ -1293,13 +1336,14 @@ fn draw_odin_home_tab_row(
             p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER)
         });
         let badge_w = count.as_ref().map_or(0.0, |g| {
-            2.0 * badge_pad + badge_icon_w + badge_gap + g.size().x
+            slot_addon.badge_width(g.size().x)
         });
-        let content_w = label.size().x + if tab.unread_dot { addon_gap + dot_d } else { 0.0 }
-            + if badge_w > 0.0 { addon_gap + badge_w } else { 0.0 };
+        let content_w = label.size().x
+            + if tab.unread_dot { slot_addon.gap + slot_addon.dot_diameter } else { 0.0 }
+            + if badge_w > 0.0 { slot_addon.gap + badge_w } else { 0.0 };
         let pad_css = if tab.unread_dot || badge_w > 0.0 { 24.0 } else { 32.0 };
         let pill_w = content_w + pad_css * css;
-        TabRun { label, count, badge_w, content_w, pill_w }
+        TabRun { label, count, content_w, pill_w }
     }).collect();
     let widths: Vec<_> = runs.iter()
         .map(|r| if news { r.pill_w.max(paint::MIN_HIT_TARGET_PX) } else { r.content_w })
@@ -1368,16 +1412,23 @@ fn draw_odin_home_tab_row(
         }
         let mut right = x + label_w;
         if tab.unread_dot {
-            right += addon_gap;
+            right += ink_addon.gap;
+            let d = ink_addon.dot_diameter;
             p.circle_filled(
-                pos2(right + dot_d * 0.5, cy), dot_d * 0.5,
+                pos2(right + d * 0.5, cy), d * 0.5,
                 if news { Color32::from_rgb(26, 159, 255) } else { Color32::from_rgb(23, 125, 198) },
             );
-            right += dot_d;
+            right += d;
         }
         if let Some(count) = run.count {
+            let count = if resting {
+                p.layout_no_wrap(count.job.text.clone(), w::font_bold(ink_addon.count_size), Color32::PLACEHOLDER)
+            } else {
+                count
+            };
             let badge = Rect::from_min_size(
-                pos2(right + addon_gap, cy - badge_h * 0.5), vec2(run.badge_w, badge_h),
+                pos2(right + ink_addon.gap, cy - badge_h * 0.5),
+                vec2(ink_addon.badge_width(count.size().x), badge_h),
             );
             let reference = style != HomeTabRowStyle::Legacy && !hit.focused;
             // Match the official idle icon's neutral ink. The real numeric
@@ -1393,14 +1444,15 @@ fn draw_odin_home_tab_row(
                 badge, primitives::corner_radius(badge_h * 0.5),
                 if news { Color32::from_rgb(35, 108, 57) } else { Color32::from_rgb(30, 86, 50) },
             );
-            let icon_center = pos2(badge.left() + badge_pad + 0.5 * badge_icon_w, cy);
+            let icon_w = ink_addon.badge_icon;
+            let icon_center = pos2(badge.left() + ink_addon.badge_pad + 0.5 * icon_w, cy);
             if reference {
-                let icon = Rect::from_center_size(icon_center, vec2(badge_icon_w, badge_icon_w));
+                let icon = Rect::from_center_size(icon_center, vec2(icon_w, icon_w));
                 paint_odin_home_friend_silhouettes(p, icon, Color32::from_rgb(169, 171, 174));
             } else {
-                p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(badge_icon_w), badge_ink);
+                p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(icon_w), badge_ink);
             }
-            let count_x = badge.left() + badge_pad + badge_icon_w + badge_gap;
+            let count_x = badge.left() + ink_addon.badge_pad + icon_w + ink_addon.badge_icon_gap;
             let count_pos =
                 Align2::LEFT_CENTER.anchor_size(pos2(count_x, cy), count.size()).min;
             p.galley(count_pos, count, badge_ink);
@@ -4015,7 +4067,9 @@ mod tests {
         let day = Color32::from_rgb(169, 171, 174);
         let pill = Color32::from_rgb(30, 86, 50);
         let visible_count = Color32::from_rgb(187, 190, 193);
-        for (shapes, has_figures) in [(&legacy, false), (&resting, true), (&focused, false)] {
+        for (shapes, resting_style, has_figures) in [
+            (&legacy, false, false), (&resting, true, true), (&focused, true, false),
+        ] {
             let shapes = flatten_clipped_shapes(shapes);
             let circle_heads: Vec<_> = shapes.iter().filter_map(|shape| match shape {
                 Shape::Circle(c) if c.fill == day => Some(c),
@@ -4033,6 +4087,11 @@ mod tests {
                 Shape::Text(t) if t.galley.job.text == "1240" => Some(t),
                 _ => None,
             }).expect("actual four-digit number");
+            let expected_h = if resting_style { 31.24 } else { 40.5 };
+            let expected_font = if resting_style { 17.04 } else { 21.0 };
+            assert!((capsule.height() - expected_h).abs() < 0.05);
+            assert!((digits.galley.job.sections[0].format.font_id.size - expected_font).abs() < 0.05);
+            assert!(capsule.contains_rect(digits.galley.mesh_bounds.translate(digits.pos.to_vec2())));
             let outline = shapes.iter().any(|shape| {
                 matches!(shape, Shape::Text(t) if t.galley.job.text == icons::USERS)
             });
@@ -4055,11 +4114,16 @@ mod tests {
                     bounds.union(Rect::from_min_max(v, v))
                 });
                 assert!(capsule.contains_rect(ink));
-                assert!((25.0..=27.1).contains(&ink.width()) && (21.0..=23.0).contains(&ink.height()), "{ink:?}");
+                let icon_box = Rect::from_min_size(
+                    pos2(capsule.left() + 7.81, capsule.center().y - 11.36), vec2(22.72, 22.72),
+                );
+                assert!(icon_box.expand(0.01).contains_rect(ink), "{ink:?}");
                 assert!(ink.right() < digits.pos.x);
             }
+            let expected_diameter = if resting_style { 14.2 } else { 18.75 };
             assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c) if
-                c.fill == Color32::from_rgb(23, 125, 198))));
+                c.fill == Color32::from_rgb(23, 125, 198)
+                    && (c.radius * 2.0 - expected_diameter).abs() < 0.05)));
         }
     }
 
@@ -4256,6 +4320,9 @@ mod tests {
                 assert!(hits[0].contains_rect(dot) && text(tabs[0].label).1.right() < dot.left());
                 assert!(hits[1].contains_rect(badge) && text(tabs[1].label).1.right() < badge.left());
                 assert!(badge.contains_rect(text("1240").1));
+                // Change only the egui scale, never apply the native DPR a second time.
+                assert!((dot.width() - 14.2 * s / 1.5).abs() < 0.01);
+                assert!((badge.height() - 31.24 * s / 1.5).abs() < 0.01);
             }
         }
     }
