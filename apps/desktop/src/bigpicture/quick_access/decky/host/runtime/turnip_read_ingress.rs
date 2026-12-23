@@ -23,6 +23,15 @@ pub(super) fn ingress(
     classify(RESERVE_TURNIP_READ_FOR_REVIEW, allow_all, source, envelope, fence)
 }
 
+#[cfg(test)]
+pub(super) fn ingress_for_review_fixture(
+    allow_all: bool, source: &str, envelope: &Value, fence: &ContextFence,
+) -> Ingress {
+    // Exercise the existing reservation classifier in native tests, without
+    // changing the release switch or routing an actual request to the broker.
+    classify(true, allow_all, source, envelope, fence)
+}
+
 fn classify(
     reserved: bool,
     allow_all: bool,

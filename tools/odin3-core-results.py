@@ -113,6 +113,8 @@ REQUIRED = {
         "bigpicture::quick_access::decky::host::runtime::turnip_read_ingress::tests::turnip_ingress_release_is_unchanged_even_for_exact_read",
         "bigpicture::quick_access::decky::host::runtime::turnip_read_ingress::tests::turnip_ingress_reservation_never_normalizes_a_write_or_missing_metadata",
         "bigpicture::quick_access::decky::host::runtime::turnip_read_ingress::tests::turnip_ingress_reservation_requires_live_owner_and_matching_running_and_viewed_game",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_ingress_fixture_denies_unverified_or_declined_review_before_io",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_ingress_fixture_uses_actual_fence_at_content_and_delivery",
         "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_rejects_clock_reversals_without_restoring_used_review",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_post_confirm_readback_requires_matching_local_catalog",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying",

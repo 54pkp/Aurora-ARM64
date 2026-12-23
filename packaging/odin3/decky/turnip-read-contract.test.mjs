@@ -407,3 +407,17 @@ test("native attempt-local seal binds sheet and acquisition delivery without a p
   assert.match(broker, /fn cancel\(&mut self\) \{\s+self\.0 = Phase::Spent;\s+self\.1 = None;/);
   assert.match(broker, /fn turnip_native_sheet_and_readback_do_not_cross_attempts_on_equal_fixture_ids_and_ticks\(\)/);
 });
+
+test("fixture ingress reuses host classification and fence without linking the broker in production", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const gate = readFileSync(new URL(base + "runtime/turnip_read_ingress.rs", import.meta.url), "utf8");
+  const broker = readFileSync(new URL(base + "runtime/turnip_read_opt_in.rs", import.meta.url), "utf8");
+  assert.match(runtime, /^#\[cfg\(test\)\]\r?\nmod turnip_read_opt_in;$/m);
+  assert.match(gate, /const RESERVE_TURNIP_READ_FOR_REVIEW: bool = false;/);
+  assert.match(gate, /^#\[cfg\(test\)\]\r?\npub\(super\) fn ingress_for_review_fixture\(/m);
+  assert.match(gate, /classify\(true, allow_all, source, envelope, fence\)/);
+  assert.doesNotMatch(runtime, /\b(?:ingress_for_review_fixture|open_review_from_fixture_ingress)\b/);
+  assert.match(broker, /ingress_for_review_fixture\(allow_all, source, envelope, fence\)[\s\S]+?broker\.open_native_review\(key, &observe_fixture_fence\(fence, proof\)/);
+  assert.match(broker, /fence\.apply_page_transition\([\s\S]+?assert_ne!\(current\.context_gen, initial\.context_gen\)/);
+});

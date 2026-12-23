@@ -4,7 +4,7 @@
 //! renderer payload, saved/session grant or generic Loader approval cannot
 //! construct that proof. Do not wire this until both live incarnation sources
 //! and the native acknowledgement/dispatch/delivery lifecycle are reviewed.
-use super::{ARMADA_PLUGIN, LSFG_PLUGIN, turnip_read_ingress::is_exact_read};
+use super::{ARMADA_PLUGIN, ContextFence, LSFG_PLUGIN, turnip_read_ingress::{self, is_exact_read}};
 use serde_json::Value;
 use std::{
     num::{NonZeroU32, NonZeroU64},
@@ -441,6 +441,40 @@ impl SelectorReceipt {
 
 fn is_selector_projection(appid: NonZeroU32, value: &Value) -> bool {
     SelectorReceipt::from_projection(appid, value).is_some()
+}
+
+// Review-only stand-in for the future native ingress. Scope fields the
+// existing host already owns are sampled from its actual fence, not from an
+// envelope or from the fixture's independent source/target evidence.
+fn observe_fixture_fence<'a>(fence: &ContextFence, proof: Live<'a>) -> Live<'a> {
+    fn appid(value: Option<u64>) -> Option<NonZeroU32> {
+        value.and_then(|n| u32::try_from(n).ok()).and_then(NonZeroU32::new)
+    }
+    let game = fence.target();
+    let generation = fence.generation();
+    Live {
+        // ContextFence starts at one and only advances with saturation.
+        context_gen: NonZeroU64::new(generation).expect("nonzero context generation"),
+        open: fence.is_live(generation),
+        owner: fence.owner.and_then(NonZeroU64::new),
+        running: game.running == Some(true),
+        running_appid: appid(game.running_appid),
+        viewed_appid: appid(game.viewed_appid),
+        ..proof
+    }
+}
+
+fn open_review_from_fixture_ingress(
+    broker: &mut OptIn, route: (bool, &str), envelope: &Value, key: Key,
+    fence: &ContextFence, proof: Live<'_>, now: Instant,
+) -> Option<NativeSheet> {
+    let (allow_all, source) = route;
+    if turnip_read_ingress::ingress_for_review_fixture(allow_all, source, envelope, fence)
+        != turnip_read_ingress::Ingress::AwaitingVerifiedNativeProof
+    {
+        return None;
+    }
+    broker.open_native_review(key, &observe_fixture_fence(fence, proof), envelope, now)
 }
 
 use serde_json::json;
@@ -887,5 +921,130 @@ fn turnip_fixture_provider_admits_once_and_requires_coherent_acquisition() {
         let scope = if context_changed { Live { view_gen: id(99), ..live() } } else { live() };
         assert_eq!(broker.deliver(completed, &scope, now), ok.then(expected_receipt));
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
+    }
+}
+
+fn native_fixture_fence() -> ContextFence {
+    ContextFence::with_owner(
+        &json!({"game": {"appid": 42}, "viewedAppId": 42, "runtime": {"running": true}}),
+        Some(4),
+    )
+}
+
+fn forbidden_preflight(_: NonZeroU32) -> Option<PreparedRead<fn() -> Option<(ReadScope, Value)>>> {
+    panic!("this attempt must not reach even a metadata preflight")
+}
+
+#[test]
+fn turnip_ingress_fixture_denies_unverified_or_declined_review_before_io() {
+    let now = Instant::now();
+    let mut broker = OptIn::default();
+    let fence = native_fixture_fence();
+    let mut closed = native_fixture_fence();
+    let _ = closed.close();
+    let mut write = read();
+    write["args"] = json!([[{"remove": true}]]);
+    let mut forged = read();
+    forged["owner"] = json!(4);
+    let no_target = Live { target: None, ..live() };
+    let no_config = Live { config_revision: None, ..live() };
+    let exact = read();
+    for (route, request, real_fence, proof) in [
+        ((false, LSFG_PLUGIN), &exact, &fence, live()),
+        ((true, "Another plugin"), &exact, &fence, live()),
+        ((true, LSFG_PLUGIN), &write, &fence, live()),
+        ((true, LSFG_PLUGIN), &forged, &fence, live()),
+        ((true, LSFG_PLUGIN), &exact, &closed, live()),
+        ((true, LSFG_PLUGIN), &exact, &fence, no_target),
+        ((true, LSFG_PLUGIN), &exact, &fence, no_config),
+    ] {
+        assert!(open_review_from_fixture_ingress(
+            &mut broker, route, request, key(), real_fence, proof, now,
+        ).is_none());
+        assert!(broker.acquire(
+            key(), &observe_fixture_fence(real_fence, proof), now, forbidden_preflight,
+            || panic!("content sampling on rejected ingress"),
+        ).is_none());
+    }
+
+    let sheet = open_review_from_fixture_ingress(
+        &mut broker, (true, LSFG_PLUGIN), &exact, key(), &fence, live(), now,
+    ).expect("matching ingress and independent fixture proofs");
+    let current = observe_fixture_fence(&fence, live());
+    assert_eq!(sheet.disclosure().appid, app(42));
+    assert!(broker.acquire(
+        key(), &current, now, forbidden_preflight, || panic!("sheet alone is not approval"),
+    ).is_none());
+    assert!(!broker.accept_native_answer(sheet.answer(NativeChoice::Deny), &current, now));
+    assert!(broker.acquire(
+        key(), &current, now, forbidden_preflight, || panic!("denied review has no content"),
+    ).is_none());
+}
+
+#[test]
+fn turnip_ingress_fixture_uses_actual_fence_at_content_and_delivery() {
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AccountSwitch { None, DuringPreflight, BeforeDelivery }
+
+    let now = Instant::now();
+    for switch in [AccountSwitch::None, AccountSwitch::DuringPreflight, AccountSwitch::BeforeDelivery] {
+        let fence = RefCell::new(native_fixture_fence());
+        let sample = || observe_fixture_fence(&fence.borrow(), live());
+        let initial = sample();
+        let switch_and_return = || {
+            let mut fence = fence.borrow_mut();
+            for owner in [9_u64, 4] {
+                assert!(fence.apply_page_transition(&json!({"action":"update","data":{
+                    "owner":owner,"game":{"appid":42},"viewedAppId":42,"runtime":{"running":true}
+                }})).expect("account transition").account_changed);
+            }
+            let current = observe_fixture_fence(&fence, live());
+            assert_eq!(current.owner, initial.owner);
+            assert_eq!(current.running_appid, initial.running_appid);
+            assert_eq!(current.viewed_appid, initial.viewed_appid);
+            assert_ne!(current.context_gen, initial.context_gen);
+        };
+        let mut broker = OptIn::default();
+        let sheet = open_review_from_fixture_ingress(
+            &mut broker, (true, LSFG_PLUGIN), &read(), key(), &fence.borrow(), live(), now,
+        ).expect("accepted fixture ingress");
+        assert!(broker.accept_native_answer(sheet.answer(NativeChoice::AllowOnce), &sample(), now));
+
+        let preflights = Cell::new(0);
+        let reads = Cell::new(0);
+        let acquired = broker.acquire(
+            key(), &sample(), now,
+            |appid| {
+                assert_eq!(appid, app(42));
+                preflights.set(preflights.get() + 1);
+                if switch == AccountSwitch::DuringPreflight {
+                    switch_and_return();
+                }
+                Some(PreparedRead {
+                    observed: read_scope(appid.get()),
+                    read: || {
+                        reads.set(reads.get() + 1);
+                        Some((read_scope(42), selector()))
+                    },
+                })
+            },
+            || (sample(), now + Duration::from_millis(1)),
+        );
+        assert_eq!(preflights.get(), 1);
+        if switch == AccountSwitch::DuringPreflight {
+            assert_eq!(reads.get(), 0);
+            assert!(acquired.is_none());
+        } else {
+            assert_eq!(reads.get(), 1);
+            if switch == AccountSwitch::BeforeDelivery {
+                switch_and_return();
+            }
+            let actual = broker.deliver(acquired.expect("one fixture read"), &sample(), now + Duration::from_millis(2));
+            assert_eq!(actual, (switch == AccountSwitch::None).then(expected_receipt));
+        }
+        assert!(broker.acquire(key(), &sample(), now, forbidden_preflight,
+            || panic!("a completed or revoked fixture attempt cannot replay")).is_none());
     }
 }

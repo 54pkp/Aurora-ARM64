@@ -189,3 +189,25 @@ native entrance remain unproven. Release latch stays false; no device,
 configuration, cross-plugin or write operation is opened. P06b.02-.06 stay
 BLOCKED. The Node tripwire is static; the Rust fixture requires separately
 authorized native testing.
+
+## Wave52-AE: existing native fence to fixture-only review and readback
+
+The three AC file blobs at assigned base e55c9d38 are identical to bb1ae561
+even though that original SHA is not an ancestor. This change does not recover
+or repeat the AC patch.
+
+A test-only call exercises the same reservation classifier and ContextFence
+used by the native ingress. Running/viewed game, owner, generation and closed
+state are sampled live from the fence. Independent fixture-only instance and
+configuration proofs still have to match before the existing native sheet
+can open. The same one-shot broker requires an explicit answer and delivers
+only its typed current-game observation. Tests cover untouched strict and
+malformed routes, zero fixture preflight on missing proof/sheet-only/denial,
+one accepted read, and account round-trips with the same visible owner/game:
+a change during preflight admits no content; after a read it drops the reply.
+The test-only classifier helper is not a release latch or an entry in the
+production dispatcher. No real approval, trusted input provider, config read,
+Loader call, store/write or successful product evidence is added.
+P06b.02-.06 stay BLOCKED until independent dual live identities, coherent
+descriptor provenance and native assent are established and tested through
+the actual isolated native route.
