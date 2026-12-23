@@ -91,6 +91,16 @@ REQUIRED = {
         "bigpicture::quick_access::decky::management::tests::d0411_zip_back_after_disk_publish_retires_the_old_view",
         "image_cache::tests::localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_late_loader_readback_is_not_published_or_replayed",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_default_no_native_proof_and_wrong_sheet_do_not_admit_io",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_rejects_write_legacy_wrong_target_and_client_scope",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result",
+        "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_accepts_only_current_game_finite_existing_projection",
+        "bigpicture::steam_ui::home::tests::tb0_home_portrait_painter_uses_current_owner_without_wide_fallback",
+        "bigpicture::quick_access::tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers",
+        "bigpicture::steam_ui::detail::tests::tb2_detail_tab_pill_matches_dom_metrics_without_shrinking_hit_height",
+        "bigpicture::steam_ui::game_menus::tests::tb2_property_language_narrow_well_keeps_half_for_the_label",
+        "bigpicture::steam_ui::settings_pages::tests::w52_launcher_rail_matches_captured_groups_without_losing_aurora_sections"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",
