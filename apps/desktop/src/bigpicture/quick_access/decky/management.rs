@@ -801,13 +801,28 @@ impl StageBackend {
         &self, receipt: &staging::CommitOutcome, _generation: Option<staging::DiskGeneration>,
         view_active: impl FnOnce() -> bool,
     ) -> Result<manage::ReloadWriteReceipt, Failure> {
+        // A published Upgrade carries the exact old package in its backup.
+        // Never infer the source from a fresh candidate-only inventory.
+        let source = match receipt.operation {
+            staging::Operation::Upgrade => {
+                let backup = receipt.backup.as_ref().ok_or(Failure::Unavailable)?;
+                if backup.identity.name != receipt.plugin_name || backup.dir_name != receipt.dir_name {
+                    return Err(Failure::Unavailable);
+                }
+                Some(backup.identity.version.as_str())
+            }
+            // Explicit rollback may restore a disk package after the candidate
+            // has disappeared from Loader. Preserve its separate reviewed path.
+            staging::Operation::Rollback => None,
+            _ => return Err(Failure::Invalid),
+        };
         match self {
             Self::Live => manage::staged_reload_write(
-                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, view_active,
+                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source, view_active,
             ).await,
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
-                .reload(receipt, _generation.ok_or(Failure::Session)?, view_active).await,
+                .reload(receipt, _generation.ok_or(Failure::Session)?, source, view_active).await,
         }
     }
 

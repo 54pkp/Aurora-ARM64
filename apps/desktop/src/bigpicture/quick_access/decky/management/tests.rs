@@ -310,6 +310,9 @@ enum D0411Reply {
     SourceVersionChanged,
     SourceMemoryDisabled,
     SourceSettingsDisabled,
+    ReloadSourceVersionChanged,
+    ReloadSourceMemoryDisabled,
+    ReloadSourceSettingsDisabled,
     ImportPreviousVersion,
     ImportThenStaleCatalog,
     ImportDisabledCandidate,
@@ -548,19 +551,20 @@ impl D0411Fixture {
 
     pub(super) async fn reload(
         &self, receipt: &staging::CommitOutcome, witness: staging::DiskGeneration,
-        view_active: impl FnOnce() -> bool,
+        source_version: Option<&str>, view_active: impl FnOnce() -> bool,
     ) -> Result<manage::ReloadWriteReceipt, Failure> {
         if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
             return Err(Failure::Session);
         }
         if receipt.operation == staging::Operation::Rollback {
-            if !matches!(self.reply, D0411Reply::RollbackImport | D0411Reply::RollbackAckOnly) {
+            if source_version.is_some()
+                || !matches!(self.reply, D0411Reply::RollbackImport | D0411Reply::RollbackAckOnly) {
                 return Err(Failure::Session);
             }
             let values = self.snapshot(&self.previous.version);
             return manage::tests::d0411_reload_on_loopback(
                 &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
-                self.reply == D0411Reply::RollbackImport,
+                self.reply == D0411Reply::RollbackImport, None,
                 || {
                     assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
                     let state = self.lifecycle().load_state().unwrap();
@@ -573,6 +577,24 @@ impl D0411Fixture {
                     }
                 },
                 view_active,
+            ).await;
+        }
+        let source = source_version.ok_or(Failure::Session)?;
+        // Distinct read-only inventory on the reload socket, not synthesized
+        // from the expected prior version or the published candidate.
+        let mut before = self.snapshot("1.0.0");
+        match self.reply {
+            D0411Reply::ReloadSourceVersionChanged => before["plugins"][0]["version"] = json!("1.1.0"),
+            D0411Reply::ReloadSourceMemoryDisabled => before["plugins"][0]["disabled"] = json!(true),
+            D0411Reply::ReloadSourceSettingsDisabled => before["disabled_plugins"] = json!([&self.name]),
+            _ => {}
+        }
+        if matches!(self.reply, D0411Reply::ReloadSourceVersionChanged
+            | D0411Reply::ReloadSourceMemoryDisabled | D0411Reply::ReloadSourceSettingsDisabled)
+        {
+            return manage::tests::d0411_reload_refused_on_loopback(
+                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source,
+                &before, view_active,
             ).await;
         }
         let mut values = self.snapshot(D0411_NEXT_VERSION);
@@ -601,7 +623,7 @@ impl D0411Fixture {
         );
         manage::tests::d0411_reload_on_loopback(
             &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
-            emit_import,
+            emit_import, Some((source, &before)),
             || {
                 assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
                 let homebrew = self.homebrew();
@@ -1431,6 +1453,44 @@ async fn d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads() {
         ("D0411 Fixture Newly Disabled Settings", D0411Reply::SourceSettingsDisabled),
     ] {
         d0411_reject_changed_source(name, reply).await;
+    }
+}
+
+#[tokio::test]
+async fn d0411_zip_post_publish_source_change_prevents_reload_and_only_restores_disk() {
+    for (name, reply) in [
+        ("D0411 Fixture Reload Socket Version", D0411Reply::ReloadSourceVersionChanged),
+        ("D0411 Fixture Reload Socket Memory", D0411Reply::ReloadSourceMemoryDisabled),
+        ("D0411 Fixture Reload Socket Saved", D0411Reply::ReloadSourceSettingsDisabled),
+    ] {
+        let fixture = D0411Fixture::new(name, reply);
+        let ctx = d0411_ui_context();
+        let backend = StageBackend::Isolated(Some(fixture.clone()));
+        let mut page = Management::default();
+        d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+        assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+        assert!(matches!(
+            d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+            Some(Navigation::Focus(target)) if target == BACK
+        ));
+        assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+        // The pre-publication source was acceptable, but the new socket's
+        // independent read invalidated dispatch. Only disk compensation.
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored });
+        assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+        assert!(page.catalog.is_none() && !page.stage_receipt.synced);
+        let state = fixture.lifecycle().load_state().unwrap();
+        assert_eq!(state.plugins[name].active, fixture.previous);
+        assert_eq!(
+            staging::compute_package_digest(&fixture.homebrew().join("plugins").join(D0411_DIR)).unwrap(),
+            fixture.previous.sha256,
+        );
+        fixture.assert_sibling_unchanged();
     }
 }
 

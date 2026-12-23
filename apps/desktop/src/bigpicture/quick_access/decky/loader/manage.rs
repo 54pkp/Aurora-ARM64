@@ -617,7 +617,8 @@ fn verify_stage_membership(state: &Snapshot, plugin_name: &str, expected_present
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in super::super) enum ReloadWriteReceipt { ConfirmedBackendUnknown }
 async fn staged_reload_write_on(
-    socket: &mut Socket, name: &str, dir: &str, version: &str, limit: Duration,
+    socket: &mut Socket, name: &str, dir: &str, version: &str,
+    upgrade_source_version: Option<&str>, limit: Duration,
     view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     // Use exactly the same validation as the other staged operations.
@@ -626,13 +627,28 @@ async fn staged_reload_write_on(
     let target = Target {
         operation: Operation::Reload, name: name.into(), version: version.into(), root: false, api: None,
     };
+    target.check_policy()?;
+    let mut wire = Wire { socket, expected: None, observed: false, ignore_unsolicited_lifecycle_events: false };
+    if let Some(source) = upgrade_source_version {
+        if !valid_label(source) { return Err(Failure::Version); }
+        // The earlier native confirmation's read precedes disk publication and
+        // connection setup. On this authenticated socket, independently require
+        // the reviewed old version and both enable bits again. Lifecycle events
+        // arriving during this read invalidate the plan; none may be counted
+        // as an import for the write that has not been sent. This is not a
+        // Loader worker identity or health witness.
+        let state = timeout(READ_TIMEOUT, wire.snapshot()).await.map_err(|_| Failure::Timeout)??;
+        if !state.lists_enabled_version(name, source) {
+            return Err(Failure::Unavailable);
+        }
+    }
     let id = request_id();
     let frame = post_commit_sync_message(PostCommitSync::Reload, name, dir, id)?;
     timeout(limit, async {
         target.check_policy()?;
         if !view_active() { return Err(Failure::Session); }
-        socket.send(Message::Text(frame.to_string().into())).await.map_err(|_| Failure::Interrupted)?;
-        let mut wire = Wire { socket, expected: Some(&target), observed: false, ignore_unsolicited_lifecycle_events: false };
+        wire.expected = Some(&target);
+        wire.socket.send(Message::Text(frame.to_string().into())).await.map_err(|_| Failure::Interrupted)?;
         loop {
             if let Some(result) = wire.receive(Some(id)).await? {
                 if !result.is_null() { return Err(Failure::Invalid); }
@@ -650,12 +666,15 @@ async fn staged_reload_write_on(
 }
 
 pub(in super::super) async fn staged_reload_write(
-    name: &str, dir: &str, version: &str, view_active: impl FnOnce() -> bool,
+    name: &str, dir: &str, version: &str, upgrade_source_version: Option<&str>,
+    view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     protected(async {
         check_session().await?;
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
-        let result = staged_reload_write_on(&mut ws, name, dir, version, WRITE_TIMEOUT, view_active).await;
+        let result = staged_reload_write_on(
+            &mut ws, name, dir, version, upgrade_source_version, WRITE_TIMEOUT, view_active,
+        ).await;
         close(&mut ws).await;
         result
     }).await

@@ -676,7 +676,7 @@ async fn wave4_only_supported_api_versions_can_reload_and_disable_remains_availa
 async fn w42b_blurred_view_does_not_send_reload_after_connect() {
     run(async {
         let (mut socket, mut peer) = sockets().await;
-        let result = staged_reload_write_on(&mut socket, "A", "a", "1", SHORT, || false).await;
+        let result = staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, || false).await;
         assert_eq!(result, Err(Failure::Session));
         assert!(timeout(SHORT, peer.0.next()).await.is_err());
     }).await;
@@ -693,26 +693,67 @@ async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() 
             peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","1"]})).await;
             peer.snapshot(&data()).await;
         };
-        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", LIMIT_TEST, || true), server);
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, LIMIT_TEST, || true), server);
         assert_eq!(result, Ok(ReloadWriteReceipt::ConfirmedBackendUnknown));
         let (mut socket, mut peer) = sockets().await;
         let server = async {
             let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
             peer.answer(id, &Value::Null).await;
         };
-        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", SHORT, || true), server);
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, || true), server);
         assert_eq!(result, Err(Failure::Timeout));
     }).await;
+}
+
+// Even a matching candidate import cannot be accepted before the staged
+// upgrade has sent its own reload.
+#[tokio::test]
+async fn d0411_staged_upgrade_preflight_lifecycle_event_invalidates_before_reload() {
+    run(async {
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            let _ = peer.expect("updater/get_version_info", json!([])).await;
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","2"]})).await;
+            peer.closed().await;
+        };
+        let client = async move {
+            staged_reload_write_on(&mut socket, "A", "a", "2", Some("1"), LIMIT_TEST, || true).await
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result, Err(Failure::Interrupted));
+    }).await;
+}
+
+pub(in super::super::super) async fn d0411_reload_refused_on_loopback(
+    name: &str, dir: &str, candidate: &str, source: &str, before: &Value,
+    view_active: impl FnOnce() -> bool,
+) -> Result<ReloadWriteReceipt, Failure> {
+    let (mut socket, mut peer) = sockets().await;
+    let server = async {
+        peer.snapshot(before).await;
+        peer.closed().await;
+    };
+    let client = async move {
+        staged_reload_write_on(&mut socket, name, dir, candidate, Some(source), LIMIT_TEST, view_active).await
+    };
+    let (receipt, ()) = timeout(LIMIT_TEST + Duration::from_secs(2), async {
+        tokio::join!(client, server)
+    }).await.expect("D04.11 isolated preflight stalled");
+    receipt
 }
 
 // D04.11's native staging harness uses the same wire parser as these tests.
 // The private peer validates one actual reload, then expects closure, not a replay.
 pub(in super::super::super) async fn d0411_reload_on_loopback(
     name: &str, dir: &str, version: &str, values: &Value, emit_import: bool,
+    upgrade_before: Option<(&str, &Value)>,
     before_ack: impl FnOnce(), view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     let (mut socket, mut peer) = sockets().await;
     let server = async {
+        if let Some((_, before)) = upgrade_before {
+            peer.snapshot(before).await;
+        }
         let id = peer.expect("loader/reload_plugin", json!([name])).await;
         before_ack();
         peer.answer(id, &Value::Null).await;
@@ -724,7 +765,9 @@ pub(in super::super::super) async fn d0411_reload_on_loopback(
     };
     let client = async move {
         let limit = if emit_import { LIMIT_TEST } else { Duration::from_secs(1) };
-        staged_reload_write_on(&mut socket, name, dir, version, limit, view_active).await
+        staged_reload_write_on(
+            &mut socket, name, dir, version, upgrade_before.map(|(source, _)| source), limit, view_active,
+        ).await
     };
     let (receipt, ()) = timeout(LIMIT_TEST + Duration::from_secs(2), async {
         tokio::join!(client, server)

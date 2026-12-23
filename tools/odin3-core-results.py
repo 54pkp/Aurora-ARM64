@@ -124,6 +124,8 @@ REQUIRED = {
         "bigpicture::quick_access::decky::management::tests::d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_post_publish_source_change_prevents_reload_and_only_restores_disk",
+        "bigpicture::quick_access::decky::loader::manage::tests::d0411_staged_upgrade_preflight_lifecycle_event_invalidates_before_reload",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_owner_change_cancels_original_review_without_writes",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_owner_change_after_publish_retires_old_reload",
         "bigpicture::steam_skin_settings::tests::launcher_settings_dividers_align_to_unzoomed_page_padding",
