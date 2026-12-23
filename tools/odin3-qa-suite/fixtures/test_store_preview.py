@@ -109,6 +109,115 @@ class StorePreviewTests(unittest.TestCase):
             preview.record_dummy_shortcut(result["view"])
         self.assertEqual(preview.snapshot(), before)
 
+    def _selected_notes(self, preview):
+        view = preview.search("invalid.agytest.notes")["view"]
+        preview.select(view, "agy-test-store-notes")
+        return view
+
+    def test_failed_search_invalidates_previous_manual_selection(self):
+        preview = StorePreview()
+        before = preview.snapshot()
+        view = self._selected_notes(preview)
+        with self.assertRaisesRegex(GateError, "invalid synthetic search"):
+            preview.search(None)
+        with self.assertRaisesRegex(GateError, "no current"):
+            preview.begin_dummy_install(view, "1.0.0")
+        with self.assertRaises(GateError):
+            preview.select(view, "agy-test-store-notes")
+        self.assertEqual(preview.snapshot(), before)
+
+    def test_exact_selection_version_and_view_bind_the_mock_import(self):
+        preview = StorePreview()
+        before = preview.snapshot()
+        view = self._selected_notes(preview)
+        with self.assertRaisesRegex(GateError, "catalog version"):
+            preview.begin_dummy_install(view, "2.0.0")
+        with self.assertRaisesRegex(GateError, "no current"):
+            preview.begin_dummy_install(view, "1.0.0")
+        preview.select(view, "agy-test-store-notes")
+        with self.assertRaisesRegex(GateError, "settled installed"):
+            preview.record_dummy_shortcut(view)
+        other = StorePreview()
+        other_view = self._selected_notes(other)
+        with self.assertRaisesRegex(GateError, "no current"):
+            preview.begin_dummy_install(other_view, "1.0.0")
+        self.assertEqual(preview.snapshot(), before)
+
+    def test_cancel_and_failure_require_new_explicit_install_attempt(self):
+        preview = StorePreview()
+        before = preview.snapshot()
+        view = self._selected_notes(preview)
+        previous_ids = set()
+        for outcome in ("cancelled", "failed"):
+            preview.select(view, "agy-test-store-notes")
+            pending = preview.begin_dummy_install(view, "1.0.0")
+            self.assertNotIn(pending["id"], previous_ids)
+            previous_ids.add(pending["id"])
+            self.assertEqual(preview.snapshot()["state.json"]["store"]["installed"],
+                             before["state.json"]["store"]["installed"])
+            with self.assertRaisesRegex(GateError, "pending synthetic"):
+                preview.cleanup()
+            self.assertEqual(preview.settle_dummy_install(pending["id"], outcome)["outcome"], outcome)
+            with self.assertRaisesRegex(GateError, "matching pending"):
+                preview.settle_dummy_install(pending["id"], "success")
+            with self.assertRaisesRegex(GateError, "no current"):
+                preview.begin_dummy_install(view, "1.0.0")
+            self.assertEqual(preview.snapshot(), before)
+
+    def test_only_target_is_installed_and_inert_session_roundtrips(self):
+        with mock.patch("socket.socket", side_effect=AssertionError("unexpected socket")), \
+                mock.patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
+            preview = StorePreview()
+            before = preview.snapshot()
+            view = self._selected_notes(preview)
+            task = preview.begin_dummy_install(view, "1.0.0")
+            with self.assertRaisesRegex(GateError, "matching pending"):
+                preview.settle_dummy_install("agy-test-store-foreign-task", "success")
+            preview.settle_dummy_install(task["id"], "success")
+            after_install = preview.snapshot()
+            expected = {**before["state.json"]["store"]["installed"], "agy-test-store-notes": "1.0.0"}
+            self.assertEqual(after_install["state.json"]["store"], {"installed": expected, "tasks": []})
+            self.assertEqual(after_install["shortcuts.json"], before["shortcuts.json"])
+            self.assertEqual(after_install["catalog.json"], before["catalog.json"])
+            for other in ("wine", "emulation"):
+                self.assertEqual(after_install["state.json"][other], before["state.json"][other])
+
+            preview.select(view, "agy-test-store-notes")
+            shortcut = preview.record_dummy_shortcut(view)
+            self.assertIs(shortcut["launchable"], False)
+            self.assertEqual(shortcut["argv"], [])
+            self.assertEqual(shortcut["name"], "AGY QA Notes")
+            self.assertEqual(shortcut["icon"], "agy-test-icon-notes")
+            during = preview.snapshot()
+            self.assertEqual(during["shortcuts.json"], [*before["shortcuts.json"], shortcut])
+            with self.assertRaisesRegex(GateError, "owned synthetic"):
+                preview.start_dummy_session("agy-test-shortcut-gallery-user")
+            session = preview.start_dummy_session(shortcut["receipt"])
+            self.assertEqual(session["app"], "agy-test-store-notes")
+            self.assertEqual(session["state"], "simulated_active")
+            with self.assertRaisesRegex(GateError, "active session"):
+                preview.cleanup()
+            with self.assertRaisesRegex(GateError, "matching active"):
+                preview.stop_dummy_session("agy-test-store-foreign-session")
+            self.assertEqual(preview.stop_dummy_session(session["id"])["state"], "simulated_stopped")
+            with self.assertRaisesRegex(GateError, "matching active"):
+                preview.stop_dummy_session(session["id"])
+            self.assertEqual(preview.snapshot(), during)
+            self.assertEqual(preview.cleanup(), shortcut["id"])
+            self.assertEqual(preview.snapshot(), before)
+            with self.assertRaises(GateError):
+                preview.start_dummy_session(shortcut["receipt"])
+
+    def test_synthetic_install_cleanup_refuses_outside_state_drift(self):
+        preview = StorePreview()
+        task = preview.begin_dummy_install(self._selected_notes(preview), "1.0.0")
+        preview.settle_dummy_install(task["id"], "success")
+        preview._records["state.json"]["store"]["installed"]["agy-test-store-gallery"] = "2.0.0"
+        changed = preview.snapshot()
+        with self.assertRaisesRegex(GateError, "snapshot changed"):
+            preview.cleanup()
+        self.assertEqual(preview.snapshot(), changed)
+
     def test_entry_point_only_reports_rehearsal_and_blocks_on_error(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

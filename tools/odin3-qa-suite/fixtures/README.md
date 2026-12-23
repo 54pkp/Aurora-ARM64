@@ -27,9 +27,13 @@ from this directory. This Store-only path reuses the synthetic Android search bu
 does not run the original page, its updater, an external search helper, or queued
 work. The in-memory adapter refuses an unknown/nonempty mock task queue. A search
 issues a new view; selection is scoped to that exact view and a visible row.
-Cancel changes no records. The confirm rehearsal creates one nonlaunchable
-metadata row; cleanup removes only its exact in-memory receipt and refuses all
-cleanup on state drift or foreign entries. No files are removed by this rehearsal.
+Cancel changes no records. The rehearsal now confirms one selected synthetic
+Android catalog entry, demonstrates failure plus explicit retry, and records one
+nonlaunchable shortcut only after the successful mock task. Its in-memory session
+can be started and stopped only with the owned receipts; this executes no process
+and never switches the desktop. Cleanup refuses unfinished tasks or an active
+session, removes only the owned mock install/shortcut and verifies the complete
+baseline. The rehearsal reads only the synthetic sample and writes no files.\r\nIt performs no real import, install, launch, exit, update or reload.
 
 Device QA is separate: establish an independently isolated account, cache and
 queues before opening the original Store (opening may itself have side effects).
