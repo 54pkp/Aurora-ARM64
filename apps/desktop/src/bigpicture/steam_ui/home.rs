@@ -3318,38 +3318,43 @@ mod tests {
     }
 
     #[test]
-    fn w18_home_draw_loses_the_focus_spill_when_focus_moves_to_the_header() {
-        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    fn w18_home_draw_loses_the_hero_when_focus_moves_to_the_header() {
         let ctx = egui::Context::default();
-        let loader = Arc::new(FocusWashLoader {
-            ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()),
-        });
-        ctx.add_texture_loader(loader);
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
-        let game = model.carousel[0].focus_id;
+        let game = &model.carousel[1];
+        let uri = home_hero_uri(&art::hero(game.app_id));
+        let loader = std::sync::Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(810))]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        bp.focus.current = Some(game.focus_id);
+        let draw = |bp: &mut BigPicture, now| {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, false);
+                draw_inner_with_art(bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                }, &model, HomeBackdropStyle::Live, None, None);
+            })
+        };
+        let first = draw(&mut bp, 1.0);
+        assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
+        assert!(first.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if m.texture_id == egui::TextureId::Managed(810))));
         let header = super::super::chrome::top_search_id();
-        for (time, focus, expected) in [(1.0, game, true), (2.0, header, false)] {
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
-                |ui| {
-                    ui.set_clip_rect(screen);
-                    bp.focus.current = Some(focus);
-                    bp.focus.begin(ui, None, false);
-                    let _ = draw_inner(&mut bp, ui, HomeDrawInput {
-                        view, top: view.top(), scale: 1.5, now: time, lb: false, rb: false,
-                        start: false, glyph_family: GlyphFamily::Xbox, reduced_motion: true,
-                        odin_recents: true,
-                    }, &model);
-                },
-            );
-            output.textures_delta.clear();
-            let has_wash = output.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
-                if m.texture_id == egui::TextureId::Managed(19) && m.vertices.len() == 25));
-            assert_eq!(has_wash, expected, "focus={focus:?}");
-        }
+        loader.calls.lock().unwrap().clear();
+        bp.focus.current = Some(header);
+        let second = draw(&mut bp, 2.0);
+        assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
+        assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if m.texture_id == egui::TextureId::Managed(810))));
     }
 
     #[test]
