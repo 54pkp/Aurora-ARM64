@@ -67,6 +67,15 @@ never resolve golden screenshots as textures. Without bindings the earlier
 six-game artwork smoke is retained. Art, avatar and font must match their
 manifest size and SHA-256 before use. These fixture bodies cover specific
 layout bounds, not all labels, artwork slots, bylines or real focus behavior.
+The dsh44 zh-CN TUNIC Detail binding uses the production Play, action-icon,
+and Activity rail painters with its captured default state. Other bound games
+retain their artwork-only Detail projection. Optionally stage that Detail
+game's separately captured hero_blur (or hero_blur_zh) as digest-checked game_art
+under its own assets/librarycache/<appid>/ directory. Never redirect this slot
+to a sharp Hero or reference PNG; the staged fixture without that slot retains
+its glass material. Same-view playtime, compatibility, friends and activity
+data remain absent.
+
 The first-focus Home snapshot reserves its unstaged Hushwood column; artwork
 from another game is never inserted into it. A verified, explicitly manifested
 920x430 focused header can use its own same-AppID 2x slot; when absent the

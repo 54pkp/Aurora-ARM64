@@ -1,6 +1,6 @@
 //! Detail production hero/action panel paint. Live metadata, artwork resolution
 //! and interactions remain in detail.rs; the headless runner uses resolved local textures.
-use super::{SpMetrics, SpPalette, SpTypography, paint, primitives, w};
+use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 const HERO_MIN_HEIGHT_PX: f32 = 336.0;
@@ -323,6 +323,145 @@ pub(super) fn paint_detail_installed_play_face(
         .anchor_size(pos2(label_x, y), title.size())
         .min;
     clipped.galley(title_pos, title, ink);
+}
+
+/// Paint the existing Detail action square without registering input.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_detail_icon_face(
+    p: &Painter,
+    rect: Rect,
+    clip: Rect,
+    icon: &str,
+    normal_ink: Color32,
+    s: f32,
+    focused: bool,
+    high_contrast: bool,
+    native_rail: bool,
+) {
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    if focused {
+        let shade = egui::epaint::Shadow {
+            offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (12.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: SpPalette::SHADOW_SUBTLE,
+        };
+        p.add(shade.as_shape(rect, cr));
+    }
+    p.rect_filled(rect, cr, if focused { SpPalette::FOCUS_BG } else { SpPalette::ICON_BTN_BG });
+    if focused && high_contrast {
+        p.rect_stroke(rect.expand(1.5 * s), cr,
+            Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8), StrokeKind::Outside);
+    }
+    let size = if icon == icons::CONTROLLER { 30.0 } else { 24.0 };
+    let ink = if focused { SpPalette::FOCUS_INK } else { normal_ink };
+    let clipped = p.with_clip_rect(clip.intersect(rect));
+    if let Some(mesh) = native_rail
+        .then(|| detail_solid_icon(icon, rect, s, ink)).flatten()
+    {
+        clipped.add(egui::Shape::mesh(mesh));
+    } else {
+        clipped.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(size * s), ink);
+    }
+}
+
+/// Solid silhouettes for the native detail strip only. Holes reveal the
+/// real face below (including a translucent idle face), not a painted color.
+fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egui::Mesh> {
+    use std::sync::OnceLock;
+    static PAD: OnceLock<egui::Mesh> = OnceLock::new();
+    static GEAR: OnceLock<egui::Mesh> = OnceLock::new();
+    let (template, diameter) = match icon {
+        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 25.0),
+        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 21.6),
+        _ => return None,
+    };
+    let radius = 0.5 * (diameter * s).min(0.62 * rect.width().min(rect.height()));
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mut mesh = template.clone();
+    for v in &mut mesh.vertices {
+        v.pos = rect.center() + v.pos.to_vec2() * radius;
+        v.color = ink;
+    }
+    Some(mesh)
+}
+
+fn detail_pad_mesh() -> egui::Mesh {
+    // Positive outer contour, with the directional pad and four button
+    // apertures cut out. Normalized half-width=1; grips have a central notch.
+    let shell = [
+        [-0.98, 0.39], [-0.94, 0.09], [-0.83, -0.26], [-0.72, -0.50],
+        [-0.57, -0.64], [-0.42, -0.70], [0.42, -0.70], [0.57, -0.64],
+        [0.72, -0.50], [0.83, -0.26], [0.94, 0.09], [0.98, 0.39],
+        [1.0, 0.58], [0.95, 0.70], [0.85, 0.72], [0.76, 0.68],
+        [0.48, 0.39], [0.36, 0.32], [-0.36, 0.32], [-0.48, 0.39],
+        [-0.76, 0.68], [-0.85, 0.72], [-0.95, 0.70], [-1.0, 0.58],
+    ];
+    let cross = [
+        [-0.48, -0.40], [-0.37, -0.40], [-0.37, -0.29], [-0.27, -0.29],
+        [-0.27, -0.18], [-0.37, -0.18], [-0.37, -0.07], [-0.48, -0.07],
+        [-0.48, -0.18], [-0.59, -0.18], [-0.59, -0.29], [-0.48, -0.29],
+    ];
+    let cutouts = [(0.48, -0.45), (0.63, -0.30), (0.33, -0.30), (0.48, -0.15)]
+        .map(|(x, y)| detail_icon_circle::<8>(x, y, 0.068));
+    detail_fill_contours(&[&shell, &cross, &cutouts[0], &cutouts[1], &cutouts[2], &cutouts[3]])
+}
+
+fn detail_icon_circle<const N: usize>(x: f32, y: f32, radius: f32) -> [[f32; 2]; N] {
+    std::array::from_fn(|i| {
+        let a = std::f32::consts::TAU * i as f32 / N as f32;
+        let (sin, cos) = a.sin_cos();
+        [x + radius * cos, y + radius * sin]
+    })
+}
+
+fn detail_gear_mesh() -> egui::Mesh {
+    let shell: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let (offset, radius) = [(-22.5, 0.78), (-10.0, 1.0), (10.0, 1.0), (22.0, 0.78)][i % 4];
+        let a = (i / 4) as f32 * std::f32::consts::FRAC_PI_4 + offset * std::f32::consts::PI / 180.0;
+        let (sin, cos) = a.sin_cos();
+        [radius * cos, radius * sin]
+    });
+    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.34);
+    detail_fill_contours(&[&shell, &hub])
+}
+
+/// Tessellate these fixed, non-crossing contours once. The horizontal
+/// sweeps pair edges by even/odd fill so idle icons need no opaque backing.
+/// Frame paints only translate and tint the resulting mesh.
+fn detail_fill_contours(contours: &[&[[f32; 2]]]) -> egui::Mesh {
+    let mut rows: Vec<f32> = contours.iter().flat_map(|path| path.iter().map(|pt| pt[1])).collect();
+    rows.sort_by(f32::total_cmp);
+    rows.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let mut mesh = egui::Mesh::default();
+    let mut spans = Vec::new();
+    for row in rows.windows(2) {
+        let (y0, y1) = (row[0], row[1]);
+        let mid = (y0 + y1) * 0.5;
+        spans.clear();
+        for path in contours {
+            for (a, b) in path.iter().zip(path.iter().cycle().skip(1)) {
+                if mid <= a[1].min(b[1]) || mid >= a[1].max(b[1]) {
+                    continue;
+                }
+                let x_at = |y| a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+                spans.push((x_at(mid), x_at(y0), x_at(y1)));
+            }
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in spans.chunks_exact(2) {
+            let [left, right] = [pair[0], pair[1]];
+            let i = mesh.vertices.len() as u32;
+            for (x, y) in [(left.1, y0), (right.1, y0), (left.2, y1), (right.2, y1)] {
+                mesh.colored_vertex(pos2(x, y), Color32::WHITE);
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+    }
+    mesh
 }
 
 pub(super) const DETAIL_BODY_WASH_COLUMNS: usize = 6;

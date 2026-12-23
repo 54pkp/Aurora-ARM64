@@ -108,7 +108,7 @@ impl RenderOnly {
     }
 
     pub fn capture(&self, scene: Scene) -> Result<Frame, &'static str> {
-        self.capture_inner(scene, None, &[], None)
+        self.capture_inner(scene, None, &[], Default::default())
     }
 
     pub fn capture_with_fixture(
@@ -120,7 +120,7 @@ impl RenderOnly {
             scene,
             Some(&fixtures.fonts),
             &fixtures.art,
-            fixtures.home_focus,
+            fixtures.presentation,
         )
     }
 
@@ -134,7 +134,7 @@ impl RenderOnly {
             scene,
             Some(&fixtures.fonts),
             &fixtures.art,
-            fixtures.home_focus,
+            fixtures.presentation,
             viewport,
         )
     }
@@ -147,7 +147,7 @@ impl RenderOnly {
         if scene != Scene::HomeRecentsTextured {
             return Err("external texture supplied to an untextured scene");
         }
-        self.capture_inner(scene, None, std::slice::from_ref(texture), None)
+        self.capture_inner(scene, None, std::slice::from_ref(texture), Default::default())
     }
 
     fn capture_inner(
@@ -155,13 +155,13 @@ impl RenderOnly {
         scene: Scene,
         fonts: Option<&fixture::FixtureFonts>,
         textures: &[FixtureTexture],
-        home_focus: Option<usize>,
+        presentation: fixture::FixturePresentation,
     ) -> Result<Frame, &'static str> {
         self.capture_inner_with_viewport(
             scene,
             fonts,
             textures,
-            home_focus,
+            presentation,
             CaptureViewport::ODIN_1080P,
         )
     }
@@ -171,7 +171,7 @@ impl RenderOnly {
         scene: Scene,
         fonts: Option<&fixture::FixtureFonts>,
         textures: &[FixtureTexture],
-        home_focus: Option<usize>,
+        presentation: fixture::FixturePresentation,
         viewport: CaptureViewport,
     ) -> Result<Frame, &'static str> {
         let synthetic = (scene == Scene::HomeRecentsTextured && textures.is_empty())
@@ -200,7 +200,7 @@ impl RenderOnly {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let mut out = ctx.run_ui(input, |ui| {
-            scene.paint(ui.painter(), screen, canvas, language, textures, home_focus);
+            scene.paint(ui.painter(), screen, canvas, language, textures, presentation);
         });
         let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
         if out.pixels_per_point != canvas.dpr {
@@ -665,14 +665,7 @@ mod tests {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let mut out = ctx.run_ui(input, |ui| {
-            Scene::HomeFooter.paint(
-                ui.painter(),
-                screen,
-                canvas,
-                Lang::SimplifiedChinese,
-                &[],
-                None,
-            );
+            Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], Default::default());
         });
         out.textures_delta.clear();
         assert_eq!(out.pixels_per_point, canvas.dpr);
@@ -753,7 +746,7 @@ mod tests {
                 .or_default()
                 .native_pixels_per_point = Some(canvas.dpr);
             let mut out = ctx.run_ui(input, |ui| {
-                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], None);
+                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], Default::default());
             });
             out.textures_delta.clear();
             assert_eq!(out.pixels_per_point, 1.42);
@@ -867,7 +860,9 @@ mod tests {
         let art = [160, 100, 60, 255];
         let dim = [144, 90, 54, 255];
         let library = gate
-            .capture_inner(Scene::LibraryChrome, None, &textures, Some(0))
+            .capture_inner(Scene::LibraryChrome, None, &textures, fixture::FixturePresentation {
+                home_focus: Some(0), detail: None,
+            })
             .unwrap();
         assert_eq!(pixel(&library.rgba, 100, 250), art);
         assert_eq!(pixel(&library.rgba, 1620, 250), dim);
@@ -876,7 +871,9 @@ mod tests {
         assert_eq!(pixel(&library.rgba, 1612, 250), dim);
         assert_ne!(pixel(&library.rgba, 6, 100), pixel(&library.rgba, 6, 920));
         let home = gate
-            .capture_inner(Scene::HomeRecentsTextured, None, &textures, Some(0))
+            .capture_inner(Scene::HomeRecentsTextured, None, &textures, fixture::FixturePresentation {
+                home_focus: Some(0), detail: None,
+            })
             .unwrap();
         assert_eq!(pixel(&home.rgba, 100, 650), art);
         assert_eq!(pixel(&home.rgba, 780, 650), dim);
@@ -899,7 +896,9 @@ mod tests {
             })
             .collect();
         let frame = gate
-            .capture_inner(Scene::DetailChrome, None, &textures, Some(0))
+            .capture_inner(Scene::DetailChrome, None, &textures, fixture::FixturePresentation {
+                detail: Some(fixture::BoundDetail::ArtworkOnly), home_focus: None,
+            })
             .unwrap();
         assert_eq!(pixel(&frame.rgba, 890, 400), [160, 100, 60, 255]);
         let body = pixel(&frame.rgba, 890, 600);
@@ -913,6 +912,31 @@ mod tests {
             pixel(&gate.capture(Scene::DetailChrome).unwrap().rgba, 890, 600),
             CLEAR
         );
+    }
+
+    #[test]
+    fn same_detail_state_paints_play_and_opt_in_blur_without_touching_the_sharp_hero() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let texture = |color| FixtureTexture(TexturePixels { size: [1, 1], pixels: vec![color] });
+        let mut art = (0..fixture::DETAIL_HERO_BLUR_INDEX)
+            .map(|_| texture(Color32::from_rgb(160, 100, 60)))
+            .collect::<Vec<_>>();
+        let capture = |art: &[FixtureTexture], state| {
+            // Bound Detail state remains independent of the selected Home row.
+            gate.capture_inner(Scene::DetailChrome, None, art, fixture::FixturePresentation {
+                detail: Some(state), home_focus: None,
+            }).unwrap()
+        };
+        let artwork_only = capture(&art, fixture::BoundDetail::ArtworkOnly);
+        let installed = capture(&art, fixture::BoundDetail::InstalledActivity);
+        assert_ne!(pixel(&artwork_only.rgba, 70, 550), pixel(&installed.rgba, 70, 550));
+        assert_eq!(pixel(&installed.rgba, 70, 550), crate::steam_skin::SpPalette::PLAY_GREEN.to_array());
+
+        art.push(texture(Color32::from_rgb(250, 30, 90)));
+        let with_blur = capture(&art, fixture::BoundDetail::InstalledActivity);
+        assert_eq!(pixel(&installed.rgba, 890, 400), pixel(&with_blur.rgba, 890, 400));
+        assert_ne!(pixel(&installed.rgba, 890, 600), pixel(&with_blur.rgba, 890, 600));
+        assert_eq!(pixel(&installed.rgba, 70, 550), pixel(&with_blur.rgba, 70, 550));
     }
 
     #[test]
@@ -959,10 +983,10 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let home = gate.capture_inner(Scene::HomeRecentsTextured, None, &art, None).unwrap();
-        let library = gate.capture_inner(Scene::LibraryChrome, None, &art, None).unwrap();
-        let detail = gate.capture_inner(Scene::DetailChrome, None, &art, None).unwrap();
-        let menu = gate.capture_inner(Scene::HomeMainMenu, None, &art, None).unwrap();
+        let home = gate.capture_inner(Scene::HomeRecentsTextured, None, &art, Default::default()).unwrap();
+        let library = gate.capture_inner(Scene::LibraryChrome, None, &art, Default::default()).unwrap();
+        let detail = gate.capture_inner(Scene::DetailChrome, None, &art, Default::default()).unwrap();
+        let menu = gate.capture_inner(Scene::HomeMainMenu, None, &art, Default::default()).unwrap();
 
         // The second bound Library row reaches the rasterizer (slot 10 + 6).
         assert_eq!(pixel(&library.rgba, 170, 780), [144, 70, 140, 255]);

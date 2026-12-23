@@ -3,7 +3,7 @@
 use crate::{
     CaptureCanvas,
     capture_footer::{self, Legend},
-    fixture::FixtureFonts,
+    fixture::{BoundDetail, FixtureFonts, FixturePresentation},
     steam_skin::{SpMetrics, SpPalette, SpTypography},
 };
 use egui::{
@@ -100,8 +100,9 @@ impl Scene {
         canvas: CaptureCanvas,
         language: Lang,
         textures: &[crate::FixtureTexture],
-        home_focus: Option<usize>,
+        presentation: FixturePresentation,
     ) {
+        let FixturePresentation { home_focus, detail } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
             .footer_css
@@ -150,13 +151,13 @@ impl Scene {
             Self::LibraryChrome if home_focus.is_some() => {
                 paint_bound_library(p, screen, canvas, textures, language);
             }
-            Self::DetailChrome if home_focus.is_some() => {
-                paint_bound_detail(p, screen, canvas, textures);
-            }
             Self::LibraryChrome if textures.len() > crate::fixture::LOGO_INDEX => {
                 real_body::paint_library(p, page_body, top, scale, textures);
             }
-            Self::DetailChrome => real_body::paint_detail(p, page_body, top, scale, textures),
+            Self::DetailChrome => match detail {
+                Some(state) => paint_bound_detail(p, screen, canvas, scale, language, textures, state),
+                None => real_body::paint_detail(p, page_body, top, scale, textures),
+            },
             Self::HomeMainMenu => real_body::paint_main_menu(p, page_body, scale, textures.len() > 1),
             _ => {}
         }
@@ -398,6 +399,10 @@ pub(crate) const LOCALIZED_KEYS: &[&str] = &[
     "Search games",
     "Recent Games|home",
     "View more in your Library",
+    "Play",
+    "Your stuff",
+    "Community",
+    "Game Info",
     "Great On Deck",
     "All Games",
     "Installed",
@@ -797,14 +802,17 @@ fn paint_bound_detail(
     p: &Painter,
     screen: Rect,
     canvas: CaptureCanvas,
+    scale: f32,
+    language: Lang,
     textures: &[crate::FixtureTexture],
+    state: BoundDetail,
 ) {
-    use crate::fixture::{HERO_INDEX, LOGO_INDEX};
+    use crate::fixture::{DETAIL_HERO_BLUR_INDEX, HERO_INDEX, LOGO_INDEX};
     let hero = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, 350.5]);
     // The captured Detail canvas uses the shared glass colors and a centered
     // elliptical base, then adds the BasicUI body surface below the hero.
-    // The separate, same-game hero_blur asset is not staged. Do not paint a
-    // guessed substitute from the clear hero or from reference pixels.
+    // A missing separate same-game hero_blur retains the normal glass base.
+    // Neither the sharp hero nor a golden screenshot is a substitute.
     paint_snapshot_radial(
         p,
         screen,
@@ -817,15 +825,78 @@ fn paint_bound_detail(
     if body.is_positive() {
         p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
     }
+    if textures.get(DETAIL_HERO_BLUR_INDEX).is_some() {
+        // Same source beneath the sharp Hero and on the double-size lower
+        // layer centered on the seam, at the captured dsh44 CSS opacity.
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let id = crate::fixture::id(DETAIL_HERO_BLUR_INDEX);
+        p.with_clip_rect(hero.intersect(screen)).image(id, hero, uv, Color32::WHITE);
+        let lower = Rect::from_min_size(
+            pos2(hero.center().x - hero.width(), hero.bottom()),
+            hero.size() * 2.0,
+        );
+        if body.is_positive() {
+            p.with_clip_rect(body).image(id, lower, uv, Color32::WHITE.gamma_multiply(0.20));
+        }
+    }
     image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
     let logo = snapshot_rect(screen, canvas, [26.0, 89.5, 436.0, 245.5]);
     let [w, h] = textures[LOGO_INDEX].size();
-    let scale = (logo.width() / w as f32).min(logo.height() / h as f32);
+    let logo_scale = (logo.width() / w as f32).min(logo.height() / h as f32);
     p.image(
         crate::fixture::id(LOGO_INDEX),
-        Rect::from_center_size(logo.center(), vec2(w as f32, h as f32) * scale),
+        Rect::from_center_size(logo.center(), vec2(w as f32, h as f32) * logo_scale),
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
         Color32::WHITE,
+    );
+
+    if state == BoundDetail::InstalledActivity {
+        paint_bound_installed_activity(p, screen, canvas, scale, language);
+    }
+}
+
+fn paint_bound_installed_activity(
+    p: &Painter,
+    screen: Rect,
+    canvas: CaptureCanvas,
+    scale: f32,
+    language: Lang,
+) {
+    // dsh44 Detail CSS bounds. The staged data does not verify account
+    // metadata, posts, avatars or the compatibility badge.
+    let play = snapshot_rect(screen, canvas, [38.0, 366.5, 210.0, 48.0]);
+    detail_body_paint::paint_detail_installed_play_face(
+        p, play, tr_for_language(language, "Play"), scale, true, false,
+    );
+    for (icon, x) in [(icons::CONTROLLER, 1209.5), (icons::GEAR, 1267.5)] {
+        let rect = snapshot_rect(screen, canvas, [x, 366.5, 48.0, 48.0]);
+        detail_body_paint::paint_detail_icon_face(
+            p, rect, screen, icon, SpPalette::HIGH_EMPHASIS, scale, false, false, true,
+        );
+    }
+    let labels = [
+        if language == Lang::SimplifiedChinese {
+            "\u{6d3b}\u{52a8}" // The installed native rail uses this Steam translation.
+        } else {
+            tr_for_language(language, "Activity")
+        },
+        tr_for_language(language, "Your stuff"),
+        tr_for_language(language, "Community"),
+        tr_for_language(language, "Game Info"),
+    ];
+    let tabs = labels.map(|label| tab_band_paint::SpTabItem {
+        id: egui::Id::NULL,
+        label,
+        count: None,
+        unread_dot: false,
+    });
+    // The production strip retains its 44-point extent; the 34-point stock
+    // face is centered within it, beginning at 498.5 CSS px.
+    let strip = snapshot_rect(screen, canvas, [38.0, 493.5, 1277.5, 44.0]);
+    tab_band_paint::paint_detail_tab_strip(
+        p, strip, screen, &tabs, 0, GlyphFamily::Keyboard,
+        tab_band_paint::DetailTabStyle { scale, high_contrast: false, native_rail: true },
+        None, |_, _, _| Default::default(),
     );
 }
 

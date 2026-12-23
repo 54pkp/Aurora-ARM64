@@ -358,7 +358,7 @@ mod tests {
             ),
         ];
         for (scene, band) in bands {
-            let frame = gate.capture_inner(scene, None, &textures, None).unwrap();
+            let frame = gate.capture_inner(scene, None, &textures, Default::default()).unwrap();
             let no_fixture = gate.capture(scene).unwrap();
             let count_ink = |rgba: &[u8]| {
                 (band.top().ceil() as usize..band.bottom().floor() as usize)

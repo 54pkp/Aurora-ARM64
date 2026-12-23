@@ -22,6 +22,7 @@ pub(crate) const HOME_HERO_INDEX: usize = LOGO_INDEX + 1;
 pub(crate) const LIBRARY_FIRST_INDEX: usize = HOME_HERO_INDEX + 1;
 pub(crate) const LIBRARY_COUNT: usize = 12;
 pub(crate) const HOME_FOCUS_HEADER_INDEX: usize = LIBRARY_FIRST_INDEX + LIBRARY_COUNT;
+pub(crate) const DETAIL_HERO_BLUR_INDEX: usize = HOME_FOCUS_HEADER_INDEX + 1;
 pub(crate) fn id(index: usize) -> TextureId {
     TextureId::User(1 + index as u64)
 }
@@ -205,6 +206,30 @@ struct DetailBinding {
     appid: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundDetail {
+    ArtworkOnly,
+    InstalledActivity,
+}
+
+impl DetailBinding {
+    fn presentation(&self) -> BoundDetail {
+        // Schema-1 library.detail.default's recorded dsh44 zh-CN state:
+        // TUNIC, installed Play focused, Activity selected. Other bound
+        // AppIDs do not inherit that captured state.
+        match (self.locale.as_str(), self.appid) {
+            ("zh-CN", 553420) => BoundDetail::InstalledActivity,
+            _ => BoundDetail::ArtworkOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FixturePresentation {
+    pub(crate) home_focus: Option<usize>,
+    pub(crate) detail: Option<BoundDetail>,
+}
+
 impl BindingFile {
     fn read(bytes: &[u8]) -> Result<(SceneBindings, usize), Box<dyn Error>> {
         let binding: Self = serde_json::from_slice(bytes)?;
@@ -257,6 +282,20 @@ fn bound_home_header(
     Ok(art)
 }
 
+// A separate publisher hero_blur is optional, never a derivation from hero.
+fn detail_blur_path(game: &Game) -> Result<Option<&str>, Box<dyn Error>> {
+    let Some(path) = game.assets.get("hero_blur_zh").or_else(|| game.assets.get("hero_blur")) else {
+        return Ok(None);
+    };
+    let file = path.strip_prefix(&format!("assets/librarycache/{}/", game.appid))
+        .ok_or("Detail blur belongs to another game")?;
+    let stem = file.rsplit_once('.').map(|(stem, _)| stem);
+    if !matches!(stem, Some("hero_blur" | "hero_blur_zh")) {
+        return Err("Detail blur must use its own artwork slot".into());
+    }
+    Ok(Some(path))
+}
+
 #[derive(Deserialize)]
 struct Entry {
     path: String,
@@ -273,7 +312,7 @@ pub(crate) struct FixtureFonts {
 pub struct FixtureSet {
     pub(crate) art: Vec<FixtureTexture>,
     pub(crate) fonts: FixtureFonts,
-    pub(crate) home_focus: Option<usize>,
+    pub(crate) presentation: FixturePresentation,
 }
 
 impl FixtureSet {
@@ -325,6 +364,9 @@ impl FixtureSet {
                 .strip_prefix(&base)
                 .ok_or("fixture game art belongs to another game")?;
             let name = filename.rsplit_once('.').map(|(name, _)| name);
+            if slot == "hero" && name.is_some_and(|name| name.starts_with("hero_blur")) {
+                return Err("clear Hero cannot use the blur slot".into());
+            }
             if ![Some(slot), Some(local.as_str())].contains(&name)
                 && !name.is_some_and(|name| {
                     name.starts_with(&format!("{slot}_")) && !name.contains('/')
@@ -394,6 +436,10 @@ impl FixtureSet {
                 art.push(game_art(game(id)?, "capsule")?);
             }
             art.push(bound_home_header(home[*focused], game_art)?);
+            if let Some(path) = detail_blur_path(detail)? {
+                let bytes = get(path, "game_art", MAX_FILE)?;
+                art.push(FixtureTexture::from_art(&bytes, path)?);
+            }
         }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {
@@ -432,7 +478,12 @@ impl FixtureSet {
         Ok(Self {
             art,
             fonts,
-            home_focus: bindings.map(|(_, focused)| focused),
+            presentation: bindings.map_or_else(FixturePresentation::default, |(scenes, focused)| {
+                FixturePresentation {
+                    home_focus: Some(focused),
+                    detail: Some(scenes.detail.presentation()),
+                }
+            }),
         })
 
     }
@@ -559,6 +610,33 @@ mod tests {
         let mut duplicate = example_binding();
         duplicate["scenes"]["library.grid.default"]["grid_appids"][0] = 11.into();
         assert!(BindingFile::read(&encode(&duplicate)).is_err());
+    }
+
+    #[test]
+    fn bound_detail_keeps_unknown_game_in_artwork_only_mode() {
+        let detail = |appid| DetailBinding { locale: "zh-CN".into(), appid };
+        assert_eq!(detail(553420).presentation(), BoundDetail::InstalledActivity);
+        assert_eq!(detail(33).presentation(), BoundDetail::ArtworkOnly);
+        let other_locale = DetailBinding { locale: "en-US".into(), appid: 553420 };
+        assert_eq!(other_locale.presentation(), BoundDetail::ArtworkOnly);
+    }
+
+    #[test]
+    fn detail_blur_cannot_alias_clear_hero_a_golden_or_another_game() {
+        let mut game = Game { appid: 553420, assets: BTreeMap::new() };
+        assert_eq!(detail_blur_path(&game).unwrap(), None);
+        let genuine = "assets/librarycache/553420/hero_blur.jpg";
+        game.assets.insert("hero_blur".into(), genuine.into());
+        assert_eq!(detail_blur_path(&game).unwrap(), Some(genuine));
+        for other in [
+            "assets/librarycache/553420/hero.jpg",
+            "assets/librarycache/553420/folder/hero_blur.jpg",
+            "assets/librarycache/33/hero_blur.jpg",
+            "library.detail.default.png",
+        ] {
+            game.assets.insert("hero_blur".into(), other.into());
+            assert!(detail_blur_path(&game).is_err(), "{other}");
+        }
     }
 
     #[test]
