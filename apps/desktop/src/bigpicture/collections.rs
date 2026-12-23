@@ -637,9 +637,64 @@ fn dynamic_collection_readonly_toast(col: &crate::builtin::library::archive::Dyn
 // A reserved navigation value in this existing stack-backed route; never a device
 // archive position. Keep the account Hidden provider and the archive separate.
 const ACCOUNT_HIDDEN_DETAIL: usize = usize::MAX;
+const ACCOUNT_CREATE_PREVIEW: usize = usize::MAX - 1;
 
 fn account_hidden_entry(owner: SteamId) -> Id {
     Id::unique(("bp-account-hidden-preview", owner))
+}
+
+fn account_create_entry(owner: SteamId) -> Id {
+    Id::unique(("bp-account-collection-create-preview", owner))
+}
+
+fn collection_root(bp: &BigPicture) -> bool {
+    bp.tab == super::Tab::Library
+        && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections
+        && bp.steam_library_collection.is_none()
+}
+
+fn root_preview_entry(kind: usize) -> Id {
+    if kind == ACCOUNT_HIDDEN_DETAIL {
+        Id::unique("bp-steam-lib-account-hidden-preview")
+    } else {
+        Id::unique("bp-steam-lib-create-collection-preview")
+    }
+}
+
+// The direct entry has a dedicated focus identity in the real Library root.
+// The existing Local collections parent also remains a valid, separate opener.
+fn preview_has_parent(bp: &BigPicture, owner: SteamId, kind: usize) -> bool {
+    if bp.page() != Page::DeviceCollections(owner, Some(kind)) {
+        return false;
+    }
+    if bp.stack.iter().rev().nth(1) == Some(&Page::DeviceCollections(owner, None)) {
+        return true;
+    }
+    bp.stack.as_slice() == [Page::DeviceCollections(owner, Some(kind))]
+        && collection_root(bp)
+        && bp.memory.get(&Page::Tab(super::Tab::Library).key()) == Some(&root_preview_entry(kind))
+}
+
+// Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
+fn open_library_preview(bp: &mut BigPicture, f: &Frame, kind: usize) -> bool {
+    let Some(owner) = super::identity::viewer(&f.app.state) else { return false; };
+    if f.app.demo || !hidden_preview_allowed(bp, f) || !collection_root(bp)
+        || bp.page() != Page::Tab(super::Tab::Library)
+    {
+        return false;
+    }
+    bp.open(Page::DeviceCollections(owner, Some(kind)), f.now);
+    bp.memory.insert(Page::Tab(super::Tab::Library).key(), root_preview_entry(kind));
+    bp.focus.pause_frame();
+    true
+}
+
+pub(super) fn open_hidden_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
+    open_library_preview(bp, f, ACCOUNT_HIDDEN_DETAIL)
+}
+
+pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
+    open_library_preview(bp, f, ACCOUNT_CREATE_PREVIEW)
 }
 
 fn hidden_preview_surface(bp: &BigPicture, f: &Frame) -> bool {
@@ -693,9 +748,7 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     use super::steam_ui::primitives::sp_row_info;
 
     // Do not accept a stale or out-of-context detail as an account entry point.
-    if !hidden_preview_surface(bp, f)
-        || bp.stack.iter().rev().nth(1) != Some(&Page::DeviceCollections(owner, None))
-    {
+    if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL) {
         bp.back(f.now);
         return 0.0;
     }
@@ -732,6 +785,76 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     y - top + 24.0 * s
 }
 
+// Fit the preview without shrinking the only real control below the usual
+// 44-point target. Small/invalid viewports fail safely instead of clipping
+// a required Cancel button. No reference capture of this modal exists.
+fn create_preview_layout(view: Rect, scale: f32) -> Option<[Rect; 5]> {
+    if !view.is_positive() || !scale.is_finite() || scale <= 0.0
+        || ![view.left(), view.right(), view.top(), view.bottom()].iter().all(|v| v.is_finite())
+        || view.width() < 220.0 || view.height() < 160.0
+    {
+        return None;
+    }
+    let u = scale.min(view.width() / 420.0).min(view.height() / 280.0).max(0.5);
+    let pad = 16.0 * u;
+    let gap = 10.0 * u;
+    let title_h = 36.0 * u;
+    let row_h = 42.0 * u;
+    let cancel_h = (54.0 * u).max(44.0);
+    let width = (500.0 * u).min(view.width() - 16.0);
+    let height = 2.0 * pad + 3.0 * gap + title_h + 2.0 * row_h + cancel_h;
+    if height > view.height() - 16.0 || width - 2.0 * pad < 44.0 {
+        return None;
+    }
+    let card = Rect::from_center_size(view.center(), vec2(width, height));
+    let row = |y, h| Rect::from_min_size(pos2(card.left() + pad, y), vec2(width - 2.0 * pad, h));
+    let title = row(card.top() + pad, title_h);
+    let name = row(title.bottom() + gap, row_h);
+    let disabled = row(name.bottom() + gap, row_h);
+    let cancel = row(disabled.bottom() + gap, cancel_h);
+    Some([card, title, name, disabled, cancel])
+}
+
+fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: SteamId) -> f32 {
+    use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info};
+
+    if !hidden_preview_allowed(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW) {
+        bp.back(f.now);
+        return 0.0;
+    }
+    let screen = f.view.intersect(ui.clip_rect());
+    let Some([card, title, name, disabled, cancel]) = create_preview_layout(screen, f.s) else {
+        bp.back(f.now);
+        return 0.0;
+    };
+    let chrome = sp_modal_dialog_shell(ui, screen, card, 1.0, f.s);
+    let p = ui.painter().with_clip_rect(card);
+    let title_scale = (title.height() / 36.0).min(f.s);
+    super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),
+        ui::widgets::font_semibold(24.0 * title_scale), SpPalette::HIGH_EMPHASIS, title.width());
+    sp_row_info(&p, name, t!("Collection name"), t!("Read only"), title_scale);
+    // A disabled informational row, not a Create/Save button and not an input
+    // into the real Shelf editor. This preview cannot start an edit or write.
+    sp_row_info(&p, disabled, t!("Create"), t!("Unavailable"), title_scale);
+    let cancel_id = Id::unique(("bp-account-collection-create-cancel", owner));
+    let opening = bp.focus.current != Some(cancel_id);
+    if opening {
+        // The opening press/release belongs to the parent, not this modal.
+        bp.focus.pause_frame();
+        bp.preferred = Some(cancel_id);
+    }
+    let canceled = super::steam_ui::primitives::sp_button(
+        ui, &mut bp.focus, cancel_id, cancel, card.intersect(ui.clip_rect()),
+        Some(icons::X), t!("Cancel"), super::steam_ui::primitives::SpButtonKind::Neutral,
+        None, title_scale,
+    ).activated;
+    if !opening && (canceled || chrome.dismissed_outside) {
+        bp.focus.pause_frame();
+        bp.back(f.now);
+    }
+    f.view.height()
+}
+
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
@@ -741,9 +864,12 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     if group == Some(ACCOUNT_HIDDEN_DETAIL) {
         return account_hidden_page(bp, ui, f, top, owner);
     }
+    if group == Some(ACCOUNT_CREATE_PREVIEW) {
+        return account_create_preview(bp, ui, f, owner);
+    }
     let show_hidden = group.is_none() && hidden_preview_surface(bp, f);
-    let hidden_available = show_hidden && hidden_preview_allowed(bp, f)
-        && with_account_hidden(f, owner, |_, _| ()).is_some();
+    let create_available = show_hidden && hidden_preview_allowed(bp, f);
+    let hidden_available = create_available && with_account_hidden(f, owner, |_, _| ()).is_some();
     let archive = super::screens::with_library(f.app, f.actions, |lib, ctx| {
         let overview = lib.device_overview(ctx.state, group)?;
         let dynamic = lib.visible_dynamic_collections_for(ctx.state);
@@ -756,6 +882,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let parent = Page::DeviceCollections(owner, None).key();
     let back = Id::unique(("device-back", owner, group));
     let hidden_entry = account_hidden_entry(owner);
+    let create_entry = account_create_entry(owner);
     if let Some(index) = group {
         let Some(((groups, _), _)) = archive.as_ref() else { return 0.0 };
         let expected = bp.memory.get(&parent).copied();
@@ -776,7 +903,8 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
-        bp.preferred = Some(if id == hidden_entry && !hidden_available { back } else { id });
+        bp.preferred = Some(if (id == hidden_entry && !hidden_available)
+            || (id == create_entry && !create_available) { back } else { id });
     }
     let s = f.s;
     let steam_skin = f.is_steam_skin();
@@ -812,6 +940,16 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             }
         } else {
             super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Unavailable"), s);
+        }
+        y += row_step;
+        if create_available {
+            if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
+                open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
+                bp.focus.pause_frame();
+                return y - top + row_step;
+            }
+        } else {
+            super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("New collection"), t!("Unavailable"), s);
         }
         y += row_step;
         heading(ui, f, &mut y, t!("Collections on this device"));
@@ -1035,6 +1173,66 @@ mod tests {
             local.refresh(0);
             assert!(local.reveal_group.is_none());
         }
+    }
+
+    #[test]
+    fn collection_create_preview_cancel_reveals_exact_opener_and_preserves_shelf() {
+        let mut bp = BigPicture::default();
+        let parent = Page::DeviceCollections(41, None);
+        let opener = account_create_entry(41);
+        let shelf: Shelf = serde_json::from_str(r#"{"owner":41,"ids":[1],"groups":[{"name":"Keep","games":[7]}]}"#).unwrap();
+        let before = serde_json::to_string(&shelf).unwrap();
+        bp.local_groups = Local { owner: 41, shelf: Some(shelf), ..Default::default() };
+        bp.open(parent.clone(), 1.0);
+        bp.focus.current = Some(account_hidden_entry(41));
+        open_device_group(&mut bp, 41, ACCOUNT_CREATE_PREVIEW, opener, 2.0);
+        assert_eq!(bp.page(), Page::DeviceCollections(41, Some(ACCOUNT_CREATE_PREVIEW)));
+        assert!(preview_has_parent(&bp, 41, ACCOUNT_CREATE_PREVIEW));
+        assert!(!preview_has_parent(&bp, 42, ACCOUNT_CREATE_PREVIEW));
+        bp.back(3.0);
+        assert_eq!(bp.page(), parent);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(serde_json::to_string(bp.local_groups.shelf.as_ref().unwrap()).unwrap(), before);
+        assert!(bp.local_groups.draft.is_empty());
+        assert_ne!(ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW);
+        assert_ne!(opener, account_create_entry(42));
+    }
+
+    #[test]
+    fn direct_collection_preview_requires_root_and_its_exact_opening_anchor() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let root = Page::Tab(super::super::Tab::Library);
+        for kind in [ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW] {
+            bp.open(Page::DeviceCollections(41, Some(kind)), 1.0);
+            assert!(!preview_has_parent(&bp, 41, kind));
+            let opener = root_preview_entry(kind);
+            bp.memory.insert(root.key(), opener);
+            assert!(preview_has_parent(&bp, 41, kind));
+            assert!(!preview_has_parent(&bp, 42, kind));
+            bp.back(2.0);
+            assert_eq!(bp.page(), root);
+            assert_eq!(bp.focus.current, Some(opener));
+            bp.memory.remove(&root.key());
+            bp.focus.current = None;
+        }
+    }
+
+    #[test]
+    fn collection_create_preview_layout_respects_cancel_target_and_bounds() {
+        for (width, height) in [(220.0, 160.0), (640.0, 360.0), (1280.0, 720.0)] {
+            let view = Rect::from_min_size(pos2(17.0, 31.0), vec2(width, height));
+            for scale in [0.5, 1.0, 1.42, 2.0] {
+                let [card, title, name, disabled, cancel] = create_preview_layout(view, scale).unwrap();
+                assert!(view.contains_rect(card));
+                for rect in [title, name, disabled, cancel] { assert!(card.contains_rect(rect)); }
+                assert!(cancel.width() >= 44.0 && cancel.height() >= 44.0);
+                assert!(title.bottom() < name.top() && name.bottom() < disabled.top() && disabled.bottom() < cancel.top());
+            }
+        }
+        assert!(create_preview_layout(Rect::ZERO, 1.0).is_none());
+        assert!(create_preview_layout(Rect::EVERYTHING, 1.0).is_none());
     }
 
     #[test]
