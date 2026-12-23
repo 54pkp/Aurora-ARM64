@@ -117,3 +117,7 @@ node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/
 `finding` 保留原类别；`nextCheck` 只给出固定的下一检查类别，不识别实机根因、不自动执行。两端同次布尔 false 才建议 `verify-same-call-helper`，区分确实不支持与 helper 执行或返回形态异常；QA41 独立 helper 的 `supported=true` 不是同一回包。双缺失、错型或非对象先核对 getter 返回形态；两端确实观察到不同类别才报回复分歧。缺观察、失败和超时仍分别保留，先核自然请求和该阶段回执，不猜硬件或授权。
 
 双 true 时，仅有 WebView 行构造或布局提示仍需独立同视图帧。可归属帧明确无设备对象或未加载，才检查原装 ConfigSection 状态；已有对象、已加载但无行，才检查原装条件渲染、布局或焦点。旧帧、未知状态及相互矛盾的帧不做归因。上述均为下一次已授权只读 QA 的指导，不是验收 PASS；本脚本不直调 RPC、不执行 setter。
+
+### W52AF 连续只读链离线回归
+
+上面的 QA41 同一哈希归档重放现在额外输出 `linkedReadOnly`：合成无参 `get_device_config` 回执经同一个产品 `requests.js` 队列回执，原装 ConfigSection 子回调建行、原装 onClick 交给 Modal，再从归档 Modal 的首个 effect 和原装 getter wrapper 发出两个无参读取 `get_panel_calibration` / `get_panel_rate`；仅合成响应序列过桥，两个读取必须均结算后才观察 60/120 当前 attr/Hz 显示。60 与 120 是不同独立夹具，不执行模式切换；错 ID、旧队列、布尔门关闭、缺失/错型、未加载、失败/无 rate 均有负例。本节连续链回归不调用 Cancel/校准/步进/保存，不发送写请求。VM 无实机、React 布局、真实 Loader 回执；缺行根因及 P02b.05 仍 BLOCKED。同一进程的现场自然读取及 UI 证据仍须由获准的独立 QA 采集。

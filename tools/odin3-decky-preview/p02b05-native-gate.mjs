@@ -39,10 +39,13 @@ function sourceSections(path) {
   const modalInit = excerpt(/^    const refresh = async \(\) => \{\n(?:(?!^--- ).*\n)*?^    \}, \[\]\);$/gm, "modal mount");
   const modalValues = excerpt(/^    const attr = rate\?\.attr \?\? null;\n    const live =[^\n]+\n    const fallback =[^\n]+$/gm, "modal values");
   const modalDisplay = excerpt(/^    const measured =[^\n]*\n[\s\S]*?^    const saveDisabled = controlsDisabled \|\| live == null;$/gm, "modal display");
-  return { panel: panel[0], settings: settings[0], cancel: cancel[0], modalInit, modalValues, modalDisplay };
+  const modalReads = excerpt(/^const getPanelCalibration = \(\) => call\("get_panel_calibration"\);\nconst getPanelRate = \(\) => call\("get_panel_rate"\);$/gm, "modal getter wrappers");
+  const formatHz = excerpt(/^const formatHz = \(hz\) => `\$\{hz\.toFixed\(2\)\} Hz`;$/gm, "modal Hz formatter");
+  return { panel: panel[0], settings: settings[0], cancel: cancel[0], modalInit, modalValues, modalDisplay, modalReads, formatHz };
 }
 
-function renderOriginal({ panel, settings }, result, loaded) {
+function renderOriginal(original, result, loaded, linked = false) {
+  const { panel, settings } = original;
   // Inject only serialized fixture data. All stubs live in the VM, with no
   // linked imports, host objects, timers, RPC, or React effects.
   const input = JSON.stringify(JSON.stringify({ result, loaded }));
@@ -60,9 +63,47 @@ function renderOriginal({ panel, settings }, result, loaded) {
     "const t = key => key, hasExperimentalConfig = () => false;",
     'const PanelCalibrationModal = Symbol("opaque original modal");',
     'let modalCount = 0;',
+    ...(linked ? [
+      // The archive modal node can only enter this synthetic mount through
+      // showArmadaModal below. No external object/function crosses into VM.
+      'const readMethods = [], deferredReads = [];',
+      'const call = (name, ...args) => {',
+      '  if (!["get_panel_calibration", "get_panel_rate"].includes(name) || args.length)',
+      '    throw new Error("only reviewed no-arg panel reads in this harness");',
+      '  readMethods.push(name);',
+      '  return new Promise((resolve, reject) => deferredReads.push({ resolve, reject }));',
+      '};',
+      original.modalReads,
+      'let modalSnapshot = null;',
+      'function mountReadOnlyModal() {',
+      '  let state = null, rate, busy = null;',
+      '  const setState = value => { state = value; };',
+      '  const setRate = value => { rate = value; };',
+      '  const setBusy = value => { busy = value; };',
+      '  const busyRef = { current:false }, closing = { current:false };',
+      '  const pending = { current:Promise.resolve() }, openedWith = { current:undefined };',
+      '  const toaster = { toast: () => { throw new Error("unexpected modal warning"); } };',
+      original.formatHz,
+      '  const SP_REACT = { useEffect(effect) { effect(); } };',
+      original.modalInit,
+      '  modalSnapshot = () => {',
+      original.modalValues,
+      original.modalDisplay,
+      '    return { attr, live, measured, controlsDisabled, saveDisabled };',
+      '  };',
+      '}',
+      'function settleRead(index, receipt) {',
+      '  const slot = deferredReads[index];',
+      '  if (!slot) throw new Error("unknown or duplicate receipt");',
+      '  deferredReads[index] = null;',
+      '  if (receipt.ok) slot.resolve(receipt.result);',
+      '  else slot.reject(new Error("synthetic read failure"));',
+      '}',
+    ] : []),
     'const showArmadaModal = node => {',
     '  if (node?.type !== PanelCalibrationModal) throw new Error("unexpected modal route");',
     '  modalCount++;',
+    ...(linked ? ['  mountReadOnlyModal();'] : []),
     '};',
     panel,
     // This is just the captured return expression, not a recreation of the
@@ -97,7 +138,8 @@ function renderOriginal({ panel, settings }, result, loaded) {
     '  return observe("child-builds-refresh-row");',
     "})();",
   ].join("\n"), { filename: "qa-dsh41-captured-components.vm.js" });
-  return script.runInContext(context, { timeout: 250 });
+  const observation = script.runInContext(context, { timeout: 250 });
+  return linked ? { observation, context } : observation;
 }
 
 function replayOriginalCancel(cancel, scenario) {
@@ -220,6 +262,94 @@ async function rendererReply(scenario, guard = false) {
   }
 }
 
+// Link the archived row's actual onClick to its archived read-only mount,
+// then use one production requests.js instance for the natural config
+// getter and both modal getters. Only serialized synthetic receipts cross
+// the VM boundary; no Loader, UI process or real display API is contacted.
+async function replayLinkedReadOnlyChain(original, scenario) {
+  const sent = [];
+  const timers = new Map();
+  let timerSeq = 0;
+  const rpc = requests(message => sent.push(message), {
+    setTimeout(fn) { timers.set(++timerSeq, fn); return timerSeq; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  rpc.requireTypedArmadaPanelSupport();
+  const receive = data => rpc.reply(JSON.parse(JSON.stringify({ action:"reply", data })).data);
+  const call = name => rpc.request(name, []).then(result => ({ ok:true, result }), () => ({ ok:false }));
+  try {
+    const config = call(method);
+    assert.deepEqual(sent, [{ type:"call", id:1, method, args:[] }], scenario.name);
+    receive(scenario.configError ? { id:1, error:"synthetic config failure" } : { id:1, result:scenario.config });
+    const reply = await config;
+    if (!reply.ok) {
+      assert.equal(scenario.configError, true, scenario.name);
+      assert.equal(sent.length, 1);
+      assert.equal(timers.size, 0);
+      return { case:scenario.name, modalRouted:false, requestCount:1, writeRequests:0, outcome:"config-error" };
+    }
+    const { observation, context } = renderOriginal(original, reply.result, scenario.loaded, true);
+    const evalVM = body => new Script(body).runInContext(context, { timeout:250 });
+    const get = expr => JSON.parse(evalVM("JSON.stringify(" + expr + ")"));
+    if (!observation.modalRouted) {
+      assert.equal(scenario.noModal, true, scenario.name);
+      assert.deepEqual(get("readMethods"), []);
+      assert.equal(sent.length, 1);
+      assert.equal(timers.size, 0);
+      return { case:scenario.name, modalRouted:false, requestCount:1, writeRequests:0, outcome:observation.row };
+    }
+    assert.notEqual(scenario.noModal, true, scenario.name);
+    assert.equal(observation.row, "child-builds-refresh-row", scenario.name);
+    const reads = get("readMethods");
+    assert.deepEqual(reads, ["get_panel_calibration", "get_panel_rate"], scenario.name);
+    const expected = [method, ...reads].map((name, i) => ({ type:"call", id:i+1, method:name, args:[] }));
+    const pending = reads.map(call);
+    assert.deepEqual(sent, expected, scenario.name);
+
+    const snap = () => get("modalSnapshot()");
+    const initial = { attr:null, live:null, measured:"display.measuring", controlsDisabled:true, saveDisabled:true };
+    assert.deepEqual(snap(), initial, scenario.name);
+    // Old config and unknown reply IDs must not settle either read.
+    receive({ id:1, result:scenario.status });
+    receive({ id:99, result:scenario.rate });
+    assert.equal(timers.size, 2, scenario.name);
+    assert.deepEqual(snap(), initial, scenario.name);
+
+    const deliver = async index => {
+      const receipt = await pending[index];
+      evalVM("settleRead(" + index + ", JSON.parse(" + JSON.stringify(JSON.stringify(receipt)) + "))");
+    };
+    const readReply = index => receive(scenario.failRead === index
+      ? { id:index+2, error:"synthetic read failure" }
+      : { id:index+2, result:index === 0 ? scenario.status : scenario.rate });
+    if (scenario.retire) {
+      rpc.dispose();
+      // Simulate late replies after retiring this exact view's queue.
+      readReply(0); readReply(1);
+      await deliver(0); await deliver(1);
+    } else {
+      const order = scenario.rateFirst ? [1, 0] : [0, 1];
+      readReply(order[0]); await deliver(order[0]);
+      if (scenario.failRead !== order[0]) assert.deepEqual(snap(), initial, scenario.name);
+      readReply(order[1]); await deliver(order[1]);
+    }
+    const ready = snap();
+    const unavailable = scenario.retire || scenario.failRead !== undefined || scenario.rate === null;
+    assert.deepEqual(ready, unavailable
+      ? { attr:null, live:null, measured:"display.unavailable", controlsDisabled:true, saveDisabled:true }
+      : { attr:scenario.rate.attr, live:scenario.status.live[scenario.rate.attr],
+          measured:scenario.rate.hz.toFixed(2)+" Hz", controlsDisabled:false, saveDisabled:false }, scenario.name);
+    // Only three reads, even for retired/error scenarios. No Cancel callback
+    // (archived Cancel can attempt writes), control activation, or setter.
+    assert.deepEqual(sent, expected, scenario.name);
+    assert.equal(timers.size, 0, scenario.name);
+    return { case:scenario.name, modalRouted:true, requestCount:sent.length,
+      attr:ready.attr, measured:ready.measured, writeRequests:0 };
+  } finally {
+    rpc.dispose();
+  }
+}
+
 function support(result) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return "no-object";
   if (!Object.hasOwn(result, "panelCalibrationSupported")) return "missing";
@@ -325,9 +455,28 @@ async function run(path) {
     return { case:scenario.name, attr:got.ready.attr, measured:got.ready.measured,
       simulatedWrites:got.writes.length, observedSyntheticZeroWrites:!scenario.unsafeCancel && !scenario.failRead && scenario.attr !== null };
   });
+  const linkedDefaults = { config:yes, loaded:true, status:{ ...initStatus, supported:true },
+    rate:{ attr:"frame_len_60", hz:60.01 } };
+  const linkedCases = [
+    { name:"linked-active-60-status-first" },
+    { name:"linked-active-120-rate-first", rateFirst:true, rate:{ attr:"frame_len_120", hz:120.08 } },
+    { name:"linked-false", config:{ panelCalibrationSupported:false }, noModal:true },
+    { name:"linked-missing", config:{}, noModal:true },
+    { name:"linked-malformed", config:{ panelCalibrationSupported:"false" }, noModal:true },
+    { name:"linked-unloaded", loaded:false, noModal:true },
+    { name:"linked-config-error", configError:true, noModal:true },
+    { name:"linked-status-error", rateFirst:true, failRead:0 },
+    { name:"linked-rate-error", failRead:1 },
+    { name:"linked-no-rate", rate:null },
+    { name:"linked-retired-view", retire:true },
+  ];
+  const linkedReadOnly = [];
+  for (const scenario of linkedCases) {
+    linkedReadOnly.push(await replayLinkedReadOnlyChain(original, { ...linkedDefaults, ...scenario }));
+  }
   console.log(JSON.stringify({ evidence: "archived-original-excerpts+synthetic-replies",
     archiveSha256: expectedSha, cases: observations, guardedCases: guarded,
-    cancellation, modalReadout, uiAcceptance: "BLOCKED" }, null, 2));
+    cancellation, modalReadout, linkedReadOnly, uiAcceptance: "BLOCKED" }, null, 2));
 }
 
 try {
