@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Offline-only evidence review for Odin 3 DSI-1 HDR experiments."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+SCHEMA = "odin3-hdr-lab-evidence-v1"
+MAX_BYTES = 128 * 1024
+ERRORS = ("dpu", "lut", "enc35")
+PHASES = ("baseline", "trial", "restored")
+TARGET_NITS = 650
+TARGET_MODE_HZ = 120
+
+
+def one_of(*values):
+    return lambda x: type(x) is str and x in values
+
+
+def bounded_int(low, high):
+    return lambda x: type(x) is int and low <= x <= high
+
+
+def bounded_number(low, high):
+    return lambda x: type(x) in (int, float) and low <= x <= high and math.isfinite(x)
+
+
+def digest(length):
+    return lambda x: type(x) is str and re.fullmatch(r"[0-9a-f]{%d}" % length, x)
+
+
+SHA = digest(64)
+BOOL = lambda x: type(x) is bool
+UINT = bounded_int(0, 2**64 - 1)
+POS = bounded_int(1, 2**64 - 1)
+NITS = bounded_number(0, 10000)
+TAG = lambda x: type(x) is str and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", x)
+
+
+def snapshot(prefix=False, optical=False):
+    out = {
+        "captured_ns": POS,
+        "window_id": TAG,
+        "boot_sha256": SHA,
+        "compositor_sha256": SHA,
+        "output": {
+            "connector": one_of("DSI-1", "other"),
+            "active": BOOL,
+            "mode_hz": bounded_int(1, 1000),
+            "stable_state_sha256": SHA,
+        },
+        "dri": {"window_id": TAG, "evidence_sha256": SHA, "crtc_id": POS, "primary_plane_id": POS},
+        "scanout": {
+            "window_id": TAG,
+            "source_scope": one_of("panel", "fixture"),
+            "evidence_sha256": SHA,
+            "result": one_of("primary-aligned", "unverified", "composited"),
+        },
+        "backlight": {"requested": UINT, "actual": UINT, "maximum": POS},
+        "journal": {
+            "capture_sha256": SHA,
+            "basis_sha256": SHA,
+            "complete": BOOL,
+            "counts": dict.fromkeys(ERRORS, UINT),
+        },
+        "blank_frame_observed": BOOL,
+    }
+    if prefix:
+        out["journal"]["verified_prefix_sha256"] = SHA
+    if optical:
+        out["hdr"] = {
+            "target_nits": bounded_int(1, 10000),
+            "path_result": one_of("plane-lut-consistent", "unverified", "composited"),
+            "binding_report_sha256": SHA,
+            "measurement_window_id": TAG,
+            "photometer_evidence_sha256": SHA,
+            "peak_cd_m2": NITS,
+            "uncertainty_cd_m2": NITS,
+        }
+    return out
+
+
+FIELDS = {
+    "schema": one_of(SCHEMA),
+    "scope": one_of("panel", "fixture"),
+    "offline": {
+        "base_commit": digest(40),
+        "candidate_commit": digest(40),
+        "evidence_sha256": SHA,
+        "current_takeover_reviewed": BOOL,
+        "offline_checks_clean": BOOL,
+        "restore_procedure_reviewed": BOOL,
+    },
+    "controlled_trial": {
+        "operator_approval_ref": TAG,
+        "rollback_evidence_sha256": SHA,
+        "rollback_confirmed": BOOL,
+    },
+    **{name: snapshot(name != "baseline", name == "trial") for name in PHASES},
+}
+
+
+def template(fields=FIELDS):
+    result = {
+        key: template(rule) if isinstance(rule, dict) else None
+        for key, rule in fields.items()
+    }
+    if fields is FIELDS:
+        result["schema"] = SCHEMA
+    return result
+
+
+def plan():
+    return {
+        "schema": "odin3-hdr-lab-plan-v1",
+        "scope": "offline planner and saved evidence reviewer; does not operate devices",
+        "connector": "DSI-1",
+        "mode_hz": TARGET_MODE_HZ,
+        "target_nits": TARGET_NITS,
+        "stages": [
+            {
+                "name": "offline",
+                "requires": [
+                    "review a minimal candidate against current takeover/reset behavior",
+                    "use exp/odin3-dsi-hdr as historical reference, not as a merge or install plan",
+                    "review a reversible restore procedure that does not reboot",
+                    "run offline evidence and regression checks",
+                ],
+            },
+            {
+                "name": "read-only baseline",
+                "requires": [
+                    "operator-authorized isolated hardware session",
+                    "one boot and compositor instance, active DSI-1 and nominal 120 Hz",
+                    "same-window plane-aligned direct scanout and DRI state",
+                    "complete same-boot error-capture basis and requested/actual/max backlight",
+                ],
+            },
+            {
+                "name": "controlled device test",
+                "requires": [
+                    "separate explicit operator approval and a ready restore path",
+                    "independently measured peak, uncertainty and same-window plane-LUT evidence",
+                    "zero DPU, LUT and enc35 error deltas into trial and through restoration",
+                    "120 Hz direct scanout in stable baseline, trial and restored game windows",
+                    "same boot and compositor; restore display state and backlight",
+                ],
+            },
+        ],
+        "stop": [
+            "any new DPU/LUT/enc35 error, blank frame, lost direct scanout or connector/mode change",
+            "missing or discontinuous evidence, or doubtful rollback readiness",
+            "stop the experiment, preserve evidence, use only the separately approved restore procedure",
+            "never reboot, restart the compositor or write display configuration from this helper",
+        ],
+        "acceptance": "manual review only; fixture/probe modes do not prove device behavior",
+    }
+
+
+def read_fields(value, fields, path, missing):
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or value.keys() - fields.keys():
+        raise EvidenceError("invalid object or extra field at " + (path or "root"))
+    out = {}
+    for key, rule in fields.items():
+        item = value.get(key)
+        full = path + key
+        if isinstance(rule, dict):
+            out[key] = read_fields(item, rule, full + ".", missing)
+        else:
+            if item is None:
+                missing.append(full)
+            elif not rule(item):
+                raise EvidenceError("invalid field " + full)
+            out[key] = item
+    return out
+
+
+class EvidenceError(ValueError):
+    """Input is not valid saved evidence."""
+
+
+def parse(raw):
+    def unique(pairs):
+        out = dict(pairs)
+        if len(pairs) != len(out):
+            raise EvidenceError("duplicate JSON property")
+        return out
+
+    def int64(value):
+        if len(value) > 20:
+            raise EvidenceError("numeric field out of range")
+        return int(value)
+
+    def finite(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise EvidenceError("non-finite number")
+        return result
+
+    if len(raw) > MAX_BYTES:
+        raise EvidenceError("evidence exceeds size limit")
+    try:
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique,
+            parse_int=int64, parse_float=finite, parse_constant=finite,
+        )
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise EvidenceError("invalid UTF-8 or JSON") from exc
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        raise EvidenceError("unsupported evidence schema")
+    return data
+
+
+def review(data):
+    missing = []
+    evidence = read_fields(data, FIELDS, "", missing)
+    scope = evidence["scope"]
+    stops = []
+    unavailable = []
+    deltas = {}
+    measured_lower = None
+
+    def expect(value, target, reason, issues=stops):
+        if value is not None and value != target:
+            issues.append(reason)
+
+    for item in ("current_takeover_reviewed", "offline_checks_clean", "restore_procedure_reviewed"):
+        expect(evidence["offline"][item], True, "offline." + item)
+    expect(evidence["controlled_trial"]["rollback_confirmed"], True, "controlled_trial.rollback_confirmed")
+
+    for name in PHASES:
+        row = evidence[name]
+        output, scanout, backlight = row["output"], row["scanout"], row["backlight"]
+        expect(output["connector"], "DSI-1", name + ".wrong_connector")
+        expect(output["active"], True, name + ".output_inactive")
+        expect(output["mode_hz"], TARGET_MODE_HZ, name + ".mode_not_120hz")
+        expect(row["blank_frame_observed"], False, name + ".blank_frame")
+        expect(row["journal"]["complete"], True, name + ".journal_incomplete", unavailable)
+        if scanout["result"] == "unverified":
+            unavailable.append(name + ".no_direct_scanout_evidence")
+        else:
+            expect(scanout["result"], "primary-aligned", name + ".direct_scanout_lost")
+        if scope is not None and scanout["source_scope"] is not None and scope != scanout["source_scope"]:
+            unavailable.append(name + ".scanout_scope_mismatch")
+        if row["window_id"] is not None:
+            expect(scanout["window_id"], row["window_id"], name + ".scanout_wrong_window", unavailable)
+            expect(row["dri"]["window_id"], row["window_id"], name + ".dri_wrong_window", unavailable)
+        for key in ("requested", "actual"):
+            if backlight["maximum"] is not None and backlight[key] is not None and backlight[key] > backlight["maximum"]:
+                stops.append(name + ".backlight_out_of_range")
+
+    for before, after in zip(PHASES, PHASES[1:]):
+        a, b = evidence[before], evidence[after]
+        pair = before + "_to_" + after
+        ja, jb = a["journal"], b["journal"]
+        for field in ("boot_sha256", "compositor_sha256"):
+            if a[field] is not None:
+                expect(b[field], a[field], pair + "." + field + "_changed")
+        if a["captured_ns"] is not None and b["captured_ns"] is not None and b["captured_ns"] <= a["captured_ns"]:
+            stops.append(pair + ".invalid_monotonic_order")
+        if a["window_id"] is not None and a["window_id"] == b["window_id"]:
+            unavailable.append(pair + ".reused_observation_window")
+        if a["backlight"]["maximum"] is not None:
+            expect(b["backlight"]["maximum"], a["backlight"]["maximum"], pair + ".backlight_maximum_changed")
+        if a["backlight"]["requested"] is not None:
+            expect(b["backlight"]["requested"], a["backlight"]["requested"], pair + ".requested_backlight_changed")
+        continuous = (
+            ja["complete"] is True and jb["complete"] is True
+            and ja["basis_sha256"] is not None and ja["basis_sha256"] == jb["basis_sha256"]
+            and a["boot_sha256"] is not None and a["boot_sha256"] == b["boot_sha256"]
+            and a["captured_ns"] is not None and b["captured_ns"] is not None
+            and a["captured_ns"] < b["captured_ns"]
+            and ja["capture_sha256"] is not None and ja["capture_sha256"] == jb["verified_prefix_sha256"]
+        )
+        if not continuous:
+            unavailable.append(pair + ".journal_continuity_unproven")
+        deltas[pair] = {}
+        for key in ERRORS:
+            start, end = ja["counts"][key], jb["counts"][key]
+            delta = end - start if continuous and start is not None and end is not None else None
+            deltas[pair][key] = delta
+            if delta is not None and delta != 0:
+                stops.append(pair + "." + key + ("_counter_reset" if delta < 0 else "_new_error"))
+
+    baseline, trial, restored = (evidence[p] for p in PHASES)
+    if baseline["window_id"] is not None and baseline["window_id"] == restored["window_id"]:
+        unavailable.append("baseline_to_restored.reused_observation_window")
+    a, b = baseline["output"]["stable_state_sha256"], restored["output"]["stable_state_sha256"]
+    if a is not None:
+        expect(b, a, "restored.display_state_differs")
+    if baseline["backlight"]["actual"] is not None:
+        expect(restored["backlight"]["actual"], baseline["backlight"]["actual"], "restored.actual_backlight_differs")
+    hdr = trial["hdr"]
+    expect(hdr["target_nits"], TARGET_NITS, "trial.wrong_hdr_target")
+    if hdr["path_result"] == "unverified":
+        unavailable.append("trial.no_same_window_plane_lut_evidence")
+    else:
+        expect(hdr["path_result"], "plane-lut-consistent", "trial.no_plane_lut_binding")
+    if trial["scanout"]["evidence_sha256"] is not None:
+        expect(hdr["binding_report_sha256"], trial["scanout"]["evidence_sha256"],
+               "trial.lut_and_scanout_reports_differ", unavailable)
+    if trial["window_id"] is not None:
+        expect(hdr["measurement_window_id"], trial["window_id"], "trial.photometer_wrong_window", unavailable)
+    if hdr["peak_cd_m2"] is not None and hdr["uncertainty_cd_m2"] is not None:
+        if hdr["uncertainty_cd_m2"] > hdr["peak_cd_m2"] or hdr["uncertainty_cd_m2"] == 0:
+            unavailable.append("trial.invalid_photometer_uncertainty")
+        elif (trial["window_id"] is not None and trial["window_id"] == hdr["measurement_window_id"]
+              and hdr["photometer_evidence_sha256"] is not None):
+            measured_lower = hdr["peak_cd_m2"] - hdr["uncertainty_cd_m2"]
+            if measured_lower < TARGET_NITS:
+                stops.append("trial.measured_lower_bound_below_650")
+
+    if stops:
+        status, code = "STOP", 1
+    elif missing or unavailable:
+        status, code = "BLOCKED", 2
+    elif scope == "fixture":
+        status, code = "FIXTURE_ONLY", 2
+    else:
+        status, code = "MANUAL_REVIEW_REQUIRED", 0
+    return {
+        "schema": "odin3-hdr-lab-review-v1", "status": status, "scope": scope,
+        "unverified_fields": missing, "evidence_gaps": unavailable, "stop_reasons": stops,
+        "error_deltas": deltas, "measured_lower_cd_m2": measured_lower,
+        "device_actions_performed": False, "device_acceptance": "not_verified",
+    }, code
+
+
+def read_saved(path):
+    if path.startswith(("\\\\", "//")):
+        raise EvidenceError("input must be a saved local regular file")
+    resolved = Path(path).resolve(strict=True)
+    # This tool does not collect live evidence or accept explicit UNC locations.
+    if (str(resolved).startswith("\\\\") or not resolved.is_file()
+            or (resolved.anchor == "/" and resolved.parts[1] in {"dev", "proc", "sys"})):
+        raise EvidenceError("input must be a saved local regular file")
+    with resolved.open("rb") as source:
+        return parse(source.read(MAX_BYTES + 1))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("plan", help="print an offline lab plan, no actions")
+    commands.add_parser("template", help="print a blank evidence record with unknown fields")
+    validate = commands.add_parser("validate", help="review an already saved evidence record")
+    validate.add_argument("evidence")
+    args = parser.parse_args(argv)
+    if args.command == "plan":
+        report, code = plan(), 0
+    elif args.command == "template":
+        report, code = template(), 0
+    else:
+        try:
+            report, code = review(read_saved(args.evidence))
+        except OSError:
+            report, code = {"status": "INVALID", "reason": "evidence file unreadable"}, 2
+        except EvidenceError as exc:
+            report, code = {"status": "INVALID", "reason": str(exc)}, 2
+    print(json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
