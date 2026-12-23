@@ -85,6 +85,12 @@ qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件�
 下一步修复按证据分流：两边都 false 时查同次插件 helper 的真实退出/分类；只有边界间首次出现不一致才修桥；均 true 且状态门开启但无行才修原装布局/焦点。归档已证原装 JS 真值门接受错型 truthy；若正式插件源码可用，可窄改为仅 `device.panelCalibrationSupported === true`（内层同样），并验证后端真实布尔来源，这不能修复本次尚未归因的缺行。不改通用 host/default 权限或生产 SSoT；当前仍 BLOCKED。
 
 
+### 离线验证弹窗取当前档与取消读回边界
+
+上面的归档命令同时运行 6 个弹窗场景：布尔门控保留原装行，不在宿主造行。重放原装 mount 中的 status/rate 并发读取、等待双回包、活动值/Hz 投影以及 Cancel 回调；60 与 120 是独立合成的当前模式，不是该 Modal 发出切换。无 rate、rate 失败或 status 失败不启用调节。所有调用记录均是 VM 内存替身，不触发真实 RPC、Sway 或 DSI-1。
+
+归档原装 Cancel 有一个与缺行不同的风险：取消阶段 status 失败时，回调把未知 live 当成不同，即使没有调节也会试图写回打开时的两档值，然后关闭。离线反例明确报告两次模拟写，不算零写或还原。实机 QA 若任何取消读回失败，不得凭关窗继续其他档；应先由原装插件维护方修复未知状态与非本次改动的区分，再回归无改动零写和授权临时变化后的可验证恢复。仅在实际同次门为真且获得有效双读回后，使用独立获准的显示 UI 切档并重新进原装行核验，不能从独立 status=true、模拟测量或弹窗关闭推断 PASS。
+
 ### P02b.05 默认关闭的生产取证候选
 
 仅在另行授权的 QA 构建（Rust 与 Web host 同一版本）使用：沿用有效的 AURORA_QA_STATE_FILE，由 QA 进程启动环境设置 AURORA_QA_ARMADA_DEVICE_TRACE=1，保留本次进程的 aurora::qa::p02b05 INFO 日志。默认关；仅真实 Loader 会话中的 Armada Control 0.1.0/API 1 自身 get_device_config。通过原装设置页自然读取，不变更 strict、授权或版本，不调用 RPC、不点保存。结束后撤掉本次环境开关。未部署或运行实机。

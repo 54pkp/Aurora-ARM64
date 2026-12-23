@@ -29,7 +29,17 @@ function sourceSections(path) {
   assert.equal(settings.length, 1, "missing or ambiguous original settings return");
   const cancel = [...new Set([...text.matchAll(/^    const cancel = async \(\) => \{\n[\s\S]*?^    \};[ \t]*$/gm)].map(m => m[0]))];
   assert.equal(cancel.length, 1, "missing or ambiguous original cancel callback");
-  return { panel: panel[0], settings: settings[0], cancel: cancel[0] };
+  const excerpt = (re, label) => {
+    const parts = [...new Set([...text.matchAll(re)].map(match => match[0]))];
+    assert.equal(parts.length, 1, "missing or ambiguous original " + label);
+    return parts[0];
+  };
+  // Use exactly the first read-only portion of the original modal, not the
+  // omitted interactive operations (calibrate/step/save).
+  const modalInit = excerpt(/^    const refresh = async \(\) => \{\n(?:(?!^--- ).*\n)*?^    \}, \[\]\);$/gm, "modal mount");
+  const modalValues = excerpt(/^    const attr = rate\?\.attr \?\? null;\n    const live =[^\n]+\n    const fallback =[^\n]+$/gm, "modal values");
+  const modalDisplay = excerpt(/^    const measured =[^\n]*\n[\s\S]*?^    const saveDisabled = controlsDisabled \|\| live == null;$/gm, "modal display");
+  return { panel: panel[0], settings: settings[0], cancel: cancel[0], modalInit, modalValues, modalDisplay };
 }
 
 function renderOriginal({ panel, settings }, result, loaded) {
@@ -119,6 +129,62 @@ function replayOriginalCancel(cancel, scenario) {
   ].join("\n"), { filename: "qa-dsh41-captured-cancel.vm.js" }).runInContext(context, { timeout: 250 });
   return JSON.parse(new Script("JSON.stringify({ live, reads, writes, warnings, closed })")
     .runInContext(context, { timeout: 250 }));
+}
+
+function replayOriginalModal(original, scenario) {
+  // Archive excerpts only: mount/read, derived display state and cancel.
+  // No device/React imports. All callbacks live inside the VM, never in
+  // the production host. Resolve status and rate independently to verify
+  // that one response alone cannot enable the archived modal controls.
+  const input = JSON.stringify(JSON.stringify(scenario));
+  const context = createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false }, microtaskMode: "afterEvaluate",
+  });
+  new Script([
+    "const { status, rateReply, failRead, cancelRead } = JSON.parse(" + input + ");",
+    "let state = null, rate, busy = null, closed = 0;",
+    "const setState = value => { state = value; };",
+    "const setRate = value => { rate = value; };",
+    "const setBusy = value => { busy = value; };",
+    "const busyRef = { current:false }, closing = { current:false };",
+    "const pending = { current:Promise.resolve() }, openedWith = { current:undefined };",
+    "const reads = [], writes = [], warnings = [];",
+    "let resStatus, rejStatus, resRate, rejRate;",
+    "const getPanelCalibration = () => {",
+    '  reads.push("get_panel_calibration");',
+    '  if (reads.length > 2) return cancelRead === "error"',
+    '    ? Promise.reject(new Error("synthetic read failure")) : Promise.resolve(status);',
+    "  return new Promise((resolve, reject) => { resStatus = resolve; rejStatus = reject; });",
+    "};",
+    "const getPanelRate = () => {",
+    '  reads.push("get_panel_rate");',
+    "  return new Promise((resolve, reject) => { resRate = resolve; rejRate = reject; });",
+    "};",
+    'const setPanel = async (name, value) => { writes.push([name, value]); };',
+    "const closeModal = () => { closed++; };",
+    "const t = key => key, formatHz = hz => hz.toFixed(2) + ' Hz';",
+    "const toaster = { toast: msg => warnings.push(msg.body) };",
+    "const SP_REACT = { useEffect(effect) { effect(); } };",
+    original.modalInit,
+    original.cancel,
+    "function snapshot() {",
+    original.modalValues,
+    original.modalDisplay,
+    "  return { attr, live, measured, controlsDisabled, saveDisabled };",
+    "}",
+    "const first = snapshot();",
+    'if (failRead === "rate") rejRate(new Error("synthetic rate failure"));',
+    "else resRate(rateReply);",
+  ].join("\n"), { filename: "qa-dsh41-captured-modal.vm.js" }).runInContext(context, { timeout: 250 });
+  new Script([
+    "const afterRateOnly = snapshot();",
+    'if (failRead === "status") rejStatus(new Error("synthetic status failure"));',
+    "else resStatus(status);",
+  ].join("\n")).runInContext(context, { timeout: 250 });
+  new Script("const ready = snapshot(); void cancel();").runInContext(context, { timeout: 250 });
+  const result = new Script("JSON.stringify({ first, afterRateOnly, ready, reads, writes, warnings, closed })")
+    .runInContext(context, { timeout: 250 });
+  return JSON.parse(result);
 }
 
 async function rendererReply(scenario, guard = false) {
@@ -226,9 +292,42 @@ async function run(path) {
     const restored = Object.entries(baseline).every(([key, value]) => got.live[key] === value);
     return { case: name, simulatedRestoreWrites: got.writes.length, restored, closed: got.closed === 1 };
   });
+  // The mode is independently supplied by the fixture, just like an
+  // approved display UI switch must be observed independently in real QA.
+  // The archived Modal only reads the current attr/Hz and does not switch.
+  assert.equal(guarded.find(row => row.case === "boolean-true")?.modalRouted, true);
+  const initStatus = { live: baseline, defaults: baseline };
+  const modalCases = [
+    { name:"active-60", rateReply:{ attr:"frame_len_60", hz:60.01 }, attr:"frame_len_60", measured:"60.01 Hz" },
+    { name:"active-120", rateReply:{ attr:"frame_len_120", hz:120.08 }, attr:"frame_len_120", measured:"120.08 Hz" },
+    { name:"no-rate", rateReply:null, attr:null, measured:"display.unavailable" },
+    { name:"rate-read-error", failRead:"rate", attr:null, measured:"display.unavailable" },
+    { name:"status-read-error", failRead:"status", rateReply:{ attr:"frame_len_60", hz:60.01 },
+      attr:null, measured:"display.unavailable" },
+    // The original cancel callback compares unknown readback against both
+    // old values. Pin as a defect witness, not as safe rollback behavior.
+    { name:"cancel-read-error-original-replays-values", rateReply:{ attr:"frame_len_120", hz:120.08 },
+      attr:"frame_len_120", measured:"120.08 Hz", cancelRead:"error", unsafeCancel:true },
+  ];
+  const modalReadout = modalCases.map(scenario => {
+    const got = replayOriginalModal(original, { ...scenario, status:initStatus });
+    const initial = { attr:null, live:null, measured:"display.measuring", controlsDisabled:true, saveDisabled:true };
+    assert.deepEqual(got.first, initial, scenario.name);
+    if (scenario.failRead !== "rate") assert.deepEqual(got.afterRateOnly, initial, scenario.name);
+    assert.deepEqual(got.reads, ["get_panel_calibration", "get_panel_rate", "get_panel_calibration"], scenario.name);
+    assert.deepEqual(got.ready, {
+      attr:scenario.attr, live:baseline[scenario.attr] ?? null, measured:scenario.measured,
+      controlsDisabled:scenario.attr === null, saveDisabled:scenario.attr === null,
+    }, scenario.name);
+    assert.deepEqual(got.writes, scenario.unsafeCancel ? Object.entries(baseline) : [], scenario.name);
+    assert.deepEqual(got.warnings, [], scenario.name);
+    assert.equal(got.closed, 1, scenario.name);
+    return { case:scenario.name, attr:got.ready.attr, measured:got.ready.measured,
+      simulatedWrites:got.writes.length, observedSyntheticZeroWrites:!scenario.unsafeCancel && !scenario.failRead && scenario.attr !== null };
+  });
   console.log(JSON.stringify({ evidence: "archived-original-excerpts+synthetic-replies",
     archiveSha256: expectedSha, cases: observations, guardedCases: guarded,
-    cancellation, uiAcceptance: "BLOCKED" }, null, 2));
+    cancellation, modalReadout, uiAcceptance: "BLOCKED" }, null, 2));
 }
 
 try {
