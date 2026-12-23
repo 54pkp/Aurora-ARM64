@@ -9,6 +9,7 @@
 //! epoch so a save that was authorized before the revocation cannot write
 //! afterwards, even if it was already in flight in another process.
 
+use super::bundle::Bundle;
 use super::inventory::{Plugin, Status, displayable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +22,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::cell::Cell;
@@ -79,6 +81,67 @@ pub(super) struct Scope {
     api_version: u32,
     root: bool,
     code: String,
+}
+
+/// Native startup preference, not a plugin's authority. Ineligible requests
+/// take the existing consent path even when this preference is off.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ConsentMode {
+    strict_consent: bool,
+}
+
+impl ConsentMode {
+    pub(super) fn native() -> Self {
+        Self::from_setting(std::env::var_os("AURORA_DECKY_STRICT_CONSENT").as_deref())
+    }
+
+    fn from_setting(value: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            strict_consent: value.is_some_and(|v| v != std::ffi::OsStr::new("0") && v != std::ffi::OsStr::new("false")),
+        }
+    }
+
+    pub(super) fn policy_reads(self) -> bool {
+        !self.strict_consent
+    }
+}
+
+/// An exact reviewed read in one native view. This does not create a saved
+/// permission or a native consent receipt for any other operation.
+pub(super) struct LocalReadPermit {
+    scope: Scope,
+    bundle: Arc<Bundle>,
+    epoch: Option<u64>,
+    generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    until: Instant,
+    method: String,
+    args: Vec<serde_json::Value>,
+}
+
+impl LocalReadPermit {
+    pub(super) fn is_live(&self) -> bool {
+        Instant::now() < self.until
+            && self.generation.load(Ordering::Acquire) == self.expected_generation
+    }
+
+    pub(super) fn matches_call(
+        &self, name: &str, version: &str, api: u32, root: bool,
+        method: &str, args: &[serde_json::Value],
+    ) -> bool {
+        self.is_live()
+            && self.scope.name == name && self.scope.version == version
+            && self.scope.api_version == api && self.scope.root == root
+            && self.method == method && self.args.as_slice() == args
+    }
+
+    // Run off the async worker, after fresh Loader inventory verification.
+    pub(super) fn revalidate(&self) -> bool {
+        self.is_live()
+            && self.bundle.grant_fingerprint().is_some_and(|live| ct_eq(&self.scope.code, &live))
+            && self.scope.policy_epoch() == Some(self.epoch)
+            && self.is_live()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +351,19 @@ impl Scope {
             return None;
         }
         epoch_in(&self.config_root, self.owner)
+    }
+
+    /// Read-only revocation snapshot. Verified absence is different from an
+    /// unreadable or tainted store; this path never bootstraps a grant file.
+    pub(super) fn policy_epoch(&self) -> Option<Option<u64>> {
+        let _lock = STORE_LOCK.lock().ok()?;
+        if self.preview_blocked() || is_owner_tainted(self.owner) {
+            return None;
+        }
+        let Some(locked) = open_locked_dir(&self.config_root, false, false).ok()? else {
+            return Some(None);
+        };
+        load_at(&locked.dir, self.owner).ok().map(|record| record.map(|r| r.epoch))
     }
 
     /// Persist a permanent permission if nothing was revoked after `basis` was
@@ -828,6 +904,31 @@ impl Scope {
             && (armada_initial || !Policy::is_non_readonly_getter(&self.name, method))
             && (armada_initial
                 || Policy::is_session_trust_eligible(&self.name, method, &serde_json::Value::Array(args.to_vec())))
+    }
+
+    fn local_policy_eligible(&self, owner: u64, plugin: &Plugin, method: &str, args: &[serde_json::Value]) -> bool {
+        use super::loader::standard::HostSafetyPolicy as Policy;
+        // Do not turn existing explicit session exceptions into default
+        // scope: unresolved helper provenance or backend logging is stricter.
+        matches!(method, "get_catalog" | "get_status" | "get_rgb" | "get_fans_state"
+            | "get_core_status" | "get_version")
+            && plugin.status == Status::Loaded
+            && plugin.loaded_version.as_deref() == Some(self.version.as_str())
+            && self.matches_binding(owner, plugin, &self.code)
+            && !Policy::is_non_readonly_getter(&self.name, method)
+            && self.session_eligible(method, args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_read_permit(
+        &self, owner: u64, plugin: &Plugin, bundle: Arc<Bundle>, epoch: Option<u64>,
+        generation: Arc<AtomicU64>, expected_generation: u64, until: Instant,
+        method: &str, args: &[serde_json::Value],
+    ) -> Option<LocalReadPermit> {
+        self.local_policy_eligible(owner, plugin, method, args).then(|| LocalReadPermit {
+            scope: self.clone(), bundle, epoch, generation, expected_generation, until,
+            method: method.to_owned(), args: args.to_vec(),
+        })
     }
 }
 
@@ -1378,6 +1479,75 @@ mod tests {
 
     fn owner_path(config_root: &Path, owner: u64) -> PathBuf {
         config_root.join("decky-grants").join(format!("{}.json", owner_hash(owner)))
+    }
+
+    #[test]
+    fn local_consent_setting_is_native_default_off_and_invalid_values_are_strict() {
+        use std::ffi::OsStr;
+        assert!(ConsentMode::default().policy_reads());
+        assert!(ConsentMode::from_setting(None).policy_reads());
+        assert!(ConsentMode::from_setting(Some(OsStr::new("0"))).policy_reads());
+        assert!(ConsentMode::from_setting(Some(OsStr::new("false"))).policy_reads());
+        assert!(!(ConsentMode { strict_consent: true }).policy_reads());
+        assert!(!ConsentMode::from_setting(Some(OsStr::new("1"))).policy_reads());
+        assert!(!ConsentMode::from_setting(Some(OsStr::new("invalid"))).policy_reads());
+    }
+
+    #[test]
+    fn local_policy_reads_are_exact_for_loaded_owned_known_plugins_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = 76561198012345678;
+        for (name, version, method, root, args) in [
+            ("Armada Control", "0.1.0", "get_fans_state", true, vec![]),
+            ("Armada Store", "0.2.0", "get_catalog", true, vec![]),
+            ("Armada Emulation", "0.1.2", "get_status", false, vec![]),
+            ("Decky Clash ARM64", "1.3.4", "get_version", false, vec![json!("plugin")]),
+        ] {
+            let plugin = plugin(name, Some(version), root);
+            let scope = scope_at(tmp.path(), owner, &plugin, &code_a());
+            assert!(scope.local_policy_eligible(owner, &plugin, method, &args));
+            assert!(!scope.local_policy_eligible(owner + 1, &plugin, method, &args));
+            assert!(!scope.local_policy_eligible(owner, &plugin, method, &[json!(false)]));
+            for status in [Status::Unknown, Status::Missing, Status::Disabled] {
+                let invalid = Plugin { status, ..plugin.clone() };
+                assert!(!scope.local_policy_eligible(owner, &invalid, method, &args));
+            }
+            let invalid = Plugin { loaded_version: Some("9.9.9".into()), ..plugin.clone() };
+            assert!(!scope.local_policy_eligible(owner, &invalid, method, &args));
+            let legacy = Plugin { api_version: Some(0), ..plugin.clone() };
+            assert!(!scope.local_policy_eligible(owner, &legacy, method, &args));
+        }
+
+        for (name, version, method) in [
+            ("Unknown", "1.0.0", "get_status"),
+            ("Armada Control", "0.1.0", "get_initial_config"),
+            ("Armada Control", "0.1.0", "set_companion_locked"),
+            ("Armada Store", "0.2.0", "set_npu_profile"),
+            ("Vela", "0.25.1", "get_settings"),
+            ("Decky Clash ARM64", "1.3.4", "get_config"),
+        ] {
+            let plugin = plugin(name, Some(version), false);
+            let scope = scope_at(tmp.path(), owner, &plugin, &code_a());
+            assert!(!scope.local_policy_eligible(owner, &plugin, method, &[]));
+        }
+    }
+
+    #[test]
+    fn local_policy_epoch_distinguishes_verified_absence_and_revocation_without_creating_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = 76561198022224444;
+        let p = plugin("Armada Store", Some("0.2.0"), false);
+        let s = scope_at(tmp.path(), owner, &p, &code_a());
+        let path = owner_path(tmp.path(), owner);
+        assert_eq!(s.policy_epoch(), Some(None));
+        assert!(!path.exists());
+        let epoch = s.epoch().unwrap();
+        assert_eq!(s.policy_epoch(), Some(Some(epoch)));
+        assert!(s.remember("get_catalog", &[], epoch, || true).is_ok());
+        let entries = list_in(tmp.path(), owner).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(revoke_in_outcome(tmp.path(), owner, &entries[0].id), RevokeOutcome::Removed);
+        assert_ne!(s.policy_epoch(), Some(Some(epoch)));
     }
 
     #[test]
