@@ -1479,15 +1479,7 @@ impl Panel {
             }
 
             let sharpness = clamp_sharpness(profile.sharpness);
-            let sharpness_label = format!("{sharpness}/{MAX_SHARPNESS}");
-            let sharpness_delta = qa_choice(
-                rows,
-                step,
-                qa_id("perf-profile-sharpness"),
-                icons::SLIDERS,
-                t!("Sharpness"),
-                &sharpness_label,
-            );
+            let sharpness_delta = sharpness_step(rows, step, sharpness);
             if sharpness_delta != 0 {
                 let next = stepped(&SHARPNESS_LEVELS, sharpness, sharpness_delta);
                 changed |= self.store.update_active(active_app, |p| p.sharpness = next);
@@ -1590,6 +1582,32 @@ impl Panel {
             ));
         }
         rows.separator();
+        if show_advanced {
+            mark_steam_advanced_tail(rows);
+        }
+    }
+}
+
+fn sharpness_step(rows: &mut DrawerRows<'_>, step: Step, sharpness: u8) -> i32 {
+    let item = qa_id("perf-profile-sharpness");
+    let value = format!("{sharpness}/{MAX_SHARPNESS}");
+    if super::is_steam_skin(rows.ui.ctx()) {
+        // Same discrete Step contract as the legacy choice. Do not turn
+        // this profile setting into a drag-to-write hardware slider.
+        let fraction = f32::from(sharpness) / f32::from(MAX_SHARPNESS);
+        qa_steam_perf_notches(rows, step, item, t!("Sharpness"), &value, fraction, None)
+    } else {
+        qa_choice(rows, step, item, icons::SLIDERS, t!("Sharpness"), &value)
+    }
+}
+
+fn mark_steam_advanced_tail(rows: &mut DrawerRows<'_>) {
+    // Scroll the final read-only notes with the last real advanced control;
+    // never register the disabled reset or a status note as a new target.
+    let reset = qa_id("perf-profile-reset");
+    let anchor = if rows.focus.exists(reset) { reset } else { qa_id("perf-profile-sharpness") };
+    if rows.focus.exists(anchor) {
+        super::steam_footer_extent(rows, anchor);
     }
 }
 
@@ -1704,6 +1722,65 @@ fn profile_scope_context(
         if shifted { rows.gap(-6.0); } // Keep 4pt after the scope field.
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
         if shifted { rows.gap(-10.0); } // Keep 6pt after the explanation.
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
+    use super::super::{focus::Place, steam_skin_switch::ActiveSkin};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let view = egui::Rect::from_min_size(pos2(270.0, 120.0), vec2(340.0, 240.0));
+    let theme = ui::Theme::daylight();
+    let sharpness = qa_id("perf-profile-sharpness");
+    let reset = qa_id("perf-profile-reset");
+    for (skin, override_profile) in [
+        (ActiveSkin::SteamGameMode, false),
+        (ActiveSkin::SteamGameMode, true),
+        (ActiveSkin::AuroraDefault, false),
+    ] {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
+        let anchor = if override_profile { reset } else { sharpness };
+        let mut section = super::SectionState::default();
+        for frame in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                section.focus.current = Some(anchor);
+                section.focus.begin(ui, None, false);
+                let origin = view.top() - section.scroll.pos;
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut section.focus, clip: view,
+                    span: egui::Rangef::new(view.left() + 16.0, view.right() - 16.0),
+                    y: origin + 200.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                };
+                let step = Step { item: None, delta: 0 };
+                assert_eq!(sharpness_step(&mut rows, step, 2), 0);
+                assert!(!qa_perf_reset(&mut rows, override_profile));
+                assert_eq!(rows.focus.exists(reset), override_profile);
+                assert!(rows.focus.exists(sharpness));
+                rows.note("Synthetic status");
+                let tail = rows.y;
+                mark_steam_advanced_tail(&mut rows);
+                let footer = super::take_steam_footer(&ctx);
+                if skin.is_steam_game_mode() {
+                    assert_eq!(footer, Some((anchor, tail)));
+                    if frame == 1 {
+                        assert!(tail <= view.bottom() - super::STEAM_QAM_FADE);
+                        let (rect, place) = rows.focus.focused().unwrap();
+                        assert_eq!(place, Place::Page);
+                        assert!(view.contains_rect(rect));
+                    }
+                    let height = rows.y - origin + super::STEAM_QAM_BOTTOM_SPACE;
+                    section.reveal_steam_row(view, height, 1.0, false, footer);
+                    super::scroll_body(ui, &section.focus, &mut section.scroll, view, height, 0.0, true);
+                } else {
+                    assert!(footer.is_none());
+                    assert_eq!(rows.y, tail);
+                }
+            });
+        }
     }
 }
 

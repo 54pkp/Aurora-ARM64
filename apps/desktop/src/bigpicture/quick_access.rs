@@ -361,7 +361,6 @@ fn paint_steam_qam_scroll_fades(
 
 // Native Decky notes are not buttons. Associate their measured end with the
 // preceding action for this paint pass only, without registering a focus item.
-#[cfg(any(test, target_os = "linux"))]
 fn steam_footer_extent(rows: &mut DrawerRows<'_>, anchor: Id) {
     if !rows.ui.ctx().data(|d| d.get_temp::<super::steam_skin_switch::ActiveSkin>(
         Id::unique("aurora_active_skin")).is_some_and(|skin| skin.is_steam_game_mode())) {

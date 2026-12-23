@@ -8,7 +8,7 @@ use super::super::super::{
     focus::{Dir, Focus},
     input::Press,
     paint,
-    steam_skin::{SpPalette, SpTypography},
+    steam_skin::{SpMetrics, SpPalette, SpTypography},
     steam_skin_panels::{SteamSkinPalette, paint_qam_focused_surface},
 };
 use super::super::primitives;
@@ -341,6 +341,22 @@ fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
     label + value + 12.0 * scale <= available
 }
 
+fn preset_preview_scale(screen: Rect, scale: f32) -> Option<f32> {
+    if !primitives::rect_is_finite(screen) {
+        return None;
+    }
+    // Match the shared picker's header + list padding and 85% height
+    // budget. Preserve at least one *whole* row so compact-window
+    // traversal cannot hide Cancel behind the read-only header.
+    let chrome = 64.0;
+    let min_row = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 0.5);
+    let height = screen.height() * 0.85;
+    let s = primitives::sanitize_scale(scale)
+        .min(height / (chrome + SpMetrics::FIELD_ROW_HEIGHT))
+        .min((height - min_row) / chrome);
+    (s >= 0.5 && screen.width() * 0.90 - 16.0 * s >= min_row).then_some(s)
+}
+
 /// Native centered preset browser. The provider supplies the current value;
 /// browsing never returns a selection to the profile or hardware writer.
 #[derive(Default)]
@@ -377,6 +393,10 @@ impl PresetPreview {
 
     pub(crate) fn draw(&mut self, ui: &Ui, screen: Rect, scale: f32, presets: [&str; 3]) -> bool {
         let Some(checked) = self.checked else { return false; };
+        let Some(scale) = preset_preview_scale(screen, scale) else {
+            self.dismiss();
+            return true;
+        };
         let [eco, balanced, performance] = presets;
         let options = [eco, balanced, performance, t!("Cancel")];
         self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
@@ -422,6 +442,38 @@ mod tests {
         assert_eq!(menu.checked, Some(1));
         assert!(!frame(&mut menu, Some(Press::Move(Dir::Down))));
         assert!(frame(&mut menu, Some(Press::A)));
+        assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn preset_browser_keeps_cancel_reachable_in_a_short_view() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0));
+        assert!(preset_preview_scale(screen, 3.0).is_some_and(|s| s < 3.0));
+        let mut menu = PresetPreview::default();
+        menu.open(1);
+        let frame = |menu: &mut PresetPreview, screen, input| {
+            if let Some(input) = input {
+                menu.input(input);
+            }
+            let mut closed = false;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                closed = menu.draw(ui, screen, 3.0, ["Eco", "Balanced", "Performance"]);
+            });
+            closed
+        };
+        assert!(!frame(&mut menu, screen, None));
+        assert!(!frame(&mut menu, screen, Some(Press::Move(Dir::Down))));
+        assert!(!frame(&mut menu, screen, Some(Press::A)));
+        assert_eq!(menu.checked, Some(1));
+        assert!(!frame(&mut menu, screen, Some(Press::Move(Dir::Down))));
+        assert!(frame(&mut menu, screen, Some(Press::A)));
+        assert!(!menu.is_open());
+
+        let too_short = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 50.0));
+        menu.open(1);
+        assert!(frame(&mut menu, too_short, None));
         assert!(!menu.is_open());
     }
 
