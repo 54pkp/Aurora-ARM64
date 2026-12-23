@@ -148,7 +148,7 @@ impl Scene {
 
         match self {
             Self::LibraryChrome if home_focus.is_some() => {
-                paint_bound_library(p, screen, textures);
+                paint_bound_library(p, screen, textures, language);
             }
             Self::DetailChrome if home_focus.is_some() => {
                 paint_bound_detail(p, screen, textures);
@@ -403,6 +403,13 @@ pub(crate) const LOCALIZED_KEYS: &[&str] = &[
     "Search games",
     "Recent Games|home",
     "View more in your Library",
+    "Great On Deck",
+    "All Games",
+    "Installed",
+    "Favorites",
+    "Collections",
+    "Non-Steam",
+    "Soundtracks",
     capture_footer::BACK_KEY,
     capture_footer::FILTER_KEY,
     capture_footer::SORT_KEY,
@@ -613,7 +620,32 @@ fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture
     }
 }
 
-fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
+const BOUND_LIBRARY_TABS: [&str; 7] = [
+    "Great On Deck",
+    "All Games",
+    "Installed",
+    "Favorites",
+    "Collections",
+    "Non-Steam",
+    "Soundtracks",
+];
+
+fn bound_library_date_rect(card: Rect, focused: bool, unit: f32) -> Rect {
+    // Installed/Recent DOM: the resting face is flush with the cover;
+    // the focused face starts 4.5 CSS px below the enlarged cover.
+    let (gap, height) = if focused { (4.5, 25.5) } else { (0.0, 24.0) };
+    Rect::from_min_size(
+        card.left_bottom() + vec2(0.0, gap * unit),
+        vec2(card.width(), height * unit),
+    )
+}
+
+fn paint_bound_library(
+    p: &Painter,
+    screen: Rect,
+    textures: &[crate::FixtureTexture],
+    language: Lang,
+) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
     // BasicUI's captured 155.42% × 100% top-left radial material.
@@ -624,6 +656,29 @@ fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureText
         [1.5542, 1.0],
         SpPalette::GREYNEUTRAL_1,
         SpPalette::GREYNEUTRAL_2,
+    );
+    // Replay the observed Installed selection. Full-library counts, a
+    // committed filter, and date strings are not supplied by this fixture.
+    let tabs = BOUND_LIBRARY_TABS.map(|key| tab_band_paint::SpTabItem {
+        id: egui::Id::NULL,
+        label: tr_for_language(language, key),
+        count: None,
+        unread_dot: false,
+    });
+    let unit = snapshot_scale(screen);
+    let rail = snapshot_rect(screen, [38.0, 49.5, 1277.5, 38.0]);
+    tab_band_paint::paint_tab_bar(
+        &p.with_clip_rect(rail),
+        rail,
+        &tabs,
+        2,
+        GlyphFamily::Keyboard,
+        unit,
+        None,
+        tab_band_paint::SpTabStyle::Library,
+        false,
+        [SteamGlyph::KeyCap("Q"), SteamGlyph::KeyCap("E")],
+        |_, _, _| Default::default(),
     );
     for index in 0..LIBRARY_COUNT {
         let slot = LIBRARY_FIRST_INDEX + index;
@@ -640,6 +695,11 @@ fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureText
                 ],
             )
         };
+        if index != 0 {
+            // Reuse live resting-capsule elevation rather than fitting a
+            // new per-image shadow or color to the reference.
+            paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
+        }
         image_cover_tinted(
             p,
             rect,
@@ -655,6 +715,67 @@ fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureText
                 StrokeKind::Outside,
             );
         }
+        // The strips are present in the matched DOM. Paint their neutral
+        // surface without inventing any account history.
+        let radius = primitives::corner_radius(2.0 * unit).sw;
+        p.rect_filled(
+            bound_library_date_rect(rect, index == 0, unit),
+            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
+            SpPalette::SURFACE_TRANSLUCENT_15,
+        );
+    }
+}
+
+#[cfg(test)]
+mod bound_library_strip_tests {
+    use super::*;
+
+    #[test]
+    fn installed_recent_strip_geometry_matches_focus_and_dpr() {
+        let regular = Rect::from_min_size(pos2(264.0, 148.5), vec2(172.0, 258.0));
+        let focused = Rect::from_min_size(pos2(41.5, 141.5), vec2(181.0, 271.5));
+        assert_eq!(
+            bound_library_date_rect(regular, false, 1.0),
+            Rect::from_min_size(pos2(264.0, 406.5), vec2(172.0, 24.0)),
+        );
+        assert_eq!(
+            bound_library_date_rect(focused, true, 1.0),
+            Rect::from_min_size(pos2(41.5, 417.5), vec2(181.0, 25.5)),
+        );
+        let scaled = bound_library_date_rect(focused, true, 1.42);
+        assert!((scaled.height() - 25.5 * 1.42).abs() < 0.001);
+        assert!((scaled.top() - focused.bottom() - 4.5 * 1.42).abs() < 0.001);
+    }
+
+    #[test]
+    fn bound_installed_draws_twelve_surfaces_without_date_text_or_counts() {
+        use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fixture_fonts(true, None));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / 1.42, 1080.0 / 1.42));
+        let textures: Vec<_> = (0..LIBRARY_FIRST_INDEX + LIBRARY_COUNT)
+            .map(|_| crate::FixtureTexture::synthetic())
+            .collect();
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            paint_bound_library(ui.painter(), screen, &textures, Lang::SimplifiedChinese);
+        });
+        out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.
+        let surfaces = out.shapes.iter().filter(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.fill == SpPalette::SURFACE_TRANSLUCENT_15 && r.rect.top() > 400.0)
+        }).count();
+        assert_eq!(surfaces, LIBRARY_COUNT);
+        let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        for key in BOUND_LIBRARY_TABS {
+            let label = tr_for_language(Lang::SimplifiedChinese, key).to_uppercase();
+            assert!(text.contains(&label.as_str()), "{key}: {text:?}");
+        }
+        assert!(text.iter().all(|s| !s.chars().any(|c| c.is_ascii_digit())), "{text:?}");
     }
 }
 

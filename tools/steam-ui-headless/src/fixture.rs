@@ -242,6 +242,21 @@ struct Game {
     assets: BTreeMap<String, String>,
 }
 
+fn bound_home_header(
+    game: &Game,
+    load: impl FnOnce(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
+) -> Result<FixtureTexture, Box<dyn Error>> {
+    // The same focused AppID's expanded card uses a 920x430 header in the
+    // capture. This is not the normal 1920x620 Home backdrop (Hero).
+    let exact_2x = game.assets.contains_key("header_2x")
+        || game.assets.contains_key("header_2x_zh");
+    let art = load(game, if exact_2x { "header_2x" } else { "header" })?;
+    if exact_2x && art.size() != [920, 430] {
+        return Err("bound Home header_2x has unexpected dimensions".into());
+    }
+    Ok(art)
+}
+
 #[derive(Deserialize)]
 struct Entry {
     path: String,
@@ -378,7 +393,7 @@ impl FixtureSet {
             for &id in &scenes.grid.grid_appids {
                 art.push(game_art(game(id)?, "capsule")?);
             }
-            art.push(game_art(home[*focused], "header")?);
+            art.push(bound_home_header(home[*focused], game_art)?);
         }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {
@@ -492,6 +507,26 @@ mod tests {
                 },
             }
         })
+    }
+
+    #[test]
+    fn bound_home_header_selects_only_declared_same_game_shape() {
+        let mut game = Game { appid: 70300, assets: BTreeMap::new() };
+        assert!(bound_home_header(&game, |g, slot| {
+            assert_eq!((g.appid, slot), (70300, "header"));
+            Ok(FixtureTexture::synthetic())
+        }).is_ok());
+        game.assets.insert("header_2x".into(), "assets/librarycache/70300/header_2x.jpg".into());
+        assert!(bound_home_header(&game, |g, slot| {
+            assert_eq!((g.appid, slot), (70300, "header_2x"));
+            Ok(FixtureTexture::synthetic())
+        }).is_err());
+        let bytes = make_png(920, 430, png::ColorType::Rgb, &[14, 20, 27].repeat(920 * 430));
+        let texture = bound_home_header(&game, |_, slot| {
+            assert_eq!(slot, "header_2x");
+            FixtureTexture::from_png(&bytes)
+        }).unwrap();
+        assert_eq!(texture.size(), [920, 430]);
     }
 
     #[test]

@@ -61,7 +61,11 @@ six-game artwork smoke is retained. Art, avatar and font must match their
 manifest size and SHA-256 before use. These fixture bodies cover specific
 layout bounds, not all labels, artwork slots, bylines or real focus behavior.
 The first-focus Home snapshot reserves its unstaged Hushwood column; artwork
-from another game is never inserted into it.
+from another game is never inserted into it. A verified, explicitly manifested
+920x430 focused header can use its own same-AppID 2x slot; when absent the
+ordinary header is still used. This is separate from the ordinary Home Hero.
+The bound Installed/Recent Library frame draws the category rail and observed
+date-strip faces, but omits unstaged counts and date text.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
 uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
 manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A
