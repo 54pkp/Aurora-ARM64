@@ -2496,6 +2496,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     bp.guard_launcher(ui.ctx(), true, &app.state);
     let qa = qa_state::ui_enabled(ui.ctx());
     if qa {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bp.workshop.qa_frame(true);
         paint::qa_begin_frame(qa_state::may_capture(&bp));
         let title_id = match bp.stack.last() {
             Some(Page::Game(id)|Page::StoreApp(id)|Page::GameManage(id)) => Some(*id),
@@ -2506,6 +2508,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     bp.frame(app, ui, actions);
     if qa {
         qa_state::publish_frame(&bp, app, ui.ctx());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bp.workshop.qa_frame(false);
         paint::qa_begin_frame(false);
     }
     if bp.active {
@@ -7255,6 +7259,23 @@ mod qa_state {
         }, Some(LayerEpoch::of(&app.state)), ui.ctx());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn workshop_qa_metadata_allowed(bp: &BigPicture, page: &Page, modal: Option<&str>) -> bool {
+        matches!(page, Page::Workshop(..)) && bp.active && modal.is_none()
+            && !bp.chat_input_blocked && !bp.is_lock_screen_active() && !bp.guide_chord_sheet
+            && !bp.osk_open()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn workshop_qa_focus(
+        bp: &BigPicture, page: &Page, modal: Option<&str>,
+    ) -> Option<(&'static str, &'static str)> {
+        if !workshop_qa_metadata_allowed(bp, page, modal) {
+            return None;
+        }
+        bp.workshop.qa_focus_codes(page, bp.focus.current?)
+    }
+
     pub(super) fn publish_frame(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context){
         let fallback=Page::Tab(bp.tab);let page=bp.stack.last().unwrap_or(&fallback);
         let modal=modal(bp,page);
@@ -7292,9 +7313,45 @@ mod qa_state {
         }
         // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
         let running_game = game(&app.state);
-        submit(Snapshot{screen:screen(page),tab,focused_id:id.map(|v|format!("0x{:016x}",v.value())),
+        let focused_id = id.map(|v| format!("0x{:016x}", v.value()));
+        // Workshop remains outside may_capture / the general label lookup.
+        // Only render-registered, static action codes enter this ROOT snapshot.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (focused_id, label) = match workshop_qa_focus(bp, page, modal) {
+            Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
+            None => (focused_id, label),
+        };
+        submit(Snapshot{screen:screen(page),tab,focused_id,
             focused_label:label,modal,decky_plugin,running_game},Some(LayerEpoch::of(&app.state)),ctx);
     }
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    mod workshop_qa_tests {
+        use super::*;
+
+        #[test]
+        fn workshop_qa_respects_private_and_overlay_gates() {
+            use super::super::quick_access::{QuickAccess, Section};
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            let page = Page::Workshop(41, 11, None);
+            bp.open(page.clone(), 1.0);
+            assert!(workshop_qa_metadata_allowed(&bp, &page, modal(&bp, &page)));
+            assert!(!public_screen(&page));
+            assert!(!may_capture(&bp));
+
+            bp.quick_access = Some(QuickAccess::new(0.0, Section::System));
+            assert!(may_capture(&bp)); // Existing overlay projection is separate.
+            assert!(!workshop_qa_metadata_allowed(&bp, &page, modal(&bp, &page)));
+            bp.activate_product.open(41, 1);
+            assert!(!may_capture(&bp));
+            assert!(!workshop_qa_metadata_allowed(&bp, &page, modal(&bp, &page)));
+
+            bp.active = false;
+            assert!(!workshop_qa_metadata_allowed(&bp, &page, None));
+            assert!(!workshop_qa_metadata_allowed(&bp, &Page::Tab(Tab::Home), None));
+        }
+    }
+
     #[cfg(test)]
     mod w28_state_tests {
         use super::*;

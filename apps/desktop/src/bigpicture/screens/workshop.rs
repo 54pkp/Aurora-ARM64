@@ -311,6 +311,56 @@ pub(crate) struct History {
     detail_requested: std::collections::HashSet<(AppId, u64)>,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
     sync_in_flight: Option<AppId>,
+    qa_frame: Option<QaFrame>,
+}
+
+// QA projects only these fixed actions, never the painted strings or the
+// account, app and item inputs used to generate the internal egui IDs.
+#[derive(Clone, Copy)]
+enum QaAction {
+    Back, Sync, Refresh, Browse, Subscribed, History, Search, ClearSearch, Sort,
+    LocalInventory, Item, PreviousPage, NextPage, Subscribe, Unsubscribe, Dependency,
+    CancelUnsubscribe, ConfirmUnsubscribe,
+}
+
+impl QaAction {
+    fn codes(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Back => ("workshop.back", "Back"),
+            Self::Sync => ("workshop.sync", "Sync"),
+            Self::Refresh => ("workshop.refresh", "Refresh"),
+            Self::Browse => ("workshop.tab.browse", "Browse"),
+            Self::Subscribed => ("workshop.tab.subscribed", "Subscribed"),
+            Self::History => ("workshop.tab.history", "History"),
+            Self::Search => ("workshop.search", "Search"),
+            Self::ClearSearch => ("workshop.clear_search", "Clear search"),
+            Self::Sort => ("workshop.sort", "Sort"),
+            Self::LocalInventory => ("workshop.local_inventory", "Installed locally"),
+            Self::Item => ("workshop.open_item", "Open item"),
+            Self::PreviousPage => ("workshop.previous_page", "Previous page"),
+            Self::NextPage => ("workshop.next_page", "Next page"),
+            Self::Subscribe => ("workshop.subscribe", "Subscribe"),
+            Self::Unsubscribe => ("workshop.unsubscribe", "Unsubscribe"),
+            Self::Dependency => ("workshop.open_dependency", "Open required item"),
+            Self::CancelUnsubscribe => ("workshop.confirm.cancel", "Cancel"),
+            Self::ConfirmUnsubscribe => ("workshop.confirm.keep", "Unsubscribe and keep files"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QaFrame {
+    page: Option<(SteamId, AppId, Option<u64>)>,
+    actions: Vec<(Id, QaAction)>,
+    obscured: bool,
+}
+
+fn qa_record(frame: Option<&mut QaFrame>, ui: &Ui, id: Id, action: QaAction, hit: &super::Hit) {
+    if let Some(frame) = frame.filter(|f| f.page.is_some() && !f.obscured)
+        && ui.is_enabled() && hit.response.is_some()
+    {
+        frame.actions.push((id, action));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +449,7 @@ fn draw_unsubscribe_confirmation(
     access: AccessState,
     online: bool,
     active: bool,
+    mut qa: Option<&mut QaFrame>,
 ) -> (f32, Option<UnsubscribeDecision>) {
     let (background, button, outline, normal_ink, muted_ink, highlight) = if steam {
         (
@@ -468,13 +519,18 @@ fn draw_unsubscribe_confirmation(
     let mut chosen = None;
     let mut conflicting = false;
     for (choice, enabled, ink, rect, text) in rows {
+        let id = choice.focus_id(target);
         let hit = focus.item(
             ui,
-            choice.focus_id(target),
+            id,
             rect,
             ui.clip_rect(),
             Place::Page,
         );
+        qa_record(qa.as_deref_mut(), ui, id, match choice {
+            UnsubscribeChoice::Cancel => QaAction::CancelUnsubscribe,
+            UnsubscribeChoice::Keep => QaAction::ConfirmUnsubscribe,
+        }, &hit);
         let focused = hit.focused
             || hit
                 .response
@@ -594,6 +650,33 @@ fn resolve_list_target(owner: SteamId, app: AppId, ids: &[u64], anchor: Option<L
 }
 
 impl History {
+    pub(in crate::bigpicture) fn qa_frame(&mut self, enabled: bool) {
+        self.qa_frame = enabled.then(QaFrame::default);
+    }
+
+    fn qa_page(&mut self, owner: SteamId, app: AppId, selected: Option<u64>, allowed: bool) {
+        if let Some(frame) = self.qa_frame.as_mut() {
+            frame.page = allowed.then_some((owner, app, selected));
+            frame.actions.clear();
+            frame.obscured = false;
+        }
+    }
+
+    pub(in crate::bigpicture) fn qa_focus_codes(
+        &self, page: &Page, current: Id,
+    ) -> Option<(&'static str, &'static str)> {
+        let Page::Workshop(owner, app, selected) = page else { return None; };
+        let frame = self.qa_frame.as_ref()?;
+        // A button may navigate during draw. Never project an outgoing page's
+        // action against a new page or publish while the search OSK owns input.
+        if frame.page != Some((*owner, *app, *selected)) || frame.obscured
+            || (selected.is_none() && self.search_osk_open)
+        {
+            return None;
+        }
+        frame.actions.iter().find_map(|(id, action)| (*id == current).then(|| action.codes()))
+    }
+
     pub(crate) fn bind(&mut self, owner: SteamId) {
         if self.owner != owner {
             *self = Self { owner, language: self.language, next_req: self.next_req, ..Default::default() };
@@ -1043,6 +1126,7 @@ fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
     *y += rect.height() + 14.0 * f.s;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ws_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -1052,12 +1136,16 @@ fn ws_row(
     icon: &str,
     label: &str,
     hint: &str,
+    action: QaAction,
 ) -> super::Hit {
     if !f.is_steam_skin() {
-        return compact_row(bp, ui, f, id, rect, icon, label, hint);
+        let hit = compact_row(bp, ui, f, id, rect, icon, label, hint);
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+        return hit;
     }
     let s = f.s;
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
     if hit.focused {
         bp.focus.hide_ring();
     }
@@ -1234,7 +1322,7 @@ fn draw_pill_row(
     x: f32,
     rw: f32,
     y: &mut f32,
-    items: &[(Id, Option<&str>, &str, paint::Kind)],
+    items: &[(Id, Option<&str>, &str, paint::Kind, QaAction)],
 ) -> Option<usize> {
     let s = f.s;
     let gap = 12.0 * s;
@@ -1242,13 +1330,14 @@ fn draw_pill_row(
     let mut cx = x;
     let mut cy = *y;
     let mut activated = None;
-    for (idx, (id, icon, label, kind)) in items.iter().enumerate() {
+    for (idx, (id, icon, label, kind, action)) in items.iter().enumerate() {
         let wdt = paint::pill_width(ui, icon.is_some(), label, s);
         if cx > x && cx + wdt > x + rw {
             cx = x;
             cy += pill_h + gap;
         }
         let (r, hit) = button(bp, ui, f, *id, pos2(cx, cy), 0.0, *icon, label, *kind, None);
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, *id, *action, &hit);
         if hit.activated {
             activated = Some(idx);
         }
@@ -1281,6 +1370,7 @@ fn draw_search_bar(
     let field = Rect::from_min_size(pos2(x, *y), vec2(field_w, row_h));
     let search_id = Id::unique(("ws-search", owner, app));
     let hit = bp.focus.item(ui, search_id, field, ui.clip_rect(), Place::Page);
+    qa_record(bp.workshop.qa_frame.as_mut(), ui, search_id, QaAction::Search, &hit);
 
     let editing = bp.workshop.search_osk_open;
     let p = ui.painter();
@@ -1358,6 +1448,7 @@ fn draw_search_bar(
             paint::Kind::Secondary,
             None,
         );
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, clear_id, QaAction::ClearSearch, &clear_hit);
         if clear_hit.activated && active {
             bp.workshop.search_text.clear();
             bp.workshop.submitted_search.clear();
@@ -1368,6 +1459,10 @@ fn draw_search_bar(
     }
 
     if bp.workshop.search_osk_open {
+        // Stay suppressed this frame even if the OSK closes while painting.
+        if let Some(qa) = bp.workshop.qa_frame.as_mut() {
+            qa.obscured = true;
+        }
         bp.osk.field_rect = Some(field);
         let (phys_edited, _) = osk::edit_physical_segment(
             &mut bp.osk,
@@ -1442,6 +1537,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         return 0.0;
     }
     bp.workshop.reset_catalog_for_app(app);
+    bp.workshop.qa_page(owner, app, selected, access == AccessState::Ready);
     // B/Esc already popped the isolated review in the shared navigation router.
     // Discard its activation for this frame instead of replaying it on the detail.
     let review_closed = selected != Some(UNSUBSCRIBE_REVIEW) && bp.workshop.confirm_unsubscribe.take().is_some();
@@ -1472,7 +1568,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         };
         bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
         let (bottom, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &f.t, f.is_steam_skin(),
-            pos2(x, y), rw, s, target, access, online, active);
+            pos2(x, y), rw, s, target, access, online, active, bp.workshop.qa_frame.as_mut());
         if let Some(decision) = decision {
             if let Some(command) = finish_unsubscribe(bp, target, decision, f.now) { f.app.client.send(command); }
             ui.ctx().request_repaint();
@@ -1480,7 +1576,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         return bottom - top + 24.0 * s;
     }
     if access == AccessState::Unauthenticated {
-        if ws_row(bp, ui, f, back_id, rect(y), icons::CARET_LEFT, t!("Back"), "").activated && active {
+        if ws_row(bp, ui, f, back_id, rect(y), icons::CARET_LEFT, t!("Back"), "", QaAction::Back).activated && active {
             bp.back(f.now);
             ui.ctx().request_repaint();
             return 0.0;
@@ -1497,8 +1593,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let sync_kind = if !online || syncing { paint::Kind::Muted } else { paint::Kind::Primary };
     let refresh_id = Id::unique(("ws-refresh", owner, app, selected));
     let mut toolbar = vec![
-        (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary),
-        (sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind),
+        (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary, QaAction::Back),
+        (sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind, QaAction::Sync),
     ];
     if selected.is_some() || bp.workshop.active_tab != WorkshopTab::History {
         toolbar.push((
@@ -1506,6 +1602,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             Some(icons::REFRESH),
             t!("Refresh"),
             if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
+            QaAction::Refresh,
         ));
     }
     if let Some(idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &toolbar) && active {
@@ -1662,7 +1759,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     false,
                 )
             };
-            let actions = [(sub_btn_id, btn_icon, btn_label, btn_kind)];
+            let qa_action = if is_unsub { QaAction::Unsubscribe } else { QaAction::Subscribe };
+            let actions = [(sub_btn_id, btn_icon, btn_label, btn_kind, qa_action)];
             if let Some(0) = draw_pill_row(bp, ui, f, x, rw, &mut y, &actions) && active && online && !pending {
                 if is_unsub {
                     begin_unsubscribe(bp, target, f.now);
@@ -1718,7 +1816,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         caption(ui, f, &mut y, &row_text);
                         continue;
                     }
-                    let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, state);
+                    let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, state, QaAction::Dependency);
                     if hit.activated && active && open_dependency(bp, link, f.now) {
                         return y - top + row_h;
                     }
@@ -1751,18 +1849,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             Some(icons::SEARCH),
             WorkshopTab::Browse.label(),
             if bp.workshop.active_tab == WorkshopTab::Browse { paint::Kind::Primary } else { paint::Kind::Secondary },
+            QaAction::Browse,
         ),
         (
             Id::unique(("ws-tab-sub", owner, app)),
             Some(icons::CHECK),
             WorkshopTab::Subscribed.label(),
             if bp.workshop.active_tab == WorkshopTab::Subscribed { paint::Kind::Primary } else { paint::Kind::Secondary },
+            QaAction::Subscribed,
         ),
         (
             Id::unique(("ws-tab-history", owner, app)),
             Some(icons::CLOCK),
             WorkshopTab::History.label(),
             if bp.workshop.active_tab == WorkshopTab::History { paint::Kind::Primary } else { paint::Kind::Secondary },
+            QaAction::History,
         ),
     ];
     if let Some(tab_idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &tabs) && active {
@@ -1801,6 +1902,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             None,
                             sort.label(),
                             if bp.workshop.sort == sort { paint::Kind::Primary } else { paint::Kind::Secondary },
+                            QaAction::Sort,
                         )
                     })
                     .collect();
@@ -1846,7 +1948,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if tab == WorkshopTab::Subscribed && bp.workshop.local_inventory.snapshot(app)
                 .is_some_and(|disk| !disk.installed.is_empty()) {
                 let key = Id::unique(("ws-local-inventory", owner, app));
-                let hit = ws_row(bp, ui, f, key, rect(y), icons::CUBE, t!("Installed locally"), t!("History"));
+                let hit = ws_row(bp, ui, f, key, rect(y), icons::CUBE, t!("Installed locally"), t!("History"), QaAction::LocalInventory);
                 y += row_h + (10.0 * s).max(6.0);
                 if hit.activated && active {
                     bp.workshop.active_tab = WorkshopTab::History;
@@ -1903,7 +2005,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     if reveal == Some(entry.id) && !f.view.contains_rect(bounds) {
                         bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
                     }
-                    let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint);
+                    let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint, QaAction::Item);
                     if hit.activated && active && !bp.workshop.search_osk_open {
                         activated_id = Some(entry.id);
                     }
@@ -1924,12 +2026,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             Some(icons::CARET_LEFT),
                             t!("Previous"),
                             if page_num > 1 && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                            QaAction::PreviousPage,
                         ),
                         (
                             next_id,
                             Some(icons::CARET_RIGHT),
                             t!("Next"),
                             if page_num < pages && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                            QaAction::NextPage,
                         ),
                     ];
                     if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online && activated_id.is_none() {
@@ -1997,9 +2101,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 caption(ui, f, &mut y, &t!("Page {page} of {pages}", page = page, pages = pages));
                 let pager = [
                     (Id::unique(("ws-local-prev", owner, app)), Some(icons::CARET_LEFT), t!("Previous"),
-                        if page > 1 { paint::Kind::Secondary } else { paint::Kind::Muted }),
+                        if page > 1 { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::PreviousPage),
                     (Id::unique(("ws-local-next", owner, app)), Some(icons::CARET_RIGHT), t!("Next"),
-                        if page < pages { paint::Kind::Secondary } else { paint::Kind::Muted }),
+                        if page < pages { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
                 ];
                 if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active {
                     let next = match dir { 0 if page > 1 => page - 1, 1 if page < pages => page + 1, _ => page };
@@ -2024,7 +2128,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     first_item = false;
                 }
                 let bounds = rect(y);
-                let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
+                let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint, QaAction::Item);
                 if hit.focused || (hit.activated && active) {
                     let anchor = ListAnchor {
                         owner,
@@ -2101,6 +2205,7 @@ mod tests {
                                 access,
                                 online,
                                 active,
+                                None,
                             );
                             match decision {
                                 Some(UnsubscribeDecision::Cancel) => canceled = true,
@@ -2212,6 +2317,81 @@ mod tests {
                 assert!(sent.is_empty(), "control only partly or not visible");
             }
         }
+    }
+
+    #[test]
+    fn workshop_qa_focus_tracks_confirm_and_return() {
+        let mut bp = BigPicture::default();
+        let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
+        let list = Page::Workshop(target.owner, target.app, None);
+        let detail = Page::Workshop(target.owner, target.app, Some(target.item));
+        bp.workshop.bind(target.owner);
+        bp.workshop.active_tab = WorkshopTab::History;
+        bp.open(list.clone(), 1.0);
+        anchor_item(&mut bp, target.owner, target.app, target.item);
+        bp.open(detail.clone(), 2.0);
+        begin_unsubscribe(&mut bp, target, 3.0);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 360.0));
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let theme = ui::Theme::default();
+
+        for (choice, expected) in [
+            (UnsubscribeChoice::Cancel, ("workshop.confirm.cancel", "Cancel")),
+            (UnsubscribeChoice::Keep, ("workshop.confirm.keep", "Unsubscribe and keep files")),
+        ] {
+            bp.workshop.qa_frame(true);
+            bp.workshop.qa_page(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW), true);
+            let id = choice.focus_id(target);
+            bp.focus.current = Some(id);
+            let _ = ctx.run_ui(input(), |ui| {
+                bp.focus.begin(ui, None, false);
+                let (_, decision) = draw_unsubscribe_confirmation(
+                    ui, &mut bp.focus, &theme, true, pos2(10.0, 8.0), 480.0,
+                    1.0, target, AccessState::Ready, true, true, bp.workshop.qa_frame.as_mut(),
+                );
+                assert!(decision.is_none());
+            });
+            assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), id), Some(expected));
+        }
+
+        bp.back(4.0);
+        assert_eq!(bp.page(), detail);
+        let detail_id = subscription_row(target);
+        assert_eq!(bp.focus.current, Some(detail_id));
+        assert!(bp.workshop.qa_focus_codes(&bp.page(), detail_id).is_none());
+        bp.workshop.qa_frame(true);
+        bp.workshop.qa_page(target.owner, target.app, Some(target.item), true);
+        let _ = ctx.run_ui(input(), |ui| {
+            bp.focus.begin(ui, None, false);
+            let hit = bp.focus.item(ui, detail_id, screen.shrink(12.0), ui.clip_rect(), Place::Page);
+            qa_record(bp.workshop.qa_frame.as_mut(), ui, detail_id, QaAction::Unsubscribe, &hit);
+        });
+        assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), detail_id), Some(("workshop.unsubscribe", "Unsubscribe")));
+        bp.back(5.0);
+        assert_eq!(bp.page(), list);
+        let list_id = item_row_id(target.owner, target.app, target.item);
+        assert_eq!(bp.focus.current, Some(list_id));
+
+        bp.workshop.qa_frame(true);
+        bp.workshop.qa_page(target.owner, target.app, None, true);
+        let _ = ctx.run_ui(input(), |ui| {
+            bp.focus.begin(ui, None, false);
+            let hit = bp.focus.item(ui, list_id, screen.shrink(12.0), ui.clip_rect(), Place::Page);
+            qa_record(bp.workshop.qa_frame.as_mut(), ui, list_id, QaAction::Item, &hit);
+        });
+        assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), list_id), Some(("workshop.open_item", "Open item")));
+        bp.workshop.search_osk_open = true;
+        assert!(bp.workshop.qa_focus_codes(&bp.page(), list_id).is_none());
+        bp.workshop.search_osk_open = false;
+        bp.workshop.qa_frame.as_mut().unwrap().obscured = true; // OSK closed during draw.
+        assert!(bp.workshop.qa_focus_codes(&bp.page(), list_id).is_none());
+        bp.workshop.qa_frame.as_mut().unwrap().obscured = false;
+
+        bp.back(6.0);
+        assert!(bp.workshop.qa_focus_codes(&bp.page(), list_id).is_none());
+        bp.workshop.qa_frame(false);
+        assert!(bp.workshop.qa_focus_codes(&list, list_id).is_none());
     }
 
     #[test]
