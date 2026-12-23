@@ -12,7 +12,7 @@ const support = ["true", "false", "missing", "wrong-type", "not-object"];
 const classes = {
   request: ["legacy-noargs", "positional-noargs", "other"],
   loader: [...support, "error", "timeout"],
-  host: ["error"],
+  host: ["error", "queue-capacity", "access-denied", "prior-denial", "review-unavailable"],
   renderer: [...support, "error", "invalid", "timeout"],
   ui: ["loaded-true", "loaded-false", "loaded-other", "panel-true", "panel-false",
     "panel-other", "row-built", "row-layout-present"],
@@ -76,6 +76,13 @@ export function inspectPanelLog(log, key, frame) {
     } else {
       if (!current || current.gen !== gen || current.renderer) return result("ambiguous-view");
       if (stage === "renderer") {
+        // Native trace accepts support categories only after a Loader value;
+        // errors/timeouts can settle without a native result. Never combine
+        // a terminal host rejection with a positive support hint.
+        if (support.includes(kind) &&
+            (current.native !== "loader" || !support.includes(current.nativeClass))) {
+          return result("ambiguous-view");
+        }
         current.renderer = kind;
         current.renderSeq = n;
       } else {

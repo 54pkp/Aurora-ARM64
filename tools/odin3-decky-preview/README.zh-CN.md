@@ -121,3 +121,7 @@ node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/
 ### W52AF 连续只读链离线回归
 
 上面的 QA41 同一哈希归档重放现在额外输出 `linkedReadOnly`：合成无参 `get_device_config` 回执经同一个产品 `requests.js` 队列回执，原装 ConfigSection 子回调建行、原装 onClick 交给 Modal，再从归档 Modal 的首个 effect 和原装 getter wrapper 发出两个无参读取 `get_panel_calibration` / `get_panel_rate`；仅合成响应序列过桥，两个读取必须均结算后才观察 60/120 当前 attr/Hz 显示。60 与 120 是不同独立夹具，不执行模式切换；错 ID、旧队列、布尔门关闭、缺失/错型、未加载、失败/无 rate 均有负例。本节连续链回归不调用 Cancel/校准/步进/保存，不发送写请求。VM 无实机、React 布局、真实 Loader 回执；缺行根因及 P02b.05 仍 BLOCKED。同一进程的现场自然读取及 UI 证据仍须由获准的独立 QA 采集。
+
+### W52AG 原生 Host 前置拒绝的取证区分
+
+原生 opt-in 诊断现对已登记的同视图/同代次 `get_device_config`，在既有 Host 提前拒绝分支记录固定类别：`stage=host` 的 `queue-capacity`、`access-denied`、`prior-denial`、`review-unavailable`（以及原有 `error`）。这只是已经发生的本地结果，不代表 Loader 曾执行，不能推断设备不支持。未覆盖的失败或缺失回执保持未观察；旧代次、重复本地拒绝及错误后的成功提示不能组成正证。脚本的 `finding=host-error` 与 `nextCheck=verify-host-outcome` 兼容原版，`host` 字段提供实际类别；不记录原始错误字符串/参数。没有改变权限、review、RPC、setter 或产品行为，默认关闭。同次现场回执仍需另行采集，P02b.05 维持 BLOCKED。

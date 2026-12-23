@@ -2149,9 +2149,26 @@ struct ArmadaQaTrace {
     view: u64,
     count: u8,
     seq: u64,
-    pending: BTreeMap<u64, (u64, Option<&'static str>)>,
+    pending: BTreeMap<u64, (u64, Option<ArmadaQaNativeReceipt>)>,
     ui: Option<ArmadaQaUi>,
     ui_enabled: bool,
+}
+
+// Terminal errors are not successful loader results. Keep the classification
+// separate so a later renderer hint (or duplicate native receipt) cannot turn
+// a local rejection into a positive support observation.
+#[derive(Clone, Copy)]
+enum ArmadaQaNativeReceipt {
+    LoaderSupport(&'static str),
+    Failure,
+}
+
+#[derive(Clone, Copy)]
+enum ArmadaQaHostReject {
+    QueueCapacity,
+    AccessDenied,
+    PriorDenial,
+    ReviewUnavailable,
 }
 
 struct ArmadaQaUi {
@@ -2192,26 +2209,43 @@ impl ArmadaQaTrace {
 
     fn native_result(&mut self, id: u64, generation: u64, result: &Result<Value, CallError>) {
         let Some((issued, native_class)) = self.pending.get_mut(&id) else { return; };
-        if *issued != generation {
+        if *issued != generation || native_class.is_some() {
             return;
         }
-        let (stage, class) = match result {
+        let (stage, class, receipt) = match result {
             Ok(v) => {
                 let class = armada_support_class(v);
-                *native_class = Some(class);
-                ("loader", class)
+                ("loader", class, ArmadaQaNativeReceipt::LoaderSupport(class))
             }
-            Err(CallError::Loader(loader::Failure::Timeout)) => ("loader", "timeout"),
-            Err(CallError::Loader(_)) => ("loader", "error"),
-            Err(CallError::Service(_)) => ("host", "error"),
+            Err(CallError::Loader(loader::Failure::Timeout)) => ("loader", "timeout", ArmadaQaNativeReceipt::Failure),
+            Err(CallError::Loader(_)) => ("loader", "error", ArmadaQaNativeReceipt::Failure),
+            Err(CallError::Service(_)) => ("host", "error", ArmadaQaNativeReceipt::Failure),
         };
+        *native_class = Some(receipt);
         self.record(id, generation, stage, class);
+    }
+
+    fn host_reject(&mut self, id: u64, generation: u64, reason: ArmadaQaHostReject) {
+        let Some((issued, native_class)) = self.pending.get_mut(&id) else { return; };
+        if *issued != generation || native_class.is_some() {
+            return;
+        }
+        *native_class = Some(ArmadaQaNativeReceipt::Failure);
+        let class = match reason {
+            ArmadaQaHostReject::QueueCapacity => "queue-capacity",
+            ArmadaQaHostReject::AccessDenied => "access-denied",
+            ArmadaQaHostReject::PriorDenial => "prior-denial",
+            ArmadaQaHostReject::ReviewUnavailable => "review-unavailable",
+        };
+        // Record only an actual rejection at its existing host branch, never
+        // imply execution in Loader or copy a localized reply/error string.
+        self.record(id, generation, "host", class);
     }
 
     fn renderer_result(&mut self, msg: &Value, generation: u64) {
         let Some(id) = msg["id"].as_u64() else { return; };
         let Some(&(issued, native_class)) = self.pending.get(&id) else { return; };
-        let saw_loader = native_class.is_some();
+        let saw_loader = matches!(native_class, Some(ArmadaQaNativeReceipt::LoaderSupport(_)));
         if issued != generation {
             return;
         }
@@ -2228,7 +2262,7 @@ impl ArmadaQaTrace {
         };
         self.pending.remove(&id);
         if self.ui.as_ref().is_some_and(|ui| ui.id == id && ui.generation == generation) {
-            if native_class == Some("true") && class == "true" {
+            if matches!(native_class, Some(ArmadaQaNativeReceipt::LoaderSupport("true"))) && class == "true" {
                 if let Some(ui) = self.ui.as_mut() { ui.settled = true; }
             } else {
                 self.ui = None;
@@ -2262,6 +2296,12 @@ impl ArmadaQaTrace {
     fn clear_context(&mut self) {
         self.pending.clear();
         self.ui = None;
+    }
+}
+
+fn armada_qa_host_reject(trace: &mut Option<ArmadaQaTrace>, id: u64, generation: u64, reason: ArmadaQaHostReject) {
+    if let Some(trace) = trace.as_mut() {
+        trace.host_reject(id, generation, reason);
     }
 }
 
@@ -5478,6 +5518,7 @@ async fn serve<'a>(
                             continue;
                         };
                         if calls.len()>=PENDING{
+                            armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::QueueCapacity);
                             reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                             continue;
                         }
@@ -5555,7 +5596,10 @@ async fn serve<'a>(
                             s.access(&req.method, &req.args)
                         };
                         match access{
-                            Access::Denied=>reply(write,id,Err(t!("Permission denied"))).await?,
+                            Access::Denied=>{
+                                armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::AccessDenied);
+                                reply(write,id,Err(t!("Permission denied"))).await?;
+                            },
                             Access::Allow=>{
                                 next_call+=1;
                                 call_ids.insert(id,next_call);
@@ -5569,6 +5613,7 @@ async fn serve<'a>(
                                     call_gens.insert(next_call,fence.generation());
                                     calls.insert(next_call,rpc(s,req,Approval::Automatic,plugin,&info));
                                 } else if calls.len()+approvals.pending_len()>=PENDING {
+                                    armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::QueueCapacity);
                                     reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                                 } else {
                                     let (seq,approval)=requests.next_approval();
@@ -5597,6 +5642,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                                 if requests.is_denied(&req.method,&req.args){
+                                    armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::PriorDenial);
                                     reply(write,id,Err(t!("Not approved"))).await?;
                                     continue;
                                 }
@@ -5633,10 +5679,12 @@ async fn serve<'a>(
                                     continue;
                                 }
                                 let Some(pretty)=reviewable(&req.args) else{
+                                    armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::ReviewUnavailable);
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
                                 };
                                 if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                                    armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::QueueCapacity);
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
                                 }
@@ -5691,6 +5739,7 @@ async fn serve<'a>(
                                     }
                                     client.post(Notice::Ask(review))?;
                                 }else{
+                                    armada_qa_host_reject(&mut armada_trace, id, fence.generation(), ArmadaQaHostReject::ReviewUnavailable);
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
                                 }
                             }
@@ -6162,6 +6211,30 @@ mod tests {
         ] {
             assert_eq!(armada_support_class(&value), expected);
         }
+    }
+
+    #[test]
+    fn p02b05_qa_records_host_rejection_once_without_loader_support() {
+        let mut trace = Some(ArmadaQaTrace { view: 1, count: 0, seq: 0, pending: BTreeMap::new(), ui: None, ui_enabled: true });
+        let req = Request { id: 1, method: "get_device_config".into(),
+            args: Vec::new(), target: RequestTarget::Loader };
+        trace.as_mut().unwrap().request(&req, 2);
+        armada_qa_host_reject(&mut trace, 1, 3, ArmadaQaHostReject::AccessDenied);
+        armada_qa_host_reject(&mut trace, 99, 2, ArmadaQaHostReject::AccessDenied);
+        assert_eq!(trace.as_ref().unwrap().seq, 1);
+        armada_qa_host_reject(&mut trace, 1, 2, ArmadaQaHostReject::AccessDenied);
+        armada_qa_host_reject(&mut trace, 1, 2, ArmadaQaHostReject::PriorDenial);
+        let trace = trace.as_mut().unwrap();
+        trace.native_result(1, 2, &Ok(json!({"panelCalibrationSupported":true})));
+        trace.renderer_result(&json!({"id":1,"class":"true"}), 2);
+        trace.ui_result(&json!({"id":1,"class":"loaded-true"}), 2);
+        assert_eq!(trace.seq, 2);
+        assert!(matches!(trace.pending.get(&1).copied(), Some((2, Some(ArmadaQaNativeReceipt::Failure)))));
+        trace.renderer_result(&json!({"id":1,"class":"error"}), 2);
+        trace.renderer_result(&json!({"id":1,"class":"error"}), 2);
+        assert_eq!(trace.seq, 3);
+        assert!(trace.pending.is_empty());
+        assert!(trace.ui.is_none());
     }
 
     #[test]

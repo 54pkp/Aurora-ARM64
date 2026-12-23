@@ -142,3 +142,19 @@ test("W52AD routes stock UI only after independent same-view state and row evide
   assert.equal(classify({ row: false }), "inspect-stock-row-render-focus");
   assert.equal(classify({}), undefined);
 });
+
+test("W52AG separates actual host admission rejections from unobserved Loader receipts", () => {
+  for (const kind of ["queue-capacity", "access-denied", "prior-denial", "review-unavailable"]) {
+    const blocked = run(request, record(2, "host", kind), record(3, "renderer", "error"));
+    const diagnosis = inspectPanelLog(blocked, key);
+    assert.equal(diagnosis.finding, "host-error");
+    assert.equal(diagnosis.host, kind);
+    assert.equal(diagnosis.loader, null);
+    assert.equal(diagnosis.nextCheck, "verify-host-outcome");
+    assert.equal(inspectPanelLog(run(request, record(2, "host", kind), renderer), key).finding, "ambiguous-view");
+  }
+  assert.equal(inspectPanelLog(run(request, record(2, "renderer", "error")), key).finding, "loader-unobserved");
+  assert.equal(inspectPanelLog(run(request, record(2, "renderer", "true")), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, record(2, "loader", "timeout"), renderer), key).finding, "ambiguous-view");
+  assert.equal(inspectPanelLog(run(request, record(2, "host", "arbitrary-error-text")), key).finding, "ambiguous-view");
+});
