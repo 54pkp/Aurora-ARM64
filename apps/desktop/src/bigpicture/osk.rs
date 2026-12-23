@@ -106,6 +106,18 @@ enum SteamExtraPage {
 }
 
 impl SteamExtraPage {
+    fn entry_id(self) -> Id {
+        if self == Self::Symbols {
+            Id::unique("bp-steam-osk-symbols-entry")
+        } else {
+            Id::unique("bp-osk-emoji-tab")
+        }
+    }
+
+    fn done_id(self) -> Id {
+        Id::unique(("bp-steam-osk-extra-done", self))
+    }
+
     fn tab_id(self) -> Id {
         Id::unique(("bp-steam-osk-tab", self))
     }
@@ -183,6 +195,7 @@ pub struct OskState {
     pub symbols: bool,
     pub emoji_mode: bool,
     steam_extra_page: SteamExtraPage,
+    steam_extra_entry: Option<Id>,
     pub theme_preset: OskThemePreset,
     prefs: OskPreferences,
     prefs_initialized: bool,
@@ -244,6 +257,7 @@ impl Default for OskState {
             symbols: false,
             emoji_mode: false,
             steam_extra_page: SteamExtraPage::Keyboard,
+            steam_extra_entry: None,
             theme_preset: OskThemePreset::default(),
             prefs: OskPreferences::default(),
             prefs_initialized: false,
@@ -426,19 +440,29 @@ impl OskState {
         if self.steam_extra_page == page {
             return;
         }
+        let focus = if page == SteamExtraPage::Keyboard {
+            self.steam_extra_entry.take().unwrap_or_else(|| SteamExtraPage::Emoji.entry_id())
+        } else {
+            if self.steam_extra_page == SteamExtraPage::Keyboard {
+                self.steam_extra_entry = Some(page.entry_id());
+            }
+            page.tab_id()
+        };
         self.steam_extra_page = page;
         self.reset_preedit_keys();
         self.cancel_confirm();
-        self.focus.current = Some(if page == SteamExtraPage::Keyboard {
-            Id::unique("bp-osk-emoji-tab")
-        } else {
-            page.tab_id()
-        });
-        self.focus.by_pointer = false;
+        // An old page's navigation rectangles and pressed controls no
+        // longer describe the keys now visible to this editor.
+        self.last_caps.clear();
+        self.focus = Focus::default();
+        self.focus.current = Some(focus);
     }
 
     fn reset_edit_state(&mut self) {
-        self.steam_extra_page = SteamExtraPage::Keyboard;
+        if self.steam_extra_page != SteamExtraPage::Keyboard {
+            self.set_steam_extra_page(SteamExtraPage::Keyboard);
+            self.focus.current = None;
+        }
         self.cancel_preedit();
         self.selected_all = false;
     }
@@ -1799,6 +1823,21 @@ fn steam_osk_cells(left: f32, y: f32, width: f32, height: f32, gap: f32,
     }).collect()
 }
 
+// Add a direct entry only by sharing Space's spare width. The existing
+// Emoji -> Symbols tab stays reachable on narrower panels.
+fn steam_symbols_entry_cells(space: Rect, gap: f32, peer_width: f32) -> Option<(Rect, Rect)> {
+    let min = paint::MIN_HIT_TARGET_PX;
+    let available = space.width() - gap - min;
+    if space.height() < min || available < min {
+        return None;
+    }
+    let cut = space.left() + peer_width.clamp(min, available);
+    Some((
+        Rect::from_min_max(space.min, pos2(cut, space.bottom())),
+        Rect::from_min_max(pos2(cut + gap, space.top()), space.max),
+    ))
+}
+
 fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f32, f32) {
     let scale_mul = state.prefs.scale_factor();
     let eff_s = s * scale_mul;
@@ -2068,8 +2107,10 @@ pub fn draw_overlay(
     }
     state.sync_prefs(ui.ctx());
     let steam_extra_pages = state.steam_extra_pages(ui.ctx());
-    if !steam_extra_pages {
+    if !steam_extra_pages && state.steam_extra_page != SteamExtraPage::Keyboard {
         state.set_steam_extra_page(SteamExtraPage::Keyboard);
+        // A preset/IME mode change is not a user return to the old rail.
+        state.focus.current = None;
     }
     let steam_skin = is_steam_skin(ui.ctx());
     if steam_skin && (!screen.min.x.is_finite() || !screen.min.y.is_finite()
@@ -2170,7 +2211,10 @@ pub fn draw_overlay(
     // Also protect the very first letter. A can begin a hold without
     // emitting a character until release, so there may be no operation yet.
     let editing = state.pinyin_enabled && (input.x || input.lb || input.rb || input.confirm);
-    let block_trigger = editing || (state.pinyin_enabled && input.y) || (state.local_draft && input.x)
+    let extra_page_edit = state.steam_extra_page != SteamExtraPage::Keyboard
+        && (input.dir.is_some() || input.x || input.y || input.lb || input.rb);
+    let block_trigger = editing || extra_page_edit || (state.pinyin_enabled && input.y)
+        || (state.local_draft && input.x)
         || (state.cancel_owner && (input.dir.is_some() || input.confirm || input.lt || input.l3 || input.lb || input.rb || input.y));
     let shortcut = if input.rt && !block_trigger {
         Some(OverlayAction::Submit)
@@ -2502,7 +2546,7 @@ fn draw_panel(
     let first_key_row_y = y;
     let home_id = if in_steam_extra {
         // Keep the same four body rows, dock and bottom editing keys as QWERTY.
-        let tabs = row(y, key_h, &[1.0; 3], &[]);
+        let tabs = row(y, key_h, &[1.0; 4], &[]);
         for (i, (page, label)) in [
             (SteamExtraPage::Symbols, "123"),
             (SteamExtraPage::Emoji, t!("Emoji")),
@@ -2513,6 +2557,12 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 0usize, 13usize)), tabs[2], t!("Delete"), None, Some("X"),
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Backspace), None, None,
+        );
+        // Submit through the same owner path as the main keyboard, with
+        // a page-specific touch ID so a press cannot migrate between tabs.
+        push_cap(
+            extra_page.done_id(), tabs[3], go_label, None, Some("R2"),
+            CapStyle::Modifier, KeyOp::Action(OverlayAction::Submit), None, None,
         );
         y += key_h + gap;
         for ri in 0..3 {
@@ -2710,7 +2760,7 @@ fn draw_panel(
         None,
     );
     push_cap(
-        Id::unique("bp-osk-emoji-tab"),
+        SteamExtraPage::Emoji.entry_id(),
         x4[2],
         if in_steam_extra { "ABC" } else { t!("Emoji") },
         None,
@@ -2722,9 +2772,19 @@ fn draw_panel(
         None,
         None,
     );
+    let mut space = x4[3];
+    if steam_extra_pages && !in_steam_extra
+        && let Some((symbols, remaining)) = steam_symbols_entry_cells(space, gap_x, x4[2].width())
+    {
+        push_cap(
+            SteamExtraPage::Symbols.entry_id(), symbols, "123", None, None,
+            CapStyle::Modifier, KeyOp::SteamPage(SteamExtraPage::Symbols), None, None,
+        );
+        space = remaining;
+    }
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 2usize)),
-        x4[3],
+        space,
         commit_label.unwrap_or_else(|| t!("Space")),
         None,
         Some("Y"),
@@ -3166,6 +3226,14 @@ fn draw_panel(
         state.focus.current = Some(target);
         state.focus.by_pointer = false;
     }
+    let symbols_entry = SteamExtraPage::Symbols.entry_id();
+    let emoji_entry = SteamExtraPage::Emoji.entry_id();
+    if state.focus.current == Some(symbols_entry)
+        && !state.focus.exists(symbols_entry) && state.focus.exists(emoji_entry)
+    {
+        state.focus.current = Some(emoji_entry);
+        state.focus.by_pointer = false;
+    }
     let fallback = candidate_fallback.unwrap_or(home_id);
     state.last_caps.clear();
     state.last_caps.extend(caps.iter().map(|c| (c.id, c.rect)));
@@ -3207,7 +3275,14 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
-    let protect_edit = draft || pinyin_enabled;
+    // A touch on an editing key will commit on release, not on down.
+    // Do not let a simultaneous trigger submit the pre-edit draft.
+    if in_steam_extra && shortcut == Some(OverlayAction::Submit)
+        && pointer_down_cap.is_some_and(|id| id != extra_page.done_id())
+    {
+        shortcut = None;
+    }
+    let protect_edit = draft || pinyin_enabled || in_steam_extra;
     if protect_edit && !composing {
         prioritize_draft_edit(&mut shortcut, &mut operations);
     } else if protect_edit && matches!(shortcut, Some(OverlayAction::Submit | OverlayAction::Char(' ')))
@@ -5976,6 +6051,112 @@ mod tests {
     }
 
     #[test]
+    fn w52ac_steam_extra_pages_return_to_the_entry_not_to_done() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..OskState::local_draft() };
+        let owner = Id::unique("extra-page-entry-owner");
+        state.sync_target(owner, "draft");
+        let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+        let confirm = || OskInput { confirm: true, ..Default::default() };
+        assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
+
+        let hit = |id| state.last_caps.iter().find(|(cap, _)| *cap == id).unwrap().1;
+        let symbols = hit(Symbols.entry_id());
+        let space = hit(Id::unique(("bp-osk-k", 4usize, 2usize)));
+        assert!(hit(Emoji.entry_id()).right() < symbols.left() && symbols.right() < space.left());
+        assert!(symbols.width() >= paint::MIN_HIT_TARGET_PX && space.width() >= paint::MIN_HIT_TARGET_PX);
+
+        state.focus.current = Some(Symbols.entry_id());
+        assert!(render(&mut state, 1.1, OskInput { confirm: true, rt: true, ..Default::default() }).is_empty());
+        assert_eq!((state.steam_extra_page, state.focus.current), (Symbols, Some(Symbols.tab_id())));
+        assert!(state.last_caps.is_empty());
+        assert_no_pending_input(&state);
+
+        assert!(render(&mut state, 1.2, OskInput::default()).is_empty());
+        state.focus.current = Some(Emoji.tab_id());
+        assert!(render(&mut state, 1.3, confirm()).is_empty());
+        assert_eq!((state.steam_extra_page, state.focus.current), (Emoji, Some(Emoji.tab_id())));
+        assert!(render(&mut state, 1.4, OskInput::default()).is_empty());
+        assert!(state.focus.exists(Emoji.done_id()));
+        assert!(!state.focus.exists(Symbols.done_id()));
+        state.focus.current = Some(Emoji.done_id());
+        assert!(render(&mut state, 1.5, OskInput { back: true, rt: true, ..Default::default() }).is_empty());
+        assert_eq!((state.steam_extra_page, state.focus.current), (Keyboard, Some(Symbols.entry_id())));
+        assert!(render(&mut state, 1.6, OskInput::default()).is_empty());
+        assert_eq!(state.focus.current, Some(Symbols.entry_id()));
+        assert_eq!((state.active_target, state.caret), (Some(owner), 5));
+    }
+
+    #[test]
+    fn w52ac_steam_extra_page_touch_edit_precedes_one_shot_done() {
+        use SteamExtraPage::{Emoji, Symbols};
+
+        for (page, ch) in [(Symbols, STEAM_SYMBOL_KEYS[0][0]), (Emoji, STEAM_EMOJI_KEYS[0][0].0)] {
+            let ctx = m5_steam_context();
+            let mut state = OskState { instant_menus: true, nav_sounds: false, ..Default::default() };
+            state.set_steam_extra_page(page);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut frame = |at, events, input| {
+                let mut actions = Vec::new();
+                let mut pending = Some(input);
+                ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(at), events, ..Default::default() },
+                    |ui| {
+                        if let Some(input) = pending.take() {
+                            actions = draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, at, "Done", input);
+                        }
+                    },
+                ).textures_delta.clear();
+                actions
+            };
+            let rt = || OskInput { rt: true, ..Default::default() };
+            assert!(frame(1.0, vec![], OskInput::default()).is_empty());
+            assert_eq!(frame(1.1, vec![], OskInput { x: true, rt: true, ..Default::default() }), [OverlayAction::Backspace]);
+
+            let key = ctx.read_response(page.key_id(0, 0)).expect("visible symbol/emoji").rect.center();
+            let done = ctx.read_response(page.done_id()).expect("visible Done").rect.center();
+            let touch = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }];
+            assert!(frame(1.2, touch(key, true), rt()).is_empty());
+            assert_eq!(frame(1.3, touch(key, false), rt()), [OverlayAction::Char(ch)]);
+            assert!(frame(1.4, touch(done, true), OskInput::default()).is_empty());
+            assert_eq!(frame(1.5, touch(done, false), rt()), [OverlayAction::Submit]);
+            assert!(frame(1.6, vec![], OskInput::default()).is_empty());
+            assert!(frame(1.7, touch(done, true), OskInput::default()).is_empty());
+            assert_eq!(frame(1.8, touch(done, false), OskInput::default()), [OverlayAction::Submit]);
+        }
+    }
+
+    #[test]
+    fn w52ac_steam_symbol_entry_respects_touch_floor_and_legacy_skin() {
+        use SteamExtraPage::{Emoji, Symbols};
+
+        let floor = paint::MIN_HIT_TARGET_PX;
+        let gap = 3.0;
+        let area = |width| Rect::from_min_size(pos2(10.0, 25.0), vec2(width, floor));
+        assert!(steam_symbols_entry_cells(area(2.0 * floor + gap - 0.5), gap, 80.0).is_none());
+        for width in [2.0 * floor + gap, 180.0, 460.0] {
+            let (symbol, space) = steam_symbols_entry_cells(area(width), gap, 80.0).unwrap();
+            assert!(symbol.width() >= floor && space.width() >= floor);
+            assert_eq!(space.left() - symbol.right(), gap);
+        }
+
+        let ctx = egui::Context::default();
+        let mut legacy = OskState { instant_menus: true, ..Default::default() };
+        assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.0, OskInput::default(), true).is_empty());
+        assert!(!legacy.focus.exists(Symbols.entry_id()));
+        legacy.focus.current = Some(Emoji.entry_id());
+        assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.1, OskInput { confirm: true, ..Default::default() }, true).is_empty());
+        assert!(legacy.emoji_mode);
+        assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.2, OskInput::default(), true).is_empty());
+        assert!(legacy.focus.exists(Id::unique(("bp-osk-emoji", 0usize, 0usize))));
+        assert!(!legacy.focus.exists(Emoji.done_id()));
+    }
+
+    #[test]
     fn steam_extra_pages_do_not_replace_aurora_or_pinyin_and_retire_on_new_owner() {
         use SteamExtraPage::{Emoji, Keyboard};
         let ctx = m5_steam_context();
@@ -5996,6 +6177,8 @@ mod tests {
         assert!((1usize..=7).any(|i| state.focus.exists(Id::unique(("bp-osk-pinyin", i)))),
             "pinyin candidate row must be the focusable surface after pinyin wins");
         assert!(!state.focus.exists(Emoji.tab_id()));
+        assert!(!state.focus.exists(Emoji.done_id()));
+        assert!(!state.focus.exists(SteamExtraPage::Symbols.entry_id()));
     }
 
     #[test]
