@@ -258,6 +258,9 @@ async fn community_page(
                 if r.url().host_str() != Some("steamcommunity.com") || login_redirect {
                     return Err("Steam web sign-in required".into());
                 }
+                if let Some(page) = quote.as_deref_mut() {
+                    page.require_expected_endpoint(url, r.url())?;
+                }
                 r.text().await
             }
             Err(e) => Err(e),
@@ -1015,6 +1018,23 @@ struct WalletQuotePage {
 impl WalletQuotePage {
     fn new(attempt: u64) -> Self {
         Self { attempt, evidence: WalletPageEvidence::default() }
+    }
+
+    // A successful Community response alone does not prove it came from the
+    // requested listing or home page. Keep this check quote-local, before
+    // either wallet or listing-book extraction from the response body.
+    fn require_expected_endpoint(&mut self, requested: &str, received: &reqwest::Url) -> Result<(), String> {
+        let path_matches = requested.strip_prefix(COMMUNITY).is_some_and(|path|
+            received.path() == path || (path == "/market/" && received.path() == "/market"));
+        if received.scheme() == "https" && received.host_str() == Some("steamcommunity.com")
+            && received.port().is_none() && received.username().is_empty() && received.password().is_none()
+            && received.query().is_none() && received.fragment().is_none() && path_matches
+        {
+            return Ok(());
+        }
+        // Report the class, never a URL, account identifier, or item name.
+        self.evidence.validation_code = Some("quote.page_endpoint_mismatch");
+        Err("Steam market quote response used a different endpoint".into())
     }
 
     fn read_rates(&mut self, body: &str) -> Option<WalletRates> {
@@ -2629,6 +2649,31 @@ mod tests {
             assert_eq!(names.len(), 2);
             assert!(names.contains(&"steamLoginSecure"));
             assert!(names.contains(&"sessionid"));
+        }
+
+        // Bind each page to its own route even when Community returns 200.
+        // The same official home route may canonicalize its trailing slash.
+        let listing = super::listing_url(440, "fixture item + \u{661f}");
+        let home = format!("{}/market/", super::COMMUNITY);
+        let mut page = super::WalletQuotePage::new(1);
+        for (requested, received) in [
+            (listing.as_str(), listing.clone()),
+            (home.as_str(), home.clone()),
+            (home.as_str(), format!("{}/market", super::COMMUNITY)),
+        ] {
+            assert!(page.require_expected_endpoint(requested, &reqwest::Url::parse(&received).unwrap()).is_ok());
+        }
+        for (requested, received) in [
+            (listing.as_str(), home.clone()),
+            (home.as_str(), listing.clone()),
+            (listing.as_str(), super::listing_url(570, "fixture item + \u{661f}")),
+            (listing.as_str(), super::listing_url(440, "other fixture item")),
+            (listing.as_str(), format!("{listing}?currency=1")),
+            (home.as_str(), home.replace("https:", "http:")),
+            (home.as_str(), home.replace("steamcommunity.com", "store.steampowered.com")),
+        ] {
+            assert!(page.require_expected_endpoint(requested, &reqwest::Url::parse(&received).unwrap()).is_err());
+            assert_eq!(page.evidence.validation_code, Some("quote.page_endpoint_mismatch"));
         }
 
         // A web context and two successful, non-login responses aren't fee evidence.
