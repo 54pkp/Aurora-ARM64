@@ -377,7 +377,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L08.08 | 移除选定任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.09 | 保留其他等待任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.10 | 有效载荷续传 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `<300 MB` 免费沙盒样本 `1281930 tModLoader`（197.5 MB）：下载中手动暂停 4.6s 网络归零，恢复后直接续传完成（207 MB、`appmanifest_1281930.acf StateFlags=4`）无重下，`VDF_OK` |
-| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 |
+| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 · 2026-12-23 qa-dsh21 严格预检 BLOCKED：nft 1.1.6/iptables 1.8.11 存在但 armada 无 CAP_NET_ADMIN（CapEff=0）、sudo -n 需密码、systemd-run --system 需交互认证、用户 AmbientCapabilities=CAP_NET_ADMIN rc=218/CAPABILITIES，无已核实独立 root 回滚；未施阻/未热切/未下载 |
 | L08.12 | 网络与磁盘速率区分 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `1281930 tModLoader` 下载中清晰区分磁盘预分配阶段与网络传输速率，暂停 4.6s 时网络归零与磁盘状态解耦 |
 | L08.13 | 重开恢复队列 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | L08.14 | 退出提示取消 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机在活跃下载 `1281930`（`3151 KB/s`）时打开电源操作触发红框警示弹窗，默认焦落 `取消`，按 `A` 取消后下载未中断并持续以 `2177–5180 KB/s` 续传 |
