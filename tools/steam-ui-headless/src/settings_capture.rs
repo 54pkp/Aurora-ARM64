@@ -719,9 +719,10 @@ mod tests {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             capture.paint(ui.painter(), screen, Lang::English);
         });
+        out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.
         let text: Vec<_> = out
             .shapes
             .iter()
