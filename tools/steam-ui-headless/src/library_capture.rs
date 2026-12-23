@@ -4,16 +4,57 @@ use crate::{
     scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph, snapshot_scale},
     steam_skin::SpPalette,
 };
-use egui::{Align2, Color32, FontFamily, FontId, Mesh, Painter, Rect, pos2, vec2};
+use egui::{Align2, Color32, FontFamily, FontId, Mesh, Painter, Rect, pos2, text::{LayoutJob, TextFormat}, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::error::Error;
 
 pub(crate) const GRID: [u32; 12] =
     [553420, 3405340, 70300, 210970, 460950, 736260, 551730, 653530, 3447040, 4017880, 775500, 1799840];
-const TABS: [&str; 7] = [
-    "Great On Deck", "All Games", "Installed", "Favorites", "Collections", "Non-Steam", "Soundtracks",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Category {
+    SteamOsCompatible,
+    AllGames,
+    Installed,
+    Favorites,
+    Collections,
+    NonSteam,
+    Soundtracks,
+}
+
+// This capture's first tab is SteamOS compatibility, not Great On Deck.
+// Count slots follow the same explicit identities as the localized rail.
+const TABS: [Category; 7] = [Category::SteamOsCompatible, Category::AllGames,
+    Category::Installed, Category::Favorites, Category::Collections, Category::NonSteam,
+    Category::Soundtracks];
+
+impl Category {
+    fn label(self, lang: Lang) -> String {
+        // Exact public LibraryTab_* values in steamui_schinese-json.js and
+        // the captured tab DOM; do not substitute Aurora's generic labels.
+        if lang == Lang::SimplifiedChinese {
+            return match self {
+                Self::SteamOsCompatible => "\u{517c}\u{5bb9} SteamOS",
+                Self::AllGames => "\u{6240}\u{6709}\u{6e38}\u{620f}",
+                Self::Installed => "\u{5df2}\u{5b89}\u{88c5}",
+                Self::Favorites => "\u{6536}\u{85cf}",
+                Self::Collections => "\u{5408}\u{96c6}",
+                Self::NonSteam => "\u{975e} Steam",
+                Self::Soundtracks => "\u{539f}\u{58f0}\u{97f3}\u{8f68}",
+            }.into();
+        }
+        tr_for_language(lang, match self {
+            Self::SteamOsCompatible => "SteamOS Compatible",
+            Self::AllGames => "All Games",
+            Self::Installed => "Installed",
+            Self::Favorites => "Favorites",
+            Self::Collections => "Collections",
+            Self::NonSteam => "Non-Steam",
+            Self::Soundtracks => "Soundtracks",
+        }).into()
+    }
+}
 // Capture DOM geometry, not measured from image-diff fitting. Count slots stay
 // reserved even when their values were not staged.
 const TAB_RECT: [[f32; 4]; 7] = [
@@ -124,6 +165,8 @@ struct StagedLibraryState {
     focused_appid: u32,
     grid_appids: [u32; 12],
     #[serde(default)]
+    count_categories: Option<[Category; 7]>,
+    #[serde(default)]
     counts: [Option<u32>; 7],
     #[serde(default)]
     recent_dates: [Option<RecentDate>; 12],
@@ -146,6 +189,10 @@ impl LibraryCapture {
             || !matches_grid(&state.locale, &state.grid_appids)
             || state.tab != "installed" || state.sort != "recent"
             || state.focused_appid != GRID[0]
+            // Reject values assigned to unverified category order (notably
+            // historical GreatOnDeck vs captured SteamOS compatibility).
+            || state.count_categories.is_some_and(|categories| categories != TABS)
+            || (state.counts.iter().any(Option::is_some) && state.count_categories != Some(TABS))
             || state.counts.iter().flatten().any(|&n| n > 1_000_000)
             || state.counts[2].is_some_and(|n| n < GRID.len() as u32)
             || state.recent_dates.iter().flatten().any(|d| !d.valid())
@@ -172,6 +219,34 @@ fn rect(screen: Rect, s: f32, [x,y,w,h]: [f32;4]) -> Rect {
     Rect::from_min_size(screen.min + vec2(x*s,y*s),vec2(w*s,h*s))
 }
 
+fn paint_tracked_text(p: &Painter, bounds: Rect, label: &str, font: FontId, tracking: f32, ink: Color32) {
+    let mut job = LayoutJob::default();
+    job.append(label, 0., TextFormat { font_id: font, color: ink,
+        extra_letter_spacing: tracking, ..Default::default() });
+    let galley = p.layout_job(job);
+    let origin = Align2::LEFT_CENTER.anchor_size(bounds.left_center(), galley.size()).min;
+    p.with_clip_rect(bounds.intersect(p.clip_rect())).galley(origin, galley, ink);
+}
+
+fn recent_rule_rect(screen: Rect, s: f32) -> Rect {
+    // AppGridSectionHeader is [12,102,1329.5,38.5], label [38,112,28,18.5].
+    // Public CSS Rule: margin-inline-start 10px, flex-grow 1, height 1px,
+    // align-self center. Captured rule is visible at physical rows 171-172.
+    rect(screen, s, [76., 120.75, 1265.5, 1.])
+}
+
+fn recent_rule_mesh(bounds: Rect) -> Mesh {
+    let mut mesh = Mesh::default();
+    let start = Color32::from_rgba_unmultiplied(126, 102, 102, 51);
+    mesh.colored_vertex(bounds.left_top(), start);
+    mesh.colored_vertex(bounds.right_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(bounds.right_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(bounds.left_bottom(), start);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
 pub(crate) fn paint_rail(p: &Painter, screen: Rect, canvas: CaptureCanvas, lang: Lang, state: LibraryCapture) {
     let s = snapshot_scale(canvas);
     let bold = FontId::new(12. * s, FontFamily::Name("bold".into()));
@@ -179,24 +254,27 @@ pub(crate) fn paint_rail(p: &Painter, screen: Rect, canvas: CaptureCanvas, lang:
     for (bounds,key) in [([38.,58.5,27.,20.5],"F6"),([1289.5,58.5,26.,20.5],"F7")] {
         paint_glyph(p,rect(screen,s,bounds),SteamGlyph::KeyCap(key),GlyphFamily::Keyboard,GlyphStyle::FooterLight,s);
     }
-    for (i,key) in TABS.iter().enumerate() {
+    for (i,category) in TABS.into_iter().enumerate() {
         let pill = rect(screen,s,TAB_RECT[i]);
         if i == 2 {
             p.rect_filled(pill, (pill.height()/2.).round() as u8, SpPalette::SURFACE_TRANSLUCENT_15);
         }
         let label = rect(screen,s,LABEL_RECT[i]);
         let ink = if i == 2 { Color32::WHITE } else { Color32::from_rgb(220,222,223) };
-        p.with_clip_rect(label.intersect(pill).intersect(p.clip_rect())).text(label.left_center(), Align2::LEFT_CENTER,
-            tr_for_language(lang,key).to_uppercase(),bold.clone(),ink);
+        // The source applies uppercase and .5 CSS px tracking to tab text.
+        // Semantic labels above are preserved before CSS casing is applied.
+        paint_tracked_text(&p.with_clip_rect(pill.intersect(p.clip_rect())), label,
+            &category.label(lang).to_uppercase(), bold.clone(), 0.5 * s, ink);
         if let Some(count) = state.counts[i] {
             let slot = rect(screen,s,COUNT_RECT[i]);
-            p.with_clip_rect(slot.intersect(pill).intersect(p.clip_rect())).text(slot.left_center(),Align2::LEFT_CENTER,
-                count.to_string(),bold.clone(),Color32::from_rgb(139,146,154));
+            paint_tracked_text(&p.with_clip_rect(pill.intersect(p.clip_rect())), slot,
+                &count.to_string(), bold.clone(), 0.5 * s, Color32::from_rgb(139,146,154));
         }
     }
-    let recent = rect(screen,s,[38.,112.,1277.5,18.5]);
-    p.text(recent.left_center(),Align2::LEFT_CENTER,tr_for_language(lang,"Recent"),
-        FontId::proportional(12.*s),Color32::from_white_alpha(153));
+    let recent = rect(screen,s,[38.,112.,28.,18.5]);
+    paint_tracked_text(p, recent, &tr_for_language(lang, "Recent").to_uppercase(),
+        FontId::proportional(12. * s), 2. * s, Color32::from_white_alpha(153));
+    p.add(recent_rule_mesh(recent_rule_rect(screen, s)));
 }
 
 pub(crate) fn paint_date(p: &Painter, date_rect: Rect, index: usize, s: f32, lang: Lang, state: LibraryCapture) {
@@ -312,6 +390,10 @@ mod tests {
     fn verified_state_is_exact_grid_focus_and_sanitized() {
         let mut v=sample();
         v["counts"]=serde_json::json!([null,100,42,null,null,null,null]);
+        assert!(read(&v).is_err(), "counts require category identities");
+        v["count_categories"]=serde_json::json!(["great_on_deck","all_games","installed","favorites","collections","non_steam","soundtracks"]);
+        assert!(read(&v).is_err(), "Deck count does not belong in SteamOS tab");
+        v["count_categories"]=serde_json::json!(["steam_os_compatible","all_games","installed","favorites","collections","non_steam","soundtracks"]);
         v["recent_dates"]=serde_json::json!([{"kind":"calendar","month":2,"day":29},
             null,null,null,null,null,null,null,null,null,null,null]);
         v["focused_badges"]=serde_json::json!(["installed","deck_verified"]);
@@ -339,6 +421,22 @@ mod tests {
         v["account"]=serde_json::json!("not allowed");
         assert!(read(&v).is_err());
     }
+    #[test]
+    fn captured_semantic_categories_and_recent_rule_match_source() {
+        assert_eq!(TABS.map(|tab| tab.label(Lang::SimplifiedChinese)), [
+            "\u{517c}\u{5bb9} SteamOS", "\u{6240}\u{6709}\u{6e38}\u{620f}", "\u{5df2}\u{5b89}\u{88c5}",
+            "\u{6536}\u{85cf}", "\u{5408}\u{96c6}", "\u{975e} Steam", "\u{539f}\u{58f0}\u{97f3}\u{8f68}",
+        ].map(str::to_owned));
+        let screen = Rect::from_min_size(pos2(0.,0.), vec2(1353.5,761.5));
+        let rule = recent_rule_rect(screen, 1.);
+        assert_eq!(rule, Rect::from_min_size(pos2(76.,120.75),vec2(1265.5,1.)));
+        let mesh = recent_rule_mesh(rule);
+        assert!(mesh.is_valid());
+        assert_eq!(mesh.vertices[0].color, Color32::from_rgba_unmultiplied(126,102,102,51));
+        assert_eq!(mesh.vertices[1].color, Color32::TRANSPARENT);
+        assert_eq!(mesh.vertices[2].pos, rule.right_bottom());
+    }
+
     #[test]
     fn captured_structure_reserves_categories_and_keeps_the_focus_badge_inset() {
         for i in 0..7 {

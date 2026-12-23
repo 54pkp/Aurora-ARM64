@@ -101,8 +101,11 @@ Fixture startup records missing 4842880 capsule, selected 920x430 header_2x,
 and the bound Detail hero_blur separately. The ordinary same-AppID header can
 still display when 2x is absent; it is not a replacement for the Home Hero
 or a claim that the captured asset exists.
-The exact bound Installed/Recent Library grid reserves the captured category
-count positions, selected tab, F6/F7 flanks, Recent section heading, date
+The exact bound Installed/Recent Library grid matches public capture labels
+including SteamOS Compatible (not Great On Deck), Favorites and Collections
+with their actual zh-CN LibraryTab_* wording. It reserves the category count
+positions, selected tab, F6/F7 flanks, Recent heading and its observed 1 CSS px
+fading Rule, date
 strips and focused badge shell. The observed right badge is SteamOS Compatible
 (21x21, #199fff), not an Installed or Deck Verified badge. The source-backed
 blue vector keeps its check transparent. The left white glyph matches the
@@ -112,7 +115,9 @@ absent if not staged; the 12 visible cards are never treated
 as an installed total. The existing staging inventory installed_total is not a capture count. An optional sanitized, SHA256-verified manifest entry
 `library_grid_state` of kind `library_grid_state` may provide schema_version 1,
 sanitized=true, locale zh-CN, tab installed, sort recent, the exact grid_appids,
-focused_appid 553420, seven optional counts, twelve optional typed recent_dates
+focused_appid 553420, seven optional counts with explicit count_categories
+["steam_os_compatible", "all_games", "installed", "favorites", "collections",
+"non_steam", "soundtracks"] in that order, twelve optional typed recent_dates
 (today/yesterday/calendar). The optional focused_badges array must be
 ["controller_full", "steam_os_compatible"] or omit either value (the
 observed badges are retained); other types/order are rejected.
@@ -128,6 +133,11 @@ partial .4136, PS4 full .5828, PS5 full .5749; full wins by .2002.
 Controller full public SVG path SHA256: 2623d308a230ce7c6dfb9d759126d6800299bd8138ae018242be2ccfb894f6f0. Public static source SHA256:
 sp.js 692083495994d2b2cf686effd89c11fa987aefa45787cbfa212627c37eda9c7a;
 sp.css d573d9d1db6c233e30b6e6378b6c4d211c9ae318cc418c7fc20a0fe40fec99af.
+Category labels verified against capture DOM 27/30/33/36/39/42/45 and public
+steamui_schinese-json.js SHA256
+7c60ca78cfebffbe4da92d24d6f971ab917c6b29b597dba4d6336be2e471728a.
+Recent Rule from AppGridSectionHeader/Rule static CSS and visible reference
+rows 171-172; no capture counts or account-specific dates imported.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
 uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
 manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A
