@@ -337,7 +337,7 @@ async fn invalid_or_unavailable_npu_writes_never_use_the_loader_rpc() {
 
 #[tokio::test]
 async fn wave51_default_full_local_allow_dispatches_every_method_identity_and_root() {
-    run(async {
+    timeout(Duration::from_secs(60), async {
         for (name, version, api, root) in [
             ("Brand New Unknown Plugin", "9.9.9-beta", 1, false),
             ("Another Unknown Root Plugin", "0.0.1", 1, true),
@@ -370,10 +370,18 @@ async fn wave51_default_full_local_allow_dispatches_every_method_identity_and_ro
                 ("reload_plugin", vec![json!("Odin3 NPU Power")]),
                 ("patch_tweaks", vec![json!(553420), json!({"enabled": true})]),
             ];
+            let mut first_call = true;
             for (method, args) in cases {
                 assert_eq!(session.access(method, &args), Access::Allow, "{name} {method}");
                 let call = session.call(method, args.clone(), Approval::Allow);
+                let needs_verify = first_call;
+                first_call = false;
                 let (result, ()) = tokio::join!(call, async {
+                    // The first Loader dispatch does the fresh preflight
+                    // inventory + settings verify; the 30s cache covers the rest.
+                    if needs_verify {
+                        peer.verify(json!([])).await;
+                    }
                     let msg = peer.read().await;
                     assert_eq!(msg["route"], json!("loader/call_plugin_method"), "{name} {method}");
                     let mut expected = vec![json!(name), json!(method)];
@@ -386,7 +394,8 @@ async fn wave51_default_full_local_allow_dispatches_every_method_identity_and_ro
             tokio::join!(session.close(), peer.closed());
         }
     })
-    .await;
+    .await
+    .expect("mock stalled");
 }
 
 #[tokio::test]
@@ -401,6 +410,7 @@ async fn wave51_default_full_local_allow_covers_legacy_cross_plugin_and_allowlis
         let (out, ()) = tokio::join!(
             session.call_legacy("set_npu_profile", json!({"preset": "balanced"}), Approval::Allow),
             async {
+                peer.verify(json!([])).await;
                 let msg = peer.read().await;
                 assert_eq!(msg["route"], json!("loader/call_legacy_plugin_method"));
                 assert_eq!(msg["args"], json!([NPU, "set_npu_profile", {"preset": "balanced"}]));
@@ -451,6 +461,7 @@ async fn wave51_strict_consent_keeps_legacy_access_and_rejects_default_allow_tic
         let (out, ()) = tokio::join!(
             session.call("get_status", vec![], Approval::Confirmed(1)),
             async {
+                peer.verify(json!([])).await;
                 let msg = peer.read().await;
                 assert_eq!(msg["args"], json!([NAME, "get_status"]));
                 peer.answer(msg["id"].as_u64().unwrap(), json!({"ok": true})).await;

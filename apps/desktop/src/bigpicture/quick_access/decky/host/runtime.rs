@@ -2466,7 +2466,6 @@ impl GrantState {
         &self, req: &Request, fence: &ContextFence, view: &ViewGen,
     ) -> Option<grants::LocalActionPermit> {
         // Legacy API v0 kwargs calls keep their existing native review: the
-        // capability manifest only names api_version 1 packages, and the
         // legacy dispatcher refuses action tickets outright.
         if !matches!(&req.target, RequestTarget::Loader)
             || fence.closed || fence.owner != Some(self.owner)
@@ -7713,9 +7712,11 @@ mod tests {
             id: 9, method: method.into(), args, target: RequestTarget::Loader,
         };
 
-        // Getter: host snapshot for the same active game only, never a ticket.
+        // Getter: host snapshot for the same active game only. Default
+        // (non-strict) local policy no longer has an LSFG method exclusion:
+        // the manifest-free action permit is eligible for every LSFG method.
         assert_eq!(grant.lsfg_snapshot_game(&get, &fence), Some(game));
-        assert!(grant.policy_action(&get, &fence, &view).is_none());
+        assert!(grant.policy_action(&get, &fence, &view).is_some());
         for args in [vec![json!(0)], vec![json!(game + 1)], vec![], vec![json!(game), json!(game)]] {
             let r = req("get_panel_state", args);
             assert_eq!(grant.lsfg_snapshot_game(&r, &fence), None);
@@ -7723,10 +7724,11 @@ mod tests {
         // Strict mode withholds the policy epoch: no snapshot and no action.
         assert_eq!(strict.lsfg_snapshot_game(&get, &fence), None);
         assert!(strict.policy_action(&get, &fence, &view).is_none());
-        // With the two auto setters withdrawn, no LSFG method mints a
-        // LocalActionPermit (non-strict included): those stay native reviewed.
+        // The old snapshot-only LSFG carve-out is retired: default (non-strict)
+        // policy has no LSFG method denial any more, so all three are eligible
+        // for the same manifest-free permit. Strict mode still mints nothing.
         for request in [&get, &set, &update] {
-            assert!(grant.policy_action(request, &fence, &view).is_none(), "{}", request.method);
+            assert!(grant.policy_action(request, &fence, &view).is_some(), "{}", request.method);
             assert!(strict.policy_action(request, &fence, &view).is_none(), "{}", request.method);
         }
         // running_appid == viewed_appid == Some(game) is required. A

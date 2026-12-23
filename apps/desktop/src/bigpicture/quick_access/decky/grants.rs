@@ -1132,10 +1132,9 @@ impl Scope {
         running_appid: Option<u64>, viewed_appid: Option<u64>, until: Instant,
         method: &str, args: &[serde_json::Value],
     ) -> Option<LocalActionPermit> {
-        // Wave 50: LSFG is not in the compiled capability manifest. Its
-        // side-effectful setters stay on the native per-request confirmation
-        // path; only the host's side-effect-free snapshot may serve the
-        // `get_panel_state` read.
+        // Default (non-strict) local capability eligibility is manifest-free:
+        // no plugin name/version/root or method class is consulted. Strict
+        // mode never mints because the runtime withholds `policy_epoch`.
         let eligible = self.local_action_eligible(owner, plugin, method, args);
         eligible.then(|| LocalActionPermit {
             scope: self.clone(), bundle, epoch, generation, expected_generation,
@@ -3287,7 +3286,7 @@ mod tests {
             assert!(!scope.local_action_eligible(owner, &wrong_api, method, &args));
             let flipped_root = Plugin { root: !root_bit, ..p.clone() };
             assert!(!scope.local_action_eligible(owner, &flipped_root, method, &args));
-            let stale = Plugin { loaded_version: Some("0.0.1".into()), ..p.clone() };
+            let stale = Plugin { loaded_version: Some("0.0.0-stale".into()), ..p.clone() };
             assert!(!scope.local_action_eligible(owner, &stale, method, &args));
             for status in [Status::Unknown, Status::Missing, Status::Disabled] {
                 let inactive = Plugin { status, ..p.clone() };
