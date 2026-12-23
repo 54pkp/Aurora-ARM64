@@ -288,3 +288,405 @@ fn bulk_update_check_flags_outdated_plugins_and_preserves_npu_immutability() {
     assert_eq!(updates[0].installed_version, "2.1.0");
     assert_eq!(updates[0].available.version, "2.2.0");
 }
+
+
+// D04.11: test-only native ZIP/review/staging flow. The loopback peer models
+// Loader receipts, never a running backend, so this harness is not Odin PASS.
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+
+const D0411_OWNER: u64 = 41_041;
+const D0411_DIR: &str = "d0411-dummy";
+const D0411_SIBLING: &str = "D0411 Sibling";
+const D0411_SIBLING_DIR: &str = "d0411-sibling";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum D0411Reply {
+    Import,
+    AckOnly,
+    StaleTransition,
+    StaleGrantEpoch,
+    WrongBackup,
+}
+
+#[derive(Default)]
+struct D0411Grants(Mutex<Vec<grants::Entry>>);
+
+impl staging::GrantStore for D0411Grants {
+    fn list(&self, owner: u64) -> Option<Vec<grants::Entry>> {
+        (owner == D0411_OWNER).then(|| self.0.lock().unwrap().clone())
+    }
+
+    fn revoke_outcome(&self, owner: u64, id: &str) -> grants::RevokeOutcome {
+        if owner != D0411_OWNER {
+            return grants::RevokeOutcome::Failed;
+        }
+        let mut entries = self.0.lock().unwrap();
+        let Some(index) = entries.iter().position(|entry| entry.id == id) else {
+            return grants::RevokeOutcome::NotFound;
+        };
+        entries.remove(index);
+        grants::RevokeOutcome::Removed
+    }
+}
+
+pub(super) struct D0411Fixture {
+    home: tempfile::TempDir,
+    name: String,
+    reply: D0411Reply,
+    grants: D0411Grants,
+    previous: staging::PackageIdentity,
+    sibling: staging::PluginRecord,
+    reloads: AtomicUsize,
+    restores: AtomicUsize,
+}
+
+fn d0411_zip(path: &Path, dir: &str, name: &str, version: &str) {
+    let status = std::process::Command::new("python3").args(["-I", "-B", "-c", r#"
+import json, sys, zipfile
+dest, directory, name, version = sys.argv[1:]
+with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
+    archive.writestr(f"{directory}/plugin.json", json.dumps({"name": name, "api_version": 2, "flags": [], "author": f"Fixture {version}"}))
+    archive.writestr(f"{directory}/package.json", json.dumps({"version": version}))
+    archive.writestr(f"{directory}/dist/index.js", "export default " + json.dumps(version) + ";")
+"#]).arg(path).args([dir, name, version]).status().unwrap();
+    assert!(status.success(), "could not create isolated fixture ZIP");
+}
+
+impl D0411Fixture {
+    fn new(name: &str, reply: D0411Reply) -> Arc<Self> {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let homebrew = root.join("homebrew");
+        fs::create_dir_all(homebrew.join("plugins")).unwrap();
+        fs::create_dir_all(homebrew.join("services")).unwrap();
+        fs::write(homebrew.join("services/.loader.version"), "v3.3.1").unwrap();
+        let lifecycle = staging::PluginLifecycle::for_homebrew(&homebrew);
+        let grants = D0411Grants::default();
+        for (file, dir, label, version) in [
+            ("old.zip", D0411_DIR, name, "1.0.0"),
+            ("sibling.zip", D0411_SIBLING_DIR, D0411_SIBLING, "9.0.0"),
+        ] {
+            let path = root.join(file);
+            d0411_zip(&path, dir, label, version);
+            lifecycle.preview_install_zip(&path).unwrap()
+                .commit_with_grants(Some(D0411_OWNER), &grants).unwrap();
+        }
+        d0411_zip(&root.join("next.zip"), D0411_DIR, name, "2.0.0");
+        let mut records = lifecycle.load_state().unwrap().plugins;
+        let previous = records.remove(name).unwrap().active;
+        let sibling = records.remove(D0411_SIBLING).unwrap();
+        for (label, version, id) in [(name, "1.0.0", "11"), (D0411_SIBLING, "9.0.0", "22")] {
+            grants.0.lock().unwrap().push(grants::Entry {
+                name: label.to_owned(), version: version.to_owned(), method: "fixture".to_owned(),
+                root: false, id: id.repeat(32),
+            });
+        }
+        Arc::new(Self {
+            home, name: name.to_owned(), reply, grants, previous, sibling,
+            reloads: AtomicUsize::new(0), restores: AtomicUsize::new(0),
+        })
+    }
+
+    fn homebrew(&self) -> PathBuf {
+        self.home.path().join("homebrew")
+    }
+
+    pub(super) fn lifecycle(&self) -> staging::PluginLifecycle {
+        staging::PluginLifecycle::for_homebrew(&self.homebrew())
+    }
+
+    pub(super) fn accepts_zip(&self, zip: &Path) -> bool {
+        let root = std::fs::canonicalize(self.home.path()).unwrap();
+        // Case under test is only the exact, scoped ZIP actually chosen by the picker.
+        zip == root.join("next.zip") && validate_scoped_path(&root, zip).as_deref() == Some(zip)
+    }
+
+    fn check_target(
+        &self, lifecycle: &staging::PluginLifecycle, owner: Option<u64>, name: &str,
+    ) -> Result<(), staging::StageError> {
+        if owner == Some(D0411_OWNER) && name == self.name && lifecycle.is_for_homebrew(&self.homebrew()) {
+            Ok(())
+        } else {
+            Err(staging::StageError::PreconditionChanged)
+        }
+    }
+
+    pub(super) fn commit(
+        &self, plan: staging::StagedPlan, owner: Option<u64>,
+    ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
+        self.check_target(&plan.lifecycle(), owner, &plan.preview().plugin_name)?;
+        if plan.preview().operation != staging::Operation::Upgrade {
+            return Err(staging::StageError::PreconditionChanged);
+        }
+        plan.commit_witnessed_for_test(owner, &self.grants)
+    }
+
+    fn assert_sibling_unchanged(&self) {
+        let state = self.lifecycle().load_state().unwrap();
+        assert_eq!(state.plugins[D0411_SIBLING], self.sibling);
+        let sibling_path = self.homebrew().join("plugins").join(D0411_SIBLING_DIR);
+        assert_eq!(
+            staging::compute_package_digest(&sibling_path).unwrap(),
+            self.sibling.active.sha256
+        );
+        let entries = self.grants.0.lock().unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), [D0411_SIBLING]);
+    }
+
+    fn snapshot(&self, version: &str) -> Value {
+        json!({
+            "version": {"current":"v3.3.1"},
+            "plugins": [
+                {"name": &self.name, "version":version,"load_type":1,"disabled":false},
+                {"name": D0411_SIBLING, "version":"9.0.0","load_type":1,"disabled":false}
+            ],
+            "pluginOrder": [], "hiddenPlugins": [], "disabled_plugins": [], "sortPlugins": false
+        })
+    }
+
+    pub(super) async fn reload(
+        &self, receipt: &staging::CommitOutcome, witness: staging::DiskGeneration,
+        view_active: impl FnOnce() -> bool,
+    ) -> Result<manage::ReloadWriteReceipt, Failure> {
+        if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
+            return Err(Failure::Session);
+        }
+        let values = self.snapshot(&receipt.active.version);
+        manage::tests::d0411_reload_on_loopback(
+            &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
+            self.reply == D0411Reply::Import,
+            || {
+                assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
+                let homebrew = self.homebrew();
+                let live = homebrew.join("plugins").join(D0411_DIR);
+                let published: Value = serde_json::from_slice(&fs::read(live.join("package.json")).unwrap()).unwrap();
+                assert_eq!(published["version"], "2.0.0");
+                assert_eq!(staging::compute_package_digest(&live).unwrap(), receipt.active.sha256);
+                let stage = homebrew.join(".aurora-stage");
+                let state = self.lifecycle().load_state().unwrap();
+                let record = &state.plugins[&self.name];
+                let backup = receipt.backup.as_ref().unwrap();
+                assert_eq!(record.backup.as_ref(), Some(backup));
+                assert_eq!(backup.identity, self.previous);
+                assert!(witness.matches_record(record));
+                assert_eq!(
+                    staging::compute_package_digest(&stage.join("backups").join(&backup.backup_id)).unwrap(),
+                    self.previous.sha256
+                );
+                self.assert_sibling_unchanged();
+                // An isolation episode after dispatch is never cleared by a write receipt.
+                for _ in 0..super::super::health_guard::MAX_CRASHES {
+                    let _ = record_runtime_crash(&self.name);
+                }
+                assert!(plugin_is_quarantined(&self.name));
+            },
+            view_active,
+        ).await
+    }
+
+    pub(super) fn restore(
+        &self, lifecycle: &staging::PluginLifecycle, receipt: &staging::CommitOutcome,
+        mut witness: staging::DiskGeneration, owner: Option<u64>,
+    ) -> Result<staging::DiskRecovery, staging::StageError> {
+        self.check_target(lifecycle, owner, &receipt.plugin_name)?;
+        assert_eq!(self.restores.fetch_add(1, Ordering::SeqCst), 0);
+        // Change only the recovery input. Keep the recorded active/backup pair
+        // on disk, so stale-generation failures cannot be attributed to other guards.
+        let mut receipt = receipt.clone();
+        match self.reply {
+            D0411Reply::StaleTransition => witness = witness.stale_for_test(false),
+            D0411Reply::StaleGrantEpoch => witness = witness.stale_for_test(true),
+            D0411Reply::WrongBackup => receipt.backup.as_mut().unwrap().backup_id.push_str("-wrong"),
+            _ => {}
+        }
+        lifecycle.restore_failed_disk_for_test(&receipt, witness, owner, &self.grants)
+    }
+
+    pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
+        let state = self.lifecycle().load_state().ok()?;
+        let version = &state.plugins.get(&self.name)?.active.version;
+        let local = Inventory::scan_at(self.home.path());
+        let peer = manage::tests::d0411_inspect_on_loopback(&self.snapshot(version)).await.ok()?;
+        Some(Catalog::new(local, peer, Some(state), order))
+    }
+}
+
+impl Drop for D0411Fixture {
+    fn drop(&mut self) {
+        // Only clear the synthetic test key; do not call host reset/dispatch APIs.
+        let _ = lock_health_guard().on_user_retry(&self.name);
+        quarantine_tokens().remove(&self.name);
+    }
+}
+
+async fn d0411_collect(page: &mut Management, frame: u64) -> &'static str {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(focus) = page.collect_stage(frame) {
+                break focus;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("isolated stage operation did not return")
+}
+
+fn d0411_draw_review(
+    page: &mut Management, ctx: &egui::Context, focus: &mut crate::bigpicture::focus::Focus, press: bool,
+) -> controls::Decision {
+    use crate::bigpicture::focus::Place;
+    let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
+    let theme = ui::Theme::default();
+    let mut decision = controls::Decision::Wait;
+    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, press, |_| false, true);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus, clip: viewport, span: viewport.x_range(),
+            y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+        };
+        let output = page.stage_review.as_mut().unwrap().show(&mut rows);
+        if ctx.current_pass_index() == 0 {
+            decision = output;
+        }
+    });
+    decision
+}
+
+async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    let mode = ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() };
+    let root = fs::canonicalize(fixture.home.path()).unwrap();
+    let picker = ZipPicker::open_at(mode, root.clone());
+    let entry = picker.entries.iter().find(|item| item.name == "next.zip").unwrap();
+    let (zip, selection) = picker.select_file(entry).unwrap();
+    assert_eq!(zip, root.join("next.zip"));
+    page.zip_picker = Some(picker);
+    page.launch_stage_zip(
+        &tokio::runtime::Handle::current(), ctx.clone(), zip, selection,
+        StageBackend::Isolated(Some(fixture.clone())),
+    );
+    assert_eq!(d0411_collect(page, ctx.cumulative_frame_nr()).await, CANCEL);
+    assert!(page.zip_picker.is_none());
+    let preview = page.stage_review.as_ref().unwrap().plan.preview();
+    assert_eq!(preview.operation, staging::Operation::Upgrade);
+    assert_eq!(preview.target.version, "2.0.0");
+    assert!(!preview.target.root && preview.will_create_backup);
+}
+
+async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
+    let fixture = D0411Fixture::new(name, reply);
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+    for font in [
+        ui::widgets::font_medium(16.0), ui::widgets::font_semibold(20.0), ui::widgets::font_bold(24.0)
+    ] {
+        fonts.families.insert(font.family, fallback.clone());
+    }
+    ctx.set_fonts(fonts);
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let review = page.stage_review.as_ref().unwrap();
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(review.confirm_id);
+    // Even if A reaches the confirm row, the first paint cannot commit the plan.
+    assert_eq!(d0411_draw_review(&mut page, &ctx, &mut focus, true), controls::Decision::Wait);
+    assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[name].active, fixture.previous);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(d0411_draw_review(&mut page, &ctx, &mut focus, true), controls::Decision::Confirm);
+    let plan = page.stage_review.take().unwrap().plan;
+    page.launch_stage_commit(
+        ctx.clone(), Some(D0411_OWNER), plan, StageBackend::Isolated(Some(fixture.clone())),
+        |_| (tokio::runtime::Handle::current(), None, Vec::new()),
+    );
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert!(plugin_is_quarantined(name) && !plugin_can_load(name));
+    fixture.assert_sibling_unchanged();
+    let live = fixture.homebrew().join("plugins").join(D0411_DIR);
+    let package: Value = serde_json::from_slice(&fs::read(live.join("package.json")).unwrap()).unwrap();
+    let state = fixture.lifecycle().load_state().unwrap();
+    let live_record = &state.plugins[name];
+    assert_eq!(staging::compute_package_digest(&live).unwrap(), live_record.active.sha256);
+    assert_eq!(page.catalog.as_ref().unwrap().staging.as_ref(), Some(&state));
+    assert_eq!(
+        page.catalog.as_ref().unwrap().local.plugins.iter().find(|plugin| plugin.name == name)
+            .and_then(|plugin| plugin.version.as_deref()),
+        Some(live_record.active.version.as_str())
+    );
+    assert!(controls::message(page.notice).is_some());
+    assert!(!page.stage_receipt.synced, "write/rollback is not backend readiness");
+    match reply {
+        D0411Reply::Import => {
+            assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
+            assert_eq!(page.refresh_error, None);
+            assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+            assert_eq!(package["version"], "2.0.0");
+            assert_eq!(live_record.backup.as_ref().unwrap().identity, fixture.previous);
+        }
+        D0411Reply::AckOnly => {
+            assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored });
+            assert_eq!(page.refresh_error, Some(Failure::Timeout));
+            assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+            assert_eq!(package["version"], "1.0.0");
+            assert_eq!(live_record.active, fixture.previous);
+            let original: Value = serde_json::from_slice(&fs::read(live.join("plugin.json")).unwrap()).unwrap();
+            assert_eq!(original["name"], name);
+            assert_eq!(original["flags"], json!([]));
+            assert_eq!(original["author"], "Fixture 1.0.0");
+        }
+        _ => {
+            assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Unconfirmed });
+            assert_eq!(page.refresh_error, Some(Failure::Timeout));
+            assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+            assert_eq!(package["version"], "2.0.0");
+            assert_eq!(live_record.backup.as_ref().unwrap().identity, fixture.previous);
+        }
+    }
+}
+
+#[tokio::test]
+async fn d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated() {
+    d0411_run_upgrade("D0411 Fixture Import", D0411Reply::Import).await;
+}
+
+#[tokio::test]
+async fn d0411_zip_ack_only_restores_the_witnessed_disk_backup_without_replay() {
+    d0411_run_upgrade("D0411 Fixture Timeout", D0411Reply::AckOnly).await;
+}
+
+#[tokio::test]
+async fn d0411_zip_stale_generation_and_wrong_backup_do_not_restore_disk() {
+    for (name, reply) in [
+        ("D0411 Fixture Stale Transition", D0411Reply::StaleTransition),
+        ("D0411 Fixture Stale Epoch", D0411Reply::StaleGrantEpoch),
+        ("D0411 Fixture Wrong Backup", D0411Reply::WrongBackup),
+    ] {
+        d0411_run_upgrade(name, reply).await;
+    }
+}
+
+#[tokio::test]
+async fn d0411_isolated_stage_never_falls_back_when_configuration_is_missing() {
+    let fixture = D0411Fixture::new("D0411 Fixture Missing", D0411Reply::AckOnly);
+    let ctx = egui::Context::default();
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    let path = fixture.home.path().join("next.zip");
+    page.launch_stage_zip(
+        &tokio::runtime::Handle::current(), ctx.clone(), path,
+        ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() }, StageBackend::Isolated(None),
+    );
+    assert!(page.stage_pending.is_none() && page.stage_review.is_none());
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let plan = page.stage_review.take().unwrap().plan;
+    page.launch_stage_commit(ctx, Some(D0411_OWNER), plan, StageBackend::Isolated(None),
+        |_| panic!("disabled harness must not obtain production inputs"));
+    assert!(page.stage_pending.is_none());
+    assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[&fixture.name].active, fixture.previous);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+}

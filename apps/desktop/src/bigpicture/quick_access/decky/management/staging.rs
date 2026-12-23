@@ -241,6 +241,21 @@ impl DiskGeneration {
     fn matches(self, current: Option<&PluginRecord>) -> bool {
         current.is_some_and(|r| r.transition_count == self.transition && r.grant_epoch == self.grant_epoch)
     }
+
+    #[cfg(test)]
+    pub(super) fn matches_record(self, current: &PluginRecord) -> bool {
+        self.matches(Some(current))
+    }
+
+    #[cfg(test)]
+    pub(super) fn stale_for_test(mut self, grant_epoch: bool) -> Self {
+        if grant_epoch {
+            self.grant_epoch = self.grant_epoch.checked_sub(1).unwrap();
+        } else {
+            self.transition = self.transition.checked_sub(1).unwrap();
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +382,13 @@ impl StagedPlan {
 
     pub(super) fn commit_witnessed(self, owner: Option<u64>) -> Result<(CommitOutcome, DiskGeneration), StageError> {
         self.commit_bound(owner, &LiveGrantStore, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn commit_witnessed_for_test(
+        self, owner: Option<u64>, grant_store: &impl GrantStore,
+    ) -> Result<(CommitOutcome, DiskGeneration), StageError> {
+        self.commit_bound(owner, grant_store, None)
     }
 
     fn commit_bound(
@@ -704,6 +726,12 @@ impl PluginLifecycle {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_for_homebrew(&self, homebrew: &Path) -> bool {
+        let expected = Self::for_homebrew(homebrew);
+        self.plugins_root == expected.plugins_root && self.staging_root == expected.staging_root
+    }
+
     pub(super) fn load_state(&self) -> Result<StagingState, StageError> {
         let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
         let Some(locked) = open_locked_staging_dir(&self.staging_root, false, false)? else {
@@ -926,8 +954,23 @@ impl PluginLifecycle {
     pub(super) fn restore_failed_disk(
         &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
     ) -> Result<DiskRecovery, StageError> {
+        self.restore_failed_disk_with_store(failed, generation, owner, &LiveGrantStore)
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_failed_disk_for_test(
+        &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
+        grant_store: &impl GrantStore,
+    ) -> Result<DiskRecovery, StageError> {
+        self.restore_failed_disk_with_store(failed, generation, owner, grant_store)
+    }
+
+    fn restore_failed_disk_with_store(
+        &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
+        grant_store: &impl GrantStore,
+    ) -> Result<DiskRecovery, StageError> {
         let plan = self.preview_failed_upgrade(failed)?;
-        let (rollback, _) = plan.commit_bound(owner, &LiveGrantStore, Some(generation))?;
+        let (rollback, _) = plan.commit_bound(owner, grant_store, Some(generation))?;
         Ok(rollback.disk_recovery(failed))
     }
 
