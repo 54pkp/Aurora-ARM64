@@ -296,14 +296,22 @@ def observe_phase(run, content, cloud, phase, **evidence):
     return {"phase": phase, "state_sha256": sha(state), "controls": controls, **evidence}
 
 
-def abort_if_requested(abort, row, run, service, before, phases):
-    if not abort:
+def abort_if_requested(abort, row, run, service, before, phases, fault_observer=None):
+    if not abort and fault_observer is None:
         return
     target = FAULT_TARGETS[row]
     ensure(service.fault_snapshot() == {target["route"]: target["mode"]}
-           and read_state(run) == before, "intentional abort boundary not observed")
-    # Raised INSIDE LocalService.fault(), exercising its finally on unwind.
-    raise _AbortAfterFault(row, before, phases)
+           and read_state(run) == before, "held fault boundary not observed")
+    if fault_observer is not None:
+        # Trusted sibling harness may acknowledge a separate loopback
+        # probe while the fault context is actually held. No public callback
+        # input, endpoint or command; no application write during the barrier.
+        fault_observer(row, phases[-1])
+        ensure(service.fault_snapshot() == {target["route"]: target["mode"]}
+               and read_state(run) == before, "held fault witness altered fixture state")
+    if abort:
+        # Raised INSIDE LocalService.fault(), exercising finally on unwind.
+        raise _AbortAfterFault(row, before, phases)
 
 
 def finish_abort(row, run, content, cloud, error):
@@ -321,7 +329,7 @@ def finish_abort(row, run, content, cloud, error):
             "fault_trace": {"target": target.copy(), "phases": error.phases}}
 
 
-def resume_download(run, content, cloud, abort=False):
+def resume_download(run, content, cloud, abort=False, fault_observer=None):
     routes = list(CHUNKS)
     a, b, c = routes
     first = content.fetch(a)
@@ -333,7 +341,7 @@ def resume_download(run, content, cloud, abort=False):
         ensure(read_state(run) == before, "partial chunk changed verified state")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(CHUNKS[b])))
-        abort_if_requested(abort, "L08.11", run, content, before, phases)
+        abort_if_requested(abort, "L08.11", run, content, before, phases, fault_observer)
     second = content.fetch(b)
     write_state(run, chunks=[sha(first), sha(second)])
     third = content.fetch(c)
@@ -350,7 +358,7 @@ def resume_download(run, content, cloud, abort=False):
             "fault_trace": {"target": FAULT_TARGETS["L08.11"].copy(), "phases": phases}}
 
 
-def update_workshop(run, content, cloud, abort=False):
+def update_workshop(run, content, cloud, abort=False, fault_observer=None):
     before = read_state(run)
     ensure(before["installed"] == {"item": ITEM, "revision": 1, "sha256": sha(OLD)}
            and sha(bytes.fromhex(before["installed_bytes"])) == sha(OLD),
@@ -361,7 +369,7 @@ def update_workshop(run, content, cloud, abort=False):
         ensure(read_state(run) == before, "failed update altered prior version")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(NEW)))
-        abort_if_requested(abort, "L11.08", run, content, before, phases)
+        abort_if_requested(abort, "L11.08", run, content, before, phases, fault_observer)
     candidate = content.fetch("/update/v2")
     ensure(sha(candidate) == sha(NEW) and sha(candidate) != sha(OLD), "not a genuine fixture replacement")
     write_state(run, installed={"item": ITEM, "revision": 2, "sha256": sha(candidate)},
@@ -380,7 +388,7 @@ def update_workshop(run, content, cloud, abort=False):
             "fault_trace": {"target": FAULT_TARGETS["L11.08"].copy(), "phases": phases}}
 
 
-def cloud_reconnect(run, content, cloud, abort=False):
+def cloud_reconnect(run, content, cloud, abort=False, fault_observer=None):
     baseline = read_state(run)
     ensure(baseline["local_save"] == LOCAL_SAVE.hex(), "unexpected local fixture")
     pending = {"owner": OWNER, "app": ITEM, "generation": 1, "local_sha256": sha(LOCAL_SAVE)}
@@ -392,7 +400,7 @@ def cloud_reconnect(run, content, cloud, abort=False):
         ensure(read_state(run) == before, "cloud failure changed local or pending state")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(CLOUD_SAVE)))
-        abort_if_requested(abort, "G01c.06", run, cloud, before, phases)
+        abort_if_requested(abort, "G01c.06", run, cloud, before, phases, fault_observer)
     # A fixture-only explicit review of this exact witness. No real upload,
     # real saves, automatic conflict choice, or production reconnect claim.
     ensure(read_state(run)["pending"] == pending and
@@ -428,10 +436,12 @@ def plan(rows=None):
             "rows": {row: {"product_status": "not_run", **ROWS[row]} for row in selected}}
 
 
-def rehearse(rows=None, *, abort=False):
+def rehearse(rows=None, *, abort=False, fault_observer=None):
     selected = selected_rows(rows)
     ensure(type(abort) is bool and (not abort or len(selected) == 1),
            "abort requires one fixed fixture case")
+    ensure(fault_observer is None or (len(selected) == 1 and callable(fault_observer)),
+           "held fault observer requires one fixed fixture case")
     report = plan(selected)
     with FixtureGate() as run:
         root = run.root
@@ -450,7 +460,7 @@ def rehearse(rows=None, *, abort=False):
                 start_content = len(content.history_snapshot())
                 start_cloud = len(cloud.history_snapshot())
                 try:
-                    evidence = cases[row](run, content, cloud, abort=abort)
+                    evidence = cases[row](run, content, cloud, abort=abort, fault_observer=fault_observer)
                 except _AbortAfterFault as error:
                     ensure(abort, "unexpected abort in normal rehearsal")
                     evidence = finish_abort(row, run, content, cloud, error)

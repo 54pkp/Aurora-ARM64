@@ -138,6 +138,43 @@ and all product/device rows remain not_run. Run normal and abort matrices
 separately if QA needs both outcomes; do not promote SSoT or call this
 production cancellation proof.
 
+## Independent parent-process loopback witness
+
+    python -B s4_3_independent_witness.py plan
+    python -B s4_3_independent_witness.py run
+    python -B -m unittest -v test_s4_3_independent_witness
+
+Earlier per-case control GETs were served by two owned listeners in the
+same child. This separate precheck adds a third owned, ephemeral
+loopback listener in the parent, independent of the faulted child
+process. Neither its address nor marker is provided to the child.
+The fixed six workers (three normal and three abort) run serially.
+The child emits a bounded case/mode/nonce/PID-bound fault event **inside**
+the actual fault scope and waits for a matching acknowledgement on its
+private stdin pipe. During that held-fault barrier the parent obtains a
+real byte-verified GET from its own listener. Only then does it send the
+acknowledgement tied to the exact event SHA and control bytes. The child
+rechecks the fault and prepared state before release, verifies recovery,
+and binds the event to its final receipt. The parent also probes before
+launch and after completion, and requires exactly three accepted GETs.
+This is causal evidence of a separate synthetic control connection
+remaining usable during the scoped interruption, not timestamp-only
+correlation and not a measurement of the real sshd or physical network.
+
+Exit 0 requires all six distinct verified worker receipts, each
+with parent before/during/after control SHA, exact held-fault event
+SHA and closed listener, plus the existing state/rollback/cleanup
+witnesses. Exit 2 stops at the first missing/wrong event, acknowledgement,
+control, worker result, provenance mismatch or leftover fixture; unknown
+cleanup stays unproven and no later cases launch. Timeout can stop only
+the worker this harness created. No caller-supplied endpoints, executable,
+shell, fixture root, network controls, real save or service credentials.
+The parent witness is strictly synthetic; external_management_status,
+native_status, device_qa and each product_status remain not_run. Do
+not use this result as actual host-management or product QA proof;
+the pinned ARM64/native gate and independent approved device evidence
+remain separate prerequisites.
+
 ## Mapping to the real QA task
 
 | ID | What the executable fixture checks | Required before production QA |
