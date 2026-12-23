@@ -77,7 +77,7 @@ pub(crate) fn footer_height(screen: Rect, scale: f32) -> f32 {
 
 /// Lay out the whole localized string within its own action cell. Prefer
 /// wrapping at the normal font size; only fit down if height is exhausted.
-pub(in crate::bigpicture) fn paint_cell_label(p: &Painter, cell: Rect, label: &str, font: FontId, ink: Color32) {
+pub(super) fn paint_cell_label(p: &Painter, cell: Rect, label: &str, font: FontId, ink: Color32) {
     if !cell.is_positive() || label.is_empty() { return; }
     let layout = |size: f32| {
         let mut f = font.clone();
@@ -1660,7 +1660,6 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let s = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
     let cy = bar_rect.center().y;
     let item_gap = if odin.is_some() { 16.0 * s } else { 12.0 * s };
@@ -1696,7 +1695,7 @@ fn paint_footer_chrome_for_home(
             p, glyph_for(i), label, family, s, item_inset);
         (width(""), width(i.label))
     }).collect();
-    let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count, min_target);
+    let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count);
     for ((item, (min, natural)), (a,b)) in ordered.into_iter().zip(measures).zip(slots) {
         let slot = Rect::from_min_max(pos2(inner.left()+a,bar_rect.top()),
             pos2(inner.left()+b,bar_rect.bottom()));
@@ -1714,19 +1713,14 @@ fn paint_footer_chrome_for_home(
             let gr = Rect::from_min_size(pos2(slot.left()+item_inset*s*fit,cy-glyph_height*fit*0.5),
                 vec2(width*fit,glyph_height*fit));
             glyphs::paint_glyph(&cell,gr,glyph,family,style,s);
-            let caption = Rect::from_min_max(
-                pos2(gr.right() + 8.0 * s, slot.top()),
-                pos2(slot.right() - item_inset * s, slot.bottom()),
-            );
-            paint_cell_label(&cell, caption, &item.label.to_uppercase(),
-                w::font_bold(SpTypography::FOOTER_LABEL * s), SpPalette::HIGH_EMPHASIS);
+            let tx = gr.right()+8.0*s;
+            if tx < slot.right() {
+                paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
+                    w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
+            }
             slot
         };
-        let visual = visual.intersect(slot);
-        // The caption and glyph may occupy less than the reserved touch cell.
-        hit_rects.push((item.hint_index, Rect::from_min_max(
-            pos2(slot.left(), visual.top()), pos2(slot.right(), visual.bottom()),
-        )));
+        hit_rects.push((item.hint_index, visual.intersect(slot)));
     }
 
     hit_rects
@@ -1734,7 +1728,7 @@ fn paint_footer_chrome_for_home(
 
 // Logical keyboard/legend geometry. Measure content first; place it against
 // the actual safe edges. A viewport's pixel resolution never selects a route.
-pub(in crate::bigpicture) mod footer_flow {
+mod footer_flow {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Key {
         Menu,
@@ -1797,35 +1791,27 @@ pub(in crate::bigpicture) mod footer_flow {
         Some(slots)
     }
 
-    /// Reserve separate touch cells first, then give any excess to glyphs
-    /// and captions in that order. When the room cannot hold even the touch
-    /// cells, share it among actions rather than dropping an action.
-    pub(in crate::bigpicture) fn legend(
+    /// One slot per original hint. Preserve normal geometry while it fits,
+    /// then take space from captions before touching the glyph budget.
+    pub(super) fn legend(
         w: f32,
         gap: f32,
         measures: &[(f32, f32)],
         left: usize,
-        target: f32,
     ) -> Vec<(f32, f32)> {
         let n = measures.len();
         if n == 0 || !w.is_finite() || w <= 0.0 {
             return vec![];
         }
-        let target = target.max(0.0).min(w / n as f32);
-        let touch = target * n as f32;
-        let gaps = n.saturating_sub(1) as f32;
-        let gap = gap.max(0.0).min(w / (3.0 * n as f32))
-            .min((w - touch).max(0.0) / gaps.max(1.0));
-        let room = (w - touch - gap * gaps).max(0.0);
-        let glyph = |min: f32| (min - target).max(0.0);
-        let caption = |min: f32, natural: f32| (natural - min.max(target)).max(0.0);
-        let glyph_sum = measures.iter().map(|m| glyph(m.0)).sum::<f32>();
-        let extra = measures.iter().map(|m| caption(m.0, m.1)).sum::<f32>();
-        let glyph_ratio = (room / glyph_sum.max(f32::EPSILON)).min(1.0);
-        let text_ratio = ((room - glyph_sum).max(0.0) / extra.max(f32::EPSILON)).min(1.0);
+        let gap = gap.max(0.0).min(w / (3.0 * n as f32));
+        let room = w - gap * n.saturating_sub(1) as f32;
+        let min_sum = measures.iter().map(|m| m.0).sum::<f32>();
+        let extra = measures.iter().map(|m| (m.1 - m.0).max(0.0)).sum::<f32>();
+        let glyph_ratio = (room / min_sum.max(f32::EPSILON)).min(1.0);
+        let text_ratio = ((room - min_sum).max(0.0) / extra.max(f32::EPSILON)).min(1.0);
         let widths: Vec<f32> = measures
             .iter()
-            .map(|&(min, natural)| target + glyph(min) * glyph_ratio + caption(min, natural) * text_ratio)
+            .map(|&(min, natural)| min * glyph_ratio + (natural - min).max(0.0) * text_ratio)
             .collect();
         let left = left.min(n);
         let rw = widths[left..].iter().sum::<f32>() + gap * n.saturating_sub(left + 1) as f32;
@@ -1879,11 +1865,10 @@ pub(in crate::bigpicture) mod footer_flow {
             ];
             for w in [90.0, 300.0, 853.0, 1280.0, 2000.0] {
                 for left in 0..=m.len() {
-                    let r = legend(w, 16.0, &m, left, 44.0);
+                    let r = legend(w, 16.0, &m, left);
                     assert_eq!(r.len(), m.len());
                     assert!(r.windows(2).all(|a| a[0].1 <= a[1].0));
                     assert!(r.iter().all(|&(a, b)| a >= 0.0 && a < b && b <= w));
-                    assert!(r.iter().all(|&(a, b)| b - a >= 44.0_f32.min(w / m.len() as f32) - 0.01));
                     if w > 1600.0 {
                         for (&(a, b), m) in r.iter().zip(m) {
                             assert!((b - a - m.1).abs() < 0.01);
@@ -3029,74 +3014,6 @@ mod tests {
             assert_eq!(bp.pointer_hint.take(), Some(click));
         }
         assert_eq!(SteamGlyph::from_press(Press::Start, GlyphFamily::SteamDeck), SteamGlyph::Menu);
-    }
-
-    #[test]
-    fn steam_footer_wraps_zh_cn_captions_inside_distinct_click_targets() {
-        check_localized_footer_cells(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
-    }
-
-    #[test]
-    fn aurora_footer_wraps_zh_cn_captions_without_scaling_down_touch_targets() {
-        check_localized_footer_cells(crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault);
-    }
-
-    fn check_localized_footer_cells(skin: crate::bigpicture::steam_skin_switch::ActiveSkin) {
-        let ctx = egui::Context::default();
-        ui::install_fonts(&ctx);
-        let mut bp = BigPicture::default();
-        bp.skin.set_skin(skin);
-        let theme = ui::Theme::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 360.0));
-        let steam = skin.is_steam_game_mode();
-        let bar_h = if steam { footer_height(screen, 1.0) }
-            else { crate::bigpicture::hint_bar_height(screen, 1.0) };
-        let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
-        let hints: Vec<_> = [
-            (Press::Guide, "主菜单"),
-            (Press::X, "按游戏名称和最近游玩时间重新排列收藏库"),
-            (Press::A, "显示当前筛选条件下可以下载安装的游戏"),
-            (Press::B, "返回"),
-        ].into_iter().map(|(press, label)| (press, label.to_owned())).collect();
-        let mut frame = |events: Vec<egui::Event>| {
-            let mut out = ctx.run_ui(egui::RawInput {
-                focused: true, screen_rect: Some(screen), events, ..Default::default()
-            }, |ui| bp.draw_hint_bar_items(ui, &theme, 1.0, screen, 12.0, true, 0.0, "", &hints));
-            out.textures_delta.clear();
-            (out, bp.pointer_hint.take())
-        };
-        let (out, _) = frame(vec![]);
-        let mut hits = Vec::new();
-        for (index, (_, label)) in hints.iter().enumerate() {
-            let id = if steam { Id::unique(("bp-steam-footer", index, label)) }
-                else { Id::unique(("bp-hint", index, label)) };
-            let hit = ctx.read_response(id).expect("each hint has its own response").interact_rect;
-            assert!(bar.contains_rect(hit), "{skin:?} {hit:?}");
-            assert!(hit.width() >= paint::MIN_HIT_TARGET_PX - 0.01);
-            assert!(hit.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
-            let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == *label => Some((text, shape.clip_rect)),
-                _ => None,
-            }).expect("complete localized caption");
-            assert!(!text.galley.elided);
-            assert!(hit.expand(0.01).contains_rect(clip));
-            assert!(clip.expand(0.5).contains_rect(text.visual_bounding_rect()), "{skin:?} {label}");
-            if matches!(index, 1 | 2) {
-                assert!(text.galley.rows.len() > 1, "{skin:?} {label} should wrap");
-            }
-            hits.push(hit);
-        }
-        assert!(hits.windows(2).all(|h| overlap_area(h[0], h[1]) == 0.0));
-        for (hit, (press, _)) in hits.into_iter().zip(hints.iter()) {
-            let pos = hit.center();
-            let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
-            }]);
-            let (_, click) = frame(vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
-            }]);
-            assert_eq!(click, Some(*press), "{skin:?}");
-        }
     }
 
     #[test]

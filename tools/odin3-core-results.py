@@ -69,9 +69,7 @@ REQUIRED = {
         "bigpicture::screens::workshop::tests::workshop_detail_local_install_copy_follows_inventory_evidence_only",
         "bigpicture::quick_access::plan_a_pinned_qam_fades_keep_focused_edge_rows_readable",
         "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_tab_ink_and_addons_share_stable_hits",
-        "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_overflow_keeps_elided_ink_out_of_dot_lane",
-        "bigpicture::steam_ui::chrome::tests::steam_footer_wraps_zh_cn_captions_inside_distinct_click_targets",
-        "bigpicture::steam_ui::chrome::tests::aurora_footer_wraps_zh_cn_captions_without_scaling_down_touch_targets"
+        "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_overflow_keeps_elided_ink_out_of_dot_lane"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",
