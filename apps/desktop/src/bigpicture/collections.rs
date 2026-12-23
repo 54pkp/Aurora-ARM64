@@ -18,6 +18,39 @@ enum Mode {
     Delete(u64),
 }
 
+// These are transient UI edges, not a collection draft. Arm only after
+// the opening frame and the whole inherited pointer gesture have passed.
+// Repaint/re-layout within the same egui frame cannot arm a second time.
+#[derive(Default)]
+struct PreviewInput {
+    last_frame: Option<u64>,
+    armed: bool,
+    accept: bool,
+}
+
+impl PreviewInput {
+    fn begin(&mut self, frame: u64, pointer_down: bool) -> bool {
+        if self.last_frame != Some(frame) {
+            self.last_frame = Some(frame);
+            self.accept = self.armed;
+            if !pointer_down {
+                self.armed = true;
+            }
+        }
+        self.accept
+    }
+}
+
+fn preview_input_ready(input: &mut PreviewInput, focus: &mut super::focus::Focus, ui: &Ui, default: Id) -> bool {
+    let ready = input.begin(ui.ctx().cumulative_frame_nr(), ui.input(|i| i.pointer.any_down()));
+    if !ready {
+        focus.pause_frame();
+        focus.current = Some(default);
+        focus.by_pointer = false;
+    }
+    ready
+}
+
 #[derive(Default)]
 pub(super) struct Local {
     mode: Mode,
@@ -25,12 +58,14 @@ pub(super) struct Local {
     revision: u64,
     reveal_group: Option<u64>,
     shelf: Option<Shelf>,
+    preview_input: PreviewInput,
     pub(super) draft: String,
 }
 
 impl Local {
     pub(super) fn discard_editor(&mut self) {
         self.draft.clear();
+        self.preview_input = PreviewInput::default();
         self.reveal_group = None;
         self.mode = Mode::Browse;
         self.revision = 0; // Re-read once on page transitions, including changes from another process.
@@ -727,7 +762,8 @@ fn account_hidden_rows(state: &client::State, hidden: &BTreeSet<AppId>) -> Vec<(
         let name = state.apps.as_ref().and_then(|apps| apps.get(&id))
             .filter(|app| app.app_id == id)
             .map(|app| app.name.trim())
-            .filter(|name| usable_title(name) && !name.chars().any(char::is_control))
+            .filter(|name| usable_title(name) && !name.chars().any(|c| c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
             .map(str::to_owned)
             .unwrap_or_else(|| t!("App {id}", id = id));
         (id, name)
@@ -745,8 +781,6 @@ fn hidden_preview_status(rows: Option<&[(AppId, String)]>) -> Option<&'static st
 }
 
 fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId) -> f32 {
-    use super::steam_ui::primitives::sp_row_info;
-
     // Do not accept a stale or out-of-context detail as an account entry point.
     if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL) {
         bp.back(f.now);
@@ -764,25 +798,33 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Hidden Games"));
     bp.preferred = Some(back);
-    if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated {
+    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
+    if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated && ready {
+        bp.focus.pause_frame();
         bp.back(f.now);
         return y - top + h + 24.0 * s;
     }
     y += h + 12.0 * s;
-    if let Some(status) = hidden_preview_status(rows.as_deref()) {
-        sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), status, s);
-        y += h;
-    } else if let Some(rows) = rows {
-        // Passive rows do not register an action, including launch or unhide.
-        for (id, name) in rows {
-            let row = rect(y);
-            if row.intersects(ui.clip_rect()) {
-                sp_row_info(ui.painter(), row, &name, &format!("#{id}"), s);
-            }
-            y += h;
+    paint_hidden_preview_rows(ui, rows.as_deref(), rect(y), s) - top + 24.0 * s
+}
+
+// Intentionally paint-only: no input registration, launch, unhide, or edit.
+// The live page and headless regression use this same production painter.
+fn paint_hidden_preview_rows(ui: &Ui, rows: Option<&[(AppId, String)]>, first: Rect, s: f32) -> f32 {
+    use super::steam_ui::primitives::sp_row_info;
+
+    if let Some(status) = hidden_preview_status(rows) {
+        sp_row_info(ui.painter(), first, t!("Hidden Games"), status, s);
+        return first.bottom();
+    }
+    let rows = rows.unwrap_or_default();
+    for (n, (id, name)) in rows.iter().enumerate() {
+        let row = first.translate(vec2(0.0, n as f32 * first.height()));
+        if row.intersects(ui.clip_rect()) {
+            sp_row_info(ui.painter(), row, name, &format!("#{id}"), s);
         }
     }
-    y - top + 24.0 * s
+    first.top() + rows.len() as f32 * first.height()
 }
 
 // Fit the preview without shrinking the only real control below the usual
@@ -815,40 +857,41 @@ fn create_preview_layout(view: Rect, scale: f32) -> Option<[Rect; 5]> {
     Some([card, title, name, disabled, cancel])
 }
 
-fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: SteamId) -> f32 {
-    use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info};
+// This renderer owns only the cancel intent. It has no BigPicture app,
+// provider, Shelf, extension-action list, draft field or save operation.
+fn draw_create_preview(ui: &Ui, focus: &mut super::focus::Focus, input: &mut PreviewInput,
+    screen: Rect, scale: f32, cancel_id: Id) -> Option<bool> {
+    use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info, sp_button, SpButtonKind};
 
+    let [card, title, name, disabled, cancel] = create_preview_layout(screen, scale)?;
+    let ready = preview_input_ready(input, focus, ui, cancel_id);
+    let chrome = sp_modal_dialog_shell(ui, screen, card, 1.0, scale);
+    let p = ui.painter().with_clip_rect(card);
+    let title_scale = (title.height() / 36.0).min(scale);
+    super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),
+        ui::widgets::font_semibold(24.0 * title_scale), SpPalette::HIGH_EMPHASIS, title.width());
+    sp_row_info(&p, name, t!("Collection name"), t!("Read only"), title_scale);
+    // A disabled informational row, not a Create/Save button or editor input.
+    sp_row_info(&p, disabled, t!("Create"), t!("Unavailable"), title_scale);
+    let canceled = sp_button(ui, focus, cancel_id, cancel, card.intersect(ui.clip_rect()),
+        Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, title_scale).activated;
+    Some(ready && (canceled || chrome.dismissed_outside))
+}
+
+fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: SteamId) -> f32 {
     if !hidden_preview_allowed(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW) {
         bp.back(f.now);
         return 0.0;
     }
     let screen = f.view.intersect(ui.clip_rect());
-    let Some([card, title, name, disabled, cancel]) = create_preview_layout(screen, f.s) else {
+    let cancel_id = Id::unique(("bp-account-collection-create-cancel", owner));
+    bp.preferred = Some(cancel_id);
+    let Some(canceled) = draw_create_preview(ui, &mut bp.focus, &mut bp.local_groups.preview_input,
+        screen, f.s, cancel_id) else {
         bp.back(f.now);
         return 0.0;
     };
-    let chrome = sp_modal_dialog_shell(ui, screen, card, 1.0, f.s);
-    let p = ui.painter().with_clip_rect(card);
-    let title_scale = (title.height() / 36.0).min(f.s);
-    super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),
-        ui::widgets::font_semibold(24.0 * title_scale), SpPalette::HIGH_EMPHASIS, title.width());
-    sp_row_info(&p, name, t!("Collection name"), t!("Read only"), title_scale);
-    // A disabled informational row, not a Create/Save button and not an input
-    // into the real Shelf editor. This preview cannot start an edit or write.
-    sp_row_info(&p, disabled, t!("Create"), t!("Unavailable"), title_scale);
-    let cancel_id = Id::unique(("bp-account-collection-create-cancel", owner));
-    let opening = bp.focus.current != Some(cancel_id);
-    if opening {
-        // The opening press/release belongs to the parent, not this modal.
-        bp.focus.pause_frame();
-        bp.preferred = Some(cancel_id);
-    }
-    let canceled = super::steam_ui::primitives::sp_button(
-        ui, &mut bp.focus, cancel_id, cancel, card.intersect(ui.clip_rect()),
-        Some(icons::X), t!("Cancel"), super::steam_ui::primitives::SpButtonKind::Neutral,
-        None, title_scale,
-    ).activated;
-    if !opening && (canceled || chrome.dismissed_outside) {
+    if canceled {
         bp.focus.pause_frame();
         bp.back(f.now);
     }
@@ -1176,6 +1219,126 @@ mod tests {
     }
 
     #[test]
+    fn preview_input_ignores_opening_frame_and_inherited_pointer_release() {
+        let mut local = Local::default();
+        let guard = &mut local.preview_input;
+        assert!(!guard.begin(10, true));
+        assert!(!guard.begin(10, false), "same-frame repaint must not arm");
+        assert!(!guard.begin(11, true));
+        assert!(!guard.begin(12, false), "old pointer release must be swallowed");
+        assert!(!guard.begin(12, false));
+        assert!(guard.begin(13, true), "a fresh gesture may begin");
+        assert!(guard.begin(14, false));
+        local.discard_editor();
+        assert!(!local.preview_input.begin(14, false), "reopen resets even within a frame");
+        assert!(local.preview_input.begin(15, false));
+    }
+
+    fn preview_frame(ctx: &egui::Context, focus: &mut super::super::focus::Focus,
+        input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
+        events: Vec<egui::Event>, cancel_id: Id) -> (bool, Vec<String>) {
+        let mut outcome = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+        }, |ui| {
+            focus.begin(ui, None, press);
+            outcome = draw_create_preview(ui, focus, input, screen, 1.0, cancel_id);
+        });
+        out.textures_delta.clear();
+        (outcome.expect("valid preview layout"), preview_labels(&out))
+    }
+
+    fn preview_labels(out: &egui::FullOutput) -> Vec<String> {
+        fn text(shape: &egui::Shape, labels: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => for s in shapes { text(s, labels); },
+                _ => {},
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in &out.shapes { text(&clipped.shape, &mut labels); }
+        labels
+    }
+
+    fn pointer_at(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn cancel_preview_real_painter_suppresses_opening_a_and_has_no_create_action() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let id = Id::unique("cancel-preview-regression");
+        let mut focus = super::super::focus::Focus::default();
+        let mut guard = PreviewInput::default();
+        focus.current = Some(id);
+        let (closed, labels) = preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, true, vec![], id);
+        assert!(!closed, "inherited A cannot dismiss even if Cancel is already focused");
+        assert_eq!(focus.current, Some(id));
+        assert!(labels.iter().any(|label| label.contains(t!("Collection name"))));
+        assert!(labels.iter().any(|label| label.contains(t!("Unavailable"))));
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
+        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.2, true, vec![], id).0);
+    }
+
+    #[test]
+    fn cancel_preview_real_painter_ignores_disabled_row_and_accepts_outside_after_focus_drift() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let [_, _, _, blocked, cancel] = create_preview_layout(screen, 1.0).unwrap();
+        let id = Id::unique("cancel-preview-pointer-regression");
+        let mut focus = super::super::focus::Focus::default();
+        let mut guard = PreviewInput::default();
+        let outside = pos2(8.0, 8.0);
+        // Enter with the pointer already down on the parent's opening region.
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, false, pointer_at(outside, true), id).0);
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.05, false, pointer_at(outside, false), id).0);
+        // "Create" is a passive row, so a real click cannot dismiss or write.
+        let inside = blocked.center();
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, pointer_at(inside, true), id).0);
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.15, false, pointer_at(inside, false), id).0);
+        // Losing Cancel focus must not re-arm the opening gate and swallow Back.
+        focus.current = Some(Id::unique("other-chrome"));
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.2, false, pointer_at(outside, true), id).0);
+        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.25, false, pointer_at(outside, false), id).0);
+        // A fresh visit must arm again, then accept the actual Cancel button.
+        guard = PreviewInput::default();
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.35, false, pointer_at(cancel.center(), true), id).0);
+        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
+    }
+
+    #[test]
+    fn hidden_preview_paints_passive_rows_and_distinguishes_unknown_from_empty() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(880.0, 480.0));
+        let first = Rect::from_min_size(pos2(20.0, 20.0), vec2(760.0, 58.0));
+        let rows = [(7, "Fixture 7".to_owned()), (9, "Fixture 9".to_owned())];
+        for (i, result) in [None, Some(&[][..]), Some(&rows[..])].into_iter().enumerate() {
+            let mut bottom = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(i as f64 + 1.0), ..Default::default()
+            }, |ui| {
+                bottom = Some(paint_hidden_preview_rows(ui, result, first, 1.0));
+            });
+            out.textures_delta.clear();
+            assert_eq!(bottom, Some(first.top() + if i == 2 { 116.0 } else { 58.0 }));
+            let labels = preview_labels(&out);
+            match i {
+                0 => assert!(labels.iter().any(|text| text.contains(t!("Unavailable")))),
+                1 => assert!(labels.iter().any(|text| text.contains(t!("No hidden games")))),
+                _ => for expected in ["Fixture 7", "Fixture 9", "#7", "#9"] {
+                    assert!(labels.iter().any(|text| text.contains(expected)), "missing passive label {expected}");
+                }
+            }
+        }
+        assert_ne!(hidden_preview_status(None), hidden_preview_status(Some(&[])));
+    }
+
+    #[test]
     fn collection_create_preview_cancel_reveals_exact_opener_and_preserves_shelf() {
         let mut bp = BigPicture::default();
         let parent = Page::DeviceCollections(41, None);
@@ -1242,13 +1405,15 @@ mod tests {
             (7, model::OwnedApp { app_id: 7, name: "Visible title".into(), ..Default::default() }),
             (8, model::OwnedApp { app_id: 8, name: "Not hidden".into(), ..Default::default() }),
             (9, model::OwnedApp { app_id: 98, name: "Wrong app metadata".into(), ..Default::default() }),
+            (11, model::OwnedApp { app_id: 11, name: "Spoof\u{202e}7".into(), ..Default::default() }),
         ].into_iter().collect());
-        let hidden = BTreeSet::from([0, 7, 9]);
+        let hidden = BTreeSet::from([0, 7, 9, 11]);
         let rows = account_hidden_rows(&state, &hidden);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert!(rows.contains(&(7, "Visible title".into())));
         assert!(rows.contains(&(9, t!("App {id}", id = 9))));
-        assert_eq!(hidden, BTreeSet::from([0, 7, 9]));
+        assert!(rows.contains(&(11, t!("App {id}", id = 11))));
+        assert_eq!(hidden, BTreeSet::from([0, 7, 9, 11]));
         assert_eq!(hidden_preview_status(Some(&rows)), None);
         assert_eq!(hidden_preview_status(Some(&[])), Some(t!("No hidden games")));
         assert_eq!(hidden_preview_status(None), Some(t!("Unavailable")));
