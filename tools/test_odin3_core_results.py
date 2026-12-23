@@ -95,6 +95,7 @@ class Results(unittest.TestCase):
             ("aurora", "image_cache::tests"): (
                 "localized_art_waits_for_preferred_then_falls_back_using_real_url_keys",
                 "localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks",
+                "localized_art_portrait_candidates_skip_wrong_shape_before_pregenerated_fallback",
             ),
             ("aurora", "bigpicture::screens"): (
                 "recent_home_history_requires_the_active_owner_and_respects_hidden_apps",

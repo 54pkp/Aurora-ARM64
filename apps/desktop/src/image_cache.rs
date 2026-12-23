@@ -289,24 +289,36 @@ fn evict_ready_lru(
     }
 }
 
-fn localized_art_sources(uri: &str) -> Option<Vec<String>> {
+fn localized_art_sources(uri: &str) -> Option<(&'static str, Vec<String>)> {
     let cached = uri.strip_prefix(CACHED_ART_PREFIX);
-    let mut sources = model::art::candidate_urls(cached.unwrap_or(uri))?;
+    let (slot, mut sources) = model::art::candidate_urls_with_slot(cached.unwrap_or(uri))?;
     if cached.is_some() {
         for url in &mut sources {
             url.insert_str(0, CACHED_ART_PREFIX);
         }
     }
-    Some(sources)
+    Some((slot, sources))
 }
 
-fn load_first_art(sources: &[String], mut load: impl FnMut(&str) -> BytesLoadResult) -> BytesLoadResult {
+fn accepts_artwork(slot: &str, bytes: &[u8]) -> bool {
+    let Ok(format) = image::guess_format(bytes) else { return false };
+    if slot != "library_600x900.jpg" {
+        return true;
+    }
+    // Check the source dimensions, not the texture after the cover resize.
+    // A valid JPEG/PNG with a misleading portrait filename is still a miss.
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_dimensions()
+        .is_ok_and(|(w, h)| w != 0 && w < h && h <= 8192)
+}
+
+fn load_first_art(slot: &str, sources: &[String], mut load: impl FnMut(&str) -> BytesLoadResult) -> BytesLoadResult {
     let mut last_missing = LoadError::NotSupported;
     let mut retryable = None;
     for url in sources {
         match load(url) {
-            Ok(BytesPoll::Ready { ref bytes, .. }) if image::guess_format(&bytes[..]).is_err() => {
-                // Treat an HTML/error document returned as HTTP 200 as a miss.
+            Ok(BytesPoll::Ready { ref bytes, .. }) if !accepts_artwork(slot, &bytes[..]) => {
+                // An error document or a non-portrait body in a portrait slot is a miss.
                 retryable.get_or_insert_with(|| LoadError::Loading("invalid artwork bytes".into()));
             }
             // Wait for a preferred in-flight candidate before trying lower priority.
@@ -331,10 +343,10 @@ impl BytesLoader for ImageCache {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if let Some(sources) = localized_art_sources(uri) {
+        if let Some((slot, sources)) = localized_art_sources(uri) {
             // Cache successful bytes and failures under the actual URL, never
             // under the locale alias (fallback must not poison the primary).
-            return load_first_art(&sources, |source| self.load(ctx, source));
+            return load_first_art(slot, &sources, |source| self.load(ctx, source));
         }
         let cached = uri.strip_prefix(CACHED_ART_PREFIX);
         let source = cached.unwrap_or(uri);
@@ -558,7 +570,7 @@ impl BytesLoader for ImageCache {
 
     fn forget(&self, uri: &str) {
         let mut entries = lock_unpoisoned(&self.entries);
-        if let Some(sources) = localized_art_sources(uri) {
+        if let Some((_, sources)) = localized_art_sources(uri) {
             for source in sources {
                 // Reclaim offloaded bytes but keep negative-cache TTLs.
                 if matches!(entries.get(&source), Some(Entry::Ready(..))) {
@@ -1251,7 +1263,8 @@ mod tests {
     fn localized_art_waits_for_preferred_then_falls_back_using_real_url_keys() {
         let primary = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/zh/header.jpg";
         let request = format!("{primary}?aurora_art=schinese,en/header.jpg");
-        let sources = localized_art_sources(&request).unwrap();
+        let (slot, sources) = localized_art_sources(&request).unwrap();
+        assert_eq!(slot, "header.jpg");
         assert_eq!(sources.len(), 4);
         assert_eq!(sources[0], primary);
         assert!(sources[1].ends_with("/en/header.jpg"));
@@ -1259,7 +1272,7 @@ mod tests {
         assert_ne!(ImageCache::key(&sources[0]), ImageCache::key(&sources[1]));
 
         let mut tried = Vec::new();
-        let pending = load_first_art(&sources, |url| {
+        let pending = load_first_art(slot, &sources, |url| {
             tried.push(url.to_string());
             Ok(BytesPoll::Pending { size: None })
         }).unwrap();
@@ -1270,7 +1283,7 @@ mod tests {
         };
         for winner in [1, 3] {
             tried.clear();
-            let selected = load_first_art(&sources, |url| {
+            let selected = load_first_art(slot, &sources, |url| {
                 tried.push(url.to_string());
                 if url == sources[winner] {
                     Ok(fixture_png())
@@ -1281,7 +1294,7 @@ mod tests {
             assert!(matches!(selected, BytesPoll::Ready { .. }));
             assert_eq!(tried, sources[..=winner]);
         }
-        let failed = load_first_art(&sources, |url| Err(LoadError::Loading(
+        let failed = load_first_art(slot, &sources, |url| Err(LoadError::Loading(
             if url == sources[0] { "network timeout" } else { "HTTP 404 fixture" }.into()
         )));
         assert!(matches!(failed, Err(LoadError::Loading(reason)) if reason == "network timeout"));
@@ -1291,10 +1304,42 @@ mod tests {
     fn localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks() {
         let primary = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/zh/library_hero.jpg";
         let url = format!("{CACHED_ART_PREFIX}{primary}?aurora_art=schinese,en/library_hero.jpg");
-        assert!(localized_art_sources(&url).unwrap().iter().all(|url| url.starts_with(CACHED_ART_PREFIX)));
+        assert!(localized_art_sources(&url).unwrap().1.iter().all(|url| url.starts_with(CACHED_ART_PREFIX)));
         for bad in ["en/header.jpg", "../../library_hero.jpg", "//unknown.test/library_hero.jpg", "https://unknown.test/library_hero.jpg", "a/library_hero.jpg,b/library_hero.jpg,c/library_hero.jpg,d/library_hero.jpg,e/library_hero.jpg,f/library_hero.jpg"] {
             assert!(localized_art_sources(&format!("{primary}?aurora_art=schinese,{bad}")).is_none());
         }
+    }
+
+    #[test]
+    fn localized_art_portrait_candidates_skip_wrong_shape_before_pregenerated_fallback() {
+        let primary = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/zh/library_capsule_schinese_2x.webp";
+        let request = format!("{CACHED_ART_PREFIX}{primary}?aurora_art=schinese,en/library_600x900.jpg");
+        let (slot, sources) = localized_art_sources(&request).unwrap();
+        assert_eq!(slot, "library_600x900.jpg");
+        assert!(sources.iter().all(|url| url.starts_with(CACHED_ART_PREFIX)));
+        assert!(sources.iter().all(|url| !url.contains("/header")));
+        assert!(sources[4].ends_with("/440/portrait.png?v=2"));
+        assert!(sources[5].ends_with("/440/portrait.png?v=2"));
+
+        fn fixture(width: u32, height: u32) -> BytesPoll {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(width, height).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            BytesPoll::Ready { bytes: Bytes::from(out.into_inner()), mime: None, size: None }
+        }
+        let mut tried = Vec::new();
+        let selected = load_first_art(slot, &sources, |url| {
+            let i = tried.len();
+            tried.push(url.to_owned());
+            match i {
+                0 => Ok(fixture(3, 2)), // localized body is actually wide
+                1 => Ok(fixture(2, 2)), // English body is square
+                4 => Ok(fixture(2, 3)), // modern pregenerated portrait succeeds
+                _ => Err(LoadError::Loading("HTTP 404 fixture".into())),
+            }
+        }).unwrap();
+        assert_eq!(tried, sources[..=4]);
+        assert!(matches!(selected, BytesPoll::Ready { bytes, .. } if accepts_artwork(slot, &bytes[..])));
+        assert!(load_first_art(slot, &sources, |_| Ok(fixture(3, 2))).is_err());
     }
 
     #[test]

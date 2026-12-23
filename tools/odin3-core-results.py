@@ -118,6 +118,7 @@ REQUIRED = {
         "bigpicture::steam_ui::chrome::status_flow::tests::optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff",
         "bigpicture::steam_ui::chrome::footer_flow::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",
         "bigpicture::steam_ui::chrome::footer_flow::tests::every_localized_hint_keeps_its_own_target_on_overflow"
+        "image_cache::tests::localized_art_portrait_candidates_skip_wrong_shape_before_pregenerated_fallback",
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",

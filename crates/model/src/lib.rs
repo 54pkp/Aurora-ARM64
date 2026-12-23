@@ -3387,8 +3387,13 @@ pub mod art {
     }
 
     /// Decode a localized artwork request into same-app, same-slot HTTPS URLs.
-    /// Never redirect to arbitrary hosts, a different media type, or another app.
     pub fn candidate_urls(url: &str) -> Option<Vec<String>> {
+        candidate_urls_with_slot(url).map(|(_, urls)| urls)
+    }
+
+    /// Return the validated slot as well, so renderers can check actual media dimensions.
+    /// Never redirect to arbitrary hosts, a different media type, or another app.
+    pub fn candidate_urls_with_slot(url: &str) -> Option<(&'static str, Vec<String>)> {
         let (primary, query) = url.split_once(ART_QUERY)?;
         let (app, first) = primary.strip_prefix(ASSETS)?.strip_prefix('/')?.split_once('/')?;
         let id = app.parse::<AppId>().ok()?;
@@ -3411,7 +3416,7 @@ pub mod art {
             urls.push(portrait_fallback(id));
             urls.push(format!("{CDN}/{id}/portrait.png?v=2"));
         }
-        Some(urls)
+        Some((file, urls))
     }
 
     fn url(id: AppId, file: &'static str) -> String {
