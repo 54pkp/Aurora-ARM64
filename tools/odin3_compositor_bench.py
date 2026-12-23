@@ -1482,7 +1482,7 @@ def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, 
     Rubric order:
       1. Functionality completeness (higher pass ratio / all-pass wins)
       2. Frametime & latency (lower drop_pct, then lower P99/P95/P50 ms,
-         then higher direct scanout % as compositor latency proxy)
+         lower maximum interval, then higher direct scanout % as latency proxy)
       3. Lower power consumption (lower real battery avg_power_w, then lower
          compositor CPU%)
 
@@ -1517,6 +1517,13 @@ def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, 
     b_p50 = _frametime_metric(b, "p50_ms")
     if a_p50 is not None and b_p50 is not None and abs(a_p50 - b_p50) > FRAMETIME_P99_TIE_MS:
         return (-1 if a_p50 < b_p50 else 1), "Frametime & latency (P50 frametime)"
+
+    # A single long, observed gap can be below both the percentile cutoff
+    # and the dropped-interval tolerance. Do not let power hide that gap.
+    a_max = _frametime_metric(a, "max_ms")
+    b_max = _frametime_metric(b, "max_ms")
+    if a_max is not None and b_max is not None and abs(a_max - b_max) > FRAMETIME_P99_TIE_MS:
+        return (-1 if a_max < b_max else 1), "Frametime & latency (maximum frame interval)"
 
     a_ds = _metric_float(a, "scanout", "direct_scanout_pct")
     b_ds = _metric_float(b, "scanout", "direct_scanout_pct")
@@ -1635,7 +1642,7 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
                     duration == round(window_s, 3)
                     and all(
                         _metric_float(frametime, key) == actual[key]
-                        for key in ("count", "span_s", "p50_ms", "p95_ms", "p99_ms")
+                        for key in ("count", "span_s", "p50_ms", "p95_ms", "p99_ms", "max_ms")
                     )
                     and _frametime_metric(report, "drop_pct", "dropped_frame_pct") == actual["drop_pct"]
                 )
@@ -1660,6 +1667,12 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
         p99 = _frametime_metric(report, "p99_ms")
         if p50 is None or p95 is None or p99 is None or not 0 < p50 <= p95 <= p99:
             missing.append("valid frametime percentiles")
+        max_ms = _frametime_metric(report, "max_ms")
+        if max_ms is None or max_ms <= 0 or (p99 is not None and max_ms < p99) or (
+            span is not None and max_ms / 1000.0 > span
+            and not math.isclose(max_ms / 1000.0, span, rel_tol=1e-12)
+        ):
+            missing.append("valid frametime.max_ms")
         drop_pct = _frametime_metric(report, "drop_pct", "dropped_frame_pct")
         if drop_pct is None or not 0 <= drop_pct <= 100:
             missing.append("valid dropped-frame percentage")

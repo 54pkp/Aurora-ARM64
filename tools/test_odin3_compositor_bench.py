@@ -471,6 +471,7 @@ class CompareAndRubricTests(unittest.TestCase):
         self, root: Path, compositor: str, column: str, span_s: int,
         *, process_seen: bool = True, isolated_tail: bool = False,
         observed_span_s: int | None = None, transport: str = "csv",
+        scenario: str = "tunic",
     ) -> Path:
         path = root / f"{compositor}.{transport}"
         second = 1_000_000_000
@@ -494,7 +495,8 @@ class CompareAndRubricTests(unittest.TestCase):
             coverage_path = root / f"{compositor}.coverage.json"
             coverage_path.write_text(json.dumps({
                 "clock": "CLOCK_MONOTONIC", "boot_id": "test-boot", "source": transport,
-                "semantics": "present", "heartbeats": [[ns, bisect_right(seen, ns), 0] for ns in beats],
+                "semantics": "vblank" if column == "vblank_ns" else "present",
+                "heartbeats": [[ns, bisect_right(seen, ns), 0] for ns in beats],
             }), encoding="utf-8")
             coverage_args = ["--frametime-coverage", str(coverage_path)]
         out_path = root / f"{compositor}.json"
@@ -510,8 +512,9 @@ class CompareAndRubricTests(unittest.TestCase):
         ):
             self.assertEqual(
                 bench.main([
-                    "--collect", "--compositor", compositor, "--scenario", "tunic",
-                    "--game-proc", "TUNIC", "--seconds", "30",
+                    "--collect", "--compositor", compositor, "--scenario", scenario,
+                    *([] if scenario == "idle" else ["--game-proc", "TUNIC"]),
+                    "--seconds", "30",
                     "--frametime-csv" if transport == "csv" else "--frametime-log", str(path),
                     *coverage_args,
                     "--battery-uevent", str(root / "missing-uevent"),
@@ -629,6 +632,75 @@ class CompareAndRubricTests(unittest.TestCase):
             self.assertEqual(stalled["frametime"]["dropped_frames"], 1)
             self._assert_incomparable([full, lost], "verified continuous same-window frametime coverage")
             self.assertNotEqual(bench.rank_reports([full, stalled])["deciding_tier"], "Incomparable")
+
+    def test_verified_28s_stall_loses_before_power(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for transport in ("csv", "frametime_log"):
+                with self.subTest(transport=transport):
+                    full_path = self._collect_csv_report(
+                        root, "smooth", "presented_ns", 30, observed_span_s=30, transport=transport,
+                    )
+                    stall_path = self._collect_csv_report(
+                        root, "stalled", "presented_ns", 2,
+                        isolated_tail=True, observed_span_s=2, transport=transport,
+                    )
+                    full, stalled = [
+                        json.loads(p.read_text(encoding="utf-8")) for p in (full_path, stall_path)
+                    ]
+                    sf, lf = full["frametime"], stalled["frametime"]
+                    self.assertIn("coverage", lf)
+                    self.assertEqual(lf["span_s"], 30.0)
+                    self.assertEqual(lf["max_ms"], 28000.0)
+                    self.assertLess(lf["drop_pct"] - sf["drop_pct"], bench.FRAMETIME_DROP_TIE_PCT)
+                    for percentile in ("p50_ms", "p95_ms", "p99_ms"):
+                        self.assertEqual(sf[percentile], lf[percentile])
+                    full["power"]["avg_power_w"] = 6.0
+                    stalled["power"]["avg_power_w"] = 4.0
+                    full_path.write_text(json.dumps(full), encoding="utf-8")
+                    stall_path.write_text(json.dumps(stalled), encoding="utf-8")
+                    for pair in ([stalled, full], [full, stalled]):
+                        result = bench.rank_reports(pair)
+                        winner = result["winner"]
+                        self.assertEqual(winner and winner["compositor"], "smooth")
+                        self.assertIn("maximum frame interval", result["deciding_tier"])
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        self.assertEqual(bench.main(["--compare", str(stall_path), str(full_path)]), 0)
+                    self.assertIn("**Winner:** **smooth**", stdout.getvalue())
+                    lf["max_ms"] = sf["max_ms"]
+                    self._assert_incomparable([full, stalled], "verified continuous same-window frametime coverage")
+
+    def test_verified_idle_vblank_without_a_game_still_ranks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [
+                self._collect_csv_report(
+                    root, name, "vblank_ns", 30,
+                    observed_span_s=30, scenario="idle", process_seen=False,
+                )
+                for name in ("idle-a", "idle-b")
+            ]
+            a, b = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+            for report in (a, b):
+                self.assertIsNone(report["process"]["game"])
+                self.assertIn("coverage", report["frametime"])
+            a["power"]["avg_power_w"] = 4.0
+            b["power"]["avg_power_w"] = 6.0
+            result = bench.rank_reports([b, a])
+            self.assertIs(result["winner"], a)
+            self.assertEqual(result["deciding_tier"], "Lower power consumption")
+
+    def test_missing_or_invalid_max_interval_cannot_fall_through_to_power(self) -> None:
+        full = self._make_report("sway", power_w=6.0)
+        for value in (None, 0.0, 7.0, 30001.0, float("inf"), True):
+            with self.subTest(value=value):
+                cheap = self._make_report("kwin", power_w=4.0)
+                if value is None:
+                    del cheap["frametime"]["max_ms"]
+                else:
+                    cheap["frametime"]["max_ms"] = value
+                self._assert_incomparable([full, cheap], "frametime.max_ms")
 
     def test_malformed_stale_or_inconsistent_import_coverage_does_not_rank(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
