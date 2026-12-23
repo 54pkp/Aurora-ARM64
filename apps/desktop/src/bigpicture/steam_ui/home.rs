@@ -577,7 +577,8 @@ fn draw_inner_with_art(
     }
 
     let hero = Rect::from_min_size(
-        pos2(view.left(), full_top), vec2(view.width(), view.height() + header_h),
+        pos2(view.left(), full_top),
+        vec2(view.width(), home_big_art_stage_height(ui.ctx().content_rect().height(), s)),
     );
     // Reserve the layer now but bind the image after the lower Home regions
     // have registered pointer focus too. A tab hover must not paint a stale
@@ -1484,9 +1485,23 @@ fn home_cover_uv(tex: egui::Vec2, rect: Rect, visible: Rect) -> Option<Rect> {
     Some(Rect::from_min_max(uv(visible.min), uv(visible.max)))
 }
 
+/// BigArt's relative recents stage (sp.css:328) is viewport-height minus
+/// 50 CSS px, not the art image's (possibly animated) bounds or the footer.
+fn home_big_art_stage_height(viewport_height: f32, scale: f32) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 { return 0.0; }
+    let css = super::chrome::home_css_unit(primitives::sanitize_scale(scale));
+    (viewport_height - 50.0 * css).max(0.0)
+}
+
 /// Steam BigArt's vertical art mask (sp.css:328; stops expressed top-down).
-/// Apply it to the real pixels rather than drawing a synthetic wallpaper.
+/// Both the outer RecentGamesBackgroundContainer and its nested
+/// RecentGamesBackgroundImages layer own this same stage-sized alpha mask
+/// (sp.js:216). Composite their coverage on the true image, not the canvas.
 const HOME_HERO_MASK: [(f32, f32); 4] = [(0.0, 0.85), (0.25, 1.0), (0.8, 1.0), (1.0, 0.0)];
+// The product of two linear ramps is quadratic. With 16 segments the
+// worst linear approximation error is 1/(4*16^2), below one alpha byte
+// even including vertex quantization.
+const HOME_HERO_RAMP_SEGMENTS: usize = 16;
 
 fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> Option<Mesh> {
     if texture.size.x <= texture.size.y { return None; }
@@ -1498,16 +1513,23 @@ fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> 
         let [(begin, start), (end, finish)] = [pair[0], pair[1]];
         let y0 = rect.top() + begin * rect.height();
         let y1 = rect.top() + end * rect.height();
-        let top = y0.max(visible.top());
-        let bottom = y1.min(visible.bottom());
-        if top >= bottom { continue; }
-        let band = Rect::from_min_max(pos2(visible.left(), top), pos2(visible.right(), bottom));
-        let band_uv = Rect::from_min_max(pos2(uv.left(), row(top)), pos2(uv.right(), row(bottom)));
-        let first = mesh.vertices.len();
-        mesh.add_rect_with_uv(band, band_uv, Color32::WHITE);
-        for vertex in &mut mesh.vertices[first..] {
-            let t = (vertex.pos.y - y0) / (y1 - y0);
-            vertex.color = Color32::from_white_alpha(((start + (finish - start) * t) * 255.0).round() as u8);
+        if y1 <= y0 { continue; }
+        let segments = if begin == end || start == finish { 1 } else { HOME_HERO_RAMP_SEGMENTS };
+        for step in 0..segments {
+            let a = y0 + (y1 - y0) * (step as f32 / segments as f32);
+            let b = y0 + (y1 - y0) * ((step + 1) as f32 / segments as f32);
+            let top = a.max(visible.top());
+            let bottom = b.min(visible.bottom());
+            if top >= bottom { continue; }
+            let band = Rect::from_min_max(pos2(visible.left(), top), pos2(visible.right(), bottom));
+            let band_uv = Rect::from_min_max(pos2(uv.left(), row(top)), pos2(uv.right(), row(bottom)));
+            let first = mesh.vertices.len();
+            mesh.add_rect_with_uv(band, band_uv, Color32::WHITE);
+            for vertex in &mut mesh.vertices[first..] {
+                let t = ((vertex.pos.y - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                let single = start + (finish - start) * t;
+                vertex.color = Color32::from_white_alpha((single * single * 255.0).round() as u8);
+            }
         }
     }
     (!mesh.vertices.is_empty()).then_some(mesh)
@@ -2856,9 +2878,17 @@ mod tests {
         assert_eq!(home_hero_uri(local, handheld, 2.0), local);
     }
 
-    fn home_draw_fixture_hero_uri(url: &str, view: Rect) -> String {
-        let height = view.height() + super::super::chrome::header_height(view, 1.5);
+    fn home_draw_fixture_hero_uri(url: &str, view: Rect, screen: Rect) -> String {
+        let height = home_big_art_stage_height(screen.height(), 1.5);
         home_hero_uri(url, vec2(view.width(), height), 1.0)
+    }
+
+    #[test]
+    fn home_big_art_stage_uses_full_viewport_not_footer_or_image_height() {
+        assert!((home_big_art_stage_height(1080.0, 1.5) - 1009.0).abs() < 0.001);
+        assert!((home_big_art_stage_height(760.0, 1.5) - 689.0).abs() < 0.001);
+        assert_eq!(home_big_art_stage_height(30.0, 1.5), 0.0);
+        assert_eq!(home_big_art_stage_height(f32::NAN, 1.5), 0.0);
     }
 
     #[test]
@@ -2866,13 +2896,27 @@ mod tests {
         let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1000.0));
         let texture = egui::load::SizedTexture { id: egui::TextureId::Managed(42), size: vec2(1920.0, 620.0) };
         let whole = home_hero_mesh(texture, hero, hero).unwrap();
-        for (y, alpha) in [(0.0, 217), (250.0, 255), (800.0, 255), (1000.0, 0)] {
+        // Both nested CSS masks are applied, so e.g. .85 becomes .85²
+        // and the middle of the last ramp is .5² rather than .5.
+        for (y, alpha) in [(0.0, 184), (250.0, 255), (800.0, 255), (900.0, 64), (1000.0, 0)] {
             assert!(whole.vertices.iter().any(|v| (v.pos.y - y).abs() < 0.01 && v.color.a() == alpha));
+        }
+        let mut rows: Vec<_> = whole.vertices.iter().filter(|v| v.pos.x == hero.left())
+            .map(|v| (v.pos.y, f32::from(v.color.a()))).collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.dedup_by(|a, b| a.0 == b.0);
+        assert_eq!(rows.len(), 2 * HOME_HERO_RAMP_SEGMENTS + 2);
+        for pair in rows.windows(2) {
+            let y = (pair[0].0 + pair[1].0) * 0.5 / hero.height();
+            let alpha = if y < 0.25 { 0.85 + 0.15 * y / 0.25 }
+                else if y <= 0.8 { 1.0 } else { (1.0 - y) / 0.2 };
+            let interpolated = (pair[0].1 + pair[1].1) * 0.5;
+            assert!((interpolated - alpha * alpha * 255.0).abs() <= 1.0);
         }
         let clip = Rect::from_min_max(pos2(100.0, 900.0), pos2(1820.0, 990.0));
         let cropped = home_hero_mesh(texture, hero, clip).unwrap();
         assert!(cropped.vertices.iter().all(|v| clip.contains(v.pos)));
-        assert!(cropped.vertices.iter().filter(|v| v.pos.y == 900.0).all(|v| v.color.a() == 128));
+        assert!(cropped.vertices.iter().filter(|v| v.pos.y == 900.0).all(|v| v.color.a() == 64));
         assert!(cropped.vertices.iter().all(|v| (v.pos.y / 1000.0 - v.uv.y).abs() < 0.0001));
         assert!(home_hero_mesh(egui::load::SizedTexture { size: vec2(600.0, 900.0), ..texture }, hero, hero).is_none());
     }
@@ -2962,7 +3006,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let urls: Vec<_> = model.carousel.iter()
-            .map(|game| home_draw_fixture_hero_uri(&art::hero(game.app_id), view))
+            .map(|game| home_draw_fixture_hero_uri(&art::hero(game.app_id), view, screen))
             .collect();
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(i, url)| {
@@ -3008,7 +3052,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let ids = [model.carousel[0].focus_id, model.carousel[1].focus_id];
-        let urls = [0, 1].map(|i| home_draw_fixture_hero_uri(&art::hero(model.carousel[i].app_id), view));
+        let urls = [0, 1].map(|i| home_draw_fixture_hero_uri(&art::hero(model.carousel[i].app_id), view, screen));
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![
                 (urls[0].clone(), HeroTestState::Ready(110)),
@@ -3065,8 +3109,8 @@ mod tests {
             assert!(clip.contains(v.pos));
             assert!((0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y));
         }
-        assert!(mesh.vertices.iter().any(|v| v.pos.y == clip.top() && v.color.a() == 232));
-        assert!(mesh.vertices.iter().any(|v| v.pos.y == clip.bottom() && v.color.a() == 128));
+        assert!(mesh.vertices.iter().any(|v| v.pos.y == clip.top() && v.color.a() == 211));
+        assert!(mesh.vertices.iter().any(|v| v.pos.y == clip.bottom() && v.color.a() == 64));
         assert!(home_hero_mesh(tex, rect, clip.translate(vec2(0.0, 1000.0))).is_none());
     }
 
@@ -3079,12 +3123,12 @@ mod tests {
         let mut model = sample_home_model(HomeTab::WhatsNew);
         model.carousel[2].app_id = 0;
         let game = model.carousel[1].focus_id;
-        let uri = home_draw_fixture_hero_uri(&art::hero(model.carousel[1].app_id), view);
+        let uri = home_draw_fixture_hero_uri(&art::hero(model.carousel[1].app_id), view, screen);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![
                 (uri.clone(), HeroTestState::Ready(700)),
-                (home_draw_fixture_hero_uri(&art::hero(model.carousel[0].app_id), view), HeroTestState::Ready(701)),
-                (home_draw_fixture_hero_uri(&art::hero(0), view), HeroTestState::Ready(702)),
+                (home_draw_fixture_hero_uri(&art::hero(model.carousel[0].app_id), view, screen), HeroTestState::Ready(701)),
+                (home_draw_fixture_hero_uri(&art::hero(0), view, screen), HeroTestState::Ready(702)),
             ]),
             calls: Default::default(),
         });
@@ -3258,7 +3302,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let game = &model.carousel[1];
-        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view);
+        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view, screen);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(810))]),
             calls: Default::default(),
@@ -3373,7 +3417,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let game = &model.carousel[1];
-        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view);
+        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view, screen);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(810))]),
             calls: Default::default(),
