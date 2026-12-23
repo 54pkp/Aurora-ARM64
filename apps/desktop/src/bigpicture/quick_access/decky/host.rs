@@ -44,6 +44,13 @@ enum Action {
     Remember(u64),
     TrustSession(u64),
 }
+#[derive(Clone, Copy)]
+enum ReviewDecision {
+    Deny,
+    Allow,
+    Remember,
+    TrustSession,
+}
 pub(super) struct Review {
     id: u64,
     method: String,
@@ -624,24 +631,40 @@ impl Host {
         }
         false
     }
-    fn decide(&mut self, allow: bool) {
-        if let Some(r) = self.reviews.pop_front() {
-            self.send(Action::Decide(r.id, allow && r.until > Instant::now()));
-        }
+    fn respond_to_review(&mut self, id: u64, decision: ReviewDecision, now: Instant) {
         self.gesture = None;
-    }
-    // "Always allow" is only offered for a review the runtime marked as
-    // bindable. Re-check the local deadline and fall back to a plain denial
-    // (never a silent one-shot approval) if the sheet has already expired.
-    fn remember(&mut self) {
-        if let Some(r) = self.reviews.pop_front() {
-            if r.persistent && r.until > Instant::now() {
-                self.send(Action::Remember(r.id));
-            } else {
-                self.send(Action::Decide(r.id, false));
-            }
+        let Some(review) = self.reviews.front().filter(|review| review.id == id) else {
+            return;
+        };
+        let fresh = now < review.until;
+        if !fresh && !matches!(decision, ReviewDecision::Deny)
+            && !matches!(review.kind, ReviewKind::LocalBridge { .. })
+        {
+            // Expiry is not an explicit refusal. The runtime retires its own
+            // request; keep focused_review until update to block same-batch input.
+            let _ = self.reviews.pop_front();
+            return;
         }
-        self.gesture = None;
+        // The local bridge keeps its separate expiry/decision behavior. An
+        // ineligible live choice still fails closed, never as a one-shot approval.
+        let action = match decision {
+            ReviewDecision::Allow => Action::Decide(id, fresh),
+            ReviewDecision::Remember if fresh && review.persistent => Action::Remember(id),
+            ReviewDecision::TrustSession if fresh && self.offers_session(review) => Action::TrustSession(id),
+            _ => Action::Decide(id, false),
+        };
+        let sweep = matches!(action, Action::TrustSession(_)) && self.armada_tab_review(review);
+        let _ = self.reviews.pop_front();
+        if sweep {
+            // The runtime checks each pending call independently, then expires
+            // only the matching sheets. An unacknowledged sheet is shown again.
+            let ids: Vec<_> = self.reviews.iter()
+                .filter(|r| self.armada_tab_review(r))
+                .map(|r| r.id)
+                .collect();
+            self.session_sweep = (!ids.is_empty()).then(|| (now + Duration::from_millis(800), ids));
+        }
+        self.send(action);
     }
     fn armada_tab_review(&self, r: &Review) -> bool {
         r.kind == ReviewKind::SessionEligible && r.args == "[]"
@@ -661,28 +684,6 @@ impl Host {
         until.checked_duration_since(now).filter(|d| !d.is_zero())
     }
 
-    fn trust_session(&mut self) {
-        if let Some(r) = self.reviews.pop_front() {
-            let now = Instant::now();
-            if self.offers_session(&r) && r.until > now {
-                if self.armada_tab_review(&r) {
-                    // The runtime checks each pending call independently, then
-                    // expires only the matching sheets. Keep queued reviews
-                    // intact. If the runtime does not retire one promptly, show
-                    // that undecided sheet again instead of assuming success.
-                    let ids: Vec<_> = self.reviews.iter()
-                        .filter(|r| self.armada_tab_review(r))
-                        .map(|r| r.id)
-                        .collect();
-                    self.session_sweep = (!ids.is_empty()).then(|| (now + Duration::from_millis(800), ids));
-                }
-                self.send(Action::TrustSession(r.id));
-            } else {
-                self.send(Action::Decide(r.id, false));
-            }
-        }
-        self.gesture = None;
-    }
     pub(super) fn editing(&self) -> bool {
         self.editor.is_open()
     }
@@ -730,9 +731,9 @@ impl Host {
         {
             return true;
         }
-        if !self.reviews.is_empty() {
+        if let Some(id) = self.reviews.front().map(|r| r.id) {
             if p == Press::B {
-                self.decide(false);
+                self.respond_to_review(id, ReviewDecision::Deny, Instant::now());
                 return true;
             }
             return false;
@@ -1094,15 +1095,16 @@ impl Host {
             false
         };
         if declined || allow || trust_session || remember {
-            if declined {
-                self.decide(false);
+            let decision = if declined {
+                ReviewDecision::Deny
             } else if allow {
-                self.decide(true);
+                ReviewDecision::Allow
             } else if trust_session {
-                self.trust_session();
+                ReviewDecision::TrustSession
             } else {
-                self.remember();
-            }
+                ReviewDecision::Remember
+            };
+            self.respond_to_review(id, decision, Instant::now());
             rows.ui.ctx().request_repaint();
             return None;
         }
@@ -2028,7 +2030,7 @@ mod tests {
     }
 
     #[test]
-    fn non_persistent_expired_and_save_failed_behave_safely() {
+    fn non_persistent_and_save_failed_behave_safely() {
         use crate::bigpicture::focus::{Focus, Place};
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -2038,7 +2040,7 @@ mod tests {
         }
         ctx.set_fonts(fonts);
 
-        // Non-persistent review hides Always allow and remember() falls back to Deny.
+        // A live non-persistent review hides Always allow; the handler also denies it.
         let (mut h, events, mut input) = harness();
         assert!(
             events
@@ -2096,25 +2098,128 @@ mod tests {
         let y_after_save_failed = step(&mut h, &mut focus, None);
         assert!(y_after_save_failed > y_before_save_failed);
 
-        // Even if called directly, remember() on non-persistent or expired reviews sends Deny.
-        h.remember();
+        h.respond_to_review(1, ReviewDecision::Remember, Instant::now());
         assert!(matches!(input.try_recv(), Ok(Action::Decide(1, false))));
+    }
 
-        assert!(
-            events
-                .try_send(Notice::Ask(Review {
-                    id: 2,
-                    method: "set_fan".into(),
-                    args: "[60]".into(),
-                    until: Instant::now() - Duration::from_secs(1),
-                    persistent: true,
-                    kind: ReviewKind::Request,
-                }))
-                .is_ok()
-        );
+    #[test]
+    fn affirmative_gestures_send_only_before_the_review_deadline() {
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let delta = Duration::from_millis(1);
+        for decision in [ReviewDecision::Allow, ReviewDecision::Remember, ReviewDecision::TrustSession] {
+            for now in [deadline - delta, deadline, deadline + delta] {
+                let (mut h, events, mut input) = harness();
+                h.plugin_name = "Armada Control".into();
+                h.plugin_version = Some("0.1.0".into());
+                for (id, method, until) in [
+                    (20, "get_installed_games", deadline),
+                    (5, "get_compat_applied", deadline + Duration::from_secs(1)),
+                ] {
+                    assert!(events.try_send(Notice::Ask(Review {
+                        id, method: method.into(), args: "[]".into(), until, persistent: true,
+                        kind: ReviewKind::SessionEligible,
+                    })).is_ok());
+                }
+                assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+                let old_sweep = (now != deadline).then(|| (deadline + Duration::from_secs(1), vec![5]));
+                h.session_sweep = old_sweep.clone();
+                h.gesture = Some(now);
+                h.respond_to_review(20, decision, now);
+
+                assert!(h.gesture.is_none());
+                assert_eq!(h.focused_review, Some(20));
+                assert_eq!(h.reviews.front().map(|r| r.id), Some(5));
+                if now < deadline {
+                    assert!(matches!((decision, input.try_recv()),
+                        (ReviewDecision::Allow, Ok(Action::Decide(20, true)))
+                        | (ReviewDecision::Remember, Ok(Action::Remember(20)))
+                        | (ReviewDecision::TrustSession, Ok(Action::TrustSession(20)))));
+                    let expected_sweep = if matches!(decision, ReviewDecision::TrustSession) {
+                        Some((now + Duration::from_millis(800), vec![5]))
+                    } else {
+                        old_sweep
+                    };
+                    assert_eq!(h.session_sweep, expected_sweep);
+                } else {
+                    // With no outbound action, no setter, persistence or grant
+                    // modification can be triggered by the expired gesture.
+                    assert_eq!(h.session_sweep, old_sweep);
+                }
+                assert!(matches!(input.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            }
+        }
+    }
+
+    #[test]
+    fn expired_always_allow_does_not_deny_or_activate_another_review() {
+        let (mut h, events, mut input) = harness();
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let delta = Duration::from_millis(1);
+        // Deliberately use unrelated IDs and deadline order. Only the review
+        // that owned the gesture may be dismissed.
+        for (id, until) in [(30, deadline), (2, deadline + delta), (50, deadline - delta)] {
+            assert!(events.try_send(Notice::Ask(Review {
+                id, method: "set_fan".into(), args: "[60]".into(), until, persistent: true,
+                kind: ReviewKind::Request,
+            })).is_ok());
+        }
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
-        h.remember();
-        assert!(matches!(input.try_recv(), Ok(Action::Decide(2, false))));
+        h.respond_to_review(30, ReviewDecision::Remember, deadline);
+        assert_eq!(h.focused_review, Some(30));
+        assert!(h.input(Press::A));
+        assert!(h.input(Press::B));
+        assert!(input.try_recv().is_err());
+        assert_eq!(h.reviews.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 50]);
+
+        assert!(events.try_send(Notice::Expired(30)).is_ok());
+        assert!(events.try_send(Notice::Expired(30)).is_ok());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(h.focused_review, Some(2));
+        for decision in [ReviewDecision::Allow, ReviewDecision::Remember, ReviewDecision::TrustSession] {
+            h.respond_to_review(30, decision, deadline);
+        }
+        assert!(input.try_recv().is_err());
+        assert_eq!(h.reviews.front().map(|r| r.id), Some(2));
+        h.respond_to_review(2, ReviewDecision::Allow, deadline);
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(2, true))));
+        assert_eq!(h.reviews.front().map(|r| r.id), Some(50));
+    }
+
+    #[test]
+    fn explicit_deny_and_back_still_refuse_an_expired_review() {
+        for back in [false, true] {
+            let (mut h, events, mut input) = harness();
+            let now = Instant::now();
+            assert!(events.try_send(Notice::Ask(Review {
+                id: 1, method: "set_fan".into(), args: "[60]".into(), until: now,
+                persistent: true, kind: ReviewKind::Request,
+            })).is_ok());
+            assert!(matches!(h.update(&egui::Context::default()), Some(Navigation::Focus("decky-deny"))));
+            if back {
+                assert!(h.input(Press::B));
+            } else {
+                h.respond_to_review(1, ReviewDecision::Deny, now);
+            }
+            assert!(matches!(input.try_recv(), Ok(Action::Decide(1, false))));
+            assert!(input.try_recv().is_err() && h.reviews.is_empty());
+        }
+    }
+
+    #[test]
+    fn local_bridge_keeps_its_separate_expired_decision_behavior() {
+        let (mut h, events, mut input) = harness();
+        let id = super::super::local_bridge::REVIEW_ID;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for decision in [ReviewDecision::Allow, ReviewDecision::Remember] {
+            let review = Review::bridge(id, deadline, true, "Synthetic read-only disclosure", false);
+            assert!(events.try_send(Notice::Ask(review)).is_ok());
+            let _ = h.update(&egui::Context::default());
+            h.respond_to_review(id, decision, deadline);
+            assert!(matches!(input.try_recv(), Ok(Action::Decide(got, false)) if got == id));
+            assert!(input.try_recv().is_err() && h.reviews.is_empty());
+        }
     }
 
     #[test]
@@ -2144,7 +2249,7 @@ mod tests {
         assert!(matches!(input.try_recv(), Ok(Action::Decide(42, false))));
         assert!(h.reviews.is_empty());
 
-        // Even if remember() were invoked on a report preview, it always denies.
+        // A live report preview cannot be remembered even if invoked directly.
         assert!(
             events
                 .try_send(Notice::Ask(Review {
@@ -2160,7 +2265,7 @@ mod tests {
                 .is_ok()
         );
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
-        h.remember();
+        h.respond_to_review(43, ReviewDecision::Remember, Instant::now());
         assert!(matches!(input.try_recv(), Ok(Action::Decide(43, false))));
     }
 
@@ -2328,7 +2433,7 @@ mod tests {
                 .is_ok()
         );
         let _ = h.update(&ctx);
-        h.trust_session();
+        h.respond_to_review(10, ReviewDecision::TrustSession, Instant::now());
         assert!(matches!(input.try_recv(), Ok(Action::TrustSession(10))));
 
         // Strictly read-only / NPU plugin must never send TrustSession.
@@ -2348,7 +2453,7 @@ mod tests {
                 .is_ok()
         );
         let _ = npu.update(&ctx);
-        npu.trust_session();
+        npu.respond_to_review(11, ReviewDecision::TrustSession, Instant::now());
         assert!(matches!(npu_input.try_recv(), Ok(Action::Decide(11, false))));
     }
 
@@ -2387,7 +2492,7 @@ mod tests {
             // Allow once does not create a view grant.
             notices.try_send(Notice::Ask(ask(1, reads[0], "[]", ReviewKind::SessionEligible))).ok().unwrap();
             let _ = host.update(&context);
-            host.decide(true);
+            host.respond_to_review(1, ReviewDecision::Allow, Instant::now());
             assert!(matches!(actions.try_recv(), Ok(Action::Decide(1, true))));
             assert!(!replays(&trust, reads[1], &[]));
 
@@ -2398,7 +2503,7 @@ mod tests {
                 notices.try_send(Notice::Ask(ask(id, method, "[]", kind))).ok().unwrap();
             }
             let _ = host.update(&context);
-            host.trust_session();
+            host.respond_to_review(2, ReviewDecision::TrustSession, Instant::now());
             assert!(matches!(actions.try_recv(), Ok(Action::TrustSession(2))));
             assert!(trust.approve_plugin_session(&scope, &plugin, &code, 1));
             let (deadline, pending) = host.session_sweep.as_ref().unwrap();
@@ -2437,7 +2542,8 @@ mod tests {
             let _ = host.update(&context);
             assert_eq!(host.reviews.front().map(|r| r.id), Some(4));
             assert!(host.session_sweep.is_none());
-            host.trust_session(); // sensitive front cannot obtain a session action
+            // The sensitive front cannot obtain a session action.
+            host.respond_to_review(4, ReviewDecision::TrustSession, Instant::now());
             assert!(matches!(actions.try_recv(), Ok(Action::Decide(4, false))));
             assert!(actions.try_recv().is_err());
             host.teardown();
