@@ -1534,13 +1534,19 @@ struct PropertiesDropdownSession {
     kind: PropertiesDropdownKind,
     last_frame: u64,
     shown: Option<PropertiesInputShown>,
+    primary_press_armed: bool,
+    primary_release_frame: Option<u64>,
+    blocked_activation_frame: Option<u64>,
 }
 
 impl PropertiesDropdownSession {
     fn new(scope: PropertiesDropdownScope, kind: PropertiesDropdownKind, frame: u64) -> Option<Self> {
         (scope.owner != 0 && scope.app != 0 && scope.tab == kind.tab()
             && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
-            .then_some(Self { scope, kind, last_frame: frame, shown: None })
+            .then_some(Self {
+                scope, kind, last_frame: frame, shown: None, primary_press_armed: false,
+                primary_release_frame: None, blocked_activation_frame: None,
+            })
     }
 
     fn current(&self, live: Option<PropertiesDropdownScope>, frame: u64) -> bool {
@@ -1548,15 +1554,98 @@ impl PropertiesDropdownSession {
             && performance_contiguous(self.last_frame, frame)
     }
 
-    fn observe(&mut self, signature: Id, frame: u64, pointer_active: bool) -> (bool, bool) {
+    fn observe(
+        &mut self, signature: Id, frame: u64, pointer_active: bool, pointer_pressed: bool,
+    ) -> (bool, bool) {
         let reset_focus = !self.shown.is_some_and(|old| {
             old.scope == signature && performance_contiguous(old.frame, frame)
         });
+        let same_frame = self.shown.is_some_and(|old| old.scope == signature && old.frame == frame);
         let shown = PropertiesInputShown::observe(self.shown, signature, frame, pointer_active);
+        let ready = shown.ready && !shown.wait_pointer_up;
+        if reset_focus || !ready || self.blocked_activation_frame == Some(frame)
+            || self.primary_release_frame == Some(frame)
+        {
+            self.primary_press_armed = false;
+        } else if pointer_pressed && pointer_active {
+            // Only a primary press observed inside this ready option scope
+            // can authorize a later actual click. The shared painter still
+            // owns all hit-testing; this flag grants no pointer action itself.
+            self.primary_press_armed = true;
+        } else if !pointer_active && !same_frame {
+            self.primary_press_armed = false;
+        }
         self.last_frame = frame;
         self.shown = Some(shown);
-        (shown.ready && !shown.wait_pointer_up, reset_focus)
+        (ready && self.blocked_activation_frame != Some(frame), reset_focus)
     }
+
+    fn block_activation(&mut self, frame: u64) {
+        // Rejecting an old option or invalid focus cannot be undone by a
+        // second layout pass of the same input frame.
+        self.blocked_activation_frame = Some(frame);
+        self.primary_press_armed = false;
+    }
+
+    fn consume_primary_release(&mut self, frame: u64) {
+        self.primary_release_frame = Some(frame);
+        self.primary_press_armed = false;
+    }
+}
+
+/// Match the existing shared painter's title/index ID, without creating any
+/// extra focus target. Never treat that reused ID as proof of an old press.
+fn properties_dropdown_option_id(title: &str, idx: usize) -> Id {
+    Id::unique(("sp-dropdown-opt", title, idx))
+}
+
+fn restore_properties_dropdown_selection(
+    focus: &mut Focus, title: &str, count: usize, selected: usize,
+) -> bool {
+    let target = (count != 0).then(|| properties_dropdown_option_id(title, selected.min(count.saturating_sub(1))));
+    let changed = focus.current != target;
+    focus.current = target;
+    focus.by_pointer = false;
+    focus.take_press();
+    changed
+}
+
+fn properties_dropdown_focused_index(focus: &Focus, title: &str, count: usize) -> Option<usize> {
+    (0..count).find(|&idx| focus.current == Some(properties_dropdown_option_id(title, idx)))
+}
+
+fn prepare_properties_dropdown_input(
+    focus: &mut Focus, title: &str, count: usize, selected: usize, ready: bool, reset: bool,
+) -> Option<usize> {
+    let prior = properties_dropdown_focused_index(focus, title, count);
+    if reset || !ready || prior.is_none() {
+        // The shared painter falls back to the selected option. Consume
+        // inherited A before that fallback can turn it into a new choice.
+        restore_properties_dropdown_selection(focus, title, count, selected);
+        return None;
+    }
+    let controller = prior.filter(|&idx| focus.controller_press_on(properties_dropdown_option_id(title, idx)));
+    if controller.is_none() { focus.take_press(); }
+    controller
+}
+
+fn properties_dropdown_pointer_choice(
+    ctx: &egui::Context, sheet: &PropertiesDropdownSession, title: &str,
+    outcome: &SpDropdownOutcome, count: usize, pointer_released: bool,
+) -> Option<usize> {
+    match outcome {
+        SpDropdownOutcome::Selected(idx) if sheet.primary_press_armed && pointer_released
+            && *idx < count
+            && ctx.read_response(properties_dropdown_option_id(title, *idx))
+                .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)) => Some(*idx),
+        _ => None,
+    }
+}
+
+fn properties_dropdown_choice_deliberate(
+    ready: bool, moved: bool, idx: usize, controller: Option<usize>, pointer: Option<usize>,
+) -> bool {
+    ready && !moved && (controller == Some(idx) || pointer == Some(idx))
 }
 
 fn properties_dropdown_key() -> Id {
@@ -2869,18 +2958,17 @@ fn draw_properties_inner(
         // activation to the exact live choices instead, including selection.
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices));
-        let (pointer_down, pointer_released) = ui.input(|i| {
-            (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary))
+        let (pointer_down, pointer_pressed, pointer_released) = ui.input(|i| {
+            (i.pointer.primary_down(), i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.pointer.button_released(egui::PointerButton::Primary))
         });
-        let (ready, reset_focus) = sheet.observe(signature, frame, pointer_down || pointer_released);
-        if reset_focus {
-            bp.focus.current = None; // The painter will focus the actual selected option.
-            bp.focus.take_press();
-        }
-        if !ready {
-            bp.focus.take_press();
-            if !pointer_down { ui.ctx().request_repaint(); }
-        }
+        let (ready, reset_focus) = sheet.observe(signature, frame, pointer_down || pointer_released, pointer_pressed);
+        let ready = ready && !reset_focus && properties_dropdown_focused_index(&bp.focus, dd_title, options.len()).is_some();
+        if !ready { sheet.block_activation(frame); }
+        let controller_choice = prepare_properties_dropdown_input(
+            &mut bp.focus, dd_title, options.len(), selected, ready, reset_focus,
+        );
+        if !ready && !pointer_down { ui.ctx().request_repaint(); }
         let outcome = primitives::sp_dropdown_overlay(
             ui,
             &mut bp.focus,
@@ -2891,9 +2979,15 @@ fn draw_properties_inner(
             s,
         );
         let mut dismiss = false;
+        let rejected_selection = matches!(&outcome, SpDropdownOutcome::Selected(_));
+        let pointer_choice = properties_dropdown_pointer_choice(
+            ui.ctx(), &sheet, dd_title, &outcome, options.len(), pointer_released,
+        );
+        if pointer_released { sheet.consume_primary_release(frame); }
         match outcome {
             SpDropdownOutcome::Open => {}
-            SpDropdownOutcome::Selected(idx) if ready && !bp.focus.moved && idx < options.len()
+            SpDropdownOutcome::Selected(idx) if idx < options.len()
+                && properties_dropdown_choice_deliberate(ready, bp.focus.moved, idx, controller_choice, pointer_choice)
                 && sheet.current(live_properties_dropdown_scope(bp, ui, id,
                     identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
                     has_inline_confirm), frame) =>
@@ -2931,6 +3025,16 @@ fn draw_properties_inner(
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         } else {
+            // A quarantined Selected can still move the shared painter's
+            // interaction focus. Never leave that unchosen option selected
+            // for the next A. Normal ready navigation (Open) stays intact.
+            if !ready || rejected_selection {
+                sheet.block_activation(frame);
+                let changed = restore_properties_dropdown_selection(
+                    &mut bp.focus, dd_title, options.len(), selected,
+                );
+                if changed { ui.ctx().request_repaint(); }
+            }
             ui.ctx().data_mut(|d| d.insert_temp(dropdown_key, sheet));
             drawn.dropdown = true;
         }
@@ -6849,10 +6953,10 @@ mod tests {
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(option);
                 focus.begin(ui, None, true);
-                let (ready, reset) = sheet.observe(sig, frame, pointer);
+                let (ready, reset) = sheet.observe(sig, frame, pointer, false);
                 assert_eq!((ready, reset), (expected_ready, expected_reset));
-                if reset { focus.current = None; focus.take_press(); }
-                if !ready { focus.take_press(); }
+                let controller = prepare_properties_dropdown_input(&mut focus, "Fixture", 3, 0, ready, reset);
+                assert_eq!(controller, expected_ready.then_some(1));
                 let outcome = primitives::sp_dropdown_overlay(ui, &mut focus, screen,
                     "Fixture", &["Default", "Enable", "Disable"], 0, 1.0);
                 // No settings writer is invoked: observe the real painter only.
@@ -6860,6 +6964,147 @@ mod tests {
                 if reset { assert_eq!(focus.current, Some(Id::unique(("sp-dropdown-opt", "Fixture", 0_usize)))); }
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_cannot_transfer_a_from_an_invalid_option() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut focus = Focus::default();
+        let title = "Fixture";
+        let options = ["Default", "Enable", "Disable"];
+        for (old_focus, expected) in [(GamePropertiesTab::Controller.id(), None),
+            (properties_dropdown_option_id(title, 2), Some(2))]
+        {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(old_focus);
+                focus.begin(ui, None, true);
+                let controller = prepare_properties_dropdown_input(&mut focus, title, options.len(), 0, true, false);
+                assert_eq!(controller, expected);
+                let result = primitives::sp_dropdown_overlay(ui, &mut focus, screen, title, &options, 0, 1.0);
+                assert_eq!(match result { SpDropdownOutcome::Selected(idx) => Some(idx), _ => None }, expected);
+                if expected.is_none() {
+                    assert_eq!(focus.current, Some(properties_dropdown_option_id(title, 0)));
+                    assert!(!focus.take_press());
+                }
+            }).textures_delta.clear();
+        }
+        assert!(properties_dropdown_choice_deliberate(true, false, 2, Some(2), None));
+        assert!(!properties_dropdown_choice_deliberate(true, true, 2, Some(2), None));
+        assert!(!properties_dropdown_choice_deliberate(true, false, 2, Some(1), None));
+        assert!(properties_dropdown_choice_deliberate(true, false, 2, None, Some(2)));
+        assert!(!properties_dropdown_choice_deliberate(false, false, 2, None, Some(2)));
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_fresh_pointer_press_never_crosses_signature_or_gap() {
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 1, tab: GamePropertiesTab::Controller };
+        let mut sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput, 1).unwrap();
+        let a = Id::new("choices-a");
+        let b = Id::new("choices-b");
+        // A release arrives from a prior scope with no fresh press.
+        assert_eq!(sheet.observe(a, 1, true, false), (false, true));
+        assert!(!sheet.primary_press_armed);
+        assert_eq!(sheet.observe(a, 2, false, false), (true, false));
+        assert_eq!(sheet.observe(a, 3, true, false), (true, false));
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(a, 4, false, false);
+        // A genuine new press/release belongs only to these options.
+        assert_eq!(sheet.observe(a, 5, true, true), (true, false));
+        assert!(sheet.primary_press_armed);
+        sheet.observe(a, 5, false, false); // consumed event in a second layout pass
+        assert!(sheet.primary_press_armed);
+        sheet.observe(a, 6, true, false); // release
+        assert!(sheet.primary_press_armed);
+        sheet.consume_primary_release(6);
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(a, 6, true, true); // repeated layout, same event
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(a, 7, false, false);
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(a, 8, true, true);
+        assert!(sheet.primary_press_armed);
+        assert_eq!(sheet.observe(b, 9, true, false), (false, true));
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(b, 10, false, false);
+        sheet.observe(b, 11, true, true);
+        assert!(sheet.primary_press_armed);
+        assert_eq!(sheet.observe(b, 13, true, false), (false, true));
+        assert!(!sheet.primary_press_armed);
+        sheet.observe(b, 14, false, false);
+        assert_eq!(sheet.observe(b, 15, true, true), (true, false));
+        sheet.block_activation(15); // invalid/fallback focus, or rejected selection
+        assert_eq!(sheet.observe(b, 15, true, true), (false, false));
+        assert!(!sheet.primary_press_armed);
+        assert_eq!(sheet.observe(b, 16, false, false), (true, false));
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_fresh_primary_click_uses_real_response() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let title = "Fixture";
+        let options = ["Default", "Enable", "Disable"];
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 1, tab: GamePropertiesTab::Controller };
+        let signature = Id::new((scope, title, options, 0));
+        let mut sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput, ctx.cumulative_frame_nr()).unwrap();
+        let mut focus = Focus::default();
+        let mut frame_ix = 0;
+        let mut render = |events: Vec<egui::Event>| {
+            let mut accepted = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                time: Some(frame_ix as f64 * 0.1), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let frame = ctx.cumulative_frame_nr();
+                let (down, pressed, released) = ui.input(|i| (i.pointer.primary_down(),
+                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                    i.pointer.button_released(egui::PointerButton::Primary)));
+                let (ready, reset) = sheet.observe(signature, frame, down || released, pressed);
+                let ready = ready && !reset && properties_dropdown_focused_index(&focus, title, options.len()).is_some();
+                if !ready { sheet.block_activation(frame); }
+                let controller = prepare_properties_dropdown_input(&mut focus, title, options.len(), 0, ready, reset);
+                let outcome = primitives::sp_dropdown_overlay(ui, &mut focus, screen, title, &options, 0, 1.0);
+                let pointer = properties_dropdown_pointer_choice(&ctx, &sheet, title, &outcome, options.len(), released);
+                if released { sheet.consume_primary_release(frame); }
+                // Exercise actual hit-testing but never dispatch an action.
+                if let SpDropdownOutcome::Selected(idx) = outcome
+                    && properties_dropdown_choice_deliberate(ready, focus.moved, idx, controller, pointer)
+                {
+                    accepted = Some(idx);
+                }
+            }).textures_delta.clear();
+            frame_ix += 1;
+            accepted
+        };
+        assert_eq!(render(vec![]), None);
+        assert_eq!(render(vec![]), None);
+        let at = ctx.read_response(properties_dropdown_option_id(title, 1)).unwrap().interact_rect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(render(vec![egui::Event::PointerMoved(at), pointer(true)]), None);
+        assert_eq!(render(vec![pointer(false)]), Some(1));
+        assert_eq!(render(vec![]), None);
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_rejected_choice_restores_authoritative_option() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let title = "Fixture";
+        let mut focus = Focus::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            // Model a rejected old pointer selection on a different option.
+            focus.current = Some(properties_dropdown_option_id(title, 2));
+            focus.begin(ui, None, true);
+            focus.by_pointer = true;
+            assert!(restore_properties_dropdown_selection(&mut focus, title, 3, 1));
+            assert_eq!(focus.current, Some(properties_dropdown_option_id(title, 1)));
+            assert!(!focus.by_pointer && !focus.take_press());
+            let result = primitives::sp_dropdown_overlay(ui, &mut focus, screen, title,
+                &["Default", "Enable", "Disable"], 1, 1.0);
+            assert!(matches!(result, SpDropdownOutcome::Open));
+        }).textures_delta.clear();
     }
 
     #[test]
