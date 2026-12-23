@@ -35,6 +35,20 @@ FAULT_TARGETS = {
     "L11.08": {"service": "content", "route": "/update/v2", "mode": "cut"},
     "G01c.06": {"service": "cloud", "route": "/cloud/save", "mode": "disconnect"},
 }
+# Exact per-case accepted GET ledger, in order, including both controls.
+# A route that failed without reaching its owned fixture cannot count as a cut.
+EXPECTED_HISTORY = {
+    "L08.11": {"content": [["/chunks/a", "full"], ["/control", "full"],
+                           ["/chunks/b", "cut"], ["/control", "full"],
+                           ["/chunks/b", "full"], ["/chunks/c", "full"], ["/control", "full"]],
+               "cloud": [["/status", "full"]] * 3},
+    "L11.08": {"content": [["/control", "full"], ["/update/v2", "cut"], ["/control", "full"],
+                           ["/update/v2", "full"], ["/control", "full"]],
+               "cloud": [["/status", "full"]] * 3},
+    "G01c.06": {"content": [["/control", "full"]] * 3,
+                "cloud": [["/status", "full"], ["/cloud/save", "disconnect"], ["/status", "full"],
+                          ["/cloud/save", "full"], ["/status", "full"]]},
+}
 ROWS = {
     "L08.11": {
         "fixture": "verified chunk prefix; cut body; resume from last committed chunk",
@@ -223,6 +237,10 @@ class LocalService:
         with self.lock:
             return self.history.count((route, result))
 
+    def history_snapshot(self):
+        with self.lock:
+            return [list(entry) for entry in self.history]
+
 
 def write_state(run, **values):
     state = run.read_json("state.json")
@@ -346,14 +364,23 @@ def cloud_reconnect(run, content, cloud):
             "fault_trace": {"target": FAULT_TARGETS["G01c.06"].copy(), "phases": phases}}
 
 
-def plan():
+def selected_rows(rows=None):
+    selected = tuple(ROWS) if rows is None else tuple(rows)
+    ensure(selected == tuple(ROWS) or (len(selected) == 1 and selected[0] in ROWS),
+           "unknown or repeated fixture case")
+    return selected
+
+
+def plan(rows=None):
+    selected = selected_rows(rows)
     return {"schema": "agy.s4-3.loopback.v1", "scope": "synthetic_fixture_only",
             "device_qa": "not_run", "fixture_result": "not_run",
-            "rows": {row: {"product_status": "not_run", **details} for row, details in ROWS.items()}}
+            "rows": {row: {"product_status": "not_run", **ROWS[row]} for row in selected}}
 
 
-def rehearse():
-    report = plan()
+def rehearse(rows=None):
+    selected = selected_rows(rows)
+    report = plan(selected)
     with FixtureGate() as run:
         root = run.root
         baseline = run.verify()
@@ -366,9 +393,16 @@ def rehearse():
         # Independent loopback listeners, independent in-memory transient faults.
         with LocalService("content") as content, LocalService("cloud") as cloud:
             ensure(content.server.server_address != cloud.server.server_address, "services not independent")
-            report["rows"]["L08.11"]["fixture_evidence"] = resume_download(run, content, cloud)
-            report["rows"]["L11.08"]["fixture_evidence"] = update_workshop(run, content, cloud)
-            report["rows"]["G01c.06"]["fixture_evidence"] = cloud_reconnect(run, content, cloud)
+            cases = {"L08.11": resume_download, "L11.08": update_workshop, "G01c.06": cloud_reconnect}
+            for row in selected:
+                start_content = len(content.history_snapshot())
+                start_cloud = len(cloud.history_snapshot())
+                evidence = cases[row](run, content, cloud)
+                history = {"content": content.history_snapshot()[start_content:],
+                           "cloud": cloud.history_snapshot()[start_cloud:]}
+                ensure(history == EXPECTED_HISTORY[row], "unexpected fixture request history")
+                evidence["request_history"] = history
+                report["rows"][row]["fixture_evidence"] = evidence
         ensure(content.server is None and cloud.server is None, "listeners not closed")
         restored = run.restore()
         ensure(restored == baseline, "baseline restore mismatch")

@@ -53,9 +53,10 @@ def valid_sha(digest):
     return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
 
 
-def verify_loopback(report):
+def verify_loopback(report, rows=None):
+    selected = loopback.selected_rows(rows)
     require(report["schema"] == loopback.plan()["schema"] and report["fixture_result"] == "passed"
-            and report["device_qa"] == "not_run" and set(report["rows"]) == set(loopback.ROWS)
+            and report["device_qa"] == "not_run" and set(report["rows"]) == set(selected)
             and report.get("fixture_cleanup") == "baseline_verified_and_root_removed"
             and report.get("restore_receipt", {}).get("baseline") == report.get("restore_receipt", {}).get("restored")
             and set(report.get("restore_receipt", {}).get("baseline", {})) == {"catalog.json", "state.json", "shortcuts.json"}
@@ -64,11 +65,14 @@ def verify_loopback(report):
     for digest in report["restore_receipt"]["baseline"].values():
         require(type(digest.get("bytes")) is int and 0 < digest["bytes"] <= 64 * 1024
                 and valid_sha(digest.get("sha256")), "invalid fixture restore digest or size")
-    for row, expected_target in loopback.FAULT_TARGETS.items():
+    for row in selected:
+        expected_target = loopback.FAULT_TARGETS[row]
         evidence = report["rows"][row]
         require(evidence["product_status"] == "not_run", "loopback receipt promoted product")
         detail = evidence["fixture_evidence"]
         trace = detail["fault_trace"]
+        require(detail.get("request_history") == loopback.EXPECTED_HISTORY[row],
+                "missing or unexpected fixture request history")
         if row == "L08.11":
             require(detail["committed_before_fault"] == 1 and detail["resumed_chunks"] == 2
                     and detail["verified_prefix_requested_once"] is True

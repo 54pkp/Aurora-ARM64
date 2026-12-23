@@ -73,6 +73,43 @@ combined result is both_fixture_stages_passed. All product rows and device
 QA remain not_run; do not promote SSoT. No network interface, SSH, Wi-Fi,
 firewall, proxy, DNS, existing fixture paths, or real saves are modified.
 
+## Runnable independent-worker synthetic matrix (Windows or Linux)
+
+    python -B s4_3_rehearsal_matrix.py plan
+    python -B s4_3_rehearsal_matrix.py run
+    python -B -m unittest -v test_s4_3_rehearsal_matrix
+
+The new explicit run is a stronger local synthetic precheck: each of the
+three fixed case IDs executes serially in its own fresh Python worker with
+a separate FixtureGate root and two ephemeral IPv4 loopback listeners.
+The parent sets a 30-second child timeout, uses its own interpreter in
+isolated/no-site mode with the trusted sibling fixture source explicitly
+selected, and verifies the exact case, unique nonce, actual child PID,
+process exit, state and rollback receipts before starting the next case.
+The server-side **actual accepted GET ledger** now must match the exact
+ordered target cut/retry and independent control requests for each case;
+no extra retry, missing control, or incidental connection error counts.
+No caller-selected paths, executable, network destination, root, or
+arbitrary child command is accepted. A successful worker proves only
+its synthetic local transport and restore, not OS network isolation,
+real host management-channel health or production acceptance.
+
+Output JSON contains three separate validated fixture receipts on exit
+0 (synthetic_workers_passed) and native_status/device_qa/product_status
+all not_run. Exit 2 stops at the first failure; later cases remain
+not_run. A timeout stops only the child that this launcher created and
+marks its cleanup unproven (the OS closes its sockets; it may have left
+its synthetic agy-test-run-* root). Never automatically delete or adopt
+an unproven root: stop, inspect only the owned synthetic fixture location,
+and have an authorized operator verify identity/marker before cleanup.
+Before and after each worker the matrix checks only the fresh-root name
+prefix in its own fixture-source directory and refuses any unresolved
+leftover (including links or unexpected entries). No contents are read
+or removed by this gate. Keep the existing pinned
+native preflight run separately; this matrix does not run ARM64/bwrap.
+No external transport, interface, firewall, SSH, Wi-Fi, DNS, real device
+or save is touched. Do not convert fixture success to SSoT PASS.
+
 ## Mapping to the real QA task
 
 | ID | What the executable fixture checks | Required before production QA |
