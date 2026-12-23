@@ -4446,6 +4446,7 @@ mod tests {
 
     struct W24PortraitLoader {
         portrait: String,
+        local_portrait: Option<String>,
         header: String,
         hero: String,
         phase: std::sync::atomic::AtomicU8,
@@ -4456,6 +4457,7 @@ mod tests {
         fn new(app_id: AppId, phase: u8) -> Self {
             Self {
                 portrait: art::capsule(app_id), header: art::header(app_id), hero: art::hero(app_id),
+                local_portrait: None,
                 phase: std::sync::atomic::AtomicU8::new(phase),
                 calls: std::sync::Mutex::new(Vec::new()),
             }
@@ -4473,7 +4475,10 @@ mod tests {
             let ready=|id,size| Ok(TexturePoll::Ready { texture: SizedTexture {
                 id:egui::TextureId::User(id),size,
             }});
-            if uri.starts_with(&self.portrait) {
+            if self.local_portrait.as_deref() == Some(uri) {
+                self.calls.lock().unwrap().push(uri.into());
+                ready(713, vec2(60.0, 90.0))
+            } else if uri.starts_with(&self.portrait) {
                 self.calls.lock().unwrap().push(uri.into());
                 match phase {
                     0 => Ok(TexturePoll::Pending { size: None }),
@@ -4586,6 +4591,60 @@ mod tests {
             let calls = loader.calls.lock().unwrap();
             assert!(calls.iter().any(|uri| uri.starts_with(&loader.portrait)));
             assert!(!calls.iter().any(|uri| uri.starts_with(&loader.header)));
+        }
+    }
+
+    #[test]
+    fn tb0_home_portrait_painter_uses_current_owner_without_wide_fallback() {
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(1);
+        card.app_id = 983_704;
+        let path = grid.join(format!("{}p.png", card.app_id));
+        image::RgbImage::new(60, 90).save(&path).unwrap();
+        let local_url = reqwest::Url::from_file_path(path).unwrap().to_string();
+        let mut fixture = W24PortraitLoader::new(card.app_id, 1);
+        fixture.local_portrait = Some(local_url.clone());
+        let loader = Arc::new(fixture);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0, 324.0));
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+
+        // Reuse the same UI context to catch stale artwork across an account switch.
+        for (owner, expected) in [(7, local_url.as_str()), (8, loader.portrait.as_str())] {
+            loader.calls.lock().unwrap().clear();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(screen);
+                        assert_eq!(paint_carousel_game_capsule_with_art(
+                            ui, rect, &card, HomeCapsuleArt::OdinPortrait, &hit,
+                            SpCapsuleStyle::default(), 1.5, Some((root.path(), rt.handle(), owner)),
+                        ), rect);
+                    },
+                );
+                out.textures_delta.clear();
+                let calls = loader.calls.lock().unwrap();
+                if !calls.is_empty() {
+                    assert!(calls.iter().all(|uri| if owner == 7 {
+                        uri == expected // file:// requests use the original URI.
+                    } else {
+                        w::parse_sized(uri).is_some_and(|(url, cover, ..)| url == expected && cover)
+                    }), "owner={owner} requests={calls:?}");
+                    break;
+                }
+                drop(calls);
+                assert!(Instant::now() < deadline, "portrait lookup did not finish for owner={owner}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
