@@ -1,5 +1,6 @@
 //! Paint a read-only projection of authorized Settings DOM geometry.
 //! No capture text, assets, or network/account state are deserialized.
+//! Switch appearance is measured geometry, never a live or inferred radio value.
 
 use super::{paint, w};
 use crate::steam_skin::SpPalette;
@@ -33,6 +34,12 @@ const CATEGORIES: [(&str, &str); 17] = [
     ("In Game", icons::STACK),
 ];
 const INTERNET_INDEX: usize = 1;
+const WIFI_UNVERIFIED_KEY: &str = "State unverified|capture-settings";
+const ANONYMOUS_NETWORK_KEY: &str = "Network (name hidden)|capture-settings";
+// Compact Toggle classes from the same pinned Internet layout. Only roles and
+// rectangles are accepted; no checked bit, network identity, or CSS is loaded.
+const TOGGLE_TRACK_CLASS: &str = "_2bl0iQ9xigbq4Zd1NI6NZl";
+const TOGGLE_THUMB_CLASS: &str = "_1PQppcgkuXQAiFPar9AGi-";
 const WIFI_KEY: &str = "Enable Wi-Fi|capture-settings";
 const SECTION_KEYS: [&str; 2] = [
     "Connected network|capture-settings",
@@ -46,7 +53,7 @@ pub(crate) fn label_keys() -> impl Iterator<Item = &'static str> {
     CATEGORIES
         .into_iter()
         .map(|(key, _)| key)
-        .chain([WIFI_KEY])
+        .chain([WIFI_KEY, WIFI_UNVERIFIED_KEY, ANONYMOUS_NETWORK_KEY])
         .chain(SECTION_KEYS)
 }
 
@@ -57,8 +64,51 @@ pub(crate) struct SettingsCapture {
     panel: Rect,
     title: Rect,
     wifi_field: Rect,
+    wifi_switch: SwitchAppearance,
     sections: [Rect; 2],
     network_fields: Vec<Rect>,
+}
+
+/// A frozen paint-only checkbox silhouette. Deliberately no bool or command.
+#[derive(Clone, Debug, PartialEq)]
+struct SwitchAppearance {
+    track: Rect,
+    thumb: Rect,
+}
+
+impl SwitchAppearance {
+    fn parse(nodes: &[Node], field: Rect, width: f32, height: f32) -> Option<Self> {
+        let checkbox = unique_box(nodes, field, width, height, |n| n.role == "checkbox")?;
+        let track = unique_box(nodes, checkbox, width, height, |n| {
+            n.has(TOGGLE_TRACK_CLASS)
+        })?;
+        let thumb = unique_box(nodes, track, width, height, |n| n.has(TOGGLE_THUMB_CLASS))?;
+        // The captured bounds establish appearance, not semantic checked/on/off.
+        // Reject unrelated controls or an implausible, displaced silhouette.
+        if (track.width() - checkbox.width()).abs() > 0.1
+            || (track.height() - checkbox.height()).abs() > 0.1
+            || track.width() <= track.height()
+            || (thumb.width() - track.height()).abs() > 0.1
+            || (thumb.height() - track.height()).abs() > 0.1
+        {
+            return None;
+        }
+        Some(Self { track, thumb })
+    }
+
+    fn paint(&self, p: &Painter) {
+        let radius = (self.track.height() * 0.5).round().clamp(0.0, 255.0) as u8;
+        p.rect_filled(
+            self.track,
+            CornerRadius::same(radius),
+            SpPalette::SURFACE_TRANSLUCENT_15,
+        );
+        p.circle_filled(
+            self.thumb.center(),
+            self.thumb.width() * 0.5,
+            SpPalette::HIGH_EMPHASIS,
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,6 +196,7 @@ impl SettingsCapture {
         {
             return None;
         }
+        let wifi_switch = SwitchAppearance::parse(nodes, wifi_field, width, height)?;
         let network_fields = nodes
             .iter()
             .filter(|n| n.role == "button" && n.has(FIELD_CLASS))
@@ -175,6 +226,7 @@ impl SettingsCapture {
             panel,
             title,
             wifi_field,
+            wifi_switch,
             sections,
             network_fields,
         })
@@ -197,6 +249,24 @@ impl SettingsCapture {
             SpPalette::PROPERTIES_CONTENT_BG,
         );
 
+        // Group gaps come from the measured rail; use the existing production
+        // separator token only where there is evidence for a real group break.
+        let rail_inset = (12.0 + 0.014 * body.width()).min(self.rail.width() * 0.22);
+        for pair in self.tabs.windows(2) {
+            let gap = pair[1].top() - pair[0].bottom();
+            if gap >= 8.0 {
+                let y = pair[0].bottom() + gap * 0.5;
+                rail_painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(self.rail.left() + rail_inset, y - 0.5),
+                        pos2(self.rail.right() - rail_inset, y + 0.5),
+                    ),
+                    CornerRadius::ZERO,
+                    SpPalette::FIELD_SEPARATOR,
+                );
+            }
+        }
+
         for (index, (&tab, &(key, icon))) in self.tabs.iter().zip(&CATEGORIES).enumerate() {
             if !tab.intersects(body) {
                 continue;
@@ -206,7 +276,7 @@ impl SettingsCapture {
                 w::gradient(
                     &rail_painter,
                     tab,
-                    SpPalette::BLUE_8.gamma_multiply(0.4),
+                    SpPalette::ACTIVE_TAB_BLUE_40,
                     Color32::TRANSPARENT,
                     true,
                 );
@@ -219,15 +289,19 @@ impl SettingsCapture {
             } else {
                 SpPalette::GREYNEUTRAL_12
             };
-            let inset = 12.0 + 0.014 * body.width(); // Steam PageListItem CSS padding.
+            // Steam PageListItem focus growth uses the 12% CSS origin; the
+            // measured tab bounds and DPR transform do not change.
+            let zoom = if active { 1.1 } else { 1.0 };
+            let origin = tab.width() * 0.12;
+            let x_for = |offset: f32| tab.left() + origin + (offset - origin) * zoom;
             rail_painter.text(
-                pos2(tab.left() + inset + 11.5, tab.center().y),
+                pos2(x_for(rail_inset) + 11.5, tab.center().y),
                 Align2::CENTER_CENTER,
                 icon,
                 w::font(if active { 22.0 } else { 20.0 }),
                 ink,
             );
-            let x = tab.left() + inset + 36.0;
+            let x = x_for(rail_inset + 36.0);
             paint::line(
                 &rail_painter,
                 pos2(x, tab.center().y),
@@ -276,12 +350,61 @@ impl SettingsCapture {
             w::font(16.0),
             ink,
         );
+        // Present the measured switch shape, but do not imply that its snapshot
+        // position establishes a live radio state. Its state label is explicit.
+        self.wifi_switch.paint(&panel_painter);
+        let switch_left = self.wifi_switch.track.left() - 12.0;
+        let status_width = switch_left - self.wifi_field.center().x;
+        if status_width > 0.0 {
+            paint::line(
+                &panel_painter,
+                pos2(switch_left, self.wifi_field.center().y),
+                Align2::RIGHT_CENTER,
+                tr_for_language(lang, WIFI_UNVERIFIED_KEY),
+                w::font(16.0),
+                SpPalette::GREYNEUTRAL_12,
+                status_width,
+            );
+        }
+
+        for &row in &self.network_fields {
+            if row.intersects(body) && row.width() > 24.0 {
+                draw(
+                    Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(12.0, 0.0)),
+                    ANONYMOUS_NETWORK_KEY,
+                    w::font(16.0),
+                    ink,
+                );
+            }
+        }
         for (&rect, key) in self.sections.iter().zip(SECTION_KEYS) {
             draw(rect, key, w::font_medium(16.0), ink);
         }
-        // Row names, signal/security indicators and switch state intentionally
-        // remain absent. The metadata proves only geometry, never live state.
+        // SSIDs and signal/security/connection fields remain absent. The
+        // repeated labels are deliberate redaction text, not invented names.
     }
+}
+
+fn contains_box(outer: Rect, inner: Rect) -> bool {
+    inner.left() >= outer.left() - 0.01
+        && inner.right() <= outer.right() + 0.01
+        && inner.top() >= outer.top() - 0.01
+        && inner.bottom() <= outer.bottom() + 0.01
+}
+
+fn unique_box(
+    nodes: &[Node],
+    outer: Rect,
+    width: f32,
+    height: f32,
+    matches: impl Fn(&Node) -> bool,
+) -> Option<Rect> {
+    let mut found = nodes.iter().filter(|node| matches(node));
+    let rect = found.next()?.rect(width, height)?;
+    if found.next().is_some() || !contains_box(outer, rect) {
+        return None;
+    }
+    Some(rect)
 }
 
 fn within_column(column: Rect, rect: Rect) -> bool {
@@ -332,6 +455,11 @@ mod tests {
                 [0.0, 40.0 + index as f32 * 42.0, 250.0, 42.0],
             ));
         }
+        nodes.extend([
+            node("checkbox", "", [1430.0, 114.0, 38.0, 22.0]),
+            node("", TOGGLE_TRACK_CLASS, [1430.0, 114.0, 38.0, 22.0]),
+            node("", TOGGLE_THUMB_CLASS, [1446.0, 114.0, 22.0, 22.0]),
+        ]);
         nodes
     }
 
@@ -370,6 +498,68 @@ mod tests {
         let mut mixed_sections = evidence();
         mixed_sections[6]["rect"] = json!([290.0, 256.0, 1200.0, 46.5]);
         assert!(project(mixed_sections).is_none());
+    }
+
+    #[test]
+    fn switch_uses_observed_bounds_not_state_or_control_payload() {
+        let nodes = evidence();
+        let baseline = project(nodes.clone()).unwrap();
+        assert_eq!(baseline.wifi_switch.track.width(), 38.0);
+        assert_eq!(baseline.wifi_switch.track.height(), 22.0);
+        assert_eq!(baseline.wifi_switch.thumb.left(), 1446.0);
+
+        let mut changed = nodes.clone();
+        let count = changed.len();
+        changed[count - 3]["checked"] = json!(false);
+        changed[count - 3]["ariaChecked"] = json!("false");
+        changed[count - 3]["onClick"] = json!({"command":"never executed"});
+        assert_eq!(project(changed).unwrap(), baseline);
+
+        let mut left = nodes.clone();
+        left[count - 1]["rect"] = json!([1430.0, 114.0, 22.0, 22.0]);
+        assert_eq!(project(left).unwrap().wifi_switch.thumb.left(), 1430.0);
+
+        let mut outside = nodes.clone();
+        outside[count - 1]["rect"] = json!([1420.0, 114.0, 22.0, 22.0]);
+        assert!(project(outside).is_none());
+
+        let mut duplicated = nodes.clone();
+        duplicated.push(nodes[count - 3].clone());
+        assert!(project(duplicated).is_none());
+    }
+
+    #[test]
+    fn paint_has_redacted_row_text_and_explicit_unverified_switch_state() {
+        let mut nodes = evidence();
+        nodes[6]["text"] = json!("private-name-fixture-never-painted");
+        nodes[6]["signal"] = json!(99);
+        let capture = project(nodes).unwrap();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1536.0, 864.0));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::scene::fixture_fonts(false, None));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            capture.paint(ui.painter(), screen, Lang::English);
+        });
+        let text: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text.iter()
+                .filter(|&&t| t == "Network (name hidden)")
+                .count(),
+            2
+        );
+        assert!(text.contains(&"State unverified"));
+        assert!(!text.iter().any(|t| t.contains("private-name-fixture")));
     }
 
     #[test]

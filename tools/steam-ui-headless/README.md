@@ -33,9 +33,11 @@ authorized reference layout directory (also works via `run-headless-render.ps1`)
 It validates the zh-CN Home, Library, Detail and Settings sidecars, rejects
 disagreement on either axis or DPR, and never loads pixels or textures from
 those files. The measured Settings Internet scene draws its navigation rail,
-localized static headings and anonymous network row surfaces from allowlisted
-DOM bounds. It ignores capture text and images, has no live network provider,
-and leaves SSIDs, signal/security, Wi-Fi switch and connection values unpainted.
+localized static headings, explicit name-hidden network rows and the captured
+Wi-Fi switch silhouette from allowlisted DOM bounds. Its status is labeled
+unverified: measured thumb position is not a radio-state observation. It ignores
+capture text and images, has no live network provider or input handler, and
+leaves SSIDs, signal/security and connection values unpainted.
 A different or incomplete Internet layout fails closed. With no opt-in, the
 legacy validated Odin profile is unchanged.
 The footer uses the production controller glyphs and the captured keyboard
