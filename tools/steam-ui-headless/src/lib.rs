@@ -2,6 +2,7 @@
 
 mod atlas;
 mod capture_footer;
+mod capture_viewport;
 mod fixture;
 #[allow(dead_code)]
 mod scene;
@@ -10,6 +11,7 @@ mod scene;
 mod steam_skin;
 
 use atlas::TexturePixels;
+pub use capture_viewport::CaptureViewport;
 pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;
 
@@ -33,14 +35,17 @@ pub(crate) struct CaptureCanvas {
 }
 
 impl CaptureCanvas {
+    #[cfg(test)]
     fn new(reference: bool) -> Self {
+        Self::with_viewport(reference, CaptureViewport::ODIN_1080P)
+    }
+
+    fn with_viewport(reference: bool, viewport: CaptureViewport) -> Self {
         if reference {
-            // The Home/Library/Detail 1080p layout captures agree on
-            // 1353 x 761 rounded CSS px, DPR 1.419999957, and a
-            // 41.5 CSS px footer. Treat 12pt chrome as 12 CSS px,
-            // not 12 * DPR in both the layout and the rasterizer.
+            // Geometry stays in CSS points. Apply the recorded pixel ratio
+            // only when the egui meshes and clip rects reach the rasterizer.
             Self {
-                dpr: 142.0 / 100.0,
+                dpr: viewport.dpr(),
                 chrome_scale: 1.0,
                 footer_css: Some(41.5),
             }
@@ -119,6 +124,21 @@ impl RenderOnly {
         )
     }
 
+    pub fn capture_with_measured_fixture(
+        &self,
+        scene: Scene,
+        fixtures: &FixtureSet,
+        viewport: CaptureViewport,
+    ) -> Result<Frame, &'static str> {
+        self.capture_inner_with_viewport(
+            scene,
+            Some(&fixtures.fonts),
+            &fixtures.art,
+            fixtures.home_focus,
+            viewport,
+        )
+    }
+
     pub fn capture_with_texture(
         &self,
         scene: Scene,
@@ -137,6 +157,23 @@ impl RenderOnly {
         textures: &[FixtureTexture],
         home_focus: Option<usize>,
     ) -> Result<Frame, &'static str> {
+        self.capture_inner_with_viewport(
+            scene,
+            fonts,
+            textures,
+            home_focus,
+            CaptureViewport::ODIN_1080P,
+        )
+    }
+
+    fn capture_inner_with_viewport(
+        &self,
+        scene: Scene,
+        fonts: Option<&fixture::FixtureFonts>,
+        textures: &[FixtureTexture],
+        home_focus: Option<usize>,
+        viewport: CaptureViewport,
+    ) -> Result<Frame, &'static str> {
         let synthetic = (scene == Scene::HomeRecentsTextured && textures.is_empty())
             .then(FixtureTexture::synthetic);
         let textures = synthetic.as_ref().map_or(textures, std::slice::from_ref);
@@ -146,7 +183,7 @@ impl RenderOnly {
         } else {
             i18n::Lang::English
         };
-        let canvas = CaptureCanvas::new(reference);
+        let canvas = CaptureCanvas::with_viewport(reference, viewport);
         let ctx = egui::Context::default();
         if scene != Scene::HomeFooterWash {
             ctx.set_fonts(scene::fixture_fonts(scene == Scene::HomeRecentsCjk, fonts));
@@ -578,6 +615,40 @@ mod tests {
     }
 
     #[test]
+    fn alternate_measured_dpr_keeps_css_layout_and_clip_transform_independent() {
+        let viewport = CaptureViewport::from_sidecar(
+            br#"{"lang":"zh-cn","viewport":{"width":1536,"height":864,"dpr":1.25}}"#,
+        )
+        .unwrap();
+        let canvas = CaptureCanvas::with_viewport(true, viewport);
+        let screen = canvas.screen();
+        assert_eq!((screen.width(), screen.height()), (1536.0, 864.0));
+        assert_eq!(scene::snapshot_scale(canvas), 1.0);
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(9.0, 9.0)),
+            Color32::RED,
+        );
+        let clip_rect = Rect::from_min_max(egui::pos2(4.0, 4.0), egui::pos2(8.0, 8.0));
+        let frame = Frame::from_primitives(
+            &[ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Mesh(mesh),
+            }],
+            &TexturePixels::white(),
+            &[],
+            canvas.dpr,
+        )
+        .unwrap();
+        assert_eq!(pixel(&frame.rgba, 4, 5), CLEAR);
+        assert_eq!(pixel(&frame.rgba, 5, 4), CLEAR);
+        assert_eq!(pixel(&frame.rgba, 5, 5), Color32::RED.to_array());
+        assert_eq!(pixel(&frame.rgba, 9, 9), Color32::RED.to_array());
+        assert_eq!(pixel(&frame.rgba, 10, 9), CLEAR);
+        assert_eq!(pixel(&frame.rgba, 9, 10), CLEAR);
+    }
+
+    #[test]
     fn reference_footer_uses_real_chinese_catalog_at_css_font_size() {
         use i18n::{Lang, tr_for_language};
         let canvas = CaptureCanvas::new(true);
@@ -594,7 +665,14 @@ mod tests {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let mut out = ctx.run_ui(input, |ui| {
-            Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], None);
+            Scene::HomeFooter.paint(
+                ui.painter(),
+                screen,
+                canvas,
+                Lang::SimplifiedChinese,
+                &[],
+                None,
+            );
         });
         out.textures_delta.clear();
         assert_eq!(out.pixels_per_point, canvas.dpr);
@@ -602,18 +680,17 @@ mod tests {
             let label = tr_for_language(Lang::SimplifiedChinese, key);
             assert!(label.chars().any(|ch| !ch.is_ascii()), "{key}: {label}");
         }
-        // wave57 Home controller footer uses the measured 1.42/1.50 CSS unit
-        // (home_css_unit); the reference footer still draws 12 CSS px labels
-        // at 0.5 CSS px letter spacing in that unit.
-        let unit = 1.42 / 1.50;
+        // The capture legend uses 12 CSS px and 0.5 CSS px letter spacing,
+        // independently of the production footer's Odin UI scale.
         for key in ["Menu", "Options", "Select", capture_footer::BACK_KEY] {
             let label = tr_for_language(Lang::SimplifiedChinese, key);
             assert!(
                 out.shapes.iter().any(|item| {
                     matches!(&item.shape, egui::Shape::Text(text)
                     if text.galley.job.text == label
-                    && (text.galley.job.sections[0].format.font_id.size - 12.0 * unit).abs() < 0.001
-                    && (text.galley.job.sections[0].format.extra_letter_spacing - 0.5 * unit).abs() < 0.001)
+                    && text.galley.job.sections[0].format.font_id.size == 12.0
+                    && text.galley.job.sections[0].format.extra_letter_spacing == 0.5
+                    && text.galley.job.sections[0].format.line_height == Some(22.0))
                 }),
                 "{label}"
             );
@@ -712,18 +789,44 @@ mod tests {
                 assert_eq!(format.line_height, Some(22.0));
                 assert!(t.pos.x >= 30.0 && t.pos.x + t.galley.size().x <= screen.right() - 30.0);
             }
-            let caps = out
+            let mut widths: Vec<_> = out
                 .shapes
                 .iter()
-                .filter(|item| {
-                    matches!(&item.shape,
-                        egui::Shape::Rect(r) if r.fill == Color32::WHITE && r.rect.top() > bottom
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == Color32::WHITE
+                            && r.rect.top() > bottom
                             && (r.rect.height() - 24.0).abs() < 0.001
-                            && (r.rect.height() * canvas.dpr - 34.08).abs() < 0.001
-                    )
+                            && (r.rect.height() * canvas.dpr - 34.08).abs() < 0.001 =>
+                    {
+                        Some(r.rect.width().round() as u32)
+                    }
+                    _ => None,
                 })
-                .count();
-            assert_eq!(caps, expected_caps.len() - 1); // The chord's plus is not a cap.
+                .collect();
+            widths.sort_unstable();
+            assert_eq!(
+                widths,
+                if scene == Scene::LibraryChrome {
+                    vec![30, 31, 31, 35, 37, 44, 47]
+                } else {
+                    vec![35, 37, 44, 47]
+                }
+            );
+            for cap in expected_caps.iter().filter(|&&cap| cap != "+") {
+                let format = &text
+                    .iter()
+                    .find(|t| t.galley.job.text == *cap)
+                    .unwrap()
+                    .galley
+                    .job
+                    .sections[0]
+                    .format;
+                assert_eq!(
+                    (format.font_id.size, format.line_height),
+                    (12.0, Some(20.4))
+                );
+            }
         }
     }
 

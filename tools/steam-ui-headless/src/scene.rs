@@ -2,7 +2,7 @@
 
 use crate::{
     CaptureCanvas,
-    capture_footer::{self, KeyboardPage},
+    capture_footer::{self, Legend},
     fixture::FixtureFonts,
     steam_skin::{SpMetrics, SpPalette, SpTypography},
 };
@@ -10,9 +10,9 @@ use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter,
     Pos2, Rect, Stroke, StrokeKind, pos2, vec2,
 };
-use glyphs::{GlyphStyle, SteamGlyph};
+pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph};
 use i18n::{Lang, tr_for_language};
-use paint::GlyphFamily;
+pub(crate) use paint::GlyphFamily;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/detail_body_paint.rs"]
 mod detail_body_paint;
@@ -136,7 +136,7 @@ impl Scene {
                 | Self::HomeMainMenu
         ) {
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
-                paint_bound_home(p, screen, textures, focused);
+                paint_bound_home(p, screen, canvas, textures, focused);
             } else {
                 let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
                 if textured {
@@ -148,10 +148,10 @@ impl Scene {
 
         match self {
             Self::LibraryChrome if home_focus.is_some() => {
-                paint_bound_library(p, screen, textures, language);
+                paint_bound_library(p, screen, canvas, textures, language);
             }
             Self::DetailChrome if home_focus.is_some() => {
-                paint_bound_detail(p, screen, textures);
+                paint_bound_detail(p, screen, canvas, textures);
             }
             Self::LibraryChrome if textures.len() > crate::fixture::LOGO_INDEX => {
                 real_body::paint_library(p, page_body, top, scale, textures);
@@ -231,25 +231,26 @@ impl Scene {
             );
             let p = p.with_clip_rect(bar);
             let reference = canvas.footer_css.is_some();
-            let keyboard = match self {
-                Self::LibraryChrome => Some(KeyboardPage::Library),
-                Self::DetailChrome | Self::SettingsChrome => Some(KeyboardPage::DetailOrSettings),
+            let legend = match self {
+                Self::HomeRecentsTextured | Self::HomeFooter => Some(Legend::Controller),
+                Self::LibraryChrome => Some(Legend::KeyboardLibrary),
+                Self::DetailChrome | Self::SettingsChrome => Some(Legend::KeyboardNavigation),
                 _ => None,
             };
             // Library/Detail/Settings gold layouts were captured after keyboard input;
             // Home was controller-driven. Do not infer the input from output pixels.
-            if let Some(keyboard) = keyboard.filter(|_| reference) {
+            if let Some(legend) = legend.filter(|_| reference) {
                 paint_footer_chrome_for_home(
                     &p,
                     bar,
                     &[],
-                    GlyphFamily::Keyboard,
+                    legend.family(),
                     scale,
                     opaque,
                     home,
                     chrome,
                 );
-                capture_footer::paint(&p, bar, keyboard, language);
+                capture_footer::paint(&p, bar, legend, language, canvas.dpr);
                 return;
             }
             // Production locale keys, painted without binding input.
@@ -261,12 +262,6 @@ impl Scene {
                     (Rb, "Switch tabs|home", false),
                     (FaceConfirm, "Select", false),
                     (FaceBack, "Back to top", false),
-                ],
-                (PageChrome::Home, Self::HomeRecentsTextured | Self::HomeFooter) if reference => &[
-                    (Steam, "Menu", true),
-                    (Menu, "Options", false),
-                    (FaceConfirm, "Select", false),
-                    (FaceBack, capture_footer::BACK_KEY, false),
                 ],
                 (PageChrome::Home, _) => &[
                     (Steam, "Menu", true),
@@ -506,16 +501,18 @@ fn paint_recents_fixture(
     }
 }
 
-// The bound Steam captures report DPR 1.42. Their fractional DOM width
-// (1353.5 CSS px) is not the physical window width divided by DPR; deriving a
-// ratio from it drifts by up to two pixels across the 1080p row.
-fn snapshot_scale(screen: Rect) -> f32 {
-    const ODIN_CAPTURE_DPR: f32 = 1.42;
-    screen.width() / 1920.0 * ODIN_CAPTURE_DPR
+// Bound reference geometry is already CSS points, independent of raster DPR.
+// Keep the legacy bound-art synthetic tests' original pixel projection.
+pub(crate) fn snapshot_scale(canvas: CaptureCanvas) -> f32 {
+    if canvas.footer_css.is_some() {
+        1.0
+    } else {
+        crate::CaptureViewport::ODIN_1080P.dpr() / canvas.dpr
+    }
 }
 
-fn snapshot_rect(screen: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
-    let s = snapshot_scale(screen);
+fn snapshot_rect(screen: Rect, canvas: CaptureCanvas, [x, y, w, h]: [f32; 4]) -> Rect {
+    let s = snapshot_scale(canvas);
     Rect::from_min_size(screen.min + vec2(x * s, y * s), vec2(w * s, h * s))
 }
 
@@ -561,12 +558,18 @@ fn paint_snapshot_radial(
     p.add(mesh);
 }
 
-fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture], focused: usize) {
+fn paint_bound_home(
+    p: &Painter,
+    screen: Rect,
+    canvas: CaptureCanvas,
+    textures: &[crate::FixtureTexture],
+    focused: usize,
+) {
     use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
 
-    let hero = snapshot_rect(screen, [-32.0, -32.0, 1446.5, 760.0]);
+    let hero = snapshot_rect(screen, canvas, [-32.0, -32.0, 1446.5, 760.0]);
     image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
-    let fade = snapshot_rect(screen, [0.0, 120.0, 1353.5, 610.0]);
+    let fade = snapshot_rect(screen, canvas, [0.0, 120.0, 1353.5, 610.0]);
     w::gradient(
         p,
         fade,
@@ -590,13 +593,16 @@ fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture
         let selected = index == focused;
         let (rect, slot) = if selected {
             (
-                snapshot_rect(screen, [x, 406.0, 480.5, 224.5]),
+                snapshot_rect(screen, canvas, [x, 406.0, 480.5, 224.5]),
                 HOME_FOCUS_HEADER_INDEX,
             )
         } else {
-            (snapshot_rect(screen, [x, 408.5, 146.0, 219.5]), index)
+            (
+                snapshot_rect(screen, canvas, [x, 408.5, 146.0, 219.5]),
+                index,
+            )
         };
-        paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(screen));
+        paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(canvas));
         image_cover_tinted(
             p,
             rect,
@@ -643,6 +649,7 @@ fn bound_library_date_rect(card: Rect, focused: bool, unit: f32) -> Rect {
 fn paint_bound_library(
     p: &Painter,
     screen: Rect,
+    canvas: CaptureCanvas,
     textures: &[crate::FixtureTexture],
     language: Lang,
 ) {
@@ -665,8 +672,8 @@ fn paint_bound_library(
         count: None,
         unread_dot: false,
     });
-    let unit = snapshot_scale(screen);
-    let rail = snapshot_rect(screen, [38.0, 49.5, 1277.5, 38.0]);
+    let unit = snapshot_scale(canvas);
+    let rail = snapshot_rect(screen, canvas, [38.0, 49.5, 1277.5, 38.0]);
     tab_band_paint::paint_tab_bar(
         &p.with_clip_rect(rail),
         rail,
@@ -683,10 +690,11 @@ fn paint_bound_library(
     for index in 0..LIBRARY_COUNT {
         let slot = LIBRARY_FIRST_INDEX + index;
         let rect = if index == 0 {
-            snapshot_rect(screen, [41.5, 141.5, 181.0, 271.5])
+            snapshot_rect(screen, canvas, [41.5, 141.5, 181.0, 271.5])
         } else {
             snapshot_rect(
                 screen,
+                canvas,
                 [
                     COLUMNS[index % 6],
                     148.5 + 300.0 * (index / 6) as f32,
@@ -759,7 +767,13 @@ mod bound_library_strip_tests {
             .collect();
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            paint_bound_library(ui.painter(), screen, &textures, Lang::SimplifiedChinese);
+            paint_bound_library(
+                ui.painter(),
+                screen,
+                CaptureCanvas::new(true),
+                &textures,
+                Lang::SimplifiedChinese,
+            );
         });
         out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.
         let surfaces = out.shapes.iter().filter(|shape| {
@@ -779,9 +793,14 @@ mod bound_library_strip_tests {
     }
 }
 
-fn paint_bound_detail(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
+fn paint_bound_detail(
+    p: &Painter,
+    screen: Rect,
+    canvas: CaptureCanvas,
+    textures: &[crate::FixtureTexture],
+) {
     use crate::fixture::{HERO_INDEX, LOGO_INDEX};
-    let hero = snapshot_rect(screen, [0.0, 0.0, 1353.5, 350.5]);
+    let hero = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, 350.5]);
     // The captured Detail canvas uses the shared glass colors and a centered
     // elliptical base, then adds the BasicUI body surface below the hero.
     // The separate, same-game hero_blur asset is not staged. Do not paint a
@@ -799,7 +818,7 @@ fn paint_bound_detail(p: &Painter, screen: Rect, textures: &[crate::FixtureTextu
         p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
     }
     image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
-    let logo = snapshot_rect(screen, [26.0, 89.5, 436.0, 245.5]);
+    let logo = snapshot_rect(screen, canvas, [26.0, 89.5, 436.0, 245.5]);
     let [w, h] = textures[LOGO_INDEX].size();
     let scale = (logo.width() / w as f32).min(logo.height() / h as f32);
     p.image(

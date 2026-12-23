@@ -1,121 +1,215 @@
-//! Measured keyboard legend for the Odin reference captures only.
+//! Measured input legends for the Odin reference captures only.
 
+use crate::scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph};
 use egui::{
-    Color32, FontFamily, FontId, Painter, Rect, pos2,
+    Color32, FontFamily, FontId, Galley, Painter, Rect, pos2,
     text::{LayoutJob, TextFormat},
     vec2,
 };
 use i18n::{Lang, tr_for_language};
+use std::sync::Arc;
 
 pub(crate) const BACK_KEY: &str = "Back|steam_capture_footer";
 pub(crate) const FILTER_KEY: &str = "Filters|steam_capture_footer";
 pub(crate) const SORT_KEY: &str = "Sort by:|steam_capture_footer";
 
 #[derive(Clone, Copy)]
-pub(crate) enum KeyboardPage {
-    Library,
-    DetailOrSettings,
+pub(crate) enum Legend {
+    Controller,
+    KeyboardLibrary,
+    KeyboardNavigation,
 }
 
-impl KeyboardPage {
-    fn trailing(self) -> &'static [(&'static str, &'static str)] {
+impl Legend {
+    pub(crate) fn family(self) -> GlyphFamily {
         match self {
-            Self::Library => &[
-                ("F3", FILTER_KEY),
-                ("F4", SORT_KEY),
-                ("F9", "Options"),
-                ("Enter", "Select"),
-                ("Esc", BACK_KEY),
-            ],
-            Self::DetailOrSettings => &[("Enter", "Select"), ("Esc", BACK_KEY)],
+            Self::Controller => GlyphFamily::Xbox,
+            Self::KeyboardLibrary | Self::KeyboardNavigation => GlyphFamily::Keyboard,
         }
     }
 }
 
 const KEY_HEIGHT_CSS: f32 = 24.0;
-const KEY_PAD_CSS: f32 = 8.0;
+// CSS widths observed on all three keyboard samples. Reserve these widths
+// independently of fallback Latin font advance; do not stretch the text.
+fn cap_width(code: &str) -> f32 {
+    match code {
+        "Shift" => 44.0,
+        "Tab" => 37.0,
+        "F3" => 30.0,
+        "F4" | "F9" => 31.0,
+        "Enter" => 47.0,
+        "Esc" => 35.0,
+        _ => unreachable!("capture legend uses only the declared key caps"),
+    }
+}
+
 const LABEL_GAP_CSS: f32 = 8.0;
 const GROUP_GAP_CSS: f32 = 16.0;
 const CHORD_GAP_CSS: f32 = 3.5;
 const KEY_INK: Color32 = Color32::from_rgb(35, 38, 46);
 
-pub(crate) fn paint(p: &Painter, bar: Rect, page: KeyboardPage, language: Lang) {
-    // All layout values are logical CSS units; the capture canvas applies DPR.
-    let font = || FontId::new(12.0, FontFamily::Name("bold".into()));
-    let label = |key| {
-        let mut job = LayoutJob::default();
-        job.append(
-            tr_for_language(language, key),
-            0.0,
-            TextFormat {
-                font_id: font(),
-                color: Color32::WHITE,
-                extra_letter_spacing: 0.5,
-                line_height: Some(22.0),
-                ..Default::default()
-            },
-        );
-        p.layout_job(job)
-    };
-    let keycap = |cap: &str| p.layout_no_wrap(cap.to_owned(), font(), KEY_INK);
-    let width = |cap: &egui::Galley| cap.size().x + 2.0 * KEY_PAD_CSS;
-    // Captured BasicFooter left/right padding is calc(1.4vw + 4px)
-    // followed by an 8px action inset. The legend centers on its line box.
+fn layout(
+    p: &Painter,
+    text: &str,
+    color: Color32,
+    tracking: f32,
+    line_height: Option<f32>,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(12.0, FontFamily::Name("bold".into())),
+            color,
+            extra_letter_spacing: tracking,
+            line_height,
+            ..Default::default()
+        },
+    );
+    p.layout_job(job)
+}
+
+fn label(p: &Painter, language: Lang, key: &'static str) -> Arc<Galley> {
+    layout(
+        p,
+        tr_for_language(language, key),
+        Color32::WHITE,
+        0.5,
+        Some(22.0),
+    )
+}
+
+fn draw_label(p: &Painter, text: Arc<Galley>, x: f32, cy: f32) {
+    p.galley(pos2(x, cy - text.size().y * 0.5), text, Color32::WHITE);
+}
+
+pub(crate) fn paint(p: &Painter, bar: Rect, legend: Legend, language: Lang, dpr: f32) {
+    if !bar.is_positive() || bar.height() < 30.0 {
+        return;
+    }
+    // BasicFooter padding is calc(1.4vw + 4px), plus an 8px action inset.
+    // Every coordinate remains in CSS units until the single raster transform.
     let inset = 12.0 + 0.014 * bar.width();
+    match legend {
+        Legend::Controller => controller(p, bar, inset, language),
+        Legend::KeyboardLibrary | Legend::KeyboardNavigation => {
+            keyboard(p, bar, inset, legend, language, dpr)
+        }
+    }
+}
+
+fn controller(p: &Painter, bar: Rect, inset: f32, language: Lang) {
+    let menu = label(p, language, "Menu");
     let cy = bar.center().y + 0.75;
-    let draw_cap = |cap: std::sync::Arc<egui::Galley>, x| {
-        let width = width(&cap);
+    let draw_badge = |glyph, x, size| {
+        let rect = Rect::from_min_size(pos2(x, cy - size * 0.5), vec2(size, size));
+        // The captured controller uses neutral white badges. Do not change
+        // live palette choices or substitute text for the actual glyphs.
+        paint_glyph(
+            p,
+            rect,
+            glyph,
+            GlyphFamily::Xbox,
+            GlyphStyle::OdinFooterLight,
+            1.0,
+        );
+    };
+    let mut right = bar.right() - inset;
+    let mut trailing = Vec::new();
+    for (glyph, key, size, gap) in [
+        (SteamGlyph::FaceBack, BACK_KEY, 25.0, LABEL_GAP_CSS),
+        (SteamGlyph::FaceConfirm, "Select", 25.0, LABEL_GAP_CSS),
+        (SteamGlyph::XboxStart, "Options", 28.0, 6.5),
+    ] {
+        let text = label(p, language, key);
+        let text_x = right - text.size().x;
+        let x = text_x - gap - size;
+        trailing.push((glyph, x, size, text, text_x));
+        right = x - GROUP_GAP_CSS;
+    }
+    let x = bar.left() + inset;
+    let menu_x = x + 25.0 + LABEL_GAP_CSS;
+    if right < menu_x + menu.size().x {
+        return;
+    }
+    draw_badge(SteamGlyph::XboxGuide, x, 25.0);
+    draw_label(p, menu, menu_x, bar.center().y);
+    for (glyph, x, size, text, text_x) in trailing.into_iter().rev() {
+        draw_badge(glyph, x, size);
+        draw_label(p, text, text_x, bar.center().y);
+    }
+}
+
+fn keyboard(p: &Painter, bar: Rect, inset: f32, legend: Legend, language: Lang, dpr: f32) {
+    let trailing_keys: &[(&str, &str)] = match legend {
+        Legend::KeyboardLibrary => &[
+            ("F3", FILTER_KEY),
+            ("F4", SORT_KEY),
+            ("F9", "Options"),
+            ("Enter", "Select"),
+            ("Esc", BACK_KEY),
+        ],
+        Legend::KeyboardNavigation => &[("Enter", "Select"), ("Esc", BACK_KEY)],
+        Legend::Controller => unreachable!("controller legend uses its own layout"),
+    };
+
+    let keycap = |cap| layout(p, cap, KEY_INK, 0.0, Some(20.4));
+    let label_cy = bar.center().y;
+    let cy = label_cy + 0.75;
+    let draw_cap = |cap: Arc<Galley>, x, width| {
         let rect = Rect::from_min_size(
             pos2(x, cy - KEY_HEIGHT_CSS * 0.5),
             vec2(width, KEY_HEIGHT_CSS),
         );
         p.rect_filled(rect, 2, Color32::WHITE);
+        // The measured translucent lower border overlays the white fill.
+        // Snap the ~2 CSS px stroke to the current raster, not the reference DPR.
+        let bevel = (2.0 * dpr).round().max(1.0) / dpr;
+        let lower = Rect::from_min_max(pos2(rect.left(), rect.bottom() - bevel), rect.max);
+        p.with_clip_rect(lower)
+            .rect_filled(rect, 2, Color32::from_black_alpha(128));
         p.galley(
-            rect.center() - cap.size() * 0.5 - vec2(0.0, 0.75),
+            pos2(rect.center().x - cap.size().x * 0.5, rect.top() + 1.0),
             cap,
             KEY_INK,
         );
         x + width
     };
-    let draw_label = |text: std::sync::Arc<egui::Galley>, x| {
-        p.galley(pos2(x, cy - text.size().y * 0.5), text, Color32::WHITE);
-    };
     let shift = keycap("Shift");
     let tab = keycap("Tab");
-    let plus = p.layout_no_wrap("+".to_owned(), font(), Color32::WHITE);
-    let menu = label("Menu");
+    let plus = layout(p, "+", Color32::WHITE, 0.0, None);
+    let menu = label(p, language, "Menu");
     let menu_left = bar.left() + inset;
     let menu_end = menu_left
-        + width(&shift)
-        + width(&tab)
+        + cap_width("Shift")
+        + cap_width("Tab")
         + plus.size().x
         + 2.0 * CHORD_GAP_CSS
         + LABEL_GAP_CSS
         + menu.size().x;
     let mut right = bar.right() - inset;
     let mut trailing = Vec::new();
-    for &(cap, key) in page.trailing().iter().rev() {
-        let cap = keycap(cap);
-        let text = label(key);
+    for &(code, key) in trailing_keys.iter().rev() {
+        let cap = keycap(code);
+        let width = cap_width(code);
+        let text = label(p, language, key);
         let text_x = right - text.size().x;
-        let cap_x = text_x - LABEL_GAP_CSS - width(&cap);
-        trailing.push((cap_x, cap, text_x, text));
+        let cap_x = text_x - LABEL_GAP_CSS - width;
+        trailing.push((cap_x, cap, width, text_x, text));
         right = cap_x - GROUP_GAP_CSS;
     }
-    // Defensive for callers with unsupported or narrow capture geometry.
-    if !bar.is_positive() || bar.height() < KEY_HEIGHT_CSS + 2.0 || right < menu_end {
+    if right < menu_end {
         return;
     }
-    let plus_x = draw_cap(shift, menu_left) + CHORD_GAP_CSS;
-    p.galley(
-        pos2(plus_x, cy - plus.size().y * 0.5),
-        plus.clone(),
-        Color32::WHITE,
-    );
-    let menu_x = draw_cap(tab, plus_x + plus.size().x + CHORD_GAP_CSS) + LABEL_GAP_CSS;
-    draw_label(menu, menu_x);
-    for (cap_x, cap, text_x, text) in trailing.into_iter().rev() {
-        draw_cap(cap, cap_x);
-        draw_label(text, text_x);
+    let plus_x = draw_cap(shift, menu_left, cap_width("Shift")) + CHORD_GAP_CSS;
+    let plus_w = plus.size().x;
+    draw_label(p, plus, plus_x, cy);
+    let menu_x = draw_cap(tab, plus_x + plus_w + CHORD_GAP_CSS, cap_width("Tab")) + LABEL_GAP_CSS;
+    draw_label(p, menu, menu_x, label_cy);
+    for (cap_x, cap, width, text_x, text) in trailing.into_iter().rev() {
+        draw_cap(cap, cap_x, width);
+        draw_label(p, text, text_x, label_cy);
     }
 }

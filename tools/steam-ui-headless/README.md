@@ -28,6 +28,13 @@ plus the Library actions). Those use the observed 24 CSS px keycaps and
 localized 22 CSS px line boxes. Non-fixture scenes retain their smoke layout;
 no production hit targets or input paths are changed. egui's logical
 coordinates become output pixels once, including the mesh clips.
+For a measured fixture run, set `AURORA_HEADLESS_CAPTURE_LAYOUT_DIR` to the
+authorized reference layout directory (also works via `run-headless-render.ps1`).
+It validates the zh-CN Home, Library, Detail and Settings sidecars, rejects
+disagreement on either axis or DPR, and never loads pixels or textures from
+those files. With no opt-in, the legacy validated Odin profile is unchanged.
+The footer uses the production controller glyphs and the captured keyboard
+box sizes; labels use the zh-CN catalog, not a screenshot or baked text.
 
 The body scenes are still partial. The localized tab labels are fixture
 visual state only: the sanitized assets do not prove full-library counts,

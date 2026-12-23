@@ -1,4 +1,4 @@
-use aurora_steam_ui_headless::{FixtureSet, FixtureTexture, RenderOnly, Scene};
+use aurora_steam_ui_headless::{CaptureViewport, FixtureSet, FixtureTexture, RenderOnly, Scene};
 use std::{
     env,
     error::Error,
@@ -25,9 +25,13 @@ fn write_frame(
     scene: Scene,
     output: &Path,
     assets: &Assets,
+    viewport: Option<CaptureViewport>,
 ) -> Result<(), Box<dyn Error>> {
     let frame = match assets {
-        Assets::Directory(fixtures) => gate.capture_with_fixture(scene, fixtures)?,
+        Assets::Directory(fixtures) => match viewport {
+            Some(measured) => gate.capture_with_measured_fixture(scene, fixtures, measured)?,
+            None => gate.capture_with_fixture(scene, fixtures)?,
+        },
         Assets::Texture(texture) if scene == Scene::HomeRecentsTextured => {
             gate.capture_with_texture(scene, texture)?
         }
@@ -82,8 +86,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err(USAGE.into()),
     };
+    let viewport = match env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR") {
+        Some(dir) if matches!(&assets, Assets::Directory(_)) => {
+            let measured = CaptureViewport::read_odin_layout_set(Path::new(&dir))?;
+            println!(
+                "verified four zh-CN layout sidecars, DPR={}",
+                measured.dpr()
+            );
+            Some(measured)
+        }
+        Some(_) => return Err("measured capture layout requires --fixture-dir".into()),
+        None => None,
+    };
     if let Some(scene) = scene {
-        write_frame(&gate, scene, &output, &assets)?;
+        write_frame(&gate, scene, &output, &assets, viewport)?;
     } else {
         fs::create_dir(&output)?;
         for scene in Scene::ALL {
@@ -92,6 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 scene,
                 &output.join(format!("{}.png", scene.name())),
                 &assets,
+                viewport,
             )?;
         }
     }
