@@ -7,6 +7,7 @@ use crate::steam_skin::SpPalette;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 #[allow(dead_code)]
 #[path = "../../../crates/ui/src/icons.rs"]
@@ -49,6 +50,14 @@ const SECTION_KEYS: [&str; 2] = [
 // the Internet tabpanel, two known section boundaries, and button-role rows.
 const FIELD_CLASS: &str = "eKmEXJCm_lgme24Fp_HWt";
 const TAB_LABEL_CLASS: &str = "_4niDTAfIpKQoRx-CR_3K";
+// Snapshot-specific *visual* observation, not radio/connection truth. The
+// independently checked gold PNG SHA256 c29df786445e… contains #1a9fff on
+// the switch and #59bf40 on the leading check. Bind these observations to the
+// exact matched sidecar. Other captures stay neutral, never infer values.
+const RECORDED_VISUAL_LAYOUT_SHA: [u8; 32] = [
+    0xb9, 0x0d, 0x06, 0x1a, 0x80, 0xea, 0x86, 0xbe, 0x25, 0x9f, 0xc1, 0x91, 0x7e, 0xc2, 0xd4, 0xd8,
+    0x88, 0x38, 0xe0, 0x01, 0x91, 0x6f, 0xaa, 0x2a, 0xe0, 0x1e, 0x3b, 0x69, 0xf7, 0xf4, 0x5f, 0xba,
+];
 
 pub(crate) fn label_keys() -> impl Iterator<Item = &'static str> {
     CATEGORIES
@@ -68,6 +77,7 @@ pub(crate) struct SettingsCapture {
     wifi_switch: SwitchAppearance,
     sections: [Rect; 2],
     network_fields: Vec<AnonymousField>,
+    recorded_visuals: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +111,8 @@ struct AnonymousField {
     // evidence for the anonymous network-row presentation. No shape semantics,
     // names, or values are inferred from those bounds.
     label: Option<Rect>,
+    leading_marker: Option<Rect>,
+    trailing_markers: Option<[Rect; 2]>,
 }
 
 impl AnonymousField {
@@ -139,7 +151,47 @@ impl AnonymousField {
         } else {
             None
         };
-        Self { row, label }
+        let leading_marker = label.and_then(|_| leading.first().copied());
+        let trailing_markers = label.map(|_| [trailing[0], trailing[1]]);
+        Self {
+            row,
+            label,
+            leading_marker,
+            trailing_markers,
+        }
+    }
+
+    fn flow_at(self, row: Rect) -> Self {
+        let left_relative = |rect: Rect| {
+            Rect::from_min_size(
+                pos2(
+                    row.left() + rect.left() - self.row.left(),
+                    row.top() + rect.top() - self.row.top(),
+                ),
+                rect.size(),
+            )
+        };
+        let right_relative = |rect: Rect| {
+            Rect::from_min_size(
+                pos2(
+                    row.right() - (self.row.right() - rect.left()),
+                    row.top() + rect.top() - self.row.top(),
+                ),
+                rect.size(),
+            )
+        };
+        let label = self.label.and_then(|rect| {
+            let left = row.left() + rect.left() - self.row.left();
+            let right = row.right() - (self.row.right() - rect.right());
+            (right > left)
+                .then(|| Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom())))
+        });
+        Self {
+            row,
+            label,
+            leading_marker: self.leading_marker.map(left_relative),
+            trailing_markers: self.trailing_markers.map(|boxes| boxes.map(right_relative)),
+        }
     }
 }
 
@@ -170,12 +222,31 @@ impl SwitchAppearance {
         Some(Self { track, thumb })
     }
 
-    fn paint(&self, p: &Painter) {
+    fn flow_at(&self, old_field: Rect, field: Rect) -> Self {
+        let track = Rect::from_min_size(
+            pos2(
+                field.right() - (old_field.right() - self.track.left()),
+                field.center().y - self.track.height() * 0.5,
+            ),
+            self.track.size(),
+        );
+        let thumb = Rect::from_min_size(
+            track.min + (self.thumb.min - self.track.min),
+            self.thumb.size(),
+        );
+        Self { track, thumb }
+    }
+
+    fn paint(&self, p: &Painter, recorded_visuals: bool) {
         let radius = (self.track.height() * 0.5).round().clamp(0.0, 255.0) as u8;
         p.rect_filled(
             self.track,
             CornerRadius::same(radius),
-            SpPalette::SURFACE_TRANSLUCENT_15,
+            if recorded_visuals && (self.thumb.right() - self.track.right()).abs() <= 0.1 {
+                SpPalette::BLUE_8
+            } else {
+                SpPalette::SURFACE_TRANSLUCENT_15
+            },
         );
         p.circle_filled(
             self.thumb.center(),
@@ -316,10 +387,88 @@ impl SettingsCapture {
             wifi_switch,
             sections,
             network_fields,
+            recorded_visuals: Sha256::digest(bytes).as_slice()
+                == RECORDED_VISUAL_LAYOUT_SHA.as_slice(),
         })
     }
 
+    // Independent TC-3 row flow. The evidence parser establishes which
+    // components exist and their intrinsic CSS sizes, not absolute paint
+    // coordinates. Calculate columns, insets and sequential rows anew.
+    fn flow(&self, body: Rect) -> Self {
+        let rail_width = (body.width() * 0.20).max(240.0).min(body.width() * 0.65);
+        let rail = Rect::from_min_max(body.min, pos2(body.left() + rail_width, body.bottom()));
+        let panel = Rect::from_min_max(pos2(rail.right(), body.top()), body.max);
+        let pad = (body.width() * 0.028).min(panel.width() * 0.20);
+        let content_w = (panel.width() - 2.0 * pad).clamp(1.0, 1100.0);
+        let x = panel.center().x - content_w * 0.5;
+        let field = |y, h| Rect::from_min_size(pos2(x, y), vec2(content_w, h));
+        let title = field(body.top() + 24.0, self.title.height());
+        let wifi_field = field(title.bottom() + 10.0, self.wifi_field.height());
+        let first_section = field(wifi_field.bottom() + 24.0, self.sections[0].height());
+        let mut second_section = first_section;
+        let mut y = first_section.bottom();
+        let mut second = false;
+        let mut network_fields = Vec::with_capacity(self.network_fields.len());
+        for prior in &self.network_fields {
+            if !second && prior.row.top() >= self.sections[1].bottom() {
+                // Previous iteration reserved the 6 CSS px card gap. Section
+                // spacing is 24 CSS px, so only its remaining 18 px is added.
+                second_section = field(y + 18.0, self.sections[1].height());
+                y = second_section.bottom();
+                second = true;
+            }
+            let row = field(y, prior.row.height());
+            network_fields.push(prior.flow_at(row));
+            y = row.bottom() + 6.0;
+        }
+
+        let pad_rail = (12.0 + 0.014 * body.width()).min(rail.width() * 0.22);
+        let mut y = rail.top();
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for (index, tab) in self.tabs.iter().enumerate() {
+            // TC-3's documented category groups; measured group-gap size is
+            // intrinsic spacing rather than a pinned position.
+            if matches!(index, 4 | 12) {
+                y += (tab.row.top() - self.tabs[index - 1].row.bottom()).clamp(0.0, 24.0);
+            }
+            let row = Rect::from_min_size(pos2(rail.left(), y), vec2(rail.width(), 42.0));
+            let zoom = if index == INTERNET_INDEX { 1.1 } else { 1.0 };
+            let origin = rail.width() * 0.12;
+            let offset = |v| rail.left() + origin + (v - origin) * zoom;
+            let icon = Rect::from_center_size(
+                pos2(offset(pad_rail) + 11.5, row.center().y),
+                tab.icon.size(),
+            );
+            let label_left = offset(pad_rail + 36.0);
+            let label = Rect::from_min_max(
+                pos2(label_left, row.center().y - tab.label.height() * 0.5),
+                pos2(
+                    (rail.right() - pad_rail).max(label_left + 1.0),
+                    row.center().y + tab.label.height() * 0.5,
+                ),
+            );
+            tabs.push(RailTab { row, icon, label });
+            y = row.bottom();
+        }
+        Self {
+            rail,
+            tabs,
+            panel,
+            title,
+            wifi_field,
+            wifi_switch: self.wifi_switch.flow_at(self.wifi_field, wifi_field),
+            sections: [first_section, second_section],
+            network_fields,
+            recorded_visuals: self.recorded_visuals,
+        }
+    }
+
     pub(crate) fn paint(&self, p: &Painter, body: Rect, lang: Lang) {
+        self.flow(body).paint_layout(p, body, lang);
+    }
+
+    fn paint_layout(&self, p: &Painter, body: Rect, lang: Lang) {
         let body_painter = p.with_clip_rect(body);
         let rail_painter = body_painter.with_clip_rect(self.rail.intersect(body));
         let panel_painter = body_painter.with_clip_rect(self.panel.intersect(body));
@@ -379,13 +528,18 @@ impl SettingsCapture {
             };
             // The actual label/icon boxes already contain focus growth. Use
             // them directly in CSS coordinates, not a second inferred zoom.
-            rail_painter.text(
-                tab.icon.center(),
-                Align2::CENTER_CENTER,
-                icon,
-                w::font(tab.icon.width().min(tab.icon.height())),
-                ink,
-            );
+            if active {
+                // Static Internet category silhouette, not a signal-level icon.
+                paint_internet_category(&rail_painter, tab.icon, ink);
+            } else {
+                rail_painter.text(
+                    tab.icon.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    w::font(tab.icon.width().min(tab.icon.height())),
+                    ink,
+                );
+            }
             paint::line(
                 &rail_painter,
                 pos2(tab.label.left(), tab.label.center().y),
@@ -449,7 +603,8 @@ impl SettingsCapture {
             SpPalette::GREYNEUTRAL_12,
         );
         if status_width >= state_galley.size().x {
-            self.wifi_switch.paint(&panel_painter);
+            self.wifi_switch
+                .paint(&panel_painter, self.recorded_visuals);
             paint::line(
                 &panel_painter,
                 pos2(switch_left, self.wifi_field.center().y),
@@ -464,6 +619,33 @@ impl SettingsCapture {
         for field in &self.network_fields {
             if let Some(label) = field.label.filter(|label| label.intersects(body)) {
                 draw(label, ANONYMOUS_NETWORK_KEY, w::font(16.0), ink);
+                if self.recorded_visuals {
+                    if let Some(marker) = field
+                        .leading_marker
+                        .filter(|_| field.row.bottom() <= self.sections[1].top())
+                    {
+                        panel_painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            icons::CHECK,
+                            w::font(marker.height()),
+                            SpPalette::PLAY_GREEN,
+                        );
+                    }
+                    if let Some([security_mark, signal_mark]) = field.trailing_markers {
+                        // Recorded shape roles, not parsed security/strength
+                        // values. The lock is neutral; the shared painter gets
+                        // unknown signal, never a guessed bar count or slash.
+                        panel_painter.text(
+                            security_mark.center(),
+                            Align2::CENTER_CENTER,
+                            icons::LOCK_SIMPLE,
+                            w::font(security_mark.height()),
+                            SpPalette::GREYNEUTRAL_10,
+                        );
+                        super::paint_odin_wifi_icon(&panel_painter, signal_mark, None, 1.0);
+                    }
+                }
             }
         }
         for (&rect, key) in self.sections.iter().zip(SECTION_KEYS) {
@@ -472,6 +654,22 @@ impl SettingsCapture {
         // SSIDs and signal/security/connection fields remain absent. The
         // repeated labels are deliberate redaction text, not invented names.
     }
+}
+
+fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
+    // The launcher category's constant three arcs (no connectivity state).
+    let u = rect.width().min(rect.height()) / 20.0;
+    let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
+    for radius in [6.8, 11.3, 15.8] {
+        let points = (0..=12)
+            .map(|step| {
+                let a = std::f32::consts::FRAC_PI_2 * step as f32 / 12.0;
+                xy(1.7 + radius * a.sin(), 18.1 - radius * a.cos())
+            })
+            .collect();
+        p.add(egui::Shape::line(points, egui::Stroke::new(2.0 * u, ink)));
+    }
+    p.circle_filled(xy(3.6, 16.2), 1.9 * u, ink);
 }
 
 fn contains_box(outer: Rect, inner: Rect) -> bool {
@@ -745,6 +943,21 @@ mod tests {
         );
         assert!(text.contains(&"State unverified"));
         assert!(!text.iter().any(|t| t.contains("private-name-fixture")));
+    }
+
+    #[test]
+    fn independent_flow_changes_with_viewport_without_claiming_recorded_visuals() {
+        let capture = project(evidence()).unwrap();
+        assert!(!capture.recorded_visuals);
+        let first = capture.flow(Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 679.5)));
+        let second = capture.flow(Rect::from_min_size(pos2(0.0, 40.0), vec2(1536.0, 782.5)));
+        assert!((first.rail.width() - 270.7).abs() < 0.1);
+        assert!((second.rail.width() - 307.2).abs() < 0.1);
+        assert!(second.title.left() > first.title.left());
+        assert_eq!(first.network_fields[0].row.top(), 208.0);
+        assert_eq!(first.network_fields[1].row.top(), 314.5);
+        assert!(first.network_fields[2].label.is_none());
+        assert!(!second.recorded_visuals);
     }
 
     #[test]

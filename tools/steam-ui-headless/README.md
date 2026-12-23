@@ -34,12 +34,16 @@ It validates the zh-CN Home, Library, Detail and Settings sidecars, rejects
 disagreement on either axis or DPR, and never loads pixels or textures from
 those files. The measured Settings Internet scene draws its navigation rail,
 localized static headings, explicit name-hidden network rows and the captured
-Wi-Fi switch silhouette from allowlisted DOM bounds. Navigation labels and
-icons use their own measured child boxes. Only fields with the observed two
+Wi-Fi switch silhouette from allowlisted DOM bounds. Navigation and content use a fresh TC-3 CSS flow from the viewport and intrinsic
+measurements, not absolute reference node positions. Only fields with the observed two
 trailing peer-shape geometry get the name-hidden network label; generic button
 surfaces are not classified as networks. No indicator semantics are inferred.
-The switch status is labeled
-unverified: measured thumb position is not a radio-state observation. It ignores
+The switch status is labeled unverified: measured thumb position is not a
+radio-state observation. One matching sidecar hash has independently verified
+blue-switch/green-check ink from the recorded non-identifying control regions;
+the renderer uses canonical palette tokens only, never gold pixels. For that
+capture the peer slots show neutral lock and unknown-signal symbols, without
+inferring security, strength, or current connectivity. It ignores
 capture text and images, has no live network provider or input handler, and
 leaves SSIDs, signal/security and connection values unpainted.
 The measured Settings header also withholds the generic smoke radio/clock/

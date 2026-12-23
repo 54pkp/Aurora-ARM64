@@ -199,7 +199,7 @@ mod tests {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let lang = Lang::SimplifiedChinese;
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             crate::Scene::SettingsChrome.paint(
                 ui.painter(),
                 screen,
@@ -210,6 +210,7 @@ mod tests {
                 Some(settings),
             );
         });
+        out.textures_delta.clear();
         assert_eq!(out.pixels_per_point, 1.25);
         let labels: Vec<_> = out
             .shapes
