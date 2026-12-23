@@ -647,7 +647,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S07.08 | 实体手柄回交 | 通过 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：实机休眠恢复后的实体手柄回交通过。 |
 | S07.09 | 扬声器听感 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · PipeWire `VVVVVV` 音频流 `ERR=0` 零欠载已核验，人耳主观听感与休眠后听感无法经 SSH 远程验收 |
 | S07.10 | 连续快速睡醒 | 通过 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · [Wave 6 实机里程碑](odin3-2026-12-21-progress.zh-CN.md#wave-8-milestone)：原生电源菜单两次睡眠、自动唤醒，success 3→4→5、fail=0。 |
-| S07.11 | 下载中恢复 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 传输前403 |
+| S07.11 | 下载中恢复 | 通过 | [Wave 43-A qa-dsh19](odin3-game-mode.zh-CN.md#wave-43-a-qa-dsh19-回填) · `aurora.wave43` 真下载 tModLoader 1281930（downloads.json c62b0f6c→e68e0102…，stage 已分配块不含 stage.json 121,962,496→133,308,416→139,599,872→142,745,600 B，UI 4%→17%→81%，66.5/82.1 MB）：原生确认「让此设备进入睡眠？」按 A 后 s2idle 10:04:23.202779→10:05:00.277562 = 37.074783 s，suspend_stats success 0→1 fail 0，WakeSystem 计时器 10:04:57，10:05:14 SSH 回连；醒后 dlsha e68e0102… 与同一 stage 目录不变、任务继续（非从零重下）。限定：同一虚拟手柄跨睡连续性未证（醒后新 VirtualPad 有效）、未测实体手柄；81% 取消未等完成。S07 场景仍开发中（S07.09/.12 仍受阻） |
 | S07.12 | 存档完整性 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 缺测试存档 |
 | S08.01 | 睡眠确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
 | S08.02 | 重启确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
