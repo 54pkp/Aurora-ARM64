@@ -651,7 +651,8 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
     assert!(matches!(request.origin, TestOrigin::CalibrationReadOnly));
     Test {
         pad: request.pad,
-        shared: Arc::new(Mutex::new(View { selected_back_only: true, ..View::default() })),
+        shared: Arc::new(Mutex::new(View { selected_back_only: true,
+            details: Some(details::Tracking::default()), ..View::default() })),
         _subscription: None,
         leaving: false,
         quiet_since: None,
@@ -745,6 +746,48 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
         bp.back(2.0);
         assert_ne!(bp.page(), Page::Settings);
     }
+}
+
+#[test]
+fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
+    use details::Section;
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let pads = frame(vec![pad("selected", 0), pad("other", 0)]);
+    let row = calibration_visit(&ctx, &mut bp, &pads);
+    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+        let Act::TestController(request) = act else { panic!("expected selected request") };
+        assert!(activate_with(bp, request, || pads, inert_calibration_reader));
+    });
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let section = |bp: &BigPicture| bp.settings.input_test.as_ref().unwrap().shared
+        .lock().unwrap().details.as_ref().unwrap().section;
+    feed_calibration(&bp, [pad("selected", 0), pad("other", 0)], false, at(0));
+    feed_calibration(&bp, [pad("selected", 0), pad("other", 0x0200)], false, at(1));
+    assert_eq!(section(&bp), Section::General);
+    let mut selected = pad("selected", 0x0200);
+    selected.live.raw_lx = -0.37;
+    selected.live.raw_rx = 0.78;
+    feed_calibration(&bp, [selected, pad("other", 0)], false, at(2));
+    assert_eq!(section(&bp), Section::Left);
+    calibration_modal(&ctx, &mut bp, &[], false, at(2));
+    {
+        let test = bp.settings.input_test.as_ref().unwrap();
+        let view = test.shared.lock().unwrap();
+        let detail = view.details.as_ref().unwrap();
+        let (sample, _) = detail.sample(at(2)).expect("a fresh selected sample");
+        assert_eq!(sample.left.raw[0], Some(-0.37));
+        assert_eq!(sample.right.raw[0], Some(0.78));
+        assert!(detail.sample(at(502)).is_none());
+    }
+    let mut other = pad("other", 0);
+    other.live.raw_lx = 1.0;
+    feed_calibration(&bp, [other], false, at(510));
+    let test = bp.settings.input_test.as_ref().unwrap();
+    let view = test.shared.lock().unwrap();
+    assert!(view.disconnected);
+    assert!(view.details.as_ref().unwrap().sample(at(510)).is_none());
 }
 
 #[test]

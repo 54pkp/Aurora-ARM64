@@ -1,4 +1,4 @@
-use super::{Buttons, Device, MotionReason, View};
+use super::{Buttons, Device, MotionReason, View, details::{Sample, Section}};
 use crate::bigpicture::paint;
 use crate::bigpicture::steam_skin_settings;
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
@@ -407,6 +407,102 @@ impl Canvas<'_> {
     }
 }
 
+fn detail_number(value: Option<f32>, digits: usize) -> String {
+    value.map_or_else(|| t!("Unavailable").into(), |v| format!("{v:+.digits$}"))
+}
+
+fn detail_axes<const N: usize>(values: [Option<f32>; N], digits: usize) -> String {
+    ["X", "Y", "Z"].into_iter().zip(values)
+        .map(|(axis, value)| format!("{axis} {}", detail_number(value, digits)))
+        .collect::<Vec<_>>().join("     ")
+}
+
+impl Canvas<'_> {
+    fn detail_tabs(&self, ui: &Ui, active: Section, leaving: bool) -> Option<Section> {
+        let mut picked = None;
+        for (i, (section, label)) in Section::ALL.into_iter().zip([
+            t!("General"), t!("Left stick"), t!("Right stick"), t!("Motion sensors"),
+        ]).enumerate() {
+            let x = 700.0 + i as f32 * 148.0;
+            let rect = self.box_at(x, 86.0, 136.0, 42.0);
+            let enabled = !leaving && ui.is_enabled();
+            let response = ui.interact(rect, Id::unique(("calibration-readback-section", i)),
+                if enabled { Sense::click() } else { Sense::hover() });
+            let selected = section == active;
+            let hot = enabled && (response.hovered() || response.has_focus());
+            let color = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_PILL }
+                else if selected || hot { self.raised_color() } else { self.surface_color() };
+            let fg = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_TEXT }
+                else { self.text_color() };
+            self.p.rect_filled(rect, self.card_radius(), color);
+            if selected {
+                self.p.rect_stroke(rect, self.card_radius(),
+                    Stroke::new(2.0 * self.s, self.accent_color()), StrokeKind::Inside);
+            }
+            self.center(x, 86.0, 124.0, label, fg, 17.0);
+            if enabled && response.clicked() { picked = Some(section); }
+        }
+        picked
+    }
+
+    fn read_only_detail(&self, active: Section, sample: Option<Sample>, pad: &Device,
+                        view: &View, c: PadCalibration) {
+        self.card(640.0, 361.0, 1050.0, 460.0);
+        let heading = match active {
+            Section::Left => t!("Left stick"),
+            Section::Right => t!("Right stick"),
+            Section::Sensors => t!("Motion sensors"),
+            Section::General => return,
+        };
+        self.center(640.0, 184.0, 1000.0, heading, self.text_color(), 31.0);
+        let line = |y: f32, label: &str, value: &str| {
+            self.text(190.0, y, 344.0, Align2::LEFT_CENTER, label, self.text_dim_color(), 22.0);
+            self.text(563.0, y, 526.0, Align2::LEFT_CENTER, value, self.text_color(), 22.0);
+        };
+        if view.disconnected {
+            self.center(640.0, 350.0, 970.0,
+                t!("Controller disconnected. Return to settings and select it again."), self.text_color(), 24.0);
+            return;
+        }
+        let Some(sample) = sample else {
+            self.center(640.0, 350.0, 970.0, t!("Input unavailable"), self.text_color(), 24.0);
+            return;
+        };
+        let (side, deadzone, trigger) = match active {
+            Section::Left => (sample.left, c.left_deadzone, "LT"),
+            Section::Right => (sample.right, c.right_deadzone, "RT"),
+            Section::Sensors => {
+                let availability = if !pad.has_gyro {
+                    t!("Hardware motion sensor unavailable")
+                } else if !c.gyro_enabled {
+                    t!("Motion sensors disabled")
+                } else {
+                    t!("Waiting for motion data…")
+                };
+                let allow = pad.has_gyro && c.gyro_enabled;
+                let gyro = sample.raw_gyro.filter(|_| allow).map(|xyz| detail_axes(xyz, 1));
+                let accel = sample.accel.filter(|_| allow).map(|xyz| detail_axes(xyz, 1));
+                line(300.0, &format!("{} · {} (°/s)", t!("Raw"), t!("Gyroscope")),
+                    gyro.as_deref().unwrap_or(availability));
+                line(390.0, t!("Accelerometer (m/s²)"),
+                    accel.as_deref().unwrap_or(t!("Unavailable")));
+                self.center(640.0, 477.0, 1000.0, t!("Read-only"), self.text_dim_color(), 19.0);
+                return;
+            }
+            Section::General => return,
+        };
+        let pct = |value: Option<f32>| value.map_or_else(|| t!("Unavailable").into(),
+            |v| format!("{:.0}%", v * 100.0));
+        line(273.0, t!("Raw"), &detail_axes(side.raw, 2));
+        line(337.0, t!("Calibrated"), &detail_axes(side.calibrated, 2));
+        line(401.0, trigger, &format!("{}  →  {}", pct(side.trigger[0]), pct(side.trigger[1])));
+        self.center(640.0, 484.0, 940.0, &format!("{} · {} · {}", t!("Global settings"),
+            t!("Deadzone {pct}%", pct = (deadzone * 100.0).round() as u32),
+            t!("Threshold {pct}%", pct = (c.trigger_threshold * 100.0).round() as u32)),
+            self.text_dim_color(), 19.0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_with_gyro(
     ui: &mut Ui,
@@ -419,6 +515,24 @@ pub(super) fn draw_with_gyro(
     swap: bool,
     controls: Option<TestControls>,
 ) -> (bool, bool, bool) {
+    draw(ui, t, user_scale, pad, view, c, leaving, swap, controls, None).0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_read_only(
+    ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
+    leaving: bool, swap: bool, section: Section, sample: Option<Sample>,
+) -> (bool, Option<Section>) {
+    let ((close, _, _), picked) = draw(ui, t, user_scale, pad, view, c, leaving, swap,
+        None, Some((section, sample)));
+    (close, picked)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
+    leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>)>,
+) -> ((bool, bool, bool), Option<Section>) {
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
     let steam_skin = ui
@@ -450,14 +564,18 @@ pub(super) fn draw_with_gyro(
     d.text(
         44.,
         88.,
-        840.,
+        if detail.is_some() { 570.0 } else { 840.0 },
         Align2::LEFT_CENTER,
         &format_device_subtitle(pad),
         dim_col,
         19.,
     );
+    let picked = detail.and_then(|(section, _)| d.detail_tabs(ui, section, leaving));
     let mut calibrate_clicked = false;
-    if let Some(live) = view.live.as_ref() {
+    if let Some((section, sample)) = detail.filter(|(section, _)| *section != Section::General) {
+        d.read_only_detail(section, sample, pad, view, c);
+    } else if let Some(live) = view.live.as_ref()
+        .filter(|_| detail.is_none_or(|(_, sample)| sample.is_some())) {
         d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
         d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.);
         d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
@@ -508,6 +626,8 @@ pub(super) fn draw_with_gyro(
     }
     let notice = if leaving {
         t!("Release the controls and center the sticks to return.")
+    } else if detail.is_some() {
+        t!("Read-only")
     } else if gyro.is_some_and(|g| matches!(g.state, CalibrationState::Sampling { .. })) {
         t!("Calibrating…")
     } else if c.nintendo_layout {
@@ -519,12 +639,16 @@ pub(super) fn draw_with_gyro(
     let (receipt, can_probe) = controls.map(|a| (a.receipt, a.can_probe))
         .unwrap_or((super::ProbeReceipt::NoEndpoint, false));
     let probe_label = format!("Y · {}", t!("Test vibration"));
-    let rumble_clicked = d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
+    let rumble_clicked = detail.is_none()
+        && d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
+    if detail.is_some() { d.center(640.0, FOOTER_Y, 369.0, "LB / RB", dim_col, 20.0); }
     // Keep the receipt's subject clear even for short localized values like "Off".
     let (count, interval) = controls.map(|c| (c.probe_count, c.probe_interval_ms)).unwrap_or_default();
     // Keep the sequence before the potentially lengthy driver receipt so it survives clipping.
     let sequence = super::probe_label(t!("Vibration test").to_owned(), count, interval);
-    d.center(640., 703., 1180., &format!("{sequence}: {}", receipt.label()), dim_col, 17.);
+    if detail.is_none() {
+        d.center(640., 703., 1180., &format!("{sequence}: {}", receipt.label()), dim_col, 17.);
+    }
     let button = if swap { "A" } else { "B" };
     let label = if leaving {
         t!("Returning…").to_string()
@@ -532,7 +656,7 @@ pub(super) fn draw_with_gyro(
         t!("Hold {button} to return", button = button)
     };
     let close_clicked = d.action(ui, "close-controller-test", 2, &label, !leaving);
-    (close_clicked, calibrate_clicked, rumble_clicked)
+    ((close_clicked, calibrate_clicked, rumble_clicked), picked)
 }
 
 #[cfg(test)]

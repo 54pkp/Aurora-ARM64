@@ -1,6 +1,7 @@
 //! The controller tester consumes only launcher navigation. It never grabs a
 //! controller, restarts SDL or modifies input settings. Device identity lives
 //! for this single inspection, not in saved preferences.
+mod details;
 mod display;
 #[cfg(test)]
 mod tests;
@@ -731,6 +732,7 @@ struct View {
     stale: bool,
     motion_reason: MotionReason,
     selected_back_only: bool,
+    details: Option<details::Tracking>,
 }
 
 fn owned_target(device: &Device) -> Option<EmulatedDevice> {
@@ -812,7 +814,7 @@ impl View {
     }
 
     fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
-        let previous = self.clone();
+        let mut previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
         let chosen_id = self.bound.as_deref().unwrap_or(chosen).id.trim();
         let match_count = if chosen_id.is_empty() {
@@ -824,7 +826,8 @@ impl View {
         };
         if let Some((pad, rebound)) = self.resolve(chosen, pads) {
             if rebound {
-                *self = Self { selected_back_only: self.selected_back_only, ..Self::default() };
+                *self = Self { selected_back_only: self.selected_back_only,
+                    details: self.details.is_some().then(details::Tracking::default), ..Self::default() };
             }
             if self.bound.is_none() {
                 let next = Device::from(pad);
@@ -863,6 +866,9 @@ impl View {
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
             self.motion_capture.publish(pad.live.has_motion.then_some(pad.live.raw_gyro));
+            if let Some(details) = &mut self.details {
+                details.ingest(&pad.live, self.live.as_ref().map(|previous| previous.raw_buttons), now);
+            }
             self.live = Some(visible(&pad.live));
             self.stale = false;
         } else if !chosen_id.is_empty()
@@ -887,6 +893,7 @@ impl View {
             self.last_probe = None;
             self.probe_key_edge = false;
             self.live = None;
+            if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
             self.motion_capture.stop();
             self.seen = Buttons::default();
             self.opening = None;
@@ -930,7 +937,9 @@ impl View {
             }
             _ => self.held = None,
         }
-        *self != previous
+        let renewed = previous.details.as_mut().zip(self.details.as_ref())
+            .is_some_and(|(old, new)| old.compare_at(new, now));
+        renewed || *self != previous
     }
 }
 
@@ -953,8 +962,9 @@ impl Test {
         ctx: &Context,
         swap: bool,
         rt: &tokio::runtime::Handle,
-        read_only: bool,
+        origin: TestOrigin,
     ) -> Self {
+        let read_only = origin.read_only();
         let address = ProbeAddress { pad: pad.clone(), transport };
         let tally = address.tally(ctx);
         // Starting inspection of another controller ends the previous selection epoch.
@@ -962,6 +972,7 @@ impl Test {
             ctx.data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
         }
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
+            details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
             last_probe: tally.last, pulse_requested: tally.last.is_some(), probe_count: tally.count,
             probe_interval_ms: tally.interval_ms, ..View::default() }));
         let data = shared.clone();
@@ -1129,7 +1140,7 @@ pub(super) fn activate(
 ) {
     if activate_with(bp, request, client::poll_controllers, |request| {
         Test::begin(request.pad, request.transport, request.display_name, ctx, swap, rt,
-            request.origin.read_only())
+            request.origin)
     }) {
         ctx.request_repaint();
     }
@@ -1266,6 +1277,8 @@ fn input_test_at(
         return true;
     }
 
+    let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
+        && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
     let test = bp.settings.input_test.as_mut().unwrap();
     let (view, sample, pad_probe) = {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,6 +1286,11 @@ fn input_test_at(
         let edge = std::mem::take(&mut reader.probe_key_edge);
         (reader.clone(), sample, edge)
     };
+    if view.details.is_some() && !calibration_panel {
+        bp.settings.stop_input_test();
+        ui.ctx().request_repaint();
+        return true;
+    }
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
         // A sample from the old stream can never finish or persist a calibration.
         test.pad.id.clone_from(&bound.id);
@@ -1316,13 +1334,14 @@ fn input_test_at(
         can_calibrate,
     });
     // Never authorize a pulse from the calibration snapshot captured on entry.
-    let enabled = client::controller_settings().calibration.rumble_enabled;
+    let current_calibration = client::controller_settings().calibration;
+    let enabled = current_calibration.rumble_enabled;
     let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
         && view.transport.is_some() && test._subscription.is_some()
         && view.bound.as_ref().is_some_and(|p| owned_target(p).is_none_or(profile_allows_probe));
     let age = view.last_probe.map(|at| now.saturating_duration_since(at));
-    let feedback = recent_probe_feedback(age, view.pulse_requested, ||
-        view.bound.as_ref().and_then(|pad| backend_feedback(&pad.id)));
+    let feedback = view.details.is_none().then(|| recent_probe_feedback(age, view.pulse_requested, ||
+        view.bound.as_ref().and_then(|pad| backend_feedback(&pad.id)))).flatten();
     if let Some(age) = age.filter(|age| *age < PROBE_RECEIPT_TTL) {
         let mut delay = PROBE_RECEIPT_TTL - age;
         if age < PROBE_COOLDOWN { delay = delay.min(PROBE_COOLDOWN - age); }
@@ -1340,9 +1359,28 @@ fn input_test_at(
         probe_interval_ms: view.probe_interval_ms,
         receipt: ProbeReceipt::observed(endpoint, enabled, feedback),
     };
-    let (clicked, calibrate_clicked, probe_clicked) =
+    let (clicked, calibrate_clicked, probe_clicked) = if let Some(detail) = &view.details {
+        let fresh = (!test.leaving && !view.disconnected && view.bound.is_some())
+            .then(|| detail.sample(now)).flatten();
+        if let Some((_, remaining)) = fresh {
+            ui.ctx().request_repaint_after(remaining);
+        }
+        let (close, picked) = display::draw_read_only(ui, theme, s, &test.pad, &view,
+            current_calibration, test.leaving, swap, detail.section, fresh.map(|(sample, _)| sample));
+        if let (Some(picked), Some(bound)) = (picked, &view.bound) {
+            let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if current.bound.as_ref().is_some_and(|p| Arc::ptr_eq(p, bound))
+                && let Some(current) = current.details.as_mut()
+                && current.section == detail.section {
+                current.section = picked;
+                ui.ctx().request_repaint();
+            }
+        }
+        (close, false, false)
+    } else {
         display::draw_with_gyro(ui, theme, s, &test.pad, &view, test.calibration,
-                                test.leaving, swap, Some(actions));
+            test.leaving, swap, Some(actions))
+    };
     let keyboard_probe = presses.iter().any(|(p, keyboard)| *keyboard && *p == Press::Y)
         && ui.input(|input| input.modifiers.is_none());
     if can_probe && !clicked && !calibrate_clicked && (probe_clicked || pad_probe || keyboard_probe)
