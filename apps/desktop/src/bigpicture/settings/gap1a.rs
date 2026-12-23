@@ -851,15 +851,22 @@ pub(super) mod rail {
         // A shortcut opens with no current ID. Focus::end assigns the preferred
         // section after painting, so position the rail before its first hit test.
         let opening = bp.focus.current.is_none();
-        let order: Vec<_> = if steam_skin {
+        let reference_rail_icons = steam_skin && !bp.in_game();
+        let order: Vec<_> = if reference_rail_icons {
+            steam_theme_nav::launcher_rail_entries().map(|entry| gap1a::reference_slot(entry, semantic_rows)).collect()
+        } else if steam_skin {
             steam_theme_nav::rail_entries().map(|entry| gap1a::reference_slot(entry, semantic_rows)).collect()
         } else {
             (0..list.len()).filter(|&section| section != ACCESSIBILITY && !is_new_local_steam_category(section))
                 .map(steam_theme_nav::RailEntry::Live).collect()
         };
-        let (nav_slots, nav_extent) = steam_theme_nav::layout_rail_rows(
-            order, nav_h, nav_gap, if steam_skin { 16.0 * nav_scale } else { 0.0 },
-        );
+        let (nav_slots, nav_extent) = if reference_rail_icons {
+            steam_theme_nav::layout_launcher_rail_rows(order, nav_h, nav_scale)
+        } else {
+            steam_theme_nav::layout_rail_rows(
+                order, nav_h, nav_gap, if steam_skin { 16.0 * nav_scale } else { 0.0 },
+            )
+        };
         let followed_section = if opening {
             Some(bp.settings.section)
         } else {
@@ -900,7 +907,6 @@ pub(super) mod rail {
         nav_child.set_clip_rect(nav_clip);
         let np = nav_child.painter().clone();
         let mut enter_rows = false;
-        let reference_rail_icons = steam_skin && !bp.in_game();
         for slot in nav_slots {
             let r = Rect::from_min_size(
                 pos2(nav_left, body_top + slot.top - nav_pos), vec2(nav_w, slot.height),

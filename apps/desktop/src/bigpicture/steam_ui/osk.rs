@@ -83,6 +83,19 @@ fn cap_legend_ink(
     }
 }
 
+fn cap_primary_style(kind: SteamOskKeyKind, single: bool, default_skin: bool, s: f32) -> (f32, bool) {
+    // virtualkeyboard.css action-label rule: 12px and medium weight.
+    // Preserve other palettes, character glyphs, IME/accent keys and color contrast.
+    let medium = default_skin && !single
+        && matches!(kind, SteamOskKeyKind::Modifier | SteamOskKeyKind::OneShotShift);
+    let size = if single {
+        (20.0 * s).clamp(14.0, 26.0)
+    } else {
+        ((if medium { 12.0 } else { 14.0 }) * s).clamp(10.0, 18.0)
+    };
+    (size, medium)
+}
+
 /// Paint within the exact host rectangle and clip. Never registers a widget
 /// or handles input; the existing renderer supplies focus and touch visuals.
 #[allow(clippy::too_many_arguments)]
@@ -147,9 +160,10 @@ pub(crate) fn paint_host_cap(
         paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
     }
     let single = cap.label.chars().count() == 1;
-    let mut size = if single { (20.0 * s).clamp(14.0, 26.0) } else { (14.0 * s).clamp(10.0, 18.0) };
+    let (mut size, medium) = cap_primary_style(cap.kind, single, colors.reference_action_label, s);
+    let font = |size| if medium { w::font_medium(size) } else { w::font_semibold(size) };
     if !single || legend > 0.0 {
-        let width = p.layout_no_wrap(cap.label.to_owned(), w::font_semibold(size), ink).size().x;
+        let width = p.layout_no_wrap(cap.label.to_owned(), font(size), ink).size().x;
         let cap = (rect.width() - 8.0 * s - badge_w - legend).max(1.0);
         if width > cap {
             size = (size * cap / width).clamp(if legend > 0.0 { 1.0 } else { 9.0 }, size);
@@ -160,7 +174,7 @@ pub(crate) fn paint_host_cap(
     // the physical-key badge or the candidate index in a narrow Steam cap.
     if text_area.is_positive() {
         p.with_clip_rect(text_area).text(text_area.center(), Align2::CENTER_CENTER,
-            cap.label, w::font_semibold(size), ink);
+            cap.label, font(size), ink);
     }
 }
 
@@ -464,6 +478,7 @@ mod tests {
         ctx.set_fonts(fonts);
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let colors = OskSkinColors::default();
+        let other_colors = OskSkinColors::for_preset(super::super::super::osk_prefs::OskThemePreset::HighContrast);
         for (s, focused) in [(1.0, false), (1.0, true), (1.25, false), (1.5, true)] {
             let key = Rect::from_min_size(pos2(100.0, 200.0), vec2(64.0 * s, 44.0 * s));
             let action = key.translate(vec2(120.0, 0.0));
@@ -482,13 +497,23 @@ mod tests {
                     ] {
                         paint_host_cap(ui.painter(), rect, cap, &colors, focused, false, None, false, s);
                     }
+                    paint_host_cap(ui.painter(), action.translate(vec2(120.0, 0.0)), SteamOskHostKey {
+                        label: "Legacy", secondary_label: None, badge: None,
+                        kind: SteamOskKeyKind::Modifier,
+                    }, &other_colors, focused, false, None, false, s);
                 },
             );
             out.textures_delta.clear();
             let painted = |name: &str| {
                 out.shapes.iter().find_map(|v| painted_text(&v.shape, name)).expect("painted legend")
             };
-            let (main, _) = painted("1");
+            let (main, main_size) = painted("1");
+            let (label, label_size) = painted("Go");
+            let (_, other_size) = painted("Legacy");
+            assert_eq!(main_size, (20.0 * s).clamp(14.0, 26.0));
+            assert_eq!(label_size, 12.0 * s);
+            assert_eq!(other_size, (14.0 * s).clamp(10.0, 18.0));
+            assert!(action.contains_rect(label));
             let (shift, shift_size) = painted("!");
             let (hint, hint_size) = painted("Hint");
             assert_eq!(shift_size, 14.0 * s);

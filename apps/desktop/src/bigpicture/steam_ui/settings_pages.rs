@@ -66,6 +66,34 @@ const REMAINING: &[RailEntry] = &[
     Live(host::GAME_RECORDING),
 ];
 
+// qa-dsh45's Settings pages establish the launcher order through Store.
+// Keep existing Aurora-only rows reachable afterwards, without inventing
+// Development/Internal entries or making unavailable rows interactive.
+const LAUNCHER_REMAINING: &[RailEntry] = &[
+    Live(host::NOTIFICATIONS),
+    Live(host::FRIENDS_CHAT),
+    Live(host::DOWNLOADS),
+    Live(host::CLOUD_READOUT),
+    Live(host::OVERLAY),
+    #[cfg(target_os = "linux")]
+    Live(host::COMPATIBILITY),
+    #[cfg(not(target_os = "linux"))]
+    Unavailable("Compatibility"),
+    Live(host::FAMILY_READOUT),
+    Unavailable("Remote Play"),
+    Live(host::GAME_RECORDING),
+    Divider,
+    Live(host::SETTINGS_HOME),
+    Live(host::LIBRARY),
+    Live(host::STORE_SETTINGS),
+    Live(host::GENERAL),
+    Live(host::ACCOUNT),
+    Live(host::INTERFACE),
+    Unavailable("Music"),
+    Unavailable("Broadcast"),
+    Unavailable("Voice"),
+];
+
 impl RailEntry {
     pub(crate) fn section(self) -> Option<usize> {
         if let Self::Live(index) = self { Some(index) } else { None }
@@ -94,6 +122,10 @@ pub(crate) fn rail_entries() -> impl Iterator<Item = RailEntry> {
     CAPTURED_PREFIX.iter().chain(REMAINING).copied()
 }
 
+pub(crate) fn launcher_rail_entries() -> impl Iterator<Item = RailEntry> {
+    CAPTURED_PREFIX.iter().chain(LAUNCHER_REMAINING).copied()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RailSlot {
     pub entry: RailEntry,
@@ -109,22 +141,47 @@ pub(crate) fn layout_rail_rows(
     row_gap: f32,
     divider_height: f32,
 ) -> (Vec<RailSlot>, f32) {
+    layout_rail_rows_with_gaps(entries, row_height, row_gap, |_| divider_height)
+}
+
+/// Captured CSS advances after Bluetooth, Security and Game Recording
+/// in qa-dsh45. Convert once with the existing rail scale, not CSS DPR.
+pub(crate) fn layout_launcher_rail_rows(
+    entries: impl IntoIterator<Item = RailEntry>,
+    row_height: f32,
+    rail_scale: f32,
+) -> (Vec<RailSlot>, f32) {
+    const GROUP_GAPS: [f32; 3] = [17.0, 16.5, 17.0];
+    layout_rail_rows_with_gaps(entries, row_height, 0.0, |i| {
+        GROUP_GAPS.get(i).copied().unwrap_or(16.0) * rail_scale
+    })
+}
+
+fn layout_rail_rows_with_gaps(
+    entries: impl IntoIterator<Item = RailEntry>,
+    row_height: f32,
+    row_gap: f32,
+    divider_height: impl Fn(usize) -> f32,
+) -> (Vec<RailSlot>, f32) {
     let pitch = row_height + row_gap;
     let mut rows = 0;
     let mut dividers = 0;
+    let mut divider_extent = 0.0;
     let mut slots = Vec::new();
     for entry in entries {
-        let top = rows as f32 * pitch + dividers as f32 * divider_height;
+        let top = rows as f32 * pitch + divider_extent;
         let height = if entry == Divider {
+            let gap = divider_height(dividers);
             dividers += 1;
-            divider_height
+            divider_extent += gap;
+            gap
         } else {
             rows += 1;
             row_height
         };
         slots.push(RailSlot { entry, top, height });
     }
-    (slots, rows as f32 * pitch + dividers as f32 * divider_height)
+    (slots, rows as f32 * pitch + divider_extent)
 }
 
 fn row_key(row: &Row) -> Option<&str> {
@@ -248,6 +305,42 @@ mod tests {
         let (legacy, extent) = layout_rail_rows([Live(0), Live(1), Live(2)], 64.0, 6.0, 0.0);
         assert_eq!(legacy.iter().map(|slot| slot.top).collect::<Vec<_>>(), [0.0, 70.0, 140.0]);
         assert_eq!(extent, 210.0);
+    }
+
+    #[test]
+    fn w52_launcher_rail_matches_captured_groups_without_losing_aurora_sections() {
+        let entries: Vec<_> = launcher_rail_entries().collect();
+        assert_eq!(&entries[14..27], &[
+            Live(host::NOTIFICATIONS), Live(host::FRIENDS_CHAT), Live(host::DOWNLOADS),
+            Live(host::CLOUD_READOUT), Live(host::OVERLAY),
+            #[cfg(target_os = "linux")]
+            Live(host::COMPATIBILITY),
+            #[cfg(not(target_os = "linux"))]
+            Unavailable("Compatibility"),
+            Live(host::FAMILY_READOUT), Unavailable("Remote Play"),
+            Live(host::GAME_RECORDING), Divider, Live(host::SETTINGS_HOME),
+            Live(host::LIBRARY), Live(host::STORE_SETTINGS),
+        ]);
+        let mut live: Vec<_> = entries.iter().filter_map(|e| e.section()).collect();
+        live.sort_unstable();
+        assert_eq!(live, (0..host::sections().len()).collect::<Vec<_>>());
+
+        for scale in [1.0, 1.25, 1.5] {
+            // Normalized CSS geometry; the production input floor remains
+            // enforced independently by scaled_rail_row_height.
+            let (slots, extent) = layout_launcher_rail_rows(entries.clone(), 42.0 * scale, scale);
+            let top = |section| slots.iter().find(|s| s.entry.section() == Some(section)).unwrap().top;
+            for (id, css_top) in [(host::DISPLAY, 185.0), (host::NOTIFICATIONS, 537.5),
+                (host::GAME_RECORDING, 873.5), (host::SETTINGS_HOME, 932.5)] {
+                assert!((top(id) - css_top * scale).abs() < 0.001);
+            }
+            assert_eq!(slots.iter().filter(|s| s.entry == Divider).count(), 3);
+            assert!(slots.iter().filter(|s| s.entry == Divider).all(|s| s.entry.section().is_none()));
+            assert!(slots.windows(2).all(|pair| pair[0].top + pair[0].height <= pair[1].top + 0.001));
+            let last = slots.last().unwrap();
+            assert!((extent - last.top - last.height).abs() < 0.001);
+        }
+        assert_eq!(rail_entries().nth(14), Some(Live(host::GENERAL)));
     }
 
     #[test]
