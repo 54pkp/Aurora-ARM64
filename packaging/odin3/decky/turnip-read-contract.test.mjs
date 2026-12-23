@@ -7,7 +7,7 @@ const SOURCE = "LSFG-VK + SGSR";
 const TARGET = "Armada Control";
 const ACTION = "read-turnip-selector";
 const MAX_REVIEW_MS = 30_000;
-const SCOPE = ["source", "target", "sourceInstance", "targetInstance", "account", "appid", "view", "generation"];
+const SCOPE = ["source", "target", "sourceInstance", "targetInstance", "configRevision", "account", "appid", "view", "generation"];
 const opaque = value => typeof value === "string" && value.length > 0 && value.trim() === value;
 const tick = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -15,7 +15,7 @@ const tick = value => Number.isSafeInteger(value) && value >= 0;
 // bridge payloads. A match is not a grant; this has no lifecycle or side effects.
 function matchesReviewedRead({live, request, review, nowMs}) {
   if (live?.source !== SOURCE || live.target !== TARGET
-      || !["sourceInstance", "targetInstance", "account", "view"].every(key => opaque(live[key]))
+      || !["sourceInstance", "targetInstance", "configRevision", "account", "view"].every(key => opaque(live[key]))
       || !Number.isInteger(live.appid) || live.appid < 1 || live.appid > 0xffffffff
       || !tick(live.generation) || live.generation === 0) return false;
 
@@ -35,7 +35,7 @@ function matchesReviewedRead({live, request, review, nowMs}) {
 
 const live = Object.freeze({
   source: SOURCE, target: TARGET, sourceInstance: "fixture-source", targetInstance: "fixture-target",
-  account: "fixture-account", appid: 42, view: "fixture-view", generation: 1,
+  configRevision: "fixture-overlay-pair-v1", account: "fixture-account", appid: 42, view: "fixture-view", generation: 1,
 });
 const request = Object.freeze({method: "patch_tweaks", legacy: false, args: Object.freeze([Object.freeze([])])});
 const review = Object.freeze({
@@ -79,8 +79,8 @@ test("fresh host snapshot must still match the reviewed account, game and view",
   }
 });
 
-test("a replaced source or target instance cannot inherit the old review", () => {
-  for (const key of ["sourceInstance", "targetInstance"]) {
+test("a replaced source, target or config revision cannot inherit the old review", () => {
+  for (const key of ["sourceInstance", "targetInstance", "configRevision"]) {
     assert.equal(check({live: {...live, [key]: "replacement"}}), false);
   }
 });
@@ -88,6 +88,7 @@ test("a replaced source or target instance cannot inherit the old review", () =>
 test("missing or invalid live scope cannot be approved, even if it matches the fixture", () => {
   for (const change of [
     {account: ""}, {view: null}, {sourceInstance: ""}, {targetInstance: undefined},
+    {configRevision: undefined}, {configRevision: " "},
     {appid: 0}, {appid: -1}, {appid: "42"}, {appid: 0x100000000}, {generation: 0},
   ]) {
     const scope = {...live, ...change};
@@ -136,19 +137,26 @@ function simulateOneShot(nativeReview, samples, readFixture) {
           || !matchesReviewedRead({live: after.live, request: intent, review: receipt, nowMs: after.nowMs})) {
         return undefined;
       }
-      // This is a typed *specimen*, not an alternative production projector.
-      // Treat extra or ambiguous data as unavailable, never as an enabled mode.
-      if (!result || Object.keys(result).length !== 3 || !Object.hasOwn(result, "appid")
-          || !Object.hasOwn(result, "mode") || !Object.hasOwn(result, "enabled")
-          || result.appid !== appid || !["auto", "sysmem", "gmem"].includes(result.mode)
-          || typeof result.enabled !== "boolean") return undefined;
-      return {appid, mode: result.mode, enabled: result.enabled};
+      // A fictional reader supplies the observed provenance, not the
+      // requested target. Proof metadata is never returned to the view.
+      const seen = result?.observed;
+      if (!seen || seen.appid !== appid || seen.targetInstance !== receipt.scope.targetInstance
+          || seen.configRevision !== receipt.scope.configRevision) return undefined;
+      const projected = result.selector;
+      // Typed specimen only; not an alternative production projector.
+      if (!projected || Object.keys(projected).length !== 3 || !Object.hasOwn(projected, "appid")
+          || !Object.hasOwn(projected, "mode") || !Object.hasOwn(projected, "enabled")
+          || projected.appid !== appid || !["auto", "sysmem", "gmem"].includes(projected.mode)
+          || typeof projected.enabled !== "boolean") return undefined;
+      return {appid, mode: projected.mode, enabled: projected.enabled};
     },
   };
 }
 
 const selector = Object.freeze({appid: live.appid, mode: "gmem", enabled: true});
-function trace({receipt = review, snapshot = {}, result = selector} = {}) {
+const observed = Object.freeze({appid: live.appid, targetInstance: live.targetInstance, configRevision: live.configRevision});
+const readback = Object.freeze({observed, selector});
+function trace({receipt = review, snapshot = {}, result = readback} = {}) {
   let current = {open: true, live, nowMs: 200, ...snapshot};
   let finish;
   const reads = [];
@@ -169,6 +177,8 @@ test("missing native approval, unverified instances or closed view schedule zero
     trace({receipt: {...review, kind: "session-trust"}}),
     trace({snapshot: {live: {...live, targetInstance: ""}}}),
     trace({snapshot: {live: {...live, sourceInstance: "replaced"}}}),
+    trace({snapshot: {live: {...live, configRevision: undefined}}}),
+    trace({snapshot: {live: {...live, configRevision: "v2"}}}),
     trace({snapshot: {open: false}}),
     trace({snapshot: {nowMs: review.expiresMs}}),
   ]) {
@@ -208,7 +218,7 @@ test("drop in-flight receipt on cancel, expiry, rollback of clock or view close"
 test("never reply into another account/game/view/instance or after the context returns", async () => {
   for (const change of [
     {account: "other"}, {appid: 43}, {view: "other"}, {generation: 3},
-    {sourceInstance: "replacement-source"}, {targetInstance: "replacement-target"},
+    {sourceInstance: "replacement-source"}, {targetInstance: "replacement-target"}, {configRevision: "v2"},
   ]) {
     const f = trace();
     const pending = f.read(request);
@@ -225,7 +235,21 @@ test("wrong-game, raw, invalid or unavailable selector replies never leave the f
     {...selector, appid: 43}, {...selector, env: {}}, {...selector, mode: "ambiguous"},
     {...selector, enabled: "true"}, null,
   ]) {
-    const f = trace({result});
+    const f = trace({result: {...readback, selector: result}});
+    const pending = f.read(request);
+    f.finish();
+    assert.equal(await pending, undefined);
+    assert.equal(await f.read(request), undefined);
+    assert.deepEqual(f.reads, [live.appid]);
+  }
+});
+
+test("same-game projected data without matching observed acquisition provenance is discarded", async () => {
+  for (const seen of [
+    undefined, {...observed, appid: 43}, {...observed, targetInstance: "other"},
+    {...observed, configRevision: undefined}, {...observed, configRevision: "v2"},
+  ]) {
+    const f = trace({result: {selector, observed: seen}});
     const pending = f.read(request);
     f.finish();
     assert.equal(await pending, undefined);

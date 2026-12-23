@@ -68,3 +68,32 @@ the real ingress in an isolated test before device QA. The Rust fixture
 covers matching attempt keys only; the Node tripwire checks the broker is
 test-only and that the inert reservation contains no read or dispatch hook.
 These are not deployed UI, write, refresh-rate or calibration evidence.
+
+
+## Wave52-X: bind readback to observed configuration, not just AppID
+
+**Still no supported opt-in or UI switch.** The source latch stays false,
+the broker remains test-only, and neither existing strict/normal behavior
+nor the same-plugin binding in `host.jsx::connect` changes. Do not use a
+generic Loader call, a remembered confirmation, or the review latch as a
+substitute for the dedicated native route.
+
+The fixture separates the Armada runtime incarnation from the config
+revision and requires both in review, approval, admission, and delivery.
+Delivery validates the reader's observed scope: a well-formed selector for
+the same AppID with missing or different acquisition evidence is dropped
+and cannot reopen the receipt. Proof metadata stays out of the reply.
+
+Prerequisites remain missing: `loader::Loaded` supplies name/version/disabled
+metadata, and the local reader checks files around open but does not attest
+the coherent approved factory+override revision from the actual input
+descriptors (including the absence of an override). A source bundle
+fingerprint is not either target proof. Provide an independently verifiable
+versioned target/config reader and dedicated native once-only decision;
+prove admission/cancel/delivery and zero unauthorized I/O at the real entry
+point, without echoing the requested revision as read evidence. Only then
+review an explicit, default-off native entry. A verified read could populate
+an observed selector; it does not enable sysmem/GMEM writes, apply, refresh
+linkage or calibration rollback. The original Armada UI evidence in
+`docs/odin3-game-mode.zh-CN.md` (qa-dsh33/34) shows no Turnip controls.
+P06b.02-.06 remain BLOCKED.

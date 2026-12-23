@@ -27,6 +27,8 @@ struct Live<'a> {
     // These roles require independently verified, non-reusable live epochs.
     source: Option<(&'a str, NonZeroU64)>,
     target: Option<(&'a str, NonZeroU64)>,
+    // Separate, trusted revision of the exact factory/override inputs.
+    config_revision: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,9 +37,22 @@ struct Scope {
     view_gen: NonZeroU64,
     context_gen: NonZeroU64,
     owner: NonZeroU64,
-    appid: NonZeroU32,
     source: NonZeroU64,
+    read: ReadScope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadScope {
+    appid: NonZeroU32,
     target: NonZeroU64,
+    config_revision: NonZeroU64,
+}
+
+struct Readback {
+    // Real evidence must come from the acquisition, not from copying the
+    // requested tuple into an otherwise unverified reader's output.
+    observed: ReadScope,
+    projected: Value,
 }
 
 impl Live<'_> {
@@ -55,9 +70,12 @@ impl Live<'_> {
             view_gen: self.view_gen,
             context_gen: self.context_gen,
             owner: self.owner?,
-            appid,
             source: source_epoch,
-            target: target_epoch,
+            read: ReadScope {
+                appid,
+                target: target_epoch,
+                config_revision: self.config_revision?,
+            },
         })
     }
 }
@@ -130,7 +148,7 @@ impl OptIn {
     }
 
     // Call immediately before the local selector read, not when enqueuing it.
-    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<NonZeroU32> {
+    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<ReadScope> {
         let Phase::Approved(review, decided) = self.0 else { return None };
         if review.key != key {
             return None;
@@ -140,23 +158,24 @@ impl OptIn {
             return None;
         }
         self.0 = Phase::Reading(review, now);
-        Some(review.scope.appid)
+        Some(review.scope.read)
     }
 
     // Call at delivery, not when the worker finishes. Never retry on failure.
     fn finish(
-        &mut self, key: Key, live: &Live<'_>, now: Instant, read_appid: NonZeroU32,
-        projected: Option<Value>,
+        &mut self, key: Key, live: &Live<'_>, now: Instant, readback: Option<Readback>,
     ) -> Option<Value> {
         let Phase::Reading(review, taken) = self.0 else { return None };
         if review.key != key {
             return None;
         }
         self.0 = Phase::Spent;
-        if now < taken || read_appid != review.scope.appid || !review.accepts(live, now) {
+        if now < taken || !review.accepts(live, now) {
             return None;
         }
-        projected.filter(|v| is_selector_projection(read_appid, v))
+        let Readback { observed, projected } = readback?;
+        (observed == review.scope.read && is_selector_projection(observed.appid, &projected))
+            .then_some(projected)
     }
 
     fn cancel(&mut self) {
@@ -198,6 +217,7 @@ fn live() -> Live<'static> {
         view: id(1), view_gen: id(2), context_gen: id(3), open: true, owner: Some(id(4)),
         running: true, running_appid: Some(app(42)), viewed_appid: Some(app(42)),
         source: Some((LSFG_PLUGIN, id(5))), target: Some((ARMADA_PLUGIN, id(6))),
+        config_revision: Some(id(11)),
     }
 }
 fn key() -> Key { Key { request: id(7), sheet: id(8) } }
@@ -208,6 +228,12 @@ fn selector() -> Value {
     super::armada_selector(42, Some(&json!("sysmem")), &json!({
         "enabled": true, "env": {"TU_DEBUG": "gmem", "OTHER": "private"}
     })).unwrap()
+}
+fn read_scope(appid: u32) -> ReadScope {
+    ReadScope { appid: app(appid), target: id(6), config_revision: id(11) }
+}
+fn readback(appid: u32) -> Option<Readback> {
+    Some(Readback { observed: read_scope(appid), projected: selector() })
 }
 fn reviewed(now: Instant) -> OptIn {
     let mut broker = OptIn::default();
@@ -272,6 +298,8 @@ fn turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases() {
         Live { source: None, ..live() }, Live { target: None, ..live() },
         Live { source: Some((LSFG_PLUGIN, id(99))), ..live() },
         Live { target: Some((ARMADA_PLUGIN, id(99))), ..live() },
+        Live { config_revision: None, ..live() },
+        Live { config_revision: Some(id(99)), ..live() },
         Live { source: Some(("Untrusted", id(5))), ..live() },
     ] {
         if changed.scope().is_none() {
@@ -284,9 +312,9 @@ fn turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases() {
         assert_eq!(broker.take_read(key(), &changed, now), None);
         assert_eq!(broker.take_read(key(), &live(), now), None);
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
-        assert!(broker.finish(key(), &changed, now, app(42), Some(selector())).is_none());
-        assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
+        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
+        assert!(broker.finish(key(), &changed, now, readback(42)).is_none());
+        assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
 }
 
@@ -303,21 +331,36 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
     assert_eq!(not_started.take_read(key(), &live(), now), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+    assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
     assert_eq!(broker.take_read(key(), &live(), now), None);
-    assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), app(42), Some(selector())), Some(selector()));
-    assert_eq!(broker.finish(key(), &live(), now, app(42), Some(selector())), None);
-    for (when, cancel, appid, result) in [
-        (deadline, false, app(42), Some(selector())),
-        (now, true, app(42), Some(selector())),
-        (now, false, app(43), Some(selector())),
-        (now, false, app(42), None),
+    assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), readback(42)), Some(selector()));
+    assert_eq!(broker.finish(key(), &live(), now, readback(42)), None);
+    for (when, cancel, result) in [
+        (deadline, false, readback(42)),
+        (now, true, readback(42)),
+        (now, false, readback(43)),
+        (now, false, None),
     ] {
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
         if cancel { broker.cancel(); }
-        assert!(broker.finish(key(), &live(), when, appid, result).is_none());
-        assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
+        assert!(broker.finish(key(), &live(), when, result).is_none());
+        assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
+    }
+}
+
+#[test]
+fn turnip_opt_in_rejects_wrong_read_provenance_even_if_live_scope_and_app_match() {
+    let now = Instant::now();
+    for observed in [
+        ReadScope { config_revision: id(12), ..read_scope(42) },
+        ReadScope { target: id(13), ..read_scope(42) },
+    ] {
+        let mut broker = approved(now);
+        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
+        let wrong = Readback { observed, projected: selector() };
+        assert!(broker.finish(key(), &live(), now, Some(wrong)).is_none());
+        assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
 }
 
@@ -352,9 +395,9 @@ fn turnip_opt_in_rejects_clock_reversals_without_restoring_used_review() {
     assert_eq!(broker.take_read(key(), &live(), later), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), later), Some(app(42)));
-    assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
-    assert!(broker.finish(key(), &live(), later, app(42), Some(selector())).is_none());
+    assert_eq!(broker.take_read(key(), &live(), later), Some(read_scope(42)));
+    assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
+    assert!(broker.finish(key(), &live(), later, readback(42)).is_none());
 }
 
 #[test]
@@ -376,11 +419,11 @@ fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
     for foreign in foreign_keys {
         assert_eq!(broker.take_read(foreign, &live(), now), None);
     }
-    assert_eq!(broker.take_read(expected, &live(), now), Some(app(42)));
+    assert_eq!(broker.take_read(expected, &live(), now), Some(read_scope(42)));
     for foreign in foreign_keys {
-        assert_eq!(broker.finish(foreign, &live(), now, app(42), Some(selector())), None);
+        assert_eq!(broker.finish(foreign, &live(), now, readback(42)), None);
     }
 
-    assert_eq!(broker.finish(expected, &live(), now, app(42), Some(selector())), Some(selector()));
-    assert_eq!(broker.finish(expected, &live(), now, app(42), Some(selector())), None);
+    assert_eq!(broker.finish(expected, &live(), now, readback(42)), Some(selector()));
+    assert_eq!(broker.finish(expected, &live(), now, readback(42)), None);
 }
