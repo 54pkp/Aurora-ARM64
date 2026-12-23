@@ -113,11 +113,14 @@ their exact build SHA256 (replace placeholder paths and digest strings):
 
     python3 -B s4_3_product_fixtures.py run --client /qa-staged/client-test --client-sha256 CLIENT_SHA256 --depot /qa-staged/depot-test --depot-sha256 DEPOT_SHA256
 
-The run requires /usr/bin/bwrap. The only allowed tests are the exact
-listed names; there is no shell, arbitrary command, external URL, or
+The run requires a trusted /usr/bin/bwrap with explicit FD mounting
+and namespace info support (see the
+[bubblewrap v0.11.0 implementation](https://github.com/containers/bubblewrap/blob/v0.11.0/bubblewrap.c)).
+The only allowed tests are the exact listed names; there is no shell, arbitrary command, external URL, or
 fallback mode. Binaries are checked for regular nonlinked read-only
-ARM64 ELF, byte digest and identity before/after, and passed as read-only
-open-FD bindings. Use a single trusted QA staging owner; the hash is
+ARM64 ELF, byte digest and identity before/after, and mounted with bwrap's native
+`--ro-bind-fd`. The ordinary path-binding option is not a substitute
+for pinning the opened executable. Use a single trusted QA staging owner; the hash is
 identity evidence, not provenance of a caller-supplied binary. The
 operator must establish the build provenance separately. A new sandbox
 per test has isolated network and PID namespaces and no host home/profile,
@@ -125,12 +128,18 @@ network service or real game library; /tmp and /s4qa (including private
 HOME, XDG config/data/cache) are tmpfs. Only allowed read-only system
 runtime directories and that precise artifact are mounted, no host /run
 or account credentials. The timeout and namespace process lifetime own
-cleanup; no firewall, Wi-Fi or SSH change. An unavailable namespace,
-unsupported unique mount ID, missing libs/test, missing matching hash,
-zero tests, failed fixture or ambiguous receipt returns BLOCKED/2,
-never a non-isolated execution. The test artifact and bwrap itself must
-be reviewed/trusted before use. Actual namespace execution has not been
-run by this Windows coding lane.
+cleanup; no firewall, Wi-Fi or SSH change. For each exact test the runner
+requires a separate bubblewrap info-FD JSON receipt with nonzero mount,
+network and PID namespace inode IDs different from the runner's own.
+Those IDs appear as namespace_ids in successful fixture results. Child
+stdout alone cannot qualify. An unsupported or unavailable namespace,
+unrecognized info receipt, missing libs/test, missing matching hash,
+zero tests or failed fixture returns BLOCKED/2, never a non-isolated
+fallback. The namespace IDs and exact libtest success are evidence of
+an isolated fixture run, not independent host-state/rollback evidence.
+Record build provenance and external QA rollback evidence separately.
+Actual Linux ARM64 namespace execution has not been run by this
+Windows coding lane.
 
 Even seven successful native tests only establish product-code fixture
 coverage (including the mock Cloud list check, not live Cloud

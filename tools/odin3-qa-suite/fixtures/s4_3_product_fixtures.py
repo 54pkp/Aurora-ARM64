@@ -13,6 +13,8 @@ import subprocess
 BWRAP = "/usr/bin/bwrap"
 LIMIT = 1024 * 1024 * 1024
 TIMEOUT = 120
+INFO_LIMIT = 4096
+REQUIRED_NAMESPACES = ("mnt", "net", "pid")
 TESTS = {
     "L08.11": [
         ("depot", "install::security_tests::resume_reuses_sha1_verified_chunks_from_existing_sirpart", False),
@@ -50,13 +52,14 @@ def plan():
     }
 
 
-def command(package, test, ignored, fd, system_runtime):
+def command(package, test, ignored, fd, info_fd, system_runtime):
     require(any((package, test, ignored) in tests for tests in TESTS.values()), "unknown test")
-    require(isinstance(fd, int) and fd > 2, "invalid file handle")
+    require(type(fd) is int and fd > 2 and type(info_fd) is int and info_fd > 2
+            and fd != info_fd, "invalid file handle")
     require(set(system_runtime) <= set(SYSTEM_RUNTIME) and "/usr" in system_runtime,
             "unexpected system runtime")
     result = [BWRAP, "--unshare-all", "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session",
-              "--cap-drop", "ALL", "--clearenv"]
+              "--cap-drop", "ALL", "--clearenv", "--info-fd", str(info_fd)]
     for path in system_runtime:
         result += ["--ro-bind", path, path]
     # No home, host /etc, target tree, SSH agent, device sockets or /run bind.
@@ -65,7 +68,8 @@ def command(package, test, ignored, fd, system_runtime):
                "--tmpfs", "/s4qa", "--dir", "/s4qa/home", "--dir", "/s4qa/config",
                "--dir", "/s4qa/data", "--dir", "/s4qa/cache", "--dir", "/run",
                "--dir", "/runner",
-               "--ro-bind", f"/proc/self/fd/{fd}", "/runner/test",
+               # The FD-specific bwrap form avoids ordinary bind source realpath().
+               "--ro-bind-fd", str(fd), "/runner/test",
                "--setenv", "HOME", "/s4qa/home",
                "--setenv", "XDG_CONFIG_HOME", "/s4qa/config",
                "--setenv", "XDG_DATA_HOME", "/s4qa/data",
@@ -91,6 +95,65 @@ def exact_pass(data, test):
     return (lines[0] == "running 1 test" and lines[1] == f"test {test} ... ok"
             and bool(re.fullmatch(r"test result: ok\. 1 passed; 0 failed; 0 ignored; "
                                   r"0 measured; \d+ filtered out; finished in .+", lines[2])))
+
+
+def unique_keys(items):
+    record = {}
+    for key, value in items:
+        if key in record:
+            raise ValueError("duplicate namespace receipt key")
+        record[key] = value
+    return record
+
+
+def namespace_receipt(data, parent_ns):
+    """Validate bwrap's own FD receipt, never libtest stdout or a child PID lookup."""
+    require(0 < len(data) <= INFO_LIMIT, "missing or oversized bubblewrap namespace receipt")
+    try:
+        info = json.loads(data.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        raise Blocked("invalid bubblewrap namespace receipt") from None
+    require(isinstance(info, dict) and type(info.get("child-pid")) is int
+            and info["child-pid"] > 0, "missing bubblewrap child identity")
+    result = {}
+    for name in REQUIRED_NAMESPACES:
+        nsid = info.get(f"{name}-namespace")
+        require(type(nsid) is int and 0 < nsid < 2**64 and nsid != parent_ns[name],
+                f"missing or shared bubblewrap {name} namespace")
+        result[name] = nsid
+    return result
+
+
+def parent_namespaces():
+    result = {name: os.stat(f"/proc/self/ns/{name}").st_ino for name in REQUIRED_NAMESPACES}
+    require(all(value > 0 for value in result.values()), "caller namespace identity unavailable")
+    return result
+
+
+def run_isolated(package, name, ignored, fd, runtime, parent_ns):
+    # Trusted bwrap writes one short JSON record and closes its info FD before
+    # exec. The test process never gets that FD; its stdout is checked separately.
+    reader, writer = os.pipe()
+    try:
+        try:
+            result = subprocess.run(command(package, name, ignored, fd, writer, runtime),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, pass_fds=(fd, writer), timeout=TIMEOUT,
+                                    env={"PATH": "/usr/bin:/bin", "LANG": "C"}, check=False)
+        finally:
+            os.close(writer)
+        require(result.returncode == 0 and exact_pass(result.stdout, name),
+                "isolated fixture test failed, absent or unavailable")
+        os.set_blocking(reader, False)
+        try:
+            data = os.read(reader, INFO_LIMIT + 1)
+            require(os.read(reader, 1) == b"", "oversized bubblewrap namespace receipt")
+        except BlockingIOError:
+            raise Blocked("bubblewrap namespace receipt did not close") from None
+        return {"test": name, "fixture_status": "passed", "exit": result.returncode,
+                "namespace_ids": namespace_receipt(data, parent_ns)}
+    finally:
+        os.close(reader)
 
 
 def identity(info):
@@ -142,6 +205,7 @@ def run(client, client_sha, depot, depot_sha):
             "requires Linux ARM64 QA runtime")
     require(Path(BWRAP).is_file() and os.access(BWRAP, os.X_OK), "bubblewrap unavailable; no fallback")
     report = plan()
+    parent_ns = parent_namespaces()
     runtime = [path for path in SYSTEM_RUNTIME if Path(path).is_dir()]
     # Read/hash exact approved artifacts only. FD binds pin the opened inode
     # instead of reopening a potentially replaced caller path.
@@ -150,13 +214,7 @@ def run(client, client_sha, depot, depot_sha):
             results = []
             for package, name, ignored in cases:
                 fd = c if package == "client" else d
-                result = subprocess.run(command(package, name, ignored, fd, runtime),
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, pass_fds=(fd,), timeout=TIMEOUT,
-                                        env={"PATH": "/usr/bin:/bin", "LANG": "C"}, check=False)
-                require(result.returncode == 0 and exact_pass(result.stdout, name),
-                        "isolated fixture test failed, absent or unavailable")
-                results.append({"test": name, "fixture_status": "passed", "exit": result.returncode})
+                results.append(run_isolated(package, name, ignored, fd, runtime, parent_ns))
             report["rows"][row]["fixture_results"] = results
     report["fixture_status"] = "passed"
     report["artifacts"] = {"client_sha256": client_sha, "depot_sha256": depot_sha}
