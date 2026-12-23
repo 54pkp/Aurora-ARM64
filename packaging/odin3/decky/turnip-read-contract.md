@@ -12,3 +12,16 @@
 ## Promotion gates
 
 Run `node --test packaging/odin3/decky/turnip-read-contract.test.mjs` from the worktree root. This covers the isolated decisions only. #3 must review the broker design and identity source, then require native one-use/race tests, proof of current-game-only response, and zero dispatch on rejection. In a separately approved same-build QA run, correlate the genuine view/AppID, native receipt, projected read and UI result; check stale/cancel/cross-game cases and zero writes. Do not change P06b.02–.06 status on this fixture or on a read result.
+
+
+## Wave52-S review: why this remains inert
+
+At baseline `8f770b22`, there is no safe feature switch to enable:
+
+- `host.jsx:657-662` binds API 2 and legacy API 1 to the current plugin name. The existing `host.test.mjs:192-207` rejects a foreign name without dispatch. Keep this intact; do not return a generic foreign handle or revive the legacy fallback.
+- `host/runtime.rs:4920-4993` resolves the generic cross-plugin target from a name, not a verified installed/loaded incarnation. The non-strict generic path dispatches before Turnip review/projection; it is not an opt-in and must not back this feature. The dedicated read must not fall through to that path or alter default/strict policy. Metadata name/version/author alone are not both live instance identities.
+- `host/runtime.rs:54-79` has distinct running/viewed policies. Pin an unambiguous current game from the host, not the request; #3 must settle the allowed running/viewed view (fail closed on conflict or missing data). Existing `Queue::decide` consumes a pending review and checks its deadline/context; completion checks `ContextFence` generation (`:1923-1928,2988-3026,5809-5823`) but not a dedicated review deadline or the target incarnation. Do not treat a successful generic review as this contract.
+- For a separately reviewed implementation, bind the already authenticated source document and a verified target/config incarnation, owner, game and unique view/context epoch in the native pending record. Confirm the exact disclosure once, take before any read, and revalidate the exclusive monotonic deadline plus both incarnations/epoch immediately before result delivery. Cancellation/replacement/closing is terminal. Use a dedicated host-owned projected read, with no write branch, fallback or direct Loader RPC; preserve the existing current-game selector projection and do not export raw config.
+- Required before enabling: #3 reviews the trusted identity source and owner-visible disclosure copy, then native integration tests demonstrate zero I/O when authorization is rejected before dispatch, single accepted read under replay/cancel races, no replies after deadline/context or instance changes, zero writes, and exact typed scope. Only after that, same-build device QA can claim selector UI behavior; this diff is not P06b acceptance.
+
+The extended Node fixture models the receipt race and a finite selector specimen with no production imports. It cannot establish native UI behavior, trusted identity acquisition, or the production schema, and it neither reads config nor opens the bridge.

@@ -101,3 +101,145 @@ test("deny expiry boundary, future grants, malformed ticks and overlong TTL", ()
     {expiresMs: review.issuedMs + MAX_REVIEW_MS + 1},
   ]) assert.equal(check({review: {...review, ...change}}), false);
 });
+
+
+// Test-only lifecycle trace. The injected clock, scope, native receipt and
+// selector result are synthetic. No renderer bridge, storage or transport.
+function simulateOneShot(nativeReview, samples, readFixture) {
+  let unused = nativeReview;
+  let cancelled = false;
+  return {
+    cancel() {
+      cancelled = true;
+      unused = null;
+    },
+    async read(intent) {
+      const before = samples();
+      const receipt = unused;
+      if (before.open !== true
+          || !matchesReviewedRead({live: before.live, request: intent, review: receipt, nowMs: before.nowMs})) {
+        return undefined;
+      }
+      // Take the native receipt before invoking any asynchronous work.
+      unused = null;
+      const appid = receipt.scope.appid;
+      let result;
+      try {
+        result = await readFixture(appid);
+      } catch {
+        // Failed/cancelled requests never restore a consumed receipt.
+        return undefined;
+      }
+      const after = samples();
+      if (cancelled || after.open !== true || after.nowMs < before.nowMs
+          || !matchesReviewedRead({live: after.live, request: intent, review: receipt, nowMs: after.nowMs})) {
+        return undefined;
+      }
+      // This is a typed *specimen*, not an alternative production projector.
+      // Treat extra or ambiguous data as unavailable, never as an enabled mode.
+      if (!result || Object.keys(result).length !== 3 || !Object.hasOwn(result, "appid")
+          || !Object.hasOwn(result, "mode") || !Object.hasOwn(result, "enabled")
+          || result.appid !== appid || !["auto", "sysmem", "gmem"].includes(result.mode)
+          || typeof result.enabled !== "boolean") return undefined;
+      return {appid, mode: result.mode, enabled: result.enabled};
+    },
+  };
+}
+
+const selector = Object.freeze({appid: live.appid, mode: "gmem", enabled: true});
+function trace({receipt = review, snapshot = {}, result = selector} = {}) {
+  let current = {open: true, live, nowMs: 200, ...snapshot};
+  let finish;
+  const reads = [];
+  const recent = simulateOneShot(receipt, () => current, appid => {
+    reads.push(appid);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  return {
+    ...recent, reads,
+    change: fields => { current = {...current, ...fields}; },
+    finish: () => finish(result),
+  };
+}
+
+test("missing native approval, unverified instances or closed view schedule zero reads", async () => {
+  for (const f of [
+    trace({receipt: null}),
+    trace({receipt: {...review, kind: "session-trust"}}),
+    trace({snapshot: {live: {...live, targetInstance: ""}}}),
+    trace({snapshot: {live: {...live, sourceInstance: "replaced"}}}),
+    trace({snapshot: {open: false}}),
+    trace({snapshot: {nowMs: review.expiresMs}}),
+  ]) {
+    assert.equal(await f.read(request), undefined);
+    assert.deepEqual(f.reads, []);
+  }
+});
+
+test("one native receipt schedules one current-game fixture read even during a replay race", async () => {
+  const f = trace();
+  assert.equal(await f.read({...request, args: [[{remove: true}]]}), undefined);
+  assert.deepEqual(f.reads, []);
+  const first = f.read(request);
+  assert.equal(await f.read(request), undefined);
+  assert.deepEqual(f.reads, [live.appid]);
+  f.finish();
+  assert.deepEqual(await first, selector);
+  assert.equal(await f.read(request), undefined);
+  assert.deepEqual(f.reads, [live.appid]);
+});
+
+test("drop in-flight receipt on cancel, expiry, rollback of clock or view close", async () => {
+  for (const change of [
+    f => f.cancel(), f => f.change({nowMs: review.expiresMs}),
+    f => f.change({nowMs: 199}), f => f.change({open: false}),
+  ]) {
+    const f = trace();
+    const pending = f.read(request);
+    change(f);
+    f.finish();
+    assert.equal(await pending, undefined);
+    assert.equal(await f.read(request), undefined);
+    assert.deepEqual(f.reads, [live.appid]);
+  }
+});
+
+test("never reply into another account/game/view/instance or after the context returns", async () => {
+  for (const change of [
+    {account: "other"}, {appid: 43}, {view: "other"}, {generation: 3},
+    {sourceInstance: "replacement-source"}, {targetInstance: "replacement-target"},
+  ]) {
+    const f = trace();
+    const pending = f.read(request);
+    if (change.generation === 3) f.change({live: {...live, appid: 43, generation: 2}});
+    f.change({live: {...live, ...change}});
+    f.finish();
+    assert.equal(await pending, undefined);
+    assert.deepEqual(f.reads, [live.appid]);
+  }
+});
+
+test("wrong-game, raw, invalid or unavailable selector replies never leave the fixture", async () => {
+  for (const result of [
+    {...selector, appid: 43}, {...selector, env: {}}, {...selector, mode: "ambiguous"},
+    {...selector, enabled: "true"}, null,
+  ]) {
+    const f = trace({result});
+    const pending = f.read(request);
+    f.finish();
+    assert.equal(await pending, undefined);
+    assert.equal(await f.read(request), undefined);
+    assert.deepEqual(f.reads, [live.appid]);
+  }
+});
+
+test("failed fixture read cannot restore or replay the native receipt", async () => {
+  let calls = 0;
+  const f = simulateOneShot(review, () => ({open: true, live, nowMs: 200}), async () => {
+    calls += 1;
+    throw new Error("fixture unavailable");
+  });
+  assert.equal(await f.read(request), undefined);
+  assert.equal(await f.read(request), undefined);
+  assert.equal(calls, 1);
+});
