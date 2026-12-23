@@ -549,7 +549,9 @@ impl SettingsPageLayout {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(in crate::bigpicture::settings) fn steam_system_group_rect(origin: egui::Pos2, width: f32, scale: f32) -> Rect {
         let s = primitives::sanitize_scale(scale);
-        Rect::from_min_size(origin + vec2(0.0, 24.0 * s), vec2(width, 24.0 * s))
+        // Captured SettingsDialogSubHeader: a 36px line box begins 24px
+        // beyond the previous field. The row pass already consumed 6px.
+        Rect::from_min_size(origin + vec2(0.0, 18.0 * s), vec2(width, 36.0 * s))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -891,8 +893,9 @@ mod row_renderer {
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                         paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
-                            title, w::font(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
-                        y = r.bottom() + row_gap;
+                            title, w::font_medium(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
+                        // The next live field starts directly at the group's lower edge.
+                        y = r.bottom();
                     }
                     Row::Info { label, value } => {
                         if section == REMOTE_READOUT && index == 0 && let Some(style) = gap_style {
@@ -1774,7 +1777,9 @@ mod columns {
                 |(style, layout)| style.columns(f.view, layout.pane));
             let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
                 && reference.is_some();
-            let scroll_shell_heading = gap2_system || download_unit.is_some();
+            let scroll_shell_heading = gap2_system || download_unit.is_some()
+                || (steam_skin && steam_launcher && !bp.settings.steam_theme_nav.is_open()
+                    && gap1a::heading_scrolls(bp.settings.section));
             let header_scrolls = scroll_shell_heading || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
             // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
             let rows_top = if let Some(layout) = steam_layout {
@@ -1810,9 +1815,10 @@ mod columns {
             };
             let display_pane = steam_skin && steam_launcher && bp.settings.section == DISPLAY;
             let area = if display_pane {
-                // Registration, clipped paint, and reveal all share this fixed-header pane,
-                // including after expanding colors or switching automatic/manual resolution.
-                steam_skin_settings::display_rows_viewport(f.view, x, width, rows_top, s)
+                // Deep Display scrolls the title with its fields. Keep the bounded
+                // pane shared by registration, clipped painting and reveal.
+                let viewport_top = if header_scrolls { f.view.top() } else { rows_top };
+                steam_skin_settings::display_rows_viewport(f.view, x, width, viewport_top, s)
             } else {
                 Rect::from_min_max(
                     pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),

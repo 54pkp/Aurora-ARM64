@@ -24,6 +24,8 @@ pub(crate) struct SteamOskHostKey<'a> {
     pub secondary_label: Option<&'a str>,
     pub badge: Option<SteamGlyph>,
     pub kind: SteamOskKeyKind,
+    /// Actual IME paint face is smaller than its registered input cell.
+    pub compact_ime_face: bool,
 }
 
 fn remap_face(glyph: SteamGlyph, family: GlyphFamily, swapped_ab: bool) -> SteamGlyph {
@@ -88,7 +90,10 @@ fn cap_primary_style(kind: SteamOskKeyKind, single: bool, default_skin: bool, s:
     // Preserve other palettes, character glyphs, IME/accent keys and color contrast.
     let medium = default_skin && !single
         && matches!(kind, SteamOskKeyKind::Modifier | SteamOskKeyKind::OneShotShift);
-    let size = if single {
+    let size = if default_skin && single && matches!(kind, SteamOskKeyKind::Character) {
+        // Both qa-dsh46 Latin and zh-Pinyin key faces: CSS 16px regular.
+        (16.0 * s).clamp(12.0, 24.0)
+    } else if single {
         (20.0 * s).clamp(14.0, 26.0)
     } else {
         ((if medium { 12.0 } else { 14.0 }) * s).clamp(10.0, 18.0)
@@ -120,7 +125,11 @@ pub(crate) fn paint_host_cap(
     let p = p.with_clip_rect(clip);
     let s = sanitize_scale(scale);
     let (fill, ink, secondary_ink, glyph_style) = cap_colors(cap.kind, focused, touched, colors);
-    let radius = paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22));
+    // The ordinary Steam Default cap is square in both dsh46 captures.
+    // Compact IME candidate faces and other keyboard presets retain their shape.
+    let ordinary_reference = colors.reference_action_label && !cap.compact_ime_face;
+    let radius = if ordinary_reference { egui::CornerRadius::ZERO }
+        else { paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22)) };
     p.rect_filled(rect, radius, fill);
     if focused {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
@@ -160,8 +169,13 @@ pub(crate) fn paint_host_cap(
         paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
     }
     let single = cap.label.chars().count() == 1;
-    let (mut size, medium) = cap_primary_style(cap.kind, single, colors.reference_action_label, s);
-    let font = |size| if medium { w::font_medium(size) } else { w::font_semibold(size) };
+    let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
+    // The 28px compact IME strip is not evidence for the ordinary cap's font.
+    let reference_font = colors.reference_action_label && (!single
+        || !matches!(cap.kind, SteamOskKeyKind::Character) || ordinary_character);
+    let (mut size, medium) = cap_primary_style(cap.kind, single, reference_font, s);
+    let font = |size| if ordinary_character { w::font(size) }
+        else if medium { w::font_medium(size) } else { w::font_semibold(size) };
     if !single || legend > 0.0 {
         let width = p.layout_no_wrap(cap.label.to_owned(), font(size), ink).size().x;
         let cap = (rect.width() - 8.0 * s - badge_w - legend).max(1.0);
@@ -376,6 +390,15 @@ mod tests {
     }
 
     #[test]
+    fn w52w_reference_character_font_uses_golden_16_without_changing_other_presets() {
+        for (s, reference_size, legacy_size) in [(1.0, 16.0, 20.0), (1.25, 20.0, 25.0), (1.5, 24.0, 26.0)] {
+            assert_eq!(cap_primary_style(SteamOskKeyKind::Character, true, true, s), (reference_size, false));
+            assert_eq!(cap_primary_style(SteamOskKeyKind::Character, true, false, s), (legacy_size, false));
+            assert_eq!(cap_primary_style(SteamOskKeyKind::Modifier, false, true, s), (12.0 * s, true));
+        }
+    }
+
+    #[test]
     fn w25_compact_candidate_legend_only_uses_a_bounded_noninteractive_gutter() {
         for s in [1.0, 1.25, 1.5] {
             assert_eq!(inline_legend_gutter(62.0*s,28.0*s,s,true), 16.0*s);
@@ -488,18 +511,18 @@ mod tests {
                     for (rect, cap) in [
                         (key, SteamOskHostKey {
                             label: "1", secondary_label: Some("!"), badge: None,
-                            kind: SteamOskKeyKind::Character,
+                            kind: SteamOskKeyKind::Character, compact_ime_face: false,
                         }),
                         (action, SteamOskHostKey {
                             label: "Go", secondary_label: Some("Hint"), badge: None,
-                            kind: SteamOskKeyKind::Modifier,
+                            kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
                         }),
                     ] {
                         paint_host_cap(ui.painter(), rect, cap, &colors, focused, false, None, false, s);
                     }
                     paint_host_cap(ui.painter(), action.translate(vec2(120.0, 0.0)), SteamOskHostKey {
                         label: "Legacy", secondary_label: None, badge: None,
-                        kind: SteamOskKeyKind::Modifier,
+                        kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
                     }, &other_colors, focused, false, None, false, s);
                 },
             );
@@ -510,7 +533,7 @@ mod tests {
             let (main, main_size) = painted("1");
             let (label, label_size) = painted("Go");
             let (_, other_size) = painted("Legacy");
-            assert_eq!(main_size, (20.0 * s).clamp(14.0, 26.0));
+            assert_eq!(main_size, (16.0 * s).clamp(12.0, 24.0));
             assert_eq!(label_size, 12.0 * s);
             assert_eq!(other_size, (14.0 * s).clamp(10.0, 18.0));
             assert!(action.contains_rect(label));
@@ -548,7 +571,7 @@ mod tests {
                         } else {
                             paint_host_cap(p, cap, SteamOskHostKey {
                                 label: "Hide", secondary_label: None,
-                                badge: Some(SteamGlyph::FaceBack), kind: SteamOskKeyKind::Modifier,
+                                badge: Some(SteamGlyph::FaceBack), kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
                             }, &colors, false, false, Some(GlyphFamily::Xbox), swapped, 1.0);
                         }
                     },

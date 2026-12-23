@@ -1639,8 +1639,13 @@ impl SteamOskGeometry {
         // vertical gutters, not out of a neighbouring cap. At small zoom,
         // allow the panel to grow rather than reducing an active hit target.
         let gutters = (19.0 * k - (candidate_hit - candidate_ink)).max(3.0 * k);
-        let top = gutters * (3.0 / 19.0);
-        let bottom = gutters * (2.0 / 19.0);
+        // qa-dsh46: uncomposed Steam Default has 44px painted rows, 47px
+        // pitch and 2.5px at the bottom. Keep the previous total 239px;
+        // an actual preedit or a non-reference preset retains its old gutters.
+        let reference_grid = !composing && state.theme_preset == OskThemePreset::SteamDeckDefault;
+        let (top_weight, bottom_weight) = if reference_grid { (4.5, 2.5) } else { (3.0, 2.0) };
+        let top = gutters * (top_weight / 19.0);
+        let bottom = gutters * (bottom_weight / 19.0);
         let row_gap = (gutters - top - bottom) / 4.0;
         let utility = if state.master_bar { key } else { 0.0 };
         let total = 5.0 * key + gutters + candidate_hit
@@ -2441,7 +2446,12 @@ fn draw_panel(
         // Row 0: 13 dual-legend number/symbol keys + X Backspace (weight 2.2)
         let r0 = if cyrillic { &RU_ROW0 } else { &EN_ROW0 };
         let w0: Vec<f32> = std::iter::repeat_n(1.0, 13).chain(std::iter::once(2.2)).collect();
-        let x0 = row(y, key_h, &w0, &[(13, 0.117)]);
+        // Golden first number row begins with the 3.3%-width half key.
+        // Keep its full hit-target floor and leave the Aurora grid untouched.
+        let first_row_fixed: &[(usize, f32)] = if steam_skin && preset == OskThemePreset::SteamDeckDefault {
+            &[(0, 0.033), (13, 0.117)]
+        } else { &[(13, 0.117)] };
+        let x0 = row(y, key_h, &w0, first_row_fixed);
         for (ci, (lo, hi)) in r0.iter().enumerate() {
             let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
@@ -3341,7 +3351,7 @@ fn paint_key_cap_with_face(
         steam_osk::paint_host_cap(
             &ui.painter().with_clip_rect(key_clip), shown,
             steam_osk::SteamOskHostKey { label: primary, secondary_label: secondary,
-                badge: hint, kind: steam_osk_key_kind(style) },
+                badge: hint, kind: steam_osk_key_kind(style), compact_ime_face: fixed_ime_face },
             osk_colors, hit.focused, ptr_down, Some(steam_osk_family()),
             super::input::swapped_ab(), s,
         );
@@ -6296,6 +6306,15 @@ mod tests {
             super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
         let en = SteamOskGeometry::measure(1.0, &state);
         assert!((en.total - 239.0).abs() < 0.001);
+        assert!((en.key - 44.0).abs() < 0.001 && (en.row_gap - 3.0).abs() < 0.001);
+        assert!((en.top - 4.5).abs() < 0.001 && (en.bottom - 2.5).abs() < 0.001);
+        let weights = [1.0; 14];
+        let first = steam_osk_cells(0.0, 0.0, 1276.0, en.key, 3.0,
+            &weights, &[(0, 0.033), (13, 0.117)]);
+        assert_eq!(first.len(), 14);
+        assert!(first[0].width() >= 44.0 && first[0].width() < first[1].width());
+        assert!(first[13].width() > first[1].width());
+        assert!(first.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
         assert_eq!(overlay_height_for_ctx(&ctx, screen, 1.0, &state), en.total);
         state.pinyin_enabled = true;
         assert_eq!(SteamOskGeometry::measure(1.0, &state).candidate_hit, 0.0);

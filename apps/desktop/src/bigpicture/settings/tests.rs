@@ -2365,7 +2365,10 @@ fn w23_system_update_heading_anchors_to_reference_without_changing_the_parent_ca
     let layout = steam_system_group_rect(pos2(510.0, 326.8), 1357.0, 1.9);
     assert_eq!(layout.left(), 510.0);
     assert!((layout.center().y - 395.0).abs() < 0.4);
-    assert!((layout.bottom() + 11.4 - 429.0).abs() < 0.6);
+    // CSS group line box is 36px, not a 24px line plus trailing row gap.
+    // The historic next-field anchor is unchanged at the same reference scale.
+    assert!((layout.height() - 36.0 * 1.9).abs() < 0.1);
+    assert!((layout.bottom() - 429.0).abs() < 0.6);
 }
 
 #[test]

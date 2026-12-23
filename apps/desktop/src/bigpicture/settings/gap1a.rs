@@ -21,8 +21,15 @@ pub(super) fn gap1b_cards(section: usize) -> bool {
     matches!(section, super::CLOUD_READOUT | super::STORE_SETTINGS | DOWNLOADS)
 }
 
+/// qa-dsh46: deep captures show titles leaving the right pane on these
+/// launcher routes. Storage deliberately retains the title at CSS y=64
+/// throughout all 16 intermediate captures; short/unmeasured routes keep
+/// their earlier policy.
 pub(super) fn heading_scrolls(section: usize) -> bool {
-    matches!(section, FAMILY_READOUT | DOWNLOADS | super::STORE_SETTINGS)
+    matches!(section, FAMILY_READOUT | DOWNLOADS | super::STORE_SETTINGS
+        | super::SYSTEM | super::INTERNET | super::DISPLAY | super::POWER
+        | super::KEYBOARD | super::APPEARANCE | super::ACCESSIBILITY
+        | super::NOTIFICATIONS | super::FRIENDS_CHAT)
 }
 
 #[test]
@@ -38,6 +45,13 @@ fn w196_gap1b_card_and_heading_scope_preserves_existing_pages() {
     assert!(heading_scrolls(super::STORE_SETTINGS));
     assert!(heading_scrolls(DOWNLOADS));
     assert!(heading_scrolls(FAMILY_READOUT));
+    // qa-dsh46 deep scroll: no duplicate/floating heading in any of these.
+    for section in [super::SYSTEM, super::INTERNET, super::DISPLAY, super::POWER,
+        super::KEYBOARD, super::APPEARANCE, super::ACCESSIBILITY,
+        super::NOTIFICATIONS, super::FRIENDS_CHAT] {
+        assert!(heading_scrolls(section));
+    }
+    assert!(!heading_scrolls(super::STORAGE));
     assert!(!heading_scrolls(super::CLOUD_READOUT));
     #[cfg(target_os = "linux")]
     assert!(!heading_scrolls(super::COMPATIBILITY));
