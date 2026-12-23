@@ -1,0 +1,44 @@
+{
+  "w40b02_disposition": "FAIL",
+  "evidence_state": "not_run",
+  "build_sha": null,
+  "qa_session_run_id": null,
+  "sway_pid_and_start_ticks": null,
+  "qa_main_pid_and_start_ticks": null,
+  "same_sway_display_verification": null,
+  "title_and_viewport": null,
+  "cases": [
+    {
+      "route": "A_prefer_wayland",
+      "attempted": false,
+      "expected_shell": "xdg_shell",
+      "observed_shell": null,
+      "requested_preference": null,
+      "display_present_in_child": null,
+      "proton_driver_flags_present": null,
+      "titlebar_top_strip_evidence": null,
+      "direct_scanout_before_during_after": null,
+      "refresh_hz_before_during_after": null,
+      "d04_placeholder_and_multiwindow_observation": null,
+      "result": "not_verified",
+      "reason": null
+    },
+    {
+      "route": "B_use_xwayland",
+      "attempted": false,
+      "expected_shell": "xwayland",
+      "observed_shell": null,
+      "requested_preference": null,
+      "display_present_in_child": null,
+      "proton_driver_flags_present": null,
+      "titlebar_top_strip_evidence": null,
+      "direct_scanout_before_during_after": null,
+      "refresh_hz_before_during_after": null,
+      "d04_placeholder_and_multiwindow_observation": null,
+      "result": "not_verified",
+      "reason": null
+    }
+  ],
+  "restore_baseline_comparison": null,
+  "sway_and_service_identity_unchanged": null
+}
