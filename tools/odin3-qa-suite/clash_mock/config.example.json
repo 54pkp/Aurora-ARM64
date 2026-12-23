@@ -1,0 +1,14 @@
+{
+  "external-controller": "127.0.0.1:0",
+  "secret": "agy-clash-fixture-NOT-A-SECRET",
+  "allow-lan": false,
+  "port": 0,
+  "socks-port": 0,
+  "mixed-port": 0,
+  "redir-port": 0,
+  "tproxy-port": 0,
+  "mode": "rule",
+  "proxies": [],
+  "proxy-providers": {},
+  "rules": []
+}
