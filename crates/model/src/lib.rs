@@ -129,10 +129,12 @@ pub struct OwnedApp {
     /// Dota 2's "Vulkan support", off the game's library page.
     #[serde(default)]
     pub store_assets: bool,
-    /// Art paths from app info in Steam's newer layout, e.g.
-    /// "<hash>/header.jpg" (see [`art::remember`]).
+    /// Legacy single-path projection for older offline-cache readers.
     #[serde(default)]
     pub art: Vec<String>,
+    /// App-info artwork paths tagged with their Steam language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artwork: Vec<art::CatalogPath>,
     /// Steam's feature categories (1 multi-player, 2 single-player, 9 co-op,
     /// 22 achievements, 23 cloud, 28 full controller support, 30 workshop…).
     #[serde(default)]
@@ -3230,11 +3232,32 @@ pub mod art {
     const CDN: &str = "https://cdn.akamai.steamstatic.com/steam/apps";
     const DEFAULT_AVATAR: &str = "fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb";
 
-    /// Art paths from app info, for apps whose art moved to Steam's newer
-    /// store asset folders (`<hash>/header.jpg`, `<hash>/library_600x900.jpg`…).
-    /// Newer games and DLC only have it there; the old fixed address is a 404.
-    static PATHS: std::sync::RwLock<Option<std::collections::HashMap<(AppId, String), String>>> = std::sync::RwLock::new(None);
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
     const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
+    const SLOTS: [&str; 4] = ["header.jpg", "library_600x900.jpg", "library_hero.jpg", "logo.png"];
+    // A client-side query, stripped by the image loader. Including the selected
+    // language and the complete candidate chain also keys sized/texture caches.
+    const ART_QUERY: &str = "?aurora_art=";
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CatalogPath {
+        /// Steam language token, or empty for an explicit default.
+        pub language: String,
+        pub path: String,
+    }
+
+    enum SlotPaths {
+        Direct(String),
+        Localized {
+            language: fn() -> &'static str,
+            paths: Vec<(String, String)>,
+        },
+    }
+
+    static PATHS: RwLock<Option<HashMap<(AppId, &'static str), SlotPaths>>> = RwLock::new(None);
 
     /// Canonical filename used by the existing renderer for localized art.
     pub fn slot(file: &str) -> &str {
@@ -3243,53 +3266,153 @@ pub mod art {
             ("library_600x900", "jpg", "library_600x900.jpg"), ("library_capsule", "jpg", "library_600x900.jpg"),
             ("library_header", "jpg", "header.jpg"), ("header", "jpg", "header.jpg"),
             ("library_hero", "jpg", "library_hero.jpg"), ("logo", "png", "logo.png"),
+            ("library_logo", "png", "logo.png"),
         ] {
-            if ext == suffix && (stem == base || stem.strip_prefix(base).and_then(|s| s.strip_prefix('_'))
-                .is_some_and(|lang| !lang.is_empty() && lang.bytes().all(|b| b.is_ascii_alphabetic()))) { return key; }
+            let variant = stem.strip_prefix(base).and_then(|s| s.strip_prefix('_'));
+            if ext == suffix && (stem == base || variant.is_some_and(|v| v.split('_').all(|part| {
+                part == "2x" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            }))) { return key; }
         }
         file
     }
 
-    fn entry(id: AppId, path: &str) -> Option<((AppId, String), String)> {
-        let file = path.rsplit('/').next()?;
-        if file.is_empty() || (!path.contains('/') && slot(file) == file) { return None; }
-        Some(((id, slot(file).to_owned()), path.to_owned()))
+    pub fn catalog_slot(path: &str) -> Option<&'static str> {
+        if path.len() > 512 || !path.split('/').all(|p| {
+            !p.is_empty() && p != "." && p != ".."
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
+            return None;
+        }
+        let file = slot(path.rsplit('/').next()?);
+        SLOTS.into_iter().find(|&candidate| candidate == file)
+    }
+
+    fn valid_language(language: &str) -> bool {
+        !language.is_empty() && language.len() <= 32
+            && language.bytes().all(|b| b.is_ascii_lowercase())
     }
 
     pub fn remember(id: AppId, path: &str) {
-        if let Some((key, value)) = entry(id, path) && let Ok(mut map) = PATHS.write() {
-            map.get_or_insert_with(Default::default).insert(key, value);
+        if let Some(file) = catalog_slot(path) && path != file && let Ok(mut map) = PATHS.write() {
+            map.get_or_insert_with(Default::default).insert((id, file), SlotPaths::Direct(path.to_owned()));
         }
     }
 
-    /// Replace the renderer slots for each refreshed app; do not retain an
-    /// old language's URL when the new metadata lacks the corresponding art.
-    pub fn replace_catalog<'a>(apps: impl Iterator<Item = (AppId, &'a [String])>) {
+    /// Keep all declared locales. Select at request time so even a language
+    /// change during a session or an offline start uses the current language.
+    pub fn replace_catalog<'a>(
+        apps: impl Iterator<Item = (AppId, &'a [CatalogPath])>,
+        language: fn() -> &'static str,
+    ) {
         if let Ok(mut map) = PATHS.write() {
             let map = map.get_or_insert_with(Default::default);
             for (id, paths) in apps {
-                for key in ["header.jpg", "library_600x900.jpg", "library_hero.jpg", "logo.png"] {
-                    map.remove(&(id, key.to_owned()));
+                for file in SLOTS {
+                    map.remove(&(id, file));
                 }
-                map.extend(paths.iter().filter_map(|p| entry(id, p)));
+                for entry in paths {
+                    let CatalogPath { language: locale, path } = entry;
+                    if (!locale.is_empty() && !valid_language(locale)) || path.is_empty() {
+                        continue;
+                    }
+                    let Some(file) = catalog_slot(path) else { continue };
+                    let entry = map.entry((id, file)).or_insert_with(|| SlotPaths::Localized {
+                        language, paths: Vec::new(),
+                    });
+                    if let SlotPaths::Localized { paths, .. } = entry
+                        && !paths.iter().any(|(key, existing)| key == locale && existing == path)
+                        && paths.iter().filter(|(key, _)| key == locale).count() < 2
+                    {
+                        paths.push((locale.clone(), path.clone()));
+                    }
+                }
             }
         }
     }
 
-    /// The newer address when app info gave one, else the classic one.
-    fn url(id: AppId, file: &str) -> String {
-        let known = PATHS.read().ok().and_then(|m| m.as_ref()?.get(&(id, file.to_string())).cloned());
-        match known {
-            Some(path) => format!("{ASSETS}/{id}/{path}"),
-            None => format!("{CDN}/{id}/{file}"),
+    fn preferred_paths<'a>(language: &str, paths: &'a [(String, String)]) -> Vec<&'a str> {
+        let mut candidates = Vec::new();
+        for locale in [language, "english", ""] {
+            for (_, path) in paths.iter().filter(|(key, _)| key == locale) {
+                if !candidates.contains(&path.as_str()) { candidates.push(path.as_str()); }
+            }
         }
+        candidates
+    }
+
+    /// The same safe relative paths used for CDN lookups, in local-cache order.
+    pub fn catalog_paths(id: AppId, file: &'static str) -> Vec<String> {
+        PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
+            SlotPaths::Direct(path) => Some(vec![path.clone()]),
+            SlotPaths::Localized { language, paths } => {
+                Some(preferred_paths(language(), paths).into_iter().map(str::to_owned).collect())
+            }
+        }).unwrap_or_default()
+    }
+
+    fn localized_request(id: AppId, language: &str, paths: &[(String, String)]) -> Option<String> {
+        if id == 0 || !valid_language(language) { return None; }
+        let candidates = preferred_paths(language, paths);
+        let (first, fallbacks) = candidates.split_first()?;
+        let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{language}");
+        for path in fallbacks {
+            url.push(',');
+            url.push_str(path);
+        }
+        Some(url)
+    }
+
+    /// Decode a localized artwork request into same-app, same-slot HTTPS URLs.
+    /// Never redirect to arbitrary hosts, a different media type, or another app.
+    pub fn candidate_urls(url: &str) -> Option<Vec<String>> {
+        let (primary, query) = url.split_once(ART_QUERY)?;
+        let (app, first) = primary.strip_prefix(ASSETS)?.strip_prefix('/')?.split_once('/')?;
+        let id = app.parse::<AppId>().ok()?;
+        if app != id.to_string() || id == 0 { return None; }
+        let file = catalog_slot(first)?;
+        let mut parts = query.split(',');
+        if !valid_language(parts.next()?) { return None; }
+
+        let mut urls = vec![primary.to_owned()];
+        for (i, path) in parts.enumerate() {
+            if i >= 5 || catalog_slot(path) != Some(file) { return None; }
+            let url = format!("{ASSETS}/{id}/{path}");
+            if !urls.contains(&url) { urls.push(url); }
+        }
+        let default = format!("{ASSETS}/{id}/{file}");
+        if !urls.contains(&default) { urls.push(default); }
+        urls.push(format!("{CDN}/{id}/{file}"));
+        if file == "library_600x900.jpg" {
+            // These pregenerated assets are vertical, never a cropped header.
+            urls.push(portrait_fallback(id));
+            urls.push(format!("{CDN}/{id}/portrait.png?v=2"));
+        }
+        Some(urls)
+    }
+
+    fn url(id: AppId, file: &'static str) -> String {
+        let known = PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
+            SlotPaths::Direct(path) => Some(format!("{ASSETS}/{id}/{path}")),
+            SlotPaths::Localized { language, paths } => localized_request(id, language(), paths),
+        });
+        known.unwrap_or_else(|| format!("{CDN}/{id}/{file}"))
     }
 
     pub fn header(id: AppId) -> String {
         url(id, "header.jpg")
     }
     pub fn capsule(id: AppId) -> String {
-        url(id, "library_600x900.jpg")
+        let selected = url(id, "library_600x900.jpg");
+        if id != 0 && selected.starts_with(CDN) {
+            // No declared override: modern capsule, classic capsule, then
+            // the two pregenerated portrait variants.
+            format!("{ASSETS}/{id}/library_600x900.jpg{ART_QUERY}default")
+        } else {
+            selected
+        }
+    }
+    pub fn portrait_fallback(id: AppId) -> String {
+        format!("{ASSETS}/{id}/portrait.png?v=2")
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")

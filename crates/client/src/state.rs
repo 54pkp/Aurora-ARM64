@@ -633,7 +633,10 @@ impl State {
             }
             Event::Licenses { count } => self.license_count = *count,
             Event::Apps(apps) => {
-                model::art::replace_catalog(apps.iter().map(|a| (a.app_id, a.art.as_slice())));
+                model::art::replace_catalog(
+                    apps.iter().map(|a| (a.app_id, a.artwork.as_slice())),
+                    crate::pics::artwork_language,
+                );
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
             }
             Event::Friends(list) => self.friends = list.iter().copied().collect(),

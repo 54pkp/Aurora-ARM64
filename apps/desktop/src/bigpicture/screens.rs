@@ -12465,6 +12465,7 @@ mod steam_skin_screens_tests {
             cloud: None,
             store_assets: false,
             art: Vec::new(),
+            artwork: Vec::new(),
             categories,
             genres: Vec::new(),
             deck,

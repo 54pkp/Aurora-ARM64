@@ -22,7 +22,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 6;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 8;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -92,9 +92,9 @@ impl Gaps {
 // empty package. Replay only that uncertain subset once. Keep the
 // platform-specific entries and the PICS change number for incrementals.
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
-    if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4].contains(&cache.parse_version) {
-        // Reuse known packages, but all previously resolved visible apps lack the
-        // newly parsed sort fields. Re-read their metadata once for this account.
+    if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4, PREVIOUS_PARSE_VERSION + 6].contains(&cache.parse_version) {
+        // Reuse known packages, but refresh older app-info projections (such
+        // as single-language artwork) once for this account.
         cache.apps.clear();
         cache.others.clear();
         cache.packages.retain(|_, ids| !ids.is_empty());
@@ -109,6 +109,11 @@ fn cache_path(steam_id: model::SteamId) -> std::path::PathBuf {
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Use an explicit Steam UI preference before Aurora's current client locale.
+pub(super) fn artwork_language() -> &'static str {
+    crate::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
 }
 
 /// The library for these licenses. With a saved library, only the packages
@@ -539,6 +544,18 @@ fn parse_localized_app(id: AppId, text: &str, language: &str) -> Option<OwnedApp
                 .collect()
         })
         .unwrap_or_default();
+    let artwork = art_paths(common);
+    let mut legacy_art = Vec::new();
+    let mut seen_slots = HashSet::new();
+    for locale in [language, "english", ""] {
+        for item in artwork.iter().filter(|item| item.language == locale) {
+            if let Some(file) = model::art::catalog_slot(&item.path)
+                && seen_slots.insert(file) && item.path != file
+            {
+                legacy_art.push(item.path.clone());
+            }
+        }
+    }
     Some(OwnedApp {
         app_id: id,
         name: common.obj("name_localized").and_then(|n| n.str(language))
@@ -556,7 +573,8 @@ fn parse_localized_app(id: AppId, text: &str, language: &str) -> Option<OwnedApp
         branches: parse_branches(info),
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
-        art: art_paths(common, language),
+        art: legacy_art,
+        artwork,
         logo_anchor: parse_library_logo_anchor(common),
         library_sort: model::LibrarySortMetadata {
             release: common.u64("steam_release_date").filter(|t| *t != 0),
@@ -589,33 +607,56 @@ fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnch
     })
 }
 
-/// Prefer the requested locale per artwork slot, then English.
-fn art_paths(common: &vdf::Obj, language: &str) -> Vec<String> {
-    fn walk(o: &vdf::Obj, rank: u8, language: &str, out: &mut Vec<(u8, String)>) {
-        for (k, v) in o.iter() {
-            let rank = if k.eq_ignore_ascii_case(language) { 0 } else if k.eq_ignore_ascii_case("english") { 1 } else { rank };
-            match v {
-                vdf::Value::Str(s) if (s.contains('/') || model::art::slot(s) != s
-                    || matches!(s.as_str(), "header.jpg" | "logo.png" | "library_hero.jpg" | "library_600x900.jpg"))
-                    && s.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) => {
-                    out.push((rank, s.clone()));
+/// Keep the declared paths per slot and locale. Do not infer a default from
+/// whichever translation happened to appear first in PICS.
+fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
+    use model::art::{CatalogPath, catalog_slot};
+    fn collect(image: &vdf::Value, file: &str, out: &mut Vec<CatalogPath>) {
+        let mut add = |language: &str, path: &str| {
+            if catalog_slot(path) == Some(file) {
+                out.push(CatalogPath { language: language.into(), path: path.into() });
+            }
+        };
+        if let Some(path) = image.as_str() {
+            add("", path);
+        } else if let Some(locales) = image.as_obj() {
+            for (key, value) in locales.iter() {
+                let Some(path) = value.as_str() else { continue };
+                let locale = key.to_ascii_lowercase();
+                if locale == "default" {
+                    add("", path);
+                } else if crate::game_language::platform_key(&locale) {
+                    add(&locale, path);
                 }
-                vdf::Value::Obj(inner) => walk(inner, rank, language, out),
-                _ => {}
             }
         }
     }
-    let mut found = Vec::new();
-    for key in ["header_image", "library_assets_full"] {
-        if let Some(o) = common.obj(key) { walk(o, 2, language, &mut found); }
+    let mut paths = Vec::new();
+    if let Some(header) = common.get("header_image") {
+        collect(header, "header.jpg", &mut paths);
     }
-    found.sort_by_key(|(rank, _)| *rank);
-    let mut seen = HashSet::new();
-    found.into_iter().map(|(_, p)| p)
-        .filter(|p| seen.insert(model::art::slot(p.rsplit('/').next().unwrap_or(p)).to_owned()))
-        // An unprefixed canonical name selects the classic CDN URL (no override).
-        .filter(|p| p.contains('/') || model::art::slot(p) != p.as_str())
-        .collect()
+    for key in ["library_assets_full", "library_assets"] {
+        let Some(assets) = common.obj(key) else { continue };
+        for (asset, file) in [
+            ("library_header", "header.jpg"),
+            ("library_capsule", "library_600x900.jpg"),
+            ("library_hero", "library_hero.jpg"),
+            ("library_logo", "logo.png"),
+        ] {
+            if let Some(value) = assets.get(asset) {
+                let low = value.get("image");
+                let high = value.get("image2x");
+                if low.is_none() && high.is_none() {
+                    collect(value, file, &mut paths);
+                } else {
+                    for image in [low, high].into_iter().flatten() {
+                        collect(image, file, &mut paths);
+                    }
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// The `ufs` section: Steam Cloud quota, Auto-Cloud save folders, and
@@ -930,13 +971,22 @@ mod tests {
         let app = super::parse_localized_app(id, W177_PICS, lang).unwrap();
         assert_eq!(app.name, "红伞伞之战-肉鸽自走棋-");
         assert_eq!(app.art.len(), 4);
-        let mut state = crate::State::default();
-        state.apply(&crate::Event::Apps(vec![app]));
-        assert_eq!(state.apps.as_ref().unwrap()[&id].name, "红伞伞之战-肉鸽自走棋-");
-        assert!(model::art::header(id).ends_with("/bb/header.jpg"));
-        assert!(model::art::logo(id).ends_with("/bb/logo_schinese.png"));
-        assert!(model::art::hero(id).ends_with("/4231860/library_hero_schinese.jpg"));
-        assert!(model::art::capsule(id).ends_with("/bb/library_capsule_schinese.jpg"));
+        assert_eq!(app.artwork.len(), 8);
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        for (url, first, english, default) in [
+            (model::art::header(id), "bb/header.jpg", "aa/header.jpg", "header.jpg"),
+            (model::art::logo(id), "bb/logo_schinese.png", "aa/logo.png", "logo.png"),
+            (model::art::hero(id), "library_hero_schinese.jpg", "aa/library_hero.jpg", "library_hero.jpg"),
+            (model::art::capsule(id), "bb/library_capsule_schinese.jpg", "aa/library_600x900.jpg", "library_600x900.jpg"),
+        ] {
+            assert!(url.contains("?aurora_art=schinese,"));
+            let chain = model::art::candidate_urls(&url).unwrap();
+            assert_eq!(chain.len(), if default == "library_600x900.jpg" { 6 } else { 4 });
+            assert!(chain[0].ends_with(&format!("/{id}/{first}")));
+            assert!(chain[1].ends_with(&format!("/{id}/{english}")));
+            assert!(chain[2].ends_with(&format!("/store_item_assets/steam/apps/{id}/{default}")));
+            assert!(chain[3].ends_with(&format!("/steam/apps/{id}/{default}")));
+        }
     }
 
     #[test]
@@ -950,35 +1000,99 @@ mod tests {
 
     #[test]
     fn w177_classic_english_asset_beats_unrelated_translation() {
-        let app = super::parse_localized_app(8, &W177_PICS.replace("aa/logo.png", "logo.png"), "japanese").unwrap();
-        assert!(!app.art.iter().any(|p| p.contains("logo")));
+        let id = 4_001_770_008;
+        let app = super::parse_localized_app(id, &W177_PICS.replace("aa/logo.png", "logo.png"), "japanese").unwrap();
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "japanese");
+        let chain = model::art::candidate_urls(&model::art::logo(id)).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert!(chain[0].ends_with("/store_item_assets/steam/apps/4001770008/logo.png"));
+        assert!(chain[1].ends_with("/steam/apps/4001770008/logo.png"));
     }
 
     #[test]
     fn w177_untranslated_catalog_falls_back_to_english_per_slot() {
-        for lang in ["english", "french", "japanese"] {
-            let app = super::parse_localized_app(7, W177_PICS, lang).unwrap();
-            assert_eq!(app.name, "Might & Mushroom");
-            assert_eq!(app.art.len(), 4);
-            assert!(app.art.iter().all(|p| p.starts_with("aa/")));
-        }
+        let id = 4_001_770_007;
+        let app = super::parse_localized_app(id, W177_PICS, "french").unwrap();
+        assert_eq!(app.name, "Might & Mushroom");
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "french");
+        let chain = model::art::candidate_urls(&model::art::header(id)).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert!(chain[0].ends_with("/aa/header.jpg"));
+        assert!(chain[2].ends_with("/steam/apps/4001770007/header.jpg"));
+    }
+
+    #[test]
+    fn artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ENGLISH: AtomicBool = AtomicBool::new(false);
+        let id = 4_001_770_009;
+        let app = super::parse_localized_app(id, W177_PICS, "english").unwrap();
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || {
+            if ENGLISH.load(Ordering::Relaxed) { "english" } else { "schinese" }
+        });
+        let chinese = model::art::header(id);
+        ENGLISH.store(true, Ordering::Relaxed);
+        let english = model::art::header(id);
+        assert_ne!(chinese, english);
+        assert!(chinese.ends_with("?aurora_art=schinese,aa/header.jpg"));
+        assert!(english.ends_with("?aurora_art=english"));
+        assert_eq!(model::art::candidate_urls(&english).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn artwork_image2x_stays_with_its_locale_and_slot() {
+        let text = r#""appinfo" { "common" { "name" "Pack" "type" "Game"
+            "library_assets_full" { "library_capsule" {
+                "image2x" { "english" "en/library_600x900_2x.jpg" "schinese" "zh/library_capsule_schinese_2x.jpg" }
+                "image" { "schinese" "zh/library_capsule_schinese.jpg" "russian" "ru/library_600x900.jpg" }
+            } }
+        } }"#;
+        let id = 4_001_770_010;
+        let app = super::parse_app(id, text).unwrap();
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        let paths = model::art::catalog_paths(id, "library_600x900.jpg");
+        assert_eq!(paths, ["zh/library_capsule_schinese.jpg", "zh/library_capsule_schinese_2x.jpg", "en/library_600x900_2x.jpg"]);
+        let chain = model::art::candidate_urls(&model::art::capsule(id)).unwrap();
+        assert_eq!(chain.len(), 7);
+        assert!(chain.iter().all(|url| !url.ends_with("/header.jpg")));
+        assert_eq!(chain[5], model::art::portrait_fallback(id));
+        assert!(chain[6].ends_with("/steam/apps/4001770010/portrait.png?v=2"));
+
+        let no_catalog = model::art::candidate_urls(&model::art::capsule(4_001_770_012)).unwrap();
+        assert_eq!(no_catalog.len(), 4);
+        assert!(no_catalog[0].ends_with("/store_item_assets/steam/apps/4001770012/library_600x900.jpg"));
+        assert_eq!(no_catalog[2], model::art::portrait_fallback(4_001_770_012));
+    }
+
+    #[test]
+    fn legacy_art_without_language_uses_the_default() {
+        let id = 4_001_770_011;
+        let legacy: model::OwnedApp = serde_json::from_str(
+            r#"{"app_id":4001770011,"name":"Old","kind":"game","launch":[],"art":["aa/header.jpg"]}"#,
+        ).unwrap();
+        assert_eq!(legacy.art, ["aa/header.jpg"]);
+        assert!(legacy.artwork.is_empty());
+        model::art::replace_catalog(std::iter::once((id, legacy.artwork.as_slice())), || "schinese");
+        assert!(model::art::header(id).ends_with("/steam/apps/4001770011/header.jpg"));
     }
 
     #[test]
     fn finds_new_style_art() {
-        // Like Rust's Warhammer Pack: art only under hashed folders.
         let text = r#""appinfo" { "common" { "name" "Pack" "type" "DLC"
-            "header_image" { "english" "3833/header.jpg" "russian" "77aa/header.jpg" }
+            "header_image" { "english" "3833/header.jpg" "russian" "77aa/header.jpg" "default" "def/header.jpg" }
             "library_assets_full" { "library_capsule" { "image" { "english" "ac2f/library_600x900.jpg" } }
                 "library_logo" { "image" { "english" "logo.png" } } } } }"#;
-        let app = super::parse_app(3891560, text).unwrap();
-        assert_eq!(app.art, vec!["3833/header.jpg".to_string(), "ac2f/library_600x900.jpg".to_string()]);
-        for p in &app.art {
-            model::art::remember(3891560, p);
-        }
-        assert!(model::art::header(3891560).ends_with("/store_item_assets/steam/apps/3891560/3833/header.jpg"));
-        // Old-style apps keep the classic address.
-        assert!(model::art::logo(3891560).ends_with("/steam/apps/3891560/logo.png"));
+        let id = 3891560;
+        let app = super::parse_app(id, text).unwrap();
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "english");
+        let chain = model::art::candidate_urls(&model::art::header(id)).unwrap();
+        assert_eq!(chain.len(), 4);
+        assert!(chain[0].ends_with("/store_item_assets/steam/apps/3891560/3833/header.jpg"));
+        assert!(chain[1].ends_with("/def/header.jpg"));
+        assert!(chain[3].ends_with("/steam/apps/3891560/header.jpg"));
+        let logo = model::art::candidate_urls(&model::art::logo(id)).unwrap();
+        assert_eq!(logo.len(), 2);
+        assert!(logo[1].ends_with("/steam/apps/3891560/logo.png"));
     }
 
     #[test]
@@ -1105,7 +1219,7 @@ mod cache_tests {
         assert!(second.others.contains(&11));
         assert!(second.packages.contains_key(&2));
         // Base and single-lane caches must refetch app metadata after the schema merge.
-        for version in [PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4] {
+        for version in [PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4, PREVIOUS_PARSE_VERSION + 6] {
             let migrated = compatible_cache(Cache { parse_version: version, apps: vec![app(10)],
                 packages: BTreeMap::from([(1, vec![10])]), change_number: 100, ..Default::default() }).unwrap();
             assert!(migrated.apps.is_empty());
