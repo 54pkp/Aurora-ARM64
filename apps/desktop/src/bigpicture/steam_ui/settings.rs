@@ -8,7 +8,9 @@ mod settings_pages;
 use super::BigPicture;
 use egui::Id;
 
-pub(super) use settings_pages::{RailEntry, layout_rail_rows, rail_entries};
+pub(super) use settings_pages::{
+    RailEntry, launcher_rail_entries, layout_launcher_rail_rows, layout_rail_rows, rail_entries,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Parent {
