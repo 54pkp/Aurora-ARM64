@@ -5135,7 +5135,7 @@
 "Create selected local test shelves" = "Создать выбранные локальные тестовые полки"
 "Delete local test shelf" = "Удалить локальную тестовую полку"
 "Edit local test shelf" = "Редактировать локальную тестовую полку"
-"Eligible {eligible}; existing {duplicates}; skipped {skipped}" = "Подходящих: {eligible}; существующих: {duplicates}; пропущено: {skipped}"
+"Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}" = "Без учёта текущих фильтров: подходящих {eligible}; существующих {duplicates}; пропущено {skipped}"
 "Filter by category" = "Фильтр по категории"
 "Filter by keyword" = "Фильтр по ключевому слову"
 "Hide existing collections" = "Скрыть существующие коллекции"

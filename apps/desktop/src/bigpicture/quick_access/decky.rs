@@ -2078,7 +2078,7 @@ impl TechPanel {
         rows.note(&t!("Showing {visible}/{total}; selected {selected} ({games} games)",
             visible=summary.visible_candidates, total=summary.total_candidates,
             selected=summary.selected_candidates, games=summary.selected_unique_apps));
-        rows.note(&t!("Eligible {eligible}; existing {duplicates}; skipped {skipped}",
+        rows.note(&t!("Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}",
             eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
             skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates));
     }
@@ -3305,6 +3305,9 @@ mod tests {
         for (expected_min, expected_visible) in [(50, 2), (52, 1), (54, 0), (0, 2)] {
             assert_eq!(preview.filter().min_games, expected_min);
             assert_eq!(preview.filtered_candidates().len(), expected_visible);
+            let summary = preview.summary();
+            assert_eq!(summary.visible_candidates, expected_visible);
+            assert_eq!(summary.eligible_candidates, 2);
             assert_eq!(preview.candidates().len(), 2);
             assert_eq!(preview.selected_count(), 0);
             assert_eq!(preview.clone().commit_plan(41, &[]), Err(PreviewError::NothingSelected));

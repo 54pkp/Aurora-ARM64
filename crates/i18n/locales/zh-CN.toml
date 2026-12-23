@@ -4997,7 +4997,7 @@
 "Create selected local test shelves" = "创建所选本地测试书架"
 "Delete local test shelf" = "删除本地测试书架"
 "Edit local test shelf" = "编辑本地测试书架"
-"Eligible {eligible}; existing {duplicates}; skipped {skipped}" = "符合条件 {eligible} 个；已存在 {duplicates} 个；已跳过 {skipped} 个"
+"Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}" = "不计当前筛选：符合条件 {eligible} 个；已存在 {duplicates} 个；已跳过 {skipped} 个"
 "Filter by category" = "按分类筛选"
 "Filter by keyword" = "按关键词筛选"
 "Hide existing collections" = "隐藏已有收藏夹"

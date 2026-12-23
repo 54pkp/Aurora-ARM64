@@ -5026,7 +5026,7 @@
 "Create selected local test shelves" = "Créer les étagères locales de test sélectionnées"
 "Delete local test shelf" = "Supprimer l’étagère locale de test"
 "Edit local test shelf" = "Modifier l’étagère locale de test"
-"Eligible {eligible}; existing {duplicates}; skipped {skipped}" = "Éligibles : {eligible} ; existantes : {duplicates} ; ignorées : {skipped}"
+"Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}" = "Sans les filtres actuels : {eligible} éligibles ; {duplicates} existantes ; {skipped} ignorées"
 "Filter by category" = "Filtrer par catégorie"
 "Filter by keyword" = "Filtrer par mot-clé"
 "Hide existing collections" = "Masquer les collections existantes"
