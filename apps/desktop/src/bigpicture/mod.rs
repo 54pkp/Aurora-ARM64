@@ -4592,36 +4592,38 @@ impl BigPicture {
                 glyph_for(press, pad_mode, swap_ab)
             }
         };
-        let width = |press, label: &str, scale| {
-            let (key, round) = glyph(press);
-            paint::glyph_width(&p, key, round, scale) + paint::text_width(&p, label, w::font_medium(19.0 * scale))
-        };
-        let natural = hints.iter().map(|(press, label)| width(*press, label, s) + 36.0 * s).sum::<f32>();
-        let s = s * (available / natural.max(1.0)).min(1.0);
-        let mut x = right_edge;
-        let flash = self.flash.filter(|(_, at)| (0.0..0.3).contains(&(now - at)));
         let font = w::font_medium(19.0 * s);
-        for (press, label) in hints.iter().rev() {
-            let lw = paint::text_width(&p, label, font.clone());
-            x -= lw;
-            p.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, label, font.clone(), t.text_dim);
+        let measures: Vec<_> = hints.iter().map(|(press, label)| {
+            let (key, round) = glyph(*press);
+            let badge = paint::glyph_width(&p, key, round, s) + 10.0 * s;
+            (badge, badge + paint::text_width(&p, label, font.clone()))
+        }).collect();
+        let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let slots = steam_ui::chrome::footer_flow::legend(available, 26.0 * s, &measures, 0, min_target);
+        let flash = self.flash.filter(|(_, at)| (0.0..0.3).contains(&(now - at)));
+        let mut x = right_edge;
+        for (index, ((press, label), (a, b))) in hints.iter().zip(slots).enumerate() {
+            let hit = Rect::from_min_max(pos2(left_edge + a, bar.top()), pos2(left_edge + b, bar.bottom()));
+            if !hit.is_positive() { continue; }
+            let p = p.with_clip_rect(p.clip_rect().intersect(hit));
             let (key, round) = glyph(*press);
             let fl = flash.filter(|(fp, _)| fp == press).map_or(0.0, |(_, at)| 1.0 - ((now - at) / 0.3) as f32);
-            let gw = paint::glyph_width(&p, key, round, s);
-            x -= gw + 10.0 * s;
-            let r = paint::glyph(&p, t, pos2(x, bar.center().y), key, round, s, fl);
-            let raw_hit = Rect::from_min_max(r.min, r.max + vec2(lw + 10.0 * s, 0.0));
-            let min_target = 44.0 * s;
-            let hit = Rect::from_center_size(
-                raw_hit.center(),
-                vec2(raw_hit.width().max(min_target), raw_hit.height().max(min_target)),
-            ).intersect(bar);
-            let resp = ui.interact(hit, Id::unique(("bp-hint", label)), egui::Sense::click());
+            let (badge, natural) = measures[index];
+            let glyph_scale = s * (hit.width() / badge).min(1.0);
+            let r = paint::glyph(&p, t, hit.left_center(), key, round, glyph_scale, fl);
+            let label_x = r.right() + 10.0 * glyph_scale;
+            if natural <= hit.width() + 0.01 {
+                p.text(pos2(label_x, bar.center().y), Align2::LEFT_CENTER, label, font.clone(), t.text_dim);
+            } else {
+                let caption = Rect::from_min_max(pos2(label_x, hit.top()), hit.max);
+                steam_ui::chrome::paint_cell_label(&p, caption, label, font.clone(), t.text_dim);
+            }
+            let resp = ui.interact(hit, Id::unique(("bp-hint", index, label)), egui::Sense::click());
             if resp.clicked() {
                 self.pointer_hint = Some(*press);
                 ui.ctx().request_repaint();
             }
-            x -= 26.0 * s;
+            x = x.min(hit.left() - 26.0 * s);
         }
         if !left.is_empty() && x > left_edge + 2.0 {
             paint::line(&p, pos2(left_edge, bar.center().y), Align2::LEFT_CENTER, left, w::font_medium(18.0 * s), t.text_dim, x - left_edge);
