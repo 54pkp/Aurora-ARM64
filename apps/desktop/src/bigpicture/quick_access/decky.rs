@@ -199,6 +199,40 @@ fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, iso
         && !local_bridge::is_declared_plugin(plugin)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CollectionStart {
+    Ask,
+    // Only an explicit one-view decision may carry a private Shelf scope.
+    Open(Option<(u64, String, String)>),
+}
+
+fn collection_start(
+    plugin: &Plugin,
+    owner: u64,
+    logged_in: bool,
+    isolated: bool,
+    mode: grants::ConsentMode,
+    pending: &mut Option<CollectionDisclosure>,
+) -> CollectionStart {
+    // Consume decisions on every path, including a switch of mode or identity.
+    let decision = pending.take();
+    if !needs_collection_disclosure(plugin, owner, logged_in, isolated)
+        || !(mode.strict_consent() || services::tech::is_plugin(&plugin.name))
+    {
+        // Opening an ordinary plugin is not consent to project private collections.
+        return CollectionStart::Open(None);
+    }
+    match decision {
+        Some(CollectionDisclosure::Deny) => CollectionStart::Open(None),
+        Some(CollectionDisclosure::Allow { owner: approved, name, version })
+            if approved == owner && name == plugin.name && plugin.version.as_deref() == Some(version.as_str()) =>
+        {
+            CollectionStart::Open(Some((approved, name, version)))
+        }
+        _ => CollectionStart::Ask,
+    }
+}
+
 impl Drop for Panel {
     fn drop(&mut self) {
         self.cancel();
@@ -554,13 +588,15 @@ impl Panel {
                     let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
                     let isolated = self.fixture || f.app.demo;
                     let owner = f.app.state.steam_id;
-                    if needs_collection_disclosure(plugin, owner, logged_in, isolated)
-                        && self.collection_disclosure.is_none()
-                    {
-                        self.bound = Some(current);
-                        return collection_disclosure_sheet(rows, plugin, owner, &mut self.collection_disclosure);
-                    }
                     self.bound = Some(current);
+                    let approved = match collection_start(
+                        plugin, owner, logged_in, isolated, grants::ConsentMode::native(), &mut self.collection_disclosure,
+                    ) {
+                        CollectionStart::Ask => {
+                            return collection_disclosure_sheet(rows, plugin, owner, &mut self.collection_disclosure);
+                        }
+                        CollectionStart::Open(scope) => scope,
+                    };
                     let mut info = if self.fixture {
                         serde_json::json!({"language":"schinese","apps":[],"game":null})
                     } else {
@@ -572,15 +608,7 @@ impl Panel {
                         obj.insert("themeCss".to_owned(), serde_json::Value::String(css));
                         obj.insert("lockScreenActive".to_owned(), serde_json::Value::Bool(live_lock_screen));
                     }
-                    // Consume the one-view native collection disclosure decision
-                    // (strictly read-only on Aurora's local Shelf; zero Steam VDF writes).
-                    let decision = self.collection_disclosure.take();
-                    let disclosure = match &decision {
-                        Some(CollectionDisclosure::Allow { owner, name, version }) => {
-                            Some((*owner, name.as_str(), version.as_str()))
-                        }
-                        _ => None,
-                    };
+                    let disclosure = approved.as_ref().map(|(id, name, ver)| (*id, name.as_str(), ver.as_str()));
                     self.tech_review = disclosure.and_then(|(approved, name, version)| {
                         if live_lock_screen || !context::p08_local_surface()
                             || !needs_collection_disclosure(plugin, owner, logged_in, isolated)
@@ -3870,6 +3898,72 @@ mod tests {
         assert!(!needs_collection_disclosure(&npu, 76561198000000001, true, false));
         let npu_variant = loaded_plugin("Odin3 NPU Helper");
         assert!(!needs_collection_disclosure(&npu_variant, 76561198000000001, true, false));
+    }
+
+    #[test]
+    fn default_ordinary_open_neither_requires_nor_reuses_private_collection_disclosure() {
+        let owner = 42;
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
+        for name in ["Vela", "Decky Clash ARM64"] {
+            let plugin = loaded_plugin(name);
+            let mut pending = None;
+            assert_eq!(collection_start(&plugin, owner, true, false, default, &mut pending), CollectionStart::Open(None));
+            assert_eq!(collection_start(&plugin, owner, true, false, strict, &mut pending), CollectionStart::Ask);
+            pending = Some(CollectionDisclosure::Allow { owner, name: name.into(), version: "1.0.0".into() });
+            // Even an unconsumed decision from a prior mode cannot attach the Shelf.
+            assert_eq!(collection_start(&plugin, owner, true, false, default, &mut pending), CollectionStart::Open(None));
+            assert!(pending.is_none());
+        }
+    }
+
+    #[test]
+    fn tech_and_strict_disclosures_require_an_exact_one_view_allow() {
+        let owner = 42;
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
+        for (name, mode) in [("Tech Collections", default), ("Tech Collections", strict), ("Vela", strict), ("Decky Clash ARM64", strict)] {
+            let plugin = loaded_plugin(name);
+            let mut pending = None;
+            assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending), CollectionStart::Ask);
+            pending = Some(CollectionDisclosure::Deny);
+            assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending), CollectionStart::Open(None));
+            for (id, approved_name, version) in [(43, name, "1.0.0"), (owner, "wrong", "1.0.0"), (owner, name, "1.0.1")] {
+                pending = Some(CollectionDisclosure::Allow { owner: id, name: approved_name.into(), version: version.into() });
+                assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending), CollectionStart::Ask);
+                assert!(pending.is_none());
+            }
+            pending = Some(CollectionDisclosure::Allow { owner, name: name.into(), version: "1.0.0".into() });
+            assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending),
+                       CollectionStart::Open(Some((owner, name.into(), "1.0.0".into()))));
+            assert!(pending.is_none());
+            assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending), CollectionStart::Ask);
+        }
+    }
+
+    #[test]
+    fn collection_start_drops_pending_allow_if_the_scope_is_ineligible() {
+        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
+        for (name, owner, logged_in, isolated, root, version) in [
+            ("Tech Collections", 0, true, false, false, Some("1.0.0")),
+            ("Tech Collections", 42, false, false, false, Some("1.0.0")),
+            ("Tech Collections", 42, true, true, false, Some("1.0.0")),
+            ("Tech Collections", 42, true, false, true, Some("1.0.0")),
+            ("Tech Collections", 42, true, false, false, None),
+            ("Tech Collections", 42, true, false, false, Some("")),
+            ("Odin3 NPU Power", 42, true, false, false, Some("1.0.0")),
+            ("Wine Cellar", 42, true, false, false, Some("0.1.7")),
+        ] {
+            let mut plugin = loaded_plugin(name);
+            plugin.root = root;
+            plugin.version = version.map(str::to_owned);
+            plugin.loaded_version = plugin.version.clone();
+            let mut pending = Some(CollectionDisclosure::Allow {
+                owner, name: name.into(), version: version.unwrap_or("").into(),
+            });
+            assert_eq!(collection_start(&plugin, owner, logged_in, isolated, strict, &mut pending), CollectionStart::Open(None));
+            assert!(pending.is_none());
+        }
     }
 
     #[test]
