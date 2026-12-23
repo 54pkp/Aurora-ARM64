@@ -4774,8 +4774,10 @@ mod tests {
         let (initial, _) = frame(&mut bp, None, false);
         assert!(named(&initial, titles[0], 0) && named(&initial, titles[1], 1));
         assert!(!covered(&initial, 0) && !covered(&initial, 1), "pending must not fetch the header early");
-        assert!(covered(&initial, 2) && covered(&initial, 3));
-        assert!(!named(&initial, titles[2], 2) && !named(&initial, titles[3], 3));
+        // TB-0: library capsules paint portrait art only. The fourth game has
+        // a ready header but no portrait, so it keeps its named placeholder.
+        assert!(covered(&initial, 2) && !covered(&initial, 3));
+        assert!(!named(&initial, titles[2], 2) && named(&initial, titles[3], 3));
         assert!(initial.iter().any(|shape| matches!(shape, Shape::Text(t)
             if card(4).contains(t.pos) && t.galley.elided && t.galley.rows.len() <= 2
                 && card(4).contains(t.galley.rect.translate(t.pos.to_vec2()).min)
