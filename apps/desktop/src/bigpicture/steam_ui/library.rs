@@ -515,6 +515,31 @@ fn shelf_metrics(view: Rect, scale: f32) -> LibraryGridMetrics {
     m
 }
 
+// Apply the dsh44 sample only to its own Steam shelf. This function is called
+// below the reference eligibility gate, after normal zoom/column selection.
+fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> LibraryGridMetrics {
+    let mut m = shelf_metrics(view, scale);
+    if m.cols != 6
+        || model.active_tab != LibraryTab::Installed
+        || !show_recent_gallery(model)
+        || !gap15::candidate(model)
+    {
+        return m;
+    }
+
+    // library.grid.default.layout.json, nodes 0/58/68/103/111:
+    // 1353.5-wide content; x=46..1135.5, 172x258 cards, 300px row pitch.
+    // Use the fractions in native logical points, not the PNG's DPR or the
+    // focused card's transformed size. Preserve real reflow at other zooms.
+    let css = view.width() / 1353.5;
+    m.gutter = 46.0 * css;
+    m.gap = 45.9 * css;
+    m.card_w = (view.width() - 2.0 * m.gutter - 5.0 * m.gap) / 6.0;
+    m.card_h = m.card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+    m.row_gap = 42.0 * css;
+    m
+}
+
 // Non-Steam cards include an action footer: keep their prior density and hit geometry.
 // The official references are ordinary game galleries, not shortcut management screens.
 fn shortcut_grid_metrics(view: Rect, s: f32) -> LibraryGridMetrics {
@@ -745,7 +770,7 @@ pub(crate) fn draw(
             .or_else(|| primitives::rect_is_finite(f.view).then(|| primitives::sanitize_scale(f.s) / 1.8))
     } else { responsive };
     let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)).map(|u| gap15::Reference {
-        grid: gap15::shelf_grid(&shelf_metrics(f.view, f.s), u,
+        grid: gap15::shelf_grid(&shelf_metrics_for_model(f.view, f.s, model), u,
             model.active_tab == LibraryTab::Soundtracks),
         steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
         installed: {
@@ -5781,6 +5806,55 @@ mod tests {
             assert_eq!(recent_card_timestamp(missing, Some(9)), None);
         }
         assert_eq!(recent_card_timestamp(Some(5), None), None);
+    }
+
+    #[test]
+    fn w52w_installed_recent_six_column_shelf_matches_dsh44_boxes() {
+        let mut model = sample_model(LibraryTab::Installed);
+        model.sort_mode = LibrarySortMode::Recent;
+        for (width, height, scale) in [(1920., 936., 1.8), (2560., 1248., 2.4)] {
+            let view = Rect::from_min_size(pos2(13., 72.), vec2(width, height));
+            let m = shelf_metrics_for_model(view, scale, &model);
+            let css = width / 1353.5;
+            let near = |value: f32, expected: f32| {
+                assert!((value / css - expected).abs() <= 0.5, "{value} / {css} vs {expected}");
+            };
+            assert_eq!(m.cols, 6);
+            near(m.card_w, 172.);
+            near(m.card_h, 258.);
+            near(m.gap, 45.9);
+            near(m.gutter, 46.);
+            for (col, x) in [46., 264., 482., 699.5, 917.5, 1135.5].into_iter().enumerate() {
+                near(m.gutter + col as f32 * (m.card_w + m.gap), x);
+            }
+            let gallery = gap15::shelf_grid(&m, width / 1920., false);
+            let rows = gap15::ShelfRows::pack(gallery, m.cols, [gap15::Section::Recent; 7]);
+            near(rows.cells()[6].y - rows.cells()[0].y, 300.);
+            assert!((2.0 * m.gutter + 6.0 * m.card_w + 5.0 * m.gap - width).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn w52w_installed_recent_shelf_keeps_zoom_search_and_other_views() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920., 936.));
+        let baseline = shelf_metrics(view, 1.8);
+        let mut model = sample_model(LibraryTab::Installed);
+        assert_eq!(shelf_metrics_for_model(view, 1.8, &model), baseline); // Name sort.
+        model.sort_mode = LibrarySortMode::Recent;
+        model.active_filter_count = 1;
+        assert_eq!(shelf_metrics_for_model(view, 1.8, &model), baseline);
+        model.active_filter_count = 0;
+        model.search_open = true;
+        assert_eq!(shelf_metrics_for_model(view, 1.8, &model), baseline);
+        model.search_open = false;
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(1280., 640.));
+        let reflow = shelf_metrics(narrow, 1.0);
+        assert_eq!(reflow.cols, 5);
+        assert_eq!(shelf_metrics_for_model(narrow, 1.0, &model), reflow);
+        for tab in [LibraryTab::AllGames, LibraryTab::Soundtracks, LibraryTab::NonSteam] {
+            model.active_tab = tab;
+            assert_eq!(shelf_metrics_for_model(view, 1.8, &model), baseline);
+        }
     }
 
     #[test]
