@@ -983,6 +983,7 @@ pub(super) struct Test {
     leaving: bool,
     quiet_since: Option<Instant>,
     quiet_detail_epoch: Option<Arc<Device>>,
+    quiet_detail_revision: Option<u64>,
     calibration: PadCalibration,
     gyro_calibrator: GyroCalibrator,
     read_only: bool,
@@ -1063,6 +1064,7 @@ impl Test {
             leaving: false,
             quiet_since: None,
             quiet_detail_epoch: None,
+            quiet_detail_revision: None,
             calibration: client::controller_settings().calibration.clamped(),
             gyro_calibrator: GyroCalibrator::with_prior_bias(
                 has_gyro, if read_only { GyroBias::default() } else { load_gyro_bias() },
@@ -1083,9 +1085,15 @@ impl Test {
             (None, None) => true,
             _ => false,
         };
-        if !same_epoch {
+        let revision = latest.details.as_ref().map(details::Tracking::revision);
+        // A same-device Back press/release or an observation lapse can
+        // happen entirely between UI frames. Its continuity revision must
+        // fence the quiet interval too; the current neutral word alone
+        // cannot prove the intervening interval stayed quiet.
+        if !same_epoch || self.quiet_detail_revision != revision {
             self.quiet_since = None;
             self.quiet_detail_epoch = latest.bound.clone();
+            self.quiet_detail_revision = revision;
         }
         let lost = latest.disconnected || latest.bound.is_none() || latest.live.is_none();
         let back = if swap { 0x1000 } else { 0x2000 };
@@ -1603,6 +1611,7 @@ fn example() -> Test {
         leaving: false,
         quiet_since: None,
         quiet_detail_epoch: None,
+        quiet_detail_revision: None,
         calibration: PadCalibration {
             left_deadzone: 0.20,
             right_deadzone: 0.20,

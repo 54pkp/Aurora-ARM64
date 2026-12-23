@@ -657,6 +657,7 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
         leaving: false,
         quiet_since: None,
         quiet_detail_epoch: None,
+        quiet_detail_revision: None,
         calibration: PadCalibration::default(),
         gyro_calibrator: GyroCalibrator::new(false),
         read_only: true,
@@ -888,6 +889,59 @@ fn calibration_exit_compares_latest_back_and_requires_nonexpired_physical_releas
     assert!(late.retired && late.details.is_none() && late.live.is_none());
     assert!(!late.ingest(&test.pad, &frame(vec![selected]), false, fresh + QUIET));
     assert!(late.live.is_none());
+}
+
+#[test]
+fn calibration_quiet_requires_continuous_revision_without_axial_drift_trapping_exit() {
+    for swap in [false, true] {
+        let back = if swap { 0x1000 } else { 0x2000 };
+        for interrupted in [0, 1, 2] {
+            let selected = pad("selected", 0);
+            let mut test = inert_detail_exit(&selected);
+            let start = Instant::now();
+            let feed = |test: &Test, pad: DetectedController, at: Instant| {
+                test.shared.lock().unwrap().ingest(&test.pad, &frame(vec![pad]), swap, at);
+            };
+            feed(&test, selected.clone(), start);
+            assert!(!test.calibration_exit_barrier(|| start, true, swap).0);
+            let revision = test.shared.lock().unwrap().details.as_ref().unwrap().revision();
+
+            let check_at = match interrupted {
+                0 => {
+                    // A short selected Back pulse began and ended between frames.
+                    feed(&test, pad("selected", back), start + Duration::from_millis(1));
+                    feed(&test, selected.clone(), start + Duration::from_millis(2));
+                    start + QUIET
+                }
+                1 => {
+                    // Identical neutral resumed after publication expiry while
+                    // UI had no opportunity to sample the intermediate gap.
+                    let resumed = start + details::MAX_SAMPLE_AGE;
+                    feed(&test, selected.clone(), resumed);
+                    resumed
+                }
+                _ => {
+                    // A drifting stick changes values, not quiet continuity.
+                    let mut moving = selected.clone();
+                    moving.live.raw_lx = 0.8;
+                    feed(&test, moving, start + QUIET / 2);
+                    start + QUIET
+                }
+            };
+            let next_revision = test.shared.lock().unwrap().details.as_ref().unwrap().revision();
+            if interrupted < 2 {
+                assert_ne!(revision, next_revision);
+                assert!(!test.calibration_exit_barrier(|| check_at, true, swap).0);
+                assert_eq!(test.quiet_since, Some(check_at));
+                assert!(!test.calibration_exit_barrier(
+                    || check_at + QUIET - Duration::from_millis(1), true, swap).0);
+                assert!(test.calibration_exit_barrier(|| check_at + QUIET, true, swap).0);
+            } else {
+                assert_eq!(revision, next_revision);
+                assert!(test.calibration_exit_barrier(|| check_at, true, swap).0);
+            }
+        }
+    }
 }
 
 #[test]
