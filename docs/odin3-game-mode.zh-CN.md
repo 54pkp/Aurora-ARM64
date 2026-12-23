@@ -992,3 +992,10 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **真启动 Mewgenics 但未到文本字段**：Mewgenics（686060）仍经 Proton 真启动（Sway `app_id steam_app_686060`，PID 319548，1920×1080 focused）：Unity 启动→中文主菜单（开始游戏等）→ uinput 虚拟鼠标点击「开始游戏」→ 三槽存档界面（小路 完成0% / 没有数据 ×2 / 终结）；全程无命名/聊天文本字段、无 OSK，未开存档、未输入任何消息。约 100 步到限后停止。
 - **`G11.01` / `G11.02` 保持受阻**（注：编号是 `G11`，不是 `GH11`）：`G11.01` 缺真实命名框样本、OSK 未触发；`G11.02` 无安全离线聊天框可达（外网 TLS 不通，未尝试 multiplayer/online chat）。
 - **清理与红线**：游戏已退出（Alt+F4），686060 compatdata/userdata 回基线，runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 322155），state Home；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`31ad8fb3…`→`a61e39e1…`，legacy 条目未变，非 QA 编辑）。
+
+## Wave 42H qa-dsh16 回填
+
+- 范围：qa-dsh16 基于 `aurora.wave42h`（SHA-256 `57fe4463…`，84,666,280 B，08:33–08:44；commit `43ef928b` / `0cebe792`，CI 51184234764）只测 `G11.01`；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh16\`（`00-session-summary.json` + `manifest/G11.01.json`）。**仍受阻，无新 PASS，计数不变；`G11.02` 未测、不得加测。**
+- **Toukiden 2（551730）未启动**：`rungameid` ack ok 后弹 Steam DRM `launch_dialog`「Toukiden 2 需要 Steam DRM…」；仅按 B 取消（默认焦点取消），未确认「仅本次打开 Steam」，90s 轮询 `running_game=null`、无游戏进程。
+- **The Bard's Tale（41900）真启动但无文本字段**：经 Proton 真启动（PID 326552，Sway `app_id steam_app_41900`，1920×1080 focused）；uinput 键盘 ENTER 进 `Generate Your Character` → `Choose a Talent` → 过场（storybook），各屏均无文本输入框/命名栏/OSK；uinput ENTER/DOWN 有效。未输入任何文本、未 mock/loopback；到限后退出（uinput LALT+F4）。
+- **清理与红线**：41900 compatdata 快照还原（596 文件 / sha 全匹配），551730 compatdata/userdata 字节不变；runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 329250），state Home；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`39f9eb8b…`→`12e84a8b…`，legacy 条目未变，非 QA 编辑）。
