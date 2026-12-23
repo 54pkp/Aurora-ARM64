@@ -648,7 +648,7 @@ fn hidden_preview_surface(bp: &BigPicture, f: &Frame) -> bool {
 
 fn hidden_preview_allowed(bp: &BigPicture, f: &Frame) -> bool {
     hidden_preview_surface(bp, f) && !bp.pin_modal_open()
-        && !bp.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+        && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
 }
 
 fn with_account_hidden<R>(
