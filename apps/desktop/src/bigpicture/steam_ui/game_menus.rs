@@ -199,17 +199,54 @@ fn property_language_label(saved: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertyPerformance {
     Loading,
+    NotSaved,
     Unavailable,
     Resolved(client::perf_profile::ProfileScope, client::perf_profile::PerformanceProfile),
 }
 
 impl PropertyPerformance {
     fn resolve(store: &client::perf_profile::ProfileStore, status: client::perf_profile::LoadStatus, id: AppId) -> Self {
-        if id == 0 || status == client::perf_profile::LoadStatus::CorruptFallback {
-            return Self::Unavailable;
+        use client::perf_profile::LoadStatus;
+        match status {
+            LoadStatus::Loaded if id != 0 => {
+                Self::Resolved(store.active_scope(Some(id)), store.active_profile(Some(id)))
+            }
+            // The passive reader returns synthetic defaults when no file exists;
+            // those are not proof that a global profile has been saved.
+            LoadStatus::Missing if id != 0 => Self::NotSaved,
+            _ => Self::Unavailable,
         }
-        Self::Resolved(store.active_scope(Some(id)), store.active_profile(Some(id)))
     }
+}
+
+/// Read-only rows: a painter is sufficient; there is no focus item or action.
+fn paint_property_performance(
+    painter: &egui::Painter, first: Rect, readout: PropertyPerformance, s: f32,
+) -> f32 {
+    let mut rect = first;
+    let mut row = |label: &str, value: &str| {
+        primitives::sp_row_info(painter, rect, label, value, s);
+        rect = rect.translate(vec2(0.0, first.height()));
+    };
+    match readout {
+        PropertyPerformance::Resolved(scope, profile) => {
+            use client::perf_profile::ProfileScope;
+            let scope = match scope {
+                ProfileScope::Global => t!("Global profile").to_owned(),
+                ProfileScope::PerGame(app) => t!("Per-game · App {id}", id = app).to_owned(),
+            };
+            row(t!("Performance profile"), &format!("{scope} · {}", t!("Read-only")));
+            let fps = profile.fps_limit.as_u32().map_or_else(|| t!("Off").to_owned(), |value| format!("{value} FPS"));
+            let refresh = profile.refresh_target.as_hz().map_or_else(|| t!("Auto").to_owned(), |value| format!("{value} Hz"));
+            row(t!("FPS limit"), &fps);
+            row(t!("Refresh rate"), &refresh);
+            row(t!("Allow tearing"), if profile.allow_tearing { t!("On") } else { t!("Off") });
+        }
+        PropertyPerformance::Loading => row(t!("Performance profile"), t!("Loading…")),
+        PropertyPerformance::NotSaved => row(t!("Performance profile"), t!("Not set")),
+        PropertyPerformance::Unavailable => row(t!("Performance profile"), t!("Unavailable")),
+    }
+    rect.top()
 }
 
 type PerformanceReadScope = (model::SteamId, AppId, u64);
@@ -2104,6 +2141,33 @@ fn uninstall_dialog_intent(
     }
 }
 
+/// Invalidated routes may move focus, but cannot transfer their pending A to
+/// the fallback tab or use an old directional origin to enter its body.
+fn reconcile_property_focus(
+    focus: &mut Focus,
+    active: &mut GamePropertiesTab,
+    tabs: &[GamePropertiesTab],
+    language_row: Id,
+    language_access: PropertyLanguageAccess,
+) -> bool {
+    let lost_tab = !tabs.contains(active);
+    let stale_focus = |id| {
+        (id == language_row && language_access != PropertyLanguageAccess::Select)
+            || GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == id && !tabs.contains(tab))
+    };
+    if lost_tab {
+        *active = GamePropertiesTab::General;
+    }
+    if lost_tab || focus.current.is_some_and(stale_focus)
+        || focus.direction_source_id().is_some_and(stale_focus)
+    {
+        focus.current = Some(active.id());
+        focus.take_press();
+        return true;
+    }
+    false
+}
+
 /// Run after the global geometric step but before painting the rail. Body
 /// controls, including the variable set for uninstalled titles, are chosen
 /// from the live registration pass, not previous tab IDs or screen coordinates.
@@ -2568,19 +2632,9 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         cfg!(target_os = "linux") && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
     }).map(|owner| (owner, id, bp.page_since.to_bits()));
     let tabs = capability_property_tabs(show_dlc, show_workshop, show_language, perf_scope.is_some());
-    if !tabs.contains(&bp.manage.property_tab) {
-        bp.manage.property_tab = GamePropertiesTab::General;
-        bp.focus.current = Some(GamePropertiesTab::General.id());
-        bp.focus.take_press();
-    }
-    if GamePropertiesTab::ROUTES.iter().any(|tab| !tabs.contains(tab) && Some(tab.id()) == bp.focus.current) {
-        bp.focus.current = Some(bp.manage.property_tab.id());
-    }
-
-    if language_access != PropertyLanguageAccess::Select && bp.focus.current == Some(language_row) {
-        bp.focus.current = Some(bp.manage.property_tab.id());
-        bp.focus.take_press();
-    }
+    let focus_rebased = reconcile_property_focus(
+        &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
+    );
 
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
     if !has_inline_confirm && bp.manage.launch.is_none() {
@@ -2602,8 +2656,8 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
-    let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, &tabs,
-        has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
+    let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
+        focus_rebased || has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
@@ -4733,29 +4787,12 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         GamePropertiesTab::Performance => {
             let readout = perf_scope.map_or(PropertyPerformance::Unavailable,
                 |scope| property_performance(f, ui.ctx(), scope));
-            let painter = ui.painter().with_clip_rect(clip);
-            let mut row = |label: &str, value: &str| {
-                primitives::sp_row_info(&painter,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), label, value, s);
-                y += row_h;
-            };
-            match readout {
-                PropertyPerformance::Resolved(scope, profile) => {
-                    use client::perf_profile::ProfileScope;
-                    let scope = match scope {
-                        ProfileScope::Global => t!("Global profile").to_owned(),
-                        ProfileScope::PerGame(app) => t!("Per-game · App {id}", id = app).to_owned(),
-                    };
-                    row(t!("Performance profile"), &format!("{scope} · {}", t!("Read-only")));
-                    let fps = profile.fps_limit.as_u32().map_or_else(|| t!("Off").to_owned(), |value| format!("{value} FPS"));
-                    let refresh = profile.refresh_target.as_hz().map_or_else(|| t!("Auto").to_owned(), |value| format!("{value} Hz"));
-                    row(t!("FPS limit"), &fps);
-                    row(t!("Refresh rate"), &refresh);
-                    row(t!("Allow tearing"), if profile.allow_tearing { t!("On") } else { t!("Off") });
-                }
-                PropertyPerformance::Loading => row(t!("Performance profile"), t!("Loading…")),
-                PropertyPerformance::Unavailable => row(t!("Performance profile"), t!("Unavailable")),
-            }
+            y = paint_property_performance(
+                &ui.painter().with_clip_rect(clip),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                readout,
+                s,
+            );
         }
         GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => {
             // Do not bridge native shortcut properties or generic Support as a
@@ -6913,9 +6950,101 @@ mod tests {
         ] {
             assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Loaded, id), expected);
         }
+        assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Missing, 42), PropertyPerformance::NotSaved);
         assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::CorruptFallback, 42), PropertyPerformance::Unavailable);
         assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Loaded, 0), PropertyPerformance::Unavailable);
+        assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Missing, 0), PropertyPerformance::Unavailable);
         assert_eq!(store, before);
+    }
+
+    #[test]
+    fn w52ae_properties_rail_registers_only_available_routes_for_every_capability_set() {
+        use GamePropertiesTab::*;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_properties_layout(screen, 1.0);
+        for mask in 0..16 {
+            let tabs = capability_property_tabs(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+            let expected = |tab| match tab {
+                Dlc => mask & 1 != 0,
+                Workshop => mask & 2 != 0,
+                Language => mask & 4 != 0,
+                Performance => mask & 8 != 0,
+                Shortcut | Feedback => false,
+                _ => true,
+            };
+            let mut focus = Focus::default();
+            focus.current = Some(General.id());
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (42, "Fixture"),
+                    General, tabs, false, (1.0, 1.0), RailProfile::Existing), None);
+                for tab in GamePropertiesTab::ROUTES {
+                    assert_eq!(focus.exists(tab.id()), expected(tab), "{tab:?}, mask {mask}");
+                }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52ae_properties_clears_pending_a_when_a_capability_disappears() {
+        use GamePropertiesTab::*;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_properties_layout(screen, 1.0);
+        let tabs = capability_property_tabs(false, false, true, false);
+        let lang = Id::unique(("bp-manage-language", 42_u32));
+        for (previous, focused, direction, access, fallback, blocked) in [
+            (Performance, Performance.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
+            (General, Performance.id(), Some(Dir::Right), PropertyLanguageAccess::ReadOnly, General, true),
+            (Shortcut, Shortcut.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
+            (General, Feedback.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
+            (Language, lang, None, PropertyLanguageAccess::ReadOnly, Language, true),
+            (General, General.id(), None, PropertyLanguageAccess::Select, General, false),
+        ] {
+            let mut focus = Focus::default();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut active = previous;
+                focus.current = Some(focused);
+                focus.begin(ui, direction, true);
+                assert_eq!(reconcile_property_focus(&mut focus, &mut active, tabs, lang, access), blocked);
+                assert_eq!(active, fallback);
+                assert_eq!(focus.current, Some(fallback.id()));
+                let selection = paint_properties_left_rail(ui, &mut focus, layout, (42, "Fixture"),
+                    active, tabs, false, (1.0, 1.0), RailProfile::Existing);
+                assert_eq!(selection, (!blocked).then_some(fallback));
+                assert_eq!(focus.take_first_page_entry(), !blocked);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52ae_properties_performance_paints_status_without_a_control() {
+        use client::perf_profile::{FpsLimit, PerformanceProfile, ProfileScope};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let first = Rect::from_min_size(pos2(20.0, 30.0), vec2(850.0, 48.0));
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        for (state, value, rows) in [
+            (PropertyPerformance::Loading, t!("Loading…"), 1),
+            (PropertyPerformance::NotSaved, t!("Not set"), 1),
+            (PropertyPerformance::Unavailable, t!("Unavailable"), 1),
+            (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 4),
+        ] {
+            let mut focus = Focus::default();
+            focus.current = Some(GamePropertiesTab::Performance.id());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                let bottom = paint_property_performance(ui.painter(), first, state, 1.0);
+                assert_eq!(bottom, first.top() + (rows as f32) * first.height());
+                assert_eq!(focus.current, Some(GamePropertiesTab::Performance.id()));
+                assert!(focus.take_press(), "a read-only diagnostic cannot consume A");
+            });
+            let labels = collect_text_strings(&out.shapes);
+            assert!(labels.iter().any(|text| text == value), "{state:?}");
+            assert_eq!(labels.iter().any(|text| text == t!("FPS limit")), rows == 4);
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
