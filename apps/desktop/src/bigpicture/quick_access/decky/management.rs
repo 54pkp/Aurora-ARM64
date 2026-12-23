@@ -2224,13 +2224,27 @@ impl Management {
         active: bool,
         is_available: bool,
     ) -> FrameAction {
-        if self.grants.sync_owner(owner) && self.grants.open {
-            self.suppress = true;
-            if owner.is_none() {
-                self.grants.open = false;
-                self.list = None;
+        let previous_owner = self.grants.owner;
+        if self.grants.sync_owner(owner) {
+            // A staged plan is deliberately reviewed before the write and grant
+            // invalidation. Never let a new account confirm an old ZIP preview.
+            // Retire a published worker just like blur, even on an inactive
+            // frame: it may compensate its own disk transaction but may not
+            // dispatch a new reload or publish a result into the new view.
+            if previous_owner.is_some() && (self.stage_review.is_some()
+                || self.zip_picker.is_some() || self.stage_pending.is_some())
+            {
+                self.blur();
+                return FrameAction::FocusBack;
             }
-            return FrameAction::FocusBack;
+            if self.grants.open {
+                self.suppress = true;
+                if owner.is_none() {
+                    self.grants.open = false;
+                    self.list = None;
+                }
+                return FrameAction::FocusBack;
+            }
         }
         if !focused {
             self.blur();

@@ -718,6 +718,17 @@ fn d0411_draw_stage_route(
     protected: bool,
     backend: StageBackend,
 ) -> Option<Navigation> {
+    d0411_draw_stage_route_for_owner(page, ctx, focus, protected, backend, Some(D0411_OWNER))
+}
+
+fn d0411_draw_stage_route_for_owner(
+    page: &mut Management,
+    ctx: &egui::Context,
+    focus: &mut crate::bigpicture::focus::Focus,
+    protected: bool,
+    backend: StageBackend,
+    owner: Option<u64>,
+) -> Option<Navigation> {
     use crate::bigpicture::focus::Place;
     let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
     let theme = ui::Theme::default();
@@ -728,8 +739,15 @@ fn d0411_draw_stage_route(
             ui, theme: &theme, focus, clip: viewport, span: viewport.x_range(),
             y: viewport.top() + 12.0, s: 1.0, active: !protected, place: Place::Page, open_style: true,
         };
-        let owner = Some(D0411_OWNER);
-        let frame = page.prepare_frame(owner, true, rows.active, backend.available());
+        let frame = page.prepare_frame(owner, true, rows.active, owner.is_some() && backend.available());
+        // Same early navigation as Management::show; never draw old review
+        // rows on the frame that retires their account.
+        if frame == FrameAction::FocusBack {
+            if ctx.current_pass_index() == 0 {
+                navigation = Some(Navigation::Focus(BACK));
+            }
+            return;
+        }
         assert_eq!(frame, if protected { FrameAction::Protected } else { FrameAction::Proceed });
         let protected_frame = frame == FrameAction::Protected;
         let rt = tokio::runtime::Handle::current();
@@ -1095,6 +1113,42 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
 }
 
 #[tokio::test]
+async fn d0411_zip_owner_change_cancels_original_review_without_writes() {
+    let fixture = D0411Fixture::new("D0411 Fixture Owner Change Review", D0411Reply::Import);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    let before = fixture.prewrite_evidence();
+    let before_work = fixture.stage_entries("work");
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    let stale_confirm = page.stage_review.as_ref().unwrap().confirm_id;
+    focus.current = Some(stale_confirm);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
+    assert_eq!(fixture.stage_entries("work").len(), 1);
+    // Even a protected frame can belong to a different logged-in account.
+    let next_owner = Some(D0411_OWNER + 1);
+    assert!(matches!(
+        d0411_draw_stage_route_for_owner(&mut page, &ctx, &mut focus, true, backend.clone(), next_owner),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.grants.owner, next_owner);
+    assert!(page.stage_review.is_none() && page.stage_pending.is_none() && page.stage_view.is_none());
+    // Reusing the old confirm row must not start a write in the next account.
+    focus.current = Some(stale_confirm);
+    for _ in 0..2 {
+        assert!(d0411_draw_stage_route_for_owner(&mut page, &ctx, &mut focus, false, backend.clone(), next_owner).is_none());
+    }
+    assert_eq!(fixture.stage_entries("work"), before_work);
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying() {
     let fixture = D0411Fixture::new("D0411 Fixture Manual Refresh", D0411Reply::AckOnly);
     let ctx = d0411_ui_context();
@@ -1307,6 +1361,62 @@ async fn d0411_zip_back_after_disk_publish_retires_the_old_view() {
     assert_eq!(state.plugins[&fixture.name].active, fixture.previous);
     let live = fixture.homebrew().join("plugins").join(D0411_DIR);
     assert_eq!(staging::compute_package_digest(&live).unwrap(), fixture.previous.sha256);
+    fixture.assert_sibling_unchanged();
+}
+
+#[tokio::test]
+async fn d0411_zip_owner_change_after_publish_retires_old_reload() {
+    let fixture = D0411Fixture::new("D0411 Fixture Owner Change Published", D0411Reply::AckOnly);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let (published, committed) = tokio::sync::oneshot::channel();
+    let (resume, wait_for_switch) = mpsc::channel();
+    *fixture.commit_pause.lock().unwrap() = Some(D0411CommitPause { published, resume: wait_for_switch });
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    let view = page.stage_view.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(12), committed)
+        .await.expect("isolated commit did not publish").expect("isolated commit failed");
+    let published_disk = fixture.disk_evidence();
+    assert_eq!(published_disk.state.plugins[&fixture.name].active.version, D0411_NEXT_VERSION);
+    assert_eq!(published_disk.backup_package_sha256, fixture.previous.sha256);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+
+    let next_owner = Some(D0411_OWNER + 1);
+    assert!(matches!(
+        d0411_draw_stage_route_for_owner(&mut page, &ctx, &mut focus, true, backend, next_owner),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.is_open() && page.stage_pending.is_none() && page.stage_view.is_none());
+    assert_eq!(page.grants.owner, next_owner);
+    assert!(!view.load(Ordering::Acquire));
+    assert!(page.has_in_flight(), "new account cannot overtake the retiring disk transaction");
+    assert_eq!(page.notice, Notice::Unknown);
+
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), page.retiring_stage.as_mut().unwrap())
+        .await.expect("isolated retire did not finish").expect("isolated task failed");
+    assert!(!page.has_in_flight() && page.catalog.is_none());
+    assert!(page.collect_stage(ctx.cumulative_frame_nr()).is_none());
+    assert_eq!(page.notice, Notice::Unknown, "retiring view cannot publish a new-account receipt");
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.restore_evidence.lock().unwrap().as_ref().unwrap().result,
+        Ok(staging::DiskRecovery::Restored),
+    );
+    let state = fixture.lifecycle().load_state().unwrap();
+    assert_eq!(state.plugins[&fixture.name].active, fixture.previous);
+    assert_eq!(staging::compute_package_digest(&fixture.homebrew().join("plugins").join(D0411_DIR)).unwrap(),
+        fixture.previous.sha256);
     fixture.assert_sibling_unchanged();
 }
 

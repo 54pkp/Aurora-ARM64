@@ -118,6 +118,8 @@ REQUIRED = {
         "bigpicture::quick_access::decky::management::tests::d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_owner_change_cancels_original_review_without_writes",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_owner_change_after_publish_retires_old_reload",
         "bigpicture::steam_skin_settings::tests::launcher_settings_dividers_align_to_unzoomed_page_padding",
         "bigpicture::steam_ui::chrome::status_flow::tests::optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff",
         "bigpicture::steam_ui::chrome::footer_flow::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",
