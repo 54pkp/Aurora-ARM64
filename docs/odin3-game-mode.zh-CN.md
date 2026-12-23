@@ -976,3 +976,11 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **清理与红线**：LSFG 配置 35 profiles sha 全回基线（`global.json` `007bfbf1…`）、两个 live mirror 回 `f10e43e4…`（测试时只从持久化 global 同步派生镜像以触发热重载，测后逐字节还原）；runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 304804），state Home；DPU 0、VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；Sway 61791 未变；`app.ron` 由运行中 app 自写（`e24a505d…`→`abfa266c…`，legacy 条目未变，非 QA 编辑）。
 
 - **Wave 42L/42M 两路只读复核注记（P06d.04）**：`get_panel_state[553420]` 只有「拒绝 / 仅允许这一次」是当前 non-readonly getter 策略下的 **EXPECTED**（allow once 只授权单个 pending 一次；LSFG 插件 1s 轮询每次新 id，所以会再弹），不是 allow-once 失效 bug。未证明 session trust 能解；**本轮不开 session-trust 编码 lane**（LSFG 插件 root，`get_panel_state` 会 `_ensure_vela` / 可能写盘，响应未 redaction）。P06d.04 仍 BLOCKED；下一步若要开 lane，先补脱敏证据：请求 id 结果 Ok/Err、<1s 下一弹窗 id 是否不同、view_gen 是否同代。P02b.05 不同根因（Armada `get_initial_config` 已有 session 例外），LSFG allowlist 不能解。
+
+## qa-dsh14（网络受阻，S08.08/G01c.05 仍受阻）
+
+- 范围：qa-dsh14 基于 `aurora.wave42h`（SHA-256 `57fe4463…`，84,666,280 B，07:50–08:08；commit `43ef928b` / `0cebe792`，CI 51184234764）只测 `S08.08`、`G01c.05`；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh14\`（`00-session-summary.json` + `manifest/S08.08.json`、`G01c.05.json`）。**两场景均 BLOCKED，无新 PASS，计数不变。**
+- **设备端外部网络同样 TLS 失败**：`curl` exit 35（`SSL routines::unexpected eof while reading`）对 `api.steampowered.com` / `steamcdn-a.akamaihd.net` / `store.steampowered.com`；`ss` 查 aurora tcp = 0；无法建立下载，`appmanifest_1281930.acf` 始终 ABSENT，无下载行/字节。
+- **S08.08 仍受阻**：安全构造旧确认（Steam 左菜单→电源→切换账号→ConfirmSignOut，默认焦点「取消」，DPAD_DOWN 到「退出登录」后仅按 B 取消；未按 A、未确认任何退出/电源操作）；经 links socket 进入 tModLoader 1281930 安装页（`focused_label=安装`），ENTER + pad A×4 后 screen 仍为 Install；100s + 80s 轮询无 invalidation（`INVALIDATION_EVENT NONE`），未启动下载，故无「下载开始后旧确认失效」可验。
+- **G01c.05 仍受阻**：无下载中窗口（manifest None、无下载行/字节、aurora tcp 0），无法验证下载中在线/响应；按要求停止，未强制重试。`appmanifest_1281930.acf`、`steamapps/common/tModLoader`、`steamapps/downloading/1281930` 均 ABSENT。
+- **清理与红线**：runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 315876）；state Home（`focused_id 0x1da68acaae1fd8bf`、`modal=null`）；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`e5e59650…`→`f7b93364…`，legacy 条目未变，非 QA 编辑）；loader/LSFG 配置摘要不变。
