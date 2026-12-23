@@ -1,0 +1,59 @@
+// Pure geometry and chrome divider used by desktop and the headless fixture.
+
+/// Clamp scale safely into `0.5..=4.0` (fallback `1.0` for NaN/Inf/<=0).
+#[inline]
+pub(crate) fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// True iff `rect` has strictly positive, finite coordinates.
+#[inline]
+pub(crate) fn rect_is_finite(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+}
+
+/// Convert a logical radius `r` to a clamped `CornerRadius::same(u8)`.
+#[inline]
+pub(crate) fn corner_radius(r: f32) -> CornerRadius {
+    let v = if r.is_finite() {
+        r.clamp(0.0, 255.0).round() as u8
+    } else {
+        0
+    };
+    CornerRadius::same(v)
+}
+
+/// Paint a horizontal center-peaked gradient hairline mesh (`transparent -> peak_color -> transparent`)
+/// spanning `rect` (`1px`–`2px` tall).
+pub(crate) fn sp_gradient_divider(p: &Painter, rect: Rect, peak_color: Color32) {
+    if !rect_is_finite(rect) || peak_color.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(6);
+    mesh.indices.reserve(12);
+    let edge = Color32::TRANSPARENT;
+    let cx = rect.center().x;
+    mesh.colored_vertex(pos2(rect.left(), rect.top()), edge);
+    mesh.colored_vertex(pos2(cx, rect.top()), peak_color);
+    mesh.colored_vertex(pos2(rect.right(), rect.top()), edge);
+    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), edge);
+    mesh.colored_vertex(pos2(cx, rect.bottom()), peak_color);
+    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), edge);
+    mesh.add_triangle(0, 1, 4);
+    mesh.add_triangle(0, 4, 3);
+    mesh.add_triangle(1, 2, 5);
+    mesh.add_triangle(1, 5, 4);
+    p.add(mesh);
+}

@@ -1,10 +1,20 @@
-//! Windowless single-frame smoke harness, not an Aurora launcher or a pixel gate.
+//! Windowless Steam shell smoke harness, not an Aurora launcher or a pixel gate.
+
+mod atlas;
+#[allow(dead_code)]
+mod scene;
+#[allow(dead_code)]
+#[path = "../../../apps/desktop/src/bigpicture/steam_skin.rs"]
+mod steam_skin;
+
+use atlas::FontAtlas;
+pub use scene::Scene;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/footer_wash.rs"]
 mod footer_wash;
 
 use egui::{
-    Color32, Pos2, Rect, TextureId,
+    Pos2, Rect, TextureId,
     epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV},
 };
 use std::{error::Error, ffi::OsStr, io::Write};
@@ -45,39 +55,24 @@ impl RenderOnly {
     }
 
     pub fn capture_home_footer_wash(&self) -> Result<Frame, &'static str> {
+        self.capture(Scene::HomeFooterWash)
+    }
+
+    pub fn capture(&self, scene: Scene) -> Result<Frame, &'static str> {
         let ctx = egui::Context::default();
+        if scene != Scene::HomeFooterWash {
+            ctx.set_fonts(scene::fixture_fonts());
+        }
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
-        let footer = Rect::from_min_max(egui::pos2(0.0, screen.bottom() - 40.0), screen.max);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 time: Some(0.0),
                 ..Default::default()
             },
-            |ui| {
-                let p = ui.painter().with_clip_rect(footer);
-                footer_wash::paint_home_footer_wash(&p, footer);
-            },
+            |ui| scene.paint(ui.painter(), screen),
         );
-        // The only sampled texel is WHITE_UV, the first pixel of the font atlas.
-        // Validate it rather than silently discarding epaint's initial update.
-        let white_texel = out
-            .textures_delta
-            .set
-            .get(&TextureId::Managed(0))
-            .and_then(|deltas| {
-                deltas.iter().rev().find_map(|delta| {
-                    if delta.pos.unwrap_or([0, 0]) != [0, 0] {
-                        return None;
-                    }
-                    let egui::epaint::ImageData::Color(atlas) = &delta.image;
-                    atlas.pixels.first().copied()
-                })
-            });
-        out.textures_delta.clear();
-        if white_texel != Some(Color32::WHITE) {
-            return Err("epaint did not provide the expected white atlas texel");
-        }
+        let atlas = FontAtlas::from_delta(&mut out.textures_delta)?;
         if out.pixels_per_point != 1.0 {
             return Err("smoke scene expects one pixel per logical point");
         }
@@ -85,7 +80,7 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        Frame::from_primitives(&primitives)
+        Frame::from_primitives(&primitives, &atlas)
     }
 }
 
@@ -94,9 +89,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// This initial renderer supports only WHITE_UV color meshes, in painter order.
-    /// Fail rather than drawing an incorrect substitute for textures or callbacks.
-    fn from_primitives(primitives: &[ClippedPrimitive]) -> Result<Self, &'static str> {
+    /// Accept only in-order color meshes and the Context-owned font atlas.
+    /// Fail rather than drawing an incorrect substitute for callbacks or other textures.
+    fn from_primitives(
+        primitives: &[ClippedPrimitive],
+        atlas: &FontAtlas,
+    ) -> Result<Self, &'static str> {
         let mut rgba = CLEAR.repeat(WIDTH * HEIGHT);
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
         for ClippedPrimitive {
@@ -107,10 +105,15 @@ impl Frame {
             let Primitive::Mesh(mesh) = primitive else {
                 return Err("paint callbacks are unsupported in render-only mode");
             };
-            if mesh.texture_id != TextureId::Managed(0)
-                || mesh.vertices.iter().any(|v| v.uv != WHITE_UV)
+            if mesh.texture_id != TextureId::Managed(0) {
+                return Err("only the egui font atlas is supported");
+            }
+            if mesh
+                .vertices
+                .iter()
+                .any(|v| !(0.0..=1.0).contains(&v.uv.x) || !(0.0..=1.0).contains(&v.uv.y))
             {
-                return Err("textured meshes are unsupported in the initial smoke renderer");
+                return Err("invalid font atlas UV");
             }
             if mesh.indices.len() % 3 != 0 || !mesh.is_valid() {
                 return Err("invalid mesh triangle indices");
@@ -120,7 +123,12 @@ impl Frame {
                 continue;
             }
             for tri in mesh.triangles() {
-                raster_triangle(&mut rgba, tri.map(|i| mesh.vertices[i as usize]), clip)?;
+                raster_triangle(
+                    &mut rgba,
+                    tri.map(|i| mesh.vertices[i as usize]),
+                    clip,
+                    atlas,
+                )?;
             }
         }
         Ok(Self { rgba })
@@ -147,7 +155,12 @@ fn inside(weight: f64, a: Pos2, b: Pos2) -> bool {
     weight > 0.0 || (weight == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
 }
 
-fn raster_triangle(rgba: &mut [u8], mut v: [Vertex; 3], clip: Rect) -> Result<(), &'static str> {
+fn raster_triangle(
+    rgba: &mut [u8],
+    mut v: [Vertex; 3],
+    clip: Rect,
+    atlas: &FontAtlas,
+) -> Result<(), &'static str> {
     if v.iter()
         .any(|v| !v.pos.x.is_finite() || !v.pos.y.is_finite())
     {
@@ -174,6 +187,8 @@ fn raster_triangle(rgba: &mut [u8], mut v: [Vertex; 3], clip: Rect) -> Result<()
     // Pixel centers inside the half-open clip and triangle bounds.
     let lo = |coord: f32| (f64::from(coord) - 0.5).ceil() as usize;
     let colors = v.map(|v| v.color.to_array().map(f64::from));
+    let uv = v.map(|v| v.uv);
+    let untextured = uv.iter().all(|p| *p == WHITE_UV);
     for py in lo(min_y)..lo(max_y) {
         let y = py as f64 + 0.5;
         for px in lo(min_x)..lo(max_x) {
@@ -182,8 +197,25 @@ fn raster_triangle(rgba: &mut [u8], mut v: [Vertex; 3], clip: Rect) -> Result<()
             if !inside(w[0], b, c) || !inside(w[1], c, a) || !inside(w[2], a, b) {
                 continue;
             }
-            let src =
-                |ch| (w[0] * colors[0][ch] + w[1] * colors[1][ch] + w[2] * colors[2][ch]) / area;
+            let weights = w.map(|w| w / area);
+            let texel = if untextured {
+                [255.0; 4]
+            } else {
+                let x = weights[0] * f64::from(uv[0].x)
+                    + weights[1] * f64::from(uv[1].x)
+                    + weights[2] * f64::from(uv[2].x);
+                let y = weights[0] * f64::from(uv[0].y)
+                    + weights[1] * f64::from(uv[1].y)
+                    + weights[2] * f64::from(uv[2].y);
+                atlas.sample(egui::pos2(x as f32, y as f32))
+            };
+            let src = |ch: usize| {
+                (weights[0] * colors[0][ch]
+                    + weights[1] * colors[1][ch]
+                    + weights[2] * colors[2][ch])
+                    * texel[ch]
+                    / 255.0
+            };
             let dst_weight = 1.0 - src(3) / 255.0;
             let offset = (py * WIDTH + px) * 4;
             // Colors arrive in gamma-space premultiplied form; the backdrop is opaque.
@@ -199,6 +231,7 @@ fn raster_triangle(rgba: &mut [u8], mut v: [Vertex; 3], clip: Rect) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Color32;
     use std::{
         io::{BufReader, Cursor},
         sync::Arc,
@@ -242,14 +275,55 @@ mod tests {
     }
 
     #[test]
+    fn full_chrome_matches_the_isolated_bands_without_painting_the_body() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let full = gate.capture(Scene::HomeChrome).unwrap();
+        let header = gate.capture(Scene::HomeHeader).unwrap();
+        let footer = gate.capture(Scene::HomeFooter).unwrap();
+        let whole = full.rgba.chunks_exact(4);
+        for (i, (pixel, (top, bottom))) in whole
+            .zip(header.rgba.chunks_exact(4).zip(footer.rgba.chunks_exact(4)))
+            .enumerate()
+        {
+            let y = i / WIDTH;
+            let (want, empty) = if y < HEIGHT / 2 {
+                (top, bottom)
+            } else {
+                (bottom, top)
+            };
+            assert_eq!(pixel, want, "composition changed at pixel {i}");
+            assert_eq!(
+                empty, CLEAR,
+                "a strip painted outside its band at pixel {i}"
+            );
+            if (60..HEIGHT - 60).contains(&y) {
+                assert_eq!(
+                    pixel, CLEAR,
+                    "fixture unexpectedly painted the Home body at pixel {i}"
+                );
+            }
+        }
+        // Fixture status and controller legends produce more than solid backdrops.
+        for strip in [
+            &full.rgba[..60 * WIDTH * 4],
+            &full.rgba[(HEIGHT - 60) * WIDTH * 4..],
+        ] {
+            assert!(strip.chunks_exact(4).filter(|p| p[0] > 210).count() > 200);
+        }
+    }
+
+    #[test]
     fn clipping_and_shared_edges_blend_once() {
         let mut mesh = egui::Mesh::default();
         let red = Color32::from_rgba_premultiplied(128, 0, 0, 128);
         mesh.add_colored_rect(Rect::from_min_max(Pos2::ZERO, egui::pos2(8.0, 8.0)), red);
-        let frame = Frame::from_primitives(&[ClippedPrimitive {
-            clip_rect: Rect::from_min_max(egui::pos2(2.0, 2.0), egui::pos2(6.0, 6.0)),
-            primitive: Primitive::Mesh(mesh),
-        }])
+        let frame = Frame::from_primitives(
+            &[ClippedPrimitive {
+                clip_rect: Rect::from_min_max(egui::pos2(2.0, 2.0), egui::pos2(6.0, 6.0)),
+                primitive: Primitive::Mesh(mesh),
+            }],
+            &FontAtlas::white(),
+        )
         .unwrap();
         assert_eq!(pixel(&frame.rgba, 1, 3), CLEAR);
         assert_eq!(pixel(&frame.rgba, 6, 3), CLEAR);
@@ -261,24 +335,30 @@ mod tests {
     }
 
     #[test]
-    fn native_callbacks_and_texture_draws_fail_closed() {
+    fn native_callbacks_and_external_textures_fail_closed() {
         let clip_rect = Rect::from_min_max(Pos2::ZERO, egui::pos2(8.0, 8.0));
         let callback = egui::PaintCallback {
             rect: clip_rect,
             callback: Arc::new(()),
         };
         assert!(
-            Frame::from_primitives(&[ClippedPrimitive {
-                clip_rect,
-                primitive: Primitive::Callback(callback),
-            }])
+            Frame::from_primitives(
+                &[ClippedPrimitive {
+                    clip_rect,
+                    primitive: Primitive::Callback(callback),
+                }],
+                &FontAtlas::white()
+            )
             .is_err()
         );
         assert!(
-            Frame::from_primitives(&[ClippedPrimitive {
-                clip_rect,
-                primitive: Primitive::Mesh(egui::Mesh::with_texture(TextureId::User(1))),
-            }])
+            Frame::from_primitives(
+                &[ClippedPrimitive {
+                    clip_rect,
+                    primitive: Primitive::Mesh(egui::Mesh::with_texture(TextureId::User(1))),
+                }],
+                &FontAtlas::white()
+            )
             .is_err()
         );
     }
