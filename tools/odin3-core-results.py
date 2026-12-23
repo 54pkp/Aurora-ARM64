@@ -47,9 +47,11 @@ REQUIRED = {
         "bigpicture::qa_state::workshop_qa_tests::workshop_qa_respects_private_and_overlay_gates",
         "bigpicture::screens::workshop::tests::workshop_qa_focus_tracks_confirm_and_return",
         "bigpicture::system::armada_power::tests::parallel_armada_profile_requests_are_isolated",
-        "bigpicture::quick_access::decky::grants::tests::wave50_lsfg_scoped_capability_is_exact",
+        "bigpicture::quick_access::decky::grants::tests::wave50_lsfg_snapshot_identity_is_exact",
         "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_snapshot_is_current_game_only",
-        "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_snapshot_policy_is_strict_and_context_bound"
+        "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_snapshot_policy_is_strict_and_context_bound",
+        "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_snapshot_revalidates_after_await",
+        "bigpicture::quick_access::decky::host::runtime::tests::wave50_lsfg_telemetry_is_field_whitelisted"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",

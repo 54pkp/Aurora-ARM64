@@ -1041,33 +1041,6 @@ pub(super) fn lsfg_panel_game_arg(args: &[serde_json::Value]) -> Option<u32> {
     lsfg_positive_u32(id)
 }
 
-/// `set_section_override(appid, "lsfg", true, view_appid)`: enabling only.
-/// Both ids must be the same positive u32; disabling/reset stays reviewed.
-pub(super) fn lsfg_section_override_game(args: &[serde_json::Value]) -> Option<u32> {
-    let [id, section, enabled, view] = args else { return None; };
-    let id = lsfg_positive_u32(id)?;
-    let view = lsfg_positive_u32(view)?;
-    (id == view && section.as_str() == Some("lsfg") && enabled == &serde_json::Value::Bool(true))
-        .then_some(id)
-}
-
-/// `update_settings(appid, {"fg_enabled": bool}, false, "lsfg", view_appid)`.
-/// One reviewed scalar field and no second key: no path, no batch patch, no
-/// global apply, no other section and no differing view id.
-pub(super) fn lsfg_update_settings_game(args: &[serde_json::Value]) -> Option<u32> {
-    let [id, patch, global, section, view] = args else { return None; };
-    let id = lsfg_positive_u32(id)?;
-    let view = lsfg_positive_u32(view)?;
-    if id != view || global != &serde_json::Value::Bool(false) || section.as_str() != Some("lsfg") {
-        return None;
-    }
-    let patch = patch.as_object()?;
-    if patch.len() != 1 {
-        return None;
-    }
-    patch.get("fg_enabled")?.is_boolean().then_some(id)
-}
-
 // Require the production policy from the Wave 11 baseline; no permissive
 // fallback may shadow a missing method during integration.
 pub(super) fn audited_npu_write(name: &str, method: &str, args: &[serde_json::Value]) -> bool {
@@ -1190,37 +1163,6 @@ impl Scope {
             && self.matches_binding(owner, plugin, &self.code)
     }
 
-    /// The only two LSFG methods that may receive a Loader action ticket in
-    /// the default consent mode. `get_panel_state` is handled by the host
-    /// snapshot below and never reaches the side-effectful plugin getter.
-    fn lsfg_local_action_eligible(
-        &self, owner: u64, plugin: &Plugin, method: &str,
-        args: &[serde_json::Value], game: Option<u32>,
-    ) -> bool {
-        use super::loader::standard::HostSafetyPolicy as Policy;
-        use crate::bigpicture::system::process_guard::{ProcessContext, is_protected_termination_rpc};
-        let Some(game) = game else { return false; };
-        if !self.lsfg_identity_eligible(owner, plugin) {
-            return false;
-        }
-        if !Policy::valid_method_name(method)
-            || is_forbidden_npu_method(method)
-            || is_benign_npu_read_method(method)
-            || Policy::has_forbidden_npu_path_arg(args)
-            || super::redaction::is_outbound_report_method(method)
-            || super::redaction::is_update_or_upgrade_method(method)
-            || is_protected_termination_rpc(method, args, &ProcessContext::current(None)).is_some()
-            || super::loader::standard::format_reviewable_args(args).is_none()
-        {
-            return false;
-        }
-        match method {
-            "set_section_override" => lsfg_section_override_game(args) == Some(game),
-            "update_settings" => lsfg_update_settings_game(args) == Some(game),
-            _ => false,
-        }
-    }
-
     /// `get_panel_state(id)` may only be served by the host's side-effect-free
     /// snapshot for the host-confirmed active game. It is never minted as a
     /// Loader ticket and it does not inherit any other method.
@@ -1232,6 +1174,13 @@ impl Scope {
             && lsfg_panel_game_arg(args) == Some(game)
     }
 
+    /// Constant-time comparison with the verified content fingerprint this
+    /// scope was created from. Used by the host snapshot to require the live
+    /// bundle fingerprint to still match the view's reviewed install.
+    pub(super) fn code_matches(&self, code: &str) -> bool {
+        ct_eq(&self.code, code)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn local_action_permit(
         &self, owner: u64, plugin: &Plugin, bundle: Arc<Bundle>, epoch: Option<u64>,
@@ -1239,18 +1188,11 @@ impl Scope {
         running_appid: Option<u64>, viewed_appid: Option<u64>, until: Instant,
         method: &str, args: &[serde_json::Value],
     ) -> Option<LocalActionPermit> {
-        let eligible = if self.name == LSFG_PLUGIN {
-            // Both ids are the host-confirmed current game: the running and
-            // viewed ids must agree when both are present, and 0 is never a
-            // capability target.
-            let game = match (running_appid, viewed_appid) {
-                (Some(a), Some(b)) if a != b => None,
-                (a, b) => a.or(b).and_then(|id| u32::try_from(id).ok()).filter(|id| *id != 0),
-            };
-            self.lsfg_local_action_eligible(owner, plugin, method, args, game)
-        } else {
-            self.local_action_eligible(owner, plugin, method, args)
-        };
+        // Wave 50: LSFG is not in the compiled capability manifest. Its
+        // side-effectful setters stay on the native per-request confirmation
+        // path; only the host's side-effect-free snapshot may serve the
+        // `get_panel_state` read.
+        let eligible = self.local_action_eligible(owner, plugin, method, args);
         eligible.then(|| LocalActionPermit {
             scope: self.clone(), bundle, epoch, generation, expected_generation,
             context_generation, running_appid, viewed_appid, until,
@@ -3497,7 +3439,7 @@ mod tests {
     }
 
     #[test]
-    fn wave50_lsfg_scoped_capability_is_exact() {
+    fn wave50_lsfg_snapshot_identity_is_exact() {
         use super::super::loader::standard::{Access, HostSafetyPolicy as Policy};
         use std::time::{Duration, Instant as StdInstant};
         let tmp = tempfile::tempdir().unwrap();
@@ -3528,14 +3470,9 @@ mod tests {
             assert!(!scope.session_eligible(method, args), "{method}");
         }
 
-        // Positive: the getter is a host snapshot for the confirmed game and
-        // never a Loader ticket; the two setters may mint exact action tickets.
+        // Positive: only the host snapshot for exactly the active game is
+        // eligible. It never mints a Loader ticket.
         assert!(scope.lsfg_panel_snapshot_eligible(owner, &live, &get, Some(game)));
-        assert!(!scope.lsfg_local_action_eligible(owner, &live, "get_panel_state", &get, Some(game)));
-        assert!(scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, Some(game)));
-        assert!(scope.lsfg_local_action_eligible(owner, &live, "update_settings", &update, Some(game)));
-        assert!(scope.lsfg_local_action_eligible(owner, &live, "update_settings",
-            &[json!(game), json!({"fg_enabled": true}), json!(false), json!("lsfg"), json!(game)], Some(game)));
 
         // Getter arguments: exactly one positive u32 equal to the active game.
         for bad in [
@@ -3550,140 +3487,59 @@ mod tests {
         assert!(!scope.lsfg_panel_snapshot_eligible(owner, &live, &get, None));
         assert!(!scope.lsfg_panel_snapshot_eligible(owner, &live, &[json!(0)], Some(0)));
 
-        // Section override: only appid == view_appid == active game, "lsfg",
-        // and enabling. Everything else (including reset/disable) is reviewed.
-        for bad in [
-            vec![json!(0), json!("lsfg"), json!(true), json!(0)],
-            vec![json!(game), json!("lsfg"), json!(true), json!(game + 1)],
-            vec![json!(game + 1), json!("lsfg"), json!(true), json!(game + 1)],
-            vec![json!(game), json!("lsfg"), json!(false), json!(game)],
-            vec![json!(game), json!("sgsr"), json!(true), json!(game)],
-            vec![json!(game), json!("opt"), json!(true), json!(game)],
-            vec![json!(game), json!(""), json!(true), json!(game)],
-            vec![json!(game), json!("LSFG"), json!(true), json!(game)],
-            vec![json!(game), json!("unknown"), json!(true), json!(game)],
-            vec![json!(game), json!("lsfg"), json!(1), json!(game)],
-            vec![json!(game), json!("lsfg"), json!("true"), json!(game)],
-            vec![json!(game), json!("lsfg"), json!(true), json!(game), json!(true)],
-            vec![json!(game), json!("lsfg"), json!(true)],
-            vec![json!(553420.0), json!("lsfg"), json!(true), json!(game)],
-            vec![json!("553420"), json!("lsfg"), json!(true), json!(game)],
-        ] {
-            assert!(!scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &bad, Some(game)), "{bad:?}");
-        }
-        assert!(!scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, Some(game + 1)));
-        assert!(!scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, None));
-
-        // update_settings: one reviewed scalar field only. No global apply,
-        // no path, no second field, no batch, no other section, no differing id.
-        for bad in [
-            vec![json!(0), json!({"fg_enabled": false}), json!(false), json!("lsfg"), json!(0)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(true), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("lsfg"), json!(game + 1)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("sgsr"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("opt"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("unknown"), json!(game)],
-            vec![json!(game), json!({}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false, "multiplier": 3}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false, "dll_path": "/tmp/x.dll"}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"dll_path": "/tmp/x.dll"}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": 1}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": "false"}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": null}), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!([{"fg_enabled": false}]), json!(false), json!("lsfg"), json!(game)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("lsfg")],
-            vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("lsfg"), json!(game), json!(1)],
-            vec![json!(game), json!({"fg_enabled": false}), json!(0), json!("lsfg"), json!(game)],
-        ] {
-            assert!(!scope.lsfg_local_action_eligible(owner, &live, "update_settings", &bad, Some(game)), "{bad:?}");
-        }
-        assert!(!scope.lsfg_local_action_eligible(owner, &live, "update_settings", &update, Some(game + 1)));
-        assert!(!scope.lsfg_local_action_eligible(owner, &live, "update_settings", &update, None));
-
-        // Every other LSFG method stays outside this capability.
-        for method in [
-            "reset_game_override", "set_ui_language", "rescan_dll", "clean_system_resources",
-            "measure_panel_refresh", "calibrate_panel_refresh", "save_panel_refresh",
-            "restore_panel_refresh", "step_panel_refresh", "end_task", "list_tasks",
-            "set_section_override ", "SET_SECTION_OVERRIDE", "update_settings2",
-            "patch_tweaks", "_uninstall", "set_global", "get_global",
-        ] {
-            assert!(!scope.lsfg_local_action_eligible(owner, &live, method, &update, Some(game)), "{method}");
-        }
-
         // Runtime identity: the compiled pin plus the live Loader Loaded
         // snapshot (name, version, loaded version, API, root, status) and the
-        // verified fingerprint. A historical install record is not enough.
+        // owner-confirmed fingerprint. A historical install record is not enough.
         let other_name = plugin("PowerTools", Some(LSFG_VERSION), true);
-        assert!(!scope.lsfg_local_action_eligible(owner, &other_name, "set_section_override", &set, Some(game)));
         assert!(!scope.lsfg_panel_snapshot_eligible(owner, &other_name, &get, Some(game)));
         let wrong_version = Plugin { version: Some("1.0.4-motion862.research.1".into()),
             loaded_version: Some("1.0.4-motion862.research.1".into()), ..live.clone() };
-        assert!(!scope.lsfg_local_action_eligible(owner, &wrong_version, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner, &wrong_version, &get, Some(game)));
         let stale_loaded = Plugin { loaded_version: Some("0.0.1".into()), ..live.clone() };
-        assert!(!scope.lsfg_local_action_eligible(owner, &stale_loaded, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner, &stale_loaded, &get, Some(game)));
         let unloaded = Plugin { loaded_version: None, ..live.clone() };
-        assert!(!scope.lsfg_local_action_eligible(owner, &unloaded, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner, &unloaded, &get, Some(game)));
         let wrong_api = Plugin { api_version: Some(2), ..live.clone() };
-        assert!(!scope.lsfg_local_action_eligible(owner, &wrong_api, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner, &wrong_api, &get, Some(game)));
         let not_root = Plugin { root: false, ..live.clone() };
-        assert!(!scope.lsfg_local_action_eligible(owner, &not_root, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner, &not_root, &get, Some(game)));
         for status in [Status::Unknown, Status::Missing, Status::Disabled] {
             let inactive = Plugin { status, ..live.clone() };
-            assert!(!scope.lsfg_local_action_eligible(owner, &inactive, "set_section_override", &set, Some(game)));
+            assert!(!scope.lsfg_panel_snapshot_eligible(owner, &inactive, &get, Some(game)));
         }
-        assert!(!scope.lsfg_local_action_eligible(0, &live, "set_section_override", &set, Some(game)));
-        assert!(!scope.lsfg_local_action_eligible(owner + 1, &live, "set_section_override", &set, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(0, &live, &get, Some(game)));
+        assert!(!scope.lsfg_panel_snapshot_eligible(owner + 1, &live, &get, Some(game)));
         let wrong_scope = scope_at(&root, owner, &wrong_version, &fingerprint);
-        assert!(!wrong_scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, Some(game)));
+        assert!(!wrong_scope.lsfg_panel_snapshot_eligible(owner, &live, &get, Some(game)));
         let wrong_scope = scope_at(&root, owner, &not_root, &fingerprint);
-        assert!(!wrong_scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, Some(game)));
+        assert!(!wrong_scope.lsfg_panel_snapshot_eligible(owner, &live, &get, Some(game)));
         let wrong_scope = scope_at(&root, owner, &wrong_api, &fingerprint);
-        assert!(!wrong_scope.lsfg_local_action_eligible(owner, &live, "set_section_override", &set, Some(game)));
+        assert!(!wrong_scope.lsfg_panel_snapshot_eligible(owner, &live, &get, Some(game)));
 
-        // Permit minting: exact game context, view generation, revocation
-        // epoch and the verified bundle fingerprint all still apply.
+        // With the two auto setters withdrawn, no LSFG method can mint a
+        // default LocalActionPermit: all stay on native per-request review.
         let bundle = Arc::new(bundle);
         let generation = Arc::new(AtomicU64::new(7));
         let epoch = scope.epoch().unwrap();
         let until = StdInstant::now() + Duration::from_secs(60);
-        let mint = |method: &str, args: &[serde_json::Value], running: Option<u64>, viewed: Option<u64>| {
-            scope.local_action_permit(
+        for (method, args) in [
+            ("get_panel_state", &get), ("set_section_override", &set), ("update_settings", &update),
+        ] {
+            assert!(scope.local_action_permit(
                 owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
-                running, viewed, until, method, args,
-            )
-        };
-        let permit = mint("set_section_override", &set, Some(game as u64), Some(game as u64)).expect("permit");
-        assert!(permit.matches_context(3, Some(game as u64), Some(game as u64)));
-        assert!(!permit.matches_context(4, Some(game as u64), Some(game as u64)));
-        assert!(!permit.matches_context(3, Some(game as u64 + 1), Some(game as u64)));
-        assert!(permit.matches_call(LSFG_PLUGIN, LSFG_VERSION, 1, true, "set_section_override", &set));
-        assert!(!permit.matches_call(LSFG_PLUGIN, LSFG_VERSION, 1, false, "set_section_override", &set));
-        assert!(mint("update_settings", &update, Some(game as u64), Some(game as u64)).is_some());
-        assert!(mint("get_panel_state", &get, Some(game as u64), Some(game as u64)).is_none());
-        assert!(mint("set_section_override", &set, Some(game as u64), Some(game as u64 + 1)).is_none());
-        assert!(mint("set_section_override", &set, None, None).is_none());
-        assert!(mint("set_section_override", &set, Some(0), Some(0)).is_none());
-        assert!(mint("reset_game_override", &get, Some(game as u64), Some(game as u64)).is_none());
-        generation.fetch_add(1, Ordering::AcqRel);
-        assert!(!permit.revalidate(), "a view generation bump kills the ticket");
-        generation.store(7, Ordering::Release);
-        assert!(permit.revalidate());
-        assert_eq!(revoke_in_outcome(&root, owner, &"c".repeat(64)), RevokeOutcome::NotFound);
-        assert!(!permit.revalidate(), "a revocation epoch bump kills the ticket");
-        let fresh = mint("update_settings", &update, Some(game as u64), Some(game as u64)).unwrap();
-        assert!(!fresh.revalidate(), "an old epoch can never mint a usable ticket");
-        let current_epoch = scope.epoch().unwrap();
-        assert_ne!(current_epoch, epoch);
-        let current = scope.local_action_permit(
-            owner, &live, Arc::clone(&bundle), Some(current_epoch), Arc::clone(&generation), 7, 3,
-            Some(game as u64), Some(game as u64), until, "update_settings", &update,
-        ).unwrap();
-        assert!(current.revalidate());
-        // A changed bundle (wrong package/fingerprint) invalidates the ticket.
-        fs::write(home.join("homebrew/plugins/lsfg-vk-+-sgsr/dist/index.js"), b"export default 2;").unwrap();
-        assert_eq!(bundle.grant_fingerprint(), None);
-        assert!(!current.revalidate());
-        assert!(!current.commit());
+                Some(game as u64), Some(game as u64), until, method, args,
+            ).is_none(), "{method}");
+            assert!(scope.local_action_permit(
+                owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
+                Some(game as u64), None, until, method, args,
+            ).is_none(), "{method}");
+            assert!(scope.local_action_permit(
+                owner, &live, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), 7, 3,
+                None, Some(game as u64), until, method, args,
+            ).is_none(), "{method}");
+        }
+        // The fingerprint comparison helper used by the snapshot path is exact.
+        assert!(scope.code_matches(&fingerprint));
+        assert!(!scope.code_matches(&"0".repeat(64)));
     }
 }

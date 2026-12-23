@@ -591,6 +591,10 @@ mod grants {
         ) -> bool {
             false
         }
+        /// The checker has no verified bundle fingerprint anchor.
+        pub(crate) fn code_matches(&self, _code: &str) -> bool {
+            false
+        }
         pub(crate) fn remember(
             &self,
             _method: &str,

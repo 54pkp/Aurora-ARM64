@@ -61,6 +61,19 @@ fn target_game(game: &GameTarget) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+/// Wave 50: the host snapshot is only for the confirmed running game that is
+/// also the game whose page is open. Library/browsing views (`viewed_appid`
+/// alone) and a suspended/launcher-only running id never qualify; unlike
+/// `target_game` there is no `or` fallback between the two ids.
+fn lsfg_active_game(game: &GameTarget) -> Option<u32> {
+    let running = game.running_appid?;
+    if Some(running) != game.viewed_appid {
+        return None;
+    }
+    let id = u32::try_from(running).ok()?;
+    (id != 0).then_some(id)
+}
+
 fn scoped_game(info: &Value) -> Option<u32> {
     target_game(&GameTarget::from_snapshot(info))
 }
@@ -481,10 +494,14 @@ fn lsfg_project_profile(raw: &Value) -> Option<Value> {
         let Some(value) = map.get(*key) else { continue };
         let ok = match value {
             Value::Bool(_) | Value::Null => true,
-            Value::Number(_) => true,
-            Value::String(s) => *key == "fg_backend" || *key == "odin_model" || *key == "scale_mode"
-                || *key == "pipeline_order" || *key == "ui_language"
-                || s.len() <= 128,
+            Value::Number(n) => n.as_f64().is_some_and(|f| f.is_finite() && f.abs() <= 1e12),
+            Value::String(s) => match *key {
+                "fg_backend" | "odin_model" | "scale_mode" | "pipeline_order" => {
+                    lsfg_token(s)
+                }
+                "ui_language" => s == "zh" || s == "en",
+                _ => false,
+            },
             _ => false,
         };
         if ok {
@@ -494,14 +511,66 @@ fn lsfg_project_profile(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn lsfg_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+// The layer's status-<appid>.json is an external file. Only the fields the
+// plugin's UI actually consumes are projected, each with its own type/range
+// check; unknown keys (names, paths, free text) are dropped.
+const LSFG_TELEMETRY_NUMBERS: &[&str] = &[
+    "native_fps", "output_fps", "multiplier", "sgsr_sharpness", "native_frametime_ms",
+    "output_frametime_ms", "output_frametime_p95_ms", "present_latency_ms",
+    "output_height", "output_width", "post_fg_height", "post_fg_width",
+    "render_height", "render_width", "r31_tail_admissions", "r31_tail_requested",
+];
+const LSFG_TELEMETRY_BOOLS: &[&str] = &[
+    "fg_active", "sgsr_active", "low_latency_pacing_active", "lsfg_fp16_active",
+    "panel_divisor_pacing_active", "passthrough_active", "phase_fifo_active",
+    "sgsr_fp16_active", "vela_detected", "vela_yielded_sgsr",
+];
+const LSFG_TELEMETRY_STRINGS: &[&str] = &[
+    "fg_backend", "skip_reason", "odin_model", "odin_paired_4x_reason",
+    "odin_batch_4x_reason", "r20_fusion_route", "r22_fusion_route",
+];
+
 fn lsfg_project_telemetry(raw: Option<&Value>, appid: u32) -> Value {
     let Some(obj) = raw.and_then(Value::as_object) else { return Value::Null };
+    // `app_id` is the identity gate: it must name the current game exactly as
+    // a number or a decimal string. A missing/mismatched id is never shown.
     let matches = match obj.get("app_id") {
         Some(Value::String(s)) => s == &appid.to_string(),
         Some(Value::Number(n)) => n.as_u64() == Some(u64::from(appid)),
         _ => false,
     };
-    if matches { Value::Object(obj.clone()) } else { Value::Null }
+    if !matches { return Value::Null; }
+    let mut out = serde_json::Map::new();
+    out.insert("app_id".into(), json!(appid));
+    for key in LSFG_TELEMETRY_NUMBERS {
+        let Some(value) = obj.get(*key) else { continue };
+        if let Some(n) = value.as_i64() {
+            if n.abs() <= 1_000_000_000_000 { out.insert((*key).into(), json!(n)); }
+        } else if let Some(n) = value.as_f64()
+            && n.is_finite() && n.abs() <= 1e12
+        {
+            out.insert((*key).into(), json!(n));
+        }
+    }
+    for key in LSFG_TELEMETRY_BOOLS {
+        if let Some(value) = obj.get(*key).and_then(Value::as_bool) {
+            out.insert((*key).into(), Value::Bool(value));
+        }
+    }
+    for key in LSFG_TELEMETRY_STRINGS {
+        if let Some(value) = obj.get(*key).and_then(Value::as_str)
+            && lsfg_token(value)
+        {
+            out.insert((*key).into(), json!(value));
+        }
+    }
+    Value::Object(out)
 }
 
 fn lsfg_project_cpu_boost(raw: Option<&Value>) -> Value {
@@ -660,7 +729,7 @@ fn project_lsfg_state(raw: &Value, appid: u32) -> Option<Value> {
             if item.get("app_id").and_then(Value::as_u64) != Some(u64::from(appid)) { return None; }
             Some(json!({
                 "app_id": appid,
-                "name": item.get("name").and_then(Value::as_str).unwrap_or("").chars().take(128).collect::<String>(),
+                "name": "",
                 "override_lsfg": item.get("override_lsfg").and_then(Value::as_bool).unwrap_or(false),
                 "override_sgsr": item.get("override_sgsr").and_then(Value::as_bool).unwrap_or(false),
                 "override_opt": item.get("override_opt").and_then(Value::as_bool).unwrap_or(false),
@@ -673,7 +742,7 @@ fn project_lsfg_state(raw: &Value, appid: u32) -> Option<Value> {
         .unwrap_or_default();
     Some(json!({
         "app_id": appid,
-        "app_name": raw.get("app_name").and_then(Value::as_str).unwrap_or("").chars().take(128).collect::<String>(),
+        "app_name": "",
         "running_app_id": appid,
         "has_app_override": raw.get("has_app_override").and_then(Value::as_bool).unwrap_or(false),
         "section_overrides": section_overrides,
@@ -743,6 +812,7 @@ fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
         Vec::new()
     };
     let overrides = if has_override { vec![json!(appid.to_string())] } else { Vec::new() };
+    let telemetry = lsfg_live_telemetry(home, appid);
     Some(json!({
         "app_id": appid,
         "app_name": "",
@@ -756,7 +826,7 @@ fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
         "vela_enhancer": json!({}),
         "profile": profile,
         "global_profile": global_profile,
-        "telemetry": lsfg_live_telemetry(home, appid).unwrap_or(Value::Null),
+        "telemetry": lsfg_project_telemetry(telemetry.as_ref(), appid),
         "cpu_boost": json!({"supported": false, "active": false, "boosted_threads": []}),
         "thermal": lsfg_project_thermal(None),
         "system_opt": lsfg_system_snapshot(),
@@ -2362,10 +2432,23 @@ impl GrantState {
             .then_some(permit)
     }
 
+    /// The reviewed install anchor: the live content fingerprint must still be
+    /// the exact fingerprint recorded when the owner's view grant was created
+    /// (and this scope must have been built from that same fingerprint), and
+    /// the revocation epoch snapshot must still equal the store. A changed,
+    /// unknown or revoked package never gets the host snapshot.
+    fn lsfg_live_identity(&self) -> bool {
+        self.bundle.grant_fingerprint().is_some_and(|live| {
+            live == self.fingerprint && self.scope.code_matches(&live)
+        }) && self.scope.policy_epoch() == self.policy_epoch
+    }
+
     /// Wave 50: the host-side LSFG snapshot is only for the verified active
     /// game in a live local view whose default (non-strict) policy epoch is
-    /// present. It never mints a Loader ticket, so there is nothing to spend
-    /// and no side-effectful plugin getter behind it.
+    /// present. `running_appid == viewed_appid == Some(game)` is required: a
+    /// viewed-only (library browsing) id never qualifies. It never mints a
+    /// Loader ticket, so there is nothing to spend and no side-effectful
+    /// plugin getter behind it.
     fn lsfg_snapshot_game(&self, req: &Request, fence: &ContextFence) -> Option<u32> {
         if !matches!(&req.target, RequestTarget::Loader)
             || fence.closed
@@ -2374,7 +2457,10 @@ impl GrantState {
         {
             return None;
         }
-        let game = target_game(fence.target())?;
+        let game = lsfg_active_game(fence.target())?;
+        if !self.lsfg_live_identity() {
+            return None;
+        }
         self.scope
             .lsfg_panel_snapshot_eligible(self.owner, &self.plugin, &req.args, Some(game))
             .then_some(game)
@@ -2385,6 +2471,29 @@ impl GrantState {
             self.bundle.grant_fingerprint().is_some_and(|live| live == self.fingerprint
                 && trusted.is_plugin_session_trusted(&self.scope, &self.plugin, &live, api))
         })
+    }
+}
+
+/// Post-await revalidation for the Wave 50 host snapshot: the view generation
+/// captured before the blocking read must be unchanged and the same request
+/// must still be eligible (owner, running == viewed == game, strict epoch,
+/// live bundle fingerprint and revocation epoch).
+fn lsfg_snapshot_still_current(
+    grant: Option<&GrantState>, req: &Request, fence: &ContextFence, view: &ViewGen,
+    view_at_start: u64, game: u32,
+) -> bool {
+    view.active() == view_at_start
+        && grant.is_some_and(|g| g.lsfg_snapshot_game(req, fence) == Some(game))
+}
+
+/// Decide the reply of one eligible host-snapshot attempt. `Err(())` always
+/// means "reply unavailable" and never "continue to the native confirmation":
+/// for this exact shape the side-effectful plugin getter must not be reachable
+/// through an approved fallback.
+fn lsfg_snapshot_outcome(built: Option<Value>, still_current: bool) -> Result<Value, ()> {
+    match (still_current, built) {
+        (true, Some(value)) => Ok(value),
+        _ => Err(()),
     }
 }
 
@@ -5046,20 +5155,34 @@ async fn serve<'a>(
                                 }
                                 // Wave 50: the default (non-strict) LSFG
                                 // capability reads a host-built, side-effect-free
-                                // snapshot for the confirmed current game. The
-                                // side-effectful plugin getter is never called on
-                                // this path; strict mode and every other shape
-                                // keep the native confirmation below.
+                                // snapshot for the confirmed active game
+                                // (running == viewed). The side-effectful plugin
+                                // getter is never called on this path; strict
+                                // mode and every other shape keep the native
+                                // confirmation below.
                                 if !reviewed_power
                                     && plugin_name == LSFG_PLUGIN
                                     && req.method == "get_panel_state"
                                     && let Some(game) = grants
                                         .as_ref()
                                         .and_then(|g| g.lsfg_snapshot_game(&req, &fence))
-                                    && let Some(value) = tokio::task::spawn_blocking(move || lsfg_snapshot(game))
-                                        .await.ok().flatten()
                                 {
-                                    reply(write, id, Ok(value)).await?;
+                                    let view_at_start = view_gen.active();
+                                    let built = tokio::task::spawn_blocking(move || lsfg_snapshot(game))
+                                        .await.ok().flatten();
+                                    // Re-verify after the await: owner, active
+                                    // game, view generation, revocation epoch
+                                    // and the live bundle fingerprint must all
+                                    // still match. A stale snapshot is never
+                                    // sent and the side-effectful getter is
+                                    // never used as a fallback.
+                                    let still_current = lsfg_snapshot_still_current(
+                                        grants.as_ref(), &req, &fence, &view_gen, view_at_start, game,
+                                    );
+                                    match lsfg_snapshot_outcome(built, still_current) {
+                                        Ok(value) => reply(write, id, Ok(value)).await?,
+                                        Err(()) => reply(write, id, Err(t!("Aurora service unavailable"))).await?,
+                                    }
                                     continue;
                                 }
                                 let Some(pretty)=reviewable(&req.args) else{
@@ -7341,13 +7464,17 @@ mod tests {
         let owner = 76561198077775054u64;
         let game = 553420u32;
         let scope = grants::test_view_scope(&tmp.path().join("config"), owner, &plugin, &fingerprint);
+        // The real store snapshot (not a hand-filled epoch): a fresh scope has
+        // verified absence, which is the default non-strict mode.
+        let live_epoch = scope.policy_epoch();
+        assert_eq!(live_epoch, Some(None), "fresh store must be the live default policy epoch");
         let info = json!({"runtime": {"running": true}, "viewedAppId": game, "game": {"appid": game}});
         let fence = ContextFence::with_owner(&info, Some(owner));
         let view = ViewGen::new();
         let bundle = Arc::new(bundle);
         let grant = GrantState {
             owner, plugin: plugin.clone(), bundle: Arc::clone(&bundle), fingerprint: fingerprint.clone(),
-            scope: scope.clone(), policy_epoch: Some(Some(1)),
+            scope: scope.clone(), policy_epoch: live_epoch,
         };
         let strict = GrantState { policy_epoch: None, ..grant.clone() };
         let get = Request { id: 1, method: "get_panel_state".into(), args: vec![json!(game)], target: RequestTarget::Loader };
@@ -7368,55 +7495,161 @@ mod tests {
         assert_eq!(grant.lsfg_snapshot_game(&get, &fence), Some(game));
         assert!(grant.policy_action(&get, &fence, &view).is_none());
         for args in [vec![json!(0)], vec![json!(game + 1)], vec![], vec![json!(game), json!(game)]] {
-            let req = req("get_panel_state", args);
-            assert_eq!(grant.lsfg_snapshot_game(&req, &fence), None);
+            let r = req("get_panel_state", args);
+            assert_eq!(grant.lsfg_snapshot_game(&r, &fence), None);
         }
         // Strict mode withholds the policy epoch: no snapshot and no action.
         assert_eq!(strict.lsfg_snapshot_game(&get, &fence), None);
-        assert!(strict.policy_action(&set, &fence, &view).is_none());
-        assert!(strict.policy_action(&update, &fence, &view).is_none());
-        // The action ties are the two exact setter shapes only.
-        let permit = grant.policy_action(&set, &fence, &view).expect("set permit");
-        assert!(permit.revalidate());
-        assert!(grant.policy_action(&update, &fence, &view).is_some());
-        let bad = [
-            req("set_section_override", vec![json!(game), json!("lsfg"), json!(false), json!(game)]),
-            req("set_section_override", vec![json!(game + 1), json!("lsfg"), json!(true), json!(game + 1)]),
-            req("set_section_override", vec![json!(game), json!("lsfg"), json!(true), json!(game + 1)]),
-            req("set_section_override", vec![json!(0), json!("lsfg"), json!(true), json!(0)]),
-            req("update_settings", vec![json!(game), json!({"fg_enabled": false}), json!(true), json!("lsfg"), json!(game)]),
-            req("update_settings", vec![json!(game), json!({"fg_enabled": false, "multiplier": 3}), json!(false), json!("lsfg"), json!(game)]),
-            req("update_settings", vec![json!(game), json!({"dll_path": "/tmp/x.dll"}), json!(false), json!("lsfg"), json!(game)]),
-            req("update_settings", vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("sgsr"), json!(game)]),
-        ];
-        for req in &bad {
-            assert!(grant.policy_action(req, &fence, &view).is_none(), "{:?}", req.args);
+        assert!(strict.policy_action(&get, &fence, &view).is_none());
+        // With the two auto setters withdrawn, no LSFG method mints a
+        // LocalActionPermit (non-strict included): those stay native reviewed.
+        for request in [&get, &set, &update] {
+            assert!(grant.policy_action(request, &fence, &view).is_none(), "{}", request.method);
+            assert!(strict.policy_action(request, &fence, &view).is_none(), "{}", request.method);
         }
-        // A view generation bump kills the existing permit.
-        view.advance();
-        assert!(!permit.revalidate());
-        assert!(grant.policy_action(&set, &fence, &view).is_some(), "new view mints fresh");
-
-        // Cross-game context, missing game, owner mismatch and a closed fence
+        // running_appid == viewed_appid == Some(game) is required. A
+        // viewed-only (library browsing) id, a running-only id, differing ids
+        // and zero never qualify.
+        for badinfo in [
+            json!({"runtime": {"running": true}, "viewedAppId": game}),
+            json!({"runtime": {"running": true}, "game": {"appid": game}}),
+            json!({"runtime": {"running": true}, "viewedAppId": game, "game": {"appid": game + 1}}),
+            json!({"runtime": {"running": false}, "viewedAppId": game, "game": {"appid": game}}),
+            json!({"runtime": {"running": true}, "viewedAppId": 0, "game": {"appid": 0}}),
+            json!({"runtime": {"running": true}, "viewedAppId": u64::from(u32::MAX) + 5,
+                   "game": {"appid": u64::from(u32::MAX) + 5}}),
+        ] {
+            let bad = ContextFence::with_owner(&badinfo, Some(owner));
+            assert_eq!(grant.lsfg_snapshot_game(&get, &bad), None, "{badinfo}");
+        }
+        // Owner mismatch, a closed fence and a stale revocation epoch snapshot
         // never inherit the capability.
-        let other_game = ContextFence::with_owner(
-            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game + 1}}), Some(owner));
-        assert_eq!(grant.lsfg_snapshot_game(&get, &other_game), None);
-        assert!(grant.policy_action(&set, &other_game, &view).is_none());
-        let mismatch = ContextFence::with_owner(
-            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game}}), Some(owner));
-        assert_eq!(grant.lsfg_snapshot_game(&get, &mismatch), None);
-        let idle = ContextFence::with_owner(&json!({"runtime": {"running": false}}), Some(owner));
-        assert_eq!(grant.lsfg_snapshot_game(&get, &idle), None);
         let other_owner = ContextFence::with_owner(&info, Some(owner + 1));
         assert_eq!(grant.lsfg_snapshot_game(&get, &other_owner), None);
-        assert!(grant.policy_action(&set, &other_owner, &view).is_none());
         let mut closed = ContextFence::with_owner(&info, Some(owner));
         closed.closed = true;
         assert_eq!(grant.lsfg_snapshot_game(&get, &closed), None);
-        assert!(grant.policy_action(&set, &closed, &view).is_none());
+        let wrong_owner = GrantState { owner: owner + 1, ..grant.clone() };
+        assert_eq!(wrong_owner.lsfg_snapshot_game(&get, &fence), None);
+        let wrong_epoch = GrantState { policy_epoch: Some(Some(12345)), ..grant.clone() };
+        assert_eq!(wrong_epoch.lsfg_snapshot_game(&get, &fence), None);
         // The old explicit-review classification remains in place.
         assert!(standard::HostSafetyPolicy::is_non_readonly_getter(LSFG_PLUGIN, "get_panel_state"));
         assert_eq!(standard::HostSafetyPolicy::session_access(LSFG_PLUGIN, "get_panel_state", &[json!(game)], true), Access::Confirm);
+    }
+
+    #[test]
+    fn wave50_lsfg_snapshot_revalidates_after_await() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let (mut plugin, bundle) = super::super::super::bundle::fixture_install(
+            &home, LSFG_PLUGIN, "1.0.4-motion862.research.2", true,
+        ).unwrap();
+        plugin.status = super::super::super::inventory::Status::Loaded;
+        plugin.loaded_version = Some("1.0.4-motion862.research.2".into());
+        let fingerprint = bundle.grant_fingerprint().unwrap();
+        let owner = 76561198077775054u64;
+        let game = 553420u32;
+        let scope = grants::test_view_scope(&tmp.path().join("config"), owner, &plugin, &fingerprint);
+        let info = json!({"runtime": {"running": true}, "viewedAppId": game, "game": {"appid": game}});
+        let fence = ContextFence::with_owner(&info, Some(owner));
+        let view = ViewGen::new();
+        let bundle = Arc::new(bundle);
+        let grant = GrantState {
+            owner, plugin: plugin.clone(), bundle: Arc::clone(&bundle), fingerprint: fingerprint.clone(),
+            scope: scope.clone(), policy_epoch: scope.policy_epoch(),
+        };
+        let get = Request { id: 1, method: "get_panel_state".into(), args: vec![json!(game)], target: RequestTarget::Loader };
+        let at_start = view.active();
+        assert!(lsfg_snapshot_still_current(Some(&grant), &get, &fence, &view, at_start, game));
+        assert!(lsfg_snapshot_outcome(Some(json!({"ok": true})), true).is_ok());
+        // No snapshot (missing/old global, unreadable) and every stale result
+        // are unavailable, never a signal to fall through to the native path.
+        assert!(lsfg_snapshot_outcome(None, true).is_err());
+        assert!(lsfg_snapshot_outcome(Some(json!({"ok": true})), false).is_err());
+
+        // 1) view generation changed (view closed/reopened during the read).
+        view.advance();
+        assert!(!lsfg_snapshot_still_current(Some(&grant), &get, &fence, &view, at_start, game));
+        assert!(lsfg_snapshot_still_current(Some(&grant), &get, &fence, &view, view.active(), game));
+        // 2) game switch: another running game, or browsing a different game.
+        let switched = ContextFence::with_owner(
+            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game + 1}}), Some(owner));
+        assert!(!lsfg_snapshot_still_current(Some(&grant), &get, &switched, &view, view.active(), game));
+        let browsed = ContextFence::with_owner(
+            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game}}), Some(owner));
+        assert!(!lsfg_snapshot_still_current(Some(&grant), &get, &browsed, &view, view.active(), game));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &switched), None);
+        // 3) owner mismatch.
+        let other_owner = ContextFence::with_owner(&info, Some(owner + 1));
+        assert!(!lsfg_snapshot_still_current(Some(&grant), &get, &other_owner, &view, view.active(), game));
+        // 4) revocation epoch bump, observed in the store after the await.
+        let bumped = scope.epoch().unwrap();
+        assert_eq!(scope.policy_epoch(), Some(Some(bumped)));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &fence), None);
+        assert!(!lsfg_snapshot_still_current(Some(&grant), &get, &fence, &view, view.active(), game));
+        // A fresh grant that carries the new epoch is checked again normally.
+        let regrant = GrantState { policy_epoch: Some(Some(bumped)), ..grant.clone() };
+        assert_eq!(regrant.lsfg_snapshot_game(&get, &fence), Some(game));
+        // 5) a changed bundle invalidates the reviewed install fingerprint
+        // anchor that the owner's view consent recorded.
+        fs::write(home.join("homebrew/plugins/lsfg-vk-+-sgsr/dist/index.js"), b"export default 2;").unwrap();
+        assert_eq!(bundle.grant_fingerprint(), None);
+        assert_eq!(regrant.lsfg_snapshot_game(&get, &fence), None);
+        assert!(!lsfg_snapshot_still_current(Some(&regrant), &get, &fence, &view, view.active(), game));
+    }
+
+    #[test]
+    fn wave50_lsfg_telemetry_is_field_whitelisted() {
+        let game = 553420u32;
+        let good = json!({
+            "app_id": "553420", "native_fps": 60.5, "output_fps": 121.0, "multiplier": 2,
+            "sgsr_sharpness": 1.5, "native_frametime_ms": 16.5, "output_frametime_ms": 8.2,
+            "output_frametime_p95_ms": 9.1, "present_latency_ms": 20, "output_width": 1920,
+            "output_height": 1080, "post_fg_width": 1920, "post_fg_height": 1080,
+            "render_width": 1280, "render_height": 720, "r31_tail_admissions": 5,
+            "r31_tail_requested": 6, "fg_active": true, "sgsr_active": false,
+            "low_latency_pacing_active": false, "lsfg_fp16_active": true,
+            "panel_divisor_pacing_active": false, "passthrough_active": false,
+            "phase_fifo_active": true, "sgsr_fp16_active": false, "vela_detected": false,
+            "vela_yielded_sgsr": false, "fg_backend": "odin", "skip_reason": "native_res",
+            "odin_model": "cunny", "odin_paired_4x_reason": "none",
+            "odin_batch_4x_reason": "none", "r20_fusion_route": "inactive",
+            "r22_fusion_route": "inactive",
+            "name": "Other Game", "game_name": "Other Game", "dll_path": "/tmp/x.dll",
+            "nested": {"name": "leak"}, "flag_string": "x", "native_fps_bad": 1
+        });
+        let out = lsfg_project_telemetry(Some(&good), game);
+        assert_eq!(out["app_id"], json!(game));
+        assert_eq!(out["native_fps"], json!(60.5));
+        assert_eq!(out["fg_active"], json!(true));
+        assert_eq!(out["fg_backend"], json!("odin"));
+        assert_eq!(out["output_width"], json!(1920));
+        let s = serde_json::to_string(&out).unwrap();
+        for needle in ["Other Game", "dll_path", "nested", "flag_string", "native_fps_bad", "game_name"] {
+            assert!(!s.contains(needle), "{needle} leaked: {s}");
+        }
+        assert!(out.get("name").is_none());
+        // Strict app id: missing, mismatched, zero or odd shapes -> null.
+        for raw in [json!({}), json!({"app_id": "999999"}), json!({"app_id": game + 1}),
+                    json!({"app_id": null}), json!({"app_id": " 553420"}), json!({"app_id": "553420.0"}),
+                    json!({"app_id": 0})] {
+            assert_eq!(lsfg_project_telemetry(Some(&raw), game), Value::Null, "{raw}");
+        }
+        assert_eq!(lsfg_project_telemetry(None, game), Value::Null);
+        // Numeric app id is fine; bad field values are dropped field by field.
+        let mixed = json!({"app_id": game, "native_fps": "60", "output_fps": 1e308,
+                           "fg_active": 1, "fg_backend": "has space", "sgsr_sharpness": null,
+                           "output_width": 1920});
+        let out = lsfg_project_telemetry(Some(&mixed), game);
+        assert_eq!(out["app_id"], json!(game));
+        assert_eq!(out["output_width"], json!(1920));
+        assert!(out.get("native_fps").is_none());
+        assert!(out.get("output_fps").is_none());
+        assert!(out.get("fg_active").is_none());
+        assert!(out.get("fg_backend").is_none());
+        assert!(out.get("sgsr_sharpness").is_none());
     }
 }
