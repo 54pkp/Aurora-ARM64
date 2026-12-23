@@ -2925,11 +2925,15 @@ fn draw_panel(
     ));
     // A retired touch can no longer click its old cap, but a simultaneous
     // RT must not confirm a replacement draft under that same stale gesture.
-    let retired_game_touch = state.game_layer_back_cancels() && state.ignore_pointer_release
-        && !pressed && (down || released);
+    // egui may batch an old release and fresh press into one UI frame.
+    // A new press alone clears the fence; a mixed frame does not prove
+    // the old release belongs to the new owner. Retire both conservatively.
+    let game_layer = state.game_layer_back_cancels();
+    let stale_pointer = state.ignore_pointer_release && (!pressed || (game_layer && released));
+    let retired_game_touch = game_layer && stale_pointer && (down || released);
     if state.ignore_pointer_release {
-        state.ignore_pointer_release = down && !pressed;
-        if !pressed {
+        state.ignore_pointer_release = down && stale_pointer;
+        if stale_pointer {
             pointer_down_cap = None;
             if let Some((id, _)) = op_triggered && ui.ctx().read_response(id).is_some_and(|r| r.clicked()) {
                 op_triggered = None;
@@ -2939,13 +2943,18 @@ fn draw_panel(
     // Remember only an actual current, armed Cancel capture, after the
     // stale-pointer fence above. If a drag ends outside the cap, suppress
     // competing actions through that release without inventing a Cancel click.
-    let game_cancel_down = state.game_layer_back_cancels() && pointer_down_cap.is_some_and(|id| {
+    let game_cancel_down = game_layer && pointer_down_cap.is_some_and(|id| {
         caps.iter().any(|cap| cap.id == id && matches!(cap.op,
             KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)))
     });
-    let game_cancel_gesture = state.game_layer_back_cancels() && (game_cancel_down
-        || (!pressed && state.game_cancel_pointer_pending && (down || released)));
-    state.game_cancel_pointer_pending = game_cancel_gesture && down && !released;
+    let previous_cancel = state.game_cancel_pointer_pending;
+    // The previous gesture's release remains exclusive even if a new
+    // touch also begins in this frame. Carry only the new actual Cancel
+    // capture (or a still-held old one) into the next frame.
+    let game_cancel_gesture = game_layer && (game_cancel_down
+        || (previous_cancel && (released || (!pressed && down))));
+    state.game_cancel_pointer_pending = game_layer && down
+        && (game_cancel_down || (previous_cancel && !pressed && !released));
 
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = false;

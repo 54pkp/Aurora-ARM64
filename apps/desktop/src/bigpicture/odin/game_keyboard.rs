@@ -1140,19 +1140,30 @@ mod tests {
 
     fn g11_frame_with_events(
         ctx: &egui::Context, editor: &mut Editor, screen: Rect, now: f64,
-        mut keys: Vec<Press>, events: Vec<egui::Event>,
+        keys: Vec<Press>, events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        g11_frame_observe_pointer(ctx, editor, screen, now, keys, events).0
+    }
+
+    fn g11_frame_observe_pointer(
+        ctx: &egui::Context, editor: &mut Editor, screen: Rect, now: f64,
+        mut keys: Vec<Press>, events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
         let mut raw = egui::RawInput {
             screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
         };
         let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.native_pixels_per_point = Some(1.5);
         viewport.focused = Some(true);
+        let mut mixed = false;
         let mut out = ctx.run_ui(raw, |ui| {
+            // Observe the same InputState the actual editor consumes, even
+            // if egui performs more than one pass of layout.
+            mixed |= ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_released() && i.pointer.primary_down());
             editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
         });
         out.textures_delta.clear();
-        out
+        (out, mixed)
     }
 
     fn w07_g11_draft_and_panel(
@@ -1845,7 +1856,9 @@ mod tests {
     fn g11_reactivated_field_rejects_old_cancel_touch_release() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for (skin, floating) in ActiveSkin::ALL.into_iter().flat_map(|skin| [false, true].map(|floating| (skin, floating))) {
+        for (skin, floating, re_press) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
+            [false, true].into_iter().flat_map(move |floating| [false, true].map(|re_press| (skin, floating, re_press)))
+        }) {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_active_skin"), skin);
@@ -1888,14 +1901,30 @@ mod tests {
             w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![Press::Rt]);
             assert_eq!(ed.draft, "n");
             assert!(ed.take_submission().is_none());
-            g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], g11_touch(cancel, false));
+            let outside = pos2(2.0, 2.0);
+            let mut events = g11_touch(cancel, false);
+            if re_press {
+                events.extend(g11_touch(outside, true));
+            }
+            let (_, mixed) = g11_frame_observe_pointer(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], events);
+            if re_press {
+                assert!(mixed);
+            }
             assert_eq!(ed.draft, "n");
             assert_eq!(ed.label(), Some("text-ready"));
             if let Some(key) = &key {
                 assert!(ed.matches_steamworks_request(key));
             }
             assert!(ed.take_submission().is_none());
-            w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![Press::B, Press::Rt]);
+            if re_press {
+                // The ambiguous fresh press remained retired, including
+                // its later release. Only the explicit Back below closes.
+                g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![Press::Rt], g11_touch(outside, false));
+                assert_eq!(ed.draft, "n");
+                assert_eq!(ed.label(), Some("text-ready"));
+                assert!(ed.take_submission().is_none());
+            }
+            w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::B, Press::Rt]);
             let result = ed.take_submission();
             if let Some(key) = key {
                 let res = result.expect("one explicit Back after reactivation");
@@ -1915,7 +1944,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         for skin in ActiveSkin::ALL {
-            for kind in [None, Some(false), Some(true)] {
+            for (kind, re_press) in [None, Some(false), Some(true)].into_iter().flat_map(|kind| [false, true].map(|again| (kind, again))) {
                 let ctx = egui::Context::default();
                 ctx.data_mut(|d| {
                     d.insert_temp(Id::unique("aurora_active_skin"), skin);
@@ -1955,12 +1984,25 @@ mod tests {
                 g11_frame_with_events(&ctx, &mut ed, screen, 1.6, vec![Press::Rt], vec![egui::Event::PointerMoved(outside)]);
                 assert!(!ed.closed && ed.take_submission().is_none());
                 assert_eq!(ed.draft, draft);
-                g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], g11_touch(outside, false));
+                let mut events = g11_touch(outside, false);
+                if re_press {
+                    events.extend(g11_touch(outside, true));
+                }
+                let (_, mixed) = g11_frame_observe_pointer(&ctx, &mut ed, screen, 1.8, vec![Press::Rt], events);
+                if re_press {
+                    assert!(mixed);
+                }
                 assert!(!ed.closed && ed.take_submission().is_none());
                 assert_eq!(ed.draft, draft);
                 // The drag exited the cap; there was no Cancel click.
                 // A new turn of RT can still make an explicit confirmation.
-                w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![]);
+                if re_press {
+                    g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![], g11_touch(outside, false));
+                } else {
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![]);
+                }
+                assert!(!ed.closed && ed.take_submission().is_none());
+                assert_eq!(ed.draft, draft);
                 w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::Rt]);
                 let res = ed.take_submission().expect("fresh RT can confirm the unchanged draft");
                 assert!(res.virtual_keyboard_commit.is_none());
