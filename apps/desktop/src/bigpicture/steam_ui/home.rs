@@ -4138,6 +4138,44 @@ mod tests {
     }
 
     #[test]
+    fn tb0_home_portrait_selects_density_without_a_wide_fallback() {
+        let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(1);
+        card.app_id = 983_705;
+        let catalog = [("standard/library_capsule.jpg", false), ("dense/library_capsule.jpg", true)].map(
+            |(path, double_density)| art::CatalogPath {
+                language: String::new(), path: path.into(), double_density, store_asset_mtime: None,
+            },
+        );
+        art::replace_catalog(std::iter::once((card.app_id, catalog.as_slice())), || "english");
+        let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0, 324.0));
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        for (dpr, high, first) in [(1.0, false, "/standard/library_capsule.jpg"), (2.0, true, "/dense/library_capsule.jpg")] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut fixture = W24PortraitLoader::new(card.app_id, 2);
+            fixture.portrait = art::capsule_for_locale(card.app_id, lang, high);
+            let candidates = art::candidate_urls(&fixture.portrait).unwrap();
+            assert!(candidates[0].ends_with(first));
+            assert!(candidates.iter().all(|url| !url.contains("/header") && !url.contains("/library_hero")));
+            let loader = Arc::new(fixture);
+            ctx.add_texture_loader(loader.clone());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                paint_carousel_game_capsule(ui, rect, &card, HomeCapsuleArt::OdinPortrait,
+                    &hit, SpCapsuleStyle::default(), 1.0);
+            });
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+                url == loader.portrait.as_str() && cover));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == card.title)));
+        }
+    }
+
+    #[test]
     fn tb0_home_portrait_painter_uses_current_owner_without_wide_fallback() {
         use std::time::{Duration, Instant};
 

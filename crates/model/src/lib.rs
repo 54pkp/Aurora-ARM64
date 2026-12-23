@@ -3237,7 +3237,9 @@ pub mod art {
     use std::sync::RwLock;
 
     const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
-    const SLOTS: [&str; 4] = ["header.jpg", "library_600x900.jpg", "library_hero.jpg", "logo.png"];
+    const PORTRAIT: &str = "library_600x900.jpg";
+    const SLOTS: [&str; 4] = ["header.jpg", PORTRAIT, "library_hero.jpg", "logo.png"];
+    pub const PORTRAIT_STEMS: &[&str] = &["library_600x900", "library_capsule", "game_capsule"];
     // A client-side query, stripped by the image loader. Including the selected
     // language and the complete candidate chain also keys sized/texture caches.
     const ART_QUERY: &str = "?aurora_art=";
@@ -3247,6 +3249,9 @@ pub mod art {
         /// Steam language token, or empty for an explicit default.
         pub language: String,
         pub path: String,
+        /// PICS image2x can declare a higher-density image with the same basename.
+        #[serde(default)]
+        pub double_density: bool,
         /// Steam's version for store asset URLs, not a local-cache path segment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub store_asset_mtime: Option<u64>,
@@ -3256,7 +3261,7 @@ pub mod art {
         Direct(String),
         Localized {
             language: fn() -> &'static str,
-            paths: Vec<(String, String)>,
+            paths: Vec<CatalogPath>,
             store_asset_mtime: Option<u64>,
         },
     }
@@ -3265,33 +3270,55 @@ pub mod art {
 
     /// Canonical filename used by the existing renderer for localized art.
     pub fn slot(file: &str) -> &str {
-        let Some((stem, ext)) = file.rsplit_once('.') else { return file };
-        // These are raster formats the local artwork cache also understands.
-        // Canonical slots describe the image's purpose, not its encoding.
-        if !matches!(ext, "jpg" | "jpeg" | "png" | "webp") { return file; }
-        for (base, key) in [
-            ("library_600x900", "library_600x900.jpg"), ("library_capsule", "library_600x900.jpg"),
-            ("library_header", "header.jpg"), ("header", "header.jpg"),
-            ("library_hero", "library_hero.jpg"), ("logo", "logo.png"),
-            ("library_logo", "logo.png"),
-        ] {
-            let variant = stem.strip_prefix(base).and_then(|s| s.strip_prefix('_'));
-            if stem == base || variant.is_some_and(|v| v.split('_').all(|part| {
-                part == "2x" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()))
-            })) { return key; }
-        }
-        file
+        slot_variant(file).map_or(file, |(role, _)| role)
     }
 
-    pub fn catalog_slot(path: &str) -> Option<&'static str> {
+    fn slot_variant(file: &str) -> Option<(&'static str, bool)> {
+        let (stem, ext) = file.rsplit_once('.')?;
+        if !["jpg", "jpeg", "png", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+            return None;
+        }
+        PORTRAIT_STEMS.iter().copied().map(|base| (base, PORTRAIT)).chain([
+            ("library_header", "header.jpg"), ("header", "header.jpg"),
+            ("library_hero", "library_hero.jpg"),
+            ("library_logo", "logo.png"), ("logo", "logo.png"),
+        ]).find_map(|(base, role)| {
+            let suffix = stem.strip_prefix(base)?;
+            if suffix.is_empty() { return Some((role, false)); }
+            let suffix = suffix.strip_prefix('_')?;
+            if suffix == "2x" { return Some((role, true)); }
+            let leading = suffix.strip_prefix("2x_");
+            let trailing = suffix.strip_suffix("_2x");
+            if leading.is_some() && trailing.is_some() { return None; }
+            let locale = leading.or(trailing).unwrap_or(suffix);
+            let mut parts = locale.split(['_', '-']);
+            let language = parts.next()?;
+            // Steam provides hero_blur as a separate slot, not a language of
+            // the clear Hero. Don't let a declared/cache path conflate them.
+            if role == "library_hero.jpg" && language.eq_ignore_ascii_case("blur") {
+                return None;
+            }
+            (locale.len() <= 32 && !language.is_empty()
+                && language.bytes().all(|b| b.is_ascii_alphabetic())
+                && parts.all(|part| !part.is_empty()
+                    && (part.bytes().all(|b| b.is_ascii_alphabetic())
+                        || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))))
+                .then_some((role, leading.is_some() || trailing.is_some()))
+        })
+    }
+
+    fn catalog_variant(path: &str) -> Option<(&'static str, bool)> {
         if path.len() > 512 || !path.split('/').all(|p| {
             !p.is_empty() && p != "." && p != ".."
                 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         }) {
             return None;
         }
-        let file = slot(path.rsplit('/').next()?);
-        SLOTS.into_iter().find(|&candidate| candidate == file)
+        slot_variant(path.rsplit('/').next()?)
+    }
+
+    pub fn catalog_slot(path: &str) -> Option<&'static str> {
+        catalog_variant(path).map(|(role, _)| role)
     }
 
     fn valid_language(language: &str) -> bool {
@@ -3318,54 +3345,68 @@ pub mod art {
                     map.remove(&(id, file));
                 }
                 for entry in paths {
-                    let CatalogPath { language: locale, path, store_asset_mtime } = entry;
-                    if (!locale.is_empty() && !valid_language(locale)) || path.is_empty() {
-                        continue;
-                    }
-                    let Some(file) = catalog_slot(path) else { continue };
-                    let entry = map.entry((id, file)).or_insert_with(|| SlotPaths::Localized {
+                    let CatalogPath { language: locale, path, store_asset_mtime, .. } = entry;
+                    if !locale.is_empty() && !valid_language(locale) { continue; }
+                    let Some((file, filename_2x)) = catalog_variant(path) else { continue };
+                    let slot = map.entry((id, file)).or_insert_with(|| SlotPaths::Localized {
                         language,
                         paths: Vec::new(),
                         store_asset_mtime: (*store_asset_mtime).filter(|mtime| *mtime != 0),
                     });
-                    if let SlotPaths::Localized { paths, .. } = entry
-                        && !paths.iter().any(|(key, existing)| key == locale && existing == path)
-                        && paths.iter().filter(|(key, _)| key == locale).count() < 2
-                    {
-                        paths.push((locale.clone(), path.clone()));
+                    let SlotPaths::Localized { paths, .. } = slot else { continue };
+                    let double_density = entry.double_density || filename_2x;
+                    let mut same_locale = paths.iter().enumerate().filter(|(_, p)| p.language == *locale);
+                    if same_locale.clone().any(|(_, p)| p.path == *path) { continue; }
+                    if let (Some((_, first)), Some((second_idx, second))) = (same_locale.next(), same_locale.next()) {
+                        // Keep the existing two-path limit, but do not allow
+                        // two ordinary aliases to crowd out a declared 2×.
+                        if first.double_density == double_density || second.double_density == double_density {
+                            continue;
+                        }
+                        paths.remove(second_idx);
                     }
+                    paths.push(CatalogPath { double_density, ..entry.clone() });
                 }
             }
         }
     }
 
-    fn grouped_paths<'a>(language: &str, paths: &'a [(String, String)]) -> [Vec<&'a str>; 3] {
+    fn grouped_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> [Vec<&'a str>; 3] {
         let mut seen = Vec::new();
         [language, "english", ""].map(|locale| {
             let mut group = Vec::new();
-            for (_, path) in paths.iter().filter(|(key, _)| key == locale) {
-                let path = path.as_str();
-                if !seen.contains(&path) {
-                    seen.push(path);
-                    group.push(path);
+            for density in [prefer_2x, !prefer_2x] {
+                for entry in paths.iter().filter(|p| p.language == locale && p.double_density == density) {
+                    let path = entry.path.as_str();
+                    if !seen.contains(&path) {
+                        seen.push(path);
+                        group.push(path);
+                    }
                 }
             }
             group
         })
     }
 
-    fn preferred_paths<'a>(language: &str, paths: &'a [(String, String)]) -> Vec<&'a str> {
-        grouped_paths(language, paths).into_iter().flatten().collect()
+    fn preferred_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> Vec<&'a str> {
+        grouped_paths(language, paths, prefer_2x).into_iter().flatten().collect()
     }
 
-    /// The same validated per-app catalog paths as the CDN resolver, grouped
-    /// as current, English, and default so each local tier can try its names
-    /// before moving on to the next locale.
+    /// The validated local-cache paths grouped by current, English, and default.
     pub fn catalog_paths_by_locale(id: AppId, file: &'static str, locale: &str) -> [Vec<String>; 3] {
+        paths_by_locale(id, file, locale, false)
+    }
+
+    /// Order density within each locale, never an English 2× ahead of a current-locale 1×.
+    pub fn portrait_paths_by_locale(id: AppId, locale: &str, prefer_2x: bool) -> [Vec<String>; 3] {
+        paths_by_locale(id, PORTRAIT, locale, prefer_2x)
+    }
+
+    fn paths_by_locale(id: AppId, file: &'static str, locale: &str, prefer_2x: bool) -> [Vec<String>; 3] {
         PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some([Vec::new(), Vec::new(), vec![path.clone()]]),
             SlotPaths::Localized { paths, .. } => {
-                Some(grouped_paths(locale, paths).map(|group| group.into_iter().map(str::to_owned).collect()))
+                Some(grouped_paths(locale, paths, prefer_2x).map(|group| group.into_iter().map(str::to_owned).collect()))
             }
         }).unwrap_or_default()
     }
@@ -3375,16 +3416,16 @@ pub mod art {
         PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some(vec![path.clone()]),
             SlotPaths::Localized { language, paths, .. } => {
-                Some(preferred_paths(language(), paths).into_iter().map(str::to_owned).collect())
+                Some(preferred_paths(language(), paths, false).into_iter().map(str::to_owned).collect())
             }
         }).unwrap_or_default()
     }
 
     fn localized_request(
-        id: AppId, language: &str, paths: &[(String, String)], store_asset_mtime: Option<u64>,
+        id: AppId, language: &str, paths: &[CatalogPath], store_asset_mtime: Option<u64>, prefer_2x: bool,
     ) -> Option<String> {
         if id == 0 || !valid_language(language) { return None; }
-        let candidates = preferred_paths(language, paths);
+        let candidates = preferred_paths(language, paths, prefer_2x);
         let (first, fallbacks) = candidates.split_first()?;
         let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{language}");
         for path in fallbacks {
@@ -3447,10 +3488,14 @@ pub mod art {
     }
 
     fn url(id: AppId, file: &'static str) -> String {
+        url_with_locale(id, file, None, false)
+    }
+
+    fn url_with_locale(id: AppId, file: &'static str, locale: Option<&str>, prefer_2x: bool) -> String {
         let known = PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some(format!("{ASSETS}/{id}/{path}")),
             SlotPaths::Localized { language, paths, store_asset_mtime } => {
-                localized_request(id, language(), paths, *store_asset_mtime)
+                localized_request(id, locale.unwrap_or_else(|| language()), paths, *store_asset_mtime, prefer_2x)
             },
         });
         known.unwrap_or_else(|| format!("{CDN}/{id}/{file}"))
@@ -3459,21 +3504,33 @@ pub mod art {
     pub fn header(id: AppId) -> String {
         url(id, "header.jpg")
     }
-    pub fn capsule(id: AppId) -> String {
-        let selected = url(id, "library_600x900.jpg");
+    fn capsule_request(id: AppId, locale: Option<&str>, prefer_2x: bool) -> String {
+        let selected = url_with_locale(id, PORTRAIT, locale, prefer_2x);
         if id != 0 && selected.starts_with(CDN) {
             // No declared override: modern capsule, classic capsule, then
             // the two pregenerated portrait variants.
-            format!("{ASSETS}/{id}/library_600x900.jpg{ART_QUERY}default")
+            format!("{ASSETS}/{id}/{PORTRAIT}{ART_QUERY}default")
         } else {
             selected
         }
+    }
+
+    pub fn capsule(id: AppId) -> String {
+        capsule_request(id, None, false)
+    }
+
+    pub fn capsule_for_locale(id: AppId, locale: &str, prefer_2x: bool) -> String {
+        capsule_request(id, Some(locale), prefer_2x)
     }
     pub fn portrait_fallback(id: AppId) -> String {
         format!("{ASSETS}/{id}/portrait.png?v=2")
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")
+    }
+
+    pub fn hero_for_locale(id: AppId, locale: &str) -> String {
+        url_with_locale(id, "library_hero.jpg", Some(locale), false)
     }
     pub fn logo(id: AppId) -> String {
         url(id, "logo.png")

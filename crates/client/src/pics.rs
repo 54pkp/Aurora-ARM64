@@ -22,7 +22,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 12;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 14;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -93,7 +93,8 @@ impl Gaps {
 // platform-specific entries and the PICS change number for incrementals.
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
     if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4,
-        PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8, PREVIOUS_PARSE_VERSION + 10]
+        PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8, PREVIOUS_PARSE_VERSION + 10,
+        PREVIOUS_PARSE_VERSION + 12]
         .contains(&cache.parse_version) {
         // Reuse known packages, but refresh older app-info projections (such
         // as single-language artwork) once for this account.
@@ -574,7 +575,8 @@ fn parse_localized_app(id: AppId, text: &str, language: &str) -> Option<OwnedApp
         supported_languages: crate::game_language::declared(common),
         branches: parse_branches(info),
         cloud: parse_cloud(info),
-        store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
+        store_assets: !artwork.is_empty() || common.obj("header_image").is_some()
+            || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
         art: legacy_art,
         artwork,
         logo_anchor: parse_library_logo_anchor(common),
@@ -613,15 +615,20 @@ fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnch
 /// whichever translation happened to appear first in PICS.
 fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
     use model::art::{CatalogPath, catalog_slot};
-    fn collect(image: &vdf::Value, file: &str, store_asset_mtime: Option<u64>, out: &mut Vec<CatalogPath>) {
+    fn collect(
+        image: &vdf::Value, file: &str, store_asset_mtime: Option<u64>, double_density: bool,
+        out: &mut Vec<CatalogPath>,
+    ) {
         let mut add = |language: &str, path: &str| {
             if catalog_slot(path) == Some(file) {
-                out.push(CatalogPath { language: language.into(), path: path.into(), store_asset_mtime });
+                out.push(CatalogPath { language: language.into(), path: path.into(), double_density, store_asset_mtime });
             }
         };
         if let Some(path) = image.as_str() {
             add("", path);
         } else if let Some(locales) = image.as_obj() {
+            // Prefer a platform key over an alternate spelling in the same source.
+            let mut aliases = Vec::new();
             for (key, value) in locales.iter() {
                 let Some(path) = value.as_str() else { continue };
                 let locale = key.to_ascii_lowercase();
@@ -629,31 +636,39 @@ fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
                     add("", path);
                 } else if crate::game_language::platform_key(&locale) {
                     add(&locale, path);
+                } else if let Some(token) = crate::game_language::canonical_token(&locale)
+                    && crate::game_language::platform_key(&token)
+                {
+                    aliases.push((token, path));
                 }
             }
+            for (token, path) in aliases { add(&token, path); }
         }
     }
     let mut paths = Vec::new();
     let store_asset_mtime = common.u64("store_asset_mtime").filter(|mtime| *mtime != 0);
     if let Some(header) = common.get("header_image") {
-        collect(header, "header.jpg", store_asset_mtime, &mut paths);
+        collect(header, "header.jpg", store_asset_mtime, false, &mut paths);
     }
     for key in ["library_assets_full", "library_assets"] {
         let Some(assets) = common.obj(key) else { continue };
         for (asset, file) in [
             ("library_header", "header.jpg"),
             ("library_capsule", "library_600x900.jpg"),
+            ("game_capsule", "library_600x900.jpg"),
             ("library_hero", "library_hero.jpg"),
             ("library_logo", "logo.png"),
         ] {
             if let Some(value) = assets.get(asset) {
                 let low = value.get("image");
-                let high = value.get("image2x");
+                let high = value.get("image2x").or_else(|| value.get("image_2x"));
                 if low.is_none() && high.is_none() {
-                    collect(value, file, store_asset_mtime, &mut paths);
+                    collect(value, file, store_asset_mtime, false, &mut paths);
                 } else {
-                    for image in [low, high].into_iter().flatten() {
-                        collect(image, file, store_asset_mtime, &mut paths);
+                    for (image, dense) in [(low, false), (high, true)] {
+                        if let Some(image) = image {
+                            collect(image, file, store_asset_mtime, dense, &mut paths);
+                        }
                     }
                 }
             }
@@ -1116,6 +1131,70 @@ mod tests {
         assert_eq!(migrated.change_number, 42);
         assert!(migrated.matches_language("english"));
         assert!(!migrated.matches_language("schinese"));
+    }
+
+    #[test]
+    fn artwork_density_keeps_pics_metadata_and_rejects_clear_hero_blur_aliasing() {
+        // Metadata fixture: names reflect the recorded slot shapes, not claims
+        // that this account possesses these game images at a given density.
+        let text = r#""appinfo" { "common" { "name" "Density fixture" "type" "Game"
+            "store_asset_mtime" "1234567"
+            "library_assets_full" {
+                "library_capsule" {
+                    "image" {
+                        "zh-CN" "alias/library_capsule_zh-cn.jpg"
+                        "schinese" "zh/library_capsule_schinese.jpg"
+                        "english" "en/library_capsule.jpg"
+                        "tchinese" "tw/library_capsule.jpg"
+                    }
+                    "image_2x" {
+                        "zh-Hans" "dense/library_capsule.jpg"
+                        "english" "en/library_capsule_2x.jpg"
+                    }
+                }
+                "library_hero" { "image" {
+                    "schinese" "wrong/library_hero_blur.jpg"
+                    "english" "en/library_hero.jpg"
+                } }
+            }
+        } }"#;
+        let id = 4_001_770_015;
+        let app = super::parse_localized_app(id, text, "schinese").unwrap();
+        assert!(app.store_assets);
+        assert!(app.artwork.iter().all(|p| !p.path.contains("hero_blur")));
+        let round_trip: model::OwnedApp =
+            serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
+        assert!(round_trip.artwork.iter().any(|p| p.language == "schinese"
+            && p.double_density && p.path == "dense/library_capsule.jpg"));
+        let art = &round_trip.artwork;
+        let contract = model::art::catalog_slot;
+        assert_eq!(contract("hash/game_capsule_2x_schinese.PNG"), Some("library_600x900.jpg"));
+        assert_eq!(contract("hash/game_capsule_schinese_2x_2x.jpg"), None);
+        assert_eq!(contract("hash/library_hero_blur_schinese.jpg"), None);
+        assert_eq!(contract("hash/library_hero_schinese.jpg"), Some("library_hero.jpg"));
+        model::art::replace_catalog(std::iter::once((id, art.as_slice())), || "english");
+        let normal = model::art::capsule_for_locale(id, "schinese", false);
+        let hi = model::art::capsule_for_locale(id, "schinese", true);
+        assert_ne!(normal, hi);
+        assert!(model::art::candidate_urls(&normal).unwrap()[0]
+            .ends_with("/zh/library_capsule_schinese.jpg?t=1234567"));
+        let sources = model::art::candidate_urls(&hi).unwrap();
+        assert!(sources[0].ends_with("/dense/library_capsule.jpg?t=1234567"));
+        assert!(sources[1].ends_with("/zh/library_capsule_schinese.jpg?t=1234567"));
+        assert!(sources[2].ends_with("/en/library_capsule_2x.jpg?t=1234567"));
+        assert!(sources.iter().all(|u| !u.contains("/tw/") && !u.contains("/alias/")));
+        assert_eq!(model::art::portrait_paths_by_locale(id, "schinese", true)[0],
+            ["dense/library_capsule.jpg", "zh/library_capsule_schinese.jpg"]);
+        let hero = model::art::hero_for_locale(id, "schinese");
+        let (slot, candidates) = model::art::candidate_urls_with_slot(&hero).unwrap();
+        assert_eq!(slot, "library_hero.jpg");
+        assert!(candidates[0].ends_with("/en/library_hero.jpg?t=1234567"));
+        assert!(candidates.iter().all(|u| !u.contains("blur") && !u.contains("capsule")));
+        let previous = super::Cache { parse_version: super::PREVIOUS_PARSE_VERSION + 12,
+            apps: vec![app], packages: [(1, vec![id])].into(), ..Default::default() };
+        let migrated = super::compatible_cache(previous).unwrap();
+        assert!(migrated.apps.is_empty());
+        assert_eq!(migrated.packages[&1], [id]);
     }
 
     #[test]

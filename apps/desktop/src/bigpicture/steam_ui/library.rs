@@ -4371,6 +4371,36 @@ mod tests {
                     if t.galley.text() == item.title)), title);
             }
         }
+
+        // Check the high-density URL through the actual gallery painter; the
+        // misleading wide image above remains unavailable to a portrait.
+        let dense_ctx = egui::Context::default();
+        dense_ctx.set_pixels_per_point(2.0);
+        item.app_id = 4_290_129;
+        let catalog = ["standard/library_capsule.jpg", "dense/library_capsule_2x.jpg"].map(|path| art::CatalogPath {
+            language: String::new(), path: path.into(), double_density: false, store_asset_mtime: None,
+        });
+        art::replace_catalog(std::iter::once((item.app_id, catalog.as_slice())), || "english");
+        let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+        let dense = art::capsule_for_locale(item.app_id, lang, true);
+        assert!(art::candidate_urls(&dense).unwrap()[0].ends_with("/dense/library_capsule_2x.jpg"));
+        let loader = Arc::new(Fixture {
+            portrait: dense, header: art::header(item.app_id),
+            phase: AtomicU8::new(1), calls: Mutex::new(Vec::new()),
+        });
+        dense_ctx.add_texture_loader(loader.clone());
+        let mut out = dense_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            let shown = paint_game_capsule(ui, card, &item, &hit,
+                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                SpCapsuleStyle::default(), 1.8);
+            assert_eq!(shown, card);
+        });
+        out.textures_delta.clear();
+        let calls = loader.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+            url == loader.portrait.as_str() && cover));
     }
 
     #[test]
