@@ -211,3 +211,62 @@ Loader call, store/write or successful product evidence is added.
 P06b.02-.06 stay BLOCKED until independent dual live identities, coherent
 descriptor provenance and native assent are established and tested through
 the actual isolated native route.
+
+## Wave52-AF: stock Turnip row root-cause and isolated UI contract
+
+Recorded evidence is QA42 (aurora.wave53, P06b.02-.06 BLOCKED), with the
+original installed LSFG page on the running/visible TUNIC game. Its
+`04c-opt-top.png` / `04d-opt-down1.png` and 12-item focus walkthrough
+record the unavailable Turnip row and no dropdown focus. Earlier QA33
+shows the identical meaning; QA34's Armada Control root is the target
+plugin, not the source and has no Turnip selector.
+
+The exact archived LSFG frontend in
+`D:\Aurora-Tools\qa-evidence\qa-dsh42\device-src\lsfg-index.js` has
+SHA256 `4e4e29b1a30d0302e8d011577a8e6abb48d5d09f050ab444408fa5b6efc25e35`
+(132168 bytes, matches SHA256SUMS). The archived Armada main/tweaks
+SHA256 are b63c44f0… and de64e856… respectively. Reading code, not executing
+either backend: original patchTweaks first requests foreign API 2, catches
+the connection error and retries API 1. The current host.jsx connect
+same-name guard rejects both before call(). The stock effect sets
+unavailable on rejection, leaves tweaks null and disables the row. This reproduces the observed symptom from current
+source in isolation; the historical QA42 session does not include a
+correlated native request trace proving exactly where that run failed.
+The empty backend patch normally loads tweaks without saving, but this is
+NOT proof of safe native cross-plugin dispatch or verified descriptor identity.
+
+Run the optional archive regression with an explicitly supplied evidence
+path (PowerShell, from this worktree):
+
+```powershell
+$env:AURORA_P06B_LSFG_ARCHIVE = 'D:\Aurora-Tools\qa-evidence\qa-dsh42\device-src\lsfg-index.js'
+node --test packaging/odin3/decky/turnip-stock-archive.test.mjs
+```
+
+The test verifies the original archive digest/size, evaluates only the
+Turnip component/function slice and current host.connect definition in
+an isolated JS realm with inert hooks, and runs no real backend/RPC or
+user input. Without the archive the evidence-dependent cases are explicitly
+skipped. Negative host guard reproduces both rejected connects, zero calls
+and disabled UI props. A deliberately synthetic finite readback establishes
+only shape/label/options/selection compatibility (Auto/SYSMEM/GMEM, missing,
+null, empty, global inheritance and disabled override). These are dropdown
+props, NOT a rendered device row, gamepad focus, saved setting, or driver mode.
+
+Critical NO-GO: the stock component ignores read_only/selector_only markers
+for enabling the row; once tweaks is non-null, not busy and game override is
+not disabled it exposes the write callback. The handler fetches again then
+submits a nonempty patch. A fixture-only callback tests rejection before any
+write. A narrow selector projection MUST NOT become a write-plan input:
+a synthetic full TU_DEBUG value with noubwc,sysmem preserves noubwc when
+switching to GMEM; a selector-only projection loses it. Do not disclose raw
+flags to solve this; a read-only surface must be explicitly distinguished
+from a separately reviewed safe host-owned write protocol. Do not fake
+enabled=false, which misrepresents actual config.
+
+No bridge handle, UI enablement, actual selector receipt, native consent,
+verified live identity or runtime route is added. Production gate remains
+off. Promotion requires the independently trusted dual identities and
+descriptor scope, explicit native read decision, honest read-only UI / no
+write access, native race and denial tests and separately authorized
+same-build QA confirming actual UI state. P06b.02-.06 remain BLOCKED.
