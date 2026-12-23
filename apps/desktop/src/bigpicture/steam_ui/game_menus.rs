@@ -2084,7 +2084,7 @@ fn properties_column_move(
         }
         (Some(Dir::Left), Some(id)) if matches!(focus.direction_source(), Some((_, Place::Page)))
             || (focus.direction_source().is_none() && !super::super::is_bar_id(id)
-                && !GamePropertiesTab::ALL.iter().any(|tab| tab.id() == id)) => {
+                && !GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == id)) => {
             // Keep a registered stepper on the same row to consume its local
             // key; do not let nearest() silently change the selected category.
             let target = if focus.direction_source_steppable(id) { id } else { active.id() };

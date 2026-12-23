@@ -2527,7 +2527,7 @@ fn draw_panel(
                 let mut utf8 = [0; 4];
                 let glyph: &str = ch.encode_utf8(&mut utf8);
                 let label = match fallback {
-                    Some(label) if !panel_ui.fonts(|fonts| fonts.has_glyphs(&w::font(16.0 * s), glyph)) => label,
+                    Some(label) if !panel_ui.painter().fonts_mut(|fonts| fonts.has_glyphs(&w::font(16.0 * s), glyph)) => label,
                     _ => glyph,
                 };
                 push_cap(
