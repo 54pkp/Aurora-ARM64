@@ -47,7 +47,8 @@ class SearchWiringPreflight(unittest.TestCase):
             self.assertIn(anchor, self.projection)
         self.assertIn("self.visit.key(Source::Library", self.entry)
         self.assertIn("self.visit.key(Source::Store", self.entry)
-        self.assertIn("bp.submitted != query", self.entry)
+        self.assertIn("let submitted = bp.submitted == query", self.entry)
+        self.assertIn("if !submitted", self.entry)
         self.assertIn("debounce_store_query", self.patch)
 
     def test_nonfabricated_library_sort_and_visibility(self):
@@ -58,7 +59,7 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("global_library_hits(bp, ui, f, &query)", self.entry)
 
     def test_native_store_projection_and_statuses(self):
-        for status in ("Loading", "Error", "Empty", "Ready", "Unavailable"):
+        for status in ("Loading", "Error", "Empty", "Partial", "Ready", "Unavailable"):
             self.assertIn("Projection::" + status, self.entry + self.projection)
         self.assertIn("rows.into_iter().filter(", self.projection)
         self.assertIn("!seen.insert(id)", self.projection)
@@ -78,7 +79,9 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_labels_all_four_existing_locales(self):
         keys = ("All", "Library", "Store", "Friends", "Unavailable", "Store unavailable",
-                "Loading…", "No games found", "No matching games")
+                "Loading…", "No games found", "No matching games", "Offline",
+                "Type a game's name", "Loading your library…", "The store didn't load",
+                "Could not load library")
         for lang in ("zh-CN", "es", "fr", "ru"):
             locale = read(ROOT / "crates/i18n/locales" / (lang + ".toml"))
             for key in keys:
@@ -93,8 +96,33 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_regression_fixtures_present_not_executed_by_this_script(self):
         names = re.findall(r"#\[test\]\s*fn (\w+)\(", self.projection)
-        self.assertEqual(len(set(names)), 9)
+        self.assertEqual(len(set(names)), 12)
         self.assertIn("fn search_route_stack_restores_query_scroll_and_result_focus()", self.patch)
+
+    def test_partial_library_uses_real_catalog_completion_and_visibility_gate(self):
+        self.assertIn("catalog_complete = f.app.state.apps.is_some()", self.entry)
+        self.assertIn("visibility_ready", self.entry)
+        section = self.projection.split("fn library_projection", 1)[1].split("fn store_source", 1)[0]
+        self.assertLess(section.index("if !visibility_ready"), section.index("let rows = read_rows()"))
+        self.assertIn("Projection::Partial(rows, if online", section)
+        self.assertIn("Projection::Unavailable", section)
+        self.assertIn("Projection::Ready(local) | Projection::Partial(local, _)", self.entry)
+        self.assertIn('t!("Loading your library…")', self.entry)
+
+    def test_store_slot_is_not_polled_during_debounce_or_absent_provider(self):
+        self.assertIn("store_source(self.owner.can_read_store()", self.entry)
+        self.assertIn("if !submitted", self.entry)
+        self.assertIn("return (false, Projection::Loading)", self.entry)
+        self.assertIn("with_provider().unwrap_or((false, Projection::Unavailable))", self.projection)
+        self.assertIn("if polled", self.entry)
+        self.assertIn("Projection::Partial(items, PartialStatus::Loading)", self.projection)
+
+    def test_idle_and_error_have_explicit_labels_without_raw_provider_diagnostics(self):
+        self.assertIn("} else if query.is_empty()", self.entry)
+        self.assertIn('t!("Type a game\'s name")', self.entry)
+        self.assertIn("Projection::Error(_) => notice", self.entry)
+        self.assertIn('t!("The store didn\'t load")', self.entry)
+        self.assertNotIn("i18n::tr_dyn(&error)", self.entry)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

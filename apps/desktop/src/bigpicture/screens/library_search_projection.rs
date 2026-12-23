@@ -114,13 +114,70 @@ impl Visit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PartialStatus {
+    Loading,
+    Offline,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Projection<T> {
     Unavailable,
     Loading,
     Error(String),
     Empty,
+    // Confirmed rows are independently actionable; the source as a whole
+    // is not complete while catalog or visibility data remains pending.
+    Partial(T, PartialStatus),
     Ready(T),
+}
+
+impl<T> Projection<T> {
+    pub(super) fn partial_status(&self) -> Option<PartialStatus> {
+        match self {
+            Self::Partial(_, status) => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+/// Catalog availability comes from the existing state.apps snapshot. A
+/// validated same-owner hidden provider is required before even a local read.
+/// An absent owned catalog does not erase existing installed matches.
+pub(super) fn library_projection<T>(
+    visibility_ready: bool, catalog_complete: bool, online: bool,
+    read_rows: impl FnOnce() -> T, is_empty: impl FnOnce(&T) -> bool,
+) -> Projection<T> {
+    if !visibility_ready {
+        return Projection::Unavailable;
+    }
+    let rows = read_rows();
+    if is_empty(&rows) {
+        if catalog_complete {
+            Projection::Empty
+        } else if online {
+            Projection::Loading
+        } else {
+            Projection::Unavailable
+        }
+    } else if catalog_complete {
+        Projection::Ready(rows)
+    } else {
+        Projection::Partial(rows, if online { PartialStatus::Loading } else { PartialStatus::Offline })
+    }
+}
+
+/// The provider must be present even while debounce is waiting. Returning
+/// false is not a dispatched read, so the next exact query still gets a
+/// fresh Store response slot.
+pub(super) fn store_source<T>(
+    eligible: bool, with_provider: impl FnOnce() -> Option<(bool, Projection<T>)>,
+) -> (bool, Projection<T>) {
+    if eligible {
+        with_provider().unwrap_or((false, Projection::Unavailable))
+    } else {
+        (false, Projection::Unavailable)
+    }
 }
 
 /// Only a fully classified, current provider result may become a hit. A
@@ -139,6 +196,8 @@ pub(super) fn confirmed_rows<T>(
     }).collect();
     if items.is_empty() {
         if pending { Projection::Loading } else { Projection::Empty }
+    } else if pending {
+        Projection::Partial(items, PartialStatus::Loading)
     } else {
         Projection::Ready(items)
     }
@@ -252,7 +311,7 @@ mod tests {
         assert_eq!(confirmed_rows(vec![1], |_| None), Projection::Loading);
         assert_eq!(confirmed_rows(vec![1, 2, 3], |x| match x {
             1 => Some(false), 2 => None, _ => Some(true),
-        }), Projection::Ready(vec![3]));
+        }), Projection::Partial(vec![3], PartialStatus::Loading));
     }
 
     #[test]
@@ -261,7 +320,7 @@ mod tests {
         let response = Some(Ok(ids.to_vec()));
         assert_eq!(store_projection(response, |id| *id, |id| match id {
             9 | 8 => Some(false), 7 => None, _ => Some(true),
-        }), Projection::Ready(vec![2, 3]));
+        }), Projection::Partial(vec![2, 3], PartialStatus::Loading));
         assert_eq!(store_projection(None, |id: &u32| *id, |_| Some(true)), Projection::Loading);
         assert_eq!(store_projection(Some(Err("offline".into())), |id: &u32| *id, |_| None),
             Projection::Error("offline".into()));
@@ -307,5 +366,41 @@ mod tests {
         view.sync(who.clone(), "Portal", 1, 1, false);
         assert!(!view.current(view.key(Source::Store, 42), &who, "Portal", 1));
         assert!(!view.current(view.key(Source::Library, 42), &who, "Portal", 1));
+    }
+
+    #[test]
+    fn missing_or_wrong_owner_library_does_not_invoke_read() {
+        let projected = library_projection(false, true, true,
+            || -> Vec<u32> { panic!("unverified visibility must not read rows") },
+            |rows| rows.is_empty());
+        assert_eq!(projected, Projection::Unavailable);
+    }
+
+    #[test]
+    fn partial_catalog_preserves_verified_local_hits_without_claiming_empty() {
+        for online in [false, true] {
+            let pending = if online { PartialStatus::Loading } else { PartialStatus::Offline };
+            assert_eq!(library_projection(true, false, online, || vec![7u32, 3], |r| r.is_empty()),
+                Projection::Partial(vec![7, 3], pending));
+            let empty = library_projection(true, false, online, Vec::<u32>::new, |r| r.is_empty());
+            assert_eq!(empty, if online { Projection::Loading } else { Projection::Unavailable });
+            assert_eq!(library_projection(true, true, online, Vec::<u32>::new, |r| r.is_empty()),
+                Projection::Empty);
+            assert_eq!(library_projection(true, true, online, || vec![7u32, 3], |r| r.is_empty()),
+                Projection::Ready(vec![7, 3]));
+        }
+    }
+
+    #[test]
+    fn store_provider_missing_before_debounce_is_unavailable_and_no_slot_issued() {
+        assert_eq!(store_source::<Vec<u32>>(false, || panic!("not eligible")),
+            (false, Projection::Unavailable));
+        assert_eq!(store_source::<Vec<u32>>(true, || None), (false, Projection::Unavailable));
+        assert_eq!(store_source::<Vec<u32>>(true, || Some((false, Projection::Loading))),
+            (false, Projection::Loading));
+        assert_eq!(store_source::<Vec<u32>>(true, || Some((true, Projection::Error("fixture".into())))),
+            (true, Projection::Error("fixture".into())));
+        assert_eq!(confirmed_rows(vec![2u32, 9, 3], |id| Some(*id != 9)),
+            Projection::Ready(vec![2, 3]));
     }
 }

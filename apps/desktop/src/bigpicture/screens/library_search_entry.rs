@@ -3,7 +3,8 @@
 
 #[path = "library_search_projection.rs"]
 mod projection;
-use projection::{AppId, Owner, Projection, Scope, Source, Visit, store_projection};
+use projection::{AppId, Owner, PartialStatus, Projection, Scope, Source, Visit,
+    library_projection, store_projection, store_source};
 
 use super::{
     BigPicture, Frame, Page, capsule, global_library_hits, heading,
@@ -129,30 +130,23 @@ impl Entry {
         if self.visit.scope == Scope::Friends {
             heading(ui, f, &mut y, t!("Friends"));
             notice(ui, f, &mut y, t!("Unavailable"), false);
-        } else if !query.is_empty() {
+        } else if query.is_empty() {
+            // An idle query has no provider result, not an empty result set.
+            notice(ui, f, &mut y, t!("Type a game's name"), false);
+        } else {
             if self.visit.scope.shows(Source::Library) {
                 heading(ui, f, &mut y, t!("Library"));
                 let same_owner = with_library(f.app, f.actions, |lib, cx| {
                     self.owner.demo || lib.managed_hidden(self.owner.account, cx.state.steam_id).is_some()
                 }) == Some(true);
-                let rows: Projection<LibraryHits> = if !same_owner
-                    || (!self.owner.demo && self.owner.account == 0)
-                {
-                    Projection::Unavailable
-                } else if self.owner.online && !self.owner.demo && f.app.state.apps.is_none() {
-                    Projection::Loading
-                } else {
-                    let hits = global_library_hits(bp, ui, f, &query);
-                    if !hits.is_empty() {
-                        Projection::Ready(hits)
-                    } else if !self.owner.demo && f.app.state.apps.is_none() {
-                        Projection::Unavailable
-                    } else {
-                        Projection::Empty
-                    }
-                };
+                let visibility_ready = same_owner && (self.owner.demo || self.owner.account != 0);
+                let catalog_complete = f.app.state.apps.is_some();
+                let rows: Projection<LibraryHits> = library_projection(
+                    visibility_ready, catalog_complete, self.owner.online,
+                    || global_library_hits(bp, ui, f, &query), |hits| hits.is_empty());
+                let partial = rows.partial_status();
                 match rows {
-                    Projection::Ready(local) => {
+                    Projection::Ready(local) | Projection::Partial(local, _) => {
                         let tiles = shelf_with_input(bp, ui, f, &mut y, "global-library-hits", local.len(),
                             vec2(140.0 * s, 210.0 * s), browse,
                             |i| Id::unique(("bp-search-row", self.visit.key(Source::Library, local[i].0))));
@@ -168,33 +162,34 @@ impl Entry {
                             }
                         }
                         y += 64.0 * s;
+                        if let Some(status) = partial {
+                            partial_notice(ui, f, &mut y, status, false);
+                        }
                     }
                     status => status_notice(ui, f, &mut y, status, false),
                 }
             }
             if self.visit.scope.shows(Source::Store) {
                 heading(ui, f, &mut y, t!("Store"));
-                let rows = if !self.owner.can_read_store() {
-                    Projection::Unavailable
-                } else if bp.submitted != query {
-                    Projection::Loading
-                } else {
-                    let fresh = self.visit.fresh_store_slot();
-                    match with_store(f.app, f.actions, |st, cx| {
+                let fresh = self.visit.fresh_store_slot();
+                let submitted = bp.submitted == query;
+                let (polled, rows) = store_source(self.owner.can_read_store(), || {
+                    with_store(f.app, f.actions, |st, cx| {
+                        if !submitted {
+                            return (false, Projection::Loading);
+                        }
                         // search_for snapshots the response under its existing
                         // mutex and releases it before visibility/readback.
                         let result = search_store(st, cx, &query, fresh);
-                        store_projection(result, |item| item.app_id, |id| st.shown(id))
-                    }) {
-                        None => Projection::Unavailable,
-                        Some(result) => {
-                            self.visit.store_polled();
-                            result
-                        }
-                    }
-                };
+                        (true, store_projection(result, |item| item.app_id, |id| st.shown(id)))
+                    })
+                });
+                if polled {
+                    self.visit.store_polled();
+                }
+                let partial = rows.partial_status();
                 match rows {
-                    Projection::Ready(items) => {
+                    Projection::Ready(items) | Projection::Partial(items, _) => {
                         let tiles = shelf_with_input(bp, ui, f, &mut y, "global-store-hits", items.len(),
                             vec2(420.0 * s, 196.0 * s), browse,
                             |i| Id::unique(("bp-search-row", self.visit.key(Source::Store, items[i].app_id))));
@@ -207,6 +202,9 @@ impl Entry {
                             if open { break; }
                         }
                         y += 90.0 * s;
+                        if let Some(status) = partial {
+                            partial_notice(ui, f, &mut y, status, true);
+                        }
                     }
                     status => status_notice(ui, f, &mut y, status, true),
                 }
@@ -230,14 +228,26 @@ fn notice(ui: &Ui, f: &Frame, y: &mut f32, text: &str, error: bool) {
     *y += 50.0 * f.s;
 }
 
+fn partial_notice(ui: &Ui, f: &Frame, y: &mut f32, status: PartialStatus, store: bool) {
+    let label = match status {
+        PartialStatus::Loading if !store => t!("Loading your library…"),
+        PartialStatus::Loading => t!("Loading…"),
+        PartialStatus::Offline => t!("Offline"),
+    };
+    notice(ui, f, y, label, false);
+}
+
 fn status_notice<T>(ui: &Ui, f: &Frame, y: &mut f32, status: Projection<T>, store: bool) {
     match status {
         Projection::Unavailable => notice(ui, f, y,
             if store { t!("Store unavailable") } else { t!("Unavailable") }, false),
         Projection::Loading => notice(ui, f, y, t!("Loading…"), false),
-        Projection::Error(error) => notice(ui, f, y, &i18n::tr_dyn(&error), true),
+        // The real Err selects the error state; avoid echoing raw network
+        // diagnostics, which may contain query/URL details, into the UI.
+        Projection::Error(_) => notice(ui, f, y,
+            if store { t!("The store didn't load") } else { t!("Could not load library") }, true),
         Projection::Empty => notice(ui, f, y,
             if store { t!("No games found") } else { t!("No matching games") }, false),
-        Projection::Ready(_) => {}
+        Projection::Ready(_) | Projection::Partial(_, _) => {}
     }
 }
