@@ -1152,9 +1152,85 @@ fn attach_armada_game_launch_pre_exec(cmd: &mut Command, app_id: u32, wrapper: &
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const VELA_NPUSR: &str = "VELA_NPUSR";
+
+/// A transient value from this game's Steam localconfig. Never put it in
+/// LaunchArgs (which is cloned, serialized and logged at other boundaries).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) struct VelaNpusr(String);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl VelaNpusr {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw.len() > 2048 || raw.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
+        let (words, open_quote) = shell_words_with_quote(raw);
+        if open_quote.is_some() { return None; }
+        let mut commands = words.iter().enumerate().filter(|(_, word)| word.eq_ignore_ascii_case("%command%"));
+        let (command, _) = commands.next()?;
+        if commands.next().is_some() { return None; }
+
+        // Only recognize the assignment positions of Steam options: the
+        // leading VAR=value words, optionally followed by one env prefix.
+        // Other variables, wrappers and game args are never imported.
+        let count_assignments = |tokens: &[String]| tokens.iter().take_while(|word| {
+            word.split_once('=').is_some_and(|(name, _)| is_env_name(name))
+        }).count();
+        let prefix = &words[..command];
+        let mut end = count_assignments(prefix);
+        if prefix.get(end).is_some_and(|w| matches!(w.as_str(), "env" | "/usr/bin/env" | "/bin/env")) {
+            end += 1;
+            if prefix.get(end).is_some_and(|w| w == "--") {
+                end += 1;
+            } else if prefix.get(end).is_some_and(|w| w.starts_with('-')) {
+                return None;
+            }
+            end += count_assignments(&prefix[end..]);
+        }
+
+        let mut found = words.iter().enumerate().filter_map(|(index, word)| {
+            let (key, value) = word.split_once('=')?;
+            key.eq_ignore_ascii_case(VELA_NPUSR).then_some((index, key, value))
+        });
+        let (index, key, value) = found.next()?;
+        if index >= end || key != VELA_NPUSR || found.next().is_some() { return None; }
+
+        // Accept a bounded token only, never a path, shell/JSON text or a
+        // compound option. Do not guess meanings for Vela's model tokens.
+        let mut bytes = value.bytes();
+        if value.len() > 128 || !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        Some(Self(value.to_owned()))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn apply_vela_npusr(cmd: &mut Command, opts: &UserOptions, imported: Option<VelaNpusr>) {
+    let Some(VelaNpusr(value)) = imported else { return };
+    // An explicit empty assignment or removal is distinct from no choice.
+    let explicit = opts.env.iter().any(|(key, _)| key == VELA_NPUSR)
+        || cmd.get_envs().any(|(key, _)| key == VELA_NPUSR)
+        || odin_binding::wrapper_sets(&opts.wrapper, VELA_NPUSR)
+        || opts.wrapper.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "-u" | "--unset") && pair[1] == VELA_NPUSR
+        })
+        || opts.wrapper.iter().any(|word| {
+            word.strip_prefix("--unset=").or_else(|| word.strip_prefix("-u")) == Some(VELA_NPUSR)
+        });
+    if !explicit {
+        cmd.env(VELA_NPUSR, value);
+    }
+}
+
 pub fn spawn(
     app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>,
     _account_id: u32, _steam_root: Option<&Path>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
 ) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
@@ -1188,6 +1264,8 @@ pub fn spawn(
         cmd.env_remove("AURORA_ODIN_SESSION");
         cmd.env_remove(runtime_config::ENV_ARM_GUEST_STEAMCLIENT);
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    apply_vela_npusr(&mut cmd, &opts, vela_npusr);
     let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
@@ -1336,7 +1414,11 @@ fn apply_sdl_ignore_translated_devices(
 /// Start a game with our steamclient: environment like a Steam launch, plus
 /// the pipe and token for the DLL. The registry swap must be in place.
 /// `pads` names the shared memory with the controllers XInput can't see.
-pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str, pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool) -> Result<Child, String> {
+pub fn spawn_with_steamclient(
+    app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str,
+    pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
+) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1407,6 +1489,8 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
             (false, Some(staged_so))
         }
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    apply_vela_npusr(&mut cmd, &opts, vela_npusr);
     let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
     #[cfg(not(windows))]
     if disable_lsteamclient {
@@ -7255,6 +7339,116 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         }
     }
 
+    #[test]
+    fn vela_launch_token_is_a_single_checked_assignment() {
+        for good in [
+            "VELA_NPUSR=1 %command%",
+            r#"MANGOHUD=1 VELA_NPUSR="Fixture.v1-fast_2" gamemoderun %COMMAND% -windowed"#,
+            r#"/usr/bin/env -- VELA_NPUSR='fixture' %command% "words in arg""#,
+            "LD_PRELOAD=/not-imported VELA_NPUSR=fixture %command%",
+        ] {
+            assert!(VelaNpusr::parse(good).is_some(), "{good}");
+        }
+        for bad in [
+            "", "VELA_NPUSR=0", "%command% VELA_NPUSR=1", "not-env VELA_NPUSR=1 %command%",
+            "env -i VELA_NPUSR=1 %command%", "VELA_NPUSR=1 env -i %command%",
+            "VELA_NPUSR=1 %command% %command%",
+            "VELA_NPUSR=1 env VELA_NPUSR=2 %command%", "vela_npusr=1 %command%",
+            "VELA_NPUSR=1 %command% VELA_NPUSR=1", "VELA_NPUSR= %command%",
+            "VELA_NPUSR=/tmp/model %command%", "VELA_NPUSR=../model %command%",
+            "VELA_NPUSR=\"quoted space\" %command%", "VELA_NPUSR='unterminated %command%",
+            "VELA_NPUSR='$(other)' %command%", "VELA_NPUSR=1\0 %command%",
+        ] {
+            assert!(VelaNpusr::parse(bad).is_none(), "{bad}");
+        }
+        assert!(VelaNpusr::parse(&format!("VELA_NPUSR={} %command%", "x".repeat(129))).is_none());
+        assert!(VelaNpusr::parse(&format!("VELA_NPUSR=1 %command% {}", "x".repeat(2048))).is_none());
+    }
+
+    #[test]
+    fn vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv() {
+        use std::ffi::OsStr;
+        let token = || VelaNpusr::parse("LD_PRELOAD=/not-imported VELA_NPUSR=fixture %command% bad-game-arg");
+        let opts = UserOptions::parse("MANGOHUD=1 gamemoderun %command% --player-opt");
+        let mut cmd = Command::new("fixture-game");
+        cmd.args(&opts.args).env("SDL_GAMECONTROLLERCONFIG", "fixture-pad");
+        apply_vela_npusr(&mut cmd, &opts, token());
+        let cmd = opts.wrap(cmd);
+        assert_eq!(cmd.get_program(), OsStr::new("gamemoderun"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("fixture-game"), OsStr::new("--player-opt")]);
+        assert_eq!(cmd.get_envs().find(|(key, _)| *key == VELA_NPUSR).unwrap().1, Some(OsStr::new("fixture")));
+        assert_eq!(cmd.get_envs().find(|(key, _)| *key == "SDL_GAMECONTROLLERCONFIG").unwrap().1, Some(OsStr::new("fixture-pad")));
+        assert!(!cmd.get_envs().any(|(key, _)| key == "LD_PRELOAD"));
+
+        for raw in [
+            "VELA_NPUSR=player %command%", "VELA_NPUSR= %command%",
+            "env -- VELA_NPUSR=player %command%", "env -- VELA_NPUSR= %command%",
+            "env -u VELA_NPUSR %command%", "env --unset=VELA_NPUSR %command%",
+        ] {
+            let mut cmd = Command::new("fixture-game");
+            apply_vela_npusr(&mut cmd, &UserOptions::parse(raw), token());
+            assert!(!cmd.get_envs().any(|(key, _)| key == VELA_NPUSR), "{raw}");
+        }
+        let mut cmd = Command::new("fixture-game");
+        cmd.env_remove(VELA_NPUSR);
+        apply_vela_npusr(&mut cmd, &UserOptions::default(), token());
+        assert_eq!(cmd.get_envs().find(|(key, _)| *key == VELA_NPUSR).unwrap().1, None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn vela_exact_account_and_app_reload_reaches_only_the_intended_child() {
+        use std::{fs, os::unix::fs::{PermissionsExt, symlink}};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let account = root.join("userdata/11/config");
+        fs::create_dir_all(&account).unwrap();
+        for dir in [root.join("userdata"), root.join("userdata/11"), account.clone()] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = account.join("localconfig.vdf");
+        let config = |value| format!(
+            "\"UserLocalConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \
+               \"apps\" {{ \"553420\" {{ \"LaunchOptions\" \"VELA_NPUSR={value} %command%\" }} }} \
+               }} }} }} }}"
+        );
+        let capture = |account, app| {
+            let value = local::read_steam_app_launch_options(&root, account, app)
+                .and_then(|raw| VelaNpusr::parse(&raw));
+            let mut cmd = Command::new("/usr/bin/printenv");
+            cmd.env_clear().arg(VELA_NPUSR);
+            apply_vela_npusr(&mut cmd, &UserOptions::default(), value);
+            cmd.output().unwrap()
+        };
+        let first = config("first");
+        fs::write(&path, &first).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let child = capture(11, 553420);
+        assert!(child.status.success());
+        assert_eq!(child.stdout, b"first\n");
+        assert!(capture(12, 553420).stdout.is_empty());
+        assert!(capture(11, 42).stdout.is_empty());
+        let second = config("second");
+        fs::write(&path, &second).unwrap();
+        assert_eq!(capture(11, 553420).stdout, b"second\n");
+        assert_eq!(fs::read(&path).unwrap(), second.as_bytes());
+        let relinked_account = root.join("userdata/12");
+        symlink(account.parent().unwrap(), &relinked_account).unwrap();
+        assert!(capture(12, 553420).stdout.is_empty());
+
+        let alternate = root.join("outside.vdf");
+        fs::rename(&path, &alternate).unwrap();
+        symlink(&alternate, &path).unwrap();
+        assert!(capture(11, 553420).stdout.is_empty());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&alternate, &path).unwrap();
+        assert!(capture(11, 553420).stdout.is_empty());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&alternate, &path).unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(4 * 1024 * 1024 + 1).unwrap();
+        assert!(capture(11, 553420).stdout.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn invite_connect_args_cannot_inject_wrapper_or_flags() {
@@ -7292,8 +7486,16 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             "+exec autoexec.cfg".into(),
         ] {
             let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), ..LaunchArgs::default() };
-            assert!(spawn(&test_app, &dir, &args, None, 0, None).is_err(), "spawn must fail closed for {payload}");
-            assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
+            assert!(spawn(
+                &test_app, &dir, &args, None, 0, None,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                None,
+            ).is_err(), "spawn must fail closed for {payload}");
+            assert!(spawn_with_steamclient(
+                &test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                None,
+            ).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
             assert!(run_through_host(&test_app, &dir, &args, "acct", "tok", 1, None, false, || {}).unwrap_err().contains("refusing launch"));
             assert!(!pwned.exists(), "evil wrapper executed!");
@@ -7314,7 +7516,11 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             ..LaunchArgs::default()
         };
-        let mut child = spawn(&test_app, &dir, &ok_args, None, 0, None).unwrap();
+        let mut child = spawn(
+            &test_app, &dir, &ok_args, None, 0, None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            None,
+        ).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "ok|1|-novid +connect 127.0.0.1:27015 +password pass123");
         let _ = std::fs::remove_dir_all(&dir);

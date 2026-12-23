@@ -2833,6 +2833,9 @@ struct Online {
     download_cell: Option<u32>,
     /// Steam Cloud: where `userdata` is, and games the player turned it off for.
     steam_root: Option<std::path::PathBuf>,
+    // Set only by account-scoped CloudPreferences, not legacy CloudSettings.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    steam_root_owner: Option<SteamId>,
     auto_cloud: cloud_policy::Policy,
     cloud_tx: mpsc::UnboundedSender<CloudUpdate>,
     cloud_active: HashMap<AppId, Option<u64>>,
@@ -3417,6 +3420,8 @@ async fn online(
         nicknames: Default::default(),
         download_host: None,
         steam_root: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        steam_root_owner: None,
         auto_cloud: cmds.cloud.login(me),
         cloud_tx,
         cloud_active: HashMap::new(),
@@ -4279,12 +4284,16 @@ async fn online(
                 }
                 Some(Command::CloudSettings { steam_root, disabled }) => {
                     if st.auto_cloud.apply(cloud_revision, true, disabled) {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { st.steam_root_owner = None; }
                         st.steam_root = steam_root;
                         st.flush_cloud(sink);
                     }
                 }
                 Some(Command::CloudPreferences { account, steam_root, enabled, disabled }) => {
                     if account == st.me && st.auto_cloud.apply(cloud_revision, enabled, disabled) {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { st.steam_root_owner = (account != 0 && steam_root.is_some()).then_some(account); }
                         st.steam_root = steam_root;
                         st.flush_cloud(sink);
                     }
@@ -7410,6 +7419,19 @@ impl Online {
         Ok(mode)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn vela_launch_env(&self, app_id: AppId) -> Option<launch::VelaNpusr> {
+        // A new preferences command revokes the old root at enqueue time.
+        if self.me == 0 || self.steam_root_owner != Some(self.me) || !self.auto_cloud.ready() {
+            return None;
+        }
+        let root = self.steam_root.as_deref()?;
+        let account = model::account_id(self.me);
+        let raw = local::read_steam_app_launch_options(root, account, app_id)?;
+        let value = launch::VelaNpusr::parse(&raw)?;
+        self.auto_cloud.ready().then_some(value)
+    }
+
     async fn launch(
         &mut self,
         app_id: AppId,
@@ -7662,7 +7684,11 @@ impl Online {
                 let overlay: Option<(u16, String)> = None;
                 let started = swapped.and_then(|_| {
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                    launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started)
+                    launch::spawn_with_steamclient(
+                        app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        self.vela_launch_env(app_id),
+                    )
                 });
                 if started.is_err() {
                     if pads.is_some() {
@@ -7714,7 +7740,11 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                match launch::spawn(app, dir, args, ov, model::account_id(self.me), self.steam_root.as_deref()) {
+                match launch::spawn(
+                    app, dir, args, ov, model::account_id(self.me), self.steam_root.as_deref(),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    self.vela_launch_env(app_id),
+                ) {
                     Ok(child) => {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);

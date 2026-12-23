@@ -1322,6 +1322,86 @@ pub fn playtime(root: &Path, account_id: u32) -> HashMap<AppId, Usage> {
         .collect()
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_app_launch_options(text: &str, app_id: AppId) -> Option<String> {
+    fn unique<'a>(obj: &'a vdf::Obj, name: &str) -> Option<&'a vdf::Value> {
+        let mut rows = obj.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let (_, value) = rows.next()?;
+        rows.next().is_none().then_some(value)
+    }
+
+    if app_id == 0 { return None; }
+    let doc = vdf::parse(text).ok()?;
+    let apps = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]
+        .into_iter().try_fold(&doc, |obj, name| unique(obj, name)?.as_obj())?;
+    let mut rows = apps.iter().filter(|(key, _)| key.parse::<AppId>() == Ok(app_id));
+    let (key, row) = rows.next()?;
+    if key != app_id.to_string().as_str() || rows.next().is_some() { return None; }
+    let raw = unique(row.as_obj()?, "LaunchOptions")?.as_str()?;
+    (raw.len() <= 2048 && !raw.trim().is_empty()).then(|| raw.to_owned())
+}
+
+/// Read only the exact account's AppID LaunchOptions at native spawn time.
+/// This is not a launch authorization. The caller must project only its validated field.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn read_steam_app_launch_options(root: &Path, account: u32, app_id: AppId) -> Option<String> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+    const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+    if account == 0 || app_id == 0 || !root.is_absolute() || root.parent().is_none() {
+        return None;
+    }
+
+    unsafe extern "C" { fn geteuid() -> u32; }
+    // SAFETY: geteuid takes no arguments and has no memory or I/O side effects.
+    let uid = unsafe { geteuid() };
+    let safe_dir = |dir: &fs::File| dir.metadata().is_ok_and(|m| {
+        m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0
+    });
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = fs::File::from(open("/", dir_flags, Mode::empty()).ok()?);
+    for part in root.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => {
+                dir = fs::File::from(openat(&dir, name, dir_flags, Mode::empty()).ok()?);
+            }
+            _ => return None,
+        }
+    }
+    if !safe_dir(&dir) { return None; }
+    let account = account.to_string();
+    for part in ["userdata", account.as_str(), "config"] {
+        dir = fs::File::from(openat(&dir, part, dir_flags, Mode::empty()).ok()?);
+        if !safe_dir(&dir) { return None; }
+    }
+
+    // Pin the entry without opening a symlink, FIFO or device for I/O.
+    let entry = fs::File::from(openat(
+        &dir, "localconfig.vdf", OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(),
+    ).ok()?);
+    let meta = entry.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0
+        || meta.nlink() != 1 || meta.len() > MAX_CONFIG_BYTES
+    {
+        return None;
+    }
+    let stamp = |m: &fs::Metadata| (
+        m.dev(), m.ino(), m.uid(), m.mode(), m.nlink(), m.len(),
+        m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(),
+    );
+    let file = fs::File::open(format!("/proc/self/fd/{}", entry.as_raw_fd())).ok()?;
+    if stamp(&file.metadata().ok()?) != stamp(&meta) { return None; }
+    let mut text = String::new();
+    (&file).take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 != meta.len() || stamp(&file.metadata().ok()?) != stamp(&meta) {
+        return None;
+    }
+    exact_app_launch_options(&text, app_id)
+}
+
 /// Open a folder in the system file browser.
 pub fn open_folder(path: &Path) {
     if let Err(e) = open::that_detached(path) {
@@ -1332,6 +1412,23 @@ pub fn open_folder(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_app_launch_options_rejects_duplicate_hierarchy_and_rows() {
+        let doc = |apps: &str| format!(
+            "\"UserLocalConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"apps\" {{ {apps} }} }} }} }} }}"
+        );
+        let good = r#""553420" { "LaunchOptions" "VELA_NPUSR=fixture %command%" }"#;
+        assert_eq!(exact_app_launch_options(&doc(good), 553420).as_deref(), Some("VELA_NPUSR=fixture %command%"));
+        assert!(exact_app_launch_options(&doc(good), 42).is_none());
+        assert!(exact_app_launch_options(&doc(&format!("{good} {good}")), 553420).is_none());
+        assert!(exact_app_launch_options(&doc(&format!("{good} \"0553420\" {{}}")), 553420).is_none());
+        let duplicate_option = r#""553420" { "LaunchOptions" "one" "launchoptions" "two" }"#;
+        assert!(exact_app_launch_options(&doc(duplicate_option), 553420).is_none());
+        let doc = doc(good);
+        assert!(exact_app_launch_options(&format!("{doc}\n{doc}"), 553420).is_none());
+        assert!(exact_app_launch_options(&doc, 0).is_none());
+    }
 
     #[test]
     fn rejects_unsafe_installdir_in_appmanifest() {
