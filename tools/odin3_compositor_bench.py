@@ -56,6 +56,11 @@ FRAMETIME_DROP_TIE_PCT = 0.5
 FRAMETIME_P99_TIE_MS = 1.0
 POWER_TIE_W = 0.2
 
+# Comparison needs at least one interval per percentile for P99, and collection
+# durations may differ slightly because they are measured wall-clock times.
+MIN_COMPARE_FRAME_INTERVALS = 100
+COMPARE_DURATION_REL_TOL = 0.05
+
 # Linux DRM WAIT_VBLANK ioctl constants (<drm/drm.h>, <asm-generic/ioctl.h>).
 DRM_IOCTL_BASE = ord("d")
 DRM_VBLANK_RELATIVE = 0x1
@@ -1310,9 +1315,10 @@ def _metric_float(d: dict[str, Any], *keys: str) -> float | None:
     if cur is None or isinstance(cur, bool):
         return None
     try:
-        return float(cur)
-    except (TypeError, ValueError):
+        value = float(cur)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def _frametime_metric(report: dict[str, Any], *keys: str) -> float | None:
@@ -1403,10 +1409,103 @@ def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, 
     return 0, "Tie"
 
 
+def _comparison_label(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    return label if label and label.casefold() not in {"default", "unknown", "n/a"} else None
+
+
+def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
+    """Validate the entire A/B set before applying any rubric tier."""
+    issues: list[str] = []
+    scenarios: set[str] = set()
+    games: set[str | None] = set()
+    rates: set[float] = set()
+    sources: set[str] = set()
+    durations: list[float] = []
+    for index, report in enumerate(reports, 1):
+        missing: list[str] = []
+        scenario = _comparison_label(report.get("scenario"))
+        if scenario is None:
+            missing.append("explicit scenario")
+        else:
+            scenarios.add(scenario)
+
+        # The explicit scenario identifies the workload when game telemetry was
+        # not configured. If it was recorded, do not ignore a different game.
+        process = report.get("process")
+        game = process.get("game") if isinstance(process, dict) else None
+        game_name = _comparison_label(game.get("name")) if isinstance(game, dict) else None
+        if game is not None and game_name is None:
+            missing.append("process.game.name")
+        else:
+            games.add(game_name)
+
+        hz = _metric_float(report, "target_hz")
+        if hz is None or hz <= 0:
+            missing.append("positive target_hz")
+        else:
+            rates.add(hz)
+        duration = _metric_float(report, "duration_s")
+        if duration is None or duration <= 0:
+            missing.append("positive duration_s")
+        else:
+            durations.append(duration)
+
+        frametime = report.get("frametime")
+        if not isinstance(frametime, dict):
+            frametime = {}
+        source = _comparison_label(frametime.get("source"))
+        if source is None:
+            missing.append("frametime.source")
+        else:
+            sources.add(source)
+        count = frametime.get("count")
+        if not isinstance(count, int) or count < MIN_COMPARE_FRAME_INTERVALS:
+            missing.append(f"at least {MIN_COMPARE_FRAME_INTERVALS} valid frame intervals")
+        p50 = _frametime_metric(report, "p50_ms")
+        p95 = _frametime_metric(report, "p95_ms")
+        p99 = _frametime_metric(report, "p99_ms")
+        if p50 is None or p95 is None or p99 is None or not 0 < p50 <= p95 <= p99:
+            missing.append("valid frametime percentiles")
+        drop_pct = _frametime_metric(report, "drop_pct", "dropped_frame_pct")
+        if drop_pct is None or not 0 <= drop_pct <= 100:
+            missing.append("valid dropped-frame percentage")
+        if missing:
+            issues.append(f"Report {index} lacks " + ", ".join(missing))
+
+    for name, values in (
+        ("scenario", scenarios),
+        ("game workload", games),
+        ("target_hz", rates),
+        ("frametime.source", sources),
+    ):
+        if len(values) > 1:
+            issues.append(f"Reports have different {name} values")
+    if durations:
+        shortest, longest = min(durations), max(durations)
+        if not math.isclose(shortest, longest, rel_tol=COMPARE_DURATION_REL_TOL):
+            issues.append(f"Reports have different duration_s values ({shortest:g} vs {longest:g} s)")
+    return issues
+
+
 def rank_reports(reports: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Rank compositor benchmark reports according to the project rubric."""
+    """Rank reports by the rubric only when the whole comparison set is eligible."""
     if not reports:
         return {"ordered": [], "winner": None, "deciding_tier": "No reports"}
+    if len(reports) == 1:
+        return {"ordered": list(reports), "winner": None, "deciding_tier": "Single report"}
+
+    issues = _comparison_issues(reports)
+    if issues:
+        return {
+            "ordered": list(reports),
+            "winner": None,
+            "deciding_tier": "Incomparable",
+            "comparisons": [],
+            "incomparable_reasons": issues,
+        }
 
     # Insertion sort using strict pairwise rubric comparison to keep tie tolerances exact.
     ordered = list(reports)
@@ -1421,20 +1520,18 @@ def rank_reports(reports: Sequence[dict[str, Any]]) -> dict[str, Any]:
                 break
 
     winner = ordered[0]
-    deciding_tier = "Single report"
+    _, deciding_tier = _compare_pair_by_rubric(ordered[0], ordered[1])
     comparisons: list[dict[str, str]] = []
-    if len(ordered) >= 2:
-        _, deciding_tier = _compare_pair_by_rubric(ordered[0], ordered[1])
-        for runner_up in ordered[1:]:
-            cmp_res, reason = _compare_pair_by_rubric(winner, runner_up)
-            comparisons.append(
-                {
-                    "winner": str(winner.get("compositor", "unknown")),
-                    "runner_up": str(runner_up.get("compositor", "unknown")),
-                    "outcome": "beats" if cmp_res < 0 else "ties",
-                    "reason": reason,
-                }
-            )
+    for runner_up in ordered[1:]:
+        cmp_res, reason = _compare_pair_by_rubric(winner, runner_up)
+        comparisons.append(
+            {
+                "winner": str(winner.get("compositor", "unknown")),
+                "runner_up": str(runner_up.get("compositor", "unknown")),
+                "outcome": "beats" if cmp_res < 0 else "ties",
+                "reason": reason,
+            }
+        )
 
     return {
         "ordered": ordered,
@@ -1545,7 +1642,13 @@ def compare_reports_markdown(reports: Sequence[dict[str, Any]]) -> str:
     winner = ranking["winner"]
     if winner is None:
         lines.append("")
-        lines.append("No benchmark reports provided.")
+        if not reports:
+            lines.append("No benchmark reports provided.")
+        elif len(reports) == 1:
+            lines.append("At least two benchmark reports are needed for a verdict.")
+        else:
+            lines.append("- **Result:** Incomparable (no winner).")
+            lines.extend(f"  - {reason}." for reason in ranking["incomparable_reasons"])
         return "\n".join(lines) + "\n"
 
     win_name = str(winner.get("compositor", "unknown"))

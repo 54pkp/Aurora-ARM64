@@ -292,6 +292,10 @@ class CompareAndRubricTests(unittest.TestCase):
         *,
         scenario: str = "vulkan-120hz",
         hz: float = 120.0,
+        duration_s: float = 30.0,
+        source: str = "frametime_log",
+        count: int = 3600,
+        game: str | None = None,
         direct_pct: float = 100.0,
         fourcc: str = "XR24",
         modifier: str = "0x0",
@@ -312,7 +316,7 @@ class CompareAndRubricTests(unittest.TestCase):
             "compositor": compositor,
             "scenario": scenario,
             "target_hz": hz,
-            "duration_s": 30.0,
+            "duration_s": duration_s,
             "scanout": {
                 "total_samples": 300,
                 "hardware_direct_scanout": int(3 * direct_pct),
@@ -324,7 +328,8 @@ class CompareAndRubricTests(unittest.TestCase):
                 "qcom_compressed": qcom_compressed,
             },
             "frametime": {
-                "count": 3600,
+                "source": source,
+                "count": count,
                 "p50_ms": p50,
                 "p95_ms": p95,
                 "p99_ms": p99,
@@ -342,7 +347,7 @@ class CompareAndRubricTests(unittest.TestCase):
                     "avg_rss_mb": rss_mb,
                     "max_rss_mb": rss_mb + 4.0,
                 },
-                "game": None,
+                "game": {"name": game} if game is not None else None,
             },
             "power": {
                 "samples": 300,
@@ -373,6 +378,7 @@ class CompareAndRubricTests(unittest.TestCase):
         )
         incomplete = self._make_report(
             "gamescope",
+            p95=8.35,
             p99=8.4,
             power_w=5.1,
             functional_checks={"direct_scanout": True, "hdr": False, "input": True},
@@ -430,6 +436,81 @@ class CompareAndRubricTests(unittest.TestCase):
         ranking = bench.rank_reports([high_power, low_power])
         self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
         self.assertIn("Lower power consumption", ranking["deciding_tier"])
+
+    def _assert_incomparable(self, reports: list[dict[str, object]], reason: str) -> None:
+        ranking = bench.rank_reports(reports)
+        self.assertIsNone(ranking["winner"])
+        self.assertEqual(ranking["deciding_tier"], "Incomparable")
+        self.assertEqual(ranking["ordered"], reports)
+        self.assertEqual(ranking["comparisons"], [])
+        self.assertTrue(any(reason in issue for issue in ranking["incomparable_reasons"]))
+        markdown = bench.compare_reports_markdown(reports)
+        self.assertIn("Incomparable (no winner)", markdown)
+        self.assertIn(reason, markdown)
+        self.assertNotIn("**Winner:**", markdown)
+        self.assertNotIn("**Ranking:**", markdown)
+        for report in reports:
+            self.assertIn(f"| {report['compositor']} |", markdown)
+
+    def test_equal_workload_hz_and_source_with_minor_duration_jitter_can_rank(self) -> None:
+        a = self._make_report("sway-vulkan", scenario="tunic", game="TUNIC")
+        b = self._make_report(
+            "kwin", scenario="tunic", game="TUNIC", duration_s=30.25,
+            count=bench.MIN_COMPARE_FRAME_INTERVALS, power_w=8.2,
+        )
+        self.assertIs(bench.rank_reports([b, a])["winner"], a)
+
+    def test_idle_and_tunic_remain_visible_but_have_no_winner(self) -> None:
+        idle = self._make_report("sway-vulkan", scenario="idle", power_w=5.85)
+        tunic = self._make_report("kwin", scenario="tunic", game="TUNIC", power_w=6.95)
+        self._assert_incomparable([idle, tunic], "different scenario")
+        markdown = bench.compare_reports_markdown([idle, tunic])
+        self.assertIn("5.85 W", markdown)
+        self.assertIn("6.95 W", markdown)
+        self.assertIn("8.33 / 8.50 / 8.70", markdown)
+
+    def test_same_scenario_does_not_hide_different_recorded_games(self) -> None:
+        a = self._make_report("sway-vulkan", scenario="game", game="TUNIC")
+        b = self._make_report("kwin", scenario="game", game="VVVVVV")
+        self._assert_incomparable([a, b], "different game workload")
+
+    def test_refresh_source_and_duration_mismatch_veto_the_whole_set(self) -> None:
+        comparable = [self._make_report("sway-vulkan"), self._make_report("kwin")]
+        for reason, incompatible in (
+            ("target_hz", self._make_report("60hz", hz=60.0)),
+            ("frametime.source", self._make_report("fb", source="planes_fb_changes")),
+            ("duration_s", self._make_report("short", duration_s=5.0)),
+        ):
+            with self.subTest(reason=reason):
+                self._assert_incomparable([*comparable, incompatible], reason)
+
+    def test_missing_conditions_do_not_fall_through_to_functional_or_power_rubric(self) -> None:
+        a = self._make_report("sway-vulkan")
+        for field in ("scenario", "target_hz", "duration_s", "source", "count"):
+            with self.subTest(field=field):
+                b = self._make_report(
+                    "kwin", power_w=4.0, functional_checks={"input": False}
+                )
+                if field in {"source", "count"}:
+                    frametime = b["frametime"]
+                    assert isinstance(frametime, dict)
+                    del frametime[field]
+                else:
+                    del b[field]
+                reason = "valid frame intervals" if field == "count" else field
+                self._assert_incomparable([a, b], reason)
+
+    def test_default_scenario_is_not_evidence_of_a_fixed_workload(self) -> None:
+        a = self._make_report("sway-vulkan", scenario="default")
+        b = self._make_report("kwin", scenario="default")
+        self._assert_incomparable([a, b], "explicit scenario")
+
+    def test_sparse_or_invalid_frame_data_gives_no_verdict(self) -> None:
+        a = self._make_report("sway-vulkan")
+        sparse = self._make_report("kwin", count=bench.MIN_COMPARE_FRAME_INTERVALS - 1)
+        self._assert_incomparable([a, sparse], "valid frame intervals")
+        invalid = self._make_report("kwin", p99=float("nan"))
+        self._assert_incomparable([a, invalid], "valid frametime percentiles")
 
     def test_compare_markdown_table_and_cli_output(self) -> None:
         sway = self._make_report(
@@ -713,8 +794,10 @@ class CompareFrametimeTieBreakTests(unittest.TestCase):
             "compositor": compositor,
             "scenario": "120hz-tie-test",
             "target_hz": 120.0,
+            "duration_s": 30.0,
             "scanout": {"direct_scanout_pct": direct_pct},
             "frametime": {
+                "source": "frametime_log",
                 "count": count,
                 "p50_ms": p50,
                 "p95_ms": p95,
@@ -753,7 +836,7 @@ class CompareFrametimeTieBreakTests(unittest.TestCase):
         self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
         self.assertIn("P99 tie-break", ranking["deciding_tier"])
 
-    def test_dropped_frame_pct_alias_and_empty_count_ignored(self) -> None:
+    def test_dropped_frame_pct_alias(self) -> None:
         # Report with only `dropped_frame_pct` (no `drop_pct`) is still compared cleanly.
         real_a = self._base_report("sway-vulkan", drop_pct=0.5, power_w=6.5)
         del real_a["frametime"]["drop_pct"]  # type: ignore[index]
@@ -763,12 +846,13 @@ class CompareFrametimeTieBreakTests(unittest.TestCase):
         self.assertEqual(ranking["winner"]["compositor"], "sway-vulkan")
         self.assertIn("dropped frames", ranking["deciding_tier"])
 
-        # An empty frametime report (count == 0) must not beat a real report on dropped frames.
+    def test_empty_count_blocks_ranking_instead_of_falling_through_to_power(self) -> None:
         empty_ft = self._base_report("kwin_wayland", drop_pct=0.0, power_w=6.5, count=0)
         real_ft = self._base_report("sway-vulkan", drop_pct=1.5, power_w=5.5, count=3600)
-        ranking2 = bench.rank_reports([empty_ft, real_ft])
-        self.assertEqual(ranking2["winner"]["compositor"], "sway-vulkan")
-        self.assertIn("Lower power consumption", ranking2["deciding_tier"])
+        ranking = bench.rank_reports([empty_ft, real_ft])
+        self.assertIsNone(ranking["winner"])
+        self.assertEqual(ranking["deciding_tier"], "Incomparable")
+        self.assertIsNone(bench._frametime_metric(empty_ft, "drop_pct"))
 
 
 if __name__ == "__main__":
