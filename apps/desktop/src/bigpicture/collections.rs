@@ -39,10 +39,29 @@ impl PreviewInput {
         }
         self.accept
     }
+
+    // A foreground loss (including an overlay-disabled paint) wins even
+    // another pass in the same frame. Resume only after a fresh neutral frame.
+    fn suspend(&mut self, frame: u64) {
+        self.last_frame = Some(frame);
+        self.armed = false;
+        self.accept = false;
+    }
+}
+
+pub(super) fn preview_ui_active(ui: &Ui) -> bool {
+    ui.is_enabled() && super::handoff::focused(ui.ctx())
 }
 
 fn preview_input_ready(input: &mut PreviewInput, focus: &mut super::focus::Focus, ui: &Ui, default: Id) -> bool {
-    let ready = input.begin(ui.ctx().cumulative_frame_nr(), ui.input(|i| i.pointer.any_down()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    if !preview_ui_active(ui) {
+        input.suspend(frame);
+        // This frame belongs to the overlay or another window. Do not
+        // steal global focus, not even to set the default Cancel control.
+        return false;
+    }
+    let ready = input.begin(frame, ui.input(|i| i.pointer.any_down()));
     if !ready {
         focus.pause_frame();
         focus.current = Some(default);
@@ -893,26 +912,33 @@ fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64) {
 }
 
 // Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
-fn open_library_preview(bp: &mut BigPicture, f: &Frame, kind: usize) -> bool {
+fn open_library_preview(bp: &mut BigPicture, ui: &Ui, f: &Frame, kind: usize) -> bool {
     let Some(owner) = super::identity::viewer(&f.app.state) else { return false; };
     let Some(visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot) else { return false; };
-    if f.app.demo || !hidden_preview_allowed(bp, f) {
+    if f.app.demo || !hidden_preview_allowed(bp, f) || !preview_ui_active(ui) {
         return false;
     }
     open_bound_preview(bp, visit, f.now)
 }
 
-pub(super) fn open_hidden_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
-    open_library_preview(bp, f, ACCOUNT_HIDDEN_DETAIL)
+pub(super) fn open_hidden_from_library(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> bool {
+    open_library_preview(bp, ui, f, ACCOUNT_HIDDEN_DETAIL)
 }
 
-pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, f: &Frame) -> bool {
-    open_library_preview(bp, f, ACCOUNT_CREATE_PREVIEW)
+pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> bool {
+    open_library_preview(bp, ui, f, ACCOUNT_CREATE_PREVIEW)
 }
 
 // #3 calls before building/drawing the Library root, then validates the
 // registered row after drawing. No new dependency on the shared painter here.
-pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, f: &Frame) -> Option<Id> {
+fn take_visible_preview_return(bp: &mut BigPicture, ui: &Ui, owner: SteamId, parent: PreviewParent) -> Option<Id> {
+    // Disabled background paint must not spend the only return marker or
+    // move focus while a real overlay/window owns it.
+    if !preview_ui_active(ui) { return None; }
+    take_preview_return(bp, owner, parent)
+}
+
+pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> Option<Id> {
     let Some(owner) = super::identity::viewer(&f.app.state) else {
         discard_preview_return(bp);
         return None;
@@ -923,7 +949,7 @@ pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, f: &Frame) -> O
         discard_preview_return(bp);
         return None;
     }
-    let target = take_preview_return(bp, owner, PreviewParent::LibraryRoot)?;
+    let target = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot)?;
     let target = if hidden_preview_allowed(bp, f) {
         target
     } else {
@@ -1015,9 +1041,16 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     let back = Id::unique(("bp-hidden-preview-back", owner));
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Hidden Games"));
-    bp.preferred = Some(back);
+    let active = preview_ui_active(ui);
+    if active { bp.preferred = Some(back); }
     let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
-    if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated && ready {
+    let activated = if active {
+        collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated
+    } else {
+        super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Collections"), t!("Back"), s);
+        false
+    };
+    if ready && activated {
         bp.focus.pause_frame();
         bp.back(f.now);
         return y - top + h + 24.0 * s;
@@ -1077,21 +1110,35 @@ fn create_preview_layout(view: Rect, scale: f32) -> Option<[Rect; 5]> {
 
 // This renderer owns only the cancel intent. It has no BigPicture app,
 // provider, Shelf, extension-action list, draft field or save operation.
-fn draw_create_preview(ui: &Ui, focus: &mut super::focus::Focus, input: &mut PreviewInput,
+fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut PreviewInput,
     screen: Rect, scale: f32, cancel_id: Id) -> Option<bool> {
     use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info, sp_button, SpButtonKind};
 
     let [card, title, name, disabled, cancel] = create_preview_layout(screen, scale)?;
+    let active = preview_ui_active(ui);
     let ready = preview_input_ready(input, focus, ui, cancel_id);
-    let chrome = sp_modal_dialog_shell(ui, screen, card, 1.0, scale);
-    let p = ui.painter().with_clip_rect(card);
+    let mut inactive_ui;
+    let paint_ui = if active {
+        &*ui
+    } else {
+        // Render the same shell/Cancel without registering an enabled scrim
+        // or emitting pointer activations in an unfocused window.
+        inactive_ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+        inactive_ui.set_clip_rect(ui.clip_rect());
+        inactive_ui.disable();
+        &inactive_ui
+    };
+    let chrome = sp_modal_dialog_shell(paint_ui, screen, card, 1.0, scale);
+    let p = paint_ui.painter().with_clip_rect(card);
     let title_scale = (title.height() / 36.0).min(scale);
     super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),
         ui::widgets::font_semibold(24.0 * title_scale), SpPalette::HIGH_EMPHASIS, title.width());
     sp_row_info(&p, name, t!("Collection name"), t!("Read only"), title_scale);
     // A disabled informational row, not a Create/Save button or editor input.
     sp_row_info(&p, disabled, t!("Create"), t!("Unavailable"), title_scale);
-    let canceled = sp_button(ui, focus, cancel_id, cancel, card.intersect(ui.clip_rect()),
+    let mut passive_focus = super::focus::Focus::default();
+    let button_focus = if active { focus } else { &mut passive_focus };
+    let canceled = sp_button(paint_ui, button_focus, cancel_id, cancel, card.intersect(paint_ui.clip_rect()),
         Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, title_scale).activated;
     Some(ready && (canceled || chrome.dismissed_outside))
 }
@@ -1108,7 +1155,7 @@ fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner
     }
     let screen = f.view.intersect(ui.clip_rect());
     let cancel_id = Id::unique(("bp-account-collection-create-cancel", owner));
-    bp.preferred = Some(cancel_id);
+    if preview_ui_active(ui) { bp.preferred = Some(cancel_id); }
     let Some(canceled) = draw_create_preview(ui, &mut bp.focus, &mut bp.local_groups.preview_input,
         screen, f.s, cancel_id) else {
         bp.back(f.now);
@@ -1163,7 +1210,10 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             ui.ctx().request_repaint();
             return 0.0;
         }
-    } else if let Some(id) = take_preview_return(bp, owner, PreviewParent::Manager) {
+    } else if bp.local_groups.preview_return.is_some() && !preview_ui_active(ui) {
+        // Defer both marker consumption and generic memory restoration until
+        // the parent actually owns input again.
+    } else if let Some(id) = take_visible_preview_return(bp, ui, owner, PreviewParent::Manager) {
         let target = if (id == hidden_entry && !hidden_available)
             || (id == create_entry && !create_available) { back } else { id };
         restore_preview_focus(bp, target);
@@ -1208,19 +1258,27 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         y += row_step;
         if hidden_available {
-            if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
-                open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
-                return y - top + row_step;
+            if preview_ui_active(ui) {
+                if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
+                    open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
+                    return y - top + row_step;
+                }
+            } else {
+                super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Read only"), s);
             }
         } else {
             super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Unavailable"), s);
         }
         y += row_step;
         if create_available {
-            if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
-                open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
-                bp.focus.pause_frame();
-                return y - top + row_step;
+            if preview_ui_active(ui) {
+                if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
+                    open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
+                    bp.focus.pause_frame();
+                    return y - top + row_step;
+                }
+            } else {
+                super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("New collection"), t!("Read only"), s);
             }
         } else {
             super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("New collection"), t!("Unavailable"), s);
@@ -1468,11 +1526,18 @@ mod tests {
     fn preview_frame(ctx: &egui::Context, focus: &mut super::super::focus::Focus,
         input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
         events: Vec<egui::Event>, cancel_id: Id) -> (bool, Vec<String>) {
+        preview_frame_scope(ctx, focus, input, screen, time, press, events, cancel_id, true, true)
+    }
+
+    fn preview_frame_scope(ctx: &egui::Context, focus: &mut super::super::focus::Focus,
+        input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
+        events: Vec<egui::Event>, cancel_id: Id, enabled: bool, focused: bool) -> (bool, Vec<String>) {
         let mut outcome = None;
         let mut out = ctx.run_ui(egui::RawInput {
-            screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            screen_rect: Some(screen), time: Some(time), events, focused, ..Default::default()
         }, |ui| {
             focus.begin(ui, None, press);
+            if !enabled { ui.disable(); }
             outcome = draw_create_preview(ui, focus, input, screen, 1.0, cancel_id);
         });
         out.textures_delta.clear();
@@ -1496,6 +1561,88 @@ mod tests {
         vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         }]
+    }
+
+    #[test]
+    fn collection_preview_suspend_rearms_only_after_fresh_foreground_neutral_frame() {
+        let mut guard = PreviewInput::default();
+        assert!(!guard.begin(1, false));
+        assert!(guard.begin(2, false));
+        guard.suspend(2);
+        assert!(!guard.begin(2, false), "focus loss in same multi-pass frame wins");
+        assert!(!guard.begin(3, true));
+        assert!(!guard.begin(4, false), "inherited release cannot close preview");
+        assert!(guard.begin(5, false));
+        guard.suspend(6);
+        assert!(!guard.begin(6, false));
+        assert!(!guard.begin(7, false));
+        assert!(guard.begin(8, false));
+    }
+
+    #[test]
+    fn cancel_preview_disabled_and_lost_window_never_steals_focus_or_replays_a() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let id = Id::unique("preview-cancel-owner");
+        let overlay = Id::unique("other-modal-focus");
+        let mut focus = super::super::focus::Focus::default();
+        let mut guard = PreviewInput::default();
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
+        focus.current = Some(overlay);
+        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.2, true, vec![], id, false, true).0);
+        assert_eq!(focus.current, Some(overlay), "disabled paint must leave overlay focus alone");
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, true, vec![], id).0);
+        assert_eq!(focus.current, Some(id));
+        focus.current = Some(overlay);
+        let edges = vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)];
+        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.4, true, edges, id, true, true).0);
+        assert_eq!(focus.current, Some(overlay), "same-frame window loss must beat regained focus");
+        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.5, true, vec![], id, true, false).0);
+        assert_eq!(focus.current, Some(overlay));
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.6, true, vec![], id).0);
+        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.7, true, vec![], id).0);
+    }
+
+    #[test]
+    fn collection_return_waits_for_real_foreground_without_spending_opener() {
+        let mut bp = BigPicture::default();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        bp.open(visit.parent_page(), 1.0);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        bp.back(3.0);
+        let marker = bp.local_groups.preview_return;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let overlay = Id::unique("other-modal-focus");
+        bp.focus.current = Some(overlay);
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            ui.disable();
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager), None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.local_groups.preview_return, marker);
+        assert_eq!(bp.focus.current, Some(overlay));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: false, ..Default::default()
+        }, |ui| {
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager), None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.local_groups.preview_return, marker);
+        let mut target = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            if target.is_none() {
+                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(target, Some(visit.opener()));
+        assert!(bp.local_groups.preview_return.is_none());
     }
 
     #[test]
