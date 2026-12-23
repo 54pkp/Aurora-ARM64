@@ -5636,20 +5636,30 @@ fn controller_settings_navigation(bp: &mut BigPicture, now: f64) {
 fn controller_calibration_owner(bp: &BigPicture, app: &SteamApp, id: AppId) -> Option<model::SteamId> {
     let owner = app.state.steam_id;
     (bp.is_steam_skin() && !bp.in_game() && bp.playback == super::Playback::Idle
+        && app.state.playing.is_none() && app.state.launching.is_none()
         && !app.demo && !app.exiting && app.state.account != "demo"
         && app.state.phase == client::state::Phase::LoggedIn
         && owner != 0 && model::account_id(owner) != 0 && id != 0).then_some(owner)
+}
+
+fn controller_calibration_values(
+    bp: &BigPicture, owner: model::SteamId, id: AppId, current_owner: Option<model::SteamId>,
+    read: impl FnOnce() -> client::PadCalibration,
+) -> Option<client::PadCalibration> {
+    use super::system::family_pin::RestrictedSurface;
+    (current_owner == Some(owner)
+        && bp.page() == Page::ControllerCalibration(owner, id)
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
+        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings))
+        .then(read)
 }
 
 fn controller_calibration_readback(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, owner: model::SteamId, id: AppId,
 ) -> f32 {
     use super::steam_ui::controller;
-    use super::system::family_pin::RestrictedSurface;
-    let values = (controller_calibration_owner(bp, f.app, id) == Some(owner)
-        && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
-        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings))
-        .then(|| client::controller_settings().calibration);
+    let values = controller_calibration_values(bp, owner, id,
+        controller_calibration_owner(bp, f.app, id), || client::controller_settings().calibration);
     // Do not request an input snapshot, grab the pad, or enter the existing
     // mutable calibration/test wizard. This page only reads the cached settings.
     bp.preferred = Some(controller::calibration_back_id(id));
@@ -5918,6 +5928,42 @@ fn calibration_readback_uses_the_native_back_stack_and_existing_pin_gate() {
     bp.open(page, 3.0);
     assert_eq!(bp.page(), Page::Controller(game));
     assert!(bp.pin_modal_open());
+}
+
+#[test]
+fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settings() {
+    use super::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+
+    let owner = 76561198000000000;
+    let game = 42;
+    let route = Page::ControllerCalibration(owner, game);
+    let mut bp = BigPicture::default();
+    bp.stack.push(Page::Controller(game));
+    bp.stack.push(route.clone());
+
+    let fixture = client::PadCalibration { gyro_sensitivity: 1.25, ..Default::default() };
+    assert_eq!(controller_calibration_values(&bp, owner, game, Some(owner), || fixture), Some(fixture));
+    fn unexpected_read() -> client::PadCalibration {
+        panic!("an invalid calibration view must not read controller settings")
+    }
+    for current in [None, Some(owner + 1)] {
+        assert!(controller_calibration_values(&bp, owner, game, current, unexpected_read).is_none());
+    }
+    assert!(controller_calibration_values(&bp, owner, game + 1, Some(owner), unexpected_read).is_none());
+    bp.stack.push(Page::Controller(game));
+    bp.stack.push(Page::ControllerCalibration(owner + 1, game));
+    assert!(controller_calibration_values(&bp, owner, game, Some(owner), unexpected_read).is_none());
+    bp.stack.pop();
+    bp.stack.pop();
+    bp.stack.push(Page::Controller(game + 1));
+    bp.stack.push(route);
+    assert!(controller_calibration_values(&bp, owner, game, Some(owner), unexpected_read).is_none());
+    bp.stack.pop();
+    bp.stack.pop();
+    let pin = PinCode::from_digits("1234").expect("fixture PIN");
+    let record = PinLockRecord::with_salt(&pin, "abcdef0123456789", LockScreenPolicy::default());
+    bp.pin_controller = Some(PinLockController::from_record(record));
+    assert!(controller_calibration_values(&bp, owner, game, Some(owner), unexpected_read).is_none());
 }
 
 #[test]

@@ -455,7 +455,15 @@ fn calibration_percent(value: f32) -> String {
     }
 }
 
-fn calibration_rows(values: Option<client::PadCalibration>) -> [(&'static str, String); 5] {
+fn calibration_sensitivity(value: f32) -> String {
+    if (0.1..=4.0).contains(&value) {
+        format!("{value:.2}\u{00d7}")
+    } else {
+        t!("Unknown").into()
+    }
+}
+
+fn calibration_rows(values: Option<client::PadCalibration>) -> [(&'static str, String); 7] {
     let toggle = |on| if on { t!("On").to_owned() } else { t!("Off").to_owned() };
     let unavailable = || t!("Unavailable").to_owned();
     [
@@ -464,6 +472,8 @@ fn calibration_rows(values: Option<client::PadCalibration>) -> [(&'static str, S
         (t!("Trigger threshold"), values.map_or_else(unavailable, |v| calibration_percent(v.trigger_threshold))),
         (t!("Gyro"), values.map_or_else(unavailable, |v| toggle(v.gyro_enabled))),
         (t!("Game rumble"), values.map_or_else(unavailable, |v| toggle(v.rumble_enabled))),
+        (t!("Gyro sensitivity"), values.map_or_else(unavailable, |v| calibration_sensitivity(v.gyro_sensitivity))),
+        (t!("Nintendo face-button layout (global)"), values.map_or_else(unavailable, |v| toggle(v.nintendo_layout))),
     ]
 }
 
@@ -497,7 +507,9 @@ pub(crate) fn draw_calibration_readback(
     let close = overview_button(ui, focus, clip, calibration_back_id(app_id), back,
         Some(icons::CARET_LEFT), t!("Back"), SpButtonKind::Neutral, true, s);
     let rows_top = back.bottom() + 10.0 * s;
-    for (i, (name, value)) in calibration_rows(values).into_iter().enumerate() {
+    let rows = calibration_rows(values);
+    let row_count = rows.len();
+    for (i, (name, value)) in rows.into_iter().enumerate() {
         let y = rows_top + i as f32 * row_h;
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let row = p.with_clip_rect(rect.intersect(clip));
@@ -514,7 +526,7 @@ pub(crate) fn draw_calibration_readback(
             w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, value_width);
     }
 
-    (rows_top + 5.0 * row_h - top + 18.0 * s, close)
+    (rows_top + row_count as f32 * row_h - top + 18.0 * s, close)
 }
 
 #[cfg(test)]
@@ -622,12 +634,19 @@ mod tests {
         values.trigger_threshold = f32::NAN;
         values.gyro_enabled = false;
         values.rumble_enabled = true;
+        values.gyro_sensitivity = 1.25;
+        values.nintendo_layout = true;
         let rows = calibration_rows(Some(values));
         assert_eq!(rows[0].1, "12.5%");
         assert_eq!(rows[1].1, "35.0%");
         assert_eq!(rows[2].1, t!("Unknown"));
         assert_eq!(rows[3].1, t!("Off"));
         assert_eq!(rows[4].1, t!("On"));
+        assert_eq!(rows[5].1, "1.25\u{00d7}");
+        assert_eq!(rows[6].1, t!("On"));
+        assert_eq!(calibration_sensitivity(0.0), t!("Unknown"));
+        assert_eq!(calibration_sensitivity(4.01), t!("Unknown"));
+        assert_eq!(calibration_sensitivity(f32::NAN), t!("Unknown"));
         assert!(calibration_rows(None).iter().all(|(_, value)| value == t!("Unavailable")));
         assert_eq!(calibration_percent(-0.01), t!("Unknown"));
         assert_eq!(calibration_percent(0.51), t!("Unknown"));
@@ -637,7 +656,7 @@ mod tests {
     #[test]
     fn calibration_readback_only_registers_back_and_one_app_cannot_close_another() {
         let ctx = egui::Context::default();
-        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 520.0));
         let mut focus = Focus::default();
         for (selected, press, expected) in [
             (calibration_entry_id(42), true, false),
@@ -662,6 +681,8 @@ mod tests {
                 _ => None,
             }).collect();
             assert!(labels.iter().any(|label| label.contains(t!("Read-only"))));
+            assert!(labels.contains(&t!("Gyro sensitivity")));
+            assert!(labels.contains(&t!("Nintendo face-button layout (global)")));
         }
     }
 
