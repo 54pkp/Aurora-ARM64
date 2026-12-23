@@ -3149,8 +3149,10 @@ fn runtime_bridge_ok(
 /// Default (non-strict) product policy: a real local Decky plugin view that
 /// reached the host through the document-token bridge is allowed every method
 /// without native review. A missing document token / bridge (`bridge_ok ==
-/// false`), public page, fixture/probe, collection preview, synthetic context,
-/// ownerless view or missing Loader session never qualifies. Strict consent
+/// false`), public page, fixture/probe, preview-profile, synthetic context,
+/// ownerless view or missing Loader session never qualifies. A collection
+/// preview is an additive read-only Shelf projection and is not a denial.
+/// Strict consent
 /// (`AURORA_DECKY_STRICT_CONSENT=1/true/invalid`) keeps the full legacy model.
 pub(super) fn default_full_local_allow(
     consent: grants::ConsentMode,
@@ -3161,10 +3163,13 @@ pub(super) fn default_full_local_allow(
     has_session: bool,
     synthetic_only: bool,
 ) -> bool {
+    // The caller still passes the view's preview state so this security gate is
+    // audited at the call site. Collection preview is deliberately not a veto:
+    // default disclosure makes it present for every eligible non-root plugin.
+    let _ = has_preview;
     !consent.strict_consent()
         && bridge_ok
         && !fixture
-        && !has_preview
         && has_owner
         && has_session
         && !synthetic_only
@@ -3284,6 +3289,21 @@ async fn run_inner(
     if client.events.is_closed() {
         return Ok(());
     }
+    // Default (non-strict) product policy: only a real local view with the
+    // document-token bridge, an owner and a live verified Loader session gets
+    // the unconditional local-plugin allow. Evaluate this before `open`
+    // because the identity parser must know whether the legacy NPU pin applies;
+    // a failed open returns below and never dispatches. `has_session=true`
+    // describes this view once `standard::open` succeeds.
+    let full_local_allow = default_full_local_allow(
+        hooks.consent,
+        bridge_ok,
+        fixture,
+        has_preview,
+        owner.is_some(),
+        true,
+        info["syntheticOnly"] == true,
+    );
     // Probe mode never opens the Loader, even if the virtual machine happens
     // to have a process named PluginLoader or a listening loopback port.
     let mut session = if fixture {
@@ -3291,25 +3311,13 @@ async fn run_inner(
     } else {
         // open owns its bounded handshake and watches this view's revocation.
         // Do not cancel it by dropping a concurrently returned Session.
-        match standard::open(&plugin, client.events.clone()).await {
+        match standard::open(&plugin, client.events.clone(), !full_local_allow).await {
             Ok(opened) => Some(opened),
             Err(_) if client.events.is_closed() => return Ok(()),
             Err(error) => return Err(Fault::Loader(error)),
         }
     };
-    // Default (non-strict) product policy: only a real local view with the
-    // document-token bridge, an owner and a live verified Loader session gets
-    // the unconditional local-plugin allow. Everything else keeps the legacy
-    // per-request review, and strict consent keeps it for every view.
-    let full_local_allow = default_full_local_allow(
-        hooks.consent,
-        bridge_ok,
-        fixture,
-        has_preview,
-        owner.is_some(),
-        session.is_some(),
-        info["syntheticOnly"] == true,
-    );
+    let full_local_allow = full_local_allow && session.is_some();
     if let Some(opened) = session.as_mut() {
         opened.set_strict_consent(!full_local_allow);
     }
@@ -7883,11 +7891,12 @@ mod tests {
         let default = grants::ConsentMode::from_setting(None);
         let strict = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
         assert!(default_full_local_allow(default, true, false, false, true, true, false));
-        // A missing document token/bridge, public page, preview, fixture/probe,
+        // A missing document token/bridge, public page, fixture/probe,
         // synthetic context, missing owner or missing Loader session never allow.
         assert!(!default_full_local_allow(default, false, false, false, true, true, false));
         assert!(!default_full_local_allow(default, true, true, false, true, true, false));
-        assert!(!default_full_local_allow(default, true, false, true, true, true, false));
+        // Collection preview is compatible with default full local allow.
+        assert!(default_full_local_allow(default, true, false, true, true, true, false));
         assert!(!default_full_local_allow(default, true, false, false, false, true, false));
         assert!(!default_full_local_allow(default, true, false, false, true, false, false));
         assert!(!default_full_local_allow(default, true, false, false, true, true, true));
@@ -7901,5 +7910,30 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn wave52_default_full_local_allow_with_preview_keeps_bridge_owner_session_gates() {
+        use std::ffi::OsStr;
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
+        // has_preview=true is the normal default auto-disclosure path. It must
+        // still be full_local_allow while the document-token bridge, owner and
+        // live Loader session are present.
+        assert!(default_full_local_allow(default, true, false, true, true, true, false));
+        for (bridge_ok, fixture, owner, session, synthetic, label) in [
+            (false, false, true, true, false, "missing document-token bridge"),
+            (true, true, true, true, false, "fixture/public probe"),
+            (true, false, false, true, false, "ownerless view"),
+            (true, false, true, false, false, "missing live Loader session"),
+            (true, false, true, true, true, "synthetic context"),
+        ] {
+            assert!(
+                !default_full_local_allow(default, bridge_ok, fixture, true, owner, session, synthetic),
+                "{label}"
+            );
+        }
+        // Strict mode never obtains the default allow, preview or not.
+        assert!(!default_full_local_allow(strict, true, false, true, true, true, false));
     }
 }

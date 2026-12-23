@@ -160,11 +160,16 @@ pub(super) enum Navigation {
 }
 
 fn ready(p: &Plugin) -> bool {
+    ready_for(p, grants::ConsentMode::native())
+}
+
+fn ready_for(p: &Plugin, mode: grants::ConsentMode) -> bool {
     p.status == Status::Loaded
         && p.version.is_some()
         && p.loaded_version == p.version
-        && matches!(p.api_version, Some(0 | 1 | 2))
+        && (matches!(p.api_version, Some(0 | 1 | 2)) || (p.api_version == Some(3) && !mode.strict_consent()))
         && (!loader::standard::HostSafetyPolicy::is_npu_plugin(&p.name)
+            || !mode.strict_consent()
             || (p.api_version == Some(1)
                 && p.version.as_deref() == Some(loader::standard::HostSafetyPolicy::NPU_AUDITED_VERSION)))
 }
@@ -216,11 +221,17 @@ fn collection_start(
 ) -> CollectionStart {
     // Consume decisions on every path, including a switch of mode or identity.
     let decision = pending.take();
-    if !needs_collection_disclosure(plugin, owner, logged_in, isolated)
-        || !(mode.strict_consent() || services::tech::is_plugin(&plugin.name))
-    {
-        // Opening an ordinary plugin is not consent to project private collections.
+    if !needs_collection_disclosure(plugin, owner, logged_in, isolated) {
         return CollectionStart::Open(None);
+    }
+    if !mode.strict_consent() {
+        // Default product policy: every eligible local non-root plugin opens
+        // with its own native inventory identity; there is no disclosure sheet.
+        return CollectionStart::Open(Some((
+            owner,
+            plugin.name.clone(),
+            plugin.version.clone().unwrap_or_default(),
+        )));
     }
     match decision {
         Some(CollectionDisclosure::Deny) => CollectionStart::Open(None),
@@ -3699,6 +3710,7 @@ mod tests {
 
     #[test]
     fn only_matching_enabled_modules_can_open() {
+        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
         let mut p = Plugin {
             name: "Any new name".into(),
             version: Some("1".into()),
@@ -3707,26 +3719,26 @@ mod tests {
             root: false,
             api_version: Some(1),
         };
-        assert!(ready(&p));
+        assert!(ready_for(&p, strict));
         for state in [Status::Unknown, Status::Disabled, Status::Missing] {
             p.status = state;
-            assert!(!ready(&p));
+            assert!(!ready_for(&p, strict));
         }
         p.status = Status::Loaded;
         p.api_version = None;
-        assert!(!ready(&p));
+        assert!(!ready_for(&p, strict));
         p.api_version = Some(0);
-        assert!(ready(&p));
+        assert!(ready_for(&p, strict));
         p.api_version = Some(2);
-        assert!(ready(&p));
+        assert!(ready_for(&p, strict));
         p.api_version = Some(3);
-        assert!(!ready(&p));
+        assert!(!ready_for(&p, strict));
         p.api_version = Some(1);
         p.loaded_version = Some("2".into());
-        assert!(!ready(&p));
+        assert!(!ready_for(&p, strict));
         p.loaded_version = None;
         p.version = None;
-        assert!(!ready(&p));
+        assert!(!ready_for(&p, strict));
 
         // Odin3 NPU Power stays strictly pinned to audited API 1 / version 0.1.1.
         let mut npu = Plugin {
@@ -3737,13 +3749,44 @@ mod tests {
             root: true,
             api_version: Some(1),
         };
-        assert!(ready(&npu));
+        assert!(ready_for(&npu, strict));
         npu.api_version = Some(2);
-        assert!(!ready(&npu));
+        assert!(!ready_for(&npu, strict));
         npu.api_version = Some(1);
         npu.version = Some("0.1.2".into());
         npu.loaded_version = Some("0.1.2".into());
-        assert!(!ready(&npu));
+        assert!(!ready_for(&npu, strict));
+    }
+
+    #[test]
+    fn wave52_default_unknown_npu_version_is_ready_but_strict_keeps_pin() {
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
+        for (version, api) in [("0.1.2", 1), ("9.9.9", 2)] {
+            let npu = Plugin {
+                name: "Odin3 NPU Power".into(),
+                version: Some(version.into()),
+                loaded_version: Some(version.into()),
+                status: Status::Loaded,
+                root: true,
+                api_version: Some(api),
+            };
+            assert!(ready_for(&npu, default), "default accepts {version} API {api}");
+            assert!(!ready_for(&npu, strict), "strict keeps the API 1 / 0.1.1 pin");
+        }
+        // Shape and loaded-inventory checks still fail closed even in default mode.
+        let mut unavailable = Plugin {
+            name: "Odin3 NPU Power".into(),
+            version: Some("9.9.9".into()),
+            loaded_version: Some("9.9.9".into()),
+            status: Status::Disabled,
+            root: true,
+            api_version: Some(1),
+        };
+        assert!(!ready_for(&unavailable, default));
+        unavailable.status = Status::Loaded;
+        unavailable.loaded_version = Some("9.9.8".into());
+        assert!(!ready_for(&unavailable, default));
     }
 
     #[test]
@@ -3901,29 +3944,62 @@ mod tests {
     }
 
     #[test]
-    fn default_ordinary_open_neither_requires_nor_reuses_private_collection_disclosure() {
+    fn wave52_default_auto_disclosure_covers_vela_clash_and_tech_without_ask() {
+        use std::ffi::OsStr;
         let owner = 42;
         let default = grants::ConsentMode::from_setting(None);
-        let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
-        for name in ["Vela", "Decky Clash ARM64"] {
+        let strict = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
+        for name in ["Vela", "Decky Clash ARM64", "Tech Collections"] {
             let plugin = loaded_plugin(name);
+            let version = plugin.version.clone().expect("fixture version");
+            let expected = Some((owner, name.to_owned(), version.clone()));
             let mut pending = None;
-            assert_eq!(collection_start(&plugin, owner, true, false, default, &mut pending), CollectionStart::Open(None));
-            assert_eq!(collection_start(&plugin, owner, true, false, strict, &mut pending), CollectionStart::Ask);
-            pending = Some(CollectionDisclosure::Allow { owner, name: name.into(), version: "1.0.0".into() });
-            // Even an unconsumed decision from a prior mode cannot attach the Shelf.
-            assert_eq!(collection_start(&plugin, owner, true, false, default, &mut pending), CollectionStart::Open(None));
+            assert_eq!(
+                collection_start(&plugin, owner, true, false, default, &mut pending),
+                CollectionStart::Open(expected.clone()),
+                "{name}: default auto-discloses without asking"
+            );
             assert!(pending.is_none());
+            // A pending strict-mode answer is consumed and cannot suppress or
+            // replace the default native-identity disclosure.
+            pending = Some(CollectionDisclosure::Deny);
+            assert_eq!(
+                collection_start(&plugin, owner, true, false, default, &mut pending),
+                CollectionStart::Open(expected.clone()),
+                "{name}: a stale Deny is not a default blocker"
+            );
+            assert!(pending.is_none());
+            pending = Some(CollectionDisclosure::Allow { owner, name: name.into(), version: version.clone() });
+            assert_eq!(
+                collection_start(&plugin, owner, true, false, default, &mut pending),
+                CollectionStart::Open(expected.clone()),
+                "{name}"
+            );
+            assert!(pending.is_none());
+
+            // Strict consent keeps the original one-view sheet contract.
+            pending = None;
+            assert_eq!(collection_start(&plugin, owner, true, false, strict, &mut pending), CollectionStart::Ask, "{name}");
+            pending = Some(CollectionDisclosure::Deny);
+            assert_eq!(collection_start(&plugin, owner, true, false, strict, &mut pending), CollectionStart::Open(None), "{name}");
+            pending = Some(CollectionDisclosure::Allow { owner, name: name.into(), version: version.clone() });
+            assert_eq!(
+                collection_start(&plugin, owner, true, false, strict, &mut pending),
+                CollectionStart::Open(expected.clone()),
+                "{name}"
+            );
+            assert!(pending.is_none());
+            assert_eq!(collection_start(&plugin, owner, true, false, strict, &mut pending), CollectionStart::Ask, "{name}");
         }
     }
 
     #[test]
     fn tech_and_strict_disclosures_require_an_exact_one_view_allow() {
         let owner = 42;
-        let default = grants::ConsentMode::from_setting(None);
         let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
-        for (name, mode) in [("Tech Collections", default), ("Tech Collections", strict), ("Vela", strict), ("Decky Clash ARM64", strict)] {
+        for name in ["Tech Collections", "Vela", "Decky Clash ARM64"] {
             let plugin = loaded_plugin(name);
+            let mode = strict;
             let mut pending = None;
             assert_eq!(collection_start(&plugin, owner, true, false, mode, &mut pending), CollectionStart::Ask);
             pending = Some(CollectionDisclosure::Deny);
@@ -3943,6 +4019,7 @@ mod tests {
 
     #[test]
     fn collection_start_drops_pending_allow_if_the_scope_is_ineligible() {
+        let default = grants::ConsentMode::from_setting(None);
         let strict = grants::ConsentMode::from_setting(Some(std::ffi::OsStr::new("1")));
         for (name, owner, logged_in, isolated, root, version) in [
             ("Tech Collections", 0, true, false, false, Some("1.0.0")),
@@ -3958,11 +4035,13 @@ mod tests {
             plugin.root = root;
             plugin.version = version.map(str::to_owned);
             plugin.loaded_version = plugin.version.clone();
-            let mut pending = Some(CollectionDisclosure::Allow {
-                owner, name: name.into(), version: version.unwrap_or("").into(),
-            });
-            assert_eq!(collection_start(&plugin, owner, logged_in, isolated, strict, &mut pending), CollectionStart::Open(None));
-            assert!(pending.is_none());
+            for mode in [default, strict] {
+                let mut pending = Some(CollectionDisclosure::Allow {
+                    owner, name: name.into(), version: version.unwrap_or("").into(),
+                });
+                assert_eq!(collection_start(&plugin, owner, logged_in, isolated, mode, &mut pending), CollectionStart::Open(None));
+                assert!(pending.is_none());
+            }
         }
     }
 

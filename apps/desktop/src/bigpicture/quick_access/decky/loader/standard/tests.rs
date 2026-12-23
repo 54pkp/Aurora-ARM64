@@ -31,32 +31,32 @@ fn reject_unverified_metadata_before_connecting() {
         status: Status::Loaded,
         loaded_version: Some("0.1.1".into()),
     };
-    assert!(Identity::from_plugin(&plugin).is_ok());
+    assert!(Identity::from_plugin(&plugin, true).is_ok());
     plugin.status = Status::Disabled;
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Unavailable)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Unavailable)));
     plugin.status = Status::Unknown;
     plugin.version = Some("0.1.2".into());
     plugin.loaded_version = None;
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
     plugin.name = NAME.into();
     plugin.api_version = None;
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
     plugin.api_version = Some(1);
     plugin.loaded_version = Some("different".into());
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
 
     // Bidi/zero-width labels can never become a trusted plugin identity.
     plugin.name = "Bad\u{202e}Name".into();
     plugin.version = Some(VERSION.into());
     plugin.loaded_version = Some(VERSION.into());
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Invalid)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Invalid)));
     plugin.name = "Bad\u{200b}Name".into();
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Invalid)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Invalid)));
 
     plugin.name = NAME.into();
     plugin.version = Some("1.0\u{202e}".into());
     plugin.loaded_version = None;
-    assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
 }
 
 #[test]
@@ -469,6 +469,61 @@ async fn wave51_strict_consent_keeps_legacy_access_and_rejects_default_allow_tic
         );
         assert_eq!(out, Ok(json!({"ok": true})));
         tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wave52_default_unknown_npu_version_is_allowed_but_strict_keeps_pin() {
+    run(async {
+        let unknown = Plugin {
+            name: NPU.into(),
+            version: Some("9.9.9".into()),
+            api_version: Some(2),
+            root: true,
+            status: Status::Loaded,
+            loaded_version: Some("9.9.9".into()),
+        };
+        assert!(matches!(Identity::from_plugin(&unknown, true), Err(Failure::Version)));
+        let identity = Identity::from_plugin(&unknown, false)
+            .expect("default local policy must not pin the NPU plugin version or API");
+        let (mut session, mut peer) = pair_with(identity).await;
+        session.set_strict_consent(false);
+        assert_eq!(session.access("get_npu_status", &[]), Access::Allow);
+        assert_eq!(session.access("set_npu_profile", &[json!("balanced")]), Access::Allow);
+        let (result, ()) = tokio::join!(
+            session.call("set_npu_profile", vec![json!("balanced")], Approval::Allow),
+            async {
+                peer.verify(json!([])).await;
+                let msg = peer.read().await;
+                assert_eq!(msg["route"], "loader/call_plugin_method");
+                assert_eq!(msg["args"], json!([NPU, "set_npu_profile", "balanced"]));
+                peer.answer(msg["id"].as_u64().unwrap(), json!(true)).await;
+            }
+        );
+        assert_eq!(result, Ok(json!(true)));
+        tokio::join!(session.close(), peer.closed());
+
+        // Strict keeps both the exact audited identity pin and alias rejection.
+        let pinned = Plugin {
+            name: NPU.into(),
+            version: Some(HostSafetyPolicy::NPU_AUDITED_VERSION.into()),
+            api_version: Some(1),
+            root: true,
+            status: Status::Loaded,
+            loaded_version: Some(HostSafetyPolicy::NPU_AUDITED_VERSION.into()),
+        };
+        assert!(Identity::from_plugin(&pinned, true).is_ok());
+        let alias = Plugin {
+            name: "odin3-npu-power".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: true,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        assert!(Identity::from_plugin(&alias, false).is_ok(), "default has no plugin-name gate");
+        assert!(matches!(Identity::from_plugin(&alias, true), Err(Failure::Rejected)));
     })
     .await;
 }
@@ -1144,7 +1199,7 @@ async fn wave4_supported_api_matrix_uses_verified_private_mock_sessions() {
                 name: NAME.into(), version: Some(VERSION.into()), api_version: Some(api),
                 root: false, status: Status::Loaded, loaded_version: Some(VERSION.into()),
             };
-            let identity = Identity::from_plugin(&plugin).unwrap();
+            let identity = Identity::from_plugin(&plugin, true).unwrap();
             let (session, mut peer) = pair_with(identity).await;
             let client = async {
                 if api == 0 {
@@ -1180,21 +1235,21 @@ fn wave4_rejects_unsupported_versions_and_keeps_npu_pinned() {
     };
     for api in [None, Some(4)] {
         p.api_version = api;
-        assert!(matches!(Identity::from_plugin(&p), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&p, true), Err(Failure::Version)));
     }
     p.name = NPU.into();
     p.version = Some(HostSafetyPolicy::NPU_AUDITED_VERSION.into());
     p.loaded_version = p.version.clone();
     for api in [0, 2, 3, 4] {
         p.api_version = Some(api);
-        assert!(matches!(Identity::from_plugin(&p), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&p, true), Err(Failure::Version)));
     }
     p.api_version = Some(1);
-    let id = Identity::from_plugin(&p).unwrap();
+    let id = Identity::from_plugin(&p, true).unwrap();
     assert_eq!(id.access(HostSafetyPolicy::NPU_ALLOWED_METHOD, &[]), Access::ReadOnly);
     assert_eq!(id.access("set_profile", &[]), Access::Denied);
     p.name = "odin3-npu-power".into();
-    assert!(matches!(Identity::from_plugin(&p), Err(Failure::Rejected)));
+    assert!(matches!(Identity::from_plugin(&p, true), Err(Failure::Rejected)));
     for (remote, isolated, expected) in [(false,false,true),(true,false,false),(false,true,false),(true,true,false)] {
         assert_eq!(HostSafetyPolicy::local_surface_flags(remote, isolated), expected);
     }

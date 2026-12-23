@@ -244,11 +244,13 @@ fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
 fn bridge_allowed(
     dedicated: bool,
     isolated: bool,
-    collection_preview: bool,
     preview_profile: bool,
     isolated_probe: bool,
 ) -> bool {
-    dedicated && !isolated && !collection_preview && !preview_profile && !isolated_probe
+    // A collection preview adds read-only data to this already-authenticated
+    // local document; it does not revoke document-token bridge eligibility.
+    // Preview-profile, isolated probe and fixture/demo views remain excluded.
+    dedicated && !isolated && !preview_profile && !isolated_probe
 }
 
 // Native status text for the K09 read-only local connection. The original
@@ -318,7 +320,6 @@ impl Host {
         let bridge_ok = bridge_allowed(
             super::dedicated_session(),
             isolated,
-            preview.is_some(),
             client::store::preview_root().is_some(),
             std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")),
         );
@@ -338,6 +339,9 @@ impl Host {
         );
         let read_only = !full_local_allow && super::context::is_strictly_read_only_plugin(&plugin.name);
         let mut info = info;
+        // The page uses the same native policy as the host so default mode
+        // never adds a JavaScript-side read-only lock. Strict keeps K09's split.
+        info["strictConsent"] = Value::Bool(consent.strict_consent());
         super::context::enforce_plugin_policy(&mut info, &plugin.name);
         let initial_telemetry = info.clone();
         let initial_playback_appid = f.app.state.playing.filter(|&id| id != 0);
@@ -1744,18 +1748,40 @@ mod tests {
             let preview = local_preview(&wine, owner, true, false, disclosure);
             assert!(preview.is_none());
             // Eligible for native bridge review; this does not imply authorization.
-            assert!(bridge_allowed(true, false, preview.is_some(), false, false));
+            assert!(bridge_allowed(true, false, false, false));
         }
     }
 
     #[test]
-    fn bridge_allowed_requires_real_odin_session_and_rejects_isolated_or_preview_modes() {
-        assert!(bridge_allowed(true, false, false, false, false));
-        assert!(!bridge_allowed(false, false, false, false, false), "non-odin");
-        assert!(!bridge_allowed(true, true, false, false, false), "fixture/demo");
-        assert!(!bridge_allowed(true, false, true, false, false), "collection preview");
-        assert!(!bridge_allowed(true, false, false, true, false), "preview profile");
-        assert!(!bridge_allowed(true, false, false, false, true), "isolated probe");
+    fn bridge_allowed_requires_real_odin_session_and_rejects_isolated_or_preview_profiles() {
+        assert!(bridge_allowed(true, false, false, false));
+        assert!(!bridge_allowed(false, false, false, false), "non-odin");
+        assert!(!bridge_allowed(true, true, false, false), "fixture/demo");
+        assert!(!bridge_allowed(true, false, true, false), "preview profile");
+        assert!(!bridge_allowed(true, false, false, true), "isolated probe");
+    }
+
+    #[test]
+    fn wave52_collection_preview_does_not_revoke_document_token_bridge_eligibility() {
+        let owner = 76561198000000001;
+        let tech = Plugin {
+            name: "Tech Collections".into(),
+            version: Some("1.0.0".into()),
+            loaded_version: Some("1.0.0".into()),
+            status: super::super::inventory::Status::Loaded,
+            root: false,
+            api_version: Some(1),
+        };
+        let preview = local_preview(&tech, owner, true, false, Some((owner, "Tech Collections", "1.0.0")));
+        assert!(preview.is_some(), "default auto-disclosure creates the private-collection preview");
+        assert!(
+            bridge_allowed(true, false, false, false),
+            "the document-token gate must not be revoked by a collection preview"
+        );
+        assert!(!bridge_allowed(false, false, false, false));
+        assert!(!bridge_allowed(true, true, false, false));
+        assert!(!bridge_allowed(true, false, true, false));
+        assert!(!bridge_allowed(true, false, false, true));
     }
 
     #[test]

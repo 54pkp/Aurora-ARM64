@@ -652,13 +652,15 @@ struct Identity {
 }
 
 impl Identity {
-    fn from_plugin(plugin: &Plugin) -> Result<Self, Failure> {
+    fn from_plugin(plugin: &Plugin, strict_consent: bool) -> Result<Self, Failure> {
         if !displayable(&plugin.name) {
             return Err(Failure::Invalid);
         }
         // Only the audited display identity is eligible for the read-only NPU
-        // session; reserved NPU aliases are never treated as generic plugins.
-        if super::super::grants::is_npu_plugin(&plugin.name)
+        // session in strict mode; reserved NPU aliases are never treated as
+        // generic plugins there. The default local policy has no name gate.
+        if strict_consent
+            && super::super::grants::is_npu_plugin(&plugin.name)
             && !HostSafetyPolicy::is_npu_plugin(&plugin.name)
         {
             return Err(Failure::Rejected);
@@ -672,7 +674,8 @@ impl Identity {
         let Some(api_version @ (0 | 1 | 2 | 3)) = plugin.api_version else {
             return Err(Failure::Version);
         };
-        if (HostSafetyPolicy::is_npu_plugin(&plugin.name)
+        if (strict_consent
+            && HostSafetyPolicy::is_npu_plugin(&plugin.name)
             && (api_version != 1 || version != HostSafetyPolicy::NPU_AUDITED_VERSION))
             || plugin.loaded_version.as_deref().is_some_and(|loaded| loaded != version)
         {
@@ -1474,12 +1477,16 @@ impl Drop for Session {
 
 // Each Host owns one fresh receiver. Its closure permanently revokes this
 // generation, even before the renderer task drops its pending RPC futures.
-pub(in super::super) async fn open<T: Send + 'static>(plugin: &Plugin, view: mpsc::Sender<T>) -> Result<Session, Failure> {
+pub(in super::super) async fn open<T: Send + 'static>(
+    plugin: &Plugin,
+    view: mpsc::Sender<T>,
+    strict_consent: bool,
+) -> Result<Session, Failure> {
     if view.is_closed() {
         return Err(Failure::Interrupted);
     }
     if !HostSafetyPolicy::local_surface() { return Err(Failure::Session); }
-    let identity = Identity::from_plugin(plugin)?;
+    let identity = Identity::from_plugin(plugin, strict_consent)?;
     check_open_backoff(StdInstant::now())?;
     let lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
     let view_probe = view.clone();
@@ -2129,7 +2136,7 @@ mod resilience_tests {
         };
         let (tx, rx) = mpsc::channel::<()>(1);
         drop(rx);
-        let result = open(&plugin, tx).await;
+        let result = open(&plugin, tx, true).await;
         assert!(matches!(result, Err(Failure::Interrupted)));
     }
 
@@ -2143,7 +2150,7 @@ mod resilience_tests {
             status: Status::Loaded,
             loaded_version: Some("0.1.1".into()),
         };
-        let id = Identity::from_plugin(&plugin).unwrap();
+        let id = Identity::from_plugin(&plugin, true).unwrap();
         assert_eq!(id.access("get_npu_status", &[]), Access::ReadOnly);
         assert_eq!(id.access("get_npu_status", &[json!(1)]), Access::Denied);
         for forbidden in [
@@ -2156,13 +2163,13 @@ mod resilience_tests {
         }
         plugin.version = Some("0.1.2".into());
         plugin.loaded_version = Some("0.1.2".into());
-        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
         plugin.version = Some("0.1.1".into());
         plugin.loaded_version = Some("0.1.1".into());
         plugin.api_version = Some(0);
-        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
         plugin.api_version = Some(2);
-        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
     }
 
     #[test]
@@ -2175,7 +2182,7 @@ mod resilience_tests {
             status: Status::Loaded,
             loaded_version: Some("1.2.0".into()),
         };
-        let id0 = Identity::from_plugin(&plugin).expect("api_version 0 accepted");
+        let id0 = Identity::from_plugin(&plugin, true).expect("api_version 0 accepted");
         assert!(
             id0.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 0}]))
                 .is_ok()
@@ -2185,13 +2192,13 @@ mod resilience_tests {
                 .is_ok()
         );
         plugin.api_version = Some(1);
-        let id1 = Identity::from_plugin(&plugin).expect("api_version 1 accepted");
+        let id1 = Identity::from_plugin(&plugin, true).expect("api_version 1 accepted");
         assert!(
             id1.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
                 .is_ok()
         );
         plugin.api_version = Some(2);
-        let id2 = Identity::from_plugin(&plugin).expect("api_version 2 accepted");
+        let id2 = Identity::from_plugin(&plugin, true).expect("api_version 2 accepted");
         assert!(
             id2.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
                 .is_ok()
@@ -2201,15 +2208,15 @@ mod resilience_tests {
                 .is_ok()
         );
         plugin.api_version = Some(3);
-        let id3 = Identity::from_plugin(&plugin).expect("api_version 3 accepted");
+        let id3 = Identity::from_plugin(&plugin, true).expect("api_version 3 accepted");
         assert!(
             id3.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 2}]))
                 .is_ok()
         );
         plugin.api_version = Some(4);
-        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
         plugin.api_version = None;
-        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
     }
 
     #[test]
