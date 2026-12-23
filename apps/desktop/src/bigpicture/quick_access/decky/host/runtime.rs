@@ -2150,30 +2150,30 @@ struct ArmadaQaTrace {
 }
 
 impl ArmadaQaTrace {
-    fn record(&mut self, id: u64, gen: u64, stage: &'static str, class: &'static str) {
+    fn record(&mut self, id: u64, generation: u64, stage: &'static str, class: &'static str) {
         self.seq += 1;
         tracing::info!(target: "aurora::qa::p02b05",
-            view = self.view, gen, id, seq = self.seq, stage, class,
+            view = self.view, generation, id, seq = self.seq, stage, class,
             "get_device_config");
     }
 
-    fn request(&mut self, req: &Request, gen: u64) {
+    fn request(&mut self, req: &Request, generation: u64) {
         if req.method != "get_device_config" || self.count >= 16 {
             return;
         }
         self.count += 1;
-        self.pending.insert(req.id, (gen, false));
+        self.pending.insert(req.id, (generation, false));
         let class = match (&req.target, req.args.is_empty()) {
             (RequestTarget::LoaderLegacy, true) => "legacy-noargs",
             (RequestTarget::Loader, true) => "positional-noargs",
             _ => "other",
         };
-        self.record(req.id, gen, "request", class);
+        self.record(req.id, generation, "request", class);
     }
 
-    fn native_result(&mut self, id: u64, gen: u64, result: &Result<Value, CallError>) {
+    fn native_result(&mut self, id: u64, generation: u64, result: &Result<Value, CallError>) {
         let Some((issued, saw_loader)) = self.pending.get_mut(&id) else { return; };
-        if *issued != gen {
+        if *issued != generation {
             return;
         }
         let (stage, class) = match result {
@@ -2185,13 +2185,13 @@ impl ArmadaQaTrace {
             Err(CallError::Loader(_)) => ("loader", "error"),
             Err(CallError::Service(_)) => ("host", "error"),
         };
-        self.record(id, gen, stage, class);
+        self.record(id, generation, stage, class);
     }
 
-    fn renderer_result(&mut self, msg: &Value, gen: u64) {
+    fn renderer_result(&mut self, msg: &Value, generation: u64) {
         let Some(id) = msg["id"].as_u64() else { return; };
         let Some(&(issued, saw_loader)) = self.pending.get(&id) else { return; };
-        if issued != gen {
+        if issued != generation {
             return;
         }
         let class = match msg["class"].as_str() {
@@ -2206,7 +2206,7 @@ impl ArmadaQaTrace {
             _ => return,
         };
         self.pending.remove(&id);
-        self.record(id, gen, "renderer", class);
+        self.record(id, generation, "renderer", class);
     }
 }
 

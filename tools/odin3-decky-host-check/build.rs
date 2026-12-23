@@ -72,6 +72,22 @@ fn main() {
             format!("#[path={path:?}] {visibility}mod {name};\n"),
         )
         .unwrap();
+        if name == "runtime" {
+            // A #[path]-loaded file resolves its child modules beside it, not
+            // in a runtime/ directory. Copy the production pair flat into
+            // OUT_DIR so the real `mod turnip_read_ingress;` resolves.
+            let runtime_copy = out.join("runtime_module_body.rs");
+            fs::copy(&path, &runtime_copy).unwrap();
+            let ingress = root.join("host/runtime/turnip_read_ingress.rs");
+            assert!(ingress.symlink_metadata().unwrap().is_file());
+            println!("cargo:rerun-if-changed={}", ingress.display());
+            fs::copy(&ingress, out.join("turnip_read_ingress.rs")).unwrap();
+            fs::write(
+                out.join("runtime_module.rs"),
+                format!("#[path={runtime_copy:?}] {visibility}mod {name};\n"),
+            )
+            .unwrap();
+        }
     }
     let process_guard = repo.join("apps/desktop/src/bigpicture/system/process_guard.rs");
     assert!(process_guard.symlink_metadata().unwrap().is_file());
