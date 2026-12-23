@@ -620,7 +620,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
         .filter(|hash| !hash.is_empty() && !hash.bytes().all(|byte| byte == b'0'))
         .map(|hash| model::art::avatar_full(Some(hash)));
-    let av_rect = layout.avatar_rect;
+    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit,
+        odin == Some(PageChrome::Home) && !state.opaque);
     if av_rect.is_positive() {
         let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
@@ -1273,6 +1274,39 @@ mod tests {
         }
     }
 
+#[test]
+    fn w52w_home_avatar_ink_fits_reserved_hit_slot_and_only_home_uses_css_scale() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true,
+            Some(PageChrome::Home));
+        let slot = layout.avatar_rect;
+        let ink = top_avatar_ink_rect(slot, layout.status_unit, true);
+        assert!((ink.width() - 45.44).abs() < 0.001);
+        assert!((ink.height() - 45.44).abs() < 0.001);
+        assert!((slot.width() - 48.0).abs() < 0.001);
+        assert!((slot.right() - ink.right()).abs() < 0.001);
+        assert!((slot.center().y - ink.center().y).abs() < 0.001);
+        assert!(slot.contains_rect(ink));
+        assert!(!ink.intersect(layout.clock_rect).is_positive());
+        assert_eq!(top_avatar_ink_rect(slot, layout.status_unit, false), slot);
+        let mut state = sample_top_state();
+        state.opaque = false;
+        state.avatar_focused = true;
+        state.skip_avatar_fill = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, Some(PageChrome::Home)));
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.rect == ink && r.fill == SpPalette::GREYNEUTRAL_7)));
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.rect == slot.expand(2.0 * layout.status_unit).intersect(layout.bar_rect)
+                && r.fill == SpPalette::FOCUS_BG)));
+        let tiny = Rect::from_min_size(pos2(12.0, 8.0), vec2(18.0, 18.0));
+        assert_eq!(top_avatar_ink_rect(tiny, 1.5, true), tiny);
+    }
+
     #[test]
     fn odin_status_cluster_is_inset_without_moving_the_home_bands_or_hit_order() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -1347,6 +1381,22 @@ mod tests {
             if stroke.color == SpPalette::DESTRUCTIVE_RED)), "disconnect indicator hidden");
     }
 
+#[test]
+    fn w52w_home_controller_footer_css_ink_edges_gaps_and_scale() {
+        // A 1920x1080 1.5-scale sample maps 1 CSS px to 1.42 local units;
+        // a half-size logical viewport yields exactly half every interval.
+        for factor in [1.0_f32, 0.5, 2.0] {
+            let (unit, pad, gap) = home_controller_footer_geometry(1920.0 * factor, 1.5 * factor, 1.35);
+            let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.001;
+            assert!(near(unit, 1.42 * factor));
+            assert!(near(pad + 1.35 * unit, 43.92 * factor)); // near 31 CSS / 44.02 px
+            assert!(near(gap + 2.0 * 1.35 * unit, 22.72 * factor));
+            assert!(near(25.0 * unit, 35.50 * factor));
+            assert!(near(12.0 * unit, 17.04 * factor));
+        }
+        assert!((footer_safe_inset(1920.0, 1.5, true) - 49.92).abs() < 0.01);
+    }
+
     #[test]
     fn odin_home_footer_centers_on_reference_and_keeps_action_indices_and_paint_band() {
         let ctx = egui::Context::default();
@@ -1371,7 +1421,13 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [3, 7, 9]);
         assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
+        let (unit, pad, _) = home_controller_footer_geometry(bar.width(), 1.5, 1.35);
+        assert!((hits[0].1.left() - bar.left() + 1.35 * unit - 43.92).abs() < 0.01);
+        assert!((bar.right() - hits[2].1.right() - pad).abs() < 0.01);
         let shapes = collect_shapes(&out.shapes);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+            if t.galley.job.text == "SELECT"
+                && (t.galley.job.sections[0].format.font_id.size - 12.0 * unit).abs() < 0.01)));
         assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(x)
             if x.fill == SpPalette::PLAY_GREEN && (x.rect.center().y - bar.center().y).abs() < 1.0)));
         assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)

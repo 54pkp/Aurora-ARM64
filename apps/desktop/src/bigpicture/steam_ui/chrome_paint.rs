@@ -334,6 +334,17 @@ fn tabular_status_font(scale: f32) -> FontId {
 }
 
 
+// home.topbar.default.layout.json /nodes/13: avatar image 32 CSS px.
+// Keep the existing focus/hit slot and trailing reservation; only the ink
+// follows the measured Home image size. The actual texture and fallback
+// use this same rectangle.
+fn top_avatar_ink_rect(slot: Rect, s: f32, measured_home: bool) -> Rect {
+    if !measured_home || !primitives::rect_is_finite(slot) { return slot; }
+    let side = (32.0 * home_css_unit(s)).min(slot.width()).min(slot.height());
+    if !side.is_finite() || side <= 0.0 { return slot; }
+    Rect::from_min_size(pos2(slot.right() - side, slot.center().y - side * 0.5), vec2(side, side))
+}
+
 fn solid_native_status_bell(odin: Option<PageChrome>, opaque: bool) -> bool {
     !opaque && matches!(odin, Some(PageChrome::Home | PageChrome::Detail))
 }
@@ -485,8 +496,9 @@ fn paint_top_bar_chrome(
             p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
         }
         if !state.skip_avatar_fill {
-            paint_avatar_fallback(p, layout.avatar_rect, state.avatar_initials, s);
-            paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s, odin.is_some());
+            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, odin_home);
+            paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
+            paint_avatar_presence_border(p, ink_rect, state.presence, s, odin.is_some());
         }
     }
 }
@@ -906,6 +918,18 @@ fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
     inset.clamp(8.0 * s, (width * 0.08).max(8.0 * s))
 }
 
+// Home controller legend: home.topbar.default.layout.json /nodes/75..82.
+// First and last ink 31 CSS px from the outer edges, face glyph 25 CSS,
+// label gap 8 CSS, and 16 CSS between adjacent prompts' ink. The 1.4vw
+// safe edge plus 12 CSS tracks viewport width; remove each slot's own
+// inset once so it is not charged twice. No changes to keyboard bindings.
+fn home_controller_footer_geometry(width: f32, s: f32, item_inset: f32) -> (f32, f32, f32) {
+    let unit = primitives::sanitize_scale(home_css_unit(s));
+    let inset = (width * 0.014 + (12.0 - item_inset) * unit)
+        .clamp(8.0 * unit, (width * 0.08).max(8.0 * unit));
+    (unit, inset, (16.0 - 2.0 * item_inset).max(0.0) * unit)
+}
+
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
 /// translucent `rgba(0,0,0,0.5)` (or `#000000` when `opaque`) + `sp_gradient_divider` top hairline,
 /// left prompts (`STEAM Menu`) and right contextual prompts rendered exclusively via
@@ -977,8 +1001,16 @@ fn paint_footer_chrome_for_home(
     );
     primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
 
-    // 3. Safe horizontal padding (`padding: 0 calc(12px + 1.4vw - 8px)`).
-    let pad_x = footer_safe_inset(bar_rect.width(), s, odin.is_some() || (home && !opaque));
+    // 3. Preserve the old keyboard, covered, and non-Home routes. Only
+    // the uncovered native Home controller legend has matching goldens.
+    let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
+    let glyph_scale = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
+    let (s, pad_x, item_gap) = if odin_home && family != GlyphFamily::Keyboard {
+        home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
+    } else {
+        (glyph_scale, footer_safe_inset(bar_rect.width(), s, odin.is_some() || (home && !opaque)),
+            if odin.is_some() { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
+    };
     let inner = Rect::from_min_max(
         pos2(bar_rect.left() + pad_x, bar_rect.top()),
         pos2(bar_rect.right() - pad_x, bar_rect.bottom()),
@@ -987,10 +1019,7 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let s = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
     let cy = bar_rect.center().y;
-    let item_gap = if odin.is_some() { 16.0 * s } else { 12.0 * s };
-    let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
     let flash_radius = primitives::corner_radius(SpMetrics::RADIUS_MD * s);
     let clipped = p.with_clip_rect(inner);
     let mut hit_rects = Vec::with_capacity(prompts.len());
