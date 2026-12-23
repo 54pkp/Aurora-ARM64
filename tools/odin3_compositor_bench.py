@@ -61,6 +61,15 @@ POWER_TIE_W = 0.2
 MIN_COMPARE_FRAME_INTERVALS = 100
 COMPARE_DURATION_REL_TOL = 0.05
 
+# "source" keeps the collection method; semantics describes what the samples measured.
+_CSV_NS_SEMANTICS = {"vblank_ns": "vblank", "presented_ns": "present"}
+_NATIVE_FRAME_SEMANTICS = {
+    "drm_vblank_ioctl": "vblank",
+    "sysfs_drm_vblank": "vblank",
+    "planes_fb_changes": "fb_change",
+}
+_IMPORTED_FRAME_SOURCES = {"csv", "frametime_log"}
+
 # Linux DRM WAIT_VBLANK ioctl constants (<drm/drm.h>, <asm-generic/ioctl.h>).
 DRM_IOCTL_BASE = ord("d")
 DRM_VBLANK_RELATIVE = 0x1
@@ -267,6 +276,7 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
     `1.5 * (1000.0 / target_hz)`.
     """
     intervals_ms: list[float] = []
+    first_ns: int | None = None
     prev_ns: int | None = None
     for raw_ts in timestamps_ns:
         if isinstance(raw_ts, bool):
@@ -276,7 +286,7 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
         except (TypeError, ValueError):
             continue
         if prev_ns is None:
-            prev_ns = ts
+            first_ns = prev_ns = ts
             continue
         if ts > prev_ns:
             intervals_ms.append((ts - prev_ns) / 1_000_000.0)
@@ -292,6 +302,7 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
     if count == 0:
         return {
             "count": 0,
+            "span_s": 0.0,
             "p50_ms": None,
             "p95_ms": None,
             "p99_ms": None,
@@ -302,6 +313,7 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
             "dropped_frame_pct": 0.0,
         }
 
+    assert first_ns is not None and prev_ns is not None
     ordered = sorted(intervals_ms)
     total_ms = sum(intervals_ms)
     dropped = sum(1 for dt_ms in intervals_ms if dt_ms > drop_threshold_ms)
@@ -309,6 +321,7 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
 
     return {
         "count": count,
+        "span_s": (prev_ns - first_ns) / 1_000_000_000,
         "p50_ms": _percentile(ordered, 50.0),
         "p95_ms": _percentile(ordered, 95.0),
         "p99_ms": _percentile(ordered, 99.0),
@@ -320,15 +333,15 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
     }
 
 
-def _parse_frametime_csv_text(text: str) -> list[int]:
-    """Parse nanosecond timestamps from CSV or headerless single-column text."""
+def _parse_frametime_csv_sample(text: str) -> tuple[list[int], str | None]:
+    """Parse CSV samples and the meaning of the column actually used."""
     stripped = text.strip()
     if not stripped:
-        return []
+        return [], None
 
     rows = list(csv.reader(stripped.splitlines()))
     if not rows:
-        return []
+        return [], None
 
     header = [col.strip().lower() for col in rows[0]]
     ns_col_names = ("t_ns", "timestamp_ns", "vblank_ns", "presented_ns", "ns")
@@ -339,11 +352,15 @@ def _parse_frametime_csv_text(text: str) -> list[int]:
         out: list[int] = []
         for row in rows[1:]:
             if ns_idx < len(row):
+                value = row[ns_idx].strip()
                 try:
-                    out.append(int(float(row[ns_idx].strip())))
+                    out.append(int(value))
                 except ValueError:
-                    continue
-        return out
+                    try:
+                        out.append(int(float(value)))
+                    except (ValueError, OverflowError):
+                        continue
+        return out, _CSV_NS_SEMANTICS.get(header[ns_idx])
 
     ms_idx = next((i for i, c in enumerate(header) if c in ms_col_names), None)
     if ms_idx is not None:
@@ -355,10 +372,10 @@ def _parse_frametime_csv_text(text: str) -> list[int]:
                     dt_ms = float(row[ms_idx].strip())
                 except ValueError:
                     continue
-                if dt_ms > 0:
+                if math.isfinite(dt_ms * 1_000_000.0) and dt_ms > 0:
                     acc += int(round(dt_ms * 1_000_000.0))
                     out.append(acc)
-        return out if len(out) > 1 else []
+        return (out if len(out) > 1 else []), None
 
     # Fallback: headerless numeric first column assumed to be ns timestamps.
     out = []
@@ -367,27 +384,24 @@ def _parse_frametime_csv_text(text: str) -> list[int]:
             continue
         try:
             out.append(int(float(row[0].strip())))
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
-    return out
+    return out, None
+
+
+def _read_frametime_input(path: str | Path) -> str:
+    p = Path(path)
+    if not p.is_file():
+        return ""
+    try:
+        return p.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
 
 
 def parse_frametime_csv(path: str | Path) -> list[int]:
-    """Read nanosecond timestamps from an optional DRM vblank / frametime CSV.
-
-    Supports:
-      - Named column: t_ns / timestamp_ns / vblank_ns / presented_ns
-      - Named column: frametime_ms / frame_time_ms / dt_ms (integrated into synthetic ns timestamps)
-      - Headerless single-column integer ns timestamps
-    """
-    p = Path(path)
-    if not p.is_file():
-        return []
-    try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    return _parse_frametime_csv_text(text)
+    """Read nanosecond timestamps or integrated millisecond deltas from a CSV."""
+    return _parse_frametime_csv_sample(_read_frametime_input(path))[0]
 
 
 _RE_WP_PRESENTED = re.compile(
@@ -399,18 +413,24 @@ _RE_SYSFS_VBLANK_SEQ = re.compile(
 )
 
 
-def _extract_ts_from_mapping(mapping: dict[str, Any]) -> tuple[int | None, float | None]:
-    """Extract either an absolute timestamp in ns or a frame delta in ms from a dict."""
-    event = mapping.get("event")
-    if isinstance(event, str) and event.strip().lower() == "discarded":
-        return None, None
+def _extract_ts_from_mapping(
+    mapping: dict[str, Any], fallback_event: str | None = None,
+) -> tuple[int | None, float | None, str | None]:
+    """Extract a timestamp/delta and evidence for that exact sample."""
+    event = mapping.get("event", fallback_event)
+    event = event.strip().lower() if isinstance(event, str) else None
+    if event == "discarded":
+        return None, None, None
+    event_semantics = {
+        "present": "present", "presented": "present", "vblank": "vblank"
+    }.get(event)
 
     if "tv_sec_hi" in mapping and "tv_sec_lo" in mapping and "tv_nsec" in mapping:
         try:
             sec = (int(mapping["tv_sec_hi"]) << 32) | int(mapping["tv_sec_lo"])
             nsec = int(mapping["tv_nsec"])
-            return sec * 1_000_000_000 + nsec, None
-        except (TypeError, ValueError):
+            return sec * 1_000_000_000 + nsec, None, event_semantics
+        except (TypeError, ValueError, OverflowError):
             pass
 
     for sec_key in ("tv_sec", "sec"):
@@ -418,40 +438,49 @@ def _extract_ts_from_mapping(mapping: dict[str, Any]) -> tuple[int | None, float
             if "tv_nsec" in mapping or "nsec" in mapping:
                 nsec_key = "tv_nsec" if "tv_nsec" in mapping else "nsec"
                 try:
-                    return int(mapping[sec_key]) * 1_000_000_000 + int(mapping[nsec_key]), None
-                except (TypeError, ValueError):
+                    return (
+                        int(mapping[sec_key]) * 1_000_000_000 + int(mapping[nsec_key]),
+                        None, event_semantics,
+                    )
+                except (TypeError, ValueError, OverflowError):
                     pass
             if "tv_usec" in mapping or "usec" in mapping:
                 usec_key = "tv_usec" if "tv_usec" in mapping else "usec"
                 try:
                     return (
                         int(mapping[sec_key]) * 1_000_000_000 + int(mapping[usec_key]) * 1_000,
-                        None,
+                        None, event_semantics,
                     )
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
 
     for ns_key in ("t_ns", "timestamp_ns", "vblank_ns", "presented_ns"):
         if ns_key in mapping:
             try:
-                return int(float(mapping[ns_key])), None
-            except (TypeError, ValueError):
+                ts = int(float(mapping[ns_key]))
+                column_semantics = _CSV_NS_SEMANTICS.get(ns_key)
+                semantics = (
+                    None if column_semantics and event_semantics and column_semantics != event_semantics
+                    else column_semantics or event_semantics
+                )
+                return ts, None, semantics
+            except (TypeError, ValueError, OverflowError):
                 pass
 
     for ms_key in ("frametime_ms", "frame_time_ms", "dt_ms", "frame_ms"):
         if ms_key in mapping:
             try:
                 dt_ms = float(mapping[ms_key])
-                if dt_ms > 0.0:
-                    return None, dt_ms
-            except (TypeError, ValueError):
+                if math.isfinite(dt_ms * 1_000_000.0) and dt_ms > 0.0:
+                    return None, dt_ms, event_semantics
+            except (TypeError, ValueError, OverflowError):
                 pass
 
-    return None, None
+    return None, None, None
 
 
-def parse_frametime_log_text(text: str) -> list[int]:
-    """Parse nanosecond presentation timestamps from wp_presentation or compositor logs.
+def _parse_frametime_log_sample(text: str) -> tuple[list[int], str | None]:
+    """Parse timestamps and the stream's meaning from wp_presentation or compositor logs.
 
     Supported formats:
       - WAYLAND_DEBUG=1 `wp_presentation_feedback@N.presented(tv_sec_hi, tv_sec_lo, tv_nsec, ...)`
@@ -463,6 +492,8 @@ def parse_frametime_log_text(text: str) -> list[int]:
     """
     abs_ts: list[int] = []
     rel_dt_ms: list[float] = []
+    abs_semantics: set[str | None] = set()
+    rel_semantics: set[str | None] = set()
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -476,6 +507,7 @@ def parse_frametime_log_text(text: str) -> list[int]:
             sec_lo = int(m_wp.group(2))
             nsec = int(m_wp.group(3))
             abs_ts.append(((sec_hi << 32) | sec_lo) * 1_000_000_000 + nsec)
+            abs_semantics.add("present")
             continue
 
         # 2. JSON / NDJSON line
@@ -485,12 +517,14 @@ def parse_frametime_log_text(text: str) -> list[int]:
             except json.JSONDecodeError:
                 obj = None
             if isinstance(obj, dict):
-                ts_ns, dt_ms = _extract_ts_from_mapping(obj)
+                ts_ns, dt_ms, semantics = _extract_ts_from_mapping(obj)
                 if ts_ns is not None:
                     abs_ts.append(ts_ns)
+                    abs_semantics.add(semantics)
                     continue
                 if dt_ms is not None:
                     rel_dt_ms.append(dt_ms)
+                    rel_semantics.add(semantics)
                     continue
 
         # 3. Key-value frame event line
@@ -499,16 +533,21 @@ def parse_frametime_log_text(text: str) -> list[int]:
         kv_pairs = _RE_KV_PAIR.findall(line)
         if kv_pairs:
             kv_map = {k.lower(): v for k, v in kv_pairs}
-            ts_ns, dt_ms = _extract_ts_from_mapping(kv_map)
+            event = re.match(r"^(?:\[[^\]]+\]\s*)?(presented|present|vblank)\b", line, re.I)
+            ts_ns, dt_ms, semantics = _extract_ts_from_mapping(
+                kv_map, event.group(1) if event else None
+            )
             if ts_ns is not None:
                 abs_ts.append(ts_ns)
+                abs_semantics.add(semantics)
                 continue
             if dt_ms is not None:
                 rel_dt_ms.append(dt_ms)
+                rel_semantics.add(semantics)
                 continue
 
     if abs_ts:
-        return abs_ts
+        return abs_ts, abs_semantics.pop() if len(abs_semantics) == 1 else None
 
     if rel_dt_ms:
         out = [0]
@@ -516,21 +555,19 @@ def parse_frametime_log_text(text: str) -> list[int]:
         for dt_ms in rel_dt_ms:
             acc += int(round(dt_ms * 1_000_000.0))
             out.append(acc)
-        return out
+        return out, rel_semantics.pop() if len(rel_semantics) == 1 else None
 
-    return _parse_frametime_csv_text(text)
+    return _parse_frametime_csv_sample(text)
+
+
+def parse_frametime_log_text(text: str) -> list[int]:
+    """Parse a wp_presentation / compositor frame-event log."""
+    return _parse_frametime_log_sample(text)[0]
 
 
 def parse_frametime_log(path: str | Path) -> list[int]:
     """Read and parse a wp_presentation / compositor frame-event log file (read-only)."""
-    p = Path(path)
-    if not p.is_file():
-        return []
-    try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    return parse_frametime_log_text(text)
+    return parse_frametime_log_text(_read_frametime_input(path))
 
 
 def drm_vblank_request_type(crtc_index: int = 0, *, relative: bool = True) -> int:
@@ -591,7 +628,7 @@ def parse_drm_vblank_sysfs_text(text: str) -> tuple[int | None, int | None]:
     ts_ns: int | None = None
     if kv_pairs:
         kv_map = {k.lower(): v for k, v in kv_pairs}
-        ts_ns, _ = _extract_ts_from_mapping(kv_map)
+        ts_ns, _, _ = _extract_ts_from_mapping(kv_map)
 
     seq: int | None = None
     m_seq = _RE_SYSFS_VBLANK_SEQ.search(stripped)
@@ -1192,22 +1229,24 @@ def collect_live_report(
     #   3. Live DRM vblank ioctl or sysfs/drm_vblank sampler
     #   4. Fallback to odin3-planes framebuffer change timestamps
     if frametime_log:
-        log_timestamps = parse_frametime_log(frametime_log)
-        frametime_stats = compute_frametime_stats(log_timestamps, hz)
+        timestamps, semantics = _parse_frametime_log_sample(_read_frametime_input(frametime_log))
         frametime_source = "frametime_log"
     elif frametime_csv:
-        csv_timestamps = parse_frametime_csv(frametime_csv)
-        frametime_stats = compute_frametime_stats(csv_timestamps, hz)
+        timestamps, semantics = _parse_frametime_csv_sample(_read_frametime_input(frametime_csv))
         frametime_source = "csv"
     elif len(vblank_timestamps) >= 2 and vblank_source:
-        frametime_stats = compute_frametime_stats(vblank_timestamps, hz)
+        timestamps = vblank_timestamps
         frametime_source = vblank_source
-        if vblank_dev_used:
-            frametime_stats["device"] = vblank_dev_used
+        semantics = _NATIVE_FRAME_SEMANTICS.get(frametime_source)
     else:
-        frametime_stats = compute_frametime_stats(fb_timestamps_ns, hz)
+        timestamps = fb_timestamps_ns
         frametime_source = "planes_fb_changes"
+        semantics = _NATIVE_FRAME_SEMANTICS[frametime_source]
+    frametime_stats = compute_frametime_stats(timestamps, hz)
     frametime_stats["source"] = frametime_source
+    frametime_stats["semantics"] = semantics
+    if vblank_dev_used and frametime_source == vblank_source:
+        frametime_stats["device"] = vblank_dev_used
 
     total_plane_samples = sum(scanout_counts.values())
     direct_count = scanout_counts.get("hardware_direct_scanout", 0)
@@ -1417,13 +1456,19 @@ def _comparison_label(value: Any) -> str | None:
 
 
 def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
-    """Validate the entire A/B set before applying any rubric tier."""
+    """Validate the full A/B set before applying the rubric.
+
+    Matching observed spans are duration evidence, not wall-clock alignment
+    of imported traces or proof of a physical-screen A/B.
+    """
     issues: list[str] = []
     scenarios: set[str] = set()
     games: set[str | None] = set()
     rates: set[float] = set()
     sources: set[str] = set()
+    semantics_set: set[str] = set()
     durations: list[float] = []
+    spans: list[float] = []
     for index, report in enumerate(reports, 1):
         missing: list[str] = []
         scenario = _comparison_label(report.get("scenario"))
@@ -1432,15 +1477,21 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
         else:
             scenarios.add(scenario)
 
-        # The explicit scenario identifies the workload when game telemetry was
-        # not configured. If it was recorded, do not ignore a different game.
+        # A free-form scenario label is not evidence the named game ran.
+        # Only the explicit idle scenario can omit game telemetry.
         process = report.get("process")
         game = process.get("game") if isinstance(process, dict) else None
-        game_name = _comparison_label(game.get("name")) if isinstance(game, dict) else None
-        if game is not None and game_name is None:
-            missing.append("process.game.name")
+        if scenario is not None and scenario.casefold() == "idle" and game is None:
+            games.add(None)
         else:
-            games.add(game_name)
+            game_name = _comparison_label(game.get("name")) if isinstance(game, dict) else None
+            if game_name is None:
+                missing.append("process.game.name (or explicit idle scenario)")
+            else:
+                games.add(game_name)
+            samples = game.get("samples") if isinstance(game, dict) else None
+            if type(samples) is not int or samples <= 0:
+                missing.append("positive process.game.samples")
 
         hz = _metric_float(report, "target_hz")
         if hz is None or hz <= 0:
@@ -1457,10 +1508,30 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
         if not isinstance(frametime, dict):
             frametime = {}
         source = _comparison_label(frametime.get("source"))
-        if source is None:
-            missing.append("frametime.source")
+        if source not in _NATIVE_FRAME_SEMANTICS and source not in _IMPORTED_FRAME_SOURCES:
+            missing.append("recognized frametime.source")
         else:
             sources.add(source)
+        semantics = _comparison_label(frametime.get("semantics"))
+        if source in _NATIVE_FRAME_SEMANTICS:
+            recognized = semantics == _NATIVE_FRAME_SEMANTICS[source]
+        else:
+            recognized = semantics in {"vblank", "present"}
+        if not recognized:
+            missing.append("unambiguous frametime.semantics")
+        else:
+            semantics_set.add(semantics)
+        span = _metric_float(frametime, "span_s")
+        if span is None or span <= 0:
+            missing.append("positive frametime.span_s")
+        else:
+            spans.append(span)
+            # Collection duration alone says nothing about an imported clip.
+            if duration is not None and duration > 0 and not math.isclose(
+                span, duration, rel_tol=COMPARE_DURATION_REL_TOL
+            ):
+                issues.append(f"Report {index} has frametime.span_s {span:g} s outside "
+                              f"duration_s {duration:g} s tolerance")
         count = frametime.get("count")
         if not isinstance(count, int) or count < MIN_COMPARE_FRAME_INTERVALS:
             missing.append(f"at least {MIN_COMPARE_FRAME_INTERVALS} valid frame intervals")
@@ -1480,13 +1551,15 @@ def _comparison_issues(reports: Sequence[dict[str, Any]]) -> list[str]:
         ("game workload", games),
         ("target_hz", rates),
         ("frametime.source", sources),
+        ("frametime.semantics", semantics_set),
     ):
         if len(values) > 1:
             issues.append(f"Reports have different {name} values")
-    if durations:
-        shortest, longest = min(durations), max(durations)
-        if not math.isclose(shortest, longest, rel_tol=COMPARE_DURATION_REL_TOL):
-            issues.append(f"Reports have different duration_s values ({shortest:g} vs {longest:g} s)")
+    for name, values in (("duration_s", durations), ("frametime.span_s", spans)):
+        if values:
+            shortest, longest = min(values), max(values)
+            if not math.isclose(shortest, longest, rel_tol=COMPARE_DURATION_REL_TOL):
+                issues.append(f"Reports have different {name} values ({shortest:g} vs {longest:g} s)")
     return issues
 
 
@@ -1696,13 +1769,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Collector flags
     parser.add_argument("--compositor", default="unknown", help="Compositor name (e.g. sway-vulkan, kwin_wayland, gamescope).")
-    parser.add_argument("--scenario", default="default", help="Benchmark scenario label.")
+    parser.add_argument("--scenario", default="default", help="Benchmark scenario label (use 'idle' for no game).")
     parser.add_argument("--seconds", type=float, default=30.0, help="Collection duration in seconds.")
     parser.add_argument("--hz", type=float, default=120.0, help="Target display refresh rate (60 or 120).")
     parser.add_argument("--planes-bin", default="libexec/odin3-planes", help="Path to read-only odin3-planes helper binary.")
-    parser.add_argument("--game-proc", default=None, help="Optional game process name to track CPU% and RSS MB.")
+    parser.add_argument("--game-proc", default=None, help="Game process name to track CPU% and RSS MB; required for game ranking.")
     parser.add_argument("--interval-ms", type=int, default=100, help="Polling interval in milliseconds.")
-    parser.add_argument("--frametime-csv", default=None, help="Optional DRM vblank/frametime CSV input.")
+    parser.add_argument(
+        "--frametime-csv", default=None,
+        help="Optional frametime CSV; use vblank_ns or presented_ns for ranking.",
+    )
     parser.add_argument(
         "--frametime-log",
         default=None,

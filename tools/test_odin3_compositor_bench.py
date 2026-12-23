@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 # Allow running from repository root or tools/ directory.
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -290,12 +291,13 @@ class CompareAndRubricTests(unittest.TestCase):
         self,
         compositor: str,
         *,
-        scenario: str = "vulkan-120hz",
+        scenario: str = "idle",
         hz: float = 120.0,
         duration_s: float = 30.0,
         source: str = "frametime_log",
         count: int = 3600,
         game: str | None = None,
+        game_samples: int = 300,
         direct_pct: float = 100.0,
         fourcc: str = "XR24",
         modifier: str = "0x0",
@@ -329,6 +331,8 @@ class CompareAndRubricTests(unittest.TestCase):
             },
             "frametime": {
                 "source": source,
+                "semantics": "fb_change" if source == "planes_fb_changes" else "present",
+                "span_s": duration_s,
                 "count": count,
                 "p50_ms": p50,
                 "p95_ms": p95,
@@ -347,7 +351,9 @@ class CompareAndRubricTests(unittest.TestCase):
                     "avg_rss_mb": rss_mb,
                     "max_rss_mb": rss_mb + 4.0,
                 },
-                "game": {"name": game} if game is not None else None,
+                "game": (
+                    {"name": game, "samples": game_samples} if game is not None else None
+                ),
             },
             "power": {
                 "samples": 300,
@@ -460,6 +466,110 @@ class CompareAndRubricTests(unittest.TestCase):
         )
         self.assertIs(bench.rank_reports([b, a])["winner"], a)
 
+    def _collect_csv_report(
+        self, root: Path, compositor: str, column: str, span_s: int,
+        *, process_seen: bool = True,
+    ) -> Path:
+        csv_path = root / f"{compositor}.csv"
+        count = 120 * span_s
+        csv_path.write_text(
+            column + "\n" + "\n".join(str(i * 1_000_000_000 // 120) for i in range(count + 1)),
+            encoding="utf-8",
+        )
+        out_path = root / f"{compositor}.json"
+        # Stub the whole observation window; don't poll the host or wait 30 seconds.
+        with mock.patch.object(
+            bench.time, "monotonic", side_effect=[100.0, 100.0, 130.0, 130.0]
+        ), mock.patch.object(bench, "_poll_planes_bin", return_value=[]), mock.patch.object(
+            bench, "_poll_ps", return_value="TUNIC 12.0 1024" if process_seen else ""
+        ):
+            self.assertEqual(
+                bench.main([
+                    "--collect", "--compositor", compositor, "--scenario", "tunic",
+                    "--game-proc", "TUNIC", "--seconds", "30",
+                    "--frametime-csv", str(csv_path),
+                    "--battery-uevent", str(root / "missing-uevent"),
+                    "--thermal-root", str(root / "missing-thermal"), "--out", str(out_path),
+                ]),
+                0,
+            )
+        return out_path
+
+    def test_csv_transport_keeps_vblank_and_present_semantics_distinct(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair = [
+                self._collect_csv_report(root, "sway", "vblank_ns", 30),
+                self._collect_csv_report(root, "kwin", "presented_ns", 30),
+            ]
+            reports = [json.loads(path.read_text(encoding="utf-8")) for path in pair]
+            self.assertEqual([r["frametime"]["source"] for r in reports], ["csv", "csv"])
+            self.assertEqual(
+                [r["frametime"]["semantics"] for r in reports], ["vblank", "present"]
+            )
+            self.assertEqual([r["frametime"]["span_s"] for r in reports], [30.0, 30.0])
+            self.assertEqual([r["process"]["game"]["samples"] for r in reports], [1, 1])
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                self.assertEqual(bench.main(["--compare", *(str(path) for path in pair)]), 0)
+            self.assertIn("different frametime.semantics", stream.getvalue())
+            self._assert_incomparable(reports, "different frametime.semantics")
+
+    def test_same_game_name_with_zero_missing_or_boolean_samples_cannot_rank(self) -> None:
+        a = self._make_report("sway", scenario="tunic", game="TUNIC")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._collect_csv_report(Path(tmp), "kwin", "presented_ns", 30, process_seen=False)
+            b = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(b["process"]["game"]["name"], "TUNIC")
+            self.assertEqual(b["process"]["game"]["samples"], 0)
+            self._assert_incomparable([a, b], "positive process.game.samples")
+        for sample in (0, None, True):
+            with self.subTest(sample=sample):
+                b = self._make_report("kwin", scenario="tunic", game="TUNIC")
+                if sample is None:
+                    del b["process"]["game"]["samples"]  # type: ignore[index]
+                else:
+                    b["process"]["game"]["samples"] = sample  # type: ignore[index]
+                self._assert_incomparable([a, b], "positive process.game.samples")
+        b = self._make_report("kwin", scenario="tunic", game=None)
+        self._assert_incomparable([a, b], "process.game.name")
+
+    def test_matching_collection_durations_do_not_hide_short_csv_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full_path = self._collect_csv_report(root, "sway", "presented_ns", 30)
+            short_path = self._collect_csv_report(root, "kwin", "presented_ns", 2)
+            a, b = [json.loads(path.read_text(encoding="utf-8")) for path in (full_path, short_path)]
+            self.assertEqual(a["duration_s"], b["duration_s"])
+            self.assertGreaterEqual(b["frametime"]["count"], bench.MIN_COMPARE_FRAME_INTERVALS)
+            self.assertEqual(b["frametime"]["span_s"], 2.0)
+            self._assert_incomparable([a, b], "frametime.span_s 2 s outside duration_s 30 s")
+            # Even if both clips are equally short, report metadata cannot make them whole runs.
+            a["frametime"] = b["frametime"].copy()
+            self._assert_incomparable([a, b], "frametime.span_s 2 s outside duration_s 30 s")
+
+    def test_spans_must_match_even_when_both_approximately_cover_their_run(self) -> None:
+        a = self._make_report("sway", duration_s=30.0)
+        b = self._make_report("kwin", duration_s=30.0)
+        a["frametime"]["span_s"] = 28.6  # type: ignore[index]
+        b["frametime"]["span_s"] = 31.4  # type: ignore[index]
+        self._assert_incomparable([a, b], "different frametime.span_s")
+
+    def test_explicit_idle_without_game_samples_still_ranks(self) -> None:
+        a = self._make_report("sway", scenario="idle")
+        b = self._make_report("kwin", scenario="idle", power_w=8.2)
+        self.assertIs(bench.rank_reports([b, a])["winner"], a)
+
+    def test_imports_with_generic_or_missing_source_semantics_do_not_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a_path = self._collect_csv_report(root, "sway", "timestamp_ns", 30)
+            b_path = self._collect_csv_report(root, "kwin", "timestamp_ns", 30)
+            a, b = [json.loads(path.read_text(encoding="utf-8")) for path in (a_path, b_path)]
+            self.assertIsNone(a["frametime"]["semantics"])
+            del b["frametime"]["semantics"]
+            self._assert_incomparable([a, b], "unambiguous frametime.semantics")
+
     def test_idle_and_tunic_remain_visible_but_have_no_winner(self) -> None:
         idle = self._make_report("sway-vulkan", scenario="idle", power_w=5.85)
         tunic = self._make_report("kwin", scenario="tunic", game="TUNIC", power_w=6.95)
@@ -486,12 +596,12 @@ class CompareAndRubricTests(unittest.TestCase):
 
     def test_missing_conditions_do_not_fall_through_to_functional_or_power_rubric(self) -> None:
         a = self._make_report("sway-vulkan")
-        for field in ("scenario", "target_hz", "duration_s", "source", "count"):
+        for field in ("scenario", "target_hz", "duration_s", "source", "span_s", "count"):
             with self.subTest(field=field):
                 b = self._make_report(
                     "kwin", power_w=4.0, functional_checks={"input": False}
                 )
-                if field in {"source", "count"}:
+                if field in {"source", "span_s", "count"}:
                     frametime = b["frametime"]
                     assert isinstance(frametime, dict)
                     del frametime[field]
@@ -516,6 +626,7 @@ class CompareAndRubricTests(unittest.TestCase):
         sway = self._make_report(
             "sway-vulkan",
             scenario="hollow-knight-120hz",
+            game="Hollow Knight",
             hz=120.0,
             direct_pct=99.5,
             fourcc="XR24",
@@ -534,6 +645,7 @@ class CompareAndRubricTests(unittest.TestCase):
         kwin = self._make_report(
             "kwin_wayland",
             scenario="hollow-knight-120hz",
+            game="Hollow Knight",
             hz=120.0,
             direct_pct=0.0,
             fourcc="AR30",
@@ -705,6 +817,15 @@ class VblankAndPresentationLogTests(unittest.TestCase):
         self.assertEqual(stats_120["dropped_frames"], 1)
         self.assertAlmostEqual(stats_120["p50_ms"], 8.333, places=2)
 
+    def test_log_semantics_require_evidence_for_the_samples_actually_used(self) -> None:
+        mixed = '{"event":"presented","t_ns":0}\n{"event":"vblank","t_ns":8333333}'
+        generic_first = '{"t_ns":0,"presented_ns":999}\n{"t_ns":8333333,"presented_ns":1000}'
+        for log_text in (mixed, generic_first):
+            with self.subTest(log=log_text):
+                times, semantics = bench._parse_frametime_log_sample(log_text)
+                self.assertEqual(times, [0, 8333333])
+                self.assertIsNone(semantics)
+
     def test_sysfs_vblank_parser_and_graceful_degradation(self) -> None:
         self.assertEqual(bench.parse_drm_vblank_sysfs_text("4210\n"), (4210, None))
         self.assertEqual(
@@ -768,6 +889,8 @@ class VblankAndPresentationLogTests(unittest.TestCase):
             self.assertEqual(rep["schema_version"], 1)
             ft = rep["frametime"]
             self.assertEqual(ft["source"], "frametime_log")
+            self.assertEqual(ft["semantics"], "present")
+            self.assertEqual(ft["span_s"], 0.025)
             self.assertEqual(ft["count"], 3)
             self.assertIsNotNone(ft["p50_ms"])
             self.assertIsNotNone(ft["p95_ms"])
@@ -792,12 +915,14 @@ class CompareFrametimeTieBreakTests(unittest.TestCase):
         return {
             "schema_version": 1,
             "compositor": compositor,
-            "scenario": "120hz-tie-test",
+            "scenario": "idle",
             "target_hz": 120.0,
             "duration_s": 30.0,
             "scanout": {"direct_scanout_pct": direct_pct},
             "frametime": {
                 "source": "frametime_log",
+                "semantics": "present",
+                "span_s": 30.0,
                 "count": count,
                 "p50_ms": p50,
                 "p95_ms": p95,
