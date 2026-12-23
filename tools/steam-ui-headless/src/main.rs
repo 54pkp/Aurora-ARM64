@@ -12,7 +12,8 @@ usage: aurora-steam-ui-headless OUTPUT.png
        aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG]
        aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG]
        aurora-steam-ui-headless --list-scenes
-All outputs must be fresh. --texture overrides only home-recents-textured.";
+All outputs must be fresh. --texture overrides only home-recents-textured.
+Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.";
 
 enum Assets {
     Synthetic,
@@ -102,6 +103,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(_) => return Err("measured capture layout requires --fixture-dir".into()),
         None => None,
     };
+    // Do not leave a partial --all output directory or misleading Settings
+    // PNG if the manifest fixture is missing the measured Internet body.
+    if matches!(&assets, Assets::Directory(_)) {
+        gate.validate_fixture_request(scene, viewport.as_ref())?;
+    }
     if let Some(scene) = scene {
         write_frame(&gate, scene, &output, &assets, viewport.as_ref())?;
     } else {

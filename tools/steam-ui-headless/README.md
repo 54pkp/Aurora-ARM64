@@ -45,8 +45,13 @@ leaves SSIDs, signal/security and connection values unpainted.
 The measured Settings header also withholds the generic smoke radio/clock/
 battery/account-presence values; status cells remain reserved, and independently
 manifested avatar art is not treated as presence evidence.
-A different or incomplete Internet layout fails closed. With no opt-in, the
-legacy validated Odin profile is unchanged.
+A different or incomplete Internet layout fails closed. --fixture-dir combined
+with settings-chrome or --all requires the layout-directory opt-in: missing
+evidence is an error before any output directory or PNG is created. This
+prevents an empty Settings body from being included in a measured comparison.
+Standalone fixture scenes other than Settings may still use the legacy Odin
+profile; no-fixture Settings remains a chrome-only smoke, not a measured
+candidate.
 The footer uses the production controller glyphs and the captured keyboard
 box sizes; labels use the zh-CN catalog, not a screenshot or baked text.
 
@@ -66,6 +71,7 @@ From a configured MSVC shell with the approved shared target available:
 ```powershell
 $env:CARGO_TARGET_DIR = 'D:\Aurora-ARM64\target\win-ui-harness'
 $env:AURORA_HEADLESS_RENDER_ONLY = '1'
+$env:AURORA_HEADLESS_CAPTURE_LAYOUT_DIR = 'D:\Aurora-Tools\steamos-golden-1080p'
 $manifest = 'tools/steam-ui-headless/Cargo.toml'
 cargo test --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest
 cargo run --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest -- --all "$env:CARGO_TARGET_DIR\qa-local-run-new" --fixture-dir 'D:\Aurora-Tools\win-ui-fixture'

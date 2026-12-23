@@ -113,6 +113,22 @@ impl RenderOnly {
         self.capture_inner(scene, None, &[], Default::default())
     }
 
+    /// Preflight a manifest-fixture request before creating any output. None
+    /// means the full scene batch. Settings without measured layout content
+    /// would only draw chrome; it must never pass as a real candidate.
+    pub fn validate_fixture_request(
+        &self,
+        scene: Option<Scene>,
+        viewport: Option<&CaptureViewport>,
+    ) -> Result<(), &'static str> {
+        if scene.is_none_or(|s| s == Scene::SettingsChrome)
+            && !viewport.is_some_and(|v| v.settings.is_some())
+        {
+            return Err("fixture Settings requires measured Internet layout; set AURORA_HEADLESS_CAPTURE_LAYOUT_DIR");
+        }
+        Ok(())
+    }
+
     pub fn capture_with_fixture(
         &self,
         scene: Scene,
@@ -180,6 +196,11 @@ impl RenderOnly {
             .then(FixtureTexture::synthetic);
         let textures = synthetic.as_ref().map_or(textures, std::slice::from_ref);
         let reference = fonts.is_some() && scene != Scene::HomeFooterWash;
+        if reference {
+            // Also guard direct library callers, including ones presenting the
+            // legacy Odin viewport as if it were a measured content fixture.
+            self.validate_fixture_request(Some(scene), Some(&viewport))?;
+        }
         let language = if reference {
             i18n::Lang::SimplifiedChinese
         } else {
@@ -411,6 +432,23 @@ mod tests {
         for action in [HostAction::Power, HostAction::Exit, HostAction::Sleep] {
             assert_eq!(gate.on_host_action(action), Effect::Ignored);
         }
+    }
+
+    #[test]
+    fn fixture_preflight_requires_settings_evidence_without_changing_other_scenes() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let legacy = CaptureViewport::ODIN_1080P;
+        for scene in [None, Some(Scene::SettingsChrome)] {
+            let error = gate.validate_fixture_request(scene, None).unwrap_err();
+            assert!(error.contains("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR"));
+            assert_eq!(gate.validate_fixture_request(scene, Some(&legacy)), Err(error));
+        }
+        for scene in Scene::ALL.into_iter().filter(|s| *s != Scene::SettingsChrome) {
+            assert!(gate.validate_fixture_request(Some(scene), None).is_ok());
+            assert!(gate.validate_fixture_request(Some(scene), Some(&legacy)).is_ok());
+        }
+        // Public synthetic smoke stays available but not measured content.
+        assert!(gate.capture(Scene::SettingsChrome).is_ok());
     }
 
     #[test]

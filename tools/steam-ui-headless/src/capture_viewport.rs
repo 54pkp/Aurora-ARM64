@@ -229,6 +229,65 @@ mod tests {
     }
 
     #[test]
+    fn fixture_render_entry_rejects_empty_body_and_accepts_measured_layout() {
+        use std::ffi::OsStr;
+        // Local checked-in smoke font, no real fixture/account art or system access.
+        let fixture = crate::FixtureSet {
+            art: Vec::new(),
+            fonts: crate::fixture::FixtureFonts {
+                regular: egui::FontData::from_static(include_bytes!(
+                    "../../../apps/desktop/src/bigpicture/steam_ui/sort_font_w52/DroidSansFallback-W52.ttf"
+                )).into(),
+                bold: None,
+            },
+            presentation: Default::default(),
+        };
+        let gate = crate::RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let error = gate
+            .capture_with_fixture(crate::Scene::SettingsChrome, &fixture)
+            .err()
+            .unwrap();
+        assert!(error.contains("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR"));
+        assert_eq!(
+            gate.capture_with_measured_fixture(
+                crate::Scene::SettingsChrome,
+                &fixture,
+                CaptureViewport::ODIN_1080P,
+            )
+            .err(),
+            Some(error),
+        );
+
+        let files = SyntheticLayoutSet::new();
+        let measured = CaptureViewport::read_odin_layout_set(&files.0).unwrap();
+        assert!(gate.validate_fixture_request(None, Some(&measured)).is_ok());
+        assert!(
+            gate.validate_fixture_request(Some(crate::Scene::SettingsChrome), Some(&measured))
+                .is_ok()
+        );
+        let frame = gate
+            .capture_with_measured_fixture(crate::Scene::SettingsChrome, &fixture, measured)
+            .unwrap();
+        let pixel = |x: usize, y: usize| {
+            &frame.rgba[(y * crate::WIDTH + x) * 4..(y * crate::WIDTH + x) * 4 + 4]
+        };
+        // Compare independently selected blank regions inside the body, not
+        // the chrome: both panes must be painted at the alternate real DPR.
+        assert_eq!(
+            pixel(5, 500),
+            crate::steam_skin::SpPalette::PROPERTIES_NAV_BG
+                .to_array()
+                .as_slice()
+        );
+        assert_eq!(
+            pixel(1915, 500),
+            crate::steam_skin::SpPalette::PROPERTIES_CONTENT_BG
+                .to_array()
+                .as_slice()
+        );
+    }
+
+    #[test]
     fn actual_layout_set_entry_rejects_dpr_locale_and_incomplete_internet_evidence() {
         let files = SyntheticLayoutSet::new();
         let ordinary = json!({"lang":"zh-CN","viewport":{"width":1536,"height":864,"dpr":1.25}});
