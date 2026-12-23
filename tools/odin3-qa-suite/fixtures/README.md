@@ -20,6 +20,23 @@ For an in-process integration, use FixtureGate as a context manager and pass tha
 2. Use a single, isolated writer. Stop mock consumers before restore; this is not a sandbox for a concurrent or untrusted process. Restore replaces changed/missing payloads atomically per file and verifies all payloads byte-for-byte; it is not a multi-file crash transaction. The context manager restores then removes only its known entries and empty owned directory, never recursively.
 3. Any gate failure is BLOCKED, not clean. Do not erase unknown entries, follow links or trust an edited manifest. An interrupted process can leave a synthetic run directory; this helper intentionally cannot resume an existing directory. Inspect separately before manually removing an identified fixture directory, never by wildcard. Under no circumstance point the workflow at a Steam, Wine, Decky, or real account root.
 
+## Store first-open, search, and cleanup rehearsal
+
+Run `python -B store_preview.py` or `python -B -m unittest -v test_store_preview`
+from this directory. This Store-only path reuses the synthetic Android search but
+does not run the original page, its updater, an external search helper, or queued
+work. The in-memory adapter refuses an unknown/nonempty mock task queue. A search
+issues a new view; selection is scoped to that exact view and a visible row.
+Cancel changes no records. The confirm rehearsal creates one nonlaunchable
+metadata row; cleanup removes only its exact in-memory receipt and refuses all
+cleanup on state drift or foreign entries. No files are removed by this rehearsal.
+
+Device QA is separate: establish an independently isolated account, cache and
+queues before opening the original Store (opening may itself have side effects).
+Obtain separate approval for external search, import/install or reverse actions.
+A real import needs an owned, verified APK and exact private shortcut readback.
+Never use this fixture as an APK, Steam shortcut, or proof of UI/QA PASS.
+
 ## Matrix cross-reference
 
 IDs follow [the product matrix](../../../docs/odin3-features.zh-CN.md) and [game-mode QA notes](../../../docs/odin3-game-mode.zh-CN.md). These mappings describe fixture inputs, not status changes.
