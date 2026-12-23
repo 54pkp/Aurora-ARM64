@@ -299,12 +299,16 @@ use std::sync::atomic::AtomicUsize;
 
 const D0411_OWNER: u64 = 41_041;
 const D0411_DIR: &str = "d0411-dummy";
+const D0411_NEXT_VERSION: &str = "2.0.0";
 const D0411_SIBLING: &str = "D0411 Sibling";
 const D0411_SIBLING_DIR: &str = "d0411-sibling";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum D0411Reply {
     Import,
+    ImportPreviousVersion,
+    ImportDisabledCandidate,
+    ImportMissingCandidate,
     AckOnly,
     StaleTransition,
     StaleGrantEpoch,
@@ -400,7 +404,7 @@ impl D0411Fixture {
             lifecycle.preview_install_zip(&path).unwrap()
                 .commit_with_grants(Some(D0411_OWNER), &grants).unwrap();
         }
-        d0411_zip(&root.join("next.zip"), D0411_DIR, name, "2.0.0");
+        d0411_zip(&root.join("next.zip"), D0411_DIR, name, D0411_NEXT_VERSION);
         let mut records = lifecycle.load_state().unwrap().plugins;
         let previous = records.remove(name).unwrap().active;
         let sibling = records.remove(D0411_SIBLING).unwrap();
@@ -505,16 +509,37 @@ impl D0411Fixture {
         if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
             return Err(Failure::Session);
         }
-        let values = self.snapshot(&receipt.active.version);
+        let mut values = self.snapshot(&receipt.active.version);
+        // Every Import* case emits the candidate's matching event; only the
+        // independently requested Loader inventory changes across these cases.
+        match self.reply {
+            D0411Reply::ImportPreviousVersion => {
+                values["plugins"][0]["version"] = json!(&self.previous.version);
+            }
+            D0411Reply::ImportDisabledCandidate => {
+                values["plugins"][0]["disabled"] = json!(true);
+            }
+            D0411Reply::ImportMissingCandidate => {
+                values["plugins"].as_array_mut().unwrap().remove(0);
+            }
+            _ => {}
+        }
+        let emit_import = matches!(
+            self.reply,
+            D0411Reply::Import
+                | D0411Reply::ImportPreviousVersion
+                | D0411Reply::ImportDisabledCandidate
+                | D0411Reply::ImportMissingCandidate
+        );
         manage::tests::d0411_reload_on_loopback(
             &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
-            self.reply == D0411Reply::Import,
+            emit_import,
             || {
                 assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
                 let homebrew = self.homebrew();
                 let live = homebrew.join("plugins").join(D0411_DIR);
                 let published: Value = serde_json::from_slice(&fs::read(live.join("package.json")).unwrap()).unwrap();
-                assert_eq!(published["version"], "2.0.0");
+                assert_eq!(published["version"], D0411_NEXT_VERSION);
                 assert_eq!(staging::compute_package_digest(&live).unwrap(), receipt.active.sha256);
                 let stage = homebrew.join(".aurora-stage");
                 let state = self.lifecycle().load_state().unwrap();
@@ -579,9 +604,13 @@ impl D0411Fixture {
 
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
         let state = self.lifecycle().load_state().ok()?;
-        let version = &state.plugins.get(&self.name)?.active.version;
         let local = Inventory::scan_at(self.home.path());
-        let peer = manage::tests::d0411_inspect_on_loopback(&self.snapshot(version)).await.ok()?;
+        // Model a separate read-only Loader snapshot, not an echo of the disk.
+        // Loader may still list the candidate after disk compensation, even
+        // though neither its process nor a restored backend was verified.
+        let peer = manage::tests::d0411_inspect_on_loopback(
+            &self.snapshot(D0411_NEXT_VERSION),
+        ).await.ok()?;
         Some(Catalog::new(local, peer, Some(state), order))
     }
 }
@@ -671,7 +700,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert!(page.zip_picker.is_none());
     let preview = page.stage_review.as_ref().unwrap().plan.preview();
     assert_eq!(preview.operation, staging::Operation::Upgrade);
-    assert_eq!(preview.target.version, "2.0.0");
+    assert_eq!(preview.target.version, D0411_NEXT_VERSION);
     assert!(!preview.target.root && preview.will_create_backup);
 }
 
@@ -723,12 +752,17 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     let state = fixture.lifecycle().load_state().unwrap();
     let live_record = &state.plugins[name];
     assert_eq!(staging::compute_package_digest(&live).unwrap(), live_record.active.sha256);
-    assert_eq!(page.catalog.as_ref().unwrap().staging.as_ref(), Some(&state));
+    let catalog = page.catalog.as_ref().unwrap();
+    assert_eq!(catalog.staging.as_ref(), Some(&state));
     assert_eq!(
-        page.catalog.as_ref().unwrap().local.plugins.iter().find(|plugin| plugin.name == name)
+        catalog.local.plugins.iter().find(|plugin| plugin.name == name)
             .and_then(|plugin| plugin.version.as_deref()),
         Some(live_record.active.version.as_str())
     );
+    let loader_entry = catalog.entries().iter().find(|plugin| plugin.name == name).unwrap();
+    assert_eq!(loader_entry.version.as_deref(), Some(D0411_NEXT_VERSION));
+    // This is a reported setting, not proof of successful backend startup.
+    assert!(!loader_entry.disabled);
     assert!(controls::message(page.notice).is_some());
     assert!(!page.stage_receipt.synced, "write/rollback is not backend readiness");
     match reply {
@@ -736,12 +770,20 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
             assert_eq!(page.refresh_error, None);
             assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
-            assert_eq!(package["version"], "2.0.0");
+            assert_eq!(package["version"], D0411_NEXT_VERSION);
             assert_eq!(live_record.backup.as_ref().unwrap().identity, fixture.previous);
         }
-        D0411Reply::AckOnly => {
+        D0411Reply::AckOnly
+        | D0411Reply::ImportPreviousVersion
+        | D0411Reply::ImportDisabledCandidate
+        | D0411Reply::ImportMissingCandidate => {
             assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored });
-            assert_eq!(page.refresh_error, Some(Failure::Timeout));
+            let failure = if reply == D0411Reply::AckOnly {
+                Failure::Timeout
+            } else {
+                Failure::Unavailable
+            };
+            assert_eq!(page.refresh_error, Some(failure));
             assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
             assert_eq!(
                 fixture.restore_evidence.lock().unwrap().as_ref().unwrap().result,
@@ -749,6 +791,7 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             );
             assert_eq!(package["version"], "1.0.0");
             assert_eq!(live_record.active, fixture.previous);
+            assert_ne!(loader_entry.version.as_deref(), Some(live_record.active.version.as_str()));
             let original: Value = serde_json::from_slice(&fs::read(live.join("plugin.json")).unwrap()).unwrap();
             assert_eq!(original["name"], name);
             assert_eq!(original["flags"], json!([]));
@@ -758,7 +801,7 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Unconfirmed });
             assert_eq!(page.refresh_error, Some(Failure::Timeout));
             assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
-            assert_eq!(package["version"], "2.0.0");
+            assert_eq!(package["version"], D0411_NEXT_VERSION);
             assert_eq!(live_record.backup.as_ref().unwrap().identity, fixture.previous);
             let evidence = fixture.restore_evidence.lock().unwrap();
             let evidence = evidence.as_ref().expect("rejected recovery must retain its result");
@@ -808,7 +851,14 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
 
 #[tokio::test]
 async fn d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated() {
-    d0411_run_upgrade("D0411 Fixture Import", D0411Reply::Import).await;
+    for (name, reply) in [
+        ("D0411 Fixture Import", D0411Reply::Import),
+        ("D0411 Fixture Old Readback", D0411Reply::ImportPreviousVersion),
+        ("D0411 Fixture Disabled Readback", D0411Reply::ImportDisabledCandidate),
+        ("D0411 Fixture Missing Readback", D0411Reply::ImportMissingCandidate),
+    ] {
+        d0411_run_upgrade(name, reply).await;
+    }
 }
 
 #[tokio::test]
