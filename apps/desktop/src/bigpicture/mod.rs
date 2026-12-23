@@ -4137,6 +4137,16 @@ impl BigPicture {
             ui.ctx().forget_image(&uri);
         }
 
+        if self.is_steam_skin() && self.page() == Page::Tab(Tab::Home) {
+            // Steam Home draws its one focused Hero over a plain canvas.
+            // A previous page's Hero/header or generic scrim must not show
+            // through the Home slide, Off/high-contrast, or pending art.
+            self.bg_want = None;
+            self.bg_cur = None;
+            self.bg_prev = None;
+            return;
+        }
+
         // Pages say which game is focused while drawing: crossfade cleanly with 2 slots.
         if let Some(want) = self.bg_want.take()
             && self.bg_cur != Some(want)
