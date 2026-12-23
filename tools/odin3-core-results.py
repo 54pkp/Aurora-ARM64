@@ -51,6 +51,7 @@ REQUIRED = {
         "bigpicture::quick_access::decky::host::tests::wave52_collection_preview_does_not_revoke_document_token_bridge_eligibility",
         "bigpicture::quick_access::decky::host::runtime::tests::wave52_default_full_local_allow_with_preview_keeps_bridge_owner_session_gates",
         "bigpicture::quick_access::decky::loader::standard::tests::wave52_default_unknown_npu_version_is_allowed_but_strict_keeps_pin",
+        "bigpicture::quick_access::decky::collection_preview::tests::p08_category_only_filter_preserves_members_selection_and_import_plan",
         "bigpicture::quick_access::decky::grants::tests::local_action_permit_is_single_use_context_bound_and_revocation_aware",
         "bigpicture::quick_access::decky::loader::standard::tests::local_action_permit_is_spent_once_and_duplicates_or_revocation_never_reach_the_loader",
         "bigpicture::qa_state::workshop_qa_tests::workshop_qa_respects_private_and_overlay_gates",
