@@ -1841,6 +1841,28 @@ fn carousel_social_caption(running: bool, status: &str, friends: &str) -> String
     }
 }
 
+// Match the focused Home caption's status line (home.topbar.default, node 26):
+// 12px/700 with 14px line height and half a pixel of tracking in logical units.
+fn home_recent_duration_job(minutes: u64, max_w: f32, s: f32, color: Color32) -> egui::text::LayoutJob {
+    // Steam shows the localized minute form at exactly 60 minutes.
+    let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
+    let mut job = egui::text::LayoutJob::simple_format(
+        t!("{time} past 2 weeks|steam-home", time = time),
+        egui::text::TextFormat {
+            font_id: w::font_bold(12.0 * s),
+            line_height: Some(14.0 * s),
+            extra_letter_spacing: 0.5 * s,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_w.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
 /// Paint the focused game's title and real status underneath its artwork.
 /// The band always limits the height. A fully visible resting Odin card
 /// may anchor to its painted edge within the existing Home gutter.
@@ -1959,14 +1981,9 @@ fn paint_focused_carousel_label(
         && card.installed && !card.running && !card.soundtrack
         && let Some(minutes) = card.recent_minutes.filter(|&minutes| minutes > 0)
     {
-        // The focused, uncovered reference shows a rolling-duration readout,
-        // not a relative date. Keep 60 minutes in the localized minute form.
-        let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
-        paint::line(
-            &clipped, pos2(meta_x, meta_y), Align2::LEFT_TOP,
-            &t!("{time} past 2 weeks", time = time), w::font_bold(12.0 * s),
-            SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha), meta_w,
-        );
+        let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
+        let galley = clipped.layout_job(home_recent_duration_job(minutes, meta_w, s, ink));
+        clipped.galley(pos2(meta_x, meta_y), galley, ink);
     } else if !card.status_label.is_empty() {
         let meta_col = if card.running {
             SpPalette::PLAY_GREEN
@@ -4670,7 +4687,7 @@ mod tests {
         let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
         let wide = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
         let portrait = Rect::from_min_max(pos2(758.0, 504.0), pos2(974.0, 828.0));
-        let duration = t!("{time} past 2 weeks", time = t!("{n} min", n = 60));
+        let duration = t!("{time} past 2 weeks|steam-home", time = t!("{n} min", n = 60));
         for (rect, style, installed, running, soundtrack, friends, minutes, expects_duration) in [
             (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, Some(60), true),
             (portrait, HomeCaptionStyle::OdinPortrait(portrait), true, false, false, 0, Some(60), true),
@@ -4703,10 +4720,21 @@ mod tests {
             } else {
                 card.status_label.clone()
             };
-            assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+            let text = out.shapes.iter().find_map(|item| match &item.shape {
                 Shape::Text(text) if text.galley.job.text == expected
-                    && item.clip_rect.top() >= band.top() && item.clip_rect.bottom() <= band.bottom())));
-            if !expects_duration {
+                    && item.clip_rect.top() >= band.top() && item.clip_rect.bottom() <= band.bottom() => Some(text),
+                _ => None,
+            }).expect("focused status in the existing caption gutter");
+            if expects_duration {
+                let job = &text.galley.job;
+                let format = &job.sections[0].format;
+                assert_eq!(format.font_id, w::font_bold(18.0));
+                assert_eq!(format.line_height, Some(21.0));
+                assert_eq!(format.extra_letter_spacing, 0.75);
+                assert_eq!(job.wrap.max_rows, 1);
+                assert!(job.wrap.break_anywhere);
+                assert_eq!(job.wrap.overflow_character, Some('…'));
+            } else {
                 assert!(!out.shapes.iter().any(|item| matches!(&item.shape,
                     Shape::Text(text) if text.galley.job.text == duration)));
             }

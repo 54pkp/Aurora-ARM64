@@ -694,6 +694,7 @@
 "No games match your search." = "没有符合搜索条件的游戏。"
 "{time} on record" = "总计 {time}"
 "{time} past 2 weeks" = "过去两周 {time}"
+"{time} past 2 weeks|steam-home" = "过去两周：{time}"
 "last played {when}" = "上次游戏时间 {when}"
 "Steam Wallet" = "Steam 钱包"
 "Available to spend" = "可用余额"

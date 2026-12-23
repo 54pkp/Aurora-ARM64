@@ -751,6 +751,7 @@
 "No games match your search." = "Нет игр по вашему запросу."
 "{time} on record" = "{time} всего"
 "{time} past 2 weeks" = "{time} за 2 недели"
+"{time} past 2 weeks|steam-home" = "{time} за 2 недели"
 "last played {when}" = "последний запуск {when}"
 
 # --- Wallet ---

@@ -691,6 +691,7 @@
 "No games match your search." = "Aucun jeu ne correspond à votre recherche."
 "{time} on record" = "{time} au total"
 "{time} past 2 weeks" = "{time} ces 2 dernières semaines"
+"{time} past 2 weeks|steam-home" = "{time} ces 2 dernières semaines"
 "last played {when}" = "dernière session {when}"
 "Steam Wallet" = "Porte-monnaie Steam"
 "Available to spend" = "Disponible"
