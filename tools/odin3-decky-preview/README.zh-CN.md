@@ -125,3 +125,7 @@ node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/
 ### W52AG 原生 Host 前置拒绝的取证区分
 
 原生 opt-in 诊断现对已登记的同视图/同代次 `get_device_config`，在既有 Host 提前拒绝分支记录固定类别：`stage=host` 的 `queue-capacity`、`access-denied`、`prior-denial`、`review-unavailable`（以及原有 `error`）。这只是已经发生的本地结果，不代表 Loader 曾执行，不能推断设备不支持。未覆盖的失败或缺失回执保持未观察；旧代次、重复本地拒绝及错误后的成功提示不能组成正证。脚本的 `finding=host-error` 与 `nextCheck=verify-host-outcome` 兼容原版，`host` 字段提供实际类别；不记录原始错误字符串/参数。没有改变权限、review、RPC、setter 或产品行为，默认关闭。同次现场回执仍需另行采集，P02b.05 维持 BLOCKED。
+
+### W52AH 16 次取证上限后的独立帧
+
+原生 `ArmadaQaTrace::request` 同 view 最多登记 16 个 getter；第 17 个及以后会撤销 UI witness 却不增加日志序号。因此到第 16 次 request 后，哪怕独立帧的 view/generation/id/afterSeq 与最后已录回执一致，也无法证明其间没有未登记的新调用。离线解析返回 `ui-frame-not-linked` / `observe-fresh-view-before-trace-cap`；应由获准 QA 从新视图完整采集（不提高采样上限、不直调 RPC）。此前已录的同次 loader/renderer 分类仍是历史证据；上限前正确关联的独立帧和历史 WebView 正向提示口径不变。不能把已达到上限后的缺行/布局提示当现场根因。P02b.05 仍 BLOCKED。

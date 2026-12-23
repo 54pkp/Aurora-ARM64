@@ -9,6 +9,9 @@ const logTag = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{
 const event = /^get_device_config view=(\d+) (gen|generation)=(\d+) id=(\d+) seq=(\d+) stage=(?:"([a-z]+)"|([a-z]+)) class=(?:"([a-z-]+)"|([a-z-]+))$/;
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const support = ["true", "false", "missing", "wrong-type", "not-object"];
+// ArmadaQaTrace::request records at most 16 calls per native view; later
+// requests invalidate its UI witness without advancing the log sequence.
+const maxTrackedRequests = 16;
 const classes = {
   request: ["legacy-noargs", "positional-noargs", "other"],
   loader: [...support, "error", "timeout"],
@@ -28,6 +31,7 @@ export function inspectPanelLog(log, key, frame) {
   let seq = 0;
   let generation = 0;
   let generationField = null;
+  let traceCapSeq = null;
   for (const line of log.split(/\r?\n/)) {
     const tag = logTag.exec(line);
     if (!tag) continue;
@@ -52,8 +56,9 @@ export function inspectPanelLog(log, key, frame) {
     generation = gen;
     const current = attempts.get(id);
     if (stage === "request") {
-      if (current) return result("ambiguous-view");
+      if (current || attempts.size >= maxTrackedRequests) return result("ambiguous-view");
       attempts.set(id, { gen, requestSeq: n, form: kind });
+      if (attempts.size === maxTrackedRequests) traceCapSeq = n;
     } else if (stage === "ui") {
       if (!current || current.gen !== gen || current.form === "other" ||
           current.native !== "loader" || current.nativeClass !== "true" || current.renderer !== "true") {
@@ -135,6 +140,13 @@ export function inspectPanelLog(log, key, frame) {
   }
   if (!same(frame, key) || !positive(frame.afterSeq) || frame.afterSeq < a.renderSeq ||
       frame.afterSeq > seq) return awaitFrame("ui-frame-not-linked");
+  // Once the cap is reached the native log cannot distinguish a frame
+  // after the 16th receipt from one after an unlogged 17th request. Even
+  // an unchanged view/generation/afterSeq is insufficient. Historical
+  // receipts and frames before the cap still have their original meaning.
+  if (traceCapSeq !== null && frame.afterSeq >= traceCapSeq) {
+    return found("ui-frame-not-linked", "observe-fresh-view-before-trace-cap");
+  }
   for (const [id, b] of attempts) {
     if (id !== key.id && b.requestSeq <= frame.afterSeq &&
         (b.requestSeq > a.requestSeq || (b.gen === a.gen && (!b.renderSeq || b.renderSeq > a.requestSeq)))) {

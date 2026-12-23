@@ -158,3 +158,31 @@ test("W52AG separates actual host admission rejections from unobserved Loader re
   assert.equal(inspectPanelLog(run(request, record(2, "loader", "timeout"), renderer), key).finding, "ambiguous-view");
   assert.equal(inspectPanelLog(run(request, record(2, "host", "arbitrary-error-text")), key).finding, "ambiguous-view");
 });
+
+
+test("W52AH the silent native request cap cannot link a newer frame to the final recorded reply", () => {
+  const lines = [];
+  for (let id = 1; id <= 16; id++) {
+    const k = { ...key, id };
+    lines.push(record(lines.length + 1, "request", "legacy-noargs", k),
+      record(lines.length + 2, "loader", "true", k), record(lines.length + 3, "renderer", "true", k));
+  }
+  const last = { ...key, id: 16 }, previous = { ...key, id: 15 };
+  const frameAt = (k, afterSeq) => ({ ...frame, ...k, afterSeq });
+  const capped = run(...lines);
+  // At seq 48 the diagnostic can no longer prove that a 17th getter did
+  // not happen before this independent frame, even with identical IDs.
+  const uncertain = inspectPanelLog(capped, last, frameAt(last, 48));
+  assert.equal(uncertain.finding, "ui-frame-not-linked");
+  assert.equal(uncertain.nextCheck, "observe-fresh-view-before-trace-cap");
+  assert.equal(uncertain.loader, "true");
+  assert.equal(uncertain.renderer, "true");
+  assert.equal(inspectPanelLog(capped, last).finding, "ui-unobserved");
+  assert.equal(inspectPanelLog(capped, previous, frameAt(previous, 45)).finding, "row-observed");
+  assert.equal(inspectPanelLog(run(...lines.slice(0, 45)), previous, frameAt(previous, 45)).finding, "row-observed");
+  const lastFalse = run(...lines.slice(0, 46), record(47, "loader", "false", last), record(48, "renderer", "false", last));
+  assert.equal(inspectPanelLog(lastFalse, last, frameAt(last, 48)).finding, "same-nontrue-support");
+  const invisible = { ...key, id: 17 };
+  assert.equal(inspectPanelLog(capped, invisible).finding, "request-unobserved");
+  assert.equal(inspectPanelLog(run(capped, record(49, "request", "legacy-noargs", invisible)), invisible).finding, "ambiguous-view");
+});
