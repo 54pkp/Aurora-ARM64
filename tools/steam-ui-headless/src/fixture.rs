@@ -1,4 +1,4 @@
-//! Explicit local synthetic artwork. No URLs, asset cache or application loader.
+//! Explicit local fixture artwork. No URLs, live asset cache or application loader.
 
 use crate::atlas::TexturePixels;
 use egui::{Color32, FontData, TextureId};
@@ -17,6 +17,10 @@ pub(crate) const COVER_COUNT: usize = 6;
 pub(crate) const AVATAR_INDEX: usize = COVER_COUNT;
 pub(crate) const HERO_INDEX: usize = COVER_COUNT + 1;
 pub(crate) const LOGO_INDEX: usize = COVER_COUNT + 2;
+pub(crate) const HOME_HERO_INDEX: usize = LOGO_INDEX + 1;
+pub(crate) const LIBRARY_FIRST_INDEX: usize = HOME_HERO_INDEX + 1;
+pub(crate) const LIBRARY_COUNT: usize = 12;
+pub(crate) const HOME_FOCUS_HEADER_INDEX: usize = LIBRARY_FIRST_INDEX + LIBRARY_COUNT;
 pub(crate) fn id(index: usize) -> TextureId {
     TextureId::User(1 + index as u64)
 }
@@ -160,6 +164,75 @@ struct Manifest {
     credentials_included: bool,
     games: Vec<Game>,
     files: Vec<Entry>,
+    #[serde(default)]
+    golden_scene_bindings: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BindingFile {
+    schema_version: u32,
+    scenes: SceneBindings,
+}
+
+#[derive(Deserialize)]
+struct SceneBindings {
+    #[serde(rename = "home.topbar.default")]
+    home: HomeBinding,
+    #[serde(rename = "library.grid.default")]
+    grid: GridBinding,
+    #[serde(rename = "library.detail.default")]
+    detail: DetailBinding,
+}
+
+#[derive(Deserialize)]
+struct HomeBinding {
+    locale: String,
+    focused_appid: u32,
+    hero_appid: u32,
+    carousel_appids: [u32; COVER_COUNT],
+}
+
+#[derive(Deserialize)]
+struct GridBinding {
+    locale: String,
+    grid_appids: [u32; LIBRARY_COUNT],
+}
+
+#[derive(Deserialize)]
+struct DetailBinding {
+    locale: String,
+    appid: u32,
+}
+
+impl BindingFile {
+    fn read(bytes: &[u8]) -> Result<(SceneBindings, usize), Box<dyn Error>> {
+        let binding: Self = serde_json::from_slice(bytes)?;
+        let scenes = binding.scenes;
+        if binding.schema_version != 1
+            || scenes.home.locale != "zh-CN"
+            || scenes.grid.locale != scenes.home.locale
+            || scenes.detail.locale != scenes.home.locale
+        {
+            return Err("unsupported or mixed golden scene locale/schema".into());
+        }
+        let distinct = |ids: &[u32]| {
+            !ids.contains(&0) && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+        };
+        if !distinct(&scenes.home.carousel_appids)
+            || !distinct(&scenes.grid.grid_appids)
+            || scenes.detail.appid == 0
+            || scenes.home.hero_appid != scenes.home.focused_appid
+        {
+            return Err("golden scene has duplicate games or inconsistent focus/Hero".into());
+        }
+        let focused = scenes
+            .home
+            .carousel_appids
+            .iter()
+            .position(|&appid| appid == scenes.home.focused_appid)
+            .ok_or("golden Home focus is not in its carousel")?;
+        Ok((scenes, focused))
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,6 +252,7 @@ struct Entry {
 pub struct FixtureSet {
     pub(crate) art: Vec<FixtureTexture>,
     pub(crate) font: FontData,
+    pub(crate) home_focus: Option<usize>,
 }
 
 impl FixtureSet {
@@ -217,7 +291,6 @@ impl FixtureSet {
             Ok(bytes)
         };
         let mut art = Vec::new();
-        let mut seen = BTreeSet::new();
         let game_art = |game: &Game, slot: &str| -> Result<FixtureTexture, Box<dyn Error>> {
             let local = format!("{slot}_zh");
             let path = game
@@ -241,15 +314,41 @@ impl FixtureSet {
             let bytes = get(path, "game_art", MAX_FILE)?;
             FixtureTexture::from_art(&bytes, path)
         };
-        let games = manifest
-            .games
-            .get(..COVER_COUNT)
-            .ok_or("need six fixture games")?;
-        for game in games {
-            if game.appid == 0 || !seen.insert(game.appid) {
-                return Err("invalid or duplicate selected fixture game".into());
+        // The capture binding is metadata, never an image source. Ignore any
+        // golden_png value; only the digest-checked fixture manifest resolves art.
+        let bindings = manifest
+            .golden_scene_bindings
+            .as_ref()
+            .map(|name| BindingFile::read(&read_limited(&root, name, 64 * 1024)?))
+            .transpose()?;
+        let mut games_by_id = BTreeMap::new();
+        for game in &manifest.games {
+            if game.appid == 0 || games_by_id.insert(game.appid, game).is_some() {
+                return Err("invalid or duplicate fixture game ID".into());
             }
-            art.push(game_art(game, "capsule")?);
+        }
+        let game = |appid: u32| {
+            games_by_id
+                .get(&appid)
+                .copied()
+                .ok_or_else(|| format!("golden scene requires unstaged AppID {appid}"))
+        };
+        let home = match &bindings {
+            Some((scenes, _)) => scenes
+                .home
+                .carousel_appids
+                .iter()
+                .map(|&id| game(id))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => manifest
+                .games
+                .get(..COVER_COUNT)
+                .ok_or("need six fixture games")?
+                .iter()
+                .collect(),
+        };
+        for g in &home {
+            art.push(game_art(g, "capsule")?);
         }
         let avatar = manifest
             .files
@@ -260,9 +359,21 @@ impl FixtureSet {
             &get(&avatar.path, "avatar", MAX_FILE)?,
             &avatar.path,
         )?);
-        // Keep the two detail textures bound to the same manifested game.
-        art.push(game_art(&games[0], "hero")?);
-        art.push(game_art(&games[0], "logo")?);
+        // Hero and logo are both from the bound Detail game, independently
+        // of the selected Home game and the order of the manifest inventory.
+        let detail = match &bindings {
+            Some((scenes, _)) => game(scenes.detail.appid)?,
+            None => home[0],
+        };
+        art.push(game_art(detail, "hero")?);
+        art.push(game_art(detail, "logo")?);
+        if let Some((scenes, focused)) = &bindings {
+            art.push(game_art(game(scenes.home.hero_appid)?, "hero")?);
+            for &id in &scenes.grid.grid_appids {
+                art.push(game_art(game(id)?, "capsule")?);
+            }
+            art.push(game_art(home[*focused], "header")?);
+        }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {
             ("fonts/NotoSansCJK-Regular.ttc", 2) // Simplified Chinese face in the fixture collection.
@@ -281,7 +392,11 @@ impl FixtureSet {
         }
         let mut font = FontData::from_owned(bytes);
         font.index = index;
-        Ok(Self { art, font })
+        Ok(Self {
+            art,
+            font,
+            home_focus: bindings.map(|(_, focused)| focused),
+        })
     }
 }
 
@@ -330,6 +445,62 @@ mod tests {
         writer.write_image_data(data).unwrap();
         writer.finish().unwrap();
         bytes
+    }
+
+    fn example_binding() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "scenes": {
+                "home.topbar.default": {
+                    "locale": "zh-CN",
+                    "focused_appid": 22,
+                    "hero_appid": 22,
+                    "carousel_appids": [11,22,33,44,55,66],
+                },
+                "library.grid.default": {
+                    "locale": "zh-CN",
+                    "grid_appids": [33,11,22,44,55,66,77,88,99,111,222,333],
+                },
+                "library.detail.default": {
+                    "locale": "zh-CN",
+                    "appid": 33,
+                    // Reference paths are never resolved as fixture artwork.
+                    "golden_png": "unopened-reference.png",
+                },
+            }
+        })
+    }
+
+    #[test]
+    fn scene_binding_preserves_distinct_order_and_focus() {
+        let (scenes, focus) =
+            BindingFile::read(&serde_json::to_vec(&example_binding()).unwrap()).unwrap();
+        assert_eq!(focus, 1);
+        assert_eq!(scenes.home.carousel_appids, [11, 22, 33, 44, 55, 66]);
+        assert_eq!(scenes.home.hero_appid, 22);
+        assert_eq!(
+            scenes.grid.grid_appids,
+            [33, 11, 22, 44, 55, 66, 77, 88, 99, 111, 222, 333]
+        );
+        assert_eq!(scenes.detail.appid, 33);
+    }
+
+    #[test]
+    fn scene_binding_fails_closed_on_missing_focus_mixed_locale_or_duplicate_app() {
+        let encode = |value: &serde_json::Value| serde_json::to_vec(value).unwrap();
+        let mut mismatched = example_binding();
+        mismatched["scenes"]["home.topbar.default"]["hero_appid"] = 33.into();
+        assert!(BindingFile::read(&encode(&mismatched)).is_err());
+        let mut missing = example_binding();
+        missing["scenes"]["home.topbar.default"]["focused_appid"] = 77.into();
+        missing["scenes"]["home.topbar.default"]["hero_appid"] = 77.into();
+        assert!(BindingFile::read(&encode(&missing)).is_err());
+        let mut mixed = example_binding();
+        mixed["scenes"]["library.detail.default"]["locale"] = "en-US".into();
+        assert!(BindingFile::read(&encode(&mixed)).is_err());
+        let mut duplicate = example_binding();
+        duplicate["scenes"]["library.grid.default"]["grid_appids"][0] = 11.into();
+        assert!(BindingFile::read(&encode(&duplicate)).is_err());
     }
 
     #[test]

@@ -67,7 +67,13 @@ impl Scene {
         }
     }
 
-    pub(crate) fn paint(self, p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
+    pub(crate) fn paint(
+        self,
+        p: &Painter,
+        screen: Rect,
+        textures: &[crate::FixtureTexture],
+        home_focus: Option<usize>,
+    ) {
         let scale = 1.5;
         if self == Self::HomeFooterWash {
             // Preserve the original non-Odin smoke test and the one-argument CLI.
@@ -99,12 +105,19 @@ impl Scene {
                     screen.bottom() - footer_height(screen, scale),
                 ),
             );
-            paint_recents_fixture(p, body, scale, self, textures);
+            if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
+                paint_bound_home(p, screen, textures, focused);
+            } else {
+                paint_recents_fixture(p, body, scale, self, textures);
+            }
         }
 
         if textures.len() > crate::fixture::LOGO_INDEX {
             // Smoke-only body geometries: actual artwork, not a Library/Detail parity claim.
             match self {
+                Self::LibraryChrome if home_focus.is_some() => {
+                    paint_bound_library(p, screen, textures);
+                }
                 Self::LibraryChrome => {
                     let cell = 256.0;
                     let gap = 22.0;
@@ -120,6 +133,9 @@ impl Scene {
                         );
                         image_cover(p, rect, i, texture.size());
                     }
+                }
+                Self::DetailChrome if home_focus.is_some() => {
+                    paint_bound_detail(p, screen, textures);
                 }
                 Self::DetailChrome => {
                     let hero = crate::fixture::HERO_INDEX;
@@ -422,6 +438,116 @@ fn paint_recents_fixture(
             );
         }
     }
+}
+
+// Only the three documented snapshot bodies use these measured CSS
+// rectangles. Keep the production chrome/painters independent of fixture IDs.
+fn snapshot_rect(screen: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
+    let s = screen.width() / 1353.5;
+    Rect::from_min_size(screen.min + vec2(x * s, y * s), vec2(w * s, h * s))
+}
+
+fn paint_bound_home(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture], focused: usize) {
+    use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
+
+    let hero = snapshot_rect(screen, [-32.0, -32.0, 1446.5, 760.0]);
+    image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
+    let fade = snapshot_rect(screen, [0.0, 120.0, 1353.5, 610.0]);
+    w::gradient(
+        p,
+        fade,
+        Color32::TRANSPARENT,
+        Color32::from_rgb(14, 20, 27),
+        false,
+    );
+
+    // These are the six manifested positions of the first-focus snapshot.
+    // Hushwood occupies the DOM column at 824.5 CSS px but is not present in
+    // the sanitized fixture inventory or its binding. Keep the real gap so
+    // the three verified covers after it remain at their own capture bounds.
+    const FIRST_FOCUS_X: [f32; COVER_COUNT] = [26.5, 511.5, 668.0, 981.0, 1137.0, 1293.5];
+    let mut packed_x = 26.5;
+    for (index, texture) in textures.iter().take(COVER_COUNT).enumerate() {
+        let x = if focused == 0 {
+            FIRST_FOCUS_X[index]
+        } else {
+            packed_x
+        };
+        let selected = index == focused;
+        let (rect, slot) = if selected {
+            (
+                snapshot_rect(screen, [x, 406.0, 480.5, 224.5]),
+                HOME_FOCUS_HEADER_INDEX,
+            )
+        } else {
+            (snapshot_rect(screen, [x, 408.5, 146.0, 219.5]), index)
+        };
+        paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, screen.width() / 1353.5);
+        image_cover(
+            p,
+            rect,
+            slot,
+            if selected {
+                textures[slot].size()
+            } else {
+                texture.size()
+            },
+        );
+        if selected {
+            p.rect_stroke(
+                rect,
+                0,
+                Stroke::new(2.0, Color32::WHITE),
+                StrokeKind::Outside,
+            );
+        }
+        packed_x += if selected { 485.0 } else { 156.5 };
+    }
+}
+
+fn paint_bound_library(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
+    use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
+    const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
+    for index in 0..LIBRARY_COUNT {
+        let slot = LIBRARY_FIRST_INDEX + index;
+        let rect = if index == 0 {
+            snapshot_rect(screen, [41.5, 141.5, 181.0, 271.5])
+        } else {
+            snapshot_rect(
+                screen,
+                [
+                    COLUMNS[index % 6],
+                    148.5 + 300.0 * (index / 6) as f32,
+                    172.0,
+                    258.0,
+                ],
+            )
+        };
+        image_cover(p, rect, slot, textures[slot].size());
+        if index == 0 {
+            p.rect_stroke(
+                rect,
+                0,
+                Stroke::new(2.0, Color32::WHITE),
+                StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+fn paint_bound_detail(p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
+    use crate::fixture::{HERO_INDEX, LOGO_INDEX};
+    let hero = snapshot_rect(screen, [0.0, 0.0, 1353.5, 350.5]);
+    image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
+    let logo = snapshot_rect(screen, [26.0, 89.5, 436.0, 245.5]);
+    let [w, h] = textures[LOGO_INDEX].size();
+    let scale = (logo.width() / w as f32).min(logo.height() / h as f32);
+    p.image(
+        crate::fixture::id(LOGO_INDEX),
+        Rect::from_center_size(logo.center(), vec2(w as f32, h as f32) * scale),
+        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 fn image_cover(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2]) {

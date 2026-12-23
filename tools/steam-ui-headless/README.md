@@ -31,9 +31,16 @@ cargo run --offline --locked --target x86_64-pc-windows-msvc --manifest-path $ma
 
 For one frame use `home-recents-textured OUTPUT.png --fixture-dir DIR` instead
 of `--all`. The input is the owner-authorized, sanitized, manifest-only local
-snapshot. Only the first six ordered games' portrait capsules (localized when
-listed), the first declared static avatar, the first game's hero/logo, and one
-font are opened. They must match their manifest size and SHA-256 before use.
+snapshot. If its manifest names a \`golden_scene_bindings\` file, the bounded
+locale/schema and AppID lists are validated before loading art. Home uses the
+bound carousel, focused header and Hero; Library uses the ordered first two
+bound rows; Detail selects its own Hero/logo independent of Home. Bindings
+never resolve golden screenshots as textures. Without bindings the earlier
+six-game artwork smoke is retained. Art, avatar and font must match their
+manifest size and SHA-256 before use. These fixture bodies cover specific
+layout bounds, not all labels, artwork slots, bylines or real focus behavior.
+The first-focus Home snapshot reserves its unstaged Hushwood column; artwork
+from another game is never inserted into it.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
 uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
 manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A

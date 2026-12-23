@@ -61,7 +61,7 @@ impl RenderOnly {
     }
 
     pub fn capture(&self, scene: Scene) -> Result<Frame, &'static str> {
-        self.capture_inner(scene, None, &[])
+        self.capture_inner(scene, None, &[], None)
     }
 
     pub fn capture_with_fixture(
@@ -69,7 +69,12 @@ impl RenderOnly {
         scene: Scene,
         fixtures: &FixtureSet,
     ) -> Result<Frame, &'static str> {
-        self.capture_inner(scene, Some(&fixtures.font), &fixtures.art)
+        self.capture_inner(
+            scene,
+            Some(&fixtures.font),
+            &fixtures.art,
+            fixtures.home_focus,
+        )
     }
 
     pub fn capture_with_texture(
@@ -80,7 +85,7 @@ impl RenderOnly {
         if scene != Scene::HomeRecentsTextured {
             return Err("external texture supplied to an untextured scene");
         }
-        self.capture_inner(scene, None, std::slice::from_ref(texture))
+        self.capture_inner(scene, None, std::slice::from_ref(texture), None)
     }
 
     fn capture_inner(
@@ -88,6 +93,7 @@ impl RenderOnly {
         scene: Scene,
         font: Option<&egui::FontData>,
         textures: &[FixtureTexture],
+        home_focus: Option<usize>,
     ) -> Result<Frame, &'static str> {
         let synthetic = (scene == Scene::HomeRecentsTextured && textures.is_empty())
             .then(FixtureTexture::synthetic);
@@ -103,7 +109,7 @@ impl RenderOnly {
                 time: Some(0.0),
                 ..Default::default()
             },
-            |ui| scene.paint(ui.painter(), screen, textures),
+            |ui| scene.paint(ui.painter(), screen, textures, home_focus),
         );
         let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
         if out.pixels_per_point != 1.0 {
