@@ -1155,10 +1155,33 @@ fn attach_armada_game_launch_pre_exec(cmd: &mut Command, app_id: u32, wrapper: &
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const VELA_NPUSR: &str = "VELA_NPUSR";
 
-/// A transient value from this game's Steam localconfig. Never put it in
-/// LaunchArgs (which is cloned, serialized and logged at other boundaries).
+// The scalar spellings emitted by the audited Vela NPU SR integration.
+// Empty allowlists recognize path operands for syntax checks only: a filename
+// precheck cannot bind a later Vela open, and its default /tmp directory is not
+// account-scoped. Never copy either filename from Steam's launch options.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) struct VelaNpusr(String);
+const VELA_NPUSR_KEYS: [(&str, &[&str]); 8] = [
+    (VELA_NPUSR, &["1"]),
+    ("VELA_NPUSR_MODEL", &["cunny", "cunny_hq"]),
+    ("VELA_NPUSR_RES", &["game", "480p", "540p", "600p", "648p", "720p", "800p"]),
+    ("VELA_NPUSR_SHARP", &["0", "1", "2", "3"]),
+    ("VELA_NPUSR_EDGEAA", &["0", "1", "2"]),
+    ("VELA_NPUSR_IN_RES", &["auto", "540p", "600p", "720p", "800p", "960p"]),
+    ("VELA_NPUSR_LIVE_FILE", &[]),
+    ("VELA_NPUSR_LOG_FILE", &[]),
+];
+
+/// A one-launch projection from the freshly read account/AppID localconfig.
+/// Only canonical static scalars survive. Do not store them in LaunchArgs,
+/// the process environment, or a last-game cache.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) struct VelaNpusr([Option<&'static str>; VELA_NPUSR_KEYS.len()]);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn vela_npusr_namespace(name: &str) -> bool {
+    name.eq_ignore_ascii_case(VELA_NPUSR)
+        || name.get(..VELA_NPUSR.len() + 1).is_some_and(|p| p.eq_ignore_ascii_case("VELA_NPUSR_"))
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl VelaNpusr {
@@ -1167,14 +1190,18 @@ impl VelaNpusr {
             return None;
         }
         let (words, open_quote) = shell_words_with_quote(raw);
-        if open_quote.is_some() { return None; }
+        if open_quote.is_some() {
+            return None;
+        }
         let mut commands = words.iter().enumerate().filter(|(_, word)| word.eq_ignore_ascii_case("%command%"));
         let (command, _) = commands.next()?;
-        if commands.next().is_some() { return None; }
+        if commands.next().is_some() {
+            return None;
+        }
 
-        // Only recognize the assignment positions of Steam options: the
-        // leading VAR=value words, optionally followed by one env prefix.
-        // Other variables, wrappers and game args are never imported.
+        // Read only the leading NAME=value words and, if present, the
+        // assignment operands of a single env prefix (optionally after --).
+        // Nothing from the raw wrapper, unrelated assignments, or argv is run.
         let count_assignments = |tokens: &[String]| tokens.iter().take_while(|word| {
             word.split_once('=').is_some_and(|(name, _)| is_env_name(name))
         }).count();
@@ -1190,40 +1217,62 @@ impl VelaNpusr {
             end += count_assignments(&prefix[end..]);
         }
 
-        let mut found = words.iter().enumerate().filter_map(|(index, word)| {
-            let (key, value) = word.split_once('=')?;
-            key.eq_ignore_ascii_case(VELA_NPUSR).then_some((index, key, value))
-        });
-        let (index, key, value) = found.next()?;
-        if index >= end || key != VELA_NPUSR || found.next().is_some() { return None; }
-
-        // Accept a bounded token only, never a path, shell/JSON text or a
-        // compound option. Do not guess meanings for Vela's model tokens.
-        let mut bytes = value.bytes();
-        if value.len() > 128 || !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return None;
+        let mut seen = [false; VELA_NPUSR_KEYS.len()];
+        let mut values = [None; VELA_NPUSR_KEYS.len()];
+        let mut has_scalar = false;
+        for (index, word) in words.iter().enumerate() {
+            if word.strip_prefix("--unset=").or_else(|| word.strip_prefix("-u")).is_some_and(vela_npusr_namespace) {
+                return None;
+            }
+            let (name, value) = word.split_once('=').map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+            if !vela_npusr_namespace(name) {
+                continue;
+            }
+            let slot = VELA_NPUSR_KEYS.iter().position(|&(key, _)| key == name)?;
+            let value = value?;
+            if index >= end || seen[slot] {
+                return None;
+            }
+            seen[slot] = true;
+            let allowed = VELA_NPUSR_KEYS[slot].1;
+            if !allowed.is_empty() {
+                has_scalar = true;
+                // An explicit blank clears that scalar; it must not fall
+                // back to stale values, nor become a second assignment.
+                if !value.is_empty() {
+                    values[slot] = Some(allowed.iter().copied().find(|&v| v == value)?);
+                }
+            }
         }
-        Some(Self(value.to_owned()))
+        has_scalar.then_some(Self(values))
     }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn apply_vela_npusr(cmd: &mut Command, opts: &UserOptions, imported: Option<VelaNpusr>) {
-    let Some(VelaNpusr(value)) = imported else { return };
-    // An explicit empty assignment or removal is distinct from no choice.
-    let explicit = opts.env.iter().any(|(key, _)| key == VELA_NPUSR)
-        || cmd.get_envs().any(|(key, _)| key == VELA_NPUSR)
-        || odin_binding::wrapper_sets(&opts.wrapper, VELA_NPUSR)
-        || opts.wrapper.windows(2).any(|pair| {
-            matches!(pair[0].as_str(), "-u" | "--unset") && pair[1] == VELA_NPUSR
-        })
-        || opts.wrapper.iter().any(|word| {
-            word.strip_prefix("--unset=").or_else(|| word.strip_prefix("-u")) == Some(VELA_NPUSR)
-        });
-    if !explicit {
-        cmd.env(VELA_NPUSR, value);
+    for (slot, &(key, _)) in VELA_NPUSR_KEYS.iter().enumerate() {
+        // An already-recorded set (including empty) or env_remove wins.
+        if cmd.get_envs().any(|(name, _)| name == key) {
+            continue;
+        }
+        // Local player options and their env wrapper take precedence.
+        // They are applied by finish/wrap; stale inherited values are not.
+        let explicit = opts.env.iter().any(|(name, _)| name == key)
+            || odin_wrapper::wrapper_declares_env(&opts.wrapper, &[key])
+            || odin_binding::wrapper_sets(&opts.wrapper, key)
+            || opts.wrapper.windows(2).any(|pair| {
+                matches!(pair[0].as_str(), "-u" | "--unset") && pair[1] == key
+            })
+            || opts.wrapper.iter().any(|word| {
+                word.strip_prefix("--unset=").or_else(|| word.strip_prefix("-u")) == Some(key)
+            });
+        if !explicit && let Some(value) = imported.as_ref().and_then(|profile| profile.0[slot]) {
+            cmd.env(key, value);
+        } else {
+            // Also strip inherited paths and unselected scalars on the two
+            // owned-game routes if no eligible per-account config was read.
+            cmd.env_remove(key);
+        }
     }
 }
 
@@ -7339,36 +7388,69 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         }
     }
 
+    const VELA_QA_SCALARS: &str = "VELA_NPUSR=1 VELA_NPUSR_MODEL=cunny VELA_NPUSR_RES=game VELA_NPUSR_SHARP=0 VELA_NPUSR_EDGEAA=2 VELA_NPUSR_IN_RES=720p";
+
+    fn vela_cmd_env<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs().find(|(key, _)| *key == name).map(|(_, value)| value)
+    }
+
     #[test]
-    fn vela_launch_token_is_a_single_checked_assignment() {
-        for good in [
-            "VELA_NPUSR=1 %command%",
-            r#"MANGOHUD=1 VELA_NPUSR="Fixture.v1-fast_2" gamemoderun %COMMAND% -windowed"#,
-            r#"/usr/bin/env -- VELA_NPUSR='fixture' %command% "words in arg""#,
-            "LD_PRELOAD=/not-imported VELA_NPUSR=fixture %command%",
+    fn vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form() {
+        for raw in [
+            format!("ENABLE_GAMESCOPE_WSI=1 {VELA_QA_SCALARS} /usr/libexec/armada/armada-game-launch %command%"),
+            format!("/usr/bin/env {VELA_QA_SCALARS} VELA_NPUSR_LIVE_FILE=/tmp/vela-live/npusr-553420.ini VELA_NPUSR_LOG_FILE=/tmp/vela-live/npusr-553420.log /usr/libexec/armada/armada-game-launch %command%"),
+            r#"MANGOHUD=1 /bin/env -- VELA_NPUSR="1" VELA_NPUSR_MODEL='cunny' VELA_NPUSR_RES=game VELA_NPUSR_SHARP=0 VELA_NPUSR_EDGEAA=2 VELA_NPUSR_IN_RES=720p %COMMAND% -windowed"#.to_owned(),
         ] {
-            assert!(VelaNpusr::parse(good).is_some(), "{good}");
+            assert_eq!(VelaNpusr::parse(&raw).unwrap().0, [
+                Some("1"), Some("cunny"), Some("game"), Some("0"), Some("2"), Some("720p"), None, None,
+            ]);
         }
+        for &(key, allowed) in &VELA_NPUSR_KEYS[..6] {
+            for value in allowed {
+                assert!(VelaNpusr::parse(&format!("{key}={value} %command%")).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn vela_launch_rejects_ambiguous_and_out_of_domain_imports() {
         for bad in [
-            "", "VELA_NPUSR=0", "%command% VELA_NPUSR=1", "not-env VELA_NPUSR=1 %command%",
+            "", "VELA_NPUSR=1", "%command% VELA_NPUSR=1", "not-env VELA_NPUSR=1 %command%",
             "env -i VELA_NPUSR=1 %command%", "VELA_NPUSR=1 env -i %command%",
-            "VELA_NPUSR=1 %command% %command%",
-            "VELA_NPUSR=1 env VELA_NPUSR=2 %command%", "vela_npusr=1 %command%",
-            "VELA_NPUSR=1 %command% VELA_NPUSR=1", "VELA_NPUSR= %command%",
-            "VELA_NPUSR=/tmp/model %command%", "VELA_NPUSR=../model %command%",
-            "VELA_NPUSR=\"quoted space\" %command%", "VELA_NPUSR='unterminated %command%",
-            "VELA_NPUSR='$(other)' %command%", "VELA_NPUSR=1\0 %command%",
+            "VELA_NPUSR=1 %command% %COMMAND%", "VELA_NPUSR=1 env VELA_NPUSR=1 %command%",
+            "VELA_NPUSR=1 VELA_NPUSR_SHARP= VELA_NPUSR_SHARP=0 %command%",
+            "VELA_NPUSR=1 VELA_NPUSR_LIVE_FILE=/tmp/a VELA_NPUSR_LIVE_FILE=/tmp/b %command%",
+            "VELA_NPUSR=1 VELA_NPUSR_SHARP %command%", "vela_npusr=1 %command%",
+            "VELA_NPUSR=1 Vela_NPUSR_MODEL=cunny %command%",
+            "VELA_NPUSR=1 %command% VELA_NPUSR_RES=game",
+            "VELA_NPUSR=1 gamemoderun VELA_NPUSR_MODEL=cunny %command%",
+            "VELA_NPUSR=1 gamemoderun env --unset=VELA_NPUSR %command%",
+            "VELA_NPUSR_SOCK=/tmp/not-imported VELA_NPUSR=1 %command%",
+            "VELA_NPUSR_FORCE_ENABLE=1 VELA_NPUSR=1 %command%",
+            "VELA_NPUSR_ALLOW_LAUNCHERS=1 VELA_NPUSR=1 %command%",
+            "VELA_NPUSR=0 %command%", "VELA_NPUSR=enabled %command%",
+            "VELA_NPUSR=/tmp/model %command%", "VELA_NPUSR_MODEL=../model %command%",
+            "VELA_NPUSR_MODEL=off %command%", "VELA_NPUSR_MODEL=qsr %command%",
+            "VELA_NPUSR_MODEL=Cunny %command%", "VELA_NPUSR_RES=960p %command%",
+            "VELA_NPUSR_IN_RES=480p %command%", "VELA_NPUSR_SHARP=4 %command%",
+            "VELA_NPUSR_SHARP=+1 %command%", "VELA_NPUSR_EDGEAA=03 %command%",
+            "VELA_NPUSR_MODEL=\"quoted space\" %command%", "VELA_NPUSR='1 %command%",
+            "VELA_NPUSR_MODEL='$(other)' %command%", "VELA_NPUSR=1\0 %command%",
         ] {
             assert!(VelaNpusr::parse(bad).is_none(), "{bad}");
         }
-        assert!(VelaNpusr::parse(&format!("VELA_NPUSR={} %command%", "x".repeat(129))).is_none());
-        assert!(VelaNpusr::parse(&format!("VELA_NPUSR=1 %command% {}", "x".repeat(2048))).is_none());
+        let start = "VELA_NPUSR=1 %command% ";
+        assert!(VelaNpusr::parse(&format!("{start}{}", "x".repeat(2048 - start.len()))).is_some());
+        assert!(VelaNpusr::parse(&format!("{start}{}", "x".repeat(2049 - start.len()))).is_none());
     }
 
     #[test]
     fn vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv() {
         use std::ffi::OsStr;
-        let token = || VelaNpusr::parse("LD_PRELOAD=/not-imported VELA_NPUSR=fixture %command% bad-game-arg");
+        let token = || VelaNpusr::parse(&format!(
+            r#"LD_PRELOAD=/not-imported {VELA_QA_SCALARS} VELA_NPUSR_LIVE_FILE=../../elsewhere.ini VELA_NPUSR_LOG_FILE="/tmp/elsewhere.log" /not-imported-wrapper %command% not-imported-arg"#
+        ));
+        let before: Vec<_> = VELA_NPUSR_KEYS.iter().map(|&(key, _)| std::env::var_os(key)).collect();
         let opts = UserOptions::parse("MANGOHUD=1 gamemoderun %command% --player-opt");
         let mut cmd = Command::new("fixture-game");
         cmd.args(&opts.args).env("SDL_GAMECONTROLLERCONFIG", "fixture-pad");
@@ -7376,23 +7458,49 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         let cmd = opts.wrap(cmd);
         assert_eq!(cmd.get_program(), OsStr::new("gamemoderun"));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("fixture-game"), OsStr::new("--player-opt")]);
-        assert_eq!(cmd.get_envs().find(|(key, _)| *key == VELA_NPUSR).unwrap().1, Some(OsStr::new("fixture")));
-        assert_eq!(cmd.get_envs().find(|(key, _)| *key == "SDL_GAMECONTROLLERCONFIG").unwrap().1, Some(OsStr::new("fixture-pad")));
-        assert!(!cmd.get_envs().any(|(key, _)| key == "LD_PRELOAD"));
+        assert_eq!(vela_cmd_env(&cmd, VELA_NPUSR), Some(Some(OsStr::new("1"))));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_MODEL"), Some(Some(OsStr::new("cunny"))));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_LIVE_FILE"), Some(None));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_LOG_FILE"), Some(None));
+        assert_eq!(vela_cmd_env(&cmd, "SDL_GAMECONTROLLERCONFIG"), Some(Some(OsStr::new("fixture-pad"))));
+        assert_eq!(vela_cmd_env(&cmd, "LD_PRELOAD"), None);
 
         for raw in [
-            "VELA_NPUSR=player %command%", "VELA_NPUSR= %command%",
-            "env -- VELA_NPUSR=player %command%", "env -- VELA_NPUSR= %command%",
-            "env -u VELA_NPUSR %command%", "env --unset=VELA_NPUSR %command%",
+            "VELA_NPUSR_MODEL=cunny_hq %command%", "VELA_NPUSR_MODEL= %command%",
+            "env -- VELA_NPUSR_MODEL=cunny_hq %command%", "env -- VELA_NPUSR_MODEL= %command%",
+            "env -u VELA_NPUSR_MODEL %command%", "env --unset VELA_NPUSR_MODEL %command%",
+            "env -uVELA_NPUSR_MODEL %command%", "env --unset=VELA_NPUSR_MODEL %command%",
+            "fixture-wrapper VELA_NPUSR_MODEL=cunny_hq %command%",
+            "fixture-wrapper --unset=VELA_NPUSR_MODEL %command%",
         ] {
+            let opts = UserOptions::parse(raw);
             let mut cmd = Command::new("fixture-game");
-            apply_vela_npusr(&mut cmd, &UserOptions::parse(raw), token());
-            assert!(!cmd.get_envs().any(|(key, _)| key == VELA_NPUSR), "{raw}");
+            apply_vela_npusr(&mut cmd, &opts, token());
+            assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_MODEL"), Some(None), "{raw}");
+            assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_IN_RES"), Some(Some(OsStr::new("720p"))));
         }
+        let opts = UserOptions::parse("VELA_NPUSR_MODEL= VELA_NPUSR_SHARP=3 %command%");
         let mut cmd = Command::new("fixture-game");
-        cmd.env_remove(VELA_NPUSR);
-        apply_vela_npusr(&mut cmd, &UserOptions::default(), token());
-        assert_eq!(cmd.get_envs().find(|(key, _)| *key == VELA_NPUSR).unwrap().1, None);
+        cmd.env_remove("VELA_NPUSR_EDGEAA");
+        cmd.env("VELA_NPUSR_IN_RES", "800p");
+        apply_vela_npusr(&mut cmd, &opts, token());
+        let cmd = opts.wrap(cmd);
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_MODEL"), Some(Some(OsStr::new(""))));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_SHARP"), Some(Some(OsStr::new("3"))));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_EDGEAA"), Some(None));
+        assert_eq!(vela_cmd_env(&cmd, "VELA_NPUSR_IN_RES"), Some(Some(OsStr::new("800p"))));
+
+        let mut next = Command::new("fixture-other-game");
+        apply_vela_npusr(&mut next, &UserOptions::default(), None);
+        for &(key, _) in &VELA_NPUSR_KEYS {
+            assert_eq!(vela_cmd_env(&next, key), Some(None), "{key}");
+        }
+        let mut cleared = Command::new("fixture-game");
+        apply_vela_npusr(&mut cleared, &UserOptions::default(),
+            VelaNpusr::parse("VELA_NPUSR=1 VELA_NPUSR_MODEL= VELA_NPUSR_IN_RES=540p %command%"));
+        assert_eq!(vela_cmd_env(&cleared, "VELA_NPUSR_MODEL"), Some(None));
+        assert_eq!(vela_cmd_env(&cleared, "VELA_NPUSR_IN_RES"), Some(Some(OsStr::new("540p"))));
+        assert_eq!(before, VELA_NPUSR_KEYS.iter().map(|&(key, _)| std::env::var_os(key)).collect::<Vec<_>>());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7403,34 +7511,44 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         let root = temp.path().canonicalize().unwrap();
         let account = root.join("userdata/11/config");
         fs::create_dir_all(&account).unwrap();
-        for dir in [root.join("userdata"), root.join("userdata/11"), account.clone()] {
+        let other = root.join("userdata/13/config");
+        fs::create_dir_all(&other).unwrap();
+        for dir in [root.join("userdata"), root.join("userdata/11"), account.clone(), root.join("userdata/13"), other.clone()] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let path = account.join("localconfig.vdf");
+        let other = other.join("localconfig.vdf");
         let config = |value| format!(
             "\"UserLocalConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \
-               \"apps\" {{ \"553420\" {{ \"LaunchOptions\" \"VELA_NPUSR={value} %command%\" }} }} \
+               \"apps\" {{ \"553420\" {{ \"LaunchOptions\" \"{value} %command%\" }} }} \
                }} }} }} }}"
         );
         let capture = |account, app| {
             let value = local::read_steam_app_launch_options(&root, account, app)
                 .and_then(|raw| VelaNpusr::parse(&raw));
             let mut cmd = Command::new("/usr/bin/printenv");
-            cmd.env_clear().arg(VELA_NPUSR);
+            cmd.env_clear().args([VELA_NPUSR, "VELA_NPUSR_MODEL", "VELA_NPUSR_IN_RES"]);
             apply_vela_npusr(&mut cmd, &UserOptions::default(), value);
             cmd.output().unwrap()
         };
-        let first = config("first");
+        let first = config(VELA_QA_SCALARS);
         fs::write(&path, &first).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let child = capture(11, 553420);
         assert!(child.status.success());
-        assert_eq!(child.stdout, b"first\n");
+        assert_eq!(child.stdout, b"1\ncunny\n720p\n");
         assert!(capture(12, 553420).stdout.is_empty());
         assert!(capture(11, 42).stdout.is_empty());
-        let second = config("second");
+
+        let other_value = config("VELA_NPUSR=1 VELA_NPUSR_MODEL=cunny_hq VELA_NPUSR_IN_RES=960p");
+        fs::write(&other, &other_value).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(capture(13, 553420).stdout, b"1\ncunny_hq\n960p\n");
+        assert_eq!(capture(11, 553420).stdout, b"1\ncunny\n720p\n");
+
+        let second = config("VELA_NPUSR=1 VELA_NPUSR_MODEL=cunny_hq VELA_NPUSR_IN_RES=540p");
         fs::write(&path, &second).unwrap();
-        assert_eq!(capture(11, 553420).stdout, b"second\n");
+        assert_eq!(capture(11, 553420).stdout, b"1\ncunny_hq\n540p\n");
         assert_eq!(fs::read(&path).unwrap(), second.as_bytes());
         let relinked_account = root.join("userdata/12");
         symlink(account.parent().unwrap(), &relinked_account).unwrap();
