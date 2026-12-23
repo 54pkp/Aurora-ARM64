@@ -509,7 +509,7 @@ impl FixtureSet {
                     Some(path) => crate::library_capture::LibraryCapture::read(
                         &get(path, "library_grid_state", 16 * 1024)?,
                     )?,
-                    None => crate::library_capture::LibraryCapture::default(),
+                    None => crate::library_capture::LibraryCapture::captured(),
                 };
                 missing_sources.extend(state.missing_sources().map(str::to_owned));
                 presentation.library_capture = Some(state);

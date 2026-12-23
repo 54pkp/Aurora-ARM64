@@ -96,15 +96,26 @@ still display when 2x is absent; it is not a replacement for the Home Hero
 or a claim that the captured asset exists.
 The exact bound Installed/Recent Library grid reserves the captured category
 count positions, selected tab, F6/F7 flanks, Recent section heading, date
-strips and focused badge shell. Actual category totals, play dates and icon
-semantics remain absent if not staged; the 12 visible cards are never treated
+strips and focused badge shell. The observed right badge is SteamOS Compatible
+(21x21, #199fff), not an Installed or Deck Verified badge. The source-backed
+blue vector keeps its check transparent; the white controller SVG subtype is
+not verified and stays absent. Actual category totals and play dates remain
+absent if not staged; the 12 visible cards are never treated
 as an installed total. The existing staging inventory installed_total is not a capture count. An optional sanitized, SHA256-verified manifest entry
 `library_grid_state` of kind `library_grid_state` may provide schema_version 1,
 sanitized=true, locale zh-CN, tab installed, sort recent, the exact grid_appids,
 focused_appid 553420, seven optional counts, twelve optional typed recent_dates
-(today/yesterday/calendar), and two optional typed focused_badges. Mismatched
+(today/yesterday/calendar). The optional focused_badges array must be
+[null, "steam_os_compatible"] or omit the right value (the observed blue badge
+is retained); other types/order are rejected until controller evidence is staged.
+Mismatched
 or unknown state fails closed. No live account history, free-form private
 labels or capture file contents are read by the renderer.
+Badge provenance: captured DOM nodes 62-64 of library.grid.default.layout.json;
+local static SteamUI sp.js modules 41558 (GT/T), 42095 (ZjT), 66363 (controller
+support) and css/sp.css SteamOSCompatCompatible. Public static source SHA256:
+sp.js 692083495994d2b2cf686effd89c11fa987aefa45787cbfa212627c37eda9c7a;
+sp.css d573d9d1db6c233e30b6e6378b6c4d211c9ae318cc418c7fc20a0fe40fec99af.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
 uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
 manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A

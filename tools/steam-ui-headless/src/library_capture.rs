@@ -4,7 +4,7 @@ use crate::{
     scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph, snapshot_scale},
     steam_skin::SpPalette,
 };
-use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontFamily, FontId, Mesh, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::error::Error;
@@ -96,18 +96,16 @@ impl RecentDate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Badge {
-    Installed,
-    UpdatePending,
-    DeckVerified,
-    DeckPlayable,
-    DeckUnsupported,
+    SteamOsCompatible,
 }
 
-impl Badge {
-    fn is_deck(self) -> bool {
-        matches!(self, Self::DeckVerified | Self::DeckPlayable | Self::DeckUnsupported)
-    }
-}
+// Capture's first card is TUNIC. The public static SteamUI component
+// SteamDeckCompatInfo (module 41558, z/GT) renders controller support and
+// the SteamOS category (T -> ZjT). DOM node 64 is 21x21, #199fff; this
+// exactly identifies SteamOSCompatCompatible, not Deck Verified/Installed.
+// The first white controller SVG has no capture identity; leave it absent.
+const STEAMOS_COMPAT_COLOR: Color32 = Color32::from_rgb(25, 159, 255);
+const CAPTURED_RIGHT_BADGE: Badge = Badge::SteamOsCompatible;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +126,12 @@ struct StagedLibraryState {
 }
 
 impl LibraryCapture {
+    /// Only installed/recent's exact captured grid uses this observed public
+    /// compatibility state, never a current account/library lookup.
+    pub(crate) fn captured() -> Self {
+        Self { focused_badges: [None, Some(CAPTURED_RIGHT_BADGE)], ..Self::default() }
+    }
+
     /// This parser is used exclusively after fixture manifest SHA256 verification.
     /// No arbitrary labels, account IDs, raw timestamps or external paths accepted.
     pub(crate) fn read(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
@@ -139,19 +143,23 @@ impl LibraryCapture {
             || state.counts.iter().flatten().any(|&n| n > 1_000_000)
             || state.counts[2].is_some_and(|n| n < GRID.len() as u32)
             || state.recent_dates.iter().flatten().any(|d| !d.valid())
-            || matches!(state.focused_badges, [Some(a), Some(b)] if a.is_deck() == b.is_deck())
+            // This is SteamOS compatibility + a controller-support SVG,
+            // not an installation-status/Deck badge pair. The controller
+            // subtype cannot yet be verified by the captured metadata.
+            || state.focused_badges[0].is_some()
+            || state.focused_badges[1].is_some_and(|badge| badge != CAPTURED_RIGHT_BADGE)
         {
             return Err("unverified or mismatched sanitized Library capture state".into());
         }
         Ok(Self { counts: state.counts, recent_dates: state.recent_dates,
-            focused_badges: state.focused_badges })
+            focused_badges: [None, Some(CAPTURED_RIGHT_BADGE)] })
     }
 
     pub(crate) fn missing_sources(self) -> impl Iterator<Item = &'static str> {
         [
             (self.counts.contains(&None), "library.grid.default: category counts not fully staged"),
             (self.recent_dates.contains(&None), "library.grid.default: Recent date labels not fully staged"),
-            (self.focused_badges.contains(&None), "library.grid.default AppID 553420: focused badge semantics not fully staged"),
+            (self.focused_badges[0].is_none(), "library.grid.default AppID 553420: controller-support SVG subtype not verified"),
         ].into_iter().filter_map(|(missing, msg)| missing.then_some(msg))
     }
 }
@@ -194,41 +202,67 @@ pub(crate) fn paint_date(p: &Painter, date_rect: Rect, index: usize, s: f32, lan
     }
 }
 
-pub(crate) fn paint_focused_badges(p: &Painter, card: Rect, s: f32, state: LibraryCapture) {
-    // Confirmed DOM shell (53.5x26.5), but never infer the two SVG meanings.
-    let shell = Rect::from_min_size(card.right_bottom() - vec2(58.*s,30.5*s),vec2(53.5*s,26.5*s));
-    p.rect_filled(shell, (shell.height()/2.).round() as u8, Color32::from_black_alpha(179));
-    for (index,badge) in state.focused_badges.into_iter().enumerate() {
-        let Some(badge) = badge else { continue; };
-        let center = shell.left_center() + vec2((16.5+24.5*index as f32)*s,0.);
-        let r = 8.*s;
-        let stroke = Stroke::new(1.5*s,SpPalette::FOCUS_INK);
-        match badge {
-            Badge::Installed => { p.circle_filled(center, r*0.36, SpPalette::HIGH_EMPHASIS); }
-            Badge::UpdatePending => {
-                let st=Stroke::new(1.5*s,SpPalette::BLUE_8);
-                p.line_segment([center-vec2(0.,r*0.6),center+vec2(0.,r*0.5)],st);
-                for dx in [-0.5,0.5] {
-                    p.line_segment([center+vec2(dx*r,0.),center+vec2(0.,r*0.5)],st);
+fn focused_badge_shell(card: Rect, s: f32) -> Rect {
+    Rect::from_min_size(card.right_bottom() - vec2(58. * s, 30.5 * s), vec2(53.5 * s, 26.5 * s))
+}
+
+fn right_badge_rect(shell: Rect, s: f32) -> Rect {
+    Rect::from_min_size(shell.min + vec2(30.5 * s, 2.5 * s), vec2(21. * s, 21. * s))
+}
+
+// SteamUI's compatible icon is a radius-9 circle with a transparent check
+// cutout in a 20x20 viewBox. Even-odd strips preserve that actual cutout over
+// the translucent badge shell instead of painting opaque check pixels.
+fn compatible_mesh(rect: Rect) -> Mesh {
+    const CHECK: [[f32; 2]; 6] = [
+        [8.33342, 11.9222], [14.4945, 5.76667], [16.4556, 7.72779],
+        [8.33342, 15.8556], [3.26675, 10.7833], [5.22786, 8.82223],
+    ];
+    let circle: Vec<[f32; 2]> = (0..64).map(|i| {
+        let a = i as f32 * std::f32::consts::TAU / 64.;
+        [10. + 9. * a.cos(), 10. + 9. * a.sin()]
+    }).collect();
+    let contours: [&[[f32; 2]]; 2] = [&circle, &CHECK];
+    let mut levels: Vec<f32> = contours.iter().flat_map(|p| p.iter().map(|v| v[1])).collect();
+    levels.sort_by(f32::total_cmp);
+    levels.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
+    let x_at = |edge: ([f32; 2], [f32; 2]), y: f32| {
+        let (a, b) = edge;
+        a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]))
+    };
+    let mut mesh = Mesh::default();
+    for interval in levels.windows(2) {
+        let (lo, hi) = (interval[0], interval[1]);
+        let mid = (lo + hi) * 0.5;
+        let mut crossing = Vec::new();
+        for contour in contours {
+            for i in 0..contour.len() {
+                let (a, b) = (contour[i], contour[(i + 1) % contour.len()]);
+                if mid > a[1].min(b[1]) && mid < a[1].max(b[1]) {
+                    crossing.push((a, b));
                 }
             }
-            Badge::DeckVerified => {
-                p.circle_filled(center,r,SpPalette::PLAY_GREEN);
-                let mid=center+vec2(-0.1*r,0.35*r);
-                p.line_segment([center+vec2(-0.5*r,0.),mid],stroke);
-                p.line_segment([mid,center+vec2(0.5*r,-0.35*r)],stroke);
-            }
-            Badge::DeckPlayable => {
-                p.circle_filled(center,r,SpPalette::AMBER);
-                p.circle_filled(center-vec2(0.,r*0.35),r*0.15,SpPalette::FOCUS_INK);
-                p.line_segment([center,center+vec2(0.,r*0.45)],stroke);
-            }
-            Badge::DeckUnsupported => {
-                p.circle_filled(center,r,SpPalette::GREYNEUTRAL_10);
-                p.circle_stroke(center,r*0.52,stroke);
-                p.line_segment([center+vec2(-0.36*r,0.36*r),center+vec2(0.36*r,-0.36*r)],stroke);
-            }
         }
+        crossing.sort_by(|a, b| x_at(*a, mid).total_cmp(&x_at(*b, mid)));
+        for pair in crossing.chunks_exact(2) {
+            let base = mesh.vertices.len() as u32;
+            for (x, y) in [(x_at(pair[0], lo), lo), (x_at(pair[1], lo), lo),
+                (x_at(pair[1], hi), hi), (x_at(pair[0], hi), hi)] {
+                mesh.colored_vertex(rect.min + vec2(x * rect.width() / 20., y * rect.height() / 20.),
+                    STEAMOS_COMPAT_COLOR);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    mesh
+}
+
+pub(crate) fn paint_focused_badges(p: &Painter, card: Rect, s: f32, state: LibraryCapture) {
+    let shell = focused_badge_shell(card, s);
+    p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
+    if state.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE) {
+        p.add(compatible_mesh(right_badge_rect(shell, s)));
     }
 }
 
@@ -245,11 +279,11 @@ mod tests {
     #[test]
     fn unknown_fields_are_not_inferred_from_visible_rows() {
         let state=read(&sample()).unwrap();
-        assert_eq!(state,LibraryCapture::default());
+        assert_eq!(state,LibraryCapture::captured());
         assert_eq!(state.missing_sources().count(),3);
         assert!(state.counts.iter().all(Option::is_none));
         assert!(state.recent_dates.iter().all(Option::is_none));
-        assert!(state.focused_badges.iter().all(Option::is_none));
+        assert_eq!(state.focused_badges, [None, Some(Badge::SteamOsCompatible)]);
     }
     #[test]
     fn verified_state_is_exact_grid_focus_and_sanitized() {
@@ -258,10 +292,14 @@ mod tests {
         v["recent_dates"]=serde_json::json!([{"kind":"calendar","month":2,"day":29},
             null,null,null,null,null,null,null,null,null,null,null]);
         v["focused_badges"]=serde_json::json!(["installed","deck_verified"]);
+        assert!(read(&v).is_err());
+        v["focused_badges"]=serde_json::json!(["steam_os_compatible",null]);
+        assert!(read(&v).is_err());
+        v["focused_badges"]=serde_json::json!([null,"steam_os_compatible"]);
         let s=read(&v).unwrap();
         assert_eq!(s.counts[2],Some(42));
         assert_eq!(s.recent_dates[0].unwrap().label(Lang::SimplifiedChinese),"2\u{6708}29\u{65e5}");
-        assert_eq!(s.focused_badges[1],Some(Badge::DeckVerified));
+        assert_eq!(s.focused_badges[1],Some(Badge::SteamOsCompatible));
         v["recent_dates"][0]["day"]=30.into();
         assert!(read(&v).is_err());
         v["recent_dates"][0]["day"]=29.into();
@@ -282,6 +320,25 @@ mod tests {
             assert!(COUNT_RECT[i][0] >= LABEL_RECT[i][0]+LABEL_RECT[i][2]);
         }
         assert_eq!(TAB_RECT[2],[572.5,52.,100.5,34.]);
-        assert_eq!([222.5-58.,413.-30.5],[164.5,382.5]);
+        let card = Rect::from_min_size(pos2(41.5, 141.5), vec2(181., 271.5));
+        let shell = focused_badge_shell(card, 1.);
+        assert_eq!(shell, Rect::from_min_size(pos2(164.5,382.5),vec2(53.5,26.5)));
+        assert_eq!(right_badge_rect(shell,1.),Rect::from_min_size(pos2(195.,385.),vec2(21.,21.)));
+    }
+    #[test]
+    fn compatible_blue_icon_has_real_transparent_check() {
+        let mesh = compatible_mesh(Rect::from_min_size(pos2(0., 0.), vec2(20., 20.)));
+        assert!(mesh.is_valid() && !mesh.indices.is_empty());
+        assert!(mesh.vertices.iter().all(|v| v.color == STEAMOS_COMPAT_COLOR));
+        let covered = |x: f32, y: f32| mesh.indices.chunks_exact(3).any(|idx| {
+            let [a,b,c] = [idx[0],idx[1],idx[2]].map(|i| mesh.vertices[i as usize].pos);
+            let cross = |a: egui::Pos2, b: egui::Pos2| (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
+            let area = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+            let signs = [cross(a,b),cross(b,c),cross(c,a)];
+            area.abs() > 0.00001 && (signs.iter().all(|&v| v >= -0.00001) || signs.iter().all(|&v| v <= 0.00001))
+        });
+        assert!(covered(10., 3.));
+        assert!(!covered(8.3, 13.6)); // inside the public SVG check cutout
+        assert!(!covered(0., 0.));
     }
 }
