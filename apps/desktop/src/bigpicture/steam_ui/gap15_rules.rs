@@ -18,6 +18,7 @@ pub(crate) struct Gallery {
     pub width: f32,
     pub height: f32,
     pub row_gap: f32,
+    pub installed_recent_css: Option<f32>,
 }
 
 impl Gallery {
@@ -40,10 +41,19 @@ impl Gallery {
             width: card,
             height: card * if album { 1.0 } else { 1.5 },
             row_gap: if album { 79.0 * u } else { 80.0 * u },
+            installed_recent_css: None,
         })
     }
+    fn leading_space(self) -> f32 {
+        // dsh44 nodes 25 and 58: flow tab bottom 98, ordinary card top 148.5.
+        self.installed_recent_css.map_or(95.0 * self.u, |css| 50.5 * css)
+    }
+    pub fn heading_lead(self) -> f32 {
+        // dsh44 nodes 55 and 58: section label center 121.25, card top 148.5.
+        self.installed_recent_css.map_or(51.0 * self.u, |css| 27.25 * css)
+    }
     pub fn top(self, strip_bottom: f32) -> f32 {
-        strip_bottom + 95.0 * self.u
+        strip_bottom + self.leading_space()
     }
     /// Only while a real shelf card takes focus. Use its artwork (not its optional date strip).
     /// Inputs are screen coordinates at the current animated page position; compare against
@@ -64,7 +74,7 @@ impl Gallery {
             return None;
         }
         let room = (clip_bottom - clip_top - self.height).max(0.0);
-        let head = (95.0 * self.u).min(room * 0.5);
+        let head = self.leading_space().min(room * 0.5);
         let foot = (72.0 * self.u).min(room * 0.5);
         let top_at_target = cover_top + pos - target;
         let next = if top_at_target < clip_top + head {
@@ -114,7 +124,7 @@ impl Shelves {
                 result.rows.push(result.cells.len());
             }
             if start && key != Section::Flat {
-                result.headings.push((key, y - 51.0 * grid.u));
+                result.headings.push((key, y - grid.heading_lead()));
             }
             result.cells.push(Cell {
                 row: result.rows.len() - 1,
@@ -185,6 +195,34 @@ mod tests {
             assert!(Gallery::fit(w, u, false).is_none());
         }
     }
+    #[test]
+    fn w52x_installed_recent_anchors_heading_and_strip_in_page_space() {
+        for width in [1920., 2560.] {
+            let u = width / 1920.;
+            let css = width / 1353.5;
+            let legacy = Gallery::fit(width, u, false).unwrap();
+            let grid = Gallery {
+                installed_recent_css: Some(css),
+                ..legacy
+            };
+            let clip_top = 186.0 * u;
+            let clip_bottom = 1002.0 * u;
+            let first = grid.top(clip_top);
+            let packed = Shelves::pack(grid, [Section::Recent; 7]);
+            let near = |actual: f32, expected: f32| {
+                assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
+            };
+            near(first - clip_top, 50.5 * css);
+            near(first + packed.headings[0].1 - clip_top, 23.25 * css);
+            near(packed.cells[6].y, legacy.pitch());
+            assert_eq!(packed.page(Some(0), true, 1), Some(6));
+            // The flow strip scrolls with its row; focus reveals relative to the pinned strip.
+            near(grid.top(clip_top - 120.0) + 120.0, first);
+            near(grid.reveal(120.0, 120.0, first - 120.0, clip_top, clip_bottom).unwrap(), 0.0);
+            assert_eq!(grid.reveal(0.0, 0.0, first, clip_top, clip_bottom), Some(0.0));
+        }
+    }
+
     #[test]
     fn w196_gap15_live_month_break_and_partial_rows() {
         let g = Gallery::fit(1920., 1., false).unwrap();

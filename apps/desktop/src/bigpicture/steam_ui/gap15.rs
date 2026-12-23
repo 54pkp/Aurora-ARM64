@@ -31,7 +31,7 @@ impl ShelfRows {
                 rows.push(cells.len());
                 column = 0;
             }
-            if changed && key != Section::Flat { headings.push((key, y - 51.0 * grid.u)); }
+            if changed && key != Section::Flat { headings.push((key, y - grid.heading_lead())); }
             cells.push(rules::Cell { row: rows.len() - 1, col: column, y });
             column += 1;
             previous = Some(key);
@@ -62,7 +62,8 @@ impl ShelfRows {
 
 pub(super) fn shelf_grid(metrics: &super::LibraryGridMetrics, unit: f32, album: bool) -> Gallery {
     Gallery { u: unit, album, edge: metrics.gutter, gap: metrics.gap, width: metrics.card_w,
-        height: if album { metrics.card_w } else { metrics.card_h }, row_gap: metrics.row_gap }
+        height: if album { metrics.card_w } else { metrics.card_h }, row_gap: metrics.row_gap,
+        installed_recent_css: None }
 }
 
 
