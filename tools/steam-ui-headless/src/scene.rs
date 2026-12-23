@@ -13,6 +13,21 @@ use glyphs::{GlyphStyle, SteamGlyph};
 use i18n::{Lang, tr_for_language};
 use paint::GlyphFamily;
 
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/detail_body_paint.rs"]
+mod detail_body_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_hero_paint.rs"]
+mod home_hero_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_backplate_paint.rs"]
+mod library_backplate_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/main_menu_row_paint.rs"]
+mod main_menu_row_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap5_geometry.rs"]
+mod gap5_geometry;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap15_rules.rs"]
+mod gap15_rules;
+#[path = "real_body.rs"]
+mod real_body;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
     HomeChrome,
@@ -29,10 +44,11 @@ pub enum Scene {
     LibraryChrome,
     DetailChrome,
     SettingsChrome,
+    HomeMainMenu,
 }
 
 impl Scene {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::HomeChrome,
         Self::HomeHeader,
         Self::HomeFooter,
@@ -47,6 +63,7 @@ impl Scene {
         Self::LibraryChrome,
         Self::DetailChrome,
         Self::SettingsChrome,
+        Self::HomeMainMenu,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -69,6 +86,7 @@ impl Scene {
             Self::LibraryChrome => "library-chrome",
             Self::DetailChrome => "detail-chrome",
             Self::SettingsChrome => "settings-chrome",
+            Self::HomeMainMenu => "home-main-menu",
         }
     }
 
@@ -100,6 +118,11 @@ impl Scene {
         let home = page == PageChrome::Home;
         let opaque = page == PageChrome::Settings;
         let chrome = Some(page);
+        let top = header_height(screen, scale);
+        let page_body = Rect::from_min_max(
+            pos2(screen.left(), screen.top() + top),
+            pos2(screen.right(), screen.bottom() - bottom_height),
+        );
 
         if matches!(
             self,
@@ -107,69 +130,32 @@ impl Scene {
                 | Self::HomeRecentsTail
                 | Self::HomeRecentsCjk
                 | Self::HomeRecentsTextured
+                | Self::HomeMainMenu
         ) {
-            let body = Rect::from_min_max(
-                pos2(screen.left(), screen.top() + header_height(screen, scale)),
-                pos2(screen.right(), screen.bottom() - bottom_height),
-            );
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
                 paint_bound_home(p, screen, textures, focused);
             } else {
-                paint_recents_fixture(p, body, scale, self, language, textures);
+                let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
+                if textured {
+                    real_body::paint_home_backdrop(p, screen, page_body, scale, textures);
+                }
+                paint_recents_fixture(p, page_body, scale, self, language, textures);
             }
         }
 
-        if textures.len() > crate::fixture::LOGO_INDEX {
-            // Smoke-only body geometries: actual artwork, not a Library/Detail parity claim.
-            match self {
-                Self::LibraryChrome if home_focus.is_some() => {
-                    paint_bound_library(p, screen, textures);
-                }
-                Self::LibraryChrome => {
-                    // These body stubs are still specified in physical pixels.
-                    // Keep their baseline dimensions while calibrating chrome.
-                    let cell = canvas.logical(256.0);
-                    let gap = canvas.logical(22.0);
-                    let left = (screen.width() - (cell * 6.0 + gap * 5.0)) * 0.5;
-                    for (i, texture) in textures
-                        .iter()
-                        .take(crate::fixture::COVER_COUNT)
-                        .enumerate()
-                    {
-                        let rect = Rect::from_min_size(
-                            pos2(left + (cell + gap) * i as f32, canvas.logical(185.0)),
-                            vec2(cell, canvas.logical(384.0)),
-                        );
-                        image_cover(p, rect, i, texture.size());
-                    }
-                }
-                Self::DetailChrome if home_focus.is_some() => {
-                    paint_bound_detail(p, screen, textures);
-                }
-                Self::DetailChrome => {
-                    let hero = crate::fixture::HERO_INDEX;
-                    let logo = crate::fixture::LOGO_INDEX;
-                    let rect = Rect::from_min_max(
-                        pos2(0.0, canvas.logical(60.0)),
-                        pos2(screen.right(), canvas.logical(640.0)),
-                    );
-                    image_cover(p, rect, hero, textures[hero].size());
-                    let [w, h] = textures[logo].size();
-                    let factor =
-                        (canvas.logical(420.0) / w as f32).min(canvas.logical(144.0) / h as f32);
-                    let rect = Rect::from_min_size(
-                        pos2(canvas.logical(72.0), canvas.logical(472.0)),
-                        vec2(w as f32, h as f32) * factor,
-                    );
-                    p.image(
-                        crate::fixture::id(logo),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                _ => {}
+        match self {
+            Self::LibraryChrome if home_focus.is_some() => {
+                paint_bound_library(p, screen, textures);
             }
+            Self::DetailChrome if home_focus.is_some() => {
+                paint_bound_detail(p, screen, textures);
+            }
+            Self::LibraryChrome if textures.len() > crate::fixture::LOGO_INDEX => {
+                real_body::paint_library(p, page_body, top, scale, textures);
+            }
+            Self::DetailChrome => real_body::paint_detail(p, page_body, top, scale, textures),
+            Self::HomeMainMenu => real_body::paint_main_menu(p, page_body, scale, textures.len() > 1),
+            _ => {}
         }
 
         if self != Self::HomeFooter {
@@ -412,8 +398,9 @@ fn paint_recents_fixture(
         "Fixture Five",
         "Fixture Six",
     ];
-    let localized = scene == Scene::HomeRecentsCjk
-        || (scene == Scene::HomeRecentsTextured && textures.len() > 1);
+    let textured = matches!(scene, Scene::HomeRecentsTextured | Scene::HomeMainMenu);
+    let real_art = textured && textures.len() > 1;
+    let localized = scene == Scene::HomeRecentsCjk || real_art;
     let titles = if localized { CJK_TITLES } else { TITLES };
     let initial = compute_home_carousel_layout(body, body.top(), titles.len(), 0.0, s);
     let scroll = if scene == Scene::HomeRecentsTail {
@@ -423,15 +410,17 @@ fn paint_recents_fixture(
     };
     let layout = compute_home_carousel_layout(body, body.top(), titles.len(), scroll, s);
     let p = p.with_clip_rect(body);
-    paint::line(
-        &p,
-        layout.header_rect.left_center(),
-        Align2::LEFT_CENTER,
-        tr_for_language(language, "Recent Games|home"),
-        w::font_bold(20.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        layout.header_rect.width(),
-    );
+    if !real_art {
+        paint::line(
+            &p,
+            layout.header_rect.left_center(),
+            Align2::LEFT_CENTER,
+            tr_for_language(language, "Recent Games|home"),
+            w::font_bold(20.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            layout.header_rect.width(),
+        );
+    }
     if let Some(separator) = layout.featured_separator {
         paint_vertical_featured_separator(&p, separator);
     }
@@ -453,25 +442,15 @@ fn paint_recents_fixture(
             paint_capsule_resting_shadow(&p, shown, cr, s);
             paint_unloaded_capsule_background(&p, shown, cr);
             // Fixture paths drive User texture IDs, never the desktop's live URL loader.
-            if scene == Scene::HomeRecentsTextured && !textures.is_empty() {
-                let index = if textures.len() == 1 { 0 } else { card.index };
+            if textured && !textures.is_empty() {
+                let index = if textures.len() == 1 {
+                    0
+                } else if card.is_featured_wide {
+                    real_body::home_featured_index(textures)
+                } else {
+                    card.index
+                };
                 image_cover(&p, shown, index, textures[index].size());
-                if localized {
-                    let caption = Rect::from_min_max(
-                        pos2(shown.left(), shown.bottom() - 26.0 * s),
-                        shown.right_bottom(),
-                    );
-                    p.rect_filled(caption, 0, Color32::from_black_alpha(210));
-                    paint::line(
-                        &p.with_clip_rect(caption),
-                        caption.center(),
-                        Align2::CENTER_CENTER,
-                        titles[card.index],
-                        w::font_bold(14.0 * s),
-                        Color32::WHITE,
-                        caption.width(),
-                    );
-                }
             } else {
                 paint_home_capsule_placeholder(&p, shown, titles[card.index], s);
             }
@@ -631,6 +610,13 @@ mod paint {
 
     pub const MIN_HIT_TARGET_PX: f32 = 44.0;
 
+    pub fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        p.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum GlyphFamily {
         Xbox,
@@ -717,4 +703,10 @@ mod icons {
     pub const USER: &str = "\u{E4C2}";
     pub const CONTROLLER: &str = "\u{E26E}";
     pub const BOOKS: &str = "\u{E758}";
+    pub const HOUSE: &str = "\u{E2C2}";
+    pub const STORE: &str = "\u{E470}";
+    pub const USERS: &str = "\u{E4D6}";
+    pub const IMAGE: &str = "\u{E2CA}";
+    pub const GEAR: &str = "\u{E270}";
+    pub const POWER: &str = "\u{E3DA}";
 }

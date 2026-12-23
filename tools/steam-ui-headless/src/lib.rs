@@ -674,4 +674,31 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn shared_body_scenes_draw_real_texture_slots_and_menu_focus() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let art = (0..23)
+            .map(|i| {
+                let size = if matches!(i, 7 | 9) { [32, 10] } else { [4, 6] };
+                FixtureTexture(TexturePixels {
+                    size,
+                    pixels: vec![Color32::from_rgb((i * 9) as u8, 70, 140); size[0] * size[1]],
+                })
+            })
+            .collect::<Vec<_>>();
+        let home = gate.capture_inner(Scene::HomeRecentsTextured, None, &art, None).unwrap();
+        let library = gate.capture_inner(Scene::LibraryChrome, None, &art, None).unwrap();
+        let detail = gate.capture_inner(Scene::DetailChrome, None, &art, None).unwrap();
+        let menu = gate.capture_inner(Scene::HomeMainMenu, None, &art, None).unwrap();
+
+        // The second bound Library row reaches the rasterizer (slot 10 + 6).
+        assert_eq!(pixel(&library.rgba, 170, 780), [144, 70, 140, 255]);
+        // Hero is a real texture, not an untextured box or baked screenshot.
+        assert_ne!(pixel(&home.rgba, 1300, 170), CLEAR);
+        assert_eq!(pixel(&detail.rgba, 1300, 170), [63, 70, 140, 255]);
+        // The menu's production selected-row ink and body clip are drawn.
+        assert_ne!(pixel(&menu.rgba, 65, 280), pixel(&home.rgba, 65, 280));
+        assert_eq!(pixel(&menu.rgba, 65, 1060), pixel(&home.rgba, 65, 1060));
+    }
+
 }

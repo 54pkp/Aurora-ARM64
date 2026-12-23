@@ -21,6 +21,10 @@
 pub(crate) mod chrome;
 pub(crate) mod controller;
 pub(crate) mod detail;
+mod detail_body_paint;
+mod home_hero_paint;
+mod library_backplate_paint;
+mod main_menu_row_paint;
 mod footer_wash;
 pub(crate) mod game_menus;
 pub(crate) mod gap5_geometry;
@@ -34,6 +38,10 @@ pub(crate) mod modals;
 pub(crate) mod osk;
 pub(crate) mod primitives;
 pub(crate) mod qam;
+
+use super::paint;
+use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use ui::widgets as w;
 
 /// Wide detail uses the available logical size, independent of monitor model or density.
 pub(in crate::bigpicture) fn gap2_wide(view: egui::Rect, scale: f32) -> bool {

@@ -57,3 +57,26 @@ pub(crate) fn sp_gradient_divider(p: &Painter, rect: Rect, peak_color: Color32) 
     mesh.add_triangle(1, 5, 4);
     p.add(mesh);
 }
+
+/// Paint a smooth 2-stop vertical linear gradient filling `rect`.
+/// Live caller: `steam_ui::detail::draw` (Hero `75px` `.TopGradient` & bottom `#0e141b` blend).
+pub(crate) fn sp_vertical_gradient(
+    p: &Painter,
+    rect: Rect,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    if !rect_is_finite(rect) || (top_color.a() == 0 && bottom_color.a() == 0) {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(4);
+    mesh.indices.reserve(6);
+    mesh.colored_vertex(rect.left_top(), top_color);
+    mesh.colored_vertex(rect.right_top(), top_color);
+    mesh.colored_vertex(rect.right_bottom(), bottom_color);
+    mesh.colored_vertex(rect.left_bottom(), bottom_color);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+}

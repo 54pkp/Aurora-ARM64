@@ -22,6 +22,7 @@ use egui::{
     vec2,
 };
 use i18n::t;
+use super::home_hero_paint::home_hero_bounds;
 use model::{AppId, SteamId, art};
 use ui::{icons, widgets as w};
 
@@ -538,8 +539,7 @@ fn draw_inner_with_art(
             }
         }
         HomeBackdropStyle::Ambient | HomeBackdropStyle::Live => {
-            let hero_h = (view.height() * 0.62).max(340.0 * s);
-            let hero = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
+            let hero = home_hero_bounds(view, full_top, s);
             let remote = art::hero(active_app);
             let header = art::header(active_app);
             paint_home_ambient(ui, hero, &[&remote, &header], focus_wash)

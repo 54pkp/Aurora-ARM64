@@ -10,17 +10,25 @@ artwork through the CPU rasterizer. `--list-scenes` lists the stable names and
 `--all NEW_DIRECTORY` writes one fresh 1920x1080 PNG per scene. It never
 overwrites an image, and refuses an existing batch directory.
 
-The headers/footers and Home recents use shared production painters/geometry.
+The headers/footers, Home recents/real Hero projection, Library background and
+shelf, Detail Hero/action band, and the new home-main-menu row faces share
+the production paint source. The windowless adapter supplies static visual
+state and only checked-in or manifested textures. It never creates a live
+BigPicture, requests URLs, or dispatches menu actions.
+
 Without external fixtures the content is synthetic. With fixtures, Home uses
 the real staged covers, avatar and Simplified Chinese translations from Aurora's
 i18n catalog. The isolated fixture viewport uses the Home, Library and Detail
 1080p layout samples (1353 x 761 rounded CSS px at DPR 1.42). The 41.5 CSS px
 footer uses the shared 12-point bold painter and the verified SC face of the
 staged bold Noto collection when present. egui's logical coordinates become
-output pixels once, including the mesh clips. Library and Detail still exercise
-the artwork path with smoke-only body geometry, not full app layouts.
-The screen-independent CPU renderer does not emulate device hinting, GPU
-blending, interactive focus, animation, or real accounts.
+output pixels once, including the mesh clips.
+
+The body scenes are still partial. Library date strips and native category
+counts, Detail activity/metadata, modal transitions and backdrop blur are
+not simulated by this adapter. The CPU renderer does not emulate device
+hinting, GPU blending, input, animation or real accounts. No missing art may
+be read from golden screenshots or hidden with masks.
 
 ## Approved local Windows fixture
 
