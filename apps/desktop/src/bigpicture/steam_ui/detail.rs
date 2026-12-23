@@ -994,11 +994,21 @@ fn detail_tab_strip(
     }
     let clipped = clip.intersect(strip).intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clipped);
-    let font = w::font_semibold(SpTypography::TAB_LABEL * s);
+    // The dsh44 detail golden has the same 34px face on first paint and
+    // after scrolling, with 16px side padding and an approximately 2px gap.
+    // These DOM metrics are logical units; apply the frame scale exactly once.
+    let stock_tabs = style.native_rail && !high_contrast;
+    let (gap_units, pad_units, face_units) = if stock_tabs {
+        (2.0, 16.0, 34.0)
+    } else {
+        (5.0, 14.0, if style.native_rail { 36.0 } else { 34.0 })
+    };
+    let label_size = SpTypography::TAB_LABEL * s;
+    let font = if stock_tabs { w::font_bold(label_size) } else { w::font_semibold(label_size) };
     let count_font = w::font_bold(11.0 * s);
     let gap_budget = (strip.width() - 4.0 * paint::MIN_HIT_TARGET_PX).max(0.0);
-    let gap = (5.0 * s).min(gap_budget / 3.0);
-    let pad = 14.0 * s;
+    let gap = (gap_units * s).min(gap_budget / 3.0);
+    let pad = pad_units * s;
     let inset = 6.0 * s;
     let count: [Option<(String, f32)>; 4] = tabs.map(|tab| tab.count.map(|n| {
         let text = n.to_string();
@@ -1043,7 +1053,7 @@ fn detail_tab_strip(
         if let Some(response) = hit.response {
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        let h = ((if style.native_rail { 36.0 } else { 34.0 }) * s).min(hit_rect.height());
+        let h = (face_units * s).min(hit_rect.height());
         let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
         let radius = primitives::corner_radius(h * 0.5);
         let ink = if hit.focused { SpPalette::FOCUS_INK }
@@ -3663,6 +3673,61 @@ mod tests {
             out.textures_delta.clear();
         }
         assert_eq!(state.0, Some(DetailTab::GameInfo.index()));
+    }
+
+    #[test]
+    fn tb2_detail_tab_pill_matches_dom_metrics_without_shrinking_hit_height() {
+        use super::super::super::focus::Focus;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
+        let s = 1.5;
+        let strip = Rect::from_min_size(pos2(54.0, 700.0), vec2(1812.0, 44.0 * s));
+        let labels = ["Activity", "Your content", "Community", "Game info"];
+        let tabs = DetailTab::ALL.map(|tab| SpTabItem {
+            id: tab.id(),
+            label: labels[tab.index()],
+            count: None,
+            unread_dot: false,
+        });
+        for (native, contrast, gap, pad, height) in [
+            (true, false, 2.0, 16.0, 34.0),
+            (true, true, 5.0, 14.0, 36.0),
+            (false, false, 5.0, 14.0, 34.0),
+        ] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut hits = [Rect::NOTHING; 4];
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let style = DetailPaintStyle::for_frame(ui, s, Some(contrast))
+                        .with_odin_rail(native, false, screen, Some(false));
+                    assert_eq!(
+                        detail_tab_strip(ui, &mut focus, strip, screen, &tabs, 0, GlyphFamily::Keyboard, style, None),
+                        None,
+                    );
+                    hits = tabs.map(|tab| ui.ctx().read_response(tab.id).unwrap().interact_rect);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(hits.iter().all(|hit| (hit.height() - strip.height()).abs() < 0.01));
+            assert!(hits.windows(2).all(|pair| (pair[1].left() - pair[0].right() - gap * s).abs() < 0.01));
+            let face = out.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Rect(rect) if rect.fill == SpPalette::SURFACE_TRANSLUCENT_15 => Some(rect.rect),
+                _ => None,
+            }).expect("active tab face");
+            assert!(hits[0].expand(0.01).contains_rect(face));
+            assert!((face.height() - height * s).abs() < 0.01);
+            let title = out.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(t) if t.galley.text() == "ACTIVITY" => Some(t),
+                _ => None,
+            }).expect("painted active label");
+            let size = 12.0 * s;
+            let font = if native && !contrast { w::font_bold(size) } else { w::font_semibold(size) };
+            assert_eq!(title.galley.job.sections[0].format.font_id, font);
+            assert!((face.width() - title.galley.size().x - pad * 2.0 * s).abs() < 0.02);
+        }
     }
 
     #[test]

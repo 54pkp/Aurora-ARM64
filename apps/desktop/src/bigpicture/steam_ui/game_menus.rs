@@ -1621,7 +1621,9 @@ fn paint_property_language(
     property_field_background(ui, rect, clip, s, if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 });
     let pad = (12.0 * s).min(rect.width() * 0.08);
     let value_max = (rect.width() - 2.0 * pad).max(1.0);
-    let value_w = (rect.width() * 0.35).max((96.0 * s).min(value_max * 0.62)).min(value_max);
+    // Gamepad fields cap the trailing control at half the inner row (P13).
+    // Keep the established wide well preference; narrow rows preserve label space.
+    let value_w = (rect.width() * 0.35).max(96.0 * s).min(value_max * 0.5);
     let center = pos2(rect.right() - pad - value_w * 0.5, rect.center().y);
     let well = Rect::from_center_size(center, vec2(value_w, (40.0 * s).min(rect.height() - 2.0 * s)));
     p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x44, 0x46, 0x4d));
@@ -5973,6 +5975,41 @@ mod tests {
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) && (rect.rect.width() - 308.0).abs() < 1e-3)));
         }
+    }
+
+    #[test]
+    fn tb2_property_language_narrow_well_keeps_half_for_the_label() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
+        let s = 1.8;
+        let row = Rect::from_min_size(pos2(280.0, 100.0), vec2(220.0, 64.0 * s));
+        let id = Id::unique(("bp-manage-language", 440_u32));
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                focus.begin(ui, None, false);
+                assert!(!paint_property_language(ui, &mut focus, id, row, screen, "English", s));
+                assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
+            },
+        );
+        out.textures_delta.clear();
+        let well = out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x44, 0x46, 0x4d) => Some(r.rect),
+            _ => None,
+        }).expect("painted language selector");
+        let pad = (12.0 * s).min(row.width() * 0.08);
+        assert!((well.width() - (row.width() - 2.0 * pad) * 0.5).abs() < 0.01);
+        assert!(well.left() >= row.center().x && row.contains_rect(well));
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text() == t!("Language")
+            {
+                assert!(text.pos.x + text.galley.size().x < well.left());
+            }
+        }
+        assert!(collect_text_strings(&out.shapes).iter().any(|label| label == t!("Language")));
     }
 
     #[test]

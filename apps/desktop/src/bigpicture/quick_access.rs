@@ -2730,20 +2730,31 @@ fn paint_steam_sp_slider_row(
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
     let pad = 16.0 * s;
     let header_y = rect.top() + 20.0 * s;
+    // dsh45 Performance: the overlay title is regular 16px and the
+    // notch labels are bold 10px. Other slider rows retain their styling.
+    let overlay = matches!(rail, QamSliderRail::Overlay);
+    let value_font = w::font_medium(15.0 * s);
+    let (label_font, aside, min_label) = if overlay {
+        let aside = if value_text.is_empty() { 0.0 }
+            else { paint::text_width(p, value_text, value_font.clone()) + 8.0 * s };
+        (w::font(16.0 * s), aside, 1.0)
+    } else {
+        (w::font_semibold(16.0 * s), 72.0 * s, 24.0)
+    };
     paint::line(
         p,
         pos2(rect.left() + pad, header_y),
         Align2::LEFT_CENTER,
         label,
-        w::font_semibold(16.0 * s),
+        label_font,
         fg,
-        (rect.width() - pad * 2.0 - 72.0 * s).max(24.0),
+        (rect.width() - pad * 2.0 - aside).max(min_label),
     );
     p.text(
         pos2(rect.right() - pad, header_y),
         Align2::RIGHT_CENTER,
         value_text,
-        w::font_medium(15.0 * s),
+        value_font,
         val_fg,
     );
     // At the R10 1920x1080 QAM width the native track/handle are 11px/45px
@@ -2803,7 +2814,7 @@ fn paint_steam_sp_slider_row(
         let step = track.width() / (labels.len() - 1) as f32;
         let width = (step * 0.85).min(48.0 * s).max(1.0);
         let label_s = if full_rail { slider_s } else { s };
-        let font = w::font_medium(10.0 * label_s);
+        let font = if overlay { w::font_bold(10.0 * label_s) } else { w::font_medium(10.0 * label_s) };
         let label_y = if full_rail {
             let line_h = p.fonts_mut(|fonts| fonts.row_height(&font));
             (track.bottom() + 9.0 * slider_s).min(rect.bottom() - s - line_h)
@@ -2863,6 +2874,48 @@ fn w14_qam_performance_labels_share_the_five_live_knob_positions() {
                     assert!((thumb.x - endpoint).abs() < 0.01);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
+    let s = 1.0;
+    let row = Rect::from_min_size(pos2(28.0, 44.0), vec2(300.0, 76.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let names = ["Off", "1", "2", "3", "4"];
+    let title = "Performance overlay level";
+    for rail in [QamSliderRail::Overlay, QamSliderRail::Standard] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut track = Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                track = paint_steam_sp_slider_row(
+                    ui.painter(), row, None, Some(&names), title, "Medium",
+                    0.5, false, s, &palette, rail,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let text = |label: &str| out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+            _ => None,
+        }).unwrap();
+        let stock = matches!(rail, QamSliderRail::Overlay);
+        let caption = text(title);
+        let value = text("Medium");
+        let wanted_title = if stock { w::font(16.0) } else { w::font_semibold(16.0) };
+        let wanted_notch = if stock { w::font_bold(10.0) } else { w::font_medium(10.0) };
+        assert_eq!(caption.galley.job.sections[0].format.font_id, wanted_title);
+        assert!(caption.pos.x + caption.galley.size().x + 7.0 <= value.pos.x);
+        for (i, label) in names.into_iter().enumerate() {
+            let notch = text(label);
+            assert_eq!(notch.galley.job.sections[0].format.font_id, wanted_notch);
+            let center = notch.pos.x + notch.galley.size().x * 0.5;
+            assert!((center - (track.left() + track.width() * i as f32 / 4.0)).abs() < 0.02);
         }
     }
 }
