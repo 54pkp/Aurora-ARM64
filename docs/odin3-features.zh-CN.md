@@ -433,7 +433,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G01c.02 | 在线库刷新 | 通过 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01c.03 | 独立会话好友查询 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | G01c.04 | 独立会话成就查询 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| G01c.05 | 独立会话下载中保持在线 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 传输前403；[Wave 42H qa-dsh14](odin3-game-mode.zh-CN.md#qa-dsh14网络受阻s0808g01c05-仍受阻) 仍 BLOCKED：同一设备端 HTTPS TLS 失败（curl exit 35），无下载中窗口（manifest ABSENT、aurora tcp 0），无法验证下载中在线/响应 |
+| G01c.05 | 独立会话下载中保持在线 | 通过 | [Wave 42H qa-dsh17](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh17-回填) · `aurora.wave42h` 真实 tModLoader 1281930 下载 29%→42%（23.9 MB / 82.1 MB，Downloads 行显示 网络 66.7 KB/s · 磁盘 488.9 KB/s · 剩余 15 分钟）：CM ESTAB `103.10.124.5:27018` + 18–21 条 ESTAB Steam content-server :80 连接；curl api.steampowered.com 200（0.725s）、store.steampowered.com 200（1.145s，09:07:20）；90s 内 73 个 staging 文件写入。下载中 DPAD_DOWN 0.050s、HOME 0.070s、DPAD_RIGHT 0.050s 响应，state 文件持续更新。限定：未等下载完成（`appmanifest_1281930.acf` 全程 ABSENT）；取消后清理并还原 |
 | G01c.06 | 独立云服务重连 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺可丢弃存档 |
 | G01c.07 | 重连后在线服务持续可用 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 CM 断线自动重连 ESTAB :27025，好友与商店保持在线可用 |
 | G02.01 | 交接明确游戏名称 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -656,7 +656,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S08.05 | 退出账户取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
 | S08.06 | 退出大屏取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
 | S08.07 | 锁定不可用说明 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
-| S08.08 | 下载开始后旧确认失效 | 受阻 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · 实机队列下载受 `Steam returned no HTTPS content servers` 与非破坏性边界阻断；[Wave 42H qa-dsh14](odin3-game-mode.zh-CN.md#qa-dsh14网络受阻s0808g01c05-仍受阻) 仍 BLOCKED：设备端 Steam/CDN HTTPS 不可达（curl exit 35 SSL unexpected eof），旧确认安全构造（ConfirmSignOut 默认取消，仅按 B）后无法启动 1281930 下载，100s+80s 轮询无 invalidation，manifest ABSENT |
+| S08.08 | 下载开始后旧确认失效 | 通过 | [Wave 42H qa-dsh17](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh17-回填) · `aurora.wave42h` PASS：先选中库行 `home`（未选时 `安装` 是 Muted 禁用，是 qa-dsh14 无反应的第二个原因），pad A 在启用 `安装` 上启动真实 tModLoader 1281930 下载（toast 已请求下载，`downloads.json` 写入 1281930 条目）；旧 ConfirmSignOut（退出当前账号，`退出登录` focused）1.087s 后出现。轮询 +5.26s（09:03:52.9）焦点自动 `退出登录`→`取消`，modal 仍 `left_menu`、同一对话框仍开；同秒 depot::cdn 活动、`stage.json` mtime 09:03:52.205、ss aurora ESTAB 4→18→21，前后截图经 vis-b 确认。失效后只按 B 关闭，全程从未对 退出登录 或任何电源项按 A/Enter；不推及真实退出/电源操作 |
 | S09.01 | 界面缩放还原 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
 | S09.02 | 滚动速度 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
 | S09.03 | 平滑滚动开关 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
