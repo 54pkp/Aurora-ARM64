@@ -51,6 +51,30 @@ mod grants {
         name.eq_ignore_ascii_case("Odin3 NPU Power")
             || name.to_ascii_lowercase().contains("npu")
     }
+
+    /// The memory-only wire check never issues a verified local read permit;
+    /// this stub only satisfies the production loader's type references.
+    pub(crate) struct LocalReadPermit;
+
+    impl LocalReadPermit {
+        pub(crate) fn is_live(&self) -> bool {
+            false
+        }
+        pub(crate) fn matches_call(
+            &self,
+            _name: &str,
+            _version: &str,
+            _api: u32,
+            _root: bool,
+            _method: &str,
+            _args: &[serde_json::Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn revalidate(&self) -> bool {
+            false
+        }
+    }
 }
 #[path = "../loader.rs"]
 mod loader;

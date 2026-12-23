@@ -355,6 +355,40 @@ mod grants {
     #[derive(Clone, Debug)]
     pub(crate) struct Scope;
 
+    /// The host check passes owner=None, so local policy reads can never be
+    /// issued here. Keep the production runtime/loader types compiling, but
+    /// never enable the verified local read fast path in this fixture.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct ConsentMode;
+
+    impl ConsentMode {
+        pub(crate) fn policy_reads(self) -> bool {
+            false
+        }
+    }
+
+    pub(crate) struct LocalReadPermit;
+
+    impl LocalReadPermit {
+        pub(crate) fn is_live(&self) -> bool {
+            false
+        }
+        pub(crate) fn matches_call(
+            &self,
+            _name: &str,
+            _version: &str,
+            _api: u32,
+            _root: bool,
+            _method: &str,
+            _args: &[Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn revalidate(&self) -> bool {
+            false
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Saved {
         Added,
@@ -473,6 +507,24 @@ mod grants {
             false
         }
         pub(crate) fn epoch(&self) -> Option<u64> {
+            None
+        }
+        pub(crate) fn policy_epoch(&self) -> Option<Option<u64>> {
+            None
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn local_read_permit(
+            &self,
+            _owner: u64,
+            _plugin: &Plugin,
+            _bundle: std::sync::Arc<super::bundle::Bundle>,
+            _epoch: Option<u64>,
+            _generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+            _expected_generation: u64,
+            _until: std::time::Instant,
+            _method: &str,
+            _args: &[Value],
+        ) -> Option<LocalReadPermit> {
             None
         }
         pub(crate) fn remember(
