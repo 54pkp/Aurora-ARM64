@@ -182,12 +182,29 @@ async function bootHost(t, {
   t.after(() => bridge.dispose());
   await bridge.boot({name: "fixture", source: "", language: "english", storage, ...bootExtra});
   await settle();
-  const api = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(2, "fixture");
+  const api = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(2, bootExtra.name ?? "fixture");
   return {
     bridge, api, env, document, rootEl, localStorage, packets,
     sent: type => packets.filter(p => p.type === type),
   };
 }
+
+// The archived Turnip page attempts API 2, then API 1 with the Armada
+// identity. An installed target must not acquire a new identity via connect.
+test("Turnip foreign connect stays bound to the active Decky plugin", async t => {
+  const source = "LSFG-VK + SGSR";
+  const target = "Armada Control";
+  const {env, sent} = await bootHost(t, {
+    bootExtra: {name: source, plugins: [{name: source}, {name: target}]},
+  });
+  const loader = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
+  for (const version of [2, 1]) {
+    assert.equal(loader.connect(version, source)._version, version);
+    assert.throws(() => loader.connect(version, target), {message: "Decky module identity mismatch"});
+  }
+  assert.deepEqual(sent("call"), []);
+  assert.deepEqual(sent("service"), []);
+});
 
 test("fetchNoCors wraps host service JSON into a Web Response-compatible object", async t => {
   for (const exposeHeaders of [true, false]) {
