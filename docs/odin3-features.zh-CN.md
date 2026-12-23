@@ -406,10 +406,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L11.03 | 作品标签 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L11.04 | 更新历史 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L11.05 | 订阅入口 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
-| L11.06 | 依赖完整性 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
-| L11.07 | 实际订阅 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
-| L11.08 | 实际更新 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
-| L11.09 | 退订保留本地内容 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
+| L11.06 | 依赖完整性 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机：免费 tModLoader 1281930 安装完成（StateFlags=4、942 files、207,047,510 B、buildid 27054496）后，父项 #2824688072 Calamity Mod（385.7 MB）显示「必需项目 1 个（缺少 1 个，0 个未确认）」，缺必需 #2824688266 Calamity Mod Music；未缓存子项详情未打开（仅父项详情行内可见） |
+| L11.07 | 实际订阅 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机订阅 #2824688072：UI 已订阅、私有 workshop-records/content/1281930/2824688072 创建、5 文件落盘、du 6→108→122 MiB、1 个 .tmod 转正式；范围受限：未完成完整安装、无 appworkshop_1281930.acf、UI 仍「未安装」、必需子项 #2824688266 未下载完 |
+| L11.08 | 实际更新 | 受阻 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · 唯一订阅项仍在首次下载（122 MiB partial，无 appworkshop_1281930.acf），无完整旧版/可用更新候选，未观察更新提示；Sync-now 不计更新，未执行更新动作（非 PASS/FAIL） |
+| L11.09 | 退订保留本地内容 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机退订确认默认焦点「取消」，选第二项「取消订阅并保留本地文件」后 UI 显示已取消订阅、本地文件已保留，5 文件 122 MiB 仍在（1 个正式 .tmod + 4 个 .sirpart）；随后人工清理测试记录树；范围受限：仅部分初始下载 |
 
 ## 游戏启动与授权
 
