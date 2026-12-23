@@ -33,6 +33,8 @@ REQUIRED = {
         "launch::tests::vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form",
         "launch::tests::vela_launch_rejects_ambiguous_and_out_of_domain_imports",
         "market::tests::n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable",
+        "market::tests::n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh",
+        "market::tests::n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web",
         "pics::tests::artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys",
         "pics::tests::artwork_image2x_stays_with_its_locale_and_slot",
         "pics::tests::artwork_raster_variants_preserve_locale_slot_and_migrate_the_old_projection",

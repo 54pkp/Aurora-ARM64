@@ -63,6 +63,49 @@ pub async fn invalidate_web(cache: &WebCache) {
     cache.state.lock().unwrap_or_else(|e| e.into_inner()).cached = None;
 }
 
+// A rejected quote may retire only the session it actually used. Another
+// request may already have acquired a newer Web while this one was in flight.
+fn invalidate_quoted_web(cache: &WebCache, used: &Arc<Web>) {
+    let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.cached.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, used)) {
+        slot.cached = None;
+    }
+}
+
+// One UI preview owns at most one full market quote. Retry session acquisition
+// before the quote, never a fee rejection after the quote has started. In
+// particular, an authoritative wallet rejection must not be replaced by fees
+// from a second Web session while retaining the first one's buyer prices.
+pub(crate) async fn one_market_price_attempt<R, RFut, Q, QFut>(
+    cache: &WebCache, initial: Result<Arc<Web>, String>, full: bool,
+    retry_web: R, fetch_quote: Q,
+) -> Result<model::MarketPrice, String>
+where
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<Arc<Web>, String>>,
+    Q: FnOnce(Option<Arc<Web>>) -> QFut,
+    QFut: std::future::Future<Output = Result<model::MarketPrice, String>>,
+{
+    let web = if full && initial.is_err() {
+        retry_web().await.ok()
+    } else {
+        initial.ok()
+    };
+    let result = fetch_quote(web.clone()).await;
+    // Let the next deliberately requested full preview obtain a fresh Web if
+    // this attempt could not establish fees. Preserve price/rate-limit results
+    // intact, and never disturb a newer or retired cache generation.
+    let refresh_next = full && match &result {
+        Ok(q) => q.fee_rules.is_none(),
+        Err(e) => !e.contains("Steam is limiting price requests")
+            && !e.contains("Nobody is selling"),
+    };
+    if refresh_next && let Some(used) = &web {
+        invalidate_quoted_web(cache, used);
+    }
+    result
+}
+
 /// The signed-in web session, made on first use and renewed every 20 minutes.
 pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache) -> Result<Arc<Web>, String> {
     let _guard = cache.refresh.lock().await;
@@ -2626,6 +2669,131 @@ mod tests {
         assert_eq!(super::validate_wallet_rates(&wallet).err(), Some(MissingCurrency));
         wallet["currencyid"] = json!("2023");
         assert_eq!(super::validate_wallet_rates(&wallet).unwrap().0, 23);
+    }
+
+    fn n0708_fixture_web() -> std::sync::Arc<super::Web> {
+        // No real credentials or requests: the client is never used to send.
+        std::sync::Arc::new(super::Web {
+            http: crate::http(), me: 42, session_id: "synthetic-session".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh() {
+        use std::cell::Cell;
+        let cache = super::WebCache::default();
+        let old = n0708_fixture_web();
+        cache.state.lock().unwrap().cached = Some((old.clone(), std::time::Instant::now()));
+        let acquisitions = Cell::new(0);
+        let quotes = Cell::new(0);
+        let quote_count = &quotes;
+        let old_ref = &old;
+        let result = super::one_market_price_attempt(
+            &cache, Ok(old.clone()), true,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                Ok(n0708_fixture_web())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), old_ref));
+                Ok(model::MarketPrice { currency: 23, lowest_sell: Some(101), fee_rules: None, ..Default::default() })
+            },
+        ).await.unwrap();
+        assert_eq!(acquisitions.get(), 0);
+        assert_eq!(quotes.get(), 1);
+        assert_eq!(result.lowest_sell, Some(101));
+        assert!(result.fee_rules.is_none());
+        assert!(cache.state.lock().unwrap().cached.is_none());
+
+        // Only an independent next UI Retry is allowed to obtain a fresh
+        // context and quote. Never paste new fees into the old buyer prices.
+        let fresh = n0708_fixture_web();
+        cache.state.lock().unwrap().cached = Some((fresh.clone(), std::time::Instant::now()));
+        let rules = model::fees::Rules::default();
+        let fresh_ref = &fresh;
+        let next = super::one_market_price_attempt(
+            &cache, Ok(fresh.clone()), true,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                Err("unexpected acquisition".into())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), fresh_ref));
+                Ok(model::MarketPrice { currency: 23, lowest_sell: Some(205), fee_rules: Some(rules), ..Default::default() })
+            },
+        ).await.unwrap();
+        assert_eq!((acquisitions.get(), quotes.get()), (0, 2));
+        assert_eq!(next.lowest_sell, Some(205));
+        assert_eq!(next.fee_rules, Some(rules));
+        assert!(result.fee_rules.is_none());
+        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &fresh));
+    }
+
+    #[tokio::test]
+    async fn n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web() {
+        use std::cell::Cell;
+        let cache = super::WebCache::default();
+        let acquired = n0708_fixture_web();
+        let newer = n0708_fixture_web();
+        let acquisitions = Cell::new(0);
+        let quotes = Cell::new(0);
+        let quote_count = &quotes;
+        let acquired_ref = &acquired;
+        let newer_ref = &newer;
+        let cache_ref = &cache;
+        let result = super::one_market_price_attempt(
+            &cache, Err("synthetic acquisition failed".into()), true,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                cache.state.lock().unwrap().cached = Some((acquired.clone(), std::time::Instant::now()));
+                Ok(acquired.clone())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), acquired_ref));
+                // Interleave a different Web generation, with no network.
+                cache_ref.state.lock().unwrap().cached = Some(((*newer_ref).clone(), std::time::Instant::now()));
+                Ok(model::MarketPrice { currency: 23, ..Default::default() })
+            },
+        ).await.unwrap();
+        assert!(result.fee_rules.is_none());
+        assert_eq!((acquisitions.get(), quotes.get()), (1, 1));
+        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
+
+        // Rate limiting is not a request to refresh or replay the quote.
+        let limited = super::one_market_price_attempt(
+            &cache, Ok(newer.clone()), true,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                Err("unexpected acquisition".into())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), newer_ref));
+                Err("Steam is limiting price requests. Try again in a minute.".into())
+            },
+        ).await;
+        assert!(limited.is_err());
+        assert_eq!((acquisitions.get(), quotes.get()), (1, 2));
+        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
+
+        let public = super::one_market_price_attempt(
+            &cache, Err("synthetic signed-out request".into()), false,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                Err("unexpected acquisition".into())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(seen.is_none());
+                Ok(model::MarketPrice { currency: 23, ..Default::default() })
+            },
+        ).await.unwrap();
+        assert!(public.fee_rules.is_none());
+        assert_eq!((acquisitions.get(), quotes.get()), (1, 3));
+        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
     }
 
     #[test]

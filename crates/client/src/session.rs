@@ -7059,21 +7059,15 @@ impl Online {
         });
         let (conn, me, refresh, cache) = (self.conn.clone(), self.me, self.refresh_token.clone(), self.web.clone());
         self.with_web(&scope.events, move |web, sink| async move {
-            let mut result = crate::market::price(web.as_deref().ok(), app_id, &hash_name, currency, &country, full).await;
-            if full && match &result {
-                Ok(q) => web.is_err() || q.fee_rules.is_none(),
-                Err(e) => !e.contains("Steam is limiting price requests") && (web.is_err() || !e.contains("Nobody is selling")),
-            } {
-                crate::market::invalidate_web(&cache).await;
-                if let Ok(fresh) = crate::market::web(&conn, me, &refresh, &cache).await {
-                    let next = crate::market::price(Some(&fresh), app_id, &hash_name, currency, &country, true).await;
-                    match (&mut result, next) {
-                        (Ok(old), Ok(new)) if new.currency == currency => old.fee_rules = new.fee_rules,
-                        (slot @ Err(_), Ok(new)) => *slot = Ok(new),
-                        _ => {} // Preserve genuine earlier prices when refresh fails.
-                    }
-                }
-            }
+            let hash = &hash_name;
+            let country_code = &country;
+            let result = crate::market::one_market_price_attempt(
+                &cache, web, full,
+                || async { crate::market::web(&conn, me, &refresh, &cache).await },
+                |web| async move {
+                    crate::market::price(web.as_deref(), app_id, hash, currency, country_code, full).await
+                },
+            ).await;
             if let (Some(cell), Ok(quote)) = (evidence, &result) {
                 if let Some(rules) = quote.fee_rules.filter(|_| quote.currency == currency) { let _ = cell.set(rules); }
             }

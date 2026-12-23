@@ -630,6 +630,8 @@ jobs:
             vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
             vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows \
             n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable \
+            n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh \
+            n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web \
             pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
