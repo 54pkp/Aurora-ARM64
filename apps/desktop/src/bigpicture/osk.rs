@@ -3262,18 +3262,31 @@ fn draw_panel(
     }
 
     let mut actions = Vec::new();
-    if let Some(ch) = extended_chosen {
-        compose(state, OverlayAction::Char(ch), &mut actions);
+    let cancel_action = operations.iter().find_map(|(_, op)| match op {
+        KeyOp::Action(action @ (OverlayAction::Hide | OverlayAction::Escape)) => Some(*action),
+        _ => None,
+    });
+    // An owned game draft's visible Cancel wins even if an accented
+    // character was selected in this same frame. Keep the other keyboards'
+    // existing popup behavior.
+    if let Some(cancel) = cancel_action.filter(|_| state.game_layer_back_cancels() || extended_chosen.is_none()) {
+        compose(state, cancel, &mut actions);
         state.discard_presses();
         ui.ctx().request_repaint();
         return actions;
     }
-    // A visible cancel key takes priority just like controller Back. Never
-    // commit text (or send a draft) before handling that cancellation.
-    if let Some((_, KeyOp::Action(cancel))) = operations.iter().find(|(_, op)| {
-        matches!(op, KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape))
+    // The cap activates on release. While a valid Cancel touch is held,
+    // neither RT nor a concurrently activated Done/edit may leave the game
+    // draft. Do not discard the pointer here: its release owns cancellation.
+    // pointer_down_cap has already passed the stale-pointer release fence.
+    if state.game_layer_back_cancels() && pointer_down_cap.is_some_and(|id| {
+        caps.iter().any(|cap| cap.id == id && matches!(cap.op,
+            KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)))
     }) {
-        compose(state, *cancel, &mut actions);
+        return actions;
+    }
+    if let Some(ch) = extended_chosen {
+        compose(state, OverlayAction::Char(ch), &mut actions);
         state.discard_presses();
         ui.ctx().request_repaint();
         return actions;
