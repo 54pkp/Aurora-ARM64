@@ -103,7 +103,7 @@ REQUIRED = {
         "bigpicture::quick_access::tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers",
         "bigpicture::steam_ui::detail::tests::tb2_detail_tab_pill_matches_dom_metrics_without_shrinking_hit_height",
         "bigpicture::steam_ui::game_menus::tests::tb2_property_language_narrow_well_keeps_half_for_the_label",
-        "bigpicture::steam_ui::settings_pages::tests::w52_launcher_rail_matches_captured_groups_without_losing_aurora_sections",
+        "bigpicture::settings::steam_theme_nav::settings_pages::tests::w52_launcher_rail_matches_captured_groups_without_losing_aurora_sections",
         "bigpicture::quick_access::tb2_qam_stock_switch_caption_preserves_focus_and_high_contrast",
         "bigpicture::quick_access::decky::host::runtime::tests::p02b05_qa_support_classes_never_coerce_or_unwrap_a_result",
         "bigpicture::quick_access::decky::host::runtime::tests::p02b05_qa_drops_foreign_stale_and_duplicate_receipts",
@@ -114,9 +114,9 @@ REQUIRED = {
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads",
         "bigpicture::steam_skin_settings::tests::launcher_settings_dividers_align_to_unzoomed_page_padding",
-        "bigpicture::steam_ui::chrome_paint::tests::optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff",
-        "bigpicture::steam_ui::chrome_paint::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",
-        "bigpicture::steam_ui::chrome_paint::footer_flow::tests::every_localized_hint_keeps_its_own_target_on_overflow"
+        "bigpicture::steam_ui::chrome::status_flow::tests::optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff",
+        "bigpicture::steam_ui::chrome::footer_flow::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",
+        "bigpicture::steam_ui::chrome::footer_flow::tests::every_localized_hint_keeps_its_own_target_on_overflow"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",
