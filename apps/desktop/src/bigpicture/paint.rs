@@ -405,8 +405,16 @@ pub fn line(p: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId, col
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     let galley = p.layout_job(job);
+    line_galley(p, pos, align, text, galley, color)
+}
+
+/// Paint an already laid-out line, retaining the standard redacted QA record.
+pub(super) fn line_galley(
+    p: &Painter, pos: Pos2, align: Align2, text: &str,
+    galley: std::sync::Arc<egui::Galley>, color: Color32,
+) -> Rect {
     let rect = align.anchor_size(pos, galley.size());
-    qa_record(p,rect,text);
+    qa_record(p, rect, text);
     p.galley(rect.min, galley, color);
     rect
 }

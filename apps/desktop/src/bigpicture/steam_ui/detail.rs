@@ -981,6 +981,21 @@ fn detail_paint_status_badge(
     }
 }
 
+fn detail_stock_tab_label(
+    p: &Painter, label: &str, font: egui::FontId, ink: Color32, limit: f32, s: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, limit.max(1.0));
+    // dsh44 first and scrolled frames agree: 0.5 logical px of letter spacing.
+    // Apply the same tracking in measurement and painting, without multiplying DPR.
+    for section in &mut job.sections {
+        section.format.extra_letter_spacing = 0.5 * s;
+    }
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip(
     ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
@@ -1015,9 +1030,15 @@ fn detail_tab_strip(
         let width = p.layout_no_wrap(text.clone(), count_font.clone(), SpPalette::FIELD_LABEL).size().x;
         (text, width)
     }));
+    let labels = tabs.map(|tab| tab.label.to_uppercase());
     let wanted = std::array::from_fn(|i| {
         let tab = tabs[i];
-        let width = p.layout_no_wrap(tab.label.to_uppercase(), font.clone(), SpPalette::FIELD_LABEL).size().x;
+        let label = &labels[i];
+        let width = if stock_tabs {
+            detail_stock_tab_label(&p, label, font.clone(), SpPalette::FIELD_LABEL, f32::INFINITY, s).size().x
+        } else {
+            p.layout_no_wrap(label.clone(), font.clone(), SpPalette::FIELD_LABEL).size().x
+        };
         width + 2.0 * pad + count[i].as_ref().map_or(0.0, |(_, w)| w + inset)
             + if tab.unread_dot { 11.0 * s } else { 0.0 }
             + addon.as_ref().filter(|a| a.index == i).map_or(0.0, |a| detail_status_badge_width(a, style))
@@ -1082,10 +1103,19 @@ fn detail_tab_strip(
         let count = count[i].as_ref().filter(|(_, w)| full - badge_w - dot_w - w - inset >= 28.0 * s);
         let count_w = count.map_or(0.0, |(_, w)| w + inset);
         let limit = (full - badge_w - dot_w - count_w).max(1.0);
-        let label = tab.label.to_uppercase();
-        let measured = pp.layout_no_wrap(label.clone(), font.clone(), ink).size().x.min(limit);
+        let label = &labels[i];
+        let stock_label = stock_tabs.then(|| detail_stock_tab_label(&pp, label, font.clone(), ink, limit, s));
+        let measured = if let Some(galley) = &stock_label {
+            galley.size().x
+        } else {
+            pp.layout_no_wrap(label.clone(), font.clone(), ink).size().x
+        }.min(limit);
         let mut tx = face.center().x - 0.5 * (measured + count_w + dot_w + badge_w);
-        paint::line(&pp, pos2(tx, y), Align2::LEFT_CENTER, &label, font.clone(), ink, limit);
+        if let Some(galley) = stock_label {
+            paint::line_galley(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, galley, ink);
+        } else {
+            paint::line(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, font.clone(), ink, limit);
+        }
         tx += measured;
         if let Some((value, w)) = count {
             paint::line(&pp, pos2(tx + inset, y), Align2::LEFT_CENTER, value, count_font.clone(), ink, *w + 1.0);
@@ -3725,7 +3755,9 @@ mod tests {
             }).expect("painted active label");
             let size = 12.0 * s;
             let font = if native && !contrast { w::font_bold(size) } else { w::font_semibold(size) };
-            assert_eq!(title.galley.job.sections[0].format.font_id, font);
+            let format = &title.galley.job.sections[0].format;
+            assert_eq!(format.font_id, font);
+            assert_eq!(format.extra_letter_spacing, if native && !contrast { 0.5 * s } else { 0.0 });
             assert!((face.width() - title.galley.size().x - pad * 2.0 * s).abs() < 0.02);
         }
     }

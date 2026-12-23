@@ -2572,10 +2572,28 @@ fn paint_steam_sp_toggle_row(
     }
     if label_end > label_left {
         let ink_clip = Rect::from_min_max(pos2(label_left, rect.top()), pos2(label_end, rect.bottom()));
+        // dsh45 Quick Settings and Performance captured these unfocused stock
+        // labels at regular 16px, #dcdedf. Keep the focus/accessibility and
+        // extension labels unchanged; this does not alter the switch or hit.
+        let measured_stock = [
+            "system-airplane",
+            "night-mode",
+            "perf-profile-tearing",
+            "perf-profile-half-rate-shading",
+            "perf-manual-gpu",
+        ].into_iter().any(|key| item == qa_id(key));
+        let high_contrast = p.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        let (font, ink) = if measured_stock && !focused && !high_contrast {
+            (w::font(16.0 * s), super::steam_skin::SpPalette::FIELD_LABEL)
+        } else {
+            (w::font_semibold(16.0 * s), palette.text_primary)
+        };
         paint::line(
             &p.with_clip_rect(ink_clip.intersect(p.clip_rect())),
             pos2(label_left, rect.center().y), Align2::LEFT_CENTER, label,
-            w::font_semibold(16.0 * s), palette.text_primary, ink_clip.width(),
+            font, ink, ink_clip.width(),
         );
     }
     primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, pill_s);
@@ -2604,6 +2622,50 @@ fn w13_qam_toggle_icons_reserve_space_without_pushing_text_into_the_switch() {
             let pad = (16.0 * scale).min(rect.width() * 0.16);
             assert!(clip.right() < rect.right() - pad - 38.0 * scale);
         }
+    }
+}
+
+#[test]
+fn tb2_qam_stock_switch_caption_preserves_focus_and_high_contrast() {
+    use super::steam_skin::SpPalette;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 420.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let s = 1.5;
+    let rect = Rect::from_min_size(pos2(60.0, 45.0), vec2(450.0, 48.0 * s));
+    for (key, focused, high_contrast, stock_ink) in [
+        ("system-airplane", false, false, true),
+        ("night-mode", false, false, true),
+        ("perf-profile-tearing", false, false, true),
+        ("perf-profile-half-rate-shading", false, false, true),
+        ("perf-manual-gpu", false, false, true),
+        ("system-airplane", true, false, false),
+        ("system-airplane", false, true, false),
+        ("night-mode-schedule", false, false, false),
+    ] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_steam_sp_toggle_row(
+                ui.painter(), rect, qa_id(key), "", "Fixture", true, focused, s, &palette,
+            ),
+        );
+        out.textures_delta.clear();
+        let (label, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Fixture" => Some((t, shape.clip_rect)),
+            _ => None,
+        }).expect("painted toggle caption");
+        let format = &label.galley.job.sections[0].format;
+        let (font, color) = if stock_ink {
+            (w::font(16.0 * s), SpPalette::FIELD_LABEL)
+        } else {
+            (w::font_semibold(16.0 * s), palette.text_primary)
+        };
+        assert_eq!(format.font_id, font);
+        assert_eq!(format.color, color);
+        assert!(clip.expand(0.01).contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
     }
 }
 
