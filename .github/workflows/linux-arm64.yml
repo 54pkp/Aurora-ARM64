@@ -628,7 +628,8 @@ jobs:
             move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_ \
             vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form vela_launch_rejects_ambiguous_and_out_of_domain_imports \
             vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
-            vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows)
+            vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows \
+            n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
