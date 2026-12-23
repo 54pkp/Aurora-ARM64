@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "source": "agy-test-synthetic",
+  "catalog": {
+    "emulation": [
+      {"id": "agy-test-emulator-alpha", "name": "AGY QA Emulator Alpha", "versions": ["1.0.0", "2.0.0"], "icon": "agy-test-icon-emulation"},
+      {"id": "agy-test-emulator-beta", "name": "AGY QA Emulator Beta", "versions": ["1.0.0"], "icon": "agy-test-icon-emulation"}
+    ],
+    "store": [
+      {"id": "agy-test-store-gallery", "name": "AGY QA Gallery", "versions": ["1.0.0", "2.0.0"], "icon": "agy-test-icon-gallery", "android_package": "invalid.agytest.gallery"},
+      {"id": "agy-test-store-notes", "name": "AGY QA Notes", "versions": ["1.0.0"], "icon": "agy-test-icon-notes", "android_package": "invalid.agytest.notes"}
+    ],
+    "wine": [
+      {"id": "agy-test-wine-preview", "name": "AGY QA Wine Preview", "versions": ["1.0.0"], "icon": "agy-test-icon-wine"},
+      {"id": "agy-test-proton-preview", "name": "AGY QA Proton Preview", "versions": ["1.0.0", "2.0.0"], "icon": "agy-test-icon-wine"}
+    ]
+  },
+  "state": {
+    "emulation": {"installed": {"agy-test-emulator-alpha": "1.0.0"}, "tasks": []},
+    "store": {"installed": {"agy-test-store-gallery": "1.0.0"}, "tasks": []},
+    "wine": {
+      "installed": {"agy-test-proton-preview": "1.0.0"},
+      "tasks": [],
+      "default_tool": "agy-test-proton-preview",
+      "in_use": ["agy-test-proton-preview"],
+      "selections": {"agy-test-sample-game": "agy-test-retired-tool"}
+    }
+  },
+  "shortcuts": [
+    {"id": "agy-test-shortcut-emulator", "product": "emulation", "app": "agy-test-emulator-alpha", "name": "AGY QA Emulator Alpha", "icon": "agy-test-icon-emulation", "origin": "plugin", "argv": ["agy-test-emulator-alpha", "--fixture-only"], "launchable": false},
+    {"id": "agy-test-shortcut-gallery", "product": "store", "app": "agy-test-store-gallery", "name": "AGY QA Gallery", "icon": "agy-test-icon-gallery", "origin": "plugin", "argv": ["agy-test-store-gallery", "--fixture-only"], "launchable": false},
+    {"id": "agy-test-shortcut-gallery-user", "product": "store", "app": "agy-test-store-gallery", "name": "AGY QA Gallery (user-owned sentinel)", "icon": "agy-test-icon-gallery", "origin": "user-fixture", "argv": [], "launchable": false}
+  ]
+}
